@@ -29,6 +29,8 @@ struct RootView: View {
     @State private var newAgentShown = false
     /// The tree this window shows now (`\.shownTree`).
     @State private var shownTree = ShownTree()
+    /// Active Place / pushed Agent carryover across `ShellView` <-> `SidebarRoot` fold/unfold swaps (#22225).
+    @State private var foldNav = FoldNavigationState()
     @Environment(\.scenePhase) private var phase
     /// The window's width class when the app was last the active one: what its pages keep while it is away (#2836,
     /// `heldWidthClass`).
@@ -80,8 +82,6 @@ struct RootView: View {
         return false
         #elseif os(iOS)
         return (heldWidthClass ?? widthClass) == .compact || flipped
-        #else
-        return false
         #endif
     }
 
@@ -123,7 +123,15 @@ struct RootView: View {
     /// checklist, an extension page in the app's place, the Mac, Apple Vision Pro).
     private var overlayToasts: Bool { model.extensionOpen != nil || !(shellShown || tabsToastWindow) }
 
-    var body: some View {
+    typealias Body = AnyView
+
+    var body: AnyView {
+        AnyView(content)
+    }
+
+    // Keep the shell choice in a computed child view. Body has a direct, small witness, avoiding the opaque conditional
+    // tree's View.Body resolution in the iOS 27 TestFlight crash after applying the template.
+    @ViewBuilder private var content: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("RootView")
         #endif
@@ -137,11 +145,15 @@ struct RootView: View {
                 #if os(visionOS)
                 RootTabs().visionShell()
                 #elseif os(iOS)
-                if usesSidebar { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
+                if NativeTemplateStore.shared.enabled {
+                    AgentConsoleRoot()
+                        .id("agent-console")
+                        .background { ToastWindowHook() }
+                        .modifier(BuiltTreeRoot())
+                }
+                else if usesSidebar { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
                 else if usesShell { ShellView().modifier(BuiltTreeRoot()) }
                 else { RootTabs().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
-                #else
-                RootTabs()
                 #endif
             } else {
                 WelcomeView()
@@ -160,6 +172,9 @@ struct RootView: View {
             // Which inbox sources a plugin draws (placement inbox_item): known before an item is opened.
             await InboxItemSlots.shared.reload(for: hub)
         }
+        // The assistant's domain spaces, for the sidebar's Spaces section (#13500): read on every hello, cleared for
+        // another hub.
+        .task(id: "\(model.hub?.group ?? "")|\(model.hubHellos)") { await SpaceStore.shared.load(hub: model.hub?.group) }
         .extensionThemes()
         .extensionSystemPresentation()
         // A new style, Theme Color or persona rebuilds the whole tree (tokens are static); the open tab and chat are remembered.
@@ -177,9 +192,15 @@ struct RootView: View {
             }
             .id(model.look) // outlives RootView's rebuild for a new look, as Settings' sheet does
         }
-        .onChange(of: pagesShown) { _, shown in if !shown { newAgentShown = false } }
+        .onChange(of: pagesShown) { _, shown in
+            if !shown {
+                newAgentShown = false
+                foldNav.clearAll()
+            }
+        }
         // Which tree is shown: one built before, still alive a moment after a swap, leaves the window to it.
         .environment(\.shownTree, shownTree)
+        .environment(\.foldNavigation, foldNav)
         // While the app is away its pages keep the width class it had while it was the active one (#2836): the widths iOS
         // snapshots it in on its way to the background build nothing again.
         .transformEnvironment(\.horizontalSizeClass) { width in if let held = heldWidthClass { width = held } }
@@ -214,9 +235,7 @@ struct RootView: View {
         .screenProbe("tree", swaps)
         .confirmationDialogLabelProbe()
         // LookBlink drives UIWindowScene overrides, so it only exists on iOS and visionOS.
-        #if os(iOS) || os(visionOS)
         .task { await LookBlink.run() }
-        #endif
         #endif
         .tint(Theme.accent)
         .fontDesign(model.style.fontDesign)
@@ -233,7 +252,6 @@ struct RootView: View {
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
         .overlay(alignment: .top) { if overlayToasts { ToastOverlay().padding(.top, toastClearance) } }
-        #if os(iOS) || os(visionOS)
         // Settings › Appearance › Light & Dark on this scene's window (and any other open one) as it first shows.
         .onAppear {
             model.colorScheme.apply()
@@ -250,7 +268,6 @@ struct RootView: View {
         #endif
         // The Theme Color on the windows too, for what UIKit draws in the window's tint (Settings' row icons, `WindowTint`).
         .onChange(of: model.look, initial: true) { WindowTint.apply() }
-        #endif
         #if DEBUG || PERF_SIGNPOST
         .task { MainThreadWatchdog.shared.start() }
         #endif
@@ -258,7 +275,7 @@ struct RootView: View {
         .overlay(alignment: .bottomTrailing) { PerfCountProbe() }
         // UI tests see the small window (VNC in picture in picture, #1343), which is the system's.
         .overlay(alignment: .topLeading) {
-            if model.vncPiP != nil {
+            if model.liveScreen?.smallWindow != nil {
                 Color.clear.frame(width: Theme.Size.hairline, height: Theme.Size.hairline)
                     .accessibilityElement().accessibilityLabel("VNC 小窗开着").accessibilityIdentifier("vnc-pip-on") // i18n-ignore
             }
@@ -272,7 +289,8 @@ struct RootView: View {
         .htmlCardSample()
         .voiceOrbSample()
         .closeoutSample()
-        .healthTrendsSample()
+        .botmuxSample()
+        .modifier(ModuleDebugSamples())
         #endif
         .alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
             get: { model.pendingConfirmation != nil },
@@ -289,11 +307,9 @@ struct RootView: View {
         // Add Computer / Confirm Computer from anywhere (the readiness card's add_computer / confirm_computer, the Agents list).
         .addComputerPresentation()
         .loadsChannels() // the names under a message that came in from a channel (「来自 微信」)
-        #if os(iOS) || os(visionOS)
-        .onChange(of: LarkHomePreference.shared.shows) { _, enabled in
-            if !enabled, model.selectedTab == .feishu { model.selectedTab = .assistant }
+        .onChange(of: MessagesPreference.shared.shows) { _, enabled in
+            if !enabled, model.selectedTab == .messages { model.selectedTab = .assistant }
         }
-        #endif
     }
 }
 
@@ -321,9 +337,7 @@ struct RootView: View {
             AssistantRootTab()
             AgentsRootTab()
             #endif
-            #if os(iOS) || os(visionOS)
-            if LarkHomePreference.shared.shows { FeishuRootTab() }
-            #endif
+            if MessagesPreference.shared.shows { MessagesRootTab() }
             #if !os(iOS)
             InboxRootTab()
             SettingsRootTab()
@@ -407,7 +421,7 @@ struct RootView: View {
         case .assistant where unified:
             front = t
             show(.conversation)
-        case .feishu where unified:
+        case .messages where unified:
             show(.messages)
             front = .assistant
             setTab(.assistant, in: model)
@@ -423,6 +437,36 @@ struct RootView: View {
     }
 }
 
+/// Latches whether `PadRoutes` presents Settings as a `.fullScreenCover` or a `.sheet` while it is already open
+/// (#22225): folding or unfolding an iPhone Duo in Merged layout flips `horizontalSizeClass`, and swapping both
+/// presentation modifiers in the same update drops Settings or desyncs `model.shellSettings`.
+nonisolated struct PadSettingsPresentation: Equatable, Sendable {
+    enum Mode: Equatable, Sendable {
+        case sheet
+        case fullScreenCover
+    }
+
+    private(set) var latched: Mode?
+
+    static func preferred(isPhone: Bool, isRegularWidth: Bool) -> Mode {
+        isPhone && isRegularWidth ? .fullScreenCover : .sheet
+    }
+
+    /// Presentation mode to bind: keeps the latched mode while Settings is open, otherwise uses the current preference.
+    func activeMode(isPhone: Bool, isRegularWidth: Bool) -> Mode {
+        latched ?? Self.preferred(isPhone: isPhone, isRegularWidth: isRegularWidth)
+    }
+
+    /// Updates the latched mode whenever Settings opens or closes.
+    mutating func update(isPresented: Bool, isPhone: Bool, isRegularWidth: Bool) {
+        if isPresented {
+            if latched == nil { latched = Self.preferred(isPhone: isPhone, isRegularWidth: isRegularWidth) }
+        } else {
+            latched = nil
+        }
+    }
+}
+
 /// The iPad's routes (`PadRouter`) and its Settings, on the tabs: a sheet on the iPad; on a phone (iPhone Duo open) the
 /// whole window, one column across, as ChatGPT shows its account page there, not a sheet over half of it (#3701). At a
 /// phone's own width (the Sidebar layout's drawer, #6332) the sheet the shell shows it in.
@@ -430,18 +474,30 @@ private struct PadRoutes: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var width
     let router: PadRouter
+    @State private var presentation = PadSettingsPresentation()
     private let phone = UIDevice.current.userInterfaceIdiom == .phone
-    private var cover: Bool { phone && width == .regular }
+    private var cover: Bool { presentation.activeMode(isPhone: phone, isRegularWidth: width == .regular) == .fullScreenCover }
 
     func body(content: Content) -> some View {
         @Bindable var model = model
         content
             .environment(\.padRouter, router)
-            .sheet(isPresented: cover ? .constant(false) : $model.shellSettings) { settings.presentationSizing(.page) }
-            .fullScreenCover(isPresented: cover ? $model.shellSettings : .constant(false)) {
+            .sheet(isPresented: cover ? .constant(false) : $model.shellSettings,
+                   onDismiss: {
+                       presentation.update(isPresented: false, isPhone: phone, isRegularWidth: width == .regular)
+                       model.consumePendingLinkSheet()
+                   }) { settings.presentationSizing(.page) }
+            .fullScreenCover(isPresented: cover ? $model.shellSettings : .constant(false),
+                             onDismiss: {
+                                 presentation.update(isPresented: false, isPhone: phone, isRegularWidth: width == .regular)
+                                 model.consumePendingLinkSheet()
+                             }) {
                 settings
                     .environment(\.horizontalSizeClass, .compact)
                     .accessibilityAction(.escape) { model.shellSettings = false } // VoiceOver's scrub, as on a sheet
+            }
+            .onChange(of: model.shellSettings, initial: true) { _, presented in
+                presentation.update(isPresented: presented, isPhone: phone, isRegularWidth: width == .regular)
             }
             .onAppear { router.attach(to: model) }
             // Not for Settings' cover, which takes the tabs off the window: a route asked meanwhile (Settings itself, from
@@ -465,7 +521,181 @@ extension EnvironmentValues {
 #endif
 
 /// One tree RootView builds: the shell or the tabs, built again by a fold or an unfold, and by a new look.
-@MainActor final class BuiltTree {}
+@MainActor final class BuiltTree {
+    /// Lazy so constructing `BuiltTree` as a `@State` initial value stays trivial (performance.md P3).
+    lazy var id = UUID()
+}
+
+/// Pure navigation carryover across `RootView` tree swaps (`ShellView` <-> `SidebarRoot`, or `ShellView` <-> `RootTabs`)
+/// when an iPhone Duo folds or unfolds (#22225).
+///
+/// Tracks the active open `ShellPage` (Place), any Assistant-pushed Agent chat (with its stack depth), and any
+/// Sidebar-selected Agent chat. Writes from a departing tree (`tree != shown`) are rejected so teardown during a swap
+/// never clears carryover state (#2836).
+nonisolated struct FoldNavigationCarryover: Equatable, Sendable {
+    struct PushedAgent: Equatable, Sendable {
+        var key: SessionKey
+        var manager: String?
+        var depth: Int
+    }
+
+    struct AssistantRestore: Equatable, Sendable {
+        var place: ShellPage?
+        var agent: PushedAgent?
+    }
+
+    private(set) var place: ShellPage?
+    private(set) var assistantAgent: PushedAgent?
+    private(set) var sidebarAgent: SessionKey?
+    private(set) var assistantOwner: UUID?
+    private(set) var sidebarOwner: UUID?
+
+    private static func isActive(tree: UUID, shown: UUID?) -> Bool {
+        shown == nil || shown == tree
+    }
+
+    /// Claims ownership for a newly mounted Assistant tree and returns carryover from a prior tree (if any).
+    mutating func consumeAssistantRestore(for tree: UUID, shown: UUID?) -> AssistantRestore? {
+        guard Self.isActive(tree: tree, shown: shown) else { return nil }
+        guard assistantOwner != tree else { return nil }
+        let previous = assistantOwner
+        assistantOwner = tree
+        guard previous != nil else { return nil }
+        guard place != nil || assistantAgent != nil else { return nil }
+        return AssistantRestore(place: place, agent: assistantAgent)
+    }
+
+    /// Claims assistant ownership without restoring stale Place/Agent state (e.g. when unfolding from Agents tab).
+    mutating func claimAssistantWithoutRestore(for tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown) else { return }
+        assistantOwner = tree
+        place = nil
+        assistantAgent = nil
+    }
+
+    /// Claims ownership for a newly mounted Shell/Agents tree and returns a Sidebar-selected Agent from a prior tree.
+    mutating func consumeSidebarAgent(for tree: UUID, shown: UUID?) -> SessionKey? {
+        guard Self.isActive(tree: tree, shown: shown) else { return nil }
+        guard sidebarOwner != tree else { return nil }
+        let previous = sidebarOwner
+        sidebarOwner = tree
+        guard previous != nil else { return nil }
+        return sidebarAgent
+    }
+
+    /// Peeks whether a prior tree left `.messages` as the active Place (for `ShellView` tab selection on fold).
+    func pendingMessagesPlace(for tree: UUID, shown: UUID?) -> Bool {
+        guard Self.isActive(tree: tree, shown: shown), assistantOwner != nil, assistantOwner != tree else { return false }
+        return place == .messages && assistantAgent == nil
+    }
+
+    /// Records the active Place (`nil` on Main Chat). Ignored from a departing or not-yet-claimed tree.
+    mutating func recordPlace(_ page: ShellPage?, tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown) else { return }
+        if assistantOwner == nil { assistantOwner = tree }
+        guard assistantOwner == tree else { return }
+        place = page
+        if page != nil { sidebarAgent = nil }
+    }
+
+    /// Records an Agent chat pushed onto Assistant's stack (e.g. from Main Chat, QuestionDock, To-dos, or Inbox).
+    mutating func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown) else { return }
+        if assistantOwner == nil { assistantOwner = tree }
+        guard assistantOwner == tree else { return }
+        assistantAgent = PushedAgent(key: key, manager: manager, depth: max(1, depth))
+        sidebarAgent = nil
+    }
+
+    /// Updates pushed-agent carryover when Assistant's path depth shrinks (clears once popped below push depth).
+    mutating func assistantPathDepthChanged(_ depth: Int, tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown), assistantOwner == tree else { return }
+        if let pushed = assistantAgent, depth < pushed.depth {
+            assistantAgent = nil
+        }
+    }
+
+    /// Clears Assistant Place and pushed-Agent carryover when the user returns to Main Chat.
+    mutating func clearAssistant(tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown), assistantOwner == tree else { return }
+        place = nil
+        assistantAgent = nil
+    }
+
+    /// Records an Agent chat selected as the root of `SidebarRoot` (where `selectedTab` stays `.assistant`).
+    mutating func recordSidebarAgent(_ key: SessionKey?, tree: UUID, shown: UUID?) {
+        guard Self.isActive(tree: tree, shown: shown) else { return }
+        if sidebarOwner == nil { sidebarOwner = tree }
+        guard sidebarOwner == tree else { return }
+        sidebarAgent = key
+        if key != nil {
+            place = nil
+            assistantAgent = nil
+            assistantOwner = tree
+        }
+    }
+
+    /// Clears all carryover (hub/assistant switch, unpair, or explicit override).
+    mutating func clearAll() {
+        place = nil
+        assistantAgent = nil
+        sidebarAgent = nil
+    }
+}
+
+/// Unobserved per-window holder for `FoldNavigationCarryover` kept on `RootView` above swapped trees (P3, P5).
+@MainActor final class FoldNavigationState {
+    lazy var carryover = FoldNavigationCarryover()
+
+    func consumeAssistantRestore(tree: BuiltTree?, shown: ShownTree?) -> FoldNavigationCarryover.AssistantRestore? {
+        guard let tree else { return nil }
+        return carryover.consumeAssistantRestore(for: tree.id, shown: shown?.tree?.id)
+    }
+
+    func claimAssistantWithoutRestore(tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.claimAssistantWithoutRestore(for: tree.id, shown: shown?.tree?.id)
+    }
+
+    func consumeSidebarAgent(tree: BuiltTree?, shown: ShownTree?) -> SessionKey? {
+        guard let tree else { return nil }
+        return carryover.consumeSidebarAgent(for: tree.id, shown: shown?.tree?.id)
+    }
+
+    func pendingMessagesPlace(tree: BuiltTree?, shown: ShownTree?) -> Bool {
+        guard let tree else { return false }
+        return carryover.pendingMessagesPlace(for: tree.id, shown: shown?.tree?.id)
+    }
+
+    func recordPlace(_ page: ShellPage?, tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.recordPlace(page, tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.recordAssistantAgent(key: key, manager: manager, depth: depth, tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func assistantPathDepthChanged(_ depth: Int, tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.assistantPathDepthChanged(depth, tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func clearAssistant(tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.clearAssistant(tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func recordSidebarAgent(_ key: SessionKey?, tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.recordSidebarAgent(key, tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func clearAll() {
+        carryover.clearAll()
+    }
+}
 
 /// The tree a window shows now (RootView's; nil: none yet). The trees built before it live on a moment after a fold or an
 /// unfold swapped the shell and the tabs (seconds, on an iPad), or a new look built them again: they leave what is asked
@@ -493,6 +723,8 @@ extension EnvironmentValues {
     /// RootView's `ShownTree`, and the tree a page is in: whether it is the one shown.
     @Entry var shownTree: ShownTree? = nil
     @Entry var builtTree: BuiltTree? = nil
+    /// Navigation carryover across `ShellView` <-> `SidebarRoot` fold/unfold swaps (#22225).
+    @Entry var foldNavigation: FoldNavigationState? = nil
     /// The Agents page's New Session sheet, presented by RootView on iOS (it outlives the tree a fold or an unfold builds
     /// again, #2836); nil, the page presents its own.
     @Entry var newAgentShown: Binding<Bool>? = nil
@@ -540,7 +772,7 @@ private struct TabPage<Page: View>: View, Equatable {
             }
             .equatable()
         }
-        .badge(model.badges.assistant)
+        .badge(model.badges.assistant ?? 0)
     }
 }
 
@@ -569,7 +801,7 @@ private struct TabPage<Page: View>: View, Equatable {
             }
             .equatable()
         }
-        .badge(model.badges.agents)
+        .badge(model.badges.agents ?? 0)
     }
 }
 
@@ -630,20 +862,17 @@ nonisolated struct ConnectionShown: Encodable, Equatable {
 }
 #endif
 
-#if os(iOS) || os(visionOS)
-@MainActor private struct FeishuRootTab: TabContent {
+@MainActor private struct MessagesRootTab: TabContent {
     var body: some TabContent<AppTab> {
-        Tab(String(localized: "Messages [Quote Views 4da199]"), systemImage: Theme.Icon.feishuChats, value: AppTab.feishu) {
+        Tab(String(localized: "Messages [Quote Views 4da199]"), systemImage: Theme.Icon.messages, value: AppTab.messages) {
             TabPage {
-                // No Assistant | Agents switch drawn on the pages: the system's tab bar switches the tabs, on the iPad and
-                // on the open iPhone Duo alike.
-                LarkConversationsView().modifier(TabActivityScope(tab: .feishu))
+                // First-class Messages surface alongside Persona and Agents (the system's tab bar switches tabs on iPad / open iPhone Duo).
+                MessagesView().modifier(TabActivityScope(tab: .messages))
             }
             .equatable()
         }
     }
 }
-#endif
 
 #if DEBUG
 /// `probe.tree`: how many times `-swapTreeAt` flipped the width class (`count`), and how many times the tree went between

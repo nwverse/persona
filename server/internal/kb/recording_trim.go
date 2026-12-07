@@ -2,7 +2,7 @@ package kb
 
 import (
 	"encoding/json"
-	"errors"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"os"
 	"slices"
 	"time"
@@ -28,7 +28,7 @@ var trimKept = []string{"meta.json", "minutes.json", "minutes.md", meetingFile, 
 	recapMarkdown}
 
 // ErrTranscriptExpired: the recording was trimmed; there is no transcript left to make minutes of.
-var ErrTranscriptExpired = errors.New("the transcript expired; only the minutes are kept")
+var ErrTranscriptExpired = recordingwire.ErrTranscriptExpired
 
 // hasMinutes: recording id has minutes that can be read.
 func (s *Store) hasMinutes(id string) bool {
@@ -44,11 +44,11 @@ func (s *Store) trimRecording(r *Recording, now time.Time) (changed, photos bool
 	if s.readOnly {
 		return false, false, ErrReadOnly
 	}
-	defer s.audioFileClosed(r.ID) // once recFilesMu is let go (audioRec.mu comes before it)
+	defer s.recordingAudio().AudioClosed(recordingwire.ID(r.ID)) // once recFilesMu is let go (audioRec.mu comes before it)
 	zone := s.Zone()
 	s.recFilesMu.Lock()
 	defer s.recFilesMu.Unlock()
-	if err := s.recoverRecordingLocked(r.ID); err != nil {
+	if err := s.recoverRecordingLocked(string(r.ID)); err != nil {
 		return false, false, err
 	}
 	if !r.Trimmed() {
@@ -59,13 +59,13 @@ func (s *Store) trimRecording(r *Recording, now time.Time) (changed, photos bool
 	}
 	// The photos the minutes cite stay; before the sweep, which leaves attachments/ to this. The audio goes with
 	// them: writes from now on are refused.
-	s.audioDroppedLocked(r.ID, ErrTranscriptExpired)
+	s.recordingAudio().AudioDropped(recordingwire.ID(r.ID), ErrTranscriptExpired)
 	kept, photos, err := s.trimPhotosLocked(r, zone)
 	changed = changed || kept
 	if err != nil {
 		return changed, photos, err
 	}
-	dir := s.path(KindRecording, r.ID)
+	dir := s.path(KindRecording, string(r.ID))
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return changed, photos, err
@@ -74,7 +74,7 @@ func (s *Store) trimRecording(r *Recording, now time.Time) (changed, photos bool
 		if slices.Contains(trimKept, f.Name()) {
 			continue
 		}
-		if err := os.RemoveAll(s.path(KindRecording, r.ID, f.Name())); err != nil {
+		if err := os.RemoveAll(s.path(KindRecording, string(r.ID), f.Name())); err != nil {
 			return changed, photos, err
 		}
 		changed = true
@@ -90,7 +90,7 @@ func (s *Store) trimRecording(r *Recording, now time.Time) (changed, photos bool
 func (s *Store) putTrimmedMeta(r *Recording, now time.Time) error {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	path := s.entityPath(KindRecording, r.ID)
+	path := s.entityPath(KindRecording, string(r.ID))
 	current := map[string]json.RawMessage{}
 	if exists, err := readJSON(path, &current); err != nil {
 		return err
@@ -100,8 +100,8 @@ func (s *Store) putTrimmedMeta(r *Recording, now time.Time) error {
 	at := now.UTC().Truncate(time.Second)
 	r.TrimmedAt = &at
 	r.Attendance, r.AttendingSession = "", nil
-	r.planMinutes()
-	r.planRecap()
+	planMinutes(r)
+	planRecap(r)
 	raw, err := json.MarshalIndent(protectedEntity(r, &r.Tagging, current, false), "", "  ")
 	if err != nil {
 		return err

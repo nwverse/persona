@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -122,6 +123,7 @@ func (s *linkSet) closeAll(why string) {
 
 // acceptLink serves a Persona Link the hub relayed: its hello, then its messages until it goes away.
 func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
+	defer conn.CloseNow()
 	m := d.cfgMachine(a.MachineID)
 	if m == nil || m.cfg.Kind != kindLink {
 		_ = conn.Close(link.CloseRefused, fmt.Sprintf("hub.json has no machine %q of kind link", a.MachineID))
@@ -186,6 +188,7 @@ func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
 
 // acceptLinkStream takes a stream Persona Link opened on the manager's asking.
 func (d *Devices) acceptLinkStream(conn *websocket.Conn, a devicewire.Accept) {
+	defer conn.CloseNow()
 	m := d.cfgMachine(a.MachineID)
 	var l *mgrLink
 	if m != nil {
@@ -310,8 +313,7 @@ func (d *Devices) linkRename(l *mgrLink, msg link.Message) {
 	reply := link.Message{Type: "renamed", ID: textfmt.Clip(msg.ID, 64)}
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Second)
 	defer cancel()
-	var out devicewire.RenameReply
-	err := d.opts.Hub.Call(ctx, devicewire.MethodRename, devicewire.Rename{MachineID: l.m.cfg.ID, Name: msg.MachineName}, &out)
+	out, err := buswire.Call(ctx, d.opts.Hub, devicewire.RenameMethod, devicewire.Rename{MachineID: l.m.cfg.ID, Name: msg.MachineName})
 	var re *rpc.Error
 	switch {
 	case errors.As(err, &re):

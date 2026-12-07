@@ -1,4 +1,43 @@
-# Bounded Agents list verification
+# Browser end-to-end checks
+
+Two kinds of check live here:
+
+- **`ui/*.spec.ts`, the Playwright suite**, is the one to keep running: `cd web && npm run build && npm run test:e2e`, or
+  `scripts/ci/web-ui-e2e.sh`. A browser check that should keep guarding after its change merges is written there, on its
+  shared runner and fixtures (`ui/fixtures/`).
+- **The other scripts (`*.mjs`, `*.py`) are acceptance evidence for the change that added them**: its author runs one
+  before merging and shows the result (checks, screenshots) in the PR. Nothing runs them afterwards. Each takes its own
+  arguments (its usage line, or its section below), and many need a mock-hub switch. One that no longer passes on `main` is
+  left as it is unless someone needs it again; then it is repaired, or rewritten as a spec.
+
+The sections below are the scripts' own notes.
+
+## Before and after, in one command (#23922)
+
+A reviewer asks what a change looks like, not only that it passes. `capture/` builds both sides of a change and shoots
+the same moments on each:
+
+```sh
+MOCK_NOTIFICATIONS=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/<script>.mjs <out directory>
+```
+
+It builds each worktree's web (`--skip-build` as a fifth argument reuses the last builds), starts the mock hub and a
+preview of each build on free ports it owns, runs the script against each side, and prints both builds' first-screen
+weight next to the shots. The script is called as `node <script> <origin> <out directory> before|after`, so one script
+draws both sides and the names say which is which. `MOCK_*` and `PERSONA_*` switches pass through to the mock hub.
+
+`capture/browser.mjs` is what a script imports: `shoot()` takes one screenshot in its own browser with three tries,
+`open()` gives a page already signed in to the mock hub in a theme and a language, `crop()` cuts to one element, and
+`outDir()` makes the directory. Two habits of a Mac with no display session live in there, so nobody rediscovers them:
+a context over about 1200×1000 device pixels takes the browser down (shots are at `deviceScaleFactor: 1`), and the
+second context of a run dies, which is why each shot gets its own browser. `PERSONA_SHOTS_CHROMIUM` overrides the
+executable; without it Playwright's own is used, and when that build is not downloaded (playwright-core moved on
+without `npx playwright install`) the newest Chromium in the same cache is, with a line saying which.
+
+Builds go under `TMPDIR` (`PERSONA_SHOTS_WORK` moves them) and the shots where you say. Neither belongs in the
+repository: review evidence goes in the pull request (`CLAUDE.md`, "Screenshots go in the PR, never in the repository").
+
+`inbox-history-keys.mjs` is the first script written this way, and its section below says what it shows.
 
 ## Paseo workspace pins
 
@@ -11,6 +50,32 @@ answered by synthetic data. Checks a pinned empty workspace ahead of its main si
 refreshes an unpin, and verifies that selection, disclosure and Persona's separate session pin survive. Covers desktop
 and phone widths, light and dark, and standard and large text. No preference or Agent writes are allowed. Screenshots
 and `results.json` are written outside the repository; a 180-second watchdog bounds the run.
+
+## Orca worktree pins (#19323)
+
+```sh
+node web/e2e/orca-worktree-pins.mjs <loopback-web-origin> <artifact-directory> [Chromium-executable]
+```
+
+The same harness for worktrees pinned in Orca: two pinned Orca worktrees (one of them empty) come first in the server's
+`pin_order` with the pin mark, ahead of the main checkout, while an empty unpinned worktree stays hidden; an unpin is
+refreshed and restores the ordinary order. Desktop and phone widths, light and dark. Without an executable it uses
+Playwright's own Chromium. No preference or Agent writes are allowed; a 180-second watchdog bounds the run.
+
+## Typing into an Orca terminal read by screen (#19343)
+
+```sh
+node web/e2e/orca-terminal-typing.mjs <loopback-web-origin> <artifact-directory> [Chromium-executable]
+```
+
+The real terminal panel on `/terminal/<machine>/<session>` with every hub request and the socket answered in the
+browser by a synthetic hub that cannot stream the terminal. At 390 wide (touch) it checks that the panel asks for the
+fit, shows Control (type) with the phone's grid, reads the screen at that size and types through `POST …/keys` (the
+keyboard and the key bar), that Watch subscribes without control and types nothing, that a terminal taken back at the
+computer says so and is fitted again only by Take control (with `takeover`), and that leaving the panel unsubscribes.
+At 1440 wide it checks that the fit is never asked for and typing goes through `/keys` at the computer's size. Light
+and dark; no page errors, no overflow, button text on one line. Screenshots and `results.json` go to the artifact
+directory; a 180-second watchdog bounds the run.
 
 ## Direct completion of a decision task
 
@@ -97,7 +162,18 @@ reload and a second browser draw the same, and Reset puts Overview back. Light a
 was, the edit state and 进行中的任务 moved first, at 1440 × 1300 and 390 × 1600, and `results-sections.json`, go to the
 artifact directory; a 300-second watchdog ends the run.
 
-## Sidebar groups (#9071)
+## Sidebar More (#18009)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_EXTENSION_COLUMNS=1 PORT=<port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<port> npx vite --port <web port> --strictPort &)
+node web/e2e/sidebar-more.mjs <loopback-web-origin> <artifact-directory> [Chromium executable]
+```
+
+Against an exclusively owned mock-backed web server, in Simplified Chinese. More appears while it holds a page and hides
+when empty. A stored `more: false` choice from an older client is ignored, the page stays under More and opens from there,
+and a direct link still opens. Settings has no Show More switch. Light and dark screenshots of the wide sidebar, phone
+drawer and setting, plus large text, and `results.json`, go to the artifact directory; a 180-second watchdog ends the run.
 
 ```sh
 MOCK_EXTENSIONS=1 MOCK_EXTENSION_COLUMNS=1 MOCK_SIDEBAR_GROUPS=1 PORT=<port> python3 scripts/mock/mock_hub.py &
@@ -131,6 +207,24 @@ mouse and 390 × 844 on a touch screen (the drawer, where Pages is a grid), fold
 tall and its title centred as far down it, that folded the title-to-title gaps are equal, and that unfolded each title
 stands as far below the group before it, all within 0.5 px (iOS: `SidebarHeadingGapsUITests`, #10561). Only the
 mock's own requests leave the browser. Screenshots and `results.json` go to the artifact directory; a four-minute
+watchdog ends the run, and the last line is the verdict.
+
+## Unread Persona chats in the sidebar (#13425)
+
+```sh
+MOCK_LEADERS=1 MOCK_RECENT=1 PORT=<port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<port> npx vite --host 127.0.0.1 --port <web port> --strictPort &)
+node web/e2e/sidebar-unread-chats.mjs <loopback-web-origin> <loopback-mock-origin> <artifact-directory> [Chromium executable]
+```
+
+Against an exclusively owned mock-backed web server, in English, at 1440 × 1000 and 390 × 844 (the phone's drawer),
+standard and Large text, light and dark. The mock's `GET /mock/incoming` puts a reply nobody has opened in two pinned leads (one with Agents
+at work under it, whose arc its own Unread replaces) and two Recent chats, pushed as the hub pushes it; each row is
+measured before and after: its height and where its mark's slot, title and time sit stay, the slot draws the unread
+mark in place of the chat icon and the title takes the unread weight. Folded, Recent's heading counts its two and the
+Persona chats heading all four ("Folded chats: N unread"); open, neither does. Opening a chat clears its mark at once
+(the time from the click is recorded) and it stays clear after the hub has it; closed, a later reply brings it back.
+Screenshots of the sidebar read, unread and folded, and `results.json`, go to the artifact directory; a four-minute
 watchdog ends the run, and the last line is the verdict.
 
 ## Start page (#9071)
@@ -229,6 +323,23 @@ graph as a 200-px still preview whose only press is opening Full screen. It wait
 never for a fixed time. Only the mock's own requests leave the browser. Screenshots and `results.json` go to the artifact
 directory; a 180-second watchdog ends the run, and the last line is the verdict.
 
+## An extension's home scene: UI version 11's scene (#12641)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_EXTENSION_SCENE=1 PORT=<port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<port> npx vite --port <web port> --strictPort &)
+node web/e2e/extension-scene.mjs <loopback-web-origin> <artifact-directory> [Chromium executable]
+```
+
+Against an exclusively owned mock-backed web server, in English, light and dark at 1440 × 900. It checks a nonempty Canvas,
+`alt` / floor labels / pins reading order, opaque pin contrast of at least 4.5:1, the default camera, keyboard orbit, zoom buttons,
+Reset, drag, wheel and real Chromium two-finger touch events. A pin opens its device page and Back keeps the touched camera through
+a state redraw. Full screen keeps every pin inside the canvas and hit-testable, closes with Escape and returns focus. The Overview
+card checks its 200 px still preview, absence of nested controls and interactive Full screen. Large text and Reduce Motion add
+light/dark page, compact and full-screen captures, pin hit-testing and immediate camera input without a scene animation. Only the
+loopback origin is allowed; expected mock 404 resources are excluded from console errors, while page errors and other console errors fail the run. Screenshots
+go to the artifact directory, never the repository. A 180-second watchdog ends the run and the last line is the verdict.
+
 ## User-input navigation acceptance
 
 With web dependencies and Chrome already available, point the runner at an **already-running, exclusively owned loopback web server** backed by `scripts/mock/mock_hub.py`. Start the mock on an unused loopback port and configure the web server's `PERSONA_HUB_URL` for that mock; a Vite server proxying a real hub is not acceptable. The runner does not install dependencies, start services, create conversations, or stop the caller's services.
@@ -239,7 +350,12 @@ node web/e2e/user-navigation.mjs <loopback-web-origin> <artifact-directory>
 
 The URL is an origin without a route or token. The runner uses `playwright-core` with the installed `chrome` channel, checks the mock's HTTP health and WebSocket hello, and opens the actual app's conversation page. Browser routes supply entirely invented inputs and answers, including instructions without question marks. All browser HTTP writes and WebSocket client commands are intercepted rather than forwarded to the hub; unrelated mock messages are suppressed, external requests are blocked, and no existing browser profile or account is used. It does not exercise model delivery or claim production-hub acceptance.
 
-Checks run in light and dark at 1600 × 900 and a mouse-driven narrow desktop width of 1024 × 820. They verify the bell-shaped mark profile, 16px card radius, roomy padding, bold single-line input and two-line excerpt, card/rail hover transfer and immediate removal when both are left (measured from the actual mouse-out event to DOM removal, independently of the rail's idle timer). They also cover body-scroll reveal, right-edge geometry, a single current-input `aria-current`, input-plus-short-answer hover previews, clicking, dragging between horizontal marks and releasing to jump, Arrow/Home/End and Enter through the focusable navigation region, accessible input labels and selected-input descriptions, Escape cancellation without interrupting the session, fade to zero after roughly two seconds of inactivity, and pointer/Tab recovery through the retained edge trigger. A separate 240-input conversation traverses **every** mark by keyboard and jumps to the first, middle and last inputs; wheel navigation also verifies that a bounded window can move both forward and back to the earliest input. Windowing may bound the rendered marks but must not discard earlier inputs. Every screenshot is checked for page/console errors and Vite overlays, and all runs reject failed reads and external traffic.
+Checks run in light and dark at 1440 × 900 and 390 × 844. Wide cases verify the visible resting rail in the right
+gutter clear of the scrollbar, leftward bell-shaped expansion, a card opening leftward over the transcript, a bold single-line query and up to three lines of reply, a continuous hover
+bridge, and immediate preview dismissal after mouse-out. They verify body-scroll ownership, click and drag landing,
+keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px this short fixture has symmetric padding and a separate scrollbar. The 240-input conversation
+reaches every input by keyboard, jumps to three positions and checks native wheel scrolling and viewport-bounded
+rendering with 7–8 px rows.
 
 Artifacts include `results.json` (per-check verdicts, timings, geometry, reached-mark count, intercepted request metadata and errors) and light/dark screenshots of scroll, hover, click, drag/release, keyboard, idle and edge-focus states, plus the long conversation's earliest/middle/latest inputs. The runner exits nonzero on failure or its four-minute timeout and prints a final one-line verdict. The caller must run it against the completed implementation, actually inspect the images, and upload the evidence; writing or syntax-checking this script is not browser acceptance.
 
@@ -251,17 +367,27 @@ node web/e2e/chat-scrollbar.mjs <loopback-web-origin> <artifact-directory>
 
 Use the same exclusively owned mock-backed server as the navigation runner, preferably `vite preview` after a production build. All app HTTP/WebSocket traffic is answered by invented data; no writes reach the mock or a real hub. The runner checks 1600, 640 and 390 px pointer layouts, touch-only 390 px, the largest app text size, light/dark, reduced motion, forced colors and an unsupported-scrollbar-color fallback. It measures independent edge/rail hit areas and content clearance, scroll/idle colors and unchanged geometry, and drags the **native** thumb to verify real scroll movement. The 180-second deadline prints a final success/failure/timeout verdict. Screenshots and `results.json` stay outside git.
 
-Presentation contract: `NAV_RAIL_METRICS.edgeGap` moves the existing 36 px navigation hit strip 16 px inward from the native scrollbar gutter; mark width calculations and all navigation gestures remain unchanged. Only missing right-side content padding is added on narrow layouts, so an already roomy centered column stays centered. `useChatScrollbar` changes native thumb color without cancelling input, changing scrollbar width between states, replacing the thumb or rerendering chat content. It reveals while scrolling, retains visibility over the scrollbar's edge or during a drag, and fades after 1 second of inactivity through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). The track stays transparent. Unsupported browsers and forced-color mode keep native presentation. This scoped fix reuses native browser scroll controls rather than introducing a second scroll widget, preserving platform keyboard, touch and drag behavior.
+The navigation hit strip is 16 px inside the native scrollbar at the right edge of the chat pane when the natural
+gutter fits; a point on the scrollbar never reaches the rail. The transcript uses symmetric padding in both wide and narrow cases.
+`useChatScrollbar` changes native thumb color without cancelling input, changing scrollbar width between states, replacing the thumb or rerendering chat content. It reveals while scrolling or while the mouse actually moves along the strip, stays pinned only while the native thumb is being dragged, and fades 1 second after the last scroll, edge movement or drag release even when the pointer rests motionless on the edge; touch and pen visibility follows scroll events alone, so a fling collapses on its last real scroll and a touch press on the edge never starts a drag. The fade runs through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). The track stays transparent. Forced colors and unsupported browsers use native presentation.
 
 **Headless Chrome pitfall**: Playwright adds `--hide-scrollbars` by default. This runner removes that argument; otherwise screenshots can show no native thumb and a zero-width gutter even though CSS reports a visible color. Always inspect the actual scrolling/idle images as well as computed styles.
 
-## Progressive user-input history (#4836)
+## On-demand user-input history (#15813)
 
 ```sh
-node web/e2e/user-history-navigation.mjs <loopback-web-origin> <artifact-directory> [input-count] [main|session] [initial-body-count] [standard|large]
+node web/e2e/user-history-navigation.mjs <loopback-web-origin> <artifact-directory> [input-count] [main|session] [initial-body-count] [standard|large] [legacy|slow|cancel]
 ```
 
-The production-built app uses only synthetic intercepted HTTP/WebSocket responses, not a live hub. The default fixture has 678 genuine inputs, with automated supervision and compaction records between them, and only two input bodies in its first page. In wide/narrow light/dark runs it verifies 50 initial marks with full-history ordinals, no body reads on metadata loading or hover, unloaded-target landing through backward pages, and more marks after upward scrolling. Pass `36` for the same short-history check: all 36 marks are present. Pass `120 main 120` to restore a complete larger first page: it still starts at 50 marks, and reaching its earlier body content reveals the remainder without an unnecessary backward request. It saves inspected-state screenshots and `results.json`, and ends with a pass/fail/timeout verdict.
+Serve the production web build on an isolated loopback origin. The runner intercepts data requests and the
+WebSocket with an invented conversation, so this scenario needs only a web server. The default starts with two
+input bodies and a 120-input compact index. Light and dark runs at 1440 × 900 and 390 × 844 check the pixel-sized
+native wheel step, lazy excerpt batches, the visible loading label, a direct context jump and return to the live
+tail after a WebSocket reply. It saves all three states per run and writes the observed requests to `results.json`.
+Pass `120 main 2 large` for the largest app text size.
+
+`36 main 2 standard legacy` exercises a positions-only Hub. `75 main 12 standard slow` checks legacy read failure
+and retry. `75 main 12 standard cancel` checks interrupted backward jumps. Runtime artifacts stay outside Git.
 
 ## The sidebar's Agents groupings on a paging hub (#6662)
 
@@ -273,7 +399,7 @@ node web/e2e/agents-paged-groupings.mjs <loopback-web-origin> <artifact-director
 
 Run against an exclusively owned mock-backed web server. It checks the one grouping bar (待办 / 机器 / 仓库 / 项目 / 状态) over the paged and the complete list, By to-do paged as a section per open to-do (open) and 没挂待办的 (folded) against the mock's `todo` counts, By machine and By state paged, and By repository and a pin taking the complete list; it saves light and dark screenshots. `MOCK_MANAGERS=1` keeps one assistant, since with several the sidebar reads the complete list. The runner clears the mock's default pins for the run (they also keep the complete list), sets one for the pinned case, and puts them back. `--before` takes the same screenshots of a build from before #6662 with no checks. (It replaces `agents-browse-by.mjs`, whose sidebar view by catalog project the sidebar no longer offers; `PagedSessionList.groups.test.tsx` still covers that view.)
 
-It reads the mock's own catalog and holds the page to it, in English at 1280 x 900 (light and dark), a 240 px sidebar and a 390 px touch phone: Browse by Computer draws one section per computer, the busiest first, the first three open on their newest six sessions and the counts adding up to the list's total; Project lists the catalog's projects in its order, the repository on two computers as one section with its remote and both directories and the sessions of both; the value pill's menu is as wide as its pill and names each computer under the project; a picked project is the one flat list of its sessions; Space names each computer's spaces, tells two of one name apart and ends with the sessions in no space; the chosen Browse by survives a reload; Recently updated is the flat list. With `--hub` it also drives 20 s of the mock's churn while the list is drawn by project and prints the mock's read counters by kind, failing when the groups were read more than once per 1.5 s or a complete list was read. Screenshots of each step go to the artifact directory. A three-minute watchdog ends the run with a timeout verdict. Browser and mock checks only: no real hub, node or Git repository is involved.
+It reads the mock's own catalog and holds the page to it, in English at 1280 x 900 (light and dark), a 240 px sidebar and a 390 px touch phone: Browse by Computer draws one section per computer in the hub's order, the first three open on their first six sessions in stable computer → workspace → tab → pane order and the counts adding up to the list's total; Project lists the catalog's projects in fixed name order, the repository on two computers as one section with its remote and both directories and the sessions of both; the value pill's menu is as wide as its pill and names each computer under the project; a picked project is the one flat list of its sessions; Space names each computer's spaces, tells two of one name apart and ends with the sessions in no space; the chosen Browse by survives a reload; Recently updated is the flat list. With `--hub` it also drives 20 s of the mock's churn while the list is drawn by project and prints the mock's read counters by kind, failing when the groups were read more than once per 1.5 s or a complete list was read. Screenshots of each step go to the artifact directory. A three-minute watchdog ends the run with a timeout verdict. Browser and mock checks only: no real hub, node or Git repository is involved.
 
 ## Machines and Overview at desktop widths (web audit items 3, 25, 30 and 76)
 
@@ -294,6 +420,20 @@ node web/e2e/machine-alerts.mjs http://127.0.0.1:<web port> <artifact-directory>
 ```
 
 Run against an exclusively owned mock-backed web server with the mock's alert fleet (made-up computers, one per alert: memory, disk, version, offline, launchers, healthy). Light and dark at 1280 and 390 px, it screenshots the cards with their alert chips, the memory sheet and its Stop idle Agents confirmation, the hand-off picker, the disk sheet with its cleanup confirmation, the version sheet, the offline and launcher sheets, and the Capabilities view; it checks that every chip is a labelled button, that the offline computer is first and the healthy one last, that the cache in use can't be picked, that the offline computer is not a hand-off target and an eligible one is ranked first, that the version sheet says how much older the node's build is, that no button's text wraps and nothing is wider than a sheet, and that the page logs no errors. Its last scene redeploys the mock's Studio Mac through the stepper to the node's new build (restart the mock to run it again). It prints one line per check and a verdict; it exits 1 on a failed check and 2 on its four-minute timeout.
+
+## Read-only to-do progress board (#12713)
+
+```sh
+PORT=<port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<port> npm run dev -- --host 127.0.0.1 --port <web port> --strictPort &)
+node web/e2e/todo-progress-board.mjs <loopback-web-origin> [--shots <artifact-directory>] [--executable <chromium>]
+```
+
+Runs against an exclusively owned mock-backed web server, replacing every to-do, session and project with synthetic data over REST and the socket; no real hub data is read. At desktop and phone widths, light and dark, and default and large text, it checks stored-project and No-project groups, responsibility, latest progress with its own timestamp, owner decisions, per-project counts, closed/shelved exclusion, the exact 72-hour boundary, positive-hour persistence and invalid input, read-only rows, detail navigation and browser Back. It records and rejects every non-GET request and permits no client socket command other than the ordinary read-only `client_hello`, including across a Board reload, then checks viewport fit and browser errors and optionally saves four screenshots. The browser clock is fixed; no fixed sleeps are used. A failing check exits non-zero, and a four-minute watchdog prints a timeout verdict.
+
+## Download deadlines from the To-dos calendar
+
+Run `node web/e2e/todo-calendar-export.mjs <loopback-web-origin>` with Chrome and the mock-backed Web app. The test supplies dated to-dos, opens a week at desktop and phone widths, disconnects the page and reads the downloaded files. It checks the filenames, visible dates, source revision times and removal of credential-bearing links.
 
 ## To-dos with a keyboard, narrow and wide (web audit items 2, 74, 75, 88)
 
@@ -557,3 +697,91 @@ the gateway's 用量 (none named) neutral, that the open page keeps `--ink`, tha
 and that every colored icon reads at 3:1 on the sidebar and on the hover fill, as the browser resolves them.
 `--monochrome-only` takes only the Monochrome part, to set its screenshots beside another build's. Screenshots and
 `results.json` go to the artifact directory; a five-minute watchdog ends the run, and the last line is the verdict.
+
+### Native fetch receiver and Settings
+
+After building the web bundle, run `node web/e2e/native-fetch-settings.mjs <artifact-directory>` with an output directory outside the checkout.
+The runner starts its own loopback HTTP hub fixture on an ephemeral port and opens the actual Managers settings page in installed Chrome, in light and dark mode. It uses a fresh browser context and synthetic credentials, blocks external requests, rejects HTTP writes, and leaves native browser fetch untouched. It checks that hub-provided manager data reaches the settings UI, that health and explicitly bound fetch succeed, and that the original member-call pattern really throws `Illegal invocation`. JSON results and screenshots stay outside the repository. This verifies browser transport and rendering against an isolated fixture, not a deployed hub or account.
+
+## Click a word to look it up (#10977)
+
+```sh
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<unused port> npx vite --port <web port> --strictPort --host 127.0.0.1 &)
+node web/e2e/text-lookup.mjs <loopback-web-origin> <artifact-directory> [--chromium <executable>]
+```
+
+Opens the real app with every hub request and the socket answered in the browser by invented data. In light and dark
+it clicks a word in an assistant reply, an Agent transcript and an Inbox item and waits for the word card with its
+meaning; it checks the saved-word underline is painted (Custom Highlight ranges, one style element, the text node
+not split); and with `available: false` and with no `text_lookup` feature it checks the same click adds no card, no
+style and no highlight. Fails on any page error. Writes `results.json` and screenshots; a 180-second watchdog ends
+the run with a timeout verdict.
+
+## macOS desktop Frosted Glass backdrop-filter suppression (#17761)
+
+```sh
+(cd web && npm run build && npx vite preview --host 127.0.0.1 --port <web port> --strictPort &)
+node web/e2e/desktop-glass-backdrop.mjs http://127.0.0.1:<web port> [--chromium <executable>] [--shots <artifact-directory>]
+```
+
+Opens the built web client in headless Chromium with every hub HTTP/WebSocket request answered by synthetic data. Verifies in both light and dark modes under `data-surface-style="liquid-glass"` + `data-desktop-glass="1"` (including split-panel `<aside>`, Palette, Modal, and ImageViewer) that every visible `[class*="backdrop-"]` node resolves `backdropFilter === "none"`, while Web-only Frosted Glass (`data-desktop-glass` unset) retains shell and utility blur and Default appearance remains unblurred.
+
+## Custom extension Web pages (#22675)
+
+Run the custom extension Web page flow against Vite or a production preview on loopback. The runner supplies a
+synthetic Hub, including the WebSocket revocation. It checks the risk card, sealed local resources, keyboard action,
+native confirmation, revocation while confirming, and fallback to a declarative page. Captures cover desktop and
+phone widths, light and dark, and standard and large text. Save the output outside the repository.
+
+```sh
+node web/e2e/extension-web-bundle.mjs http://127.0.0.1:5173 /tmp/persona-web-bundle chromium
+```
+
+## The Inbox History list under the keyboard (#23907)
+
+```sh
+MOCK_NOTIFICATIONS=1 MOCK_ANSWERED_VIA=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/inbox-history-keys.mjs <out directory>
+```
+
+Three moments on each side, from the first row with the hands on the keyboard: ↓ ↓ (the row that takes focus), Enter
+(the record's details), Esc (the details closed and the focus back on the row). Before the change the arrows move
+nothing and Esc leaves the panel open, which is what the pair of each shot shows.
+
+## The Terminal page and My terminals (#24421)
+
+```sh
+MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1 MOCK_HOME_TERMINAL=1 PORT=<hub port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<hub port> npx vite --port <web port> --strictPort &)
+node web/e2e/home-terminal.mjs http://127.0.0.1:<web port> --hub http://127.0.0.1:<hub port> --shots <out directory>
+```
+
+At 1280 × 800 and 390 × 844 (touch), light and dark, default and large text: the sidebar's Terminal row (the phone:
+Terminal in Agents +, with the Agents header's switch read in full) opens a shell in the home space with one
+`{home: true, reuse: true}` request, typing reaches it, **+** opens a second tab, the strip lists both, `/shell` after a
+reload opens the last one without asking again, the switcher says why the others cannot be picked, a computer without a
+terminal app and an offline one are said, never swapped; on the desktop also the shortcut, ⌘K (no row for a computer
+that cannot keep terminals) and the sidebar's My terminals group. At 844 × 390 (a phone on its side) the switcher, the
+strip and **+** are in the header. A failed **+** is said over its shell, goes with another tab, and its Retry asks for
+a new tab again; a failure where a closed terminal was is said there. With the mock restarted on
+`MOCK_HOME_TERMINAL=old` or `=node_old`, `--mode old` / `--mode node_old` check what an older hub or older nodes show.
+
+## Tabs and saved commands on the Terminal page (#24422)
+
+```sh
+MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1 MOCK_HOME_TERMINAL=seeded PORT=<hub port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<hub port> npx vite --port <web port> --strictPort &)
+node web/e2e/shell-tabs.mjs http://127.0.0.1:<web port> --hub http://127.0.0.1:<hub port> --shots <out directory> [--only <run prefix>]
+```
+
+At 1280 × 800 and 390 × 844 (touch), light and dark, default and large text (`--only 390-dark` picks runs by name).
+Saved commands: the header's ⚡ (the key bar's on the phone) lists a shell's defaults under words for any pointer (on the
+phone its rows and **Edit** 44 px tall), a pick fills the prompt and the mock's `GET /mock/terminal_input` shows no
+Return reached the terminal with it; the user's Return (Enter, the key bar's Return) then runs it. Rename: the open tab's menu (a right click; on the phone a tap on the open tab), the rename
+dialog, the strip says the new name at once and after a reload, one `tabs/rename` reached the hub; a name the hub
+refuses (from the header's ⋯) goes back with its words. Close: **+** opens a tab, another tab closes at once from its ⋯
+(on the phone a long press), the open one from the header's ⋯ moves the page to the next tab, a tab with `npm` in front
+asks first (Cancel keeps it), and closing the last leaves **This terminal was closed** without asking the hub for a
+shell. Then a 360 × 740 window with a mouse (`360-light-mouse`: no key bar, the header's ⚡): its list stays 12 px
+inside the window. Screenshots: `<run>-saved-commands`, `-command-filled`, `-tab-menu`, `-rename-dialog`, `-renamed`,
+`-rename-refused`, `-other-tab-menu`, `-close-confirm`, `-all-closed`, `360-light-mouse-saved-commands`; a failing run
+leaves `<run>-FAILED.png`.

@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -51,7 +53,7 @@ var (
 // conversation. One look, as before, without a transcript to watch (no file, a slash command or `!` line, which the
 // transcript never takes as a prompt) or a screen to look at (botmux, a read that failed); a window that ends with the
 // box showing anything else is logged and counts as sent, as before. It returns the screen it read last ("" when
-// none), for afterPrompt.
+// none), for afterPrompt. A finished pane is reported so afterPrompt can check for a transcript echo.
 func (n *Node) ensureSubmitted(ctx context.Context, pane, text string, typedAt time.Time, watch *promptWatch) (string, error) {
 	if !waitGrace(ctx, watch) {
 		return "", nil
@@ -63,9 +65,14 @@ func (n *Node) ensureSubmitted(ctx context.Context, pane, text string, typedAt t
 		s, err := n.readPaneANSI(ctx, pane, "visible", 60)
 		if errors.Is(err, herdr.ErrTruncated) {
 			// A pane herdr cannot send whole even without colors: its bottom rows, which hold the box (#6308).
-			if b, _, ok := n.bottomRead(ctx, pane); ok {
+			if b, _, readErr := n.bottomRead(ctx, pane); b != "" {
 				s, err = b, nil
+			} else if errors.Is(readErr, errTerminalFinished) {
+				err = readErr
 			}
+		}
+		if errors.Is(err, errTerminalFinished) {
+			return last, err
 		}
 		if err != nil {
 			if look == 1 {
@@ -91,7 +98,9 @@ func (n *Node) ensureSubmitted(ctx context.Context, pane, text string, typedAt t
 			if n.logger != nil {
 				n.logger.Printf("prompt still in the input box of %s %s after typing, pressing enter", pane, time.Since(typedAt).Round(100*time.Millisecond))
 			}
-			_ = n.sendKeys(ctx, pane, "enter")
+			if err := n.sendKeys(ctx, pane, "enter"); errors.Is(err, errTerminalFinished) {
+				return last, err
+			}
 			entered = true
 			end = later(end, time.Now().Add(submitGrace)) // the Enter gets its time too
 		case stuck && !time.Now().Before(end):
@@ -148,11 +157,20 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
-// localInput: a line Claude Code runs itself instead of sending it to the model (a slash command, a `!` shell line),
-// which the transcript never takes as a prompt.
+// claudeMessageText keeps a message from activating Claude Code's local shell
+// mode. A leading space preserves the model-facing words, as in tuiMessageText.
+func claudeMessageText(text string) string {
+	if strings.HasPrefix(text, "!") {
+		return " " + text
+	}
+	return text
+}
+
+// localInput: a line Claude Code runs itself instead of sending it to the model (a slash command, an unescaped `!`
+// shell line), which the transcript never takes as a prompt. claudeMessageText's leading space makes ! model input.
 func localInput(text string) bool {
 	t := strings.TrimLeft(text, " \t")
-	return strings.HasPrefix(t, "/") || strings.HasPrefix(t, "!")
+	return strings.HasPrefix(t, "/") || strings.HasPrefix(text, "!")
 }
 
 // stuckPromptMessage: the prompt stayed in Claude's input box, Enter pressed (ensureSubmitted).
@@ -171,11 +189,21 @@ const guideTries = 2
 
 // afterPrompt follows a prompt typed into Claude in pane at typedAt: ensureSubmitted, then the guide check above.
 // watch reads the transcript from where it ended before the typing (nil: nothing to watch). The result reports whether
-// the final watch, including a guide retry's, actually saw the prompt; ordinary pane sends retain their legacy nil-error
-// outcomes without it, while a route that requires proof of user input can insist on it (#5965).
+// the final watch, including a guide retry's, saw the prompt. A missing pane requires an echo, as do routes that
+// require proof of user input (#5965).
 func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt time.Time, watch *promptWatch) (bool, error) {
+	finished := func(err error) (bool, error) {
+		n.refreshFinishedHerdrPane(pane)
+		if watch.took() {
+			return true, nil
+		}
+		return false, uncertain(err)
+	}
 	for try := 1; ; try++ {
 		s, err := n.ensureSubmitted(ctx, pane, text, typedAt, watch)
+		if errors.Is(err, errTerminalFinished) {
+			return finished(err)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -189,6 +217,9 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 			n.logger.Printf("a guide opened in %s as a message was submitted, declining it: %s", pane, head)
 		}
 		if err := n.declineGuide(ctx, pane); err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				return finished(err)
+			}
 			return false, uncertain(fmt.Errorf(guideStuckMessage, clipDialog(head, 120)))
 		}
 		if watch.took() {
@@ -198,6 +229,9 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 			return false, uncertain(fmt.Errorf(guideLostMessage, clipDialog(head, 120)))
 		}
 		s, err = n.readPaneANSI(ctx, pane, "visible", 60)
+		if errors.Is(err, errTerminalFinished) {
+			return finished(err)
+		}
 		if err != nil {
 			return false, uncertain(fmt.Errorf(guideLostMessage, clipDialog(head, 120)))
 		}
@@ -207,11 +241,33 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 		if n.logger != nil {
 			n.logger.Printf("the message did not reach the transcript of %s, typing it again", id)
 		}
+		priorWatch := watch
 		watch = n.watchPrompt(id, text)
 		typedAt = time.Now()
-		if err := n.prompt(ctx, pane, text); err != nil {
+		if err := n.promptClaude(ctx, pane, text); err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				n.refreshFinishedHerdrPane(pane)
+			}
+			// Attempt 1 was already typed into the pane, so never return delivered=none on a retry failure. Only when
+			// the retry is proven to have typed nothing (deliveryRefusal) can a late transcript record on the original
+			// watch confirm delivery without hiding a possible duplicate paste from the retry.
 			if r := deliveryRefusal(err); r != nil {
-				return false, r
+				if priorWatch.took() {
+					return true, nil
+				}
+				dialog := clipDialog(head, 120)
+				retryCode := rpcCode(r)
+				data, _ := json.Marshal(map[string]any{
+					"delivered":  deliveredUnknown,
+					"reason":     "guide_retry_refused",
+					"dialog":     dialog,
+					"retry_code": retryCode,
+				})
+				return false, &rpc.Error{
+					Code:    "delivery_unknown",
+					Message: i18n.T(i18n.Default, "rpc-errors.guide_retry_refused", i18n.Args{"dialog": dialog, "retry_code": retryCode}),
+					Data:    data,
+				}
 			}
 			return false, uncertain(err)
 		}

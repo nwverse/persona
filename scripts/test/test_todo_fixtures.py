@@ -157,10 +157,11 @@ def paper(i):
 
 
 def open_schema(schema):
-    """schema with the enums it marks open ("a newer hub may send other values") left open."""
+    """schema with the enums a newer hub may send other values of left open: those it marks open ("a newer hub may send
+    other values") and the closed ones (x-enum "closed"), whose unknown values the clients decode as unknown."""
     out = json.loads(json.dumps(schema))
     for d in out["$defs"].values():
-        if "enum" in d and "a newer hub may send other values" in d.get("description", ""):
+        if "enum" in d and ("a newer hub may send other values" in d.get("description", "") or d.get("x-enum") == "closed"):
             del d["enum"]
     return out
 
@@ -452,7 +453,8 @@ class TodoDetail(unittest.TestCase):
                 self.assertEqual(loose.errors(summary, view, SCHEMA.name), [])
                 newer = strict.errors(summary, view, SCHEMA.name)
                 self.assertEqual(bool(newer), c["name"] in NEWER_HUB, newer or "a value this version does not know")
-                self.assertEqual(wire.walk(self.schema, summary, view, "$", set()), [], "fields the schema lacks")
+                self.assertEqual(wire.walk(strict, SCHEMA.name, summary, view, "$", {SCHEMA.name: set()}),
+                                 [], "fields the schema lacks")
                 if "line" in view:
                     self.assertIn(view["line"]["key"], keys)
                 own = {run_ref(a) for a in todo["agents"]}

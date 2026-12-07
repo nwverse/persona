@@ -122,8 +122,16 @@ func TestNetRates(t *testing.T) {
 	if rx == nil || *rx != 2000 || *tx != 100 {
 		t.Fatalf("rates %v %v", rx, tx)
 	}
+	if rx, tx := netRates(prev, netCounters{rx: 1000, tx: 500, at: t0.Add(10 * time.Second)}); rx == nil || *rx != 0 || tx == nil || *tx != 0 {
+		t.Fatalf("measured zero rates %v %v", rx, tx)
+	}
 	if rx, _ := netRates(netCounters{}, prev); rx != nil {
 		t.Fatal("first reading has a rate")
+	}
+	for _, at := range []time.Time{t0, t0.Add(-time.Second)} {
+		if rx, tx := netRates(prev, netCounters{rx: 21000, tx: 1500, at: at}); rx != nil || tx != nil {
+			t.Fatalf("non-positive time delta at %s produced rates %v %v", at, rx, tx)
+		}
 	}
 	// An interface went away: the sum dropped. No negative or wrapped spike.
 	if rx, _ := netRates(prev, netCounters{rx: 10, tx: 600, at: t0.Add(10 * time.Second)}); rx != nil {
@@ -406,6 +414,63 @@ func TestParsePowerSupplies(t *testing.T) {
 	})
 	if pct == nil || *pct != 100 || chg == nil || *chg {
 		t.Fatalf("charge fallback = (%v, %v)", pct, chg)
+	}
+}
+
+// Regression for #20464: the energy and charge fallbacks must be evaluated
+// sequentially whenever no valid capacity was derived. The old if/else-if
+// chain entered the energy branch as soon as EnergyNow parsed, so an
+// incomplete/invalid EnergyFull silently swallowed a valid charge reading.
+func TestParsePowerSuppliesFallbackChain(t *testing.T) {
+	// Energy numerator reads zero but energy_full is zero/absent: the energy
+	// ratio is unusable, so the valid charge_now/charge_full pair must win.
+	for _, energyFull := range []string{"0", ""} {
+		pct, chg := parsePowerSupplies([]powerSupply{
+			{Type: "Battery", Present: "1", EnergyNow: "0", EnergyFull: energyFull,
+				ChargeNow: "4000", ChargeFull: "4000", Status: "Full"},
+		})
+		if pct == nil || *pct != 100 || chg == nil || *chg {
+			t.Fatalf("energy_full=%q should fall through to charge fallback: (%v, %v)", energyFull, pct, chg)
+		}
+	}
+
+	// A parseable but non-finite energy ratio must be rejected (ParseFloat
+	// accepts "Inf") and must not produce a garbage percentage; the valid
+	// charge pair behind it is still used.
+	for _, bad := range []string{"Inf", "+Inf", "-Inf", "NaN"} {
+		pct, _ := parsePowerSupplies([]powerSupply{
+			{Type: "Battery", Present: "1", EnergyNow: bad, EnergyFull: "50000000",
+				ChargeNow: "2000", ChargeFull: "4000"},
+		})
+		if pct == nil || *pct != 50 {
+			t.Fatalf("non-finite EnergyNow=%q should be skipped and charge fallback used: pct=%v", bad, pct)
+		}
+	}
+	for _, bad := range []string{"Inf", "NaN"} {
+		pct, _ := parsePowerSupplies([]powerSupply{
+			{Type: "Battery", Present: "1", EnergyNow: "25000000", EnergyFull: bad,
+				ChargeNow: "2000", ChargeFull: "4000"},
+		})
+		if pct == nil || *pct != 50 {
+			t.Fatalf("non-finite EnergyFull=%q should be skipped and charge fallback used: pct=%v", bad, pct)
+		}
+	}
+
+	// Non-finite charge values alone must not yield a NaN-derived percentage;
+	// with no other usable source the battery is skipped entirely.
+	if pct, _ := parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Present: "1", ChargeNow: "Inf", ChargeFull: "Inf"},
+	}); pct != nil {
+		t.Fatalf("non-finite charge ratio must be rejected, got pct=%v", *pct)
+	}
+
+	// A valid energy ratio still takes precedence over charge data.
+	pct, _ := parsePowerSupplies([]powerSupply{
+		{Type: "Battery", Present: "1", EnergyNow: "25000000", EnergyFull: "50000000",
+			ChargeNow: "4000", ChargeFull: "4000"},
+	})
+	if pct == nil || *pct != 50 {
+		t.Fatalf("valid energy ratio must take precedence: pct=%v", pct)
 	}
 }
 

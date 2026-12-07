@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,10 +16,63 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
+
+type workspaceCallDeadlineHub struct {
+	Hub
+	observe func(context.Context, DeviceCall)
+}
+
+func (h workspaceCallDeadlineHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+	h.observe(ctx, call)
+	return h.Hub.DeviceCall(ctx, call)
+}
+
+func TestBackendWorkspaceCallAllowsColdFetchAndPreservesTimeoutCode(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newKBService(t, f)
+	req := taskworkspace.Request{WorkspaceID: "ws_timeout", OperationID: "op_timeout"}
+	req.Plan.Source.MachineID = "server"
+	req.Plan.Source.Repositories.Repositories = []repositorywire.PreparationRepository{{RepoID: "first"}, {RepoID: "second"}}
+	f.answerNode(taskworkspace.MethodPrefix+"prepare", func(string, json.RawMessage) (any, error) {
+		return taskworkspace.Record{
+			WorkspaceID: req.WorkspaceID, OperationID: req.OperationID, State: "failed",
+			Error: taskworkspace.Failure("source_fetch_timeout", "source", req.OperationID, "second", ""),
+		}, nil
+	})
+	f.answerNode(taskworkspace.MethodPrefix+"inspect", func(string, json.RawMessage) (any, error) {
+		return taskworkspace.Record{WorkspaceID: req.WorkspaceID}, nil
+	})
+	setHub(s, workspaceCallDeadlineHub{Hub: f, observe: func(ctx context.Context, call DeviceCall) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Errorf("%s has no deadline", call.Method)
+			return
+		}
+		left := time.Until(deadline)
+		switch call.Method {
+		case taskworkspace.MethodPrefix + "prepare":
+			if left <= 20*time.Minute {
+				t.Errorf("prepare budget %v cannot cover two sequential cold fetches", left)
+			}
+		case taskworkspace.MethodPrefix + "inspect":
+			if left > 5*time.Minute {
+				t.Errorf("inspect budget increased to %v", left)
+			}
+		}
+	}})
+	got, err := s.backendWorkspaceCall(t.Context(), "prepare", req)
+	if err != nil || got.Error == nil || got.Error.Code != "source_fetch_timeout" || !slices.Contains(got.Error.Actions, "retry") {
+		t.Fatalf("prepare = %+v, %v; want retryable fetch timeout", got, err)
+	}
+	if _, err := s.backendWorkspaceCall(t.Context(), "inspect", req); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Interleave another Manager call after registration, before the first prepare reaches Node.
 type heldWorkspacePrepareHub struct {
@@ -34,7 +90,7 @@ func (h *heldWorkspacePrepareHub) DeviceCall(ctx context.Context, call DeviceCal
 }
 
 func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,5 +496,61 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 	output, err := restarted.toolTodoWorkspace(t.Context(), "box", "self", json.RawMessage(fmt.Sprintf(`{"id":%q,"action":"inspect"}`, id)))
 	if err != nil || !strings.Contains(output, "workspace") {
 		t.Fatal(output, err)
+	}
+}
+
+func TestTodoWorkspaceRequiresOperationIDForCancelAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	st := newContainerWorkspaceMemStore()
+	h := newWorkspaceTestHarness(t, st)
+	h.f.setLocale("en")
+	for _, method := range []string{"inspect", "cancel", "cleanup"} {
+		h.f.answerNode(taskworkspace.MethodPrefix+method, func(string, json.RawMessage) (any, error) {
+			t.Errorf("missing operation ID called node %s", method)
+			return nil, errors.New("unexpected node call")
+		})
+	}
+	todo, err := h.s.createTodo(ctx, "Review workspace input", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const op = "op_explicit"
+	for _, withHead := range []bool{false, true} {
+		if withHead {
+			source := workspacenaming.Source{Manager: h.s.managerIdentity(), TodoID: todo.ID, Title: todo.Title,
+				MachineID: "box", PlannedAt: time.Now(), Layout: repositorywire.LayoutContainer, Rules: workspacenaming.Defaults()}
+			source.Repositories, err = repositorywire.Snapshot(source.Manager, source.TodoID, 0, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview := workspacenaming.Resolve(source, workspacenaming.NodeContext{Home: "/home/example"})
+			if preview.Plan == nil {
+				t.Fatal(preview.Diagnostics)
+			}
+			if _, err := st.SaveWorkspaceNamingPlan(ctx, todo.ID, op, 0, *preview.Plan); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.BeginTaskWorkspace(ctx, todo.ID, op, h.s.managerIdentity()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, action := range []string{"cancel", "cleanup"} {
+			args := json.RawMessage(fmt.Sprintf(`{"id":%q,"action":%q}`, todo.ID, action))
+			result, err := h.s.toolTodoWorkspace(ctx, "box", "", args)
+			problem, ok := errors.AsType[*taskworkspace.Problem](err)
+			if result != "" || !ok || problem.Code != "invalid_input" || !strings.Contains(err.Error(), "Supply operation_id") {
+				t.Fatalf("%s with head=%v got %q, %v", action, withHead, result, err)
+			}
+			if withHead && (problem.OperationID != op || !strings.Contains(err.Error(), op)) {
+				t.Fatalf("%s omitted the current operation ID: %v", action, err)
+			}
+			if !withHead && !strings.Contains(err.Error(), "no current workspace operation") {
+				t.Fatalf("%s omitted the missing workspace explanation: %v", action, err)
+			}
+		}
+	}
+	head, err := st.TaskWorkspace(ctx, todo.ID, "")
+	if err != nil || head == nil || head.State != "preparing" || head.Revision != 1 {
+		t.Fatalf("missing operation ID changed the head: %+v, %v", head, err)
 	}
 }

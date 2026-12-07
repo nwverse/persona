@@ -9,6 +9,7 @@ import android.content.res.Resources
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import persona.core.designsystem.LocalizedFormats
 import persona.core.designsystem.resolve
+import persona.feature.chat.isCommandInputPermission
 import kotlinx.coroutines.flow.*
 import java.time.Instant
 import java.time.ZoneId
@@ -78,7 +79,7 @@ internal fun visibleAgentRequests(
     return pending.filter { request ->
         val session = rows[request.sessionKey]
         val row = session?.let { AgentSession(it) }
-        session?.assistant != true && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
+        session?.assistant != true && !request.isDisplayMirror && !mutes.mutes(request.sessionKey.path, row?.spacePreferenceKey) &&
             (settings.machineFilter.isEmpty() || request.machineId == settings.machineFilter) &&
             (settings.quick == AgentQuickFilter.All || (row?.let { settings.quick.matches(it) || it.id in settings.kept }
                 ?: (settings.quick == AgentQuickFilter.NeedsYou))) &&
@@ -92,11 +93,13 @@ internal fun visibleAgentRequests(
  * name its agent (a Paseo card naming only the engine, [Interaction.agentDisplayName]) says only what it wants.
  */
 internal fun Interaction.cardTitle(res: Resources): String {
+    if (isCommandInputPermission) return res.getString(persona.feature.chat.R.string.chat_command_input_waiting)
     val who = agentDisplayName
     return when (kind) {
         "question" -> when {
             who != null -> res.getString(R.string.agents_card_question_by, who)
             fromOtherAgent -> CoreText.of(CoreText.Key.AskQuestion).resolve(res)
+            agent == "claude" -> res.getString(R.string.agents_card_question_claude)
             else -> res.getString(R.string.agents_card_question)
         }
         // A password card names the computer it runs on (#1137).

@@ -51,6 +51,7 @@ type relayQuote struct {
 	Request       BriefRequest `json:"request"`
 	At            time.Time    `json:"at"`
 	SourceChecked bool         `json:"source_checked,omitempty"` // the original owner input passed the meeting privacy check
+	Superseded    bool         `json:"superseded,omitempty"`     // original user message was truncated by rewind/edit (#18238)
 }
 
 type quoteBook struct {
@@ -114,7 +115,7 @@ func (s *Service) verifiedQuote(ctx context.Context, from, id string) *relayRequ
 		return nil
 	}
 	q, ok := b.m[quoteRef(from, id)]
-	if !ok {
+	if !ok || q.Superseded {
 		return nil
 	}
 	req := &relayRequest{BriefRequest: q.Request}
@@ -157,6 +158,60 @@ func (s *Service) keepQuote(ctx context.Context, from string, req relayRequest) 
 	defer cancel()
 	if err := st.PutSetting(sctx, relayQuotesKey, b.m); err != nil {
 		s.logf("save relay quotes: %v", err)
+	}
+}
+
+// supersedeQuotes marks cached quotes pointing at messages truncated by a rewind or in-place edit
+// so subsequent relays cannot pass replaced text downstream, without mutating existing task briefs
+// or to-do decisions (#18238).
+func (s *Service) supersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string) {
+	if conversation == "" || len(truncatedIDs) == 0 {
+		return
+	}
+	cut := make(map[string]bool, len(truncatedIDs))
+	for _, id := range truncatedIDs {
+		if id != "" {
+			cut[id] = true
+			if _, raw, prefixed := proto.ParseSegmentItemID(id); prefixed && raw != "" {
+				cut[raw] = true
+			}
+		}
+	}
+	if len(cut) == 0 {
+		return
+	}
+	b := &s.quotes
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.loadLocked(ctx, s) {
+		return
+	}
+	changed := false
+	for k, q := range b.m {
+		if q.Superseded {
+			continue
+		}
+		if q.Request.Conversation != conversation {
+			continue
+		}
+		if !cut[q.Request.MessageID] {
+			continue
+		}
+		q.Superseded = true
+		b.m[k] = q
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	st := s.store()
+	if st == nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := st.PutSetting(sctx, relayQuotesKey, b.m); err != nil {
+		s.logf("save superseded relay quotes: %v", err)
 	}
 }
 
@@ -347,16 +402,55 @@ func quoteExcerpt(text, words string) string {
 	return ""
 }
 
+// quoteWords is what a relayed quote needs to say where and when the owner wrote it without an id: the title book,
+// which conversation is the main one, the owner's zone and their language. Whoever reads the receiving chat reads
+// that line (the card audit's P6, the owner 2026-12-06). The zero value names no conversation and reads UTC in
+// Chinese.
+type quoteWords struct {
+	titles map[string]shownTitle
+	main   string
+	zone   *time.Location
+	lang   string // answerLanguage: "" Chinese, "English", "日本語"
+}
+
+// quoteWords is how a relay carrying quote says its where and when; without one there is nothing to say.
+func (s *Service) quoteWords(ctx context.Context, quote *relayRequest) quoteWords {
+	if quote == nil {
+		return quoteWords{}
+	}
+	titles, _ := s.conversationTitles()
+	return quoteWords{titles: titles, main: s.settings(ctx).Main, zone: s.location(ctx),
+		lang: answerLanguage(s.hello(ctx).Locale)}
+}
+
+// said is where the owner wrote it: the main conversation, which each language names itself, else the conversation's
+// own name. Neither, and the line leaves the place out, because an id tells whoever reads the chat nothing.
+func (w quoteWords) said(id string) (name string, main bool) {
+	switch {
+	case id == "":
+		return "", false
+	case id == w.main:
+		return "", true
+	}
+	return w.titles[id].title, false
+}
+
+// when is the moment the owner wrote it on their own clock; the template writes it out in their language.
+func (w quoteWords) when(at time.Time) time.Time {
+	if w.zone == nil {
+		return at.UTC()
+	}
+	return at.In(w.zone)
+}
+
 // relayQuoteOf is the quote as the receiver reads it (assistant/relay.md).
-func relayQuoteOf(req *relayRequest) *prompts.RelayQuote {
+func relayQuoteOf(req *relayRequest, w quoteWords) *prompts.RelayQuote {
 	if req == nil {
 		return nil
 	}
-	q := &prompts.RelayQuote{ID: req.reference(), Part: req.Part, At: req.At.UTC().Format("2006-01-02 15:04 UTC"), Conversation: req.Conversation, Text: req.Text}
-	if len(req.Via) > 1 { // the first passed it on from where the owner wrote it: already named
-		q.Via = slices.Clone(req.Via[1:])
-	}
-	return q
+	name, main := w.said(req.Conversation)
+	return &prompts.RelayQuote{ID: req.reference(), Part: req.Part, At: w.when(req.At),
+		Conversation: name, Main: main, Text: req.Text}
 }
 
 // quoteNote is what a send's result says about the quote it carried.

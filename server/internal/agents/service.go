@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +22,12 @@ import (
 type Error struct {
 	Status int
 	Msg    string
+	cause  error
 }
 
 func (e *Error) Error() string { return e.Msg }
+
+func (e *Error) Unwrap() error { return e.cause }
 
 func fail(status int, format string, args ...any) error {
 	return &Error{Status: status, Msg: fmt.Sprintf(format, args...)}
@@ -226,14 +230,22 @@ func (s *Service) sessionsOf(ctx context.Context, src Source, fresh bool) ([]Ses
 	return s.listNow(ctx, src, s.cache.generation(src.Name()))
 }
 
+// callerEnded reports whether the caller's own context ended (canceled or past its deadline)
+// or the error is a direct cancellation, so the failure belongs to the caller rather than the source.
+func callerEnded(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled)
+}
+
 // listNow asks src for its sessions and caches the answer unless the cache was invalidated since gen.
 func (s *Service) listNow(ctx context.Context, src Source, gen int) ([]Session, error) {
 	list, err := src.Sessions(ctx)
 	if err != nil {
-		if ctx.Err() == nil && timedOut(err) { // the source's own timeout, not the asker's going away
-			s.cache.putTimeout(src.Name(), gen, err)
+		if !callerEnded(ctx, err) {
+			if timedOut(err) { // the source's own timeout, not the asker's going away
+				s.cache.putTimeout(src.Name(), gen, err)
+			}
+			s.noteListing(src, err)
 		}
-		s.noteListing(src, err)
 		return nil, err
 	}
 	s.cache.putSessions(src.Name(), gen, list)
@@ -262,10 +274,10 @@ func (s *Service) listed(ctx context.Context, source, provider string) ([]Sessio
 			continue
 		}
 		list, err := s.sessionsOf(ctx, src, false)
-		if errors.Is(err, context.Canceled) {
-			return nil, err
-		}
 		if err != nil {
+			if callerEnded(ctx, err) {
+				return nil, err
+			}
 			s.logf("agents: %s: sessions: %v", src.Name(), err)
 			if source == "" && s.skipsFailed(src.Name()) {
 				continue
@@ -288,10 +300,10 @@ func (s *Service) Search(ctx context.Context, source, q string) ([]SearchHit, er
 			continue
 		}
 		hits, err := src.Search(ctx, q)
-		if errors.Is(err, context.Canceled) {
-			return nil, err
-		}
 		if err != nil {
+			if callerEnded(ctx, err) {
+				return nil, err
+			}
 			s.logf("agents: %s: search: %v", src.Name(), err)
 			if source == "" && s.skipsFailed(src.Name()) {
 				continue
@@ -371,11 +383,45 @@ func (s *Service) Avatar(ctx context.Context, id string) (*Avatar, error) {
 	return a, nil
 }
 
+// AccountAvatar decodes an account's avatar from source's status (404 when the source, account or avatar is absent).
+func (s *Service) AccountAvatar(ctx context.Context, source, accountID string) (*Avatar, error) {
+	if source == "" || accountID == "" {
+		return nil, fail(http.StatusBadRequest, "agents: source and accountId are required")
+	}
+	src := s.Get(source)
+	if src == nil {
+		return nil, fail(http.StatusNotFound, "agents: unknown source %q", source)
+	}
+	st, err := src.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, acct := range st.Accounts {
+		if acct.AccountID != accountID {
+			continue
+		}
+		if acct.AvatarURL == "" {
+			return nil, fail(http.StatusNotFound, "agents: account %s:%s has no avatar", source, accountID)
+		}
+		a, err := decodeAvatar(ctx, acct.AvatarURL)
+		if err != nil {
+			return nil, fail(http.StatusBadGateway, "%v", err)
+		}
+		return a, nil
+	}
+	return nil, fail(http.StatusNotFound, "agents: no account %s:%s", source, accountID)
+}
+
 // SendResult is the outcome of a send: its outbox row, and whether it was already sent (nothing new went out).
 type SendResult struct {
 	Entry     OutboxEntry     `json:"outbox"`
 	Duplicate bool            `json:"duplicate"`
 	Upstream  json.RawMessage `json:"upstream,omitempty"`
+}
+
+// sendPreparer reserves a source's durable idempotency record before a new outbox row can mask a conflict.
+type sendPreparer interface {
+	prepareSend(ctx context.Context, clientID, text string) error
 }
 
 var uuidRe = lazyre.New(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -389,6 +435,9 @@ func NewClientID() string {
 
 // TextLen counts like JavaScript's String.length (UTF-16 units), which is what the Lark gateway's 20000 limit measures.
 func TextLen(s string) int { return len(utf16.Encode([]rune(s))) }
+
+// textSHA256 fingerprints the exact client payload without storing another copy of it in the outbox.
+func textSHA256(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
 func preview(s string) string {
 	r := []rune(s)
@@ -422,6 +471,9 @@ func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (
 	if seen && prev.SessionID != id {
 		return nil, fail(http.StatusConflict, "agents: clientId %s was used for another session", clientID)
 	}
+	if seen && prev.TextSHA256 != "" && prev.TextSHA256 != textSHA256(text) {
+		return nil, fail(http.StatusConflict, "agents: clientId %s was used for a different payload", clientID)
+	}
 	if seen && (prev.Status == OutSent || prev.Status == OutDeleted) {
 		return &SendResult{Entry: prev, Duplicate: true}, nil
 	}
@@ -432,10 +484,18 @@ func (s *Service) Send(ctx context.Context, id, clientID, text, origin string) (
 	if !sess.CanSend {
 		return nil, fail(http.StatusConflict, "agents: session %s cannot send now (canSend=false)", id)
 	}
+	if p, ok := src.(sendPreparer); ok {
+		if err := p.prepareSend(ctx, clientID, text); err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now().UTC()
 	e := prev
 	if !seen {
 		e = OutboxEntry{ClientID: clientID, SessionID: id, Preview: preview(text), Length: TextLen(text), Origin: origin, CreatedAt: now}
+	}
+	if e.TextSHA256 == "" {
+		e.TextSHA256 = textSHA256(text)
 	}
 	e.Status, e.Error, e.UpdatedAt = OutSending, "", now
 	e.Attempts++
@@ -545,7 +605,13 @@ func (s *Service) PollOnce(ctx context.Context) {
 		gen := s.cache.generation(n)
 		list, err := src.Sessions(ctx)
 		if err != nil {
-			if ctx.Err() == nil && timedOut(err) {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, context.Canceled) {
+				continue
+			}
+			if timedOut(err) {
 				s.cache.putTimeout(n, gen, err)
 			}
 			s.noteListing(src, err)

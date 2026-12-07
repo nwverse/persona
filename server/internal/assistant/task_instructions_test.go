@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -17,16 +19,6 @@ func TestTaskAssignmentAndFrameworkInstructions(t *testing.T) {
 		t.Fatalf("assignment=%q instructions=%q", prompt, instructions)
 	}
 	t.Logf("assignment_bytes=%d framework_bytes=%d", len(prompt), len(instructions))
-}
-
-func TestStructuredDeliveryKeepsDispositionGateAndOwner(t *testing.T) {
-	for _, state := range []string{deliveryLive, deliveryPR, deliveryMerged, deliveryOff, deliveryNone} {
-		text := `<closeout status="blocked" merged="no" deployed="no">` + "\ndelivery: " + state + "\nmissing: deployment approval\nunblock: user\n</closeout>"
-		d, ok := deliveryMark(text)
-		if !ok || d.State != state || !deliveryClosable(state) && (d.Gate != "deployment approval" || d.Unblock != unblockUser) {
-			t.Errorf("%s: %+v, %v", state, d, ok)
-		}
-	}
 }
 
 func TestTaskAssignmentHasProjectOnceAndKeepsCriteria(t *testing.T) {

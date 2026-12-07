@@ -102,7 +102,7 @@ describe("the list", () => {
     put({});
     draw();
     expect(q("header")!.textContent).toContain("后台任务");
-    expect(q("[data-background-empty]")!.textContent).toBe("这个会话还没有后台任务");
+    expect(q("[data-background-empty]")!.textContent).toBe("当前会话暂无后台任务。");
     expect(q("[data-background-list]")).toBeNull();
   });
 
@@ -120,7 +120,7 @@ describe("the list", () => {
     });
     draw();
     const headings = all("h3");
-    expect(headings.map((h) => h.textContent)).toEqual(["运行中", "已完成"]);
+    expect(headings.map((h) => h.textContent)).toEqual(["进行中", "已完成"]);
     expect(headings[0]!.className).toContain("uppercase");
     expect(all("section").map((s) => s.getAttribute("aria-labelledby"))).toEqual(headings.map((h) => h.id));
     expect(rows()).toEqual(["loop", "w-old", "w-new", "b1", "b2", "w-late", "w-early"]);
@@ -142,7 +142,7 @@ describe("the list", () => {
     expect(q('[data-bg-task="new"] [data-bg-status]')!.getAttribute("data-bg-status")).toBe("failed");
     expect(q('[data-bg-task="middle"] [data-bg-status]')!.getAttribute("data-bg-status")).toBe("completed");
     expect(q('[data-bg-task="old"] [data-bg-status]')!.getAttribute("data-bg-status")).toBe("stopped");
-    expect(meta('[data-bg-task="middle"]')).toBe("已完成 · 1m");
+    expect(meta('[data-bg-task="middle"]')).toBe("已完成 · 1 分钟");
   });
 
   it("says a run's status, agents, duration, tokens and tool uses, with its kind and status marks", () => {
@@ -152,7 +152,7 @@ describe("the list", () => {
     expect(live.querySelector("[data-bg-kind]")!.getAttribute("data-bg-kind")).toBe("workflow");
     expect(live.querySelector("[data-bg-status]")!.getAttribute("data-bg-status")).toBe("running");
     expect(live.querySelector("button")!.textContent).toContain("run-w1");
-    expect(meta('[data-bg-run="w1"]')).toBe("运行中 · 4/5 Agent · 10m · 12.3k tokens · 7 次工具调用");
+    expect(meta('[data-bg-run="w1"]')).toBe("进行中 · 4/5 Agent · 10 分钟 · 12.3K tokens · 7 次工具调用");
     const failed = q('[data-bg-run="w2"] [data-bg-status]')!;
     expect(failed.getAttribute("data-bg-status")).toBe("failed");
     expect(failed.className).toContain("text-red");
@@ -162,9 +162,9 @@ describe("the list", () => {
   it("counts a running one's time each second, and moves a run to Completed when it ends", () => {
     put({ workflows: [run("w1", { started_at: at(-5) })] });
     draw();
-    expect(q('[data-bg-run="w1"] [data-bg-elapsed]')!.textContent).toBe("5s");
+    expect(q('[data-bg-run="w1"] [data-bg-elapsed]')!.textContent).toBe("5 秒");
     act(() => vi.advanceTimersByTime(2000));
-    expect(q('[data-bg-run="w1"] [data-bg-elapsed]')!.textContent).toBe("7s");
+    expect(q('[data-bg-run="w1"] [data-bg-elapsed]')!.textContent).toBe("7 秒");
     put({ workflows: [ended("w1", 0, { started_at: at(-5) })] });
     expect(q('[data-background-section="running"]')).toBeNull();
     expect(q('[data-background-section="completed"] [data-bg-run="w1"]')).not.toBeNull();
@@ -236,7 +236,7 @@ describe("a background task", () => {
     draw(opened);
     const row = q('[data-bg-task="b1"]')!;
     expect(row.querySelector("[data-bg-kind]")!.getAttribute("data-bg-kind")).toBe("terminal");
-    expect(meta('[data-bg-task="b1"]')).toBe("运行中 · 1m 5s");
+    expect(meta('[data-bg-task="b1"]')).toBe("进行中 · 1 分 5 秒");
     const cmd = row.querySelector<HTMLElement>("[data-bg-command]")!;
     expect(cmd.title).toBe("npm test -- --watch=false");
     const copy = row.querySelector<HTMLElement>('button[aria-label="复制命令"]')!;
@@ -281,15 +281,15 @@ describe("a background task", () => {
     act(() => row.querySelector<HTMLElement>("[data-bg-row-button]")!.click()); await flush();
     expect(getPanel()).toEqual({ ...opened, task: "b3" });
     const detail = q('[data-bg-command-detail="b3"]')!;
-    expect(detail.querySelector('[role="status"]')!.textContent).toBe("运行中");
-    expect(q("[data-command-runtime]")!.textContent).toBe("20s");
+    expect(detail.querySelector('[role="status"]')!.textContent).toBe("进行中");
+    expect(q("[data-command-runtime]")!.textContent).toBe("20 秒");
     expect(q("[data-command-full]")!.textContent).toBe(monitor.command);
     expect(q("[data-command-output]")!.textContent).toBe("暂无输出。");
     expect(q("[data-bg-open-file]")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(q('button[aria-label="返回"]'));
     // The reader unfolds the command and moves on to Copy; then the Monitor's first event names its file.
-    act(() => [...detail.querySelectorAll("button")].find((b) => b.textContent === "显示完整命令")!.click());
+    act(() => [...detail.querySelectorAll("button")].find((b) => b.textContent === "展开全文")!.click());
     const copy = detail.querySelector<HTMLElement>('button[aria-label="复制命令"]')!;
     act(() => copy.focus());
     put({ background: [shell, { ...monitor, output_file: "/tmp/out/b3.log" }, sub] }); await flush();
@@ -308,8 +308,8 @@ describe("a background task", () => {
     draw();
     act(() => q('[data-background-section="completed"] [data-bg-task="b3"] [data-bg-row-button]')!.click()); await flush();
     expect(q('[data-bg-command-detail="b3"] [role="status"]')!.textContent).toBe("已完成");
-    expect(q("[data-command-runtime]")!.textContent).toBe("1m");
-    expect(q("[data-command-output]")!.textContent).toBe("没有输出。");
+    expect(q("[data-command-runtime]")!.textContent).toBe("1 分钟");
+    expect(q("[data-command-output]")!.textContent).toBe("无输出。");
     expect(q("[data-bg-open-file]")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
     // A command's detail is as before: it reads its output and offers it as a file.
@@ -361,7 +361,7 @@ describe("a background task", () => {
     expect(q('[data-bg-command-detail="b1"]')).not.toBeNull();
     expect(q('[role="status"]')!.textContent).toBe("已完成");
     expect(q("[data-command-exit-code]")!.textContent).toBe("退出码 0");
-    expect(q("[data-command-runtime]")!.textContent).toBe("1m 5s");
+    expect(q("[data-command-runtime]")!.textContent).toBe("1 分 5 秒");
     expect(vi.mocked(fetch).mock.calls.length).toBe(beforeEnd + 1);
     act(() => vi.advanceTimersByTime(6000)); await flush();
     expect(vi.mocked(fetch).mock.calls.length).toBe(beforeEnd + 1);
@@ -369,7 +369,7 @@ describe("a background task", () => {
     expect(q('[data-background-section="completed"] [data-bg-task="b1"]')).not.toBeNull();
     act(() => q('[data-bg-task="b1"] [data-bg-row-button]')!.click()); await flush();
     expect(q('[data-bg-command-detail="b1"] [role="status"]')!.textContent).toBe("已完成");
-    expect(q("[data-command-runtime]")!.textContent).toBe("1m 5s");
+    expect(q("[data-command-runtime]")!.textContent).toBe("1 分 5 秒");
   });
 
   it("prefers a retained outcome over a stale running row and stops polling", async () => {

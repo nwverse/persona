@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -39,8 +40,12 @@ func serveBoxedExtensionForTest() {
 		mu.Lock()
 		hub := init
 		mu.Unlock()
+		oomAdj := ""
+		if b, err := os.ReadFile("/proc/self/oom_score_adj"); err == nil {
+			oomAdj = strings.TrimSpace(string(b))
+		}
 		out := map[string]any{"home": os.Getenv("HOME"), "proxy": os.Getenv("HTTPS_PROXY"), "hub_url": os.Getenv("PERSONA_HUB_URL"),
-			"init_url": hub.URL}
+			"init_url": hub.URL, "gomemlimit": os.Getenv("GOMEMLIMIT"), "oom_score_adj": oomAdj}
 		get := func(u, token string) string {
 			req, _ := http.NewRequest("GET", u, nil)
 			if token != "" {
@@ -456,37 +461,91 @@ func TestExtensionSandboxDefault(t *testing.T) {
 	}
 }
 
-// With a sandbox on and none on the machine, it runs as it is but pointed at the proxy, and says why.
+// Missing binaries and denied namespace/mount probes must stop the program, not merely set proxy variables.
 func TestExtensionSandboxMissing(t *testing.T) {
+	for _, why := range []string{"This machine has no bwrap (bubblewrap)", "bwrap cannot set up the sandbox mounts: operation not permitted"} {
+		t.Run(why, func(t *testing.T) {
+			old := sandboxProbe
+			sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Why: why} }
+			t.Cleanup(func() { sandboxProbe = old })
+			h, _ := extensionTestHub(t)
+			ps := h.extensions
+			ps.sandboxes.noDefault = false
+			mux := h.routes()
+			master := h.cfg.Token
+			code, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", master, `{"source": "dir:`+boxedPackage(t)+`"}`)
+			if code != 200 {
+				t.Fatalf("preview: %d %v", code, pv)
+			}
+			code, d := call(t, mux, "POST", "/api/v1/extensions/-/install", master,
+				fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
+			if code != 200 {
+				t.Fatalf("install: %d %v", code, d)
+			}
+			hp := ps.get("boxed")
+			if hp == nil || hp.proc != nil || hp.status != host.StateError || !strings.Contains(hp.err, "bwrap") {
+				t.Fatalf("required isolation did not prevent process creation: %+v", hp)
+			}
+			if ps.sandboxes.proxyIfStarted() != nil {
+				t.Fatal("an unavailable sandbox started a proxy")
+			}
+			// The details endpoint is shared by the extension page and personad extension show.
+			code, d = call(t, mux, "GET", "/api/v1/extensions/boxed/-/", master, "")
+			sb, _ := d["sandbox"].(map[string]any)
+			if code != 200 || d["status"] != host.StateError || d["error"] == "" ||
+				sb["enabled"] != true || sb["default"] != true || sb["active"] != false ||
+				!strings.Contains(fmt.Sprint(sb["why"]), "bwrap") || !strings.Contains(fmt.Sprint(d["warnings"]), "bwrap") {
+				t.Fatalf("the refusal and its cause must be visible: %d %v", code, d)
+			}
+			// Retrying apply must not create an unsandboxed process either.
+			ps.apply(t.Context(), "boxed")
+			if hp := ps.get("boxed"); hp == nil || hp.proc != nil || hp.status != host.StateError {
+				t.Fatalf("retry bypassed isolation: %+v", hp)
+			}
+		})
+	}
+}
+
+func TestExtensionSandboxMissingOfficialExemption(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	// TestMain disables the public market; use a locally verified official-key fixture.
+	key := newMarketKey(t)
+	useOfficialMarket(t, "github:example/plugins", key.text)
+	oldKeys := officialMarketKeys
+	officialMarketKeys = []string{keyIDOf(key.text)}
+	t.Cleanup(func() { officialMarketKeys = oldKeys })
 	old := sandboxProbe
 	sandboxProbe = func() sandbox.Support {
-		return sandbox.Support{OS: "linux", Why: "机器上没有 bwrap（bubblewrap）"}
+		t.Fatal("an exempt extension must not depend on sandbox support")
+		return sandbox.Support{}
 	}
 	t.Cleanup(func() { sandboxProbe = old })
-	h, _ := extensionTestHub(t)
 	ps := h.extensions
 	ps.sandboxes.noDefault = false
-	p := &extension.Extension{Record: extension.Record{ID: "notes", Source: extension.SourceInstalled, Origin: "dir:/x",
-		Granted: extension.Permissions{Network: []string{"api.example.com"}}},
+	ms := h.marketsState()
+	ms.mu.Lock()
+	ms.loaded = true
+	ms.byID = map[string]*marketState{"official": {rec: extension.MarketRecord{
+		ID: "official", Spec: extension.Official.Spec,
+		Signature: extension.MarketSignature{State: extension.SigSigned, KeyID: keyIDOf(extension.Official.SigningKey)},
+	}}}
+	ms.mu.Unlock()
+	p := &extension.Extension{Record: extension.Record{ID: "notes", Source: extension.SourceInstalled,
+		Origin: "market:official/notes", MarketKey: extension.Official.SigningKey},
 		Manifest: &extension.Manifest{ID: "notes", Runtime: &extension.Runtime{}}}
-	p.Full = p.Manifest
-	st := ps.sandboxOf(context.Background(), p)
-	if !st.Enabled || st.Active || !strings.Contains(st.Why, "bwrap") {
-		t.Fatalf("%+v", st)
+	st := ps.sandboxOf(t.Context(), p)
+	if st.Enabled || st.Default || !st.Trusted {
+		t.Fatalf("verified official extension lost its exemption: %+v", st)
 	}
-	s := host.Spec{StartEnv: func() []string { return []string{"PERSONA_HUB_URL=http://127.0.0.1:1"} }}
-	if err := ps.confine(context.Background(), p, &hubExtension{}, &s); err != nil {
-		t.Fatal(err)
+	spec := host.Spec{}
+	if err := ps.confine(t.Context(), p, &hubExtension{}, &spec); err != nil || spec.Wrap != nil {
+		t.Fatalf("official program was blocked or wrapped: %v", err)
 	}
-	if s.Wrap != nil {
-		t.Fatal("wrapped without a sandbox")
-	}
-	env := strings.Join(s.StartEnv(), " ")
-	if !strings.Contains(env, "HTTPS_PROXY=http://ext:") || !strings.Contains(env, "PERSONA_HUB_URL=http://127.0.0.1:1") {
-		t.Fatalf("env %s", env)
-	}
-	if v := ps.view(context.Background(), p); v.Sandbox == nil || !strings.Contains(strings.Join(v.Warnings, " "), "bwrap") {
-		t.Fatalf("view %+v", v)
+	// An owner who explicitly requires isolation for official code still gets fail-closed behavior.
+	sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Why: "no bwrap"} }
+	ps.sandboxes.settings.On = map[string]bool{"notes": true}
+	if err := ps.confine(t.Context(), p, &hubExtension{}, &spec); err == nil {
+		t.Fatal("an explicit sandbox choice was bypassed for official code")
 	}
 }
 
@@ -521,5 +580,125 @@ func TestExtensionSandboxConcurrentChoices(t *testing.T) {
 	ps.sandboxes.mu.Unlock()
 	if got, _ := json.Marshal(saved); string(got) != string(want) {
 		t.Fatalf("saved %s\nwant %s", got, want)
+	}
+}
+
+// loopbackManifest is p's manifest with a format uri setting that defaults to a loopback address.
+func loopbackManifest(id string) *extension.Manifest {
+	return &extension.Manifest{ID: id, Runtime: &extension.Runtime{},
+		Configuration: json.RawMessage(`{"type":"object","properties":{"base_url":{"type":"string","format":"uri","default":"http://127.0.0.1:8080/v1"}}}`)}
+}
+
+// A permitted loopback address in a sandboxed extension's settings is LocalHost for its program, both in the environment
+// and in what initialize carries (#13540). An address its permissions do not permit stays as it is.
+func TestExtensionSandboxLoopbackRewrite(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ps := h.extensions
+	old := sandboxProbe
+	sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Bwrap: "/usr/bin/bwrap"} }
+	t.Cleanup(func() { sandboxProbe = old })
+	check := func(id, network, config string, want string) {
+		t.Helper()
+		p := &extension.Extension{Record: extension.Record{ID: id, Source: extension.SourceInstalled, Config: json.RawMessage(config),
+			Granted: extension.Permissions{Network: []string{network}}}, Manifest: loopbackManifest(id), Full: loopbackManifest(id)}
+		p.Dir = t.TempDir()
+		if err := os.MkdirAll(ps.reg.DataDir(id), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ps.sandboxes.mu.Lock()
+		if ps.sandboxes.settings.On == nil {
+			ps.sandboxes.settings.On = map[string]bool{}
+		}
+		ps.sandboxes.settings.On[id] = true
+		ps.sandboxes.mu.Unlock()
+		s := &host.Spec{HTTP: true, Env: []string{"PERSONA_PLUGIN_CONFIG=" + config},
+			Init: func(context.Context) (extension.InitializeParams, error) {
+				return extension.InitializeParams{Config: json.RawMessage(config)}, nil
+			}}
+		if err := ps.confine(t.Context(), p, &hubExtension{id: id}, s); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		env := ""
+		for _, kv := range s.Env {
+			if v, ok := strings.CutPrefix(kv, "PERSONA_PLUGIN_CONFIG="); ok {
+				env = v
+			}
+		}
+		if !strings.Contains(env, `"base_url":"`+want+`"`) {
+			t.Fatalf("%s: the environment still says %s", id, env)
+		}
+		params, err := s.Init(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(params.Config); !strings.Contains(got, `"base_url":"`+want+`"`) {
+			t.Fatalf("%s: initialize still says %s", id, got)
+		}
+	}
+	check("lb", "127.0.0.1", `{"base_url":"http://127.0.0.1:8080/v1"}`, "http://host.persona.internal:8080/v1")
+	check("lb2", "notes.example.com", `{"base_url":"http://127.0.0.1:8080/v1"}`, "http://127.0.0.1:8080/v1")
+	// A schema default is rewritten too when the user set nothing.
+	check("lb3", "127.0.0.1", `{}`, "http://host.persona.internal:8080/v1")
+}
+
+func TestSetSandboxPersistFailureKeepsMemoryConsistent(t *testing.T) {
+	h, store := extensionTestHubWithFailStore(t)
+	ps := h.extensions
+	mux := h.routes()
+	master := h.cfg.Token
+
+	code, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", master, `{"source": "dir:`+boxedPackage(t)+`"}`)
+	if code != 200 {
+		t.Fatalf("preview: %d %v", code, pv)
+	}
+	if code, out := call(t, mux, "POST", "/api/v1/extensions/-/install", master,
+		fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"])); code != 200 {
+		t.Fatalf("install: %d %v", code, out)
+	}
+	p := ps.reg.Get("boxed")
+	ctx := context.Background()
+	admin := adminRoutes(h)
+
+	// Start unseeded with no explicit choice.
+	ps.sandboxes.mu.Lock()
+	ps.sandboxes.settings = sandboxSettings{}
+	ps.sandboxes.mu.Unlock()
+
+	store.setFail(extensionSandboxKey, errors.New("disk full"))
+	if code, _ := adminCall(t, admin, "PUT", "/api/v1/admin/extensions/boxed/sandbox", `{"enabled": true}`); code == 200 {
+		t.Fatal("setSandbox succeeded despite PutSetting failure")
+	}
+	if st := ps.sandboxOf(ctx, p); st.Chosen || st.Enabled {
+		t.Fatalf("failed setSandbox(true) mutated sandbox state: %+v", st)
+	}
+	ps.sandboxes.mu.Lock()
+	seeded := ps.sandboxes.settings.Seeded
+	ps.sandboxes.mu.Unlock()
+	if seeded {
+		t.Fatal("failed setSandbox flipped Seeded in memory")
+	}
+
+	// Succeed once store recovers.
+	store.setFail("", nil)
+	if code, out := adminCall(t, admin, "PUT", "/api/v1/admin/extensions/boxed/sandbox", `{"enabled": true}`); code != 200 {
+		t.Fatalf("retry setSandbox(true): %d %v", code, out)
+	}
+	if st := ps.sandboxOf(ctx, p); !st.Chosen || !st.Enabled {
+		t.Fatalf("after retry setSandbox(true): %+v", st)
+	}
+
+	// Failing update to false or reset to default (null) must leave in-memory choice intact.
+	store.setFail(extensionSandboxKey, errors.New("db locked"))
+	if code, _ := adminCall(t, admin, "PUT", "/api/v1/admin/extensions/boxed/sandbox", `{"enabled": false}`); code == 200 {
+		t.Fatal("setSandbox(false) succeeded despite PutSetting failure")
+	}
+	if st := ps.sandboxOf(ctx, p); !st.Chosen || !st.Enabled {
+		t.Fatalf("failed setSandbox(false) mutated sandbox state: %+v", st)
+	}
+	if code, _ := adminCall(t, admin, "PUT", "/api/v1/admin/extensions/boxed/sandbox", `{"enabled": null}`); code == 200 {
+		t.Fatal("setSandbox(null) succeeded despite PutSetting failure")
+	}
+	if st := ps.sandboxOf(ctx, p); !st.Chosen || !st.Enabled {
+		t.Fatalf("failed setSandbox(null) mutated sandbox state: %+v", st)
 	}
 }

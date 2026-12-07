@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // The providers extension point (docs/extensions/extensions.md "Model providers"): a plugin declares model providers — address,
@@ -36,11 +38,8 @@ func (ps *extensions) launcherPresets(ctx context.Context) []LauncherPreset {
 			if it.DynamicModels {
 				if hp := ps.get(p.Record.ID); hp != nil && hp.proc != nil {
 					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					params, _ := extension.Targeted(struct{}{}, it.ID)
-					var res struct {
-						Models []extension.ProviderModel `json:"models"`
-					}
-					if err := hp.proc.Call(cctx, "provider.models", params, &res); err != nil {
+					params := extwire.ProviderModelsParams{Contribution: it.ID}
+					if res, err := buswire.Call(cctx, hp.proc, extwire.ProviderModelsMethod, params); err != nil {
 						pr.ModelsError = err.Error()
 					} else {
 						pr.Models = mergeModels(pr.Models, res.Models)

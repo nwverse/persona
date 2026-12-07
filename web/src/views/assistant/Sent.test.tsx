@@ -4,10 +4,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FeedItem } from "../../lib/feed";
 import { closePanel } from "../../lib/panel";
 import { refresh } from "../../lib/store";
+import { loadMarkdown } from "../../ui/MarkdownOnDemand";
 import { SentLine, sentPreview } from "./Sent";
 import { FeedLineView } from "./Tasks";
 
@@ -26,6 +27,8 @@ const FEED: FeedItem[] = [
 let host: HTMLDivElement;
 let root: Root;
 const click = (el: Element | null) => act(() => (el as HTMLElement).click());
+
+beforeAll(() => loadMarkdown());
 
 beforeEach(async () => {
   vi.stubGlobal(
@@ -58,7 +61,7 @@ describe("Persona's messages to agents (#1542)", () => {
       renderToStaticMarkup(<FeedLineView item={{ id: "f3", conversation: "c1", at: iso(0), kind: "routed", ref: "todo_x", body }} />);
     const persona = say({ text: HANDOFF, from: "assistant" });
     expect(persona).toContain('data-testid="sent-line"');
-    expect(persona).toContain("发给「");
+    expect(persona).toContain("已发送给「");
     expect(persona).toContain("· 把后台同步的内存降下来。");
     expect(persona).not.toContain("峰值内存降一半以上");
     expect(persona).not.toContain("items-end");
@@ -66,7 +69,7 @@ describe("Persona's messages to agents (#1542)", () => {
     expect(user).not.toContain("sent-line");
     expect(user).toContain("items-end");
     expect(user).toContain("对「");
-    expect(say({ text: "先停", from: "assistant", interrupted: true })).toContain("打断「");
+    expect(say({ text: "先停", from: "assistant", interrupted: true })).toContain("已中断「");
   });
 
   it("opens to the whole text with Copy", () => {

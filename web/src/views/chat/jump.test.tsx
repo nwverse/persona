@@ -12,7 +12,8 @@ import { buildTaskIndex } from "../../lib/tasks";
 import { segments } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { ChatContext } from "./chat-context";
-import { openToCall, seekCall } from "./jump";
+import { openToCall } from "./jump";
+import { seekCall } from "./jump-to-call";
 import { SegmentView } from "./SegmentView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -79,7 +80,7 @@ describe("跳到发起的这一步", () => {
     expect(notice, "the notice's row").toBeTruthy();
     await act(async () => notice!.click());
     const jump = host.querySelector<HTMLButtonElement>("[data-jump-to-call]");
-    expect(jump?.textContent).toBe("跳到发起的这一步");
+    expect(jump?.textContent).toBe("跳转到发起此操作的步骤");
     await act(async () => jump!.click());
     await flush();
     expect(jumps).toEqual(["tu-bg"]);

@@ -13,6 +13,7 @@ struct TaskDetailSheet: View {
     @State private var detent: PresentationDetent = .large
     @State private var picked: SessionKey?
     @State private var removing: TodoItem?
+    @State private var showTodoDetail = false
     @Environment(\.dismiss) private var dismiss
     /// Pushed into the chat's stack (regular width): its back goes back, and the agent's page is the column's.
     @Environment(\.detailPushed) private var pushed
@@ -50,6 +51,17 @@ struct TaskDetailSheet: View {
             // it and nothing led back (#2625). The page's own headers below hide it where they are.
         }
         .confirmTaskRemoval($removing)
+        .tabActiveTask(id: todoID.flatMap { store.todos[$0] } != nil) {
+            guard let todo = todoID.flatMap({ store.todos[$0] }) else { return }
+            await store.loadStartRemedy(todo)
+        }
+        .detailPresentation(isPresented: $showTodoDetail) {
+            if let todoID {
+                DetailStack {
+                    TodoDetailView(todoID: todoID).sheetDone { showTodoDetail = false }
+                }
+            }
+        }
         .presentationDetents([.fraction(0.6), .large], selection: $detent)
         .presentationDragIndicator(.visible)
         .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.6)))
@@ -80,18 +92,27 @@ struct TaskDetailSheet: View {
         GeometryReader { geo in
         VStack(spacing: 0) {
             if let key {
-                agentPage(key, host: hosted(title: todo.title, note: nil, agents: sessions, menu: state.isRemovable ? AnyView(
-                    TaskRemoveMenuItem(todo: todo, state: state, pending: $removing)) : nil))
+                agentPage(key, host: hosted(title: todo.title, note: nil, agents: sessions, menu: AnyView(taskMenu(todo, state: state)),
+                                            showsLinkedTodo: false))
             } else {
                 // No agent yet (opening, or it did not start): the task's own header over why.
-                header(title: todo.title, line: nil, showsMenu: state.isRemovable) { TaskMark(state: state).scaledFrame(width: Theme.Size.markM) } menu: {
-                    TaskRemoveMenuItem(todo: todo, state: state, pending: $removing)
+                header(title: todo.title, line: nil, showsMenu: true) { TaskMark(state: state).scaledFrame(width: Theme.Size.markM) } menu: {
+                    taskMenu(todo, state: state)
                 }
                 Divider()
                 Group {
                     if let failure = store.startFailure(todo) ?? todo.agents.first?.startError {
-                        EmptyStateView(symbol: Theme.Icon.errorFilled, title: String(localized: "The agent didn't start"), message: failure,
-                                       action: (title: String(localized: "Remove Task"), run: { store.askRemove(todo, pending: $removing) }))
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: Theme.Space.m) {
+                                let summary = store.startFailureSummary(todo) ?? failure
+                                ReadinessCard(title: String(localized: "The agent didn't start"), detail: summary, tone: .danger,
+                                              details: summary == failure ? [] : [failure])
+                                if let task = store.planTask(todo) { TaskShellQuestion(todo: todo, task: task) }
+                                TaskRetryButtons(todo: todo, remove: { store.askRemove(todo, pending: $removing) })
+                            }
+                            .padding(Theme.Space.page)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     } else {
                         EmptyStateView(symbol: Theme.Icon.working, title: String(localized: "Starting the agent"), message: String(localized: "Once it's up, its chat appears here."))
                     }
@@ -102,6 +123,14 @@ struct TaskDetailSheet: View {
         .frame(width: geo.size.width, height: geo.size.height, alignment: .top) // the sheet's height, not the page's wish
         .clipped()
         }
+    }
+
+    @ViewBuilder private func taskMenu(_ todo: TodoItem, state: TaskState) -> some View {
+        Button { showTodoDetail = true } label: {
+            Label("To-Do Details", systemImage: Theme.Icon.todo)
+        }
+        .accessibilityIdentifier("task.todo-detail")
+        if state.isRemovable { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
     }
 
     /// The page's header while it has no agent's page under it (`DetailHeader`).
@@ -135,9 +164,9 @@ extension TaskDetailSheet {
     }
 
     /// What the agent's page takes from the sheet for its header (`HostedChat`).
-    private func hosted(title: String?, note: String?, agents: [Session], menu: AnyView?) -> HostedChat {
+    private func hosted(title: String?, note: String?, agents: [Session], menu: AnyView?, showsLinkedTodo: Bool = true) -> HostedChat {
         HostedChat(title: title, note: note, closes: !pushed, leave: { dismiss() }, agents: agents,
-                   select: { picked = $0 }, menu: menu,
+                   select: { picked = $0 }, menu: menu, showsLinkedTodo: showsLinkedTodo,
                    openInAgents: { key in
                        // The sheet (or the pushed page) goes, and the Agents page opens on the agent.
                        store.detailTask = nil
@@ -192,7 +221,7 @@ struct TaskBoardSheet: View {
                         .listRowBackground(Color.clear)
                 }
                 section(StateName.needsYou.text, rows.filter { $0.state == .needsYou }, agents: agents.filter(\.isWaiting))
-                section(StateName.working.text, rows.filter { $0.state == .working || $0.state == .notStarted }, agents: agents.filter { !$0.isWaiting })
+                section(StateName.working.text, rows.filter { $0.state == .working || $0.state == .waiting || $0.state == .notStarted }, agents: agents.filter { !$0.isWaiting })
                 section(StateName.unread.text, rows.filter { $0.state == .unread })
                 section(StateName.followUp.text, rows.filter { $0.state == .followup })
                 section(String(localized: "Done [Task Sheets f28461]"), rows.filter { $0.state == .done })
@@ -219,7 +248,7 @@ struct TaskBoardSheet: View {
                         TodoAskRow(todo: row.todo, ask: ask, group: AppModel.shared.hub?.group ?? "", open: {
                             store.openAfterBoard = row.todo.id
                             store.showBoard = false
-                        })
+                        }, openedChat: { store.showBoard = false })
                     } else {
                         Button {
                             store.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
@@ -295,12 +324,10 @@ struct TaskBoardSheet: View {
         if store.state(todo) == .needsYou, let asks = TaskAsk.line(store.interactions(todo)) {
             return place.isEmpty ? asks : place + " · " + asks
         }
-        #if !os(macOS)
         // Nobody is working on it (#3618): the hub's finding first, where the line is not cut, then where it ran.
         if store.state(todo) != .needsYou, let nobody = todo.orphanedLine {
             return place.isEmpty ? nobody : nobody + " · " + place
         }
-        #endif
         guard let now = TaskNow(lead: lead, working: store.state(todo) == .working) else { return place }
         return place + " · " + now.text
     }

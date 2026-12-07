@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/connector/github"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,7 +46,7 @@ func ciWaitIntent(w *proto.WorkState) bool {
 // can be checked only against the session directory's current branch.
 func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply string) {
 	w := &e.Work
-	if e.WakeAt == nil || w.On != proto.WaitExternal || w.ResetsAt != nil {
+	if e.WakeAt == nil || w.On != proto.WaitExternal || !w.ResetsAt.IsZero() {
 		return
 	}
 	if !ciWaitIntent(w) {
@@ -53,11 +54,11 @@ func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply 
 	}
 	texts := []string{w.Wait, w.Line, c.LastText, ask, reply}
 	for _, a := range w.Artifacts {
-		if a.Kind == "pr" || a.Kind == "url" {
+		if a.Kind == proto.WorkArtifactPR || a.Kind == proto.WorkArtifactURL {
 			ref := strings.TrimSpace(a.Ref)
-			if a.Kind == "pr" && ciArtifactNumber.MatchString(ref) {
+			if a.Kind == proto.WorkArtifactPR && ciArtifactNumber.MatchString(ref) {
 				ref = "PR #" + strings.TrimPrefix(ref, "#")
-			} else if match := ciArtifactRepo.FindStringSubmatch(ref); a.Kind == "pr" && len(match) == 3 {
+			} else if match := ciArtifactRepo.FindStringSubmatch(ref); a.Kind == proto.WorkArtifactPR && len(match) == 3 {
 				ref = "https://github.com/" + match[1] + "/pull/" + match[2]
 			}
 			texts = append(texts, ref)
@@ -86,12 +87,46 @@ func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply 
 	if number == 0 || repo == "" && c.Cwd == "" {
 		return
 	}
+	keepCIWatch(e, now, repo, number)
+}
+
+// startRuntimeCIWatch uses a reported external wait for an exact, tracked PR
+// and fresh pending checks on its current head.
+func startRuntimeCIWatch(t Todo, e *db.SessionWork, now, fallback time.Time) {
+	w := t.WaitState
+	if t.Phase != assistantwire.TaskPhaseWaiting || w == nil || w.WaitingOn != assistantwire.WaitExternal {
+		return
+	}
+	ref, checksTab := runtimeWaitPR(w.Target.Ref)
+	if !checksTab && w.Target.Kind != assistantwire.WaitTargetPR {
+		return
+	}
+	for _, u := range polledPRs(t) {
+		p := prFacts(t, u)
+		if !sameReplyPR(u, ref) || p == nil || p.State != "open" || p.HeadOID == "" ||
+			p.Checks != "pending" || prNeedsWork(*p) || p.CheckedAt.After(now) || now.Sub(p.CheckedAt) > triagePRStatusFreshFor {
+			continue
+		}
+		match := ciPRURL.FindStringSubmatch(u)
+		if len(match) != 3 || match[0] != u {
+			return
+		}
+		if number, err := strconv.Atoi(match[2]); err == nil {
+			e.WakeAt = &fallback
+			keepCIWatch(e, now, match[1], number)
+		}
+		return
+	}
+}
+
+func keepCIWatch(e *db.SessionWork, now time.Time, repo string, number int) {
+	w := &e.Work
 	w.CI = &proto.WorkCI{Repo: repo, Number: number, FallbackAt: *e.WakeAt}
 	at := now.Add(time.Minute).UTC()
 	if at.After(*e.WakeAt) {
 		at = *e.WakeAt
 	}
-	e.WakeAt, w.WakeAt = &at, &at
+	e.WakeAt, w.WakeAt = &at, at
 }
 
 // startCIPoll keeps slow providers from blocking unrelated work, while limiting
@@ -131,11 +166,11 @@ func (s *Service) ciChecks(ctx context.Context, e db.SessionWork, c proto.Sessio
 	// Connector access follows the same trust boundary as session tools. A
 	// guest must not acquire the owner's credentials through a background watch.
 	_, guest, err := s.guestOf(ctx, e.MachineID, e.SessionID)
-	if err != nil || guest || s.isWorkMachine(e.MachineID) {
+	if err != nil || guest {
 		return ciResult{}, time.Time{}, false
 	}
 	checks, hasChecks := s.ext.(interface {
-		PRChecks(context.Context, string, int) (github.PRCheckSnapshot, time.Time, bool, error)
+		PRChecks(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error)
 	})
 	retryable := false
 	fromConnector := func(repo string) (ciResult, time.Time, bool) {
@@ -254,20 +289,20 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 	if _, why := s.workGuard(s.newWorkView(ctx), current, false); why != "" {
 		if why == "offline" || why == "todo state unavailable" {
 			at := now.Add(time.Minute).UTC()
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		} else {
-			current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+			current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 		}
 		s.replaceCI(e, current)
 		return "", true
 	}
 	if !s.triageSwitches(ctx).Wake {
-		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 		s.replaceCI(e, current)
 		return "", true
 	}
 	_, guest, err := s.guestOf(ctx, e.MachineID, e.SessionID)
-	if err != nil || guest || s.isWorkMachine(e.MachineID) {
+	if err != nil || guest {
 		available = false
 	}
 	if !available {
@@ -276,7 +311,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		if at.Before(now) {
 			at = now
 		}
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -291,11 +326,11 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 			if at.Before(now) {
 				at = now.UTC()
 			}
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		} else {
 			current.Work.CI = &ci
 			at := now.Add(time.Minute * time.Duration(1<<(ci.SourceErrors-1))).UTC()
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 		}
 		s.replaceCI(e, current)
 		return "", true
@@ -306,7 +341,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 	if reset.IsZero() && result.count == 0 && !now.Before(ci.FallbackAt) {
 		current.Work.CI = nil
 		at := now.UTC()
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -319,7 +354,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		if reset.After(at) {
 			at = reset.Add(time.Minute).UTC()
 		}
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -331,7 +366,7 @@ func (s *Service) pollCI(ctx context.Context, e db.SessionWork, c proto.Session,
 		}
 		at := ci.ObservedAt.Add(2 * time.Minute).UTC()
 		current.Work.CI = &ci
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 		s.replaceCI(e, current)
 		return "", true
 	}
@@ -353,9 +388,11 @@ func (s *Service) ciClosedTodo(ctx context.Context, machine, sid, existingProof 
 	started := s.work.started[key]
 	s.work.mu.Unlock()
 	s.todos.mu.RLock()
-	if _, open := s.todos.activeBySession[key]; open {
+	if id, open := s.todos.activeBySession[key]; open {
+		t := s.todos.todos[id]
+		held := t != nil && (t.Supervision.state(*t) == reviewTimedOut || t.Supervision.state(*t) == reviewClosing)
 		s.todos.mu.RUnlock()
-		return false, "", nil
+		return held, "", nil
 	}
 	var identities []string
 	var latest time.Time
@@ -389,8 +426,8 @@ func (s *Service) ciClosedTodo(ctx context.Context, machine, sid, existingProof 
 	}
 	// RetiredAt and todo.DoneAt both come from the manager; the two turn
 	// timestamps both come from the node. Never compare across these clocks.
-	if prior.RetiredAt != nil && !prior.RetiredAt.Before(latest) && prior.RetiredTurnAt != nil &&
-		!turn.IsZero() && turn.After(*prior.RetiredTurnAt) && !sameTurn(proto.Session{UpdatedAt: turn}, *prior.RetiredTurnAt) {
+	if !prior.RetiredAt.IsZero() && !prior.RetiredAt.Before(latest) && !prior.RetiredTurnAt.IsZero() &&
+		!turn.IsZero() && turn.After(prior.RetiredTurnAt) && !sameTurn(proto.Session{UpdatedAt: turn}, prior.RetiredTurnAt) {
 		return false, proof, nil
 	}
 	return true, "", nil
@@ -440,7 +477,10 @@ func (s *Service) replaceCI(before, after db.SessionWork) bool {
 // with the same client message id through the hub’s once-only guard.
 func (s *Service) prepareCI(ctx context.Context, e db.SessionWork, text string) bool {
 	key := [2]string{e.MachineID, e.SessionID}
-	unlock := s.lockWorkWrite(key)
+	unlock, err := s.lockWorkWrite(ctx, key)
+	if err != nil {
+		return false
+	}
 	defer unlock()
 	s.work.mu.Lock()
 	current := s.work.entries[key]
@@ -486,7 +526,7 @@ func (s *Service) deliverCI(ctx context.Context, e db.SessionWork, now time.Time
 		return
 	}
 	_, guest, err := s.guestOf(ctx, e.MachineID, e.SessionID)
-	if err != nil || guest || s.isWorkMachine(e.MachineID) {
+	if err != nil || guest {
 		return
 	}
 	if closed, _, err := s.ciClosedTodo(ctx, e.MachineID, e.SessionID, e.Work.CI.TodoProof, proto.WorkState{}, time.Time{}); err != nil || closed {
@@ -514,9 +554,9 @@ func (s *Service) deliverCI(ctx context.Context, e db.SessionWork, now time.Time
 	}
 	if err != nil {
 		at := now.Add(2 * time.Minute).UTC()
-		current.WakeAt, current.Work.WakeAt = &at, &at
+		current.WakeAt, current.Work.WakeAt = &at, at
 	} else {
-		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+		current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 	}
 	saved := *current
 	s.work.mu.Unlock()

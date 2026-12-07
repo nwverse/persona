@@ -7,9 +7,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The model configuration is the assistant's (docs/assistant/model-config.md "Who owns models"), in this process: what the
@@ -29,6 +32,14 @@ func (h *Manager) modelsAppCall(ctx context.Context, p assistantwire.AppCall) (j
 	switch p.Method {
 	case assistantwire.PluginsPresets:
 		out = map[string]any{"presets": h.extensions.launcherPresets(ctx)}
+	case assistantwire.PluginsModelChannels:
+		var a assistantwire.PluginsModelChannelsParams
+		if len(p.Params) > 0 {
+			if err := json.Unmarshal(p.Params, &a); err != nil {
+				return nil, true, err
+			}
+		}
+		out = h.extensions.modelChannels(ctx, a)
 	case assistantwire.PluginsVoice:
 		list := []assistantwire.VoicePlugin{}
 		if h.extensions != nil {
@@ -81,10 +92,8 @@ func (h *Manager) modelsAppCall(ctx context.Context, p assistantwire.AppCall) (j
 // triageUsable says whether inbox.triage ("message triage") can be called now, as the assistant resolves it; an error
 // while it can't be asked (not connected: assistant_offline).
 func (h *Manager) triageUsable(ctx context.Context) (bool, error) {
-	var res struct {
-		Usable bool `json:"usable"`
-	}
-	err := h.callAssistant(ctx, assistantwire.MethodModelsUsable, map[string]any{"purpose": "inbox.triage"}, &res)
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.ModelsUsableMethod,
+		assistantwire.ModelsUsableParams{Purpose: "inbox.triage"})
 	return res.Usable, err
 }
 
@@ -110,13 +119,32 @@ func (h *Manager) launcherCall(ctx context.Context, params map[string]any, out a
 // addresses, no key), for the plugins' gateway.launchers. While the assistant is not connected the error is
 // assistant_offline; a manager too old to list them is unsupported, not the plugin's unknown method.
 func (h *Manager) gatewayLaunchers(ctx context.Context) ([]assistantwire.GatewayLauncher, error) {
-	var res struct {
-		Launchers []assistantwire.GatewayLauncher `json:"launchers"`
-	}
-	err := h.callAssistant(ctx, assistantwire.MethodModelsLaunchers, map[string]any{}, &res)
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.ModelsLaunchersMethod, buswire.None{})
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == bus.CodeUnknownMethod {
 		return nil, &rpc.Error{Code: extension.CodeUnsupported, Message: "the manager is too old to list the launchers; update it"}
 	}
 	return res.Launchers, err
+}
+
+// notifyModelChannelsChanged tells the assistant to refresh extension-backed live model channels for extID.
+func (h *Manager) notifyModelChannelsChanged(ctx context.Context, extID, contrib string, event assistantwire.ExtensionChannelLifecycleEvent, reason string) {
+	if h == nil || extID == "" {
+		return
+	}
+	_, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.ModelsExtensionChannelsChangedMethod,
+		assistantwire.ModelsExtensionChannelsChangedParams{
+			Extension:    wireids.ExtensionID(extID),
+			Contribution: proto.ChannelContributionID(contrib),
+			Event:        event,
+			Reason:       reason,
+		})
+	if err == nil || errors.Is(err, errAssistantOffline) {
+		return
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == bus.CodeUnknownMethod || re.Code == extension.CodeUnknownMethod) {
+		return
+	}
+	h.logf("plugin %s: notify model channels changed (%s): %v", extID, event, err)
 }

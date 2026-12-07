@@ -13,6 +13,10 @@ struct ShareMessage: Identifiable {
     /// Who answers, as the chat names its agent (`Session.agentLabel`): its mark is the one that name has
     /// (`AgentKind.brand(named:)`), else its first letter.
     var agent = "Claude"
+    /// The built-in TRAE CLI terminal keeps the share-card mark it already uses.
+    var showsTerminalMark = false
+    /// Keeps the session's letter mark when its display name would pick a different logo.
+    var prefersLetterMark = false
     var id: String { text }
 }
 
@@ -80,16 +84,16 @@ struct MessageShareCard: View {
 
     /// Who wrote it: the user, or the agent's own mark (Claude's, OpenAI's for Codex, TRAE's), else the first letter of
     /// its name on the same disc, as its row's mark draws it (`AgentKind`): a Paseo provider such as Grok is never drawn
-    /// as Claude (#8144). TRAEX has no public mark and keeps a terminal on green.
+    /// as Claude (#8144). The built-in TRAE CLI terminal keeps its green terminal mark.
     @ViewBuilder private var avatar: some View {
         if message.isUser {
             ThemedIcon(Theme.Icon.user).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 32, height: 32).background(Color.gray, in: .circle)
-        } else if message.agent == "TRAEX" {
+        } else if message.showsTerminalMark {
             ThemedIcon(Theme.Icon.terminalFilled).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 32, height: 32)
                 .background(LinearGradient(colors: [Color(hex: 0x2FD38F), Color(hex: 0x12935E)], startPoint: .top, endPoint: .bottom), in: .circle)
-        } else if let mark = AgentKind.brand(named: message.agent) {
+        } else if !message.prefersLetterMark, let mark = AgentKind.brand(named: message.agent) {
             Image(mark)
                 .resizable().scaledToFit().foregroundStyle(.primary)
                 .padding(7)
@@ -219,7 +223,7 @@ struct ShareCardPartView: View {
     var body: some View {
         switch part {
         case .markdown(let words):
-            Markdown(Links.markdown(words))
+            Markdown(SingleTildeEscape.apply(Links.markdown(words)))
                 .markdownTheme(.card)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -242,19 +246,49 @@ struct ShareCardPartView: View {
 /// nothing to use, tables wrapped instead of scrolling.
 struct ShareCardViewCard: View {
     var view: ExtensionView
+    var liveModel: ExtensionDataModel? = nil
+
+    private var hasV14Editorial: Bool {
+        if view.model != nil || liveModel != nil { return true }
+        return view.sections.flatMap(\.items).contains { item in
+            switch item {
+            case .cellStrip, .matrixGrid, .diagram, .formula, .controlBar: return true
+            default: return false
+            }
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            if let title = view.title, !title.isEmpty {
-                Text(title).font(Theme.Font.heading).fixedSize(horizontal: false, vertical: true)
+        let resolved = ShareCardParts.snapshot(view: view, liveModel: liveModel)
+        let runtime = ExtensionV14Runtime(view: resolved, readOnly: true)
+        let editorial = hasV14Editorial
+        VStack(alignment: .leading, spacing: editorial ? EditorialV35.sectionGap : Theme.Space.m) {
+            if let title = resolved.title, !title.isEmpty {
+                Text(title)
+                    .font(editorial ? EditorialV35.cardTitleFont : Theme.Font.heading)
+                    .foregroundStyle(editorial ? EditorialV35.ink : Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            ExtensionViewStack(view: view, model: nil, cards: false, titles: true, link: .constant(nil))
+            ExtensionViewStack(view: resolved, model: nil, cards: false, titles: true, link: .constant(nil))
                 .environment(\.pluginUICompact, true)
+                .environment(\.extensionV14Runtime, editorial ? runtime : nil)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: Theme.Space.m)
+        .modifier(ShareCardSurface(editorial: editorial))
         .environment(\.extensionPicture, true)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ShareCardSurface: ViewModifier {
+    var editorial: Bool
+
+    func body(content: Content) -> some View {
+        if editorial {
+            content.editorialCard()
+        } else {
+            content.card(padding: Theme.Space.m)
+        }
     }
 }
 
@@ -293,7 +327,7 @@ nonisolated enum ShareCardWidth {
     /// The widest of the text's tables and code blocks drawn at their own width, as the card draws them.
     @MainActor static func natural(_ text: String) -> CGFloat {
         ShareCardBlocks.wide(text).map { block in
-            let r = ImageRenderer(content: Markdown(block).markdownTheme(.card).fixedSize())
+            let r = ImageRenderer(content: Markdown(SingleTildeEscape.apply(block)).markdownTheme(.card).fixedSize())
             r.proposedSize = .unspecified
             r.scale = 1
             return r.uiImage?.size.width ?? 0

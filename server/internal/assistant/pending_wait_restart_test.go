@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -12,31 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// delayedWaitTestStore adds revision CAS only to the durable-wait fixtures. The shared memStore deliberately keeps
-// its older, PutSetting-only capabilities because other APIs use those capabilities to reject unsupported writes.
-type delayedWaitTestStore struct {
-	Store
-	mu sync.Mutex
-}
-
-func (st *delayedWaitTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	var current delayedWaitDoc
-	if _, err := st.Store.Setting(ctx, key, &current); err != nil {
-		return false, err
-	}
-	if current.Revision != revision {
-		return false, nil
-	}
-	if err := st.Store.PutSetting(ctx, key, value); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func withDelayedWaitCAS(st Store) Store { return &delayedWaitTestStore{Store: st} }
 
 // These restart cases use the same store before and after replacing the manager. The PostgreSQL variants are the
 // integration cases; the shared-store variants keep the regression visible in a plain unit-test run.
@@ -54,7 +31,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
 	first.runRetry = time.Hour
-	first.sched.limitWait = func(time.Time, time.Time) time.Duration { return 0 } // already overdue
+	first.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 0 } // already overdue
 
 	// Hold the old watcher after its original wait but before it can claim or send the retry. This models losing the
 	// process without letting the old manager win the race against its replacement.
@@ -62,16 +39,22 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	releaseOld := make(chan struct{})
 	oldExited := make(chan struct{})
 	var once sync.Once
-	first.retryNow = func() time.Time {
+	first.schedule().SetRetryNow(func() time.Time {
 		once.Do(func() { close(oldAtDeadline) })
 		<-releaseOld
 		defer close(oldExited)
 		runtime.Goexit() // abandon this old-manager watcher without dispatching it
 		panic("unreachable")
-	}
+	})
 	t.Cleanup(func() {
 		close(releaseOld)
-		<-oldExited
+		// Only a watcher parked at its deadline is waited for. A test that failed before one got there must stay a
+		// failure, not hang its partition; one that arrives later passes the closed releaseOld and exits (#16028).
+		select {
+		case <-oldAtDeadline:
+			<-oldExited
+		default:
+		}
 	})
 
 	limitRun(t, n, first, nil)
@@ -86,16 +69,16 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 
 	// runNow in limitRun does not advance the ordinary interval schedule. Put its next ordinary run safely in the
 	// future so only restoration of the failed run's retry can dispatch on the replacement manager.
-	sc := first.loadSchedule(context.Background())
-	sc.mu.Lock()
-	i := sc.indexLocked("p")
+	sc := first.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	i := sc.IndexLocked("p")
 	if i < 0 {
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 		t.Fatal("the scheduled task disappeared")
 	}
-	sc.tasks[i].At = time.Now().Add(time.Hour)
-	err := first.saveLocked(sc, sc.tasks)
-	sc.mu.Unlock()
+	sc.Tasks[i].At = time.Now().Add(time.Hour)
+	err := first.schedule().SaveLocked(sc, sc.Tasks)
+	sc.Mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +165,8 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	first := newServiceOn(t, f, st)
 	startedTask(t, first, f)
 	ctx := context.Background()
-	first.taskWorking(ctx, "box", "s1")
-	f.setItems(proto.Item{ID: "answer-1", Kind: proto.KindText, Role: "assistant", Text: "Delivery verified", TS: time.Now()})
+	first.taskWorking(ctx, "box", "s1", startRow{})
+	f.setItems(turnPage("turn-1", "Delivery verified", true)...)
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
 		State: proto.StateIdle, LastText: "Delivery verified", UpdatedAt: time.Now(), Rev: 1})
 	if got := feedKinds(first, "conv1"); strings.Contains(got, "receipt") {
@@ -194,7 +177,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	f.hello.DoneDelayMS = int64(time.Hour / time.Millisecond)
 	f.mu.Unlock()
 	hub := &receiptSettleHub{fakeHub: f, read: make(chan struct{})}
-	first.hub = hub
+	setHub(first, hub)
 	hub.armed.Store(true)
 	first.taskTurnEndedAfter(ctx, "box", "s1", time.Now().Add(-time.Second)) // overdue: restore promptly
 	select {
@@ -216,38 +199,25 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 		return strings.Count(feedKinds(second, "conv1"), "receipt") == 1
 	})
 
-	waitFor(t, "the restored completion judgment", func() bool { return onlyTodo(second).DoneAt != nil })
-	doneAt := *onlyTodo(second).DoneAt
-	// Replaying the same closed turn after restoration is synchronous and must not add a second receipt or reopen
-	// completion handling.
+	waitFor(t, "the restored completion judgment", func() bool {
+		current := onlyTodo(second)
+		return current.Check != nil && current.Check.Verdict == verdictDone && current.DoneAt == nil && current.Supervision == nil
+	})
+	// Universal supervision does not close a judged task or invent a reviewer while main is absent. Once main is
+	// configured, the same recovered turn reaches its review without another receipt (#5732).
+	setSettings(t, second, func(v *Settings) { v.Main = "conv1" })
+	second.superviseWatch(ctx, time.Now())
+	waitFor(t, "the restored completion review", func() bool {
+		current := onlyTodo(second)
+		return current.Supervision != nil && current.Supervision.Supervisor == "conv1" && current.Supervision.State == reviewPending && current.DoneAt == nil
+	})
+	// Replaying the same closed turn after restoration is synchronous and must not add a second receipt or close the task.
 	second.taskTurnEnded(ctx, "box", "s1")
 	if got := strings.Count(feedKinds(second, "conv1"), "receipt"); got != 1 {
 		t.Fatalf("same-turn replay produced %d receipts, want 1", got)
 	}
-	if current := onlyTodo(second).DoneAt; current == nil || !current.Equal(doneAt) {
-		t.Fatalf("same-turn replay changed completion: %v, want %v", current, doneAt)
+	if current := onlyTodo(second); current.DoneAt != nil || current.Check == nil || current.Check.Verdict != verdictDone ||
+		current.Supervision == nil || current.Supervision.State != reviewPending {
+		t.Fatalf("same-turn replay changed completion or review: %+v", current)
 	}
-}
-
-// copyReceiptFixtureTasks mirrors the task/link snapshot that PostgreSQL reloads. planMemStore has no to-do tables;
-// the new manager's receipt and turn-ledger memory deliberately stays separate.
-func copyReceiptFixtureTasks(first, second *Service) {
-	first.todos.mu.RLock()
-	defer first.todos.mu.RUnlock()
-	second.todos.mu.Lock()
-	defer second.todos.mu.Unlock()
-	second.todos.todos = map[string]*Todo{}
-	for id, todo := range first.todos.todos {
-		copy := copyTodoLocked(todo)
-		second.todos.todos[id] = &copy
-	}
-	second.todos.activeBySession = map[[2]string]string{}
-	for ref, id := range first.todos.activeBySession {
-		second.todos.activeBySession[ref] = id
-	}
-	second.todos.spacesByKey = map[string]string{}
-	for ref, id := range first.todos.spacesByKey {
-		second.todos.spacesByKey[ref] = id
-	}
-	second.todos.loaded = true
 }

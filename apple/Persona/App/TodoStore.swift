@@ -1,24 +1,30 @@
 import Foundation
 import Observation
 import PersonaWire
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// Hub-wide todo list management (docs/assistant/todos.md, issue #401):
 /// The hub's todos, cached locally in StateCache, refreshed on {"type":"todos"} WS event and (re)connect.
 /// Supports 404 gracefully (older hubs without todos support: hides entrance, no error).
 @MainActor @Observable
 final class TodoStore {
-    static let shared = TodoStore(managers: .live, followsScene: true)
+    static let shared = TodoStore(managers: .live, pushes: .live, followsScene: true)
+    /// The app's own store once made, told when the tab in front changes (`frontChanged`) without being made for it.
+    private static weak var sceneStore: TodoStore?
 
     private(set) var todos: [TodoItem] = [] {
         didSet {
             byID = Self.index(todos)
             let q = QuietTasks(todos)
             if q != quiet { quiet = q } // read by the badges and the Mac's menu bar: told only when it changes
+            let f = Self.taskFollowers(todos)
+            if f != taskFollowers { taskFollowers = f } // read by Move To…: told only when it changes (P5)
         }
     }
+    /// The Agents that follow their task (#11391, rule 1 of the placement): the active Agents of the open to-dos a
+    /// conversation supervises (a direction's leader or the main conversation), as "machine/session". Move To… is not
+    /// offered for them or the sub-agent sessions under them; the hub's 409 `direction_supervised_task` covers a lag.
+    private(set) var taskFollowers: Set<String> = []
     private(set) var byID: [String: TodoItem] = [:]
     /// The quiet tasks and their agents (#1731), which stay off the island, notifications and badges.
     private(set) var quiet = QuietTasks()
@@ -37,8 +43,18 @@ final class TodoStore {
     private(set) var views: [String: TodoSummary] = [:]
     /// The list's counts as the hub sent them; nil from a hub without them. Pages read `countsSource`.
     private(set) var counts: TodoCounts?
+    /// The board's due buckets as the last read had them (#19376, the list's By Due Date): nil from a hub that sends
+    /// none, and until the first read. Not kept across launches: the buckets move at midnight.
+    private(set) var due: TodoBoardDue?
     /// The places (`GET /api/v1/todos/places`), read with the list while V1 is on and the hub lists `todo_places`.
     private(set) var places: TodoPlaces?
+    /// When the hub last answered a read of the list (kept with the views): the list says it while the hub is out of reach.
+    private(set) var readAt: Date?
+    /// How many reads of the list have begun: a write the hub answered is let go once a read begun after it has landed
+    /// (`TodoOutbox`).
+    @ObservationIgnored private(set) var readsBegun = 0
+    /// The `readAt` the views' cache entry was last written with.
+    @ObservationIgnored private var readAtKept: Date?
     /// Whether the views are known: kept from the last run, or a read of the list ended (answered or failed). Until
     /// then the V1 list draws nothing rather than filing its rows by the app's rules first and by the views a moment
     /// later.
@@ -47,6 +63,22 @@ final class TodoStore {
     let countsSource: TodoCountsSource
 
     @ObservationIgnored private let reads = CoalescedRefresh()
+    /// How a push is answered (`pushed`): the app's store waits between them, asks the revision first, and waits for the
+    /// pages while they are not in front; a test's own store reads at once unless it says otherwise.
+    @ObservationIgnored private let pushes: Pushes
+    /// A push came after the pushed reads' loop last looked: it reads once more.
+    @ObservationIgnored private var pushDirty = false
+    @ObservationIgnored private var pushAPI: APIClient?
+    @ObservationIgnored private var pushLoop: (id: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var pushLoops = 0
+    /// The wait for the pages while they are not in front: cancelled when one comes back.
+    @ObservationIgnored private var hiddenWait: Task<Void, Never>?
+    /// The hub-wide to-do revision the rows held are current at (#13804): from the list's own header, or a revision
+    /// read made before the list read that landed. nil: not known, and the next push reads the list.
+    @ObservationIgnored private(set) var revision: String?
+    /// The revision a pushed read was told before it read the list, and how many reads had begun then: a read begun
+    /// after that is at least as new, when its answer names none of its own.
+    @ObservationIgnored private var revisionAsked: (tag: String, readsBefore: Int)?
     @ObservationIgnored private var mutationRevision = 0
     @ObservationIgnored private var activeReadRevision: Int?
     @ObservationIgnored private var generation = 0
@@ -54,7 +86,8 @@ final class TodoStore {
     @ObservationIgnored private let cacheWriter: (@MainActor ([TodoItem]) -> Void)?
     @ObservationIgnored private let hubListChanged: @MainActor () -> Void
     @ObservationIgnored private let managers: Managers
-    @ObservationIgnored private let saver = Debouncer(.seconds(1))
+    /// Match the snapshot and Inbox cache cadence. The list still updates as soon as the hub answers.
+    @ObservationIgnored private let saver = Throttle(gap: .seconds(60))
     @ObservationIgnored private let v1: V1
     /// The views' cache entry is rewritten as a run's line moves: at most once per `Timing.saveGap`, and at once when the
     /// scene leaves the front.
@@ -71,6 +104,15 @@ final class TodoStore {
     @ObservationIgnored private var lastTimerRead = Date.distantPast
     /// Ends the first V1 launch's wait for the views (`viewsRead`) when the first read is slow.
     @ObservationIgnored private var holdTimer: Task<Void, Never>?
+    /// The hub listed `todo_places` in this run: its places are read on when a later hello leaves it out (a manager
+    /// reconnecting, as `TodosV1` keeps the view), so the place the owner picked never widens under them; only a 404 or
+    /// 405, or another hub, takes them away (plan S2-1).
+    @ObservationIgnored private var placesListed = false
+    /// The client the places route answered "not there" (404, 405): asked again only once the hello lists `todo_places`
+    /// anew, or for another hub or assistant, not on every read of the list (a 304 included).
+    @ObservationIgnored private var placesRefused: APIClient?
+    /// Whether the last hello read listed `todo_places`: one that lists it again asks the route again.
+    @ObservationIgnored private var placesFeature = false
     /// Counts again each `Timing.rulesTick` while a row is filed by the app's own rules, which read the clock.
     @ObservationIgnored private var rulesClock: Task<Void, Never>?
     /// The scene is in front: the timer runs only then (P9).
@@ -95,6 +137,13 @@ final class TodoStore {
         var api: @MainActor () -> APIClient? = { nil }
         /// The time the rows are filed at: the app's own rules read it (tests move it).
         var now: @MainActor () -> Date = { Date() }
+        /// The list's writes still on this device (`TodoOutbox.pending`): the rows and the numbers show them at once.
+        var pending: @MainActor () -> [String: TodoCountsSource.Pending] = { [:] }
+        /// The answers still on this device (`TodoOutbox.answering`): their asks count as answered at once.
+        var answering: @MainActor () -> [String: Set<String>] = { [:] }
+        /// The hub answered read `n` of the list (`readsBegun`), which has landed: the list's writes it shows are let go,
+        /// those that could not reach it go again. Only while V1 is on: no write is made without it.
+        var answered: @MainActor (_ read: Int) -> Void = { _ in }
         var timing = Timing()
 
         /// How long the store waits (tests make these short).
@@ -125,9 +174,46 @@ final class TodoStore {
                   loadCache: { StateCache.load(TodoStore.viewStateName, as: TodoViewCache.self) },
                   saveCache: { cache in
                       if let cache { StateCache.save(TodoStore.viewStateName, cache) } else { StateCache.remove(TodoStore.viewStateName) }
-                  })
+                  },
+                  pending: { TodoOutbox.shared.pending },
+                  answering: { TodoOutbox.shared.answering },
+                  answered: { TodoOutbox.shared.hubAnswered(read: $0) })
         }
     }
+
+    /// How the store answers the hub's `todos` pushes and the assistant's task feed (`pushed`). On a busy hub every
+    /// report of a running Agent pushes, and the whole list can be megabytes: read on each, the Persona page kept the
+    /// radio and a core busy. The other reads (connecting, switching hubs, a write's confirmation, pulling to refresh)
+    /// never wait for any of this.
+    struct Pushes {
+        /// How long after a pushed read ends the next may begin: the pushes meanwhile are one read, made after it.
+        var gap: Duration = .zero
+        /// While pushes keep coming, each trailing read waits twice as long as the last, up to this (never below `gap`);
+        /// a whole wait without a push goes back to `gap`. A busy Agent's reports, each changing the list, would
+        /// otherwise read it every `gap` for as long as it runs.
+        var maxGap: Duration = .zero
+        /// While no page that shows to-dos is in front (`shown`), a push waits for one to come back, at most this long,
+        /// so the counts and widgets still catch up. Zero: no wait.
+        var hiddenWait: Duration = .zero
+        /// Whether the hub's hello lists `todo_revision` (every manager answers `GET /api/v1/todos/revision`).
+        var revisionListed: @MainActor () -> Bool = { false }
+        /// Whether a page that shows to-dos (the Persona tab: its chat, To-dos and their details) is in front.
+        var shown: @MainActor () -> Bool = { true }
+        /// Asks whether the revision is still `known`; tests answer it themselves.
+        var revision: @MainActor (APIClient, String) async throws -> TodoRevisionAnswer = { try await $0.todoRevision(known: $1) }
+        /// Waits; tests wait on their own clock. Throws when cancelled.
+        var sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+        /// Every push reads the list (a test's own store, unless it says otherwise).
+        static var immediate: Pushes { Pushes() }
+        /// The app's.
+        static var live: Pushes {
+            .init(gap: .seconds(2), maxGap: .seconds(10), hiddenWait: .seconds(30),
+                  revisionListed: { AppModel.shared.hub?.hello.features.contains(TodoStore.revisionFeature) == true },
+                  shown: { AppModel.shared.selectedTabNow == .assistant })
+        }
+    }
+    static let revisionFeature = "todo_revision"
 
     /// Whose a to-do is on a hub with several managers (docs/assistant/managers.md "Pages"): the list is the hub's merged
     /// one, each to-do stamped with its `manager`; the pages list the current assistant's, a new one is made for it, and
@@ -163,7 +249,7 @@ final class TodoStore {
 
     /// The manager a new to-do of `owner` is made for and stamped with; nil with one manager, and before the roster is
     /// read.
-    private func manager(of owner: Owner) -> String? {
+    func manager(of owner: Owner) -> String? {
         guard managers.known(), let scope = managers.scope() else { return nil }
         switch owner {
         case .current: return scope.current
@@ -188,21 +274,24 @@ final class TodoStore {
 
     /// `followsScene`: the app's own store, whose `next_change_at` timer stops while the scene is not in front.
     init(cachedTodos: [TodoItem]? = nil,
-         cacheWriter: (@MainActor ([TodoItem]) -> Void)? = { StateCache.save(TodoStore.stateName, $0) },
+         cacheWriter: (@MainActor ([TodoItem]) -> Void)? = { StateCache.saveIfChanged(TodoStore.stateName, $0) },
          hubListChanged: @escaping @MainActor () -> Void = {
         AppModel.shared.summariesChanged() // its questions name their tasks
     }, managers: Managers = .one, read: @escaping Read = { try await $0.todos(etag: $1) }, v1: V1 = .live,
-         followsScene: Bool = false) {
+         pushes: Pushes = .immediate, followsScene: Bool = false) {
         self.read = read
+        self.pushes = pushes
         self.managers = managers
         self.v1 = v1
         viewSaver = Throttle(first: v1.timing.saveFirst, gap: v1.timing.saveGap)
-        countsSource = TodoCountsSource(scope: managers.scope, lookup: v1.lookup, now: v1.now)
+        countsSource = TodoCountsSource(scope: managers.scope, lookup: v1.lookup, now: v1.now, pending: v1.pending,
+                                        answering: v1.answering)
         let initial = cachedTodos ?? StateCache.load(Self.stateName, as: [TodoItem].self) ?? []
         let initialIndex = Self.index(initial)
         todos = initial
         byID = initialIndex
         quiet = QuietTasks(initial)
+        taskFollowers = Self.taskFollowers(initial) // as `todos`' didSet would, which a stored initial value skips
         lastPushed = initialIndex
         self.cacheWriter = cacheWriter
         self.hubListChanged = hubListChanged
@@ -214,14 +303,16 @@ final class TodoStore {
                 views = mine
                 counts = kept.counts
                 places = kept.places
+                readAt = kept.readAt
+                readAtKept = kept.readAt
                 changes = Self.changeMoments(views)
                 viewsRead = true
                 // The numbers the last run showed, until this one counts (the current assistant is the app model's).
                 countsSource.seed(kept.shownCounts, places: kept.shownPlaces)
             }
         }
-        #if canImport(UIKit)
         if followsScene {
+            Self.sceneStore = self
             active = UIApplication.shared.applicationState == .active
             let center = NotificationCenter.default
             sceneObservers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) {
@@ -231,7 +322,6 @@ final class TodoStore {
                 @Sendable [weak self] _ in MainActor.assumeIsolated { self?.sceneActive(false) }
             })
         }
-        #endif
         boundHold()
         // Switching assistants counts again inside the source: the clock follows whatever moved `byRules`.
         countsSource.byRulesChanged = { [weak self] in self?.armRulesClock() }
@@ -245,6 +335,15 @@ final class TodoStore {
         return result
     }
 
+    /// `taskFollowers` of `list`: the hub's `openSupervisedTask` (not done, a supervisor named) and its active Agents.
+    nonisolated static func taskFollowers(_ list: [TodoItem]) -> Set<String> {
+        var out: Set<String> = []
+        for todo in list where todo.doneAt == nil && !(todo.supervision?.supervisor ?? "").isEmpty {
+            for agent in todo.agents where agent.isActive { out.insert(agent.machineID + "/" + agent.sessionID) }
+        }
+        return out
+    }
+
     /// The to-dos the pages list: the current assistant's, on a hub with several. `todos` stays whole: an agent's to-do
     /// and a quiet task are found whichever assistant's they are, and another assistant's opens from a link as itself.
     var scopedTodos: [TodoItem] {
@@ -254,7 +353,17 @@ final class TodoStore {
     var openTodos: [TodoItem] { scopedTodos.filter { !$0.isDone } }
     /// The To-dos badge (the drawer, the Mac's sidebar): the current assistant's open todos, quiet tasks left out (#1731,
     /// the main conversation tells about them). The list itself still has them.
-    var badgeCount: Int { scopedTodos.count(where: { !$0.isDone && !$0.quiet }) }
+    var badgeCount: Int { scopedTodos.count(where: Self.countsForOwner) }
+
+    /// Whether an open to-do counts in the badge: one the owner made (no `origin`), or one a conversation handed out that
+    /// waits on the owner (a decision, a check only they can do, a delivery for them to accept). A handed-out task nothing
+    /// works on is its supervisor's to pick up, not the owner's, so it is not counted, as the web's `ownerNeeds` leaves
+    /// it out (docs/designs cards rule 2, #13702).
+    static func countsForOwner(_ todo: TodoItem) -> Bool {
+        guard !todo.isDone, !todo.quiet else { return false }
+        if (todo.origin ?? "").isEmpty { return true }
+        return todo.waitsForOwner || todo.reviewState == .userCheck || todo.delivery?.waitsForOwner == true
+    }
 
     /// The manager a request about to-do `id` names: its own, as the list stamped it, whichever assistant is current
     /// (docs/protocol/protocol.md "Per-manager routing"); none for the default's, or one the list doesn't have.
@@ -265,11 +374,11 @@ final class TodoStore {
         (injected ?? AppModel.shared.api)?.manager(named(id))
     }
 
-    /// An answer about one to-do comes from its manager without a stamp: it keeps the one the list gave it.
+    /// A write reply can omit the manager stamp and classification carried by the list.
     private func stamped(_ answer: TodoItem, as manager: String?) -> TodoItem {
-        guard answer.manager == nil, let manager else { return answer }
         var answer = answer
-        answer.manager = manager
+        answer.manager = answer.manager ?? manager
+        if let previous = byID[answer.id] { answer.keepListClassification(from: previous) }
         return answer
     }
 
@@ -277,6 +386,14 @@ final class TodoStore {
         generation += 1
         lastRead = nil
         reads.reset()
+        pushLoop?.task.cancel()
+        pushLoop = nil
+        hiddenWait?.cancel()
+        hiddenWait = nil
+        pushDirty = false
+        pushAPI = nil
+        revision = nil
+        revisionAsked = nil
         activeReadRevision = nil
         loading = false
         changingSpaces = false
@@ -285,9 +402,16 @@ final class TodoStore {
         isSupported = true
         spacesSupported = false
         persist([])
+        flushCache() // the previous hub's rows must not survive a switch or sign-out
         views = [:]
         counts = nil
+        due = nil
         places = nil
+        placesListed = false
+        placesRefused = nil
+        placesFeature = false
+        readAt = nil
+        readAtKept = nil
         viewsRead = false
         changes = []
         firedFor = .distantPast
@@ -329,6 +453,73 @@ final class TodoStore {
         reads.invalidate { [self] in await fetch(api: api) }
     }
 
+    /// The hub pushed `todos`, or the assistant's feed brought a task, receipt, review or report (`TasksStore`): the
+    /// list may have changed. Answered by `pushes`: the first push after a quiet spell reads at once; the pushes during
+    /// a read and the wait after it are one read after that wait (so the last state always lands), the wait doubling
+    /// from `gap` to `maxGap` while they keep coming and back to `gap` after a whole wait without one. While the hub
+    /// lists `todo_revision` the cheap revision is asked first and an unchanged one reads nothing; while no page that
+    /// shows to-dos is in front, a push waits for one (`hiddenWait`).
+    func pushed(api: APIClient? = nil) {
+        if let api { pushAPI = api }
+        pushDirty = true
+        guard pushLoop == nil else { return }
+        pushLoops += 1
+        let id = pushLoops, requested = generation
+        let task = Task { [self] in
+            defer { if pushLoop?.id == id { pushLoop = nil } }
+            var wait = pushes.gap
+            while pushDirty, generation == requested, !Task.isCancelled {
+                if !pushes.shown(), pushes.hiddenWait > .zero {
+                    let held = Task { [self] in _ = try? await pushes.sleep(pushes.hiddenWait) }
+                    hiddenWait = held
+                    await held.value
+                    if hiddenWait == held { hiddenWait = nil }
+                    guard generation == requested, !Task.isCancelled else { return }
+                }
+                pushDirty = false
+                await pushedRead(api: pushAPI, generation: requested)
+                guard generation == requested, !Task.isCancelled else { return }
+                // The pushes during the read and this wait are one read after it.
+                if wait > .zero { try? await pushes.sleep(wait) }
+                // Still coming: the next read waits longer. A whole wait without one ends the loop, and the next push
+                // starts again from `gap`.
+                if pushDirty { wait = min(wait * 2, max(pushes.maxGap, pushes.gap)) }
+            }
+        }
+        pushLoop = (id, task)
+    }
+
+    /// Whether a pushed read is under way or waiting (tests).
+    var pushing: Bool { pushLoop != nil }
+
+    /// Waits until the pushed reads are done (tests).
+    func pushesSettled() async {
+        while let loop = pushLoop { await loop.task.value }
+    }
+
+    /// The tab in front changed (`AppModel.selectedTab`): a push waiting for the pages reads now if they are back.
+    static func frontChanged() { sceneStore?.shownChanged() }
+
+    func shownChanged() {
+        guard pushes.shown() else { return }
+        hiddenWait?.cancel()
+    }
+
+    /// One pushed read: the revision first while the hub has it and one is known (unchanged: nothing to read; a failure
+    /// of any kind, an older manager's 409 included: the list), then the list as every automatic read does.
+    private func pushedRead(api injected: APIClient?, generation requested: Int) async {
+        if pushes.revisionListed(), let known = revision, let api = (injected ?? AppModel.shared.api)?.manager(nil) {
+            let answer = try? await pushes.revision(api, known)
+            guard generation == requested, !Task.isCancelled else { return }
+            switch answer {
+            case .unchanged?: return
+            case .changed(let tag?)?: revisionAsked = (tag, readsBegun)
+            default: break
+            }
+        }
+        await reload(api: injected).value
+    }
+
     /// Manual refresh shares an eligible read, without starting a parallel GET or adding delay.
     func refresh(api: APIClient? = nil) async {
         let staleRead = activeReadRevision.map { $0 != mutationRevision } ?? false
@@ -345,6 +536,8 @@ final class TodoStore {
         guard let api = (injected ?? AppModel.shared.api)?.manager(nil) else { return }
         let requestedGeneration = generation
         let requestedRevision = mutationRevision
+        readsBegun += 1
+        let readNumber = readsBegun
         activeReadRevision = requestedRevision
         loading = true
         defer {
@@ -365,11 +558,22 @@ final class TodoStore {
             } else {
                 return // a 304 to a tag this store did not send
             }
+            // The revision these rows are current at: the answer's own, else one asked before this read began; none
+            // when neither (the next push reads the list).
+            let asked = revisionAsked.flatMap { readNumber > $0.readsBefore ? $0.tag : nil }
+            revision = answer.revision ?? asked
+            if asked != nil { revisionAsked = nil }
             let list = page.list ?? []
             isSupported = true
             spacesSupported = TodosLogic.supportsSpaces(list)
+            let at = v1.now()
+            readAt = at
             apply(list, recounting: false)
             applyView(page.views, page.counts)
+            if page.due != due { due = page.due }
+            // When it was read is kept with the views, at least once a minute when nothing else changed: a relaunch while
+            // offline says the time the hub last answered, not the last time a view changed.
+            if readAtKept.map({ at.timeIntervalSince($0) >= 60 }) ?? true { persistView() }
             recount()
             error = nil
             viewsRead = true
@@ -379,11 +583,13 @@ final class TodoStore {
                 hubListChanged()
             }
             await readPlaces(api, listChanged: answer.list != nil, generation: requestedGeneration)
+            if v1.isOn(), generation == requestedGeneration { v1.answered(readNumber) }
         } catch let apiErr where TodosLogic.isOldHub(apiErr) {
             guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
             // Older hub without todos: hide entrance without error
             isSupported = false
             spacesSupported = false
+            if due != nil { due = nil }
             error = nil
             viewsRead = true
         } catch {
@@ -412,25 +618,32 @@ final class TodoStore {
         armTimer()
     }
 
-    /// The places, read with the list while V1 is on and the hub lists them: again only when the list changed (a 304
-    /// changes none of its numbers). A hub or manager without the route ("not there"), or a hub whose hello stopped
-    /// listing them, has none (All only); any other failure keeps the last until the next read.
+    /// The places, read with the list while V1 is on and the hub has listed them in this run: again only when the list
+    /// changed (a 304 changes none of its numbers). A hub or manager without the route ("not there"), or a hub that has
+    /// not listed them, has none (All only), and is not asked again until its hello lists them anew; any other failure
+    /// keeps the last until the next read.
     private func readPlaces(_ api: APIClient, listChanged: Bool, generation requested: Int) async {
         guard v1.isOn() else { return }
-        guard v1.features().places else {
+        let listed = v1.features().places
+        if listed, !placesFeature { placesRefused = nil }
+        placesFeature = listed
+        if listed { placesListed = true }
+        guard placesListed else {
             guard places != nil else { return }
             places = nil
             persistView()
             recount()
             return
         }
-        guard listChanged || places == nil else { return }
+        guard !api.sameSettingsScope(as: placesRefused), listChanged || places == nil else { return }
         do {
             let read = try await api.todoPlaces()
             guard generation == requested, !Task.isCancelled, read != places else { return }
             places = read
         } catch let error where TodoNotThere.matches(error) {
-            guard generation == requested, places != nil else { return }
+            guard generation == requested else { return }
+            placesRefused = api
+            guard places != nil else { return }
             places = nil
         } catch {
             return
@@ -442,10 +655,11 @@ final class TodoStore {
     /// Read when the write is made, so a burst of reads is written once, with the numbers they ended on.
     private func persistView() {
         guard v1.isOn(), let save = v1.saveCache else { return }
+        readAtKept = readAt
         viewSaver.run { [weak self] in
             guard let self else { return }
             save(TodoViewCache(views: views, counts: counts, places: places, shownCounts: countsSource.counts,
-                               shownPlaces: countsSource.places))
+                               shownPlaces: countsSource.places, readAt: readAt))
         }
     }
 
@@ -544,6 +758,10 @@ final class TodoStore {
         armRulesClock()
     }
 
+    static func flushSharedCache() { sceneStore?.flushCache() }
+
+    func flushCache() { saver.flush() }
+
     private func persist(_ list: [TodoItem]) {
         guard let cacheWriter else { return }
         saver.run { cacheWriter(list) }
@@ -551,6 +769,16 @@ final class TodoStore {
 
     func todo(id: String) -> TodoItem? {
         byID[id]
+    }
+
+    /// The id to-do `id`'s view lists for its decision asked at `round` (the accept route's `asked_at`), so an answer
+    /// from the Needs You tray moves the numbers as one from its row does; "" when its view lists none.
+    func askID(todo id: String, round: String) -> String {
+        let moment = JSON.parseDate(round)
+        return views[id]?.asks?.first { ask in
+            guard let r = ask.round else { return false }
+            return r == round || (moment != nil && JSON.parseDate(r) == moment)
+        }?.id ?? ""
     }
 
     /// A new to-do is the current assistant's (or `owner`'s): its manager is named, and the answer stamped with it.
@@ -618,33 +846,84 @@ final class TodoStore {
             apply(updated)
         }
         return Task {
+            guard generation == targetGeneration else { return false }
             do {
                 try await updatePlan(id: id, APIClient.TodoPlanChange(due: due), api: api)
                 return true
             } catch {
-                // Back as it was: only this to-do, so what else changed meanwhile stays.
-                guard generation == targetGeneration else { return false }
-                mutationRevision += 1
-                var back = todos
-                if let idx = back.firstIndex(where: { $0.id == id }) {
-                    back[idx] = before
-                    apply(back)
-                }
-                // Felt as well as shown (offline has its own haptic, in `notDone`).
-                if !error.isOffline { Haptics.error() }
-                AppModel.shared.show(error)
+                putBack(before, generation: targetGeneration, error)
                 return false
             }
         }
     }
 
+    /// Files to-do `id` under a knowledge-base project (its slug, "" for none; the To-dos list's menu, #10465): drawn there
+    /// at once, as `reschedule` moves a due date; a failed save puts it back and says why. The task ends with whether it
+    /// was saved.
+    @discardableResult
+    func refile(_ id: String, project: String, api: APIClient? = nil) -> Task<Bool, Never> {
+        guard let before = todo(id: id) else { return Task { false } }
+        let targetGeneration = generation
+        mutationRevision += 1
+        var updated = todos
+        if let idx = updated.firstIndex(where: { $0.id == id }) {
+            updated[idx].project = project.isEmpty ? nil : project
+            apply(updated)
+        }
+        return Task {
+            guard generation == targetGeneration else { return false }
+            do {
+                try await updatePlan(id: id, APIClient.TodoPlanChange(project: project), api: api)
+                return true
+            } catch {
+                putBack(before, generation: targetGeneration, error)
+                return false
+            }
+        }
+    }
+
+    /// Surfaces a failed explicit to-do write (`toggleDone`, `reschedule`, `refile`, `delete`): `AppModel.show`
+    /// silences timeouts under `isQuiet` (intended for retried background reads), so a timed-out write that rolled
+    /// back instead shows an explicit error toast.
+    static func reportWriteFailure(_ error: Error,
+                                   show: @MainActor (Error) -> Void = { AppModel.shared.show($0) },
+                                   toast: @MainActor (Toast) -> Void = { AppModel.shared.toast = $0 }) {
+        if error.isTimeout {
+            let message = if let api = error as? APIError, api.userMessage != nil {
+                api.localizedDescription
+            } else {
+                (error as? APIError)?.businessMessage
+                    ?? String(localized: "The request timed out. Try again later.")
+            }
+            toast(Toast(message, style: .error))
+            Haptics.error()
+            return
+        }
+        show(error)
+    }
+
+    /// A change drawn before the hub answered failed: the to-do back as it was (only it, so what else changed meanwhile
+    /// stays), and why, felt as well as shown (offline has its own haptic, in `notDone`).
+    private func putBack(_ before: TodoItem, generation targetGeneration: Int, _ error: Error) {
+        guard generation == targetGeneration else { return }
+        mutationRevision += 1
+        var back = todos
+        if let idx = back.firstIndex(where: { $0.id == before.id }) {
+            back[idx] = before
+            apply(back)
+        }
+        Self.reportWriteFailure(error)
+    }
+
     /// `api` is the client to write through (tests pass a fake hub's); the app uses the current hub connection.
     /// Closes an open to-do or reopens a closed one. `done` says which when the row knows better than `doneAt`: a failed
     /// start waiting on the owner reads open and is closed for good (#3713, `TodoTriageLogic.checksAsOpen`).
-    func toggleDone(_ todo: TodoItem, done: Bool? = nil, api: APIClient? = nil) {
+    @discardableResult
+    func toggleDone(_ todo: TodoItem, done: Bool? = nil, api: APIClient? = nil,
+                    onFailure: (@MainActor (Error) -> Void)? = nil) -> Task<Bool, Never> {
         let targetGeneration = generation
         let newDone = done ?? !todo.isDone
-        let original = todos
+        let before = byID[todo.id] ?? todo
         // Optimistic update; a read already in flight cannot replace it.
         mutationRevision += 1
         var updated = todos
@@ -653,15 +932,23 @@ final class TodoStore {
             updated[idx].startError = nil // closed by the owner, or reopened: no longer failed (the hub does the same)
             apply(updated)
         }
-        Task {
+        return Task {
+            guard generation == targetGeneration else { return false }
             do {
                 _ = try await update(id: todo.id, done: newDone, api: api)
+                return generation == targetGeneration
             } catch {
-                // Revert on failure: `todos` already holds the optimistic list, so put back the one saved before it.
-                guard generation == targetGeneration else { return }
+                // Revert only this to-do on failure so concurrent updates to other to-dos during a long confirmation
+                // wait stay intact.
+                guard generation == targetGeneration else { return false }
                 mutationRevision += 1
-                apply(original)
-                AppModel.shared.show(error)
+                var back = todos
+                if let idx = back.firstIndex(where: { $0.id == before.id }) {
+                    back[idx] = before
+                    apply(back)
+                }
+                if let onFailure { onFailure(error) } else { Self.reportWriteFailure(error) }
+                return false
             }
         }
     }
@@ -719,6 +1006,11 @@ final class TodoStore {
         try await confirmed(id, api: api) { try await $0.clearSomeday(id: id) }
     }
 
+    /// Applies a write's returned to-do immediately, then confirms it with the same list read as other confirmed writes.
+    func applyConfirmed(_ result: TodoItem, api: APIClient) async throws {
+        try await confirmed(result.id, api: api) { _ in result }
+    }
+
     /// Restore on an inactive to-do: the hub's, so every device sees it (the app's own rules keep theirs on the device,
     /// `TodoRestores`, for hubs without `todo_view`).
     func restore(id: String, api injected: APIClient? = nil) async throws {
@@ -737,6 +1029,132 @@ final class TodoStore {
         if let idx = updated.firstIndex(where: { $0.id == id }) { updated[idx] = res } else { updated.insert(res, at: 0) }
         apply(updated)
         await confirmWrite(api: api)
+    }
+
+    /// One of the list's writes held on the device (`TodoOutbox`), sent with its op id through the to-do's own assistant
+    /// (`manager`, its stamp when the list no longer has it; a new one's, the assistant it is made for). Its answer takes
+    /// the row's place, and the list is read again for the view. Answers the new to-do's id for a create.
+    /// `answered`: told as the hub answers, before the row is put in its place, with the new to-do's id and how many reads
+    /// had begun: the outbox keeps it on disk as answered (never sent again), and lets it go once a later read lands.
+    func write(_ write: TodoOutbox.Write, todo id: String, manager stamp: String?, opID: UUID,
+               answered: @MainActor (TodoOutbox.Answer) -> Void = { _ in }, api injected: APIClient? = nil) async throws -> String? {
+        let owner = byID[id]?.manager ?? stamp
+        guard let api = (injected ?? AppModel.shared.api)?.manager(managers.naming(owner)) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        let targetGeneration = generation
+        var created: String?
+        switch write {
+        case .done(let done):
+            let res = try await stamped(api.setTodoDone(id: id, done: done, opID: opID), as: owner)
+            answered(.init(read: readsBegun))
+            guard generation == targetGeneration else { return nil }
+            replace(res)
+        case .someday(let on):
+            let res = try await stamped(on ? api.setSomeday(id: id, until: nil, opID: opID) : api.clearSomeday(id: id, opID: opID),
+                                        as: owner)
+            answered(.init(read: readsBegun))
+            guard generation == targetGeneration else { return nil }
+            replace(res)
+        case .delete:
+            do {
+                try await api.deleteTodo(id: id, opID: opID)
+            } catch where TodoNotThere.deleted(error) {
+                // Gone already (deleted on another device, or a repeat whose first answer was lost): what this one asked for.
+            }
+            answered(.init(read: readsBegun))
+            guard generation == targetGeneration else { return nil }
+            mutationRevision += 1
+            apply(todos.filter { $0.id != id })
+        case .create(let title, let notes, let dueAt, let dueDate, let project):
+            let res = try await stamped(api.createTodo(title: title, notes: notes, dueAt: dueAt, dueDate: dueDate, project: project,
+                                                       opID: opID), as: stamp)
+            // Before its row is put in: the one recount that follows sees the hub's row and no longer the drawn one.
+            answered(.init(created: res.id, read: readsBegun))
+            guard generation == targetGeneration else { return res.id }
+            created = res.id
+            replace(res)
+        case .answer(let a):
+            try await answer(a, todo: id, opID: opID, api: api)
+            answered(.init(read: readsBegun))
+            guard generation == targetGeneration else { return nil }
+        }
+        await confirmWrite(api: api)
+        return created
+    }
+
+    /// An answer to one of to-do `id`'s own asks (#10465; proposal 3.7): through the asks route while the hub lists
+    /// `todo_asks`, else today's accept route (a decision, by its round) or retry route. A manager that reconnected at an
+    /// older version answers the asks route 404 or 405 without the route's codes (`TodoAskRefusal.routeMissing`): today's
+    /// routes then, which take no op id. A step's ask lifted onto its parent's row goes to the asks route on the parent,
+    /// which names it, and to today's routes on the step itself. The view that shows it comes with the read after it.
+    private func answer(_ a: TodoOutbox.AskAnswer, todo id: String, opID: UUID, api: APIClient) async throws {
+        if v1.features().asks, !a.ask.isEmpty {
+            do {
+                _ = try await api.answerAsk(todo: id, ask: a.ask, a.body, opID: opID)
+                return
+            } catch where TodoAskRefusal.routeMissing(error) {}
+        }
+        let target = a.step ?? id
+        if a.kind == OwnerAskKind.retry {
+            _ = try await api.retryTodo(target)
+            return
+        }
+        guard let round = a.round else {
+            // No round to answer by (an ask from a newer manager the accept route cannot name): nothing went.
+            throw APIError(status: 409, message: String(localized: "Already handled"), fields: ["code": TodoAskRefusal.stale])
+        }
+        try await api.acceptTodo(target, askedAt: round, option: a.option, response: a.response)
+    }
+
+    /// A fixed answer from the Needs You tray ("You Decide", …) to to-do `id`'s decision asked at `round`, which is not
+    /// held: through the asks route with an op id of its own while the hub lists `todo_asks` and the view names the
+    /// decision, else (or where the manager lacks the route) today's accept route.
+    func respond(todo id: String, round: String, response: String, api injected: APIClient? = nil) async throws {
+        guard let api = (injected ?? AppModel.shared.api)?.manager(managers.naming(byID[id]?.manager)) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        let ask = askID(todo: id, round: round)
+        if v1.features().asks, !ask.isEmpty {
+            do {
+                _ = try await api.answerAsk(todo: id, ask: ask, TodoAskAnswer(response: response), opID: UUID())
+                return
+            } catch where TodoAskRefusal.routeMissing(error) {}
+        }
+        try await api.acceptTodo(id, askedAt: round, response: response)
+    }
+
+    /// Where to-do `todo`'s decision asked at `round` takes an answer in the owner's own words (#24485): the decision
+    /// its view lists, else its routed conversation, else (while the hub lists `todo_asks`) the round's own ask; nil:
+    /// none, and Other… opens the to-do as before.
+    func replyTarget(todo: TodoItem, round: String) -> DecisionReplies.Target? {
+        DecisionReplies.target(viewAsk: askID(todo: todo.id, round: round), origin: todo.origin, round: round,
+                               asks: v1.features().asks)
+    }
+
+    /// A decision answered in the owner's own words (#24485): through the asks route with `text`, or the routed
+    /// conversation with its round, either with `opID`. True when it reached the Agent; false: recorded, and the
+    /// to-do's supervisor passes it on (`delivered: none`).
+    func answerInWords(todo id: String, round: String, _ target: DecisionReplies.Target, text: String, opID: UUID,
+                       api injected: APIClient? = nil) async throws -> Bool {
+        guard let api = (injected ?? AppModel.shared.api)?.manager(managers.naming(byID[id]?.manager)) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        switch target {
+        case .ask(let ask):
+            return try await api.answerAsk(todo: id, ask: ask, TodoAskAnswer(text: text), opID: opID).delivered != "none"
+        case .conversation(let conversation):
+            _ = try await api.route(conversation: conversation, todoID: id, text: text, askedAt: round, opID: opID)
+            return true
+        }
+    }
+
+    /// `item` in its row's place, a new one first; a read already in flight cannot put the old one back.
+    private func replace(_ item: TodoItem) {
+        mutationRevision += 1
+        var updated = todos
+        if let idx = updated.firstIndex(where: { $0.id == item.id }) { updated[idx] = item } else { updated.insert(item, at: 0) }
+        apply(updated)
     }
 
     func linkAgent(todoID: String, machineID: String, sessionID: String, api injected: APIClient? = nil) async throws {
@@ -845,7 +1263,9 @@ final class TodoStore {
         if target.isSpace && changingSpaces {
             throw APIError(status: 409, message: String(localized: "Updating projects. Try again in a moment."))
         }
+        let targetGeneration = generation
         let created = try await create(title: title, owner: owner, api: api)
+        guard generation == targetGeneration else { return nil }
         do {
             try await link(target, to: created.id, api: api)
             return nil
@@ -864,4 +1284,6 @@ nonisolated struct TodoViewCache: Codable, Equatable, Sendable {
     /// The numbers and places the pages showed (`TodoCountsSource`, the current assistant's), drawn in the first frame.
     var shownCounts: TodoCounts?
     var shownPlaces: [TodoPlace]?
+    /// When the hub last answered a read of the list (`TodoStore.readAt`).
+    var readAt: Date?
 }

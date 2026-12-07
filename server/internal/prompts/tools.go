@@ -12,6 +12,19 @@ type Translation struct{ Language, Target string }
 func RenderTranslateTexts(in Translation) string { return render("tools/translate_texts", in) }
 func RenderTranslateMail(in Translation) string  { return render("tools/translate_mail", in) }
 
+// RenderTranslateSegments asks for a reply's blocks translated one by one, as tools/translate_segments_input writes
+// them (assistant/inbox_translate_stream.go).
+func RenderTranslateSegments(in Translation) string { return render("tools/translate_segments", in) }
+
+// TranslateSegment is one block of a reply as the translation model reads it: its id and its text, the spans it
+// must keep already replaced by ⟦n⟧.
+type TranslateSegment struct{ ID, Text string }
+
+// RenderTranslateSegmentsInput is the blocks as the translation model reads them, one <seg> per line.
+func RenderTranslateSegmentsInput(segments []TranslateSegment) string {
+	return render("tools/translate_segments_input", segments)
+}
+
 // RenderTranslateMailInput is the mail as the translation model reads it.
 func RenderTranslateMailInput(language, subject, text string) string {
 	return render("tools/translate_mail_input", struct{ Language, Subject, Text string }{language, subject, text})
@@ -24,7 +37,7 @@ type LauncherRunTurn struct {
 }
 
 // RenderLauncherRunInput is a conversation of several turns as one prompt, for a CLI run that takes a single message
-// (assistant/models_run.go).
+// (assistant/models/models_run.go).
 func RenderLauncherRunInput(turns []LauncherRunTurn) string {
 	return render("tools/launcher_run_input", turns)
 }
@@ -32,7 +45,7 @@ func RenderLauncherRunInput(turns []LauncherRunTurn) string {
 // RenderLauncherCheck is the one-word prompt Settings › Models' "Test" runs a launcher with (tools/launcher_check).
 func RenderLauncherCheck() string { return render("tools/launcher_check", nil) }
 
-// SessionTitle is the system prompt naming an assistant conversation after its first turn (tools/session_title):
+// SessionTitle is the system prompt naming an assistant conversation from its early turns (tools/session_title):
 // "kind | topic" (in Chinese). The kind words stay Chinese whatever the language (the assistant parses them, titleKinds).
 type SessionTitle struct {
 	// Language is the topic's language by its own name ("English", "Japanese" written in Japanese); "" is Chinese, as before i18n.
@@ -42,11 +55,23 @@ type SessionTitle struct {
 
 func RenderSessionTitle(t SessionTitle) string { return render("tools/session_title", t) }
 
-// SessionTitleInput is what the title model reads: the first exchange, and its last answer when that broke the format.
+// SessionTitleContext is a compact excerpt of context that a user handed into the conversation.
+type SessionTitleContext struct {
+	Title, Source, Excerpt string
+}
+
+// SessionTitleExchange is the title model's excerpt of one early turn.
+type SessionTitleExchange struct {
+	User, Reply string
+	Contexts    []SessionTitleContext
+}
+
+// SessionTitleInput is what the title model reads. It includes follow-up exchanges only during refinement.
 // Source is the title the extension that opened the conversation gave it ("" for none, #3758): a hint, not the title.
 type SessionTitleInput struct {
 	SessionTitle
-	First, Reply, Retry, Source string
+	Exchanges     []SessionTitleExchange
+	Retry, Source string
 }
 
 func RenderSessionTitleInput(in SessionTitleInput) string {
@@ -54,7 +79,7 @@ func RenderSessionTitleInput(in SessionTitleInput) string {
 }
 
 // JSONSchema is an extension's system prompt (may be empty) and the JSON Schema its reply must match, indented
-// (tools/json_schema, model.complete's json_schema; assistant/model_rpc.go).
+// (tools/json_schema, model.complete's json_schema; assistant/models/model_rpc.go).
 type JSONSchema struct{ System, Schema string }
 
 func RenderJSONSchema(in JSONSchema) string { return render("tools/json_schema", in) }

@@ -257,7 +257,8 @@ class SigningProfileConfigTests(unittest.TestCase):
         self.assertEqual(signing.TARGET_GROUPS[signing.LIVE], config.app_group(cfg))
         self.assertIn('APP_GROUPS', signing.TARGETS[signing.WATCH][2])
         self.assertIn('APP_GROUPS', signing.TARGETS[signing.WATCH_WIDGETS][2])
-        profile = {'attributes': {'profileState': 'ACTIVE', 'profileContent': 'fixture'}}
+        profile = {'attributes': {'name': 'Fixture Watch Profile', 'profileType': 'IOS_APP_STORE',
+                                  'profileState': 'ACTIVE', 'profileContent': 'fixture'}}
         with patch.object(signing, 'get_all', return_value=[profile]), \
              patch.object(signing, 'groups', return_value=[config.app_group(cfg)]):
             signing.profile('fixture-id', 'Fixture Watch Profile', 'fixture-cert', check_only=True,
@@ -294,6 +295,10 @@ class ReleaseProjectGenerationTests(unittest.TestCase):
         shutil.copytree(self.APPLE, root / 'apple', ignore=shutil.ignore_patterns(
             '*.xcodeproj', 'build', 'DerivedData', '.build', 'Config.xcconfig', 'PersonaOptIn.entitlements',
             'PersonaSiriCalls.entitlements', 'PersonaCarPlay.entitlements'))
+        shared_about = Path('android/refract/about/AboutVersionRow.swift')
+        if (ROOT / shared_about).is_file():
+            (root / shared_about).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / shared_about, root / shared_about)
         cfg = {'app': {'bundle_id': self.BID, 'team_id': 'EXAMPLE', **app}}
         with patch.object(config, 'ROOT', str(root)):
             config.xcconfig(cfg)
@@ -462,13 +467,17 @@ class SiriCallsConfigTests(unittest.TestCase):
     def test_the_overlay_is_included_only_by_the_switch(self):
         project = (self.APPLE / 'project.yml').read_text()
         self.assertIn('  - path: siri-calls.yml\n    enable: ${PERSONA_SIRI_CALLS}\n', project)
+        self.assertIn('        NSSiriUsageDescription: ', project)
         overlay = (self.APPLE / 'siri-calls.yml').read_text()
         self.assertIn('PRODUCT_BUNDLE_IDENTIFIER: $(PERSONA_BUNDLE_ID).callintents\n', overlay)
         self.assertIn('INFOPLIST_FILE: PersonaCallIntents/Info.plist\n', overlay)
-        # Off by default: the tracked plist and entitlements XcodeGen writes have neither Siri key.
+        self.assertNotIn('plutil -replace NSSiriUsageDescription', overlay)
+        # NSSiriUsageDescription stays in project.yml and the tracked Info.plist (ITMS-90683: the iOS target always
+        # links Intents), while PersonaSiriCalls and the Siri entitlement remain off by default.
         with open(self.APPLE / 'Persona/Resources/Info.plist', 'rb') as f:
             info = plistlib.load(f)
-        self.assertNotIn('NSSiriUsageDescription', info)
+        self.assertTrue(info.get('NSSiriUsageDescription'))
+        self.assertNotEqual(info.get('NSSiriUsageDescription'), 'NSSiriUsageDescription')
         self.assertNotIn('PersonaSiriCalls', info)
         with open(self.APPLE / config.APP_ENTITLEMENTS, 'rb') as f:
             self.assertNotIn('com.apple.developer.siri', plistlib.load(f))
@@ -495,13 +504,20 @@ class SiriCallsConfigTests(unittest.TestCase):
                 self.assertTrue(all(e.count('Persona') == 2 for e in phrases[0]['IntentExamples']), phrases)
 
     def test_the_purpose_string_is_translated_as_info_plist_says_it(self):
-        overlay = (self.APPLE / 'siri-calls.yml').read_text()
-        line = next(l for l in overlay.splitlines() if l.strip().startswith('NSSiriUsageDescription='))
-        english = json.loads(line.split('=', 1)[1].strip())
+        project = (self.APPLE / 'project.yml').read_text()
+        line = next(l for l in project.splitlines() if l.strip().startswith('NSSiriUsageDescription:'))
+        project_english = json.loads(line.split(':', 1)[1].strip())
+        with open(self.APPLE / 'Persona/Resources/Info.plist', 'rb') as f:
+            plist_english = plistlib.load(f).get('NSSiriUsageDescription')
+        self.assertEqual(plist_english, project_english)
         catalog = json.loads((self.APPLE / 'Persona/Resources/InfoPlist.xcstrings').read_text())
         units = catalog['strings']['NSSiriUsageDescription']['localizations']
-        self.assertEqual(units['en']['stringUnit']['value'], english)
+        self.assertEqual(units['en']['stringUnit']['value'], project_english)
         self.assertEqual(set(units), {'en', 'zh-Hans', 'ja'})
+        for lang, entry in units.items():
+            value = entry['stringUnit']['value'].strip()
+            self.assertTrue(value, f'empty NSSiriUsageDescription for {lang}')
+            self.assertNotEqual(value, 'NSSiriUsageDescription')
 
     @unittest.skipUnless(shutil.which('xcodegen'), 'needs xcodegen')
     def test_xcodegen_adds_the_extension_only_when_on(self):
@@ -512,6 +528,8 @@ class SiriCallsConfigTests(unittest.TestCase):
             out = subprocess.run(['xcodegen', 'dump', '--spec', str(self.APPLE / 'project.yml'), '--type', 'json'],
                                  env=env, capture_output=True, text=True, timeout=120, check=True).stdout
             return json.loads(out)['targets']
+        with open(self.APPLE / 'Persona/Resources/Info.plist', 'rb') as f:
+            expected_purpose = plistlib.load(f)['NSSiriUsageDescription']
         for value in (None, 'NO'):
             with self.subTest(value=value):
                 targets = dump(value)
@@ -519,21 +537,28 @@ class SiriCallsConfigTests(unittest.TestCase):
                 self.assertNotIn({'target': 'PersonaCallIntents'}, targets['Persona']['dependencies'])
                 self.assertNotIn('com.apple.developer.siri', targets['Persona']['entitlements']['properties'])
                 self.assertEqual(targets['Persona']['entitlements']['path'], config.APP_ENTITLEMENTS)
-                self.assertEqual([s['name'] for s in targets['Persona']['postBuildScripts']], ['Stamp the commit'])
+                self.assertEqual(targets['Persona']['info']['properties'].get('NSSiriUsageDescription'),
+                                 expected_purpose)
+                self.assertNotIn('PersonaSiriCalls', targets['Persona']['info']['properties'])
+                script_names = [s['name'] for s in targets['Persona']['postBuildScripts']]
+                self.assertIn('Stamp the commit', script_names)
+                self.assertNotIn('Siri calls in the Info.plist', script_names)
         targets = dump('YES')
         self.assertEqual(targets['PersonaCallIntents']['type'], 'app-extension')
         self.assertIn({'target': 'PersonaCallIntents'}, targets['Persona']['dependencies'])
         # Signed with a generated, git-ignored copy of the app's entitlements plus Siri's: the tracked file is not
-        # rewritten, nor the tracked Info.plist (its keys go into the built one), so a release's worktree stays clean.
+        # rewritten, nor the tracked Info.plist (PersonaSiriCalls goes into the built one), so a release's worktree
+        # stays clean.
         entitlements = targets['Persona']['entitlements']
         self.assertEqual(entitlements['path'], 'PersonaSiriCalls.entitlements')
         self.assertIs(entitlements['properties']['com.apple.developer.siri'], True)
         self.assertIs(entitlements['properties']['com.apple.developer.usernotifications.time-sensitive'], True)
         ignored = subprocess.run(['git', '-C', str(ROOT), 'check-ignore', '-q', 'apple/PersonaSiriCalls.entitlements'])
         self.assertEqual(ignored.returncode, 0, 'the generated entitlements are git-ignored')
-        self.assertNotIn('NSSiriUsageDescription', targets['Persona']['info']['properties'])
+        self.assertEqual(targets['Persona']['info']['properties'].get('NSSiriUsageDescription'), expected_purpose)
+        self.assertNotIn('PersonaSiriCalls', targets['Persona']['info']['properties'])
         scripts = {s['name']: s['script'] for s in targets['Persona']['postBuildScripts']}
-        self.assertIn('plutil -replace NSSiriUsageDescription -string', scripts['Siri calls in the Info.plist'])
+        self.assertNotIn('NSSiriUsageDescription', scripts['Siri calls in the Info.plist'])
         self.assertIn('plutil -replace PersonaSiriCalls -bool YES', scripts['Siri calls in the Info.plist'])
         self.assertIn('Stamp the commit', scripts)
 
@@ -613,7 +638,10 @@ class MetaWearablesConfigTests(unittest.TestCase):
             resolved = json.load(source)
         pins = [pin for pin in resolved['pins'] if pin['identity'] == 'meta-wearables-dat-ios']
         self.assertEqual(len(pins), 1, 'the optional Meta package must already have a pinned resolution')
-        self.assertEqual(pins[0]['state']['version'], '1.0.1')
+        self.assertEqual(pins[0]['state']['version'], '1.1.0')
+        self.assertEqual(pins[0]['state']['revision'], '2c772e03e6a2e74282ac6564c2424acf6e58d8f0')
+        spec = (ROOT / 'apple/meta-wearables.yml').read_text()
+        self.assertIn('exactVersion: 1.1.0', spec, 'the project and the resolved pin must name the same SDK release')
         self.assertEqual(pins[0]['location'], 'https://github.com/facebook/meta-wearables-dat-ios')
         release = (ROOT / 'scripts/release/release.sh').read_text()
         entitlement_check = (ROOT / 'scripts/release/entitlements.py').read_text()
@@ -633,14 +661,107 @@ class MetaWearablesConfigTests(unittest.TestCase):
         }
         for name, (cfg, app_line, token_line) in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / 'apple').mkdir()
+                root = PersonaConfigTests._fake_root(None, directory)
                 with patch.object(config, 'ROOT', str(root)):
                     config.xcconfig(cfg)
                 lines = (root / 'apple' / 'Config.xcconfig').read_text().splitlines()
                 self.assertIn(app_line, lines)
                 self.assertIn(token_line, lines)
 
+
+    def _xcconfig(self, cfg):
+        with tempfile.TemporaryDirectory() as directory:
+            root = PersonaConfigTests._fake_root(None, directory)
+            with patch.object(config, 'ROOT', str(root)):
+                config.xcconfig(cfg)
+                selected = config.app_entitlements(cfg)
+            lines = (root / 'apple' / 'Config.xcconfig').read_text().splitlines()
+            generated = root / 'apple' / config.OPT_IN_ENTITLEMENTS
+            entitlements = plistlib.loads(generated.read_bytes()) if generated.exists() else None
+        return lines, selected, entitlements
+
+    def test_callback_url_defaults_to_the_registered_scheme(self):
+        for cfg in ({}, {'app': {'meta_wearables': {'enabled': True}}},
+                    {'app': {'meta_wearables': {'enabled': True, 'callback_url': ''}}},
+                    {'app': {'meta_wearables': {'enabled': True, 'callback_url': 'persona://'}}}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(config.meta_callback_url(cfg), 'persona://')
+                self.assertEqual(config.meta_link_host(cfg), '')
+                self.assertEqual(config.env(cfg)['PERSONA_META_UNIVERSAL_LINK'], 'NO')
+                lines, _, _ = self._xcconfig(cfg)
+                self.assertIn('PERSONA_META_CALLBACK_URL = persona:/$()/', lines)
+                self.assertIn('PERSONA_META_LINK_HOST = ', lines)
+
+    def test_https_callback_url_signs_associated_domains_for_its_host(self):
+        cfg = {'app': {'meta_wearables': {'enabled': True, 'callback_url': 'https://Glasses.Example.com/meta/callback'}}}
+        self.assertEqual(config.meta_callback_url(cfg), 'https://Glasses.Example.com/meta/callback')
+        self.assertEqual(config.meta_link_host(cfg), 'glasses.example.com')
+        generated = config.env(cfg)
+        self.assertEqual(generated['PERSONA_META_UNIVERSAL_LINK'], 'YES')
+        self.assertEqual(generated[PersonaConfigTests.former_prefix + 'META_UNIVERSAL_LINK'], 'YES')
+        lines, _, entitlements = self._xcconfig(cfg)
+        self.assertIn('PERSONA_META_CALLBACK_URL = https:/$()/Glasses.Example.com/meta/callback', lines)
+        self.assertIn('PERSONA_META_LINK_HOST = glasses.example.com', lines)
+        self.assertEqual(entitlements.get(config.ASSOCIATED_DOMAINS), ['applinks:glasses.example.com'])
+
+    def test_callback_url_is_ignored_while_the_glasses_are_off(self):
+        # Off means nothing about the glasses reaches the build, a bad value included.
+        for value in ('https://example.com/cb', 'not a url', 42):
+            cfg = {'app': {'meta_wearables': {'enabled': False, 'callback_url': value}}}
+            with self.subTest(value=value):
+                self.assertEqual(config.meta_callback_url(cfg), 'persona://')
+                self.assertEqual(config.env(cfg)['PERSONA_META_UNIVERSAL_LINK'], 'NO')
+                lines, selected, entitlements = self._xcconfig(cfg)
+                self.assertEqual(selected, config.APP_ENTITLEMENTS)
+                self.assertIsNone(entitlements)
+
+    def test_invalid_callback_url_stops_the_build(self):
+        for value in ('http://example.com/cb', 'https://user@example.com/cb', 'https://example.com:8443/cb',
+                      'https://example.com/cb?x=1', 'https://example.com/cb#f', 'https://localhost/cb',
+                      'persona://glasses', 'foo://', 'example.com', 7, ['https://example.com']):
+            cfg = {'app': {'meta_wearables': {'enabled': True, 'callback_url': value}}}
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                config.meta_callback_url(cfg)
+
+    def test_glasses_sign_the_wifi_hotspot_entitlements_only_when_on(self):
+        with open(ROOT / 'apple' / config.APP_ENTITLEMENTS, 'rb') as f:
+            original = plistlib.load(f)
+        _, selected, entitlements = self._xcconfig({'app': {'meta_wearables': {'enabled': True}}})
+        self.assertEqual(selected, config.OPT_IN_ENTITLEMENTS)
+        for key in config.META_ENTITLEMENTS:
+            self.assertIs(entitlements.pop(key), True)
+        self.assertEqual(entitlements, original, 'the glasses add their two keys and keep every app entitlement')
+        for value in (None, False, 'true', 1):
+            cfg = {'app': {'meta_wearables': {'enabled': value}}}
+            with self.subTest(value=value):
+                _, selected, entitlements = self._xcconfig(cfg)
+                self.assertEqual(selected, config.APP_ENTITLEMENTS)
+                self.assertIsNone(entitlements)
+
+    def test_glasses_entitlements_add_to_the_other_opt_ins(self):
+        _, _, entitlements = self._xcconfig({'app': {'homekit': True, 'meta_wearables': {'enabled': True}}})
+        for key in config.META_ENTITLEMENTS + ('com.apple.developer.homekit',):
+            self.assertIs(entitlements.get(key), True)
+
+    def test_the_project_signs_what_persona_config_generates(self):
+        # XcodeGen writes each include's entitlement properties to the selected file: the YAML and the generator must agree.
+        meta = (ROOT / 'apple/meta-wearables.yml').read_text()
+        links = (ROOT / 'apple/meta-wearables-applinks.yml').read_text()
+        project = (ROOT / 'apple/project.yml').read_text()
+        for key in config.META_ENTITLEMENTS:
+            self.assertIn(key + ': true', meta)
+        self.assertIn('path: PersonaOptIn.entitlements', meta)
+        self.assertIn(config.ASSOCIATED_DOMAINS + ': ["applinks:$(PERSONA_META_LINK_HOST)"]', links)
+        self.assertIn('enable: ${PERSONA_META_UNIVERSAL_LINK}', project)
+        self.assertIn('"${PERSONA_META_CALLBACK_URL:-persona://}"', meta)
+        self.assertNotIn('-string "persona://"', meta, 'the callback comes from config.json, not a literal')
+
+    def test_signing_asks_for_the_glasses_capabilities_only_when_on(self):
+        source = (ROOT / 'scripts/release/asc_signing.py').read_text()
+        for capability in ('"HOT_SPOT"', '"ACCESS_WIFI_INFORMATION"', '"ASSOCIATED_DOMAINS"'):
+            self.assertIn(capability, source)
+        self.assertIn('opted_in(CONFIG, "app.meta_wearables.enabled")', source)
+        self.assertIn('meta_link_host(CONFIG)', source)
 
     def test_xcconfig_links_the_tunnel_core_only_when_configured(self):
         with tempfile.TemporaryDirectory() as directory:

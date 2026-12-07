@@ -35,8 +35,31 @@ Complex capabilities sit behind settings or an advanced entry and open on reques
 - New advanced options default to off and live in Settings or an advanced group, not on the main chat or Agents screens.
 - Detail opens on request: tool execution stays one summary line (super rule 2); expert terms and raw values (model IDs, ports, paths, hub, node, MCP) appear only in the advanced area that needs them, or come with a plain explanation (`DESIGN_SYSTEM.md` section 5).
 - A new look is an opt-in style or theme color; the default style stays pixel-identical.
+- Temporary UI trials live in Web Labs and follow the 3-stage Labs lifecycle and preference placement rules in [Labs](../web/web.md#labs).
 
-**How to check**: with the feature off, before / after screenshots of the primary screens are identical; the PR names where the option lives and that it is off by default.
+### Reversible rollout for existing UI interaction changes
+
+This section is the single source of truth for deciding when a change to an existing UI interaction must ship behind a reversible switch (Labs or Settings) and when it must not add a toggle.
+
+**Must ship behind a reversible switch (Labs or Settings):**
+- Changes to core task workflows.
+- Changes to habitual send or keyboard/shortcut gestures.
+- Changes to primary navigation flows.
+- Replacing an existing page with a new interaction paradigm.
+
+**Explicit exemptions (do not add toggles for these):**
+- **Bugfixes restoring prior commitments**: fixes that restore documented or tested behavior; the PR cites the original spec, test, or acceptance criterion.
+- **Data-integrity, permission, or security fixes**: must apply unconditionally to every path, including both sides of any active switch.
+- **Minor visual refinements**: polish that preserves interaction flows (still bound by `AppStyle`, theme colors, and `docs/design/DESIGN_SYSTEM.md`).
+- **Constraints locked by super rules**: behavior mandated by `docs/SUPER_RULES.md` Rules 2–5.
+
+**Super rules govern both paths:** any reversible switch—both its stable path and its experimental or switched path—must obey `docs/SUPER_RULES.md` Rules 2–5:
+- **Rule 2**: chat tool execution stays collapsed into one summary line by default on every client.
+- **Rule 3**: never retain legacy home layout switchers or read/migrate saved old-layout preferences.
+- **Rule 4**: restrain accumulating options and engineering jargon in everyday-facing interfaces.
+- **Rule 5**: preserve recoverable drafts, immediate local feedback, and lossless send/delivery reconciliation.
+
+**How to check**: with the feature off, before / after screenshots of the primary screens are identical; the PR names where the option lives and that it is off by default, or cites the applicable exemption above.
 
 ## 3. User control
 
@@ -56,8 +79,10 @@ Reuse the existing interaction, visual and data patterns; a new pattern needs a 
 - Pages use design-system components and tokens only (`DESIGN_SYSTEM.md` sections 2 and 3); the same action looks and sits the same on every screen and, where the platform allows, on iOS, Android and web (section 7).
 - One label, one definition: a number or state shown under the same name ("Not done", "Needs you") is computed by the same rule on every screen and platform, ideally by one shared function.
 - Moving or adding an entry point follows the place similar entries already use; a new component, pattern or definition goes into `DESIGN_SYSTEM.md` (or the module doc) with why the existing one did not fit.
+- Follow platform and industry conventions (HIG, Material, standard web patterns) and the user's mental model, never internal implementation structure. If a visual choice needs explanation to avoid confusion, redesign it.
+- Keep controls of the same conceptual domain in one predictable home rather than scattering or duplicating them across screens, and align sibling visuals by optical weight and baseline rather than nominal box size alone.
 
-**How to check**: the PR lists the components, patterns and definitions it reused; anything new links its reason in the updated doc. For counts: the same data shows the same number in every place that names it (test or side-by-side screenshots).
+**How to check**: the PR lists the components, patterns and definitions it reused; anything new links its reason in the updated doc. For counts: the same data shows the same number in every place that names it (test or side-by-side screenshots). Verify no unexplained departure from platform or industry conventions and that related controls live in one home.
 
 ## 5. Model and product are separate
 
@@ -66,6 +91,7 @@ Speed, model, persona and features are four separate settings; changing one neve
 - Model choice and speed live in model settings and profiles; product features never hard-code a model or rely on one model's quirks.
 - The avatar, theme color and interface style are independent (`docs/apple/persona.md`); the avatar does not pick a model, and switching models does not change the avatar or the UI.
 - Feature switches decide what Persona can do, not which model does it; switching profiles does not turn features on or off.
+- Keep primary visual identity stable and decoupled from mutable attributes: a main icon, title or visual anchor represents what the entity is, never its mutable configuration, underlying parameter or transient state. Express secondary attributes through subordinate metadata so switching settings never disguises the entity.
 
 **How to check**: the PR names which of the four it touches; a test or manual check shows that switching any other one leaves the change's behavior unchanged.
 
@@ -85,8 +111,10 @@ Never leave the user waiting without feedback; make the work itself faster, not 
 
 - Show local feedback immediately, using local state before network work. A message starts as Sending and becomes
   Processing when the hub receives it, without waiting for scheduling, process startup or the model's first output.
-- Receipt is not delivery or execution. Reconcile optimistic state with authoritative outcomes; show queued work,
-  uncertain delivery and failure honestly, preserve recoverable input, and never retry an uncertain send as a new one.
+- Keep receipt, feedback and execution separate: reconcile optimistic state with authoritative outcomes; preserve
+  optimistic continuity across queue acceptance, server dequeue and transcript echo with exactly one owning surface at a
+  time (never clearing a queued message before its echo arrives); keep explicit withdrawal separate from server dequeue;
+  and never retry an uncertain send as a new one.
 - Measure the full path and remove avoidable waits without changing the user's model, permissions or answer quality.
 
 **How to check**: measure send-to-feedback and send-to-execution separately, before and after in an isolated environment.
@@ -104,6 +132,7 @@ Recent examples, so the principles are concrete. Numbers are issues and PRs in t
 | A manual rollback of an extension was reinstalled by auto-upgrade about a minute later (#1826); #1951 records the rolled-back version as skipped. | 3 User control | An undo or rollback the user made must stick; background automation never silently reverses it. |
 | A finished task's Agent opened from the iPhone showed "No Terminal" (#4328): the hub had closed its tab when the task was done, and the node closed any Persona tab left with a bare shell after ten minutes. #4754 stops the Agent and keeps its terminal, and a guard test pins every place that may close one. | 3 User control | Automation may stop work, but closing what the user may still want to see (a terminal, a tab) is the user's call. |
 | Agents started from the main chat always ran in "Ask every step", ignoring the permission mode the user had set in the computer's Agent settings (#3026); #3047 follows that setting. | 1 Defaults first, 4 Consistency | A built-in default must not override a choice the user already made, and the same start should behave the same from every entry point. |
+| A follow-up queued during an active turn vanished for 5–10s after leaving `Session.queued` while the runtime ran slow turn setup before echoing `client_msg_id` (#22388). | 7 Fast, local-first and stateful, 4 Consistency | Keep queue-to-turn handoff atomic with one owning surface per send, never settle local continuity on queue acceptance, and keep explicit withdrawal separate from implicit server dequeue. |
 
 ## How the principles enter the workflow
 

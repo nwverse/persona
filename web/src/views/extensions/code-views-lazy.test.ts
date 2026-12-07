@@ -21,16 +21,46 @@ describe("the first screen's extension files", () => {
 
   it("ExtensionSlots loads the extension page on demand", () => {
     const source = read("./ExtensionSlots.tsx");
+    // the cards and the sections (ExtensionPlaces.tsx, loaded with their pages) draw ExtensionSlots' ExtensionUI
+    const places = read("./ExtensionPlaces.tsx");
     expect(staticImports(source)).not.toContain("../settings/ExtensionView");
+    expect(staticImports(places)).not.toContain("../settings/ExtensionView");
     expect(source).toMatch(/import\(\s*["']\.\.\/settings\/ExtensionView["']\s*\)/);
-    // the page, a card and a section each wait under their own Suspense, not App's (the owner scoping sits inside)
-    expect(source.match(/<Suspense fallback=\{<Loading \/>\}>\s*<OwnerScope extension=\{[^}]+\}>\s*<ExtensionUI /g)).toHaveLength(3);
+    // The page, a card and a section each wait under their own Suspense with the Loading fallback, not App's.
+    // The owner boundary used to be an <OwnerScope> directly inside all three blocks. #18681 moved the scope into
+    // the shared lazy ExtensionUI wrapper (ExtensionView renders ExtensionOwnerScope partitioned by hub, credential
+    // owner and assistant manager); #18702/#18712 then dropped the redundant outer wrappers on the page and the card,
+    // while the machine section keeps its explicit OwnerScope.
+    const boundaries = [
+      ...(source + places).matchAll(
+        /<Suspense fallback=\{<Loading \/>\}>\s*(?:<OwnerScope extension=\{[^}]+\}>\s*)?<ExtensionUI\b[\s\S]*?<\/Suspense>/g,
+      ),
+    ].map((match) => match[0]);
+    expect(boundaries).toHaveLength(3);
+    // source order: ExtensionNavPage's full page, an Overview card, a MachineSection
+    expect(boundaries[0]).toContain("manager={slotManager}");
+    expect(boundaries[0]).toContain("setupOwner={active}");
+    expect(boundaries[0]).not.toContain("<OwnerScope");
+    expect(boundaries[1]).toContain("manager={manager}");
+    expect(boundaries[1]).not.toContain("<OwnerScope");
+    expect(boundaries[2]).toContain("<OwnerScope extension={place.extension}>");
+    expect(boundaries[2]).toContain("manager={manager}");
+    // the shared lazy wrapper every surface renders supplies the owner scope itself, partitioned per assistant
+    const extensionView = read("../settings/ExtensionView.tsx");
+    expect(extensionView).toMatch(
+      /export function ExtensionUI\b[\s\S]*?<ExtensionOwnerScope\s+owner=\{props\.extension\}\s+partition=\{partition\}\s*>/,
+    );
   });
 
-  it("the assistant's cards load the renderer through the first-screen module (#3614)", () => {
+  it("the assistant's cards load their body on demand and register view-sections-lazy on the first screen (#3614)", () => {
     const card = read("../../ui/AssistantCard.tsx");
     expect(staticImports(card)).not.toContain("../views/extensions/ViewBody");
-    expect(staticImports(card)).toContain("../views/extensions/view-sections-lazy");
+    expect(staticImports(card)).not.toContain("./AssistantCardBody");
+    expect(card).toMatch(/^import\s+["']\.\.\/views\/extensions\/view-sections-lazy["'];/m);
+    expect(card).toMatch(/lazyPage\(\(\) => import\("\.\/AssistantCardBody"\)/);
+    const body = read("../../ui/AssistantCardBody.tsx");
+    expect(staticImports(body)).not.toContain("../views/extensions/ViewBody");
+    expect(staticImports(body)).toContain("../views/extensions/view-sections-lazy");
     const lazy = read("./view-sections-lazy.tsx");
     // types only from ViewBody: a value import would put the renderer back on the first screen
     expect(lazy).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["']\.\/ViewBody["']/m);

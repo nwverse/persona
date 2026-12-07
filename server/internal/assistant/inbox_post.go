@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,66 +41,6 @@ const (
 	// is the whole text of a long briefing, cut only past a few screens.
 	inboxPostTitleMax, inboxPostSummaryMax, inboxPostReasonMax, inboxPostBodyMax = 80, 600, 120, 6000
 )
-
-// A task's inbox setting: what of its runs goes into the Inbox.
-const (
-	inboxOff    = ""       // nothing (the default: a task from before this keeps behaving as it did)
-	inboxWorthy = "worthy" // a run puts a row there itself (inbox_post) when it finds something worth a look
-	inboxEvery  = "every"  // every run ends with a row, made by the manager
-)
-
-// inboxMode is the task's setting as stored.
-func (t Task) inboxEvery() bool  { return t.Inbox == inboxEvery }
-func (t Task) inboxWorthy() bool { return t.Inbox == inboxWorthy }
-
-// checkInbox says whether m is an inbox setting the app may save.
-func checkInbox(m string) error {
-	switch m {
-	case inboxOff, inboxWorthy, inboxEvery:
-		return nil
-	}
-	return fmt.Errorf("放进收件箱 %q 不认识（\"\" 不放 / \"worthy\" 有值得看的才放 / \"every\" 每次都放）", m) // i18n-ignore: an error for the app's log
-}
-
-// inboxArg is a scheduling tool's inbox argument: "off" (or empty), "worthy" or "every".
-func inboxArg(a string) (string, error) {
-	switch a {
-	case "", "off":
-		return inboxOff, nil
-	case inboxWorthy, inboxEvery:
-		return a, nil
-	}
-	return "", fmt.Errorf("inbox %q: use \"off\" (nothing goes into the Inbox), \"worthy\" (a run puts a row there with inbox_post only when it finds something worth a look) or \"every\" (every run ends with a row)", a)
-}
-
-// inboxIn reads inbox off a request body: has says it was there. null or anything but a string is refused (400).
-func inboxIn(raw map[string]json.RawMessage) (mode string, has bool, err error) {
-	v, ok := raw["inbox"]
-	if !ok {
-		return "", false, nil
-	}
-	if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-		return "", true, errors.New(`放进收件箱不能是 null（"" 不放 / "worthy" / "every"）`) // i18n-ignore: an error for the app's log
-	}
-	if err := json.Unmarshal(v, &mode); err != nil {
-		return "", true, fmt.Errorf("放进收件箱要是字符串: %v", err) // i18n-ignore: an error for the app's log
-	}
-	if mode == "off" {
-		mode = inboxOff
-	}
-	return mode, true, checkInbox(mode)
-}
-
-// inboxModeText is how list_followups and the tools' answers say a task's inbox setting.
-func inboxModeText(t Task) string {
-	switch t.Inbox {
-	case inboxWorthy:
-		return "puts a row in the user's Inbox only when a run finds something worth a look (inbox_post)"
-	case inboxEvery:
-		return "every run ends with a row in the user's Inbox"
-	}
-	return "nothing goes into the Inbox"
-}
 
 // inboxPostOn: the assistant may put rows into the Inbox (the Inbox Sources page's switch; on unless turned off).
 func (s *Service) inboxPostOn(ctx context.Context) bool {
@@ -133,8 +73,9 @@ func (s *Service) toolInboxPost(ctx context.Context, machine, self string, args 
 	default:
 		return "", fmt.Errorf("tier %q: use \"action\" (needs the user) or \"fyi\" (worth knowing)", a.Tier)
 	}
-	if s.justMeNow(machine, self) || s.inHealth(ctx, self) {
-		// Like notify_user: a meeting's side turn and a health conversation put nothing where the lists can show it.
+	if pol := s.selfPolicy(ctx, self); s.justMeNow(machine, self) || pol.Redact || pol.HideFromExtensions {
+		// Like notify_user: a meeting's side turn and a conversation of a private space put nothing where the lists
+		// (and the extensions that read them) can show it.
 		return "", errors.New("this conversation can't be put into the Inbox")
 	}
 	if !s.inboxPostOn(ctx) {
@@ -255,13 +196,18 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			live.ArrivedOf, live.ArrivedAt = it.ArrivedOf, it.ArrivedAt
 			value, previous, current := reflect.ValueOf(live).Elem(), reflect.ValueOf(before), reflect.ValueOf(latest)
 			for i := range value.NumField() {
-				if name := value.Type().Field(i).Name; name == "Chain" || name == "ChainSeq" {
+				field := value.Type().Field(i)
+				if !field.IsExported() {
+					continue // reflect can neither read nor set it: rebaseInboxBookkeeping does, below
+				}
+				if field.Name == "Chain" || field.Name == "ChainSeq" {
 					continue // apply appended the post to the chain that already holds the concurrent notes
 				}
 				if !reflect.DeepEqual(current.Field(i).Interface(), previous.Field(i).Interface()) {
 					value.Field(i).Set(current.Field(i))
 				}
 			}
+			rebaseInboxBookkeeping(live, &before, &latest)
 		} else {
 			return // a concurrent removal/replacement owns the live row now
 		}
@@ -272,6 +218,25 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		return inboxPosted{}, errInboxNotPersisted
 	}
 	return inboxPosted{id: it.ID, updated: updated}, nil
+}
+
+// rebaseInboxBookkeeping is postToInbox's rebase for InboxItem's unexported fields, which the reflect loop there
+// cannot read (reflect.Value.Interface panics on them): as for the exported ones, a value that changed on the live row
+// while the post's IO was pending (latest differs from before) stays the live row's; otherwise live keeps what the
+// post's apply gave it. A new unexported field of InboxItem belongs here (TestInboxPostRebaseCoversUnexportedFields).
+func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
+	if !reflect.DeepEqual(latest.externalMoves, before.externalMoves) {
+		live.externalMoves = latest.externalMoves
+	}
+	if latest.externalChecking != before.externalChecking {
+		live.externalChecking = latest.externalChecking
+	}
+	if latest.replyClassifySerial != before.replyClassifySerial {
+		live.replyClassifySerial = latest.replyClassifySerial
+	}
+	if latest.receivedInCollection != before.receivedInCollection {
+		live.receivedInCollection = latest.receivedInCollection
+	}
 }
 
 // inboxPostText is a post's text as the row keeps it: body, the Markdown as written (cut past inboxPostBodyMax), and
@@ -290,18 +255,18 @@ func inboxPostText(text string) (body, summary string) {
 // last_text is a line cut at 200 characters, kept only when the reply cannot be read). A run that failed or answered
 // nothing puts nothing there (the failure is told as ever).
 func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return
 	}
-	var task *Task
-	for i := range sc.tasks {
-		if t := sc.tasks[i]; t.inboxEvery() && (t.RunSessionID == session || t.SessionID == session) {
+	var task *schedule.Task
+	for i := range sc.Tasks {
+		if t := sc.Tasks[i]; t.InboxEvery() && (t.RunSessionID == session || t.SessionID == session) {
 			task = &t
 			break
 		}
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	if task == nil || !s.inboxPostOn(ctx) {
 		return
 	}
@@ -314,7 +279,7 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 		text = wire.AssistantCardText(answer) // a view block as the words it falls back to, as last_text has it
 	}
 	reason := i18n.T(s.inbox.userLang(), "assistant-inbox_post.every_reason")
-	if _, err := s.postToInbox(ctx, machine, session, inboxPostArgs{Title: task.labelIn(s.inbox.userLang()),
+	if _, err := s.postToInbox(ctx, machine, session, inboxPostArgs{Title: task.LabelIn(s.inbox.userLang()),
 		Summary: text, Tier: TierFYI, Reason: reason}, time.Now()); err != nil {
 		s.logf("task %s: Inbox row: %v", task.ID, err)
 	}

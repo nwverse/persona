@@ -1,4 +1,4 @@
-Main only: adopt an Agent opened manually or by agent_start without a task. Creates a to-do/card, supervision signals and task_review closeout, as task_plan does. The background supervisor reviews it unless assistant.main_supervises_own_tasks is on; the answer names the supervisor, and main can still review. Already your task: done_when/expect_minutes change its brief scope (prefer task_scope). Another conversation's task stays theirs; use agent_transfer to move it.
+{{if eq .Lang "en"}}Main or a direction lead can adopt an Agent with no open task. A leader needs done_when. Use task_scope to revise an existing task and agent_transfer to transfer supervision.{{else if eq .Lang "ja"}}メイン会話か担当分野のリーダーは、進行中のタスクがない Agent を監督できます。leader には done_when が必要です。変更には task_scope、移管には agent_transfer を使います。{{else}}主对话或方向主管可收编无进行中任务的 Agent。leader 需 done_when。改范围用 task_scope，移交用 agent_transfer。{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -18,7 +18,20 @@ Main only: adopt an Agent opened manually or by agent_start without a task. Crea
     },
     "title": {
       "type": "string",
-      "description": "Chinese task title, under 20 characters; empty: Agent title"
+      "description": "{{if eq .Lang "en"}}English title under 20 characters. Defaults to the Agent title.{{else if eq .Lang "ja"}}短いタスク名（日本語、20文字未満）。空の場合は Agent のタイトルを使います{{else}}Chinese title under 20 chars. Defaults to Agent title.{{end}}"
+    },
+    "role": {
+      "type": "string",
+      "enum": ["leader"]
+    },
+    "work_mode": {
+      "type": "string",
+      "enum": ["execute", "research", "coordinate"],
+      "description": "Default execute."
+    },
+    "completion_mode": {
+      "type": "string",
+      "enum": ["inherit", "draft", "ready", "landed", "verified"]
     },
     "done_when": {
       "type": "array",

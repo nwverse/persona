@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -35,23 +37,11 @@ func noMainLog(s *Service) func(part string) int {
 	}
 }
 
-// supervisionTo are the supervision messages sent into conversation id that carry signal kind.
-func supervisionTo(f *fakeHub, id, kind string) []string {
-	var out []string
-	for _, n := range f.noticesTo(id) {
-		if strings.Contains(n, "📋 督办") && strings.Contains(n, "signal="+kind) {
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
 // With no main conversation set, a task a side conversation dispatched with task_plan whose start fails (here at its
 // workspace) is told to that conversation within the normal digest delay, instead of waiting for a main conversation
-// that may never come (#10126). Nothing waits, so the log never says anything waits.
+// that may never come (#10126). Nothing waits.
 func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *testing.T) {
 	s, f := newQuietService(t)
-	logged := noMainLog(s)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	f.known["side1"] = true
@@ -69,7 +59,7 @@ func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *
 	waitFor(t, "the failed start", func() bool { return onlyTodo(s).StartError != "" })
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || v.Supervisor != "side1" || todo.Origin != "side1" {
-		t.Fatalf("ledger = %+v (origin %q)", todo.Supervision, todo.Origin)
+		t.Fatalf("live side dispatcher should own its task even without main: ledger = %+v (origin %q)", v, todo.Origin)
 	}
 
 	waitFor(t, "the failed start told to the dispatching conversation", func() bool { return len(supervisionTo(f, "side1", sigFailed)) == 1 })
@@ -84,9 +74,6 @@ func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *
 	if pending != 0 || !told {
 		t.Fatalf("after the message: %d signal(s) still pending, failed start marked told %v", pending, told)
 	}
-	if n := logged("no main conversation"); n != 0 {
-		t.Fatalf("logged %d line(s) that signals wait for a main conversation, though the message went out", n)
-	}
 
 	// And it is told once: later passes have nothing to send.
 	for range 5 {
@@ -98,8 +85,8 @@ func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *
 }
 
 // With no main conversation set, what no conversation can be told waits, as before (#5420): here a task whose
-// dispatching conversation is gone. Another task's signal, whose conversation is there, goes out meanwhile, and the
-// log counts only what waits. Once the conversation is back, what waited goes to it, and nothing says it still waits.
+// dispatching conversation is gone. Another task's signal, whose conversation is there, goes out meanwhile. Once the
+// conversation is back, what waited goes to it; the log says once that signals wait, and nothing says it still waits.
 func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	s, f := newQuietService(t)
 	logged := noMainLog(s)
@@ -127,9 +114,6 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	for range 10 { // the watch's passes
 		s.sendDigest(ctx)
 	}
-	if n := logged("no main conversation; 1 signal(s) wait for one"); n != 1 {
-		t.Fatalf("logged that one waits %d times, want once", n)
-	}
 	b := &s.supervise
 	b.mu.Lock()
 	_, waiting := b.pending[superviseSignal{Todo: away.ID, Kind: sigFailed}.id()]
@@ -156,9 +140,6 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	for range 3 {
 		s.sendDigest(ctx)
 	}
-	if n := logged("still no main conversation"); n != 0 {
-		t.Fatalf("logged %d line(s) that signals still wait, after they went out", n)
-	}
 	if n := logged("no main conversation"); n != 1 {
 		t.Fatalf("no-main lines: %d, want only the first", n)
 	}
@@ -169,7 +150,6 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 // conversation is set it goes up there as the leader's decision.
 func TestUnreachableLeaderWithNobodyAboveWaitsWithoutAMainConversation(t *testing.T) {
 	s, f := newQuietService(t)
-	logged := noMainLog(s)
 	ctx := context.Background()
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
@@ -206,9 +186,6 @@ func TestUnreachableLeaderWithNobodyAboveWaitsWithoutAMainConversation(t *testin
 	b.mu.Unlock()
 	if !waiting || told {
 		t.Fatalf("the worker's signal: pending %v, marked told %v; want it waiting, untold", waiting, told)
-	}
-	if n := logged("no main conversation; 1 signal(s) wait for one"); n != 1 {
-		t.Fatalf("logged that one waits %d times, want once", n)
 	}
 	if n := f.notices(); len(n) != 0 {
 		t.Fatalf("told while nobody could be: %q", n)

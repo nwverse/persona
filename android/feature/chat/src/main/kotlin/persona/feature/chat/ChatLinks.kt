@@ -1,6 +1,7 @@
 package persona.feature.chat
 
 import persona.core.contracts.ProtocolCompatibility
+import persona.core.inbox.webIntentAllowed
 
 import android.content.res.Resources
 import androidx.compose.runtime.saveable.listSaver
@@ -10,6 +11,8 @@ import persona.core.contracts.JsonCodec
 import persona.core.contracts.contextBody
 import kotlinx.serialization.encodeToString
 import persona.core.contracts.parseTime
+import persona.core.domain.MessageContext
+import persona.core.domain.parseContexts
 import persona.core.navigation.HubLinks
 import persona.core.navigation.HubPage
 import java.net.URI
@@ -155,11 +158,8 @@ internal object ChatLinks {
      * Whether an intent built from an external link may start: never with data the app's own (`persona:`), another
      * intent, local files or providers, and never into this app's own package.
      */
-    fun allowedIntent(dataScheme: String?, targetPackage: String?, ownPackage: String): Boolean {
-        val scheme = dataScheme?.lowercase()
-        if (scheme != null && (scheme in ProtocolCompatibility.appSchemes || scheme == "intent" || scheme in refused)) return false
-        return targetPackage != ownPackage
-    }
+    fun allowedIntent(dataScheme: String?, targetPackage: String?, ownPackage: String): Boolean =
+        webIntentAllowed(dataScheme, targetPackage, ownPackage)
 
     /** Asked before mailto: / tel: / another app's link leaves the app. */
     fun externalPrompt(url: String, resources: Resources): ExternalPrompt {
@@ -227,9 +227,9 @@ data class ChatLinkContext(
          * What the link card's "Use as context" sends for the whole of a native Feishu view: a document by [WHOLE], a Moments post
          * by its text once [read] (null until then: no button); null for any other page.
          */
-        internal fun whole(native: persona.feature.inbox.LarkNativeLink?, read: String?): String? = when (native) {
-            is persona.feature.inbox.LarkNativeLink.Document -> WHOLE
-            is persona.feature.inbox.LarkNativeLink.MomentsPost -> read?.ifBlank { WHOLE }
+        internal fun whole(native: persona.core.inbox.LarkNativeLink?, read: String?): String? = when (native) {
+            is persona.core.inbox.LarkNativeLink.Document -> WHOLE
+            is persona.core.inbox.LarkNativeLink.MomentsPost -> read?.ifBlank { WHOLE }
             null -> null
         }
         /** "Quote" on a message of this chat (iOS `ContextRef.quote`): [title] is who wrote it, [QUOTE_ME] for the user's own. */
@@ -248,35 +248,42 @@ data class ChatLinkContext(
         /** The order [extra] is written in (iOS `ContextRef.extraOrder`): a forward's metadata, then any other attribute by name. */
         val EXTRA_ORDER = listOf("role", "author", "chat", "project", "machine", "time")
 
-        private val tags = Regex("<persona-context\\b([^>]*)>([\\s\\S]*?)</persona-context>\\s*")
-
-        private val attributes = Regex("([\\w-]+)=\"([^\"]*)\"")
+        private val attributes = Regex("([\\w-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
         private fun escape(s: String) = s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-        private fun unescape(s: String) = s.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
         /**
          * [text] without its forward blocks, everything else as written (a pending start's saved first message, shown
          * again in the new-agent form): the other blocks and what was typed stay.
          */
         internal fun withoutForwards(text: String): String {
+            val blocks = ProtocolCompatibility.findContextBlocks(text)
+            if (blocks.isEmpty()) return text
             var removed = false
-            val out = tags.replace(text) { tag ->
-                if (attributes.findAll(tag.groupValues[1]).any { it.groupValues[1] == "kind" && it.groupValues[2] == FORWARD }) {
+            val out = StringBuilder(text.length)
+            var prev = 0
+            for (block in blocks) {
+                if (block.start < prev) continue
+                out.append(text, prev, block.start)
+                val isForward = attributes.findAll(block.attributes).any {
+                    it.groupValues[1] == "kind" && it.groupValues[2].ifEmpty { it.groupValues[3] } == FORWARD
+                }
+                if (isForward) {
                     removed = true
-                    ""
-                } else tag.value
+                    var end = block.end
+                    while (end < text.length && text[end].isWhitespace()) end++
+                    prev = end
+                } else {
+                    out.append(text, block.start, block.end)
+                    prev = block.end
+                }
             }
-            return if (removed) out.trim('\n') else out
+            out.append(text, prev, text.length)
+            return if (removed) out.toString().trim('\n') else text
         }
 
         internal fun parse(text: String): Pair<List<ChatLinkContext>, String> {
-            val refs = tags.findAll(text).map { tag ->
-                val attrs = attributes.findAll(tag.groupValues[1]).associate { it.groupValues[1] to unescape(it.groupValues[2]) }
-                ChatLinkContext(attrs["kind"] ?: "context", attrs["title"].orEmpty(), attrs["url"].orEmpty(), unescape(tag.groupValues[2].trim()),
-                    msg = attrs["msg"].orEmpty(), part = attrs["part"].orEmpty(),
-                    extra = attrs.filterKeys { it !in OWN_ATTRIBUTES })
-            }.toList()
-            return refs to tags.replace(text, "").trim()
+            val (contexts, rest) = parseContexts(text)
+            return contexts.map { it.toChatLinkContext() } to rest
         }
 
         /** "AI edit": the selection and what to do with it, one message to the agent (iOS `LinkSheet`). */
@@ -315,7 +322,7 @@ fun forwardMessage(note: String, forwards: List<ChatLinkContext>, resources: Res
  * the extra attributes as JSON and a forward's route the last three); seven after [CONTEXTS_V3], as saved before
  * forwards; six each after [CONTEXTS_V2]; five each, without a mark, as saved before quotes had an id.
  */
-internal val ChatLinkContextsSaver = listSaver<List<ChatLinkContext>, String>(
+val ChatLinkContextsSaver = listSaver<List<ChatLinkContext>, String>(
     save = { refs -> listOf(CONTEXTS_V4) + refs.flatMap {
         listOf(it.kind, it.title, it.url, it.text, it.id, it.msg, it.part, JsonCodec.encodeToString(it.extra), it.route.orEmpty())
     } },
@@ -353,6 +360,16 @@ internal fun withQuote(contexts: List<ChatLinkContext>, quote: ChatLinkContext):
     }
     return if (already) contexts else contexts + quote
 }
+
+internal fun MessageContext.toChatLinkContext(): ChatLinkContext = ChatLinkContext(
+    kind = kind,
+    title = title,
+    url = url.orEmpty(),
+    text = body,
+    msg = attributes["msg"].orEmpty(),
+    part = attributes["part"].orEmpty(),
+    extra = attributes - setOf("msg", "part"),
+)
 
 /**
  * "Quote" on a message of this chat: the user's own is by [ChatLinkContext.QUOTE_ME] in every language, else by [agent]. [part]:

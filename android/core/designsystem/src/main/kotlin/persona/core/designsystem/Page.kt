@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.onSizeChanged
@@ -265,7 +266,6 @@ private fun PageFrame(
                 modifier.fillMaxSize().background(palette.background).onConsumedWindowInsetsChanged { consumedInsets = it },
             ) { constraints ->
                 val loose = constraints.copy(minWidth = 0, minHeight = 0)
-                val inset = if (fullWidth) Tokens.Space.flush else readingInset(constraints.maxWidth.toDp())
                 val unconsumedNavigation = navigationInsets.exclude(consumedInsets)
                 val navigationBottom = unconsumedNavigation.getBottom(this)
                 val navigation = navigationBottom.toDp()
@@ -287,27 +287,61 @@ private fun PageFrame(
                     totalHeight = constraints.maxHeight, minimumContentHeight = Tokens.MinTouch.android.roundToPx(),
                     bottomInset = flatDockInset)
                 val split = pageLayout as? TabletopPageLayout.Split
+                // Brief and Board reserve layout space for non-floating chrome instead of drawing scroll edges over
+                // content. Standalone dockless pages (edges = true) therefore end their viewport above the unconsumed
+                // system navigation bar (and clear of landscape side navigation bars) instead of letting scrollable
+                // rows bleed behind three-button controls. Embedded dockless pages (edges = true with
+                // chrome.handlesNavigationBar) preserve chrome.bottom forwarding and guard the bar via PageSlot.Edges,
+                // while edges = false hosts (e.g. AssistantScreen hosting ChatScreen and ChatLinkHost) draw no edge
+                // strip over body, matching AppStyle.Glass.
+                val reserveDocklessNavigation = split == null && dock.isEmpty() && !chrome.handlesNavigationBar && edges
+                val bodyStart = if (reserveDocklessNavigation) dockStart.coerceIn(0, constraints.maxWidth) else 0
+                val bodyEnd = if (reserveDocklessNavigation) dockEnd.coerceIn(0, (constraints.maxWidth - bodyStart).coerceAtLeast(0)) else 0
+                val bodyWidth = (constraints.maxWidth - bodyStart - bodyEnd).coerceAtLeast(0)
+                val inset = if (fullWidth) Tokens.Space.flush else readingInset(bodyWidth.toDp())
                 val contentBottom = when {
                     split != null -> TabletopHingeSpacing.contentBottom
-                    bottomBar != null -> 0.dp
+                    bottomBar != null || reserveDocklessNavigation -> Tokens.Space.flush
                     chrome.handlesNavigationBar -> chrome.bottom
                     else -> navigation
                 }
-                val dockSpace = if (dock.isEmpty()) 0 else dockHeight + flatDockInset
-                val contentHeight = ((split?.bodyHeight ?: constraints.maxHeight - dockSpace) - topHeight).coerceAtLeast(0)
+                val bottomSpace = when {
+                    dock.isNotEmpty() -> dockHeight + flatDockInset
+                    reserveDocklessNavigation -> navigationBottom
+                    else -> 0
+                }
+                val contentHeight = ((split?.bodyHeight ?: constraints.maxHeight - bottomSpace) - topHeight).coerceAtLeast(0)
+                val clipBody = split != null || (reserveDocklessNavigation && (navigationBottom > 0 || bodyStart > 0 || bodyEnd > 0))
                 val body = subcompose(PageSlot.Content) {
                     if (probePage != null) AdaptiveBoundsProbe(
                         probePage,
-                        contentBounds = Rect(0f, topHeight.toFloat(), constraints.maxWidth.toFloat(), (topHeight + contentHeight).toFloat()),
+                        contentBounds = Rect(bodyStart.toFloat(), topHeight.toFloat(), (bodyStart + bodyWidth).toFloat(), (topHeight + contentHeight).toFloat()),
                         hingeBounds = split?.let { Rect(0f, it.bodyHeight.toFloat(), constraints.maxWidth.toFloat(), it.hingeBottom.toFloat()) },
                     )
-                    Box(Modifier.fillMaxSize().then(if (split != null) Modifier.clipToBounds() else Modifier)
+                    Box(Modifier.fillMaxSize()
+                        .then(if (clipBody) Modifier.clipToBounds() else Modifier)
+                        .then(if (reserveDocklessNavigation) Modifier.consumeWindowInsets(WindowInsets.navigationBars) else Modifier)
                         .dismissKeyboardOnBlankTap()) {
                         CompositionLocalProvider(LocalReadingInset provides inset) { content(PaddingValues(bottom = contentBottom)) }
                     }
-                }.map { it.measure(constraints.copy(minHeight = contentHeight, maxHeight = contentHeight)) }
+                }.map {
+                    it.measure(constraints.copy(
+                        minWidth = if (bodyStart > 0 || bodyEnd > 0) bodyWidth else constraints.minWidth,
+                        maxWidth = bodyWidth,
+                        minHeight = contentHeight,
+                        maxHeight = contentHeight,
+                    ))
+                }
+                val maxGuardHeight = (constraints.maxHeight - topHeight).coerceAtLeast(0)
+                val navGuardHeight = if (edges && split == null && dock.isEmpty() && chrome.handlesNavigationBar) {
+                    chrome.bottom.roundToPx().coerceIn(0, maxGuardHeight)
+                } else 0
+                val navGuard = if (navGuardHeight <= 0) emptyList() else subcompose(PageSlot.Edges) {
+                    Box(Modifier.fillMaxSize().background(palette.background))
+                }.map { it.measure(constraints.copy(minHeight = navGuardHeight, maxHeight = navGuardHeight)) }
                 layout(constraints.maxWidth, constraints.maxHeight) {
-                    body.forEach { it.place(0, topHeight) }
+                    body.forEach { it.place(bodyStart, topHeight) }
+                    navGuard.forEach { it.place(0, constraints.maxHeight - navGuardHeight) }
                     bars.forEach { it.place(0, above) }
                     dock.forEach {
                         val dockPlacement = split?.dockPlacement as? TabletopDockPlacement.BottomBar
@@ -346,23 +380,30 @@ internal fun ScrollEdge(
     val density = LocalDensity.current
     val full = with(density) { edgeHeight.toPx() }
     val soft = with(density) { style.fade.toPx() }.coerceAtMost(full)
-    fun wash(strength: Float): Brush {
-        val solid = Color.Black.copy(alpha = strength)
-        val stop = (full - soft) / full
-        return if (top) Brush.verticalGradient(0f to solid, stop to solid, 1f to Color.Transparent)
+    val blurOn = style.blur && state != null && PersonaTheme.glass != GlassLevel.Solid
+    val washStrength = if (blurOn) 0.5f else 0.92f
+    val mask = remember(top, full, soft, washStrength) {
+        val solid = Color.Black.copy(alpha = washStrength)
+        val stop = if (full > 0f) (full - soft) / full else 0f
+        if (top) Brush.verticalGradient(0f to solid, stop to solid, 1f to Color.Transparent)
         else Brush.verticalGradient(0f to Color.Transparent, (1f - stop) to solid, 1f to solid)
     }
-    if (style.blur && state != null && PersonaTheme.glass != GlassLevel.Solid) {
-        Box(strip.hazeBlur(HazeInput.Sources(state), style = HazeBlurStyle {
-            blurRadius(18.dp)
-            noiseFactor(0f)
-            progressive(
-                if (top) HazeProgressive.verticalGradient(startY = full - soft, startIntensity = 1f, endY = full, endIntensity = 0f)
-                else HazeProgressive.verticalGradient(startY = 0f, startIntensity = 0f, endY = soft, endIntensity = 1f),
-            )
-        })) { AmbientLight(light, Modifier.matchParentSize(), inWindow = true, mask = wash(0.5f)) }
+    if (blurOn) {
+        val blurStyle = remember(top, full, soft) {
+            HazeBlurStyle {
+                blurRadius(18.dp)
+                noiseFactor(0f)
+                progressive(
+                    if (top) HazeProgressive.verticalGradient(startY = full - soft, startIntensity = 1f, endY = full, endIntensity = 0f)
+                    else HazeProgressive.verticalGradient(startY = 0f, startIntensity = 0f, endY = soft, endIntensity = 1f),
+                )
+            }
+        }
+        Box(strip.hazeBlur(HazeInput.Sources(state), style = blurStyle)) {
+            AmbientLight(light, Modifier.matchParentSize(), inWindow = true, mask = mask)
+        }
     } else {
-        Box(strip) { AmbientLight(light, Modifier.matchParentSize(), inWindow = true, mask = wash(0.92f)) }
+        Box(strip) { AmbientLight(light, Modifier.matchParentSize(), inWindow = true, mask = mask) }
     }
 }
 
@@ -372,21 +413,31 @@ internal fun ScrollEdge(
  */
 @Composable
 fun JFullScreen(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val densities = currentTextDensities()
+    // A window without an activity token (the assistant overlay) draws it in place (InWindowLayers.kt).
+    if (inWindowLayer {
+        InWindowBack(onDismiss)
+        Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background).layerSurface().testTag("in-window-full-screen")) {
+            CompositionLocalProvider(LocalSplitDetail provides null) { content() }
+        }
+    }) return
     Dialog(onDismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        val view = LocalView.current
-        val dark = PersonaTheme.darkTheme
-        SideEffect {
-            (view.parent as? DialogWindowProvider)?.window?.let { window ->
-                window.setDimAmount(0f)
-                window.isNavigationBarContrastEnforced = false
-                WindowCompat.getInsetsController(window, view).run {
-                    isAppearanceLightStatusBars = !dark
-                    isAppearanceLightNavigationBars = !dark
+        RetainedTextDensity(densities) {
+            val view = LocalView.current
+            val dark = PersonaTheme.darkTheme
+            SideEffect {
+                (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                    window.setDimAmount(0f)
+                    window.isNavigationBarContrastEnforced = false
+                    WindowCompat.getInsetsController(window, view).run {
+                        isAppearanceLightStatusBars = !dark
+                        isAppearanceLightNavigationBars = !dark
+                    }
                 }
             }
-        }
-        CompositionLocalProvider(LocalSplitDetail provides null) {
-            Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) { content() }
+            CompositionLocalProvider(LocalSplitDetail provides null) {
+                Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) { content() }
+            }
         }
     }
 }
@@ -422,7 +473,8 @@ fun JTopBar(
     onTitleClick: (() -> Unit)? = null,
     showTitle: Boolean = true,
 ) {
-    LocalHomeChrome.current?.takeIf { onBack == null }?.let { home ->
+    val home = LocalHomeChrome.current?.takeIf { onBack == null }
+    if (home?.showSwitch == true) {
         CompositionLocalProvider(LocalIconsRaised provides true) {
             HomeNavigation(home.items, home.selected, home.onSelect, home.leading,
                 modifier = home.barHeight?.let { height -> Modifier.onSizeChanged { height.intValue = it.height } } ?: Modifier,
@@ -433,13 +485,16 @@ fun JTopBar(
     val palette = PersonaTheme.palette
     val style = PersonaTheme.style
     val compactHeight = 56.dp
+    val barModifier = home?.barHeight?.let { height -> Modifier.onSizeChanged { height.intValue = it.height } } ?: Modifier
+    val rootLeading = LocalRootLeading.current
     val splitLeading = resolveDetailLeading(LocalSplitDetail.current, onBack)
     val leading: @Composable () -> Unit = {
-        when (splitLeading) {
+        if (home != null) home.leading()
+        else when (splitLeading) {
             is DetailLeading.ShowList -> JIconButton(persona.core.designsystem.icons.PersonaIcons.sidebar, stringResource(R.string.designsystem_sidebar), splitLeading.onClick)
             is DetailLeading.Back -> JBackButton(onClick = splitLeading.onClick)
             DetailLeading.Hidden -> Spacer(Modifier.width(if (style == AppStyle.Brief) Tokens.Space.s else Tokens.Space.sm))
-            null -> LocalRootLeading.current?.invoke()
+            null -> rootLeading?.invoke()
         }
     }
     val titleBlock: @Composable RowScope.() -> Unit = {
@@ -462,7 +517,7 @@ fun JTopBar(
     when (style) {
         AppStyle.Glass -> {
             val shape = RoundedCornerShape(30.dp.corner)
-            Box(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 10.dp.dense, vertical = 6.dp.dense)) {
+            Box(barModifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 10.dp.dense, vertical = 6.dp.dense)) {
                 Crossfade(showTitle, label = "bar") { full ->
                     if (full) Row(
                         Modifier.fillMaxWidth().height(60.dp).floatingSurface(shape).padding(horizontal = 6.dp.dense),
@@ -482,7 +537,7 @@ fun JTopBar(
         else -> Row(
             // Board keeps its summary beside the title here. Let their measured lines grow the bar; PageFrame uses
             // that same measured height to place the list and its pull-refresh content. Brief keeps its fixed bar.
-            Modifier.fillMaxWidth().background(palette.background).statusBarsPadding()
+            barModifier.fillMaxWidth().background(palette.background).statusBarsPadding()
                 .then(if (style == AppStyle.Board) Modifier.heightIn(min = compactHeight) else Modifier.height(compactHeight))
                 .padding(horizontal = 4.dp.dense),
             verticalAlignment = Alignment.CenterVertically,

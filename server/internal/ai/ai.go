@@ -35,11 +35,13 @@ var errNotConfigured = errors.New("还没有能直接调用的模型：在 设�
 func IsNotConfigured(err error) bool { return errors.Is(err, errNotConfigured) }
 
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	resolve  func(context.Context) (*Client, error)
-	run      func(context.Context, Request) (Reply, error)
-	onResult func(Reply, error)
+	cfg          Config
+	http         *http.Client
+	resolve      func(context.Context) (*Client, error)
+	run          func(context.Context, Request) (Reply, error)
+	onResult     func(Reply, error)
+	onCallResult func(Reply, error, bool)
+	onPanic      func()
 }
 
 // NewResolved resolves the execution configuration at the start of every request.
@@ -57,6 +59,21 @@ func (c *Client) WithResult(report func(Reply, error)) *Client {
 	return &copied
 }
 
+// WithCallResult returns a client that reports each completed Chat call along with
+// whether ctx entered Chat with a short timeout budget (ShortTimeoutBudget).
+func (c *Client) WithCallResult(report func(reply Reply, err error, shortBudget bool)) *Client {
+	copied := *c
+	copied.onCallResult = report
+	return &copied
+}
+
+// WithPanicCleanup returns a client that runs cleanup if Chat unwinds via panic before onResult can run.
+func (c *Client) WithPanicCleanup(cleanup func()) *Client {
+	copied := *c
+	copied.onPanic = cleanup
+	return &copied
+}
+
 func New(cfg Config) *Client {
 	return NewWith(cfg, nil)
 }
@@ -70,7 +87,7 @@ func NewWith(cfg Config, transport http.RoundTripper) *Client {
 
 // net/http copies headers from the first request on every redirect, so check the entire chain before retaining
 // provider-specific values. Once a chain leaves its original origin, all later hops use Persona's identity and omit
-// every custom provider header and gateway-scoped session header.
+// API credentials, custom provider headers and gateway-scoped session headers.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	return checkRedirectHeaders(req, via, nil)
 }
@@ -83,20 +100,29 @@ func checkRedirectHeaders(req *http.Request, via []*http.Request, headers map[st
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
+	if len(via) == 0 || via[0] == nil || req == nil {
+		return nil
+	}
 	origin := via[0].URL
 	clearPrivate := func() {
 		for name := range headers {
 			req.Header.Del(name)
 		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("X-Api-Key")
+		req.Header.Del("Cookie")
+		req.Header.Del("Cookie2")
 		req.Header.Set("User-Agent", modelhttp.UserAgent())
 		modelhttp.ClearOpenCodeSession(req.Header)
+		modelhttp.ClearSource(req.Header)
 	}
 	if !sameOrigin(origin, req.URL) {
 		clearPrivate()
 		return nil
 	}
 	for _, previous := range via[1:] {
-		if !sameOrigin(origin, previous.URL) {
+		if previous == nil || !sameOrigin(origin, previous.URL) {
 			clearPrivate()
 			break
 		}
@@ -105,6 +131,9 @@ func checkRedirectHeaders(req *http.Request, via []*http.Request, headers map[st
 }
 
 func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
 	port := func(u *url.URL) string {
 		if p := u.Port(); p != "" {
 			return p
@@ -120,9 +149,16 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
-// NewRun is a client whose requests run answers instead of an HTTP API: no gate, no key (a launcher's CLI on a
-// computer, cfg.RunLauncher).
+// NewRun sends requests through a launcher callback. Each configured launcher shares a gate
+// with other clients running the same model on the same computer, so consecutive full-budget
+// timeouts back off and cap concurrency instead of piling onto a wedged launcher.
 func NewRun(cfg Config, run func(context.Context, Request) (Reply, error)) *Client {
+	if cfg.RunLauncher != "" && run != nil {
+		g := gateForRun(cfg)
+		return &Client{cfg: cfg, run: func(ctx context.Context, r Request) (Reply, error) {
+			return g.run(ctx, r, run)
+		}}
+	}
 	return &Client{cfg: cfg, run: run}
 }
 
@@ -178,6 +214,29 @@ type Request struct {
 	// BoundOutput also enforces MaxTokens on Responses. Cost-sensitive background calls
 	// fail closed when a relay refuses the bound; legacy callers keep their existing behavior.
 	BoundOutput bool
+	// DisableThinking asks the API to turn extended thinking/reasoning off for this call, through each protocol's
+	// standard "off" encoding (Messages thinking.type=disabled with the model-specific fallback, Chat Completions
+	// reasoning_effort="none", Responses reasoning.effort="none"). Short deterministic tasks such as title naming
+	// set it: a thinking model spends the small output room on reasoning and a relay that surfaces that reasoning
+	// as text can leak cut-off monologue fragments into the answer. It wins over Config.ReasoningEffort for this
+	// request only; protocols and models that cannot express "off" keep ApplyReasoningEffort's compatibility rules.
+	DisableThinking bool
+	// OnText, when set, is told each piece of the answer's text as the stream brings it, in order: the Messages
+	// API's text deltas, the Responses API's output_text deltas, Chat Completions' content. Thinking and refusals are
+	// never told. A reply that arrives whole (a server that ignores "stream", a launcher's CLI) tells nothing: the
+	// caller reads Reply.Text. A stream that fails after some text has told that text, so a caller that shows it
+	// must be ready to take it back. It runs on the reading goroutine; a slow callback slows the read.
+	OnText func(text string)
+}
+
+// effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
+// "off" level, which ApplyReasoningEffort maps to each protocol's own encoding; otherwise the connection's
+// configured effort is used ("" leaves the model/provider default).
+func effortForRequest(configured string, r Request) string {
+	if r.DisableThinking {
+		return "off"
+	}
+	return configured
 }
 
 type Usage = aiwire.Usage
@@ -194,9 +253,22 @@ type Reply struct {
 // Chat sends a conversation and returns the reply. A context with a deadline bounds the request by it instead of the
 // client's 60 seconds (a long answer).
 func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
+	completed := false
+	if c.onPanic != nil {
+		defer func() {
+			if !completed {
+				c.onPanic()
+			}
+		}()
+	}
+	shortBudget := ShortTimeoutBudget(ctx)
 	reply, err := c.chat(ctx, r)
+	completed = true
 	if c.onResult != nil {
 		c.onResult(reply, err)
+	}
+	if c.onCallResult != nil {
+		c.onCallResult(reply, err, shortBudget)
 	}
 	return reply, err
 }
@@ -338,6 +410,7 @@ func (c *Client) setCustomHeaders(req *http.Request) {
 	for name, value := range c.cfg.Headers {
 		req.Header.Set(name, value)
 	}
+	modelhttp.Source{Role: "background"}.ApplyForURL(req.Header, req.URL.String())
 }
 
 // setUserAgent gives an explicit connection value precedence over Persona's default.
@@ -358,36 +431,58 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 		turns = append(turns, map[string]any{"role": m.Role, "content": m.Content})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
-	ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, c.cfg.ReasoningEffort)
-	body, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
+	effort := messagesEffortForRequest(c.cfg, r)
+	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	if !droppedEffort {
+		ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 	}
-	c.setCustomHeaders(req)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-	if c.cfg.Bearer {
-		req.Header.Set("authorization", "Bearer "+key)
-	} else {
-		req.Header.Set("x-api-key", key)
+	for {
+		body, _ := json.Marshal(bodyMap)
+		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(req)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("accept", "text/event-stream")
+		if c.cfg.Bearer {
+			req.Header.Set("authorization", "Bearer "+key)
+		} else {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+		c.setGatewayHeaders(ctx, req, r)
+		resp, err := hc.Do(req)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			resp.Body.Close()
+			_, hasThinking := bodyMap["thinking"]
+			_, hasOutputConfig := bodyMap["output_config"]
+			// Compatible gateways translating Messages to other backends can reject thinking or output_config with 400.
+			// Strip the rejected fields and retry once, remembering the rejection for later calls. Recognized machine
+			// codes, policy ceilings, and unrelated 400s (such as prompt-too-long) are never retried.
+			if readErr == nil && !droppedEffort && (hasThinking || hasOutputConfig) && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw) {
+				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
+					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
+					droppedEffort = true
+					delete(bodyMap, "thinking")
+					delete(bodyMap, "output_config")
+					logf("ai: messages: gateway rejected thinking/output_config; retrying once without it")
+					continue
+				}
+			}
+			return reply, false, c.newHTTPError(resp, raw, key)
+		}
+		defer resp.Body.Close()
+		in := bufio.NewReader(resp.Body)
+		if wholeMessage(in) {
+			return readMessage(in)
+		}
+		return readMessageStreamTo(in, r.OnText)
 	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	c.setGatewayHeaders(ctx, req, r)
-	resp, err := hc.Do(req)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return reply, false, c.newHTTPError(resp, raw, key)
-	}
-	in := bufio.NewReader(resp.Body)
-	if wholeMessage(in) {
-		return readMessage(in)
-	}
-	return readMessageStream(in)
 }
 
 // wholeMessage says the answer is one JSON message rather than an event stream: its first byte past any white space
@@ -431,6 +526,24 @@ func (u *messageUsage) into(to *Usage) {
 			*f.to = *f.from
 		}
 	}
+}
+
+// responsesUsage is a Responses API response.usage object. input_tokens counts the cached tokens too, so they are
+// subtracted to match Usage.InputTokens.
+type responsesUsage struct {
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	InputTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+func (u *responsesUsage) usage() Usage {
+	if u == nil {
+		return Usage{}
+	}
+	return Usage{InputTokens: u.InputTokens - u.InputTokensDetails.CachedTokens, OutputTokens: u.OutputTokens,
+		CacheReadInputTokens: u.InputTokensDetails.CachedTokens}
 }
 
 // errorOf reads a Messages error: an object with its type, code and message, or only a message string. kind retains
@@ -533,7 +646,15 @@ func messageReply(text, stopReason, model string, usage Usage) (Reply, bool, err
 // and the usage totals from message_delta. message_stop ends it. A stream that ends with neither message_stop nor a
 // stop reason was cut (streamCut). An error event, read leniently (errorOf: an object or a string, with or without
 // the event's own type), is the failure it reports (messageFailure). Data that isn't JSON is skipped.
-func readMessageStream(body io.Reader) (Reply, bool, error) {
+func readMessageStream(body io.Reader) (Reply, bool, error) { return readMessageStreamTo(body, nil) }
+
+// readMessageStreamTo is readMessageStream that tells onText (Request.OnText) each piece of text as it is read.
+func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, error) {
+	tell := func(text string) {
+		if onText != nil && text != "" {
+			onText(text)
+		}
+	}
 	var (
 		b              strings.Builder
 		model          string
@@ -583,10 +704,12 @@ func readMessageStream(body io.Reader) (Reply, bool, error) {
 		case "content_block_start":
 			if ev.ContentBlock.Type == "text" {
 				b.WriteString(ev.ContentBlock.Text)
+				tell(ev.ContentBlock.Text)
 			}
 		case "content_block_delta":
 			if ev.Delta.Type == "text_delta" {
 				b.WriteString(ev.Delta.Text)
+				tell(ev.Delta.Text)
 			}
 		case "message_delta":
 			stop = cmp.Or(ev.Delta.StopReason, stop)
@@ -604,7 +727,9 @@ func readMessageStream(body io.Reader) (Reply, bool, error) {
 		return false
 	})
 	if err != nil {
-		return Reply{}, true, fmt.Errorf("ai: read stream: %w", err)
+		// The stream was cut while reading (deadline, reset, EOF): keep the usage message_start/message_delta already
+		// reported, so a long reply cut off here is not metered as zero tokens. No answer text is returned with the error.
+		return Reply{Model: model, Usage: usage}, true, fmt.Errorf("ai: read stream: %w", err)
 	}
 	if failed != nil {
 		return Reply{}, failedAnswered, failed
@@ -627,24 +752,29 @@ func messagesThinkingDisabledUnsupported(model string) bool {
 	return false
 }
 
+// DisabledThinking is the Messages API's thinking object that turns thinking off. It is built here, with the rest of
+// the providers' request formats, so callers that force it (the model probe) send the same bytes.
+func DisabledThinking() map[string]any { return map[string]any{"type": "disabled"} }
+
 // ApplyReasoningEffort keeps connection probes and runtime calls on the same wire format.
 // False means this protocol cannot express the requested effort; Chat and Responses validate model-specific levels upstream.
 func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
-	if effort == "" {
+	trimmed := strings.TrimSpace(effort)
+	if trimmed == "" {
 		return true
 	}
-	normalized := strings.ToLower(strings.TrimSpace(effort))
+	normalized := strings.ToLower(trimmed)
 	switch api {
 	case "chat":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning_effort"] = effort
+		body["reasoning_effort"] = trimmed
 	case "responses":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning"] = map[string]any{"effort": effort}
+		body["reasoning"] = map[string]any{"effort": trimmed}
 	default:
 		switch normalized {
 		case "off", "none", "disabled":
@@ -655,10 +785,10 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 			case messagesThinkingDisabledUnsupported(model):
 				body["output_config"] = map[string]any{"effort": "low"}
 			default:
-				body["thinking"] = map[string]any{"type": "disabled"}
+				body["thinking"] = DisabledThinking()
 			}
 		case "low", "medium", "high", "xhigh", "max":
-			body["output_config"] = map[string]any{"effort": effort}
+			body["output_config"] = map[string]any{"effort": normalized}
 		default:
 			return false
 		}
@@ -680,28 +810,44 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
-	ApplyReasoningEffort(req, "responses", c.cfg.Model, c.cfg.ReasoningEffort)
-	body, _ := json.Marshal(req)
-	hreq, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
+	effort := ""
+	if !c.cfg.ModelNoEffort {
+		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+		ApplyReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
-	c.setCustomHeaders(hreq)
-	hreq.Header.Set("content-type", "application/json")
-	hreq.Header.Set("accept", "text/event-stream")
-	hreq.Header.Set("authorization", "Bearer "+key)
-	c.setGatewayHeaders(ctx, hreq, r)
-	resp, err := hc.Do(hreq)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	var resp *http.Response
+	for {
+		body, _ := json.Marshal(req)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(hreq)
+		hreq.Header.Set("content-type", "application/json")
+		hreq.Header.Set("accept", "text/event-stream")
+		hreq.Header.Set("authorization", "Bearer "+key)
+		c.setGatewayHeaders(ctx, hreq, r)
+		resp, err = hc.Do(hreq)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && ResponsesRejectsOff(raw, effort) {
+			delete(req, "reasoning")
+			effort = "" // a second rejection is final
+			continue
+		}
 		return reply, false, c.newHTTPError(resp, raw, key)
 	}
+	defer resp.Body.Close()
 	var b strings.Builder
 	refused := false // a refusal content part came: the model declined, whatever else the stream says
+	// partial keeps the model/usage any event has already reported, for the read-error return below.
+	var partial Reply
 	// event acts on one event's data, and done says it ended the stream, with the reply and error to return. ended
 	// returns them: a limit the stream reported is no answer, so it holds the gate like the HTTP 429 it stands for.
 	ended := func(got Reply, err error) (Reply, bool, error) {
@@ -725,25 +871,22 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 				IncompleteDetails *struct {
 					Reason string `json:"reason"`
 				} `json:"incomplete_details"`
-				Usage *struct {
-					InputTokens        int `json:"input_tokens"`
-					OutputTokens       int `json:"output_tokens"`
-					InputTokensDetails struct {
-						CachedTokens int `json:"cached_tokens"`
-					} `json:"input_tokens_details"`
-				} `json:"usage"`
+				Usage *responsesUsage `json:"usage"`
 			} `json:"response"`
 		}
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			return reply, false, nil
 		}
+		// Any event's response object can name the model and report usage (possibly partial, before the terminal
+		// response.completed). Keep the latest so a stream cut by a read error still returns what was metered.
+		if ev.Response.Model != "" {
+			partial.Model = ev.Response.Model
+		}
+		if ev.Response.Usage != nil {
+			partial.Usage = ev.Response.Usage.usage()
+		}
 		finished := func() Reply {
-			r := Reply{Text: b.String(), Model: ev.Response.Model}
-			if u := ev.Response.Usage; u != nil { // input_tokens counts the cached ones too
-				r.Usage = Usage{InputTokens: u.InputTokens - u.InputTokensDetails.CachedTokens, OutputTokens: u.OutputTokens,
-					CacheReadInputTokens: u.InputTokensDetails.CachedTokens}
-			}
-			return r
+			return Reply{Text: b.String(), Model: ev.Response.Model, Usage: ev.Response.Usage.usage()}
 		}
 		failureDetails := func() (code, msg string) {
 			code, msg = decodeErrorCode(ev.Code), decodeErrorString(ev.Message)
@@ -759,6 +902,9 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		switch eventType {
 		case "response.output_text.delta":
 			b.WriteString(ev.Delta)
+			if r.OnText != nil && ev.Delta != "" {
+				r.OnText(ev.Delta)
+			}
 		case "response.refusal.delta", "response.refusal.done":
 			refused = true
 		case "response.content_part.added", "response.content_part.done":
@@ -800,7 +946,7 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		got, stopped, gotErr = event(data)
 		return stopped
 	}); err != nil {
-		return reply, true, fmt.Errorf("ai: read stream: %w", err)
+		return partial, true, fmt.Errorf("ai: read stream: %w", err)
 	}
 	if stopped {
 		return ended(got, gotErr)
@@ -816,38 +962,52 @@ func (c *Client) JSON(ctx context.Context, system, user string, out any) error {
 // JSONMax is JSON with room for a longer answer (summaries). A reply cut off at maxTokens before its object closed is
 // asked for once more with twice the room; cut off again, the error says so (ErrTruncated) instead of blaming the JSON.
 func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int, out any) error {
-	system = prompts.RenderJSONOnly(system)
+	return c.JSONRequest(ctx, Request{
+		System:    system,
+		Messages:  []Message{{Role: RoleUser, Content: user}},
+		MaxTokens: maxTokens,
+	}, out)
+}
+
+// JSONRequest asks for a JSON object using req and decodes the first one in the reply into out.
+// Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
+// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated.
+func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
+	req.System = prompts.RenderJSONOnly(req.System)
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = 1024
+	}
 	for attempt := 0; ; attempt++ {
-		text, truncated, err := c.complete(ctx, system, user, maxTokens)
+		r, err := c.Chat(ctx, req)
 		if err != nil {
 			return err
 		}
-		obj, err := FirstObject(text)
+		obj, err := FirstObject(r.Text)
 		if err == nil {
 			return unmarshalReply([]byte(obj), out)
 		}
-		if !truncated {
+		if !r.Truncated {
 			return err
 		}
 		if attempt > 0 {
-			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, maxTokens)
+			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, req.MaxTokens)
 		}
-		maxTokens *= 2
+		req.MaxTokens *= 2
 	}
 }
 
 // ErrNoObject: the reply holds no JSON object at all.
-var ErrNoObject = errors.New("ai: no JSON object in reply")
+var ErrNoObject = aiwire.ErrNoObject
 
 // ErrUnterminated: the reply's JSON object never closes (and the reply was not cut off at max_tokens).
-var ErrUnterminated = errors.New("ai: unterminated JSON object in reply")
+var ErrUnterminated = aiwire.ErrUnterminated
 
 // ErrTruncated: the reply stopped at max_tokens before the answer was complete, even with the room doubled.
-var ErrTruncated = errors.New("ai: reply cut off at max_tokens")
+var ErrTruncated = aiwire.ErrTruncated
 
 // ErrRefused: the model declined the request (the Messages API's stop_reason "refusal", e.g. a safety classifier).
 // The same input is declined again, so sending it as is once more only spends a call.
-var ErrRefused = errors.New("ai: the model declined to answer")
+var ErrRefused = aiwire.ErrRefused
 
 // RefusalError is ErrRefused with what the upstream said: StopReason is "refusal" (the Messages API's stop_reason, a
 // Responses API refusal part or a Chat Completions refusal delta) or "content_filter" (an incomplete response's reason

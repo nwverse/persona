@@ -18,12 +18,16 @@ struct InboxActionBar: View {
                 (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                     .font(Theme.Font.secondary)
                     .lineLimit(3)
+                    .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character (#10977)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             InboxLineSection(tree: line)
             HStack(spacing: Theme.Space.s) {
                 // A connector's thread that cannot be answered (a CI run) has only Hand to AI.
-                if item.connector.map({ $0.canReply == true }) ?? true {
+                // Nor has a mail while the hub's mail module is off: its reply could not go out (#15995).
+                if !MailModule.access.offersReply(to: item) {
+                    EmptyView()
+                } else if item.connector.map({ $0.canReply == true }) ?? true {
                     action(item.agentDraft == nil ? String(localized: "AI Draft Reply") : String(localized: "View Draft"), symbol: Theme.Icon.draftReply, prominent: true, perform: draft)
                 } else if let open = item.connector?.openURL, let url = Self.systemURL(open, draft: item.agentDraft) {
                     // Answered in the source's own app (Reply in Messages: Messages with the number, and the AI twin's draft;
@@ -98,7 +102,10 @@ struct InboxDraftSheet: View {
     @FocusState private var editing: Bool
     /// The AI twin's proposed status moves the user keeps (all of them to start with).
     @State private var kept: Set<InboxItem.DocChange>?
+    @State private var senderState = OutboundSenderSelectionState()
     private var proposed: [InboxItem.DocChange] { item.agentDraft == nil ? [] : item.agent?.changes ?? [] }
+    private var eligibleSenders: Bool { keptChanges.isEmpty && OutboundSenderRules.isEligibleInboxItem(item) }
+    private var senderTaskKey: String { "\(item.key)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)" }
 
     var body: some View {
         NavigationStack {
@@ -107,6 +114,13 @@ struct InboxDraftSheet: View {
                     agentNote(a)
                 }
                 if !proposed.isEmpty { changesList }
+                if eligibleSenders {
+                    OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: loading) {
+                        senderState.select($0)
+                    }
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.top, Theme.Space.s)
+                }
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $text)
                         .focused($editing)
@@ -152,8 +166,11 @@ struct InboxDraftSheet: View {
                     Button { Task { await send() } } label: {
                         Text("Send").lineLimit(1)
                     }
-                    .disabled(loading || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && keptChanges.isEmpty)
+                    .disabled(loading || (eligibleSenders && !senderState.canSend) || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && keptChanges.isEmpty)
                 }
+            }
+            .task(id: senderTaskKey) {
+                await loadSenders()
             }
             .task {
                 guard text.isEmpty else { return }
@@ -242,12 +259,32 @@ struct InboxDraftSheet: View {
     /// Closes at once: the store files the item and sends in the background (a failure puts it back, with this text).
     /// The sheet always closes immediately; when opened from the inbox detail, the detail pops itself only if the
     /// send succeeded — a failure rolls the item back and keeps the draft for another try, so no kick to the list.
+    private func loadSenders() async {
+        let scope = item.key
+        guard eligibleSenders else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = model.api?.manager(model.itemManager(item.manager))
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: item.id) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: item.id)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
+    }
+
     private func send() async {
+        guard !eligibleSenders || senderState.canSend else { return }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let it = item, changes = keptChanges
+        let selected = eligibleSenders ? senderState.effectiveSelected : nil
         let onSent = onSent
         Task {
-            if await InboxStore.shared.send(it, text: body, changes: changes) { onSent?() }
+            if await InboxStore.shared.send(it, text: body, changes: changes, selectedSender: selected) { onSent?() }
         }
         dismiss()
     }
@@ -304,13 +341,7 @@ struct InboxHandOffSheet: View {
         NavigationStack {
             Form {
                 Section("Instructions") {
-                    #if os(macOS)
-                    // A grouped Mac form shows a titled field as label + trailing value: the request took the right half.
-                    TextField(Self.presets[0], text: $instruction, prompt: Text(Self.presets[0]), axis: .vertical)
-                        .labelsHidden().lineLimit(2...6)
-                    #else
                     TextField(Self.presets[0], text: $instruction, axis: .vertical).lineLimit(2...6)
-                    #endif
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: Theme.Space.s) {
                             ForEach(Self.presets, id: \.self) { p in
@@ -378,9 +409,6 @@ struct InboxHandOffSheet: View {
                     startedAgent = (s.key, p)
                     newAgent = nil
                 }
-                #if os(macOS)
-                .macSheet()
-                #endif
             }
             #if DEBUG
             // `-showHandOffNewAgent YES`: New Agent… picked (screenshots). `-showHandOffNewAgent <machine>/<session>`: then,
@@ -416,12 +444,7 @@ struct InboxHandOffSheet: View {
         guard await handOff.send(ask: ask.isEmpty ? Self.presets[0] : ask) else { return }
         if let key = InboxHandOffMemory.key(item) { memory.remember(key, target: handOff.target) }
         Haptics.success()
-        #if os(macOS)
-        // The sheet closes first and `onDisappear` opens where it went: opening first left the sheet up for good (#5921).
-        handOff.openWhenClosed()
-        #else
         handOff.open() // the tab changes under the sheet as it slides away
-        #endif
         dismiss()
     }
 
@@ -471,11 +494,7 @@ struct InboxHandOffSheet: View {
         memory.rememberStarted(item, agent: key)
         handOff.started(key, markDone: prefill.markDone)
         Haptics.success()
-        #if os(macOS)
-        handOff.openWhenClosed() // as `send()`: the Agent opens once this sheet has closed (#5921)
-        #else
         handOff.open()
-        #endif
         dismiss()
     }
 

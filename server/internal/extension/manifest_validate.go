@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -38,6 +39,9 @@ func (m *Manifest) Validate() error {
 	}
 	if err := checkTags(m.Tags); err != nil {
 		bad("tags: %v", err)
+	}
+	if err := m.Clients.check(wire.Platforms); err != nil {
+		bad("clients: %v", err)
 	}
 	if m.Engines.Persona != "" {
 		if _, err := ParseRange(m.Engines.Persona); err != nil {
@@ -75,6 +79,16 @@ func (m *Manifest) Validate() error {
 	}
 	errs = append(errs, m.validateModel()...)
 	errs = append(errs, m.validateTools()...)
+	errs = append(errs, m.checkMCPTools()...)
+	errs = append(errs, m.checkPromptSections()...)
+	if u := m.Upgrade; u != nil {
+		if u.Backup != "" && u.Backup != BackupAuto && u.Backup != BackupRequired {
+			bad("upgrade.backup %q: auto or required", u.Backup)
+		}
+		if (u.Prepare || u.HealthCheck) && !m.Runtime.SpeaksRPC() {
+			bad("upgrade.prepare and upgrade.health_check need a runtime that speaks the protocol")
+		}
+	}
 	for _, name := range sortedKeys(m.Contributes) {
 		p, known := Points[name]
 		if !known {
@@ -88,6 +102,15 @@ func (m *Manifest) Validate() error {
 		if len(items) == 0 {
 			bad("contributes.%s: empty", name)
 		}
+		// The schema caps the schedules array at ScheduleItemsMost; the per-item validator checks each job but not
+		// the list length, so enforce the same admission limit here (a nine-job manifest must not parse/preview).
+		if name == "schedules" && len(items) > ScheduleItemsMost {
+			bad("contributes.%s: at most %d jobs", name, ScheduleItemsMost)
+		}
+		// The notification_categories array is capped at NotificationCategoriesMost by the schema for the same reason.
+		if name == "notification_categories" && len(items) > NotificationCategoriesMost {
+			bad("contributes.%s: at most %d categories", name, NotificationCategoriesMost)
+		}
 		seen := map[string]bool{}
 		for _, raw := range items {
 			id, err := p.Item(raw)
@@ -100,7 +123,7 @@ func (m *Manifest) Validate() error {
 			}
 			seen[id] = true
 		}
-		if p.NeedsRPC && !m.Runtime.SpeaksRPC() {
+		if p.NeedsRPC && !m.Runtime.SpeaksRPC() && (name != "ui" || !m.hasOnlyStaticUI()) {
 			bad("contributes.%s needs a runtime that speaks the protocol", name)
 		}
 		if p.NeedsHTTP && (m.Runtime == nil || !m.Runtime.HTTP) {
@@ -108,6 +131,14 @@ func (m *Manifest) Validate() error {
 		}
 		if name == "quota" && !m.Permissions.LauncherKeys {
 			bad("contributes.quota needs permissions.launcher_keys (the user agrees that it reads quota with launchers' keys)")
+		}
+		if name == "usage" && !m.Permissions.LauncherKeys {
+			for _, u := range m.Usages() {
+				if !u.Direct {
+					bad("launcher-backed contributes.usage needs permissions.launcher_keys")
+					break
+				}
+			}
 		}
 		if name == "api" && !slices.Contains(m.Activation(), OnStartup) {
 			bad("contributes.api: the app's API is there all the time: activation_events on_startup")
@@ -138,6 +169,18 @@ func (m *Manifest) Validate() error {
 				}
 			}
 		}
+		if name == "routine_facts" && !m.Permissions.RoutineFacts {
+			bad("contributes.routine_facts needs permissions.routine_facts")
+		}
+		// A category only labels alerts the notify scope already allows; a package that declares categories must hold
+		// that scope. The legacy full-hub token counts only when hub_api is combined with no named scopes
+		// (Permissions.FullHub): with named hub scopes the issued token is scoped to those alone, whatever hub_api says.
+		// An explicit hub: ["notify"] is accepted even alongside hub_api. Categories themselves are shown, not agreed
+		// to (perm.go).
+		if name == "notification_categories" && !m.Permissions.FullHub() &&
+			!slices.Contains(m.Permissions.Hub, ScopeNotify) {
+			bad("contributes.notification_categories needs the notify scope (permissions.hub: [notify])")
+		}
 		if name == "error_reports" && !m.Permissions.ErrorReports {
 			bad("contributes.error_reports needs permissions.error_reports (the user agrees that it gets the error and crash reports)")
 		}
@@ -152,6 +195,9 @@ func (m *Manifest) Validate() error {
 					claimed[h] = it.ID
 				}
 			}
+		}
+		if name == "memory_sources" && len(items) > 1 {
+			bad("contributes.memory_sources: one per extension")
 		}
 		if name == "auth_relay" && !m.Permissions.AuthRelay {
 			bad("contributes.auth_relay needs permissions.auth_relay (the user agrees that it completes the authorization links their Agents stop at)")
@@ -177,6 +223,9 @@ func (m *Manifest) Validate() error {
 		}
 		if name == "ui" {
 			uis := m.UIs()
+			if err := m.checkUIClients(uis); err != nil {
+				bad("contributes.ui: %v", err)
+			}
 			for i, u := range uis {
 				if u.Placement == "launcher_section" && !m.Permissions.LauncherKeys {
 					bad("contributes.ui: %s sits on launchers' pages and reaches their gateways: permissions.launcher_keys", u.ID)
@@ -213,6 +262,13 @@ func (m *Manifest) Validate() error {
 				}
 			}
 		}
+		if name == "model_channels" {
+			for _, it := range m.ModelChannels() {
+				if it.Dynamic && !m.Runtime.SpeaksRPC() {
+					bad("contributes.model_channels: %s is dynamic but the plugin runs no program that speaks the protocol", it.ID)
+				}
+			}
+		}
 	}
 	if len(m.Configuration) > 0 {
 		if _, err := ParseSchema(m.Configuration); err != nil {
@@ -228,8 +284,12 @@ func (m *Manifest) Validate() error {
 	for _, msg := range m.offByDefaultProblems() {
 		bad("%s", msg)
 	}
-	if len(m.Secrets) > SecretsMost {
-		bad("secrets: more than %d", SecretsMost)
+	var entryLists []Field
+	if schema, err := ParseSchema(m.Configuration); err == nil {
+		entryLists = schema.EntryListFields()
+	}
+	if len(m.Secrets)+len(entryLists) > SecretsMost {
+		bad("secrets: more than %d fixed and entry-list declarations", SecretsMost)
 	}
 	seen := map[string]bool{}
 	for _, s := range m.Secrets {
@@ -242,6 +302,28 @@ func (m *Manifest) Validate() error {
 		seen[s.Name] = true
 		if strings.TrimSpace(s.Title) == "" {
 			bad("secrets: %q has no title", s.Name)
+		}
+	}
+	for _, f := range entryLists {
+		name := f.Secret.Name
+		if seen[name] {
+			bad("secrets: %q is declared by both a fixed secret and an entry list (or by two lists)", name)
+		}
+		seen[name] = true
+	}
+	if schema, err := ParseSchema(m.Configuration); err == nil {
+		for _, u := range m.Usages() {
+			if u.RemoteKey == "" {
+				continue
+			}
+			if schema == nil || !slices.ContainsFunc(schema.Fields, func(f Field) bool {
+				return f.Name == u.RemoteAddress && f.Type == "string" && f.Format == "uri"
+			}) {
+				bad("direct usage %q: remote_address must name a URI setting", u.ID)
+			}
+			if !slices.ContainsFunc(m.Secrets, func(s SecretSpec) bool { return s.Name == u.RemoteKey }) {
+				bad("direct usage %q: remote_key must name a fixed secret", u.ID)
+			}
 		}
 	}
 	errs = append(errs, m.checkConfigured()...)
@@ -401,10 +483,25 @@ func (m *Manifest) Lint() []string {
 	if m.Permissions.FullHub() {
 		out = append(out, i18n.T(i18n.En, "extension-status.legacy_full_token"))
 	}
+	// A subscription whose scope the manifest does not ask for is told nothing (EventScopes): said, never refused, so
+	// an older package still parses (#19435).
+	for _, topic := range m.Topics() {
+		if anyOf := EventScopes[topic]; !m.Permissions.HasAnyScope(anyOf) {
+			out = append(out, i18n.T(i18n.En, "extension-status.event_scope_missing",
+				i18n.Args{"topic": topic, "scopes": strings.Join(anyOf, " or ")}))
+		}
+	}
 	if s, err := ParseSchema(m.Configuration); err == nil && s != nil {
 		for _, f := range s.Fields {
 			if looksSecret(f.Name) {
 				out = append(out, i18n.T(i18n.En, "extension-status.plaintext_secret", i18n.Args{"name": f.Name}))
+			}
+			if f.EntryList() {
+				for _, sub := range f.Items.Fields {
+					if looksSecret(sub.Name) {
+						out = append(out, i18n.T(i18n.En, "extension-status.plaintext_secret", i18n.Args{"name": f.Name + "[]." + sub.Name}))
+					}
+				}
 			}
 		}
 	}

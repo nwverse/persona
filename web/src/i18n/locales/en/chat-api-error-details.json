@@ -1,0 +1,9 @@
+{
+  "status": "Status",
+  "repeated": "Repeated",
+  "api_repeated_one": "{count} time in a row",
+  "api_repeated_other": "{count} times in a row",
+  "request_id": "Request ID",
+  "time": "Time",
+  "copy_field": "Copy {label}"
+}

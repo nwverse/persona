@@ -49,12 +49,24 @@ class HubLinksTest {
         assertEquals(HubPage.NewConversation, page("$hub/persona/new"))
         assertEquals(HubPage.Screen(TodoDetailRoute("todo_1")), page("$hub/todos/todo_1"))
         assertEquals(HubPage.Screen(TodosRoute), page("$hub/todos"))
+        assertEquals(HubPage.Knowledge("docs"), page("persona://kb/docs"))
+        assertEquals(HubPage.KnowledgeEntry("docs", "notes/plan.md"), page("persona://kb/docs/notes/plan.md"))
+        assertNull(page("persona://kb/unknown"))
         assertEquals(HubPage.Screen(InboxRoute), page("$hub/inbox"))
         assertEquals(HubPage.Screen(InboxItemRoute("mail:1")), page("$hub/inbox/mail:1"))
         assertEquals(HubPage.Screen(AgentsRoute), page("$hub/agents"))
         assertEquals(HubPage.Screen(SettingsRoute), page("$hub/settings"))
         assertEquals(HubPage.Screen(MachinesRoute), page("$hub/machines"))
         assertEquals(HubPage.Screen(MachineDetailRoute("m1")), page("$hub/machines/m1"))
+    }
+
+    /** Dashboards (#15017): the reserved extension `-pages` opens as an extension page; its title comes from the page. */
+    @Test fun dashboardsPagesOpenAsExtensionPages() {
+        val page = HubPage.Screen(ExtensionUiRoute("-pages", "pg_0123456789abcdef", ""))
+        assertEquals(page, page("$hub/extension/-pages/pg_0123456789abcdef"))
+        assertEquals(HubPage.Screen(ExtensionUiRoute("-pages", "index", "")), page("$hub/extension/-pages/index"))
+        val opened = HubLinks.parse("persona://open/extension/-pages/pg_0123456789abcdef", emptyList())
+        assertEquals(page, (opened as HubLinks.Result.Page).page)
     }
 
     @Test fun legacyAndCanonicalSentLinksOpenTheNestedLedger() {
@@ -65,6 +77,76 @@ class HubLinksTest {
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Connectors)), page("$hub/settings?tab=connectors"))
         assertNull(page("$hub/settings/sent/more"))
         assertNull(page("https://other.example.com/settings/sent"))
+    }
+
+    @Test fun webSettingsTabLinksResolvePromotedAndGroupedPages() {
+        assertEquals(HubPage.Screen(SavedPromptsRoute), page("$hub/settings?tab=prompts"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.General)), page("$hub/settings?tab=general"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance)), page("$hub/settings?tab=appearance"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced)), page("$hub/settings?tab=advanced"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("$hub/settings?tab=labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("$hub/settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://open/settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Managers)), page("$hub/settings?tab=managers"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Devices)), page("$hub/settings?tab=devices"))
+    }
+
+    @Test fun webIntegrationsAndSourcesLinksResolveUnifiedAndChildDestinations() {
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations)), page("$hub/settings?tab=integrations"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Integrations)), page("$hub/settings/integrations"))
+        assertEquals(HubPage.Screen(ExtensionMarketRoute), page("$hub/settings?tab=integrations&integration=-market"))
+        assertEquals(HubPage.Screen(ExtensionMarketsRoute), page("$hub/settings?tab=integrations&integration=-markets"))
+        assertEquals(
+            HubPage.Screen(ExtensionCatalogRoute("official", "chat-ext", "work")),
+            page("$hub/settings?tab=integrations&integration=-market/official/chat-ext@work"),
+        )
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Sent)), page("$hub/settings?tab=integrations&integration=-sent"))
+        assertEquals(
+            HubPage.Screen(ExtensionUiRoute(persona.core.contracts.api.SUBSCRIPTIONS_UI, "pages", "")),
+            page("$hub/settings?tab=integrations&integration=-sources"),
+        )
+        assertEquals(
+            HubPage.Screen(ExtensionUiRoute(persona.core.contracts.api.SUBSCRIPTIONS_UI, "pages", "", state = """{"c":"github"}""", manager = "work")),
+            page("$hub/settings?tab=integrations&integration=-sources%2F%257B%2522c%2522%253A%2522github%2522%257D&manager=work"),
+        )
+        assertEquals(
+            HubPage.Screen(ExtensionRoute("larkx", manager = "work")),
+            page("$hub/settings?tab=integrations&integration=ext:larkx@work"),
+        )
+        assertEquals(
+            HubPage.Screen(ExtensionUiRoute("larkx", "home", "", manager = "work")),
+            page("$hub/settings?tab=integrations&integration=ext:larkx@work/ui/home"),
+        )
+        assertEquals(
+            HubPage.Screen(ChannelRoute("wechat")),
+            page("$hub/settings?tab=integrations&integration=channel:wechat"),
+        )
+        assertEquals(
+            HubPage.Screen(ConnectorRoute("github", "work")),
+            page("$hub/settings?tab=integrations&integration=connector:github&manager=work"),
+        )
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Mail)), page("$hub/settings?tab=integrations&integration=builtin:mail"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Feishu)), page("$hub/settings?tab=integrations&integration=builtin:feishu"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.FeishuBot)), page("$hub/settings?tab=integrations&integration=builtin:feishu-bot"))
+        assertEquals(HubPage.Screen(ConnectorRoute("imessage", null)), page("$hub/settings?tab=integrations&integration=builtin:imessage"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.PhoneData)), page("$hub/settings?tab=integrations&integration=builtin:phone"))
+        assertEquals(
+            HubPage.Screen(ExtensionUiRoute(persona.core.contracts.api.SUBSCRIPTIONS_UI, "pages", "", state = "s1", manager = "work")),
+            page("$hub/settings?tab=sources&state=s1&manager=work"),
+        )
+        assertEquals(
+            HubPage.Screen(ExtensionUiRoute(persona.core.contracts.api.SUBSCRIPTIONS_UI, "pages", "", state = "s2")),
+            page("$hub/settings/sources?state=s2"),
+        )
+    }
+
+    @Test fun savedPromptsParentRestoreRemainsIntact() {
+        val resolved = Router().parse(RouteInput.Internal(SavedPromptsRoute))
+        assertEquals(SavedPromptsRoute, resolved?.key)
+        val stack = mutableListOf<androidx.navigation3.runtime.NavKey>(AssistantRoute, SavedPromptsRoute)
+        restoreSecondaryParents(stack)
+        assertEquals(listOf<androidx.navigation3.runtime.NavKey>(AssistantRoute, SettingsRoute, SavedPromptsRoute), stack)
     }
 
     @Test fun leavesPagesWithoutAScreenToTheWeb() {

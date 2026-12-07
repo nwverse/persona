@@ -5,17 +5,21 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { afterFirstMessages } from "../../lib/first-screen-gate";
 import { RETIRED_PERSONAS, type LookCurrent, type LookView } from "../../lib/persona";
 
 const hub = vi.hoisted(() => ({
   looks: [] as unknown[],
   current: { id: null, effective: "persona" } as { id: string | null; effective: string },
+  reads: 0,
   puts: [] as unknown[],
   listeners: new Map<string, (m: Record<string, unknown>) => void>(),
   /** When set, GET /looks waits for it (a read still on its way). */
   hold: null as Promise<void> | null,
   old: false,
 }));
+let gate: Promise<void>;
+vi.mock("../../lib/first-screen-gate", () => ({ afterFirstMessages: vi.fn(() => gate) }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
   return {
@@ -23,6 +27,7 @@ vi.mock("../../lib/api", async (orig) => {
     getToken: () => "",
     api: vi.fn((path: string, init?: { method?: string; json?: { id: string; if_unset?: boolean } }) => {
       if (path === "/looks") {
+        hub.reads++;
         if (hub.old) return Promise.reject(new real.ApiError(404, "not found", {}));
         // the answer is what the hub had when the request left
         const answer = { looks: hub.looks, current: hub.current };
@@ -69,24 +74,35 @@ async function load() {
   vi.resetModules();
   const { initI18n } = await import("../../i18n");
   await initI18n("en");
-  return import("./Persona");
+  const [persona, picker] = await Promise.all([import("./Persona"), import("./PersonaPicker")]);
+  return { ...persona, ...picker };
 }
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
-async function draw(p: Awaited<ReturnType<typeof load>>, picker = false) {
+async function render(node: React.ReactNode) {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
+  await act(async () => root!.render(node));
+  return host;
+}
+
+async function draw(p: Awaited<ReturnType<typeof load>>, picker = false) {
   function Probe() {
     const current = p.usePersona();
     return <><output data-builtin={current.builtin} data-package={current.info?.id} />
       {picker ? <p.PersonaPicker /> : <><p.PersonaAvatar size={40} /><p.PersonaDot size={40} state="needs_you" /></>}
     </>;
   }
-  await act(async () => root!.render(<Probe />));
-  return host;
+  return render(<Probe />);
+}
+
+function closeGate() {
+  let open!: () => void;
+  gate = new Promise<void>((resolve) => { open = resolve; });
+  return open;
 }
 
 function expectDefault(node: HTMLElement) {
@@ -100,11 +116,14 @@ function expectDefault(node: HTMLElement) {
 describe("the look the hub keeps", () => {
   // The first import transforms Persona's whole module graph, which takes seconds when the full suite loads the
   // machine; doing it once here keeps that cost out of the first test's 5 s budget. load() still resets modules.
-  beforeAll(() => import("./Persona"), 60_000);
+  beforeAll(() => Promise.all([import("./Persona"), import("./PersonaPicker")]), 60_000);
   beforeEach(() => {
     localStorage.clear();
+    gate = Promise.resolve();
+    vi.mocked(afterFirstMessages).mockClear();
     hub.looks = [...builtins, aurora, meadow];
     hub.current = { id: null, effective: "persona" };
+    hub.reads = 0;
     hub.puts = [];
     hub.hold = null;
     hub.old = false;
@@ -125,13 +144,54 @@ describe("the look the hub keeps", () => {
     expect(hub.current.id).toBe("aurora");
   });
 
-  it("takes the hub's choice over this browser's", async () => {
+  it("takes the hub's choice after first messages when the saved look is built in", async () => {
     localStorage.setItem("persona.persona", "persona");
     hub.current = { id: "aurora", effective: "aurora" } satisfies LookCurrent;
+    const open = closeGate();
     const p = await load();
-    await p.refreshPersonas();
+    const node = await draw(p);
+    expect(hub.reads).toBe(0);
+    expectDefault(node);
+    await act(async () => open());
+    expect(hub.reads).toBe(1);
+    expect(node.querySelector("output")?.getAttribute("data-package")).toBe("aurora");
     expect(hub.puts).toEqual([]);
     expect(localStorage.getItem("persona.persona")).toBe("aurora");
+  });
+
+  it("reads a saved custom look before first messages", async () => {
+    localStorage.setItem("persona.persona", "aurora");
+    hub.current = { id: "aurora", effective: "aurora" };
+    closeGate();
+    const node = await draw(await load());
+    expect(hub.reads).toBe(1);
+    expect(node.querySelector("output")?.getAttribute("data-package")).toBe("aurora");
+  });
+
+  it("reads when the picker opens and skips the deferred read", async () => {
+    const open = closeGate();
+    const p = await load();
+    await draw(p);
+    expect(hub.reads).toBe(0);
+    await act(async () => root!.render(<p.PersonaPicker />));
+    expect(hub.reads).toBe(1);
+    expect(p.personaSnapshot().loaded).toBe(true);
+    await act(async () => open());
+    expect(hub.reads).toBe(1);
+  });
+
+  it("schedules one deferred read for two subscribers", async () => {
+    const open = closeGate();
+    const { usePersonaStore } = await load();
+    function Subscriber() {
+      usePersonaStore();
+      return null;
+    }
+    await render(<><Subscriber /><Subscriber /></>);
+    expect(hub.reads).toBe(0);
+    expect(afterFirstMessages).toHaveBeenCalledTimes(1);
+    await act(async () => open());
+    expect(hub.reads).toBe(1);
   });
 
   it("does not move anything up from a browser that never chose", async () => {

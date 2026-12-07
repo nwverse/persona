@@ -14,7 +14,7 @@ vi.mock("../../lib/extensions", async (original) => ({
 }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { asksFirst, setExtensionConfig } from "../../lib/extensions";
-import { Extensions } from "./Extensions";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -55,7 +55,7 @@ afterEach(() => {
 describe("x-confirm on a boolean field", () => {
   it("asks before turning it on; Cancel leaves it off, Turn On sets it and Save saves it", async () => {
     hub.detail = chat({});
-    act(() => root.render(<Extensions open="example-chat" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "example-chat", manager: "assistant" }} />));
     await flush();
 
     act(() => toggle().click());
@@ -66,17 +66,17 @@ describe("x-confirm on a boolean field", () => {
     expect(toggle().getAttribute("aria-checked")).toBe("false");
 
     act(() => toggle().click());
-    act(() => button("打开")!.click());
+    act(() => button("启用")!.click());
     await flush();
     expect(toggle().getAttribute("aria-checked")).toBe("true");
     await act(async () => button("保存")!.click());
     await flush();
-    expect(setExtensionConfig).toHaveBeenCalledWith("example-chat", { agent: true });
+    expect(setExtensionConfig).toHaveBeenCalledWith("example-chat", { agent: true }, expect.objectContaining({ managerId: "assistant" }));
   });
 
   it("does not ask before turning it off", async () => {
     hub.detail = chat({ agent: true });
-    act(() => root.render(<Extensions open="example-chat" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "example-chat", manager: "assistant" }} />));
     await flush();
     act(() => toggle().click());
     expect(dialog()).toBeNull();

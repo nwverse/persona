@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -12,45 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func requestTestPiece(t *testing.T, service *Service, root Todo, title string, after ...string) Todo {
-	t.Helper()
-	pieceTool(t, service, "conv1", "todo_create", map[string]any{"title": title, "part_of": root.ID, "after": after})
-	return mustTodo(t, service, title)
-}
-
-func requestTestPlan(t *testing.T, service *Service, pieces ...Todo) *TaskPlan {
-	t.Helper()
-	var tasks []PlanTask
-	for _, piece := range pieces {
-		task := readonlyTestTask("")
-		task.Machine, task.Title, task.ReuseTodo = "server", piece.Title, piece.ID
-		tasks = append(tasks, task)
-	}
-	ctx := context.Background()
-	output, err := service.toolTaskPlan(ctx, "conv1", readonlyTaskArgs(t, tasks...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id := regexp.MustCompile(`plan_[0-9a-f]+`).FindString(output); id != "" {
-		plan, err := service.loadPlan(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return plan
-	}
-	return readonlyFeedPlan(t, service, "conv1")
-}
-
-func requestTestSetup(t *testing.T, env *todoEnv) Todo {
-	t.Helper()
-	env.f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
-	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })
-	return env.create("Search")
-}
 
 func requestTestApprove(t *testing.T, env *todoEnv, plan *TaskPlan) *TaskPlan {
 	t.Helper()
@@ -125,6 +89,9 @@ func TestRequestPrerequisitesDispatch(t *testing.T) {
 		requestTestIdle(t, env.s)
 		requestTestBlockers(t, env.s, plan.ID, 2, second.ID)
 		reviewTask(t, env.s, second.ID, map[string]any{"verdict": reviewAccepted, "note": "Checked the UI output"})
+		// The accept's wake starts the dependent at once: let it land on this service before another takes over the
+		// database, whose recovery and sweeps must then not start it again (#18842).
+		requestTestIdle(t, env.s)
 		if database != nil {
 			env.s = newServiceOn(t, env.f, database)
 			if err := env.s.recoverTaskStarts(ctx, time.Now().UTC()); err != nil {
@@ -152,6 +119,7 @@ func TestRequestPrerequisitesMissingCancelledAndLegacy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			env := newTodoEnv(t, nil)
+			setTodosV2Enabled(t, env.s, false)
 			root := requestTestSetup(t, env)
 			if strict {
 				env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
@@ -182,6 +150,13 @@ func TestRequestPrerequisitesMissingCancelledAndLegacy(t *testing.T) {
 
 func TestRequestPrerequisitesUnconfirmedStartNeverReplays(t *testing.T) {
 	shortTaskStartReconcile(t)
+	// The start fails at once on the fake hub (failStart below), so nothing here waits for the start's budget. The
+	// budget still covers what the start reads before the hub: the task's model record from Postgres. 100 ms (the
+	// helper's) was not always enough with the package's partitions sharing one server, and a start that fails there
+	// never reaches the hub, so the unconfirmed launch this test is about never happens (#13557).
+	shortBudget := taskStartTimeout
+	taskStartTimeout = 2 * time.Second
+	t.Cleanup(func() { taskStartTimeout = shortBudget })
 	database := todoTestDB(t)
 	env := newTodoEnv(t, database)
 	ctx := context.Background()
@@ -192,15 +167,15 @@ func TestRequestPrerequisitesUnconfirmedStartNeverReplays(t *testing.T) {
 	plan := requestTestPlan(t, env.s, dependent)
 	requestTestApprove(t, env, plan)
 	requestTestIdle(t, env.s)
-	reviewTask(t, env.s, first.ID, map[string]any{"verdict": reviewAccepted, "note": "Verified the API"})
 	env.f.mu.Lock()
 	env.f.failStart = rpc.ErrClosed
 	env.f.mu.Unlock()
+	reviewTask(t, env.s, first.ID, map[string]any{"verdict": reviewAccepted, "note": "Verified the API"})
 	env.s.sweepAdmissionQueue(ctx)
 	requestTestIdle(t, env.s)
 	loaded, err := env.s.loadPlan(ctx, plan.ID)
 	if err != nil || loaded.Tasks[0].Queue == nil || !loaded.Tasks[0].Queue.Claimed || len(taskStartMachines(env.f)) != 1 {
-		t.Fatalf("unconfirmed launch: loaded=%+v error=%v starts=%v", loaded, err, taskStartMachines(env.f))
+		t.Fatalf("unconfirmed launch: loaded=%+v queue=%+v error=%v starts=%v", loaded, loaded.Tasks[0].Queue, err, taskStartMachines(env.f))
 	}
 	env.s = newServiceOn(t, env.f, database)
 	if err := env.s.recoverTaskStarts(ctx, time.Now().UTC()); err != nil {

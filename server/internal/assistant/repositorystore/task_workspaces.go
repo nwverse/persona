@@ -6,10 +6,10 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
-	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -45,6 +45,32 @@ func readTaskWorkspace(ctx context.Context, q interface {
 func (d *Store) TaskWorkspace(ctx context.Context, todo, op string) (*taskworkspace.Record, error) {
 	return readTaskWorkspace(ctx, d, todo, op)
 }
+
+// ExpiredWorkspaceHeads returns the current workspace of each eligible task.
+func (d *Store) ExpiredWorkspaceHeads(ctx context.Context, manager string, cutoff time.Time) (map[string]string, error) {
+	heads := make(map[string]string)
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT h.todo_id, h.operation_id
+			FROM task_workspace_heads h JOIN todos t ON t.id=h.todo_id
+			JOIN task_workspace_operations o ON o.operation_id=h.operation_id AND o.todo_id=h.todo_id
+			WHERE t.done_at <= $1 AND o.record->'plan'->'source'->>'manager'=$2
+			  AND o.record->>'state' IN ('ready','cancelled','failed','cleaning')`, cutoff, manager)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var todo, op string
+			if err := rows.Scan(&todo, &op); err != nil {
+				return err
+			}
+			heads[todo] = op
+		}
+		return rows.Err()
+	})
+	return heads, err
+}
+
 func writeTaskWorkspace(ctx context.Context, tx pgx.Tx, r *taskworkspace.Record) error {
 	raw, err := json.Marshal(r)
 	if err != nil {
@@ -64,7 +90,7 @@ func lockWorkspaceTodo(ctx context.Context, tx pgx.Tx, todo string) (bool, error
 
 // BeginTaskWorkspace atomically adopts the saved T2 plan and selected T1 inputs.
 // Business associations remain editable after this operation is registered.
-func (d *Store) BeginTaskWorkspace(ctx context.Context, todo, op, manager string) (*taskworkspace.Record, error) {
+func (d *Store) BeginTaskWorkspace(ctx context.Context, todo, op, manager string, replacing ...*taskworkspace.Record) (*taskworkspace.Record, error) {
 	if !workspacenaming.ValidOperationID(op) {
 		return nil, workspaceProblem("invalid_input", op)
 	}
@@ -92,27 +118,39 @@ func (d *Store) BeginTaskWorkspace(ctx context.Context, todo, op, manager string
 		if err != nil {
 			return err
 		}
-		if plan.Source.Manager != manager || len(plan.Repositories) == 0 {
+		if plan.Source.Manager != manager {
 			return workspaceProblem("invalid_input", op)
 		}
 		set, err := ReadTodoRepositoriesTx(ctx, tx, todo, nil)
 		if err != nil {
 			return err
 		}
-		ids := []string{}
-		for _, r := range plan.Source.Repositories.Repositories {
-			ids = append(ids, r.RepoID)
-		}
-		snapshot, err := repository.Snapshot(manager, todo, set.Revision, set.Repositories, ids)
+		matches, err := matchesWorkspaceSnapshot(plan, set)
 		if err != nil {
 			return err
 		}
-		if snapshot.Digest != plan.Source.Repositories.Digest {
+		if !matches {
 			return workspaceProblem("snapshot_stale", op)
 		}
 		current, err := readTaskWorkspace(ctx, tx, todo, "")
 		if err != nil {
 			return err
+		}
+		if len(replacing) > 0 {
+			prior := replacing[0]
+			if current == nil || current.OperationID != prior.OperationID || current.Revision != prior.Revision ||
+				(current.State != "failed" && current.State != "ready" && current.State != "cancelled") || current.Plan.Source.Manager != manager ||
+				current.Cleanup != nil || len(current.Uses) != 0 ||
+				(current.Plan.Source.MachineID == plan.Source.MachineID && current.Plan.RootPath == plan.RootPath) {
+				return workspaceProblem("operation_conflict", op)
+			}
+			// Retire admissions to the old operation in the same transaction that
+			// installs the new head. Its receipt remains available for inspection and cleanup.
+			current.State, current.Revision = "cancelled", current.Revision+1
+			if err := writeTaskWorkspace(ctx, tx, current); err != nil {
+				return err
+			}
+			current = nil
 		}
 		if current != nil && current.State != "cancelled" && current.State != "removed" {
 			if current.InputDigest == taskworkspace.InputKey(plan) {
@@ -147,7 +185,7 @@ func (d *Store) BeginTaskWorkspace(ctx context.Context, todo, op, manager string
 
 // MutateTaskWorkspace shares the Todo lock with cancellation/completion and use
 // admission. No transaction is held while a Node is contacted.
-func (d *Store) MutateTaskWorkspace(ctx context.Context, todo, op string, version int64, action, use string) (*taskworkspace.Record, error) {
+func (d *Store) MutateTaskWorkspace(ctx context.Context, todo, op string, version int64, action, use string, closedBefore ...time.Time) (*taskworkspace.Record, error) {
 	var out *taskworkspace.Record
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		done, err := lockWorkspaceTodo(ctx, tx, todo)
@@ -170,6 +208,17 @@ func (d *Store) MutateTaskWorkspace(ctx context.Context, todo, op string, versio
 				r.State = "cancelled"
 			}
 		case "cleanup":
+			if len(closedBefore) > 0 {
+				// The to-do row is locked. A reopen or a new completion during
+				// node inspection invalidates this retention pass.
+				var expired bool
+				if err := tx.QueryRow(ctx, "SELECT COALESCE(done_at <= $2, false) FROM todos WHERE id=$1", todo, closedBefore[0]).Scan(&expired); err != nil {
+					return err
+				}
+				if !expired {
+					return workspaceProblem("not_ready", op)
+				}
+			}
 			if len(r.Uses) > 0 {
 				return workspaceProblem("worktree_in_use", op)
 			}

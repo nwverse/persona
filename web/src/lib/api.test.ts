@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../i18n";
-import { api, apiBlob, ApiError, errorText, isTransient } from "./api";
+import { api, apiBlob, ApiError, CLIENT_FEATURES, errorText, isTransient } from "./api";
 import { isOfflineError } from "./feedback";
 import { sessionLoadError } from "./session-link";
 
@@ -58,6 +58,27 @@ describe("readable hub errors", () => {
     expect(errorText(error)).toContain(error.message);
   });
 
+  it("declares client features including counts_view and tool_views on REST requests unless overridden", async () => {
+    expect(CLIENT_FEATURES).toContain("counts_view");
+    expect(CLIENT_FEATURES).toContain("tool_views");
+    expect(CLIENT_FEATURES).toContain("urgent_call_ring"); // the hub rings this page and this browser for urgent calls (#20818)
+    expect(CLIENT_FEATURES).toContain("feed_full"); // this page clips the feed to its loaded history, so a cold read gets all of it (#23048)
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
+    vi.stubGlobal("fetch", fetch);
+    await api("/sessions/m/s/items", { token: "test-token" });
+    expect(new Headers(fetch.mock.calls[0][1].headers).get("X-Persona-Features")).toContain("tool_views");
+    await api("/sessions/m/s/messages", { token: "test-token", headers: { "X-Persona-Features": "agent_message_hold" } });
+    expect(new Headers(fetch.mock.calls[1][1].headers).get("X-Persona-Features")).toBe("agent_message_hold");
+  });
+
+  it("adds an explicit query without changing the route used for routing and reports", async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
+    vi.stubGlobal("fetch", fetch);
+    await api("/todos", { token: "test-token", query: { closed_limit: "50" } });
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/todos?closed_limit=50");
+    expect(fetch.mock.calls[0][1].query).toBeUndefined();
+  });
+
   it.each([500, 501, 505, 599])("explains HTTP %s without discarding the server's reason", (status) => {
     expect(errorText(new ApiError(status, "storage failed", {}))).toBe(t("lib-api.server_error", { detail: `HTTP ${status}: storage failed` }));
   });
@@ -68,13 +89,53 @@ describe("readable hub errors", () => {
     expect(isOfflineError(text)).toBe(false);
   });
 
-  it("shows a decision accept failure's reason without exposing its diagnostic detail", async () => {
+  // The hub's own sentence, not "the service couldn't complete this request (HTTP 502)" (#17431): that line is for what
+  // stands in front of the hub.
+  it.each([502, 503])("shows the hub's own reason for a coded HTTP %s, without its diagnostic detail", async (status) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      code: "accept_not_taken", error: "every agent on this task has stopped", detail: "private diagnostic",
-    }), { status: 502 })));
+      code: "accept_not_taken", error: "The answer did not go: the computer is offline", detail: "private diagnostic", delivered: "none",
+    }), { status })));
     const error = await api("/todos/todo_v1/accept", { method: "POST", token: "test-token" }).catch((e: unknown) => e);
-    expect(errorText(error)).toBe(t("lib-api.hub_unavailable", { detail: "HTTP 502: every agent on this task has stopped" }));
+    expect(errorText(error)).toBe("The answer did not go: the computer is offline");
     expect(errorText(error)).not.toContain("private diagnostic");
+    expect(isTransient(error)).toBe(false);
+  });
+
+  it.each([["", "HTTP 502"], ["Bad Gateway", "HTTP 502: Bad Gateway"]])("keeps the generic line for an empty or non-JSON gateway answer: %j", async (body, detail) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status: 502 })));
+    const error = await api("/todos/todo_v1/accept", { method: "POST", token: "test-token" }).catch((e: unknown) => e);
+    expect(errorText(error)).toBe(t("lib-api.hub_unavailable", { detail }));
+    expect(isTransient(error)).toBe(true);
+  });
+
+  it("prefers the hub's localized user_message on 5xx and keeps HTTP status and request ID as secondary details", async () => {
+    const um = "Studio couldn’t complete this request. Check the Agent or terminal on Studio, then try again.";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      code: "internal", error: "Request failed", detail: "private diagnostic", machine_name: "Studio", user_message: um,
+    }), { status: 502, headers: { "X-Request-Id": "84907326" } })));
+    const err = await api("/sessions/m1/s1/modes", { method: "POST", json: { permission_mode: "bypassPermissions" }, token: "test-token" }).catch((e: unknown) => e);
+    expect(errorText(err)).toBe(`${um} (HTTP 502, 84907326)`);
+    expect(errorText(err)).not.toContain("private diagnostic");
+
+    // Without X-Request-Id, include only HTTP status as secondary detail.
+    const noReq = new ApiError(503, "offline", { code: "node_unreachable", delivered: "none", user_message: "Studio is offline." });
+    expect(errorText(noReq)).toBe("Studio is offline. (HTTP 503)");
+
+    // Transient reconnect (503 node_reconnecting): prefers user_message, and falls back to localized hub error without it.
+    const reconnectingUM = "The connection to Studio just dropped and is reconnecting, so this request wasn’t sent. Wait a few seconds and try again.";
+    const reconnecting = new ApiError(503, "The connection to this computer just dropped and is reconnecting.", {
+      code: "node_reconnecting", delivered: "none", retryable: true, machine_name: "Studio", user_message: reconnectingUM,
+    }, true, "req-rc1");
+    expect(errorText(reconnecting)).toBe(`${reconnectingUM} (HTTP 503, req-rc1)`);
+    expect(isTransient(reconnecting)).toBe(false);
+    const reconnectingNoUM = new ApiError(503, "和这台电脑的连接刚断开，正在重连，这次请求还没有发出。请稍等几秒再试。", {
+      code: "node_reconnecting", error: "和这台电脑的连接刚断开，正在重连，这次请求还没有发出。请稍等几秒再试。", delivered: "none", retryable: true,
+    });
+    expect(errorText(reconnectingNoUM)).toBe("和这台电脑的连接刚断开，正在重连，这次请求还没有发出。请稍等几秒再试。");
+
+    // Computer-named 409 mode refusal uses user_message directly without appending HTTP status.
+    const mode409 = new ApiError(409, "not running", { code: "modes_not_running", user_message: "This Agent on Studio has exited. Resume it first, then switch its permission mode." }, true, "req-2");
+    expect(errorText(mode409)).toBe("This Agent on Studio has exited. Resume it first, then switch its permission mode.");
   });
 
   it.each(["", "HTTP 500"])("keeps a bare status only once: %s", (message) => {
@@ -94,10 +155,23 @@ describe("readable hub errors", () => {
     expect(errorText(null)).toBe("null");
   });
 
+  // A busy translation model (429 model_busy, #20110) says when to ask again: the hub's words, and the seconds kept.
+  it.each([["7", 7], ["Wed, 02 Dec 2026 12:00:00 GMT", undefined], [null, undefined]] as const)(
+    "keeps Retry-After %s as seconds on the error", async (header, seconds) => {
+      const words = "The translation model is busy. Try again in a few seconds.";
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: "model_busy", error: words }),
+        { status: 429, headers: header === null ? {} : { "Retry-After": header } })));
+      const error = await api("/translate/message", { token: "test-token", method: "POST", json: {} }).catch((e: unknown) => e);
+      expect((error as ApiError).retryAfter).toBe(seconds);
+      expect((error as ApiError).code).toBe("model_busy");
+      expect(errorText(error)).toBe(words);
+    },
+  );
+
   it("leaves the original error available to callers and session-specific explanations", () => {
     const message = "transcript for session deadbeef not found";
     const error = new ApiError(404, message, { code: "not_found" }, true, "request-1");
-    expect(sessionLoadError(errorText(error))).toBe("找不到这个会话：可能已经删除，或链接里的 id 不完整");
+    expect(sessionLoadError(errorText(error))).toBe("找不到该会话，可能已被删除或链接中的 ID 不完整。");
     expect(error.message).toBe(message);
     expect(error.code).toBe("not_found");
     expect(error.requestId).toBe("request-1");
@@ -211,7 +285,7 @@ describe("a dialog open in the terminal", () => {
     const refused = new ApiError(409, "终端正在等待选择，请先到终端处理。", { code: "dialog_open", delivered: "none", retryable: false }); // i18n-ignore
     const text = errorText(refused);
     expect(text).toBe(t("lib-api.dialog_open"));
-    expect(text).toContain("先关掉终端里的对话框"); // i18n-ignore
+    expect(text).toContain("请先在终端中关闭该对话框"); // i18n-ignore
     expect(text).not.toContain("HTTP");
     expect(isTransient(refused)).toBe(false);
   });
@@ -221,7 +295,7 @@ describe("error language", { timeout: 30_000 }, () => {
   afterEach(() => initI18n("zh-Hans"), 30_000);
 
   it.each([
-    ["zh-Hans", "找不到", "服务暂时出错", "服务未能完成此次请求"],
+    ["zh-Hans", "未找到相关内容", "服务出现异常", "服务未能完成此次请求"],
     ["en", "Content not found", "The service ran into a problem", "The service couldn't complete this request"],
     ["ja", "内容が見つからない", "サービスで問題が発生しました", "サービスがこの要求を完了できませんでした"],
   ] as const)("uses the current %s catalog and retains diagnostics", async (lang, missing, server, gateway) => {
@@ -234,7 +308,7 @@ describe("error language", { timeout: 30_000 }, () => {
   });
 
   it.each([
-    ["zh-Hans", "不在线", "连接断了", "请求超时"],
+    ["zh-Hans", "当前离线", "连接已断开", "请求超时"],
     ["en", "is offline", "connection to this computer dropped", "timed out"],
     ["ja", "オフライン", "接続が切れました", "タイムアウト"],
   ] as const)("says what became of the computer in %s", async (lang, offline, dropped, timedOut) => {

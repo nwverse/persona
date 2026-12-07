@@ -24,26 +24,32 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import persona.core.contracts.AgentState
 import persona.core.contracts.CoreText
 import persona.core.contracts.PlanTask
+import persona.core.contracts.SecondOpinionHash
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.designsystem.GroupPosition
-import persona.core.designsystem.JAction
-import persona.core.designsystem.JActionSheet
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
+import persona.core.designsystem.JCard
 import persona.core.designsystem.JChip
+import persona.core.designsystem.JCodeBlock
 import persona.core.designsystem.JDialog
+import persona.core.designsystem.JDivider
 import persona.core.designsystem.JEmptyState
 import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JIconButton
@@ -52,20 +58,28 @@ import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JSheet
 import persona.core.designsystem.JStatusDot
+import persona.core.designsystem.JTextButton
 import persona.core.designsystem.JTextField
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
+import persona.core.designsystem.icons.PersonaIcons
+import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 import persona.core.designsystem.pagePadding
+import persona.core.designsystem.startFailureCodeLine
 import persona.core.designsystem.text
 import persona.core.domain.answer.askLine
 import persona.core.domain.answer.askingLine
 import persona.core.domain.answer.waitingCard
 import persona.core.domain.tasks.TaskNow
 import persona.core.domain.tasks.TaskState
+import persona.core.domain.tasks.indexPendingCards
+import persona.core.domain.tasks.isSupervisorHandling
 import persona.core.domain.tasks.isRemovable
 import persona.core.domain.tasks.orphanedLine
+import persona.core.domain.tasks.planTaskOf
+import persona.core.domain.tasks.retryLauncher
 
 // A task's detail, the dock's "All" and the plan's "Edit" (iOS TaskSheets.swift / PlanEditSheet; web TaskPanel): what a
 // tap on a task opens instead of leaving the conversation for its agent's page.
@@ -131,12 +145,14 @@ private fun TaskDetailSheet(todoId: String, host: AssistantTaskHost, onDismiss: 
             TaskGone()
             return@JSheet
         }
-        val state = host.tasks.stateOf(todo, host.sessions)
+        val pendingCards = remember(host.pending) { indexPendingCards(host.pending) }
+        val state = host.tasks.stateOf(todo, host.sessions, host.pending)
+        val supervisorHandling = todo.isSupervisorHandling(state, pendingCards)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             TaskMark(state)
             Column(Modifier.weight(1f)) {
                 Text(todo.title, style = PersonaTheme.type.title, color = PersonaTheme.palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(taskStateLine(todo, state).text(), style = PersonaTheme.type.caption,
+                Text(if (supervisorHandling) stringResource(R.string.chat_tray_supervisor_handling) else taskStateLine(todo, state).text(), style = PersonaTheme.type.caption,
                     color = if (taskStateLineCautions(todo, state)) PersonaTheme.palette.cautionText else PersonaTheme.palette.status(state.status()).text,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -145,7 +161,7 @@ private fun TaskDetailSheet(todoId: String, host: AssistantTaskHost, onDismiss: 
         }
         TaskDetail(todo, state, host, onDismiss, onRemove = { menu = true })
     }
-    if (menu && todo != null) TaskRemoveSheet(todo, host, onDismiss) { menu = false }
+    if (menu && todo != null) TaskRemoveConfirmation(todo, host, onDismiss = { menu = false }, onRemoved = onDismiss)
 }
 
 /** A task's detail as a page beside the chat (#9347): the sheet's content under a bar with Back and the task's state. */
@@ -154,11 +170,15 @@ private fun TaskDetailPage(todoId: String, host: AssistantTaskHost, onDismiss: (
     val todos by host.tasks.todos.collectAsStateWithLifecycle()
     LaunchedEffect(todoId) { host.tasks.reloadTodos() }
     val todo = todos.firstOrNull { it.id == todoId }
-    val state = todo?.let { host.tasks.stateOf(it, host.sessions) }
+    val pendingCards = remember(host.pending) { indexPendingCards(host.pending) }
+    val state = todo?.let { host.tasks.stateOf(it, host.sessions, host.pending) }
+    val supervisorHandling = todo != null && state != null && todo.isSupervisorHandling(state, pendingCards)
     var menu by remember(todoId) { mutableStateOf(false) }
     JPage(
         title = todo?.title ?: stringResource(R.string.chat_task_detail_gone),
-        subtitle = if (todo != null && state != null) taskStateLine(todo, state).text() else null,
+        subtitle = if (todo != null && state != null) {
+            if (supervisorHandling) stringResource(R.string.chat_tray_supervisor_handling) else taskStateLine(todo, state).text()
+        } else null,
         onBack = onDismiss,
         actions = {
             if (state != null && state.isRemovable) TaskMoreButton { menu = true }
@@ -173,7 +193,7 @@ private fun TaskDetailPage(todoId: String, host: AssistantTaskHost, onDismiss: (
             } else TaskDetail(todo, state, host, onDismiss, onRemove = { menu = true }, gap = Tokens.Space.l)
         }
     }
-    if (menu && todo != null) TaskRemoveSheet(todo, host, onDismiss) { menu = false }
+    if (menu && todo != null) TaskRemoveConfirmation(todo, host, onDismiss = { menu = false }, onRemoved = onDismiss)
 }
 
 /**
@@ -181,11 +201,16 @@ private fun TaskDetailPage(todoId: String, host: AssistantTaskHost, onDismiss: (
  * runs on, what it asks of its owner, what its agent last reported, and the agent's summary or why it has none. The sheet
  * stacks them as it always has; the page puts [gap] between them, as a page of its own spaces its parts.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.TaskDetail(
     todo: Todo, state: TaskState, host: AssistantTaskHost, onDismiss: () -> Unit, onRemove: () -> Unit, gap: Dp = Tokens.Space.flush,
 ) {
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
+    val plans by host.tasks.plans.collectAsStateWithLifecycle()
+    val features by (host.tasks.features ?: remember { MutableStateFlow(emptySet<String>()) }).collectAsStateWithLifecycle()
+    val failedTask = planTaskOf(todo, plans)
+    val instead = if (state == TaskState.Failed) retryLauncher(failedTask, features) else null
     val agents = host.tasks.agentsOf(todo, host.sessions)
     val lead = host.tasks.lead(todo, host.sessions)
     var picked by remember(todo.id) { mutableStateOf<SessionKey?>(null) }
@@ -199,25 +224,62 @@ private fun ColumnScope.TaskDetail(
             }
         }
     }
-    Spacer(Modifier.height(Tokens.Space.l))
-    TaskOwnerDecision(todo, host)
-    Spacer(Modifier.height(gap))
-    TaskLifecycleDetails(todo, host)
-    Spacer(Modifier.height(gap))
-    LatestReport(todo, Modifier.padding(bottom = Tokens.Space.m))
-    Spacer(Modifier.height(gap))
-    val failure = todo.startFailure
-    when {
-        shown != null -> AgentSummary(shown, host, routeTo = todo.id, onDismiss = onDismiss)
-        failure != null -> JEmptyState(stringResource(R.string.chat_task_detail_failed), failure.trim(), icon = PhIcons.WarningCircle, action = {
-            Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                JButton(stringResource(R.string.chat_tasks_retry), { host.tasks.retryTask(todo, host.onError) }, kind = JButtonKind.Secondary,
-                    size = JButtonSize.Medium, icon = PhIcons.ArrowClockwise, loading = persona.core.domain.tasks.TasksStore.retryKey(todo.id) in busy)
-                JButton(stringResource(R.string.chat_task_detail_remove), onRemove,
-                    kind = JButtonKind.Destructive, size = JButtonSize.Medium, icon = PhIcons.Trash)
-            }
-        })
-        else -> JEmptyState(stringResource(R.string.chat_task_detail_starting), stringResource(R.string.chat_task_detail_starting_body), icon = PhIcons.GearSix)
+    val sectionGap = if (gap > Tokens.Space.m) gap else Tokens.Space.m
+    val lifecyclePrUrl = taskLifecyclePrUrl(todo, host)
+    val hasPrimaryDecision = todo.hasOwnerPrimaryAction()
+    Column(
+        Modifier.fillMaxWidth().padding(top = Tokens.Space.m),
+        verticalArrangement = Arrangement.spacedBy(sectionGap),
+    ) {
+        TaskOwnerDecision(todo, host, prUrl = lifecyclePrUrl)
+        TaskLifecycleDetails(todo, host)
+        AutoReviewCard(todo)
+        LatestReport(todo)
+        val failure = todo.startFailure
+        val codedFailure = if (failure == null) null else startFailureCodeLine(failedTask?.errorCode, failedTask?.errorArgs)
+        var failureDetails by remember(todo.id, failure, failedTask?.errorCode) { mutableStateOf(false) }
+        when {
+            shown != null -> AgentSummary(shown, host, routeTo = todo.id, onDismiss = onDismiss, hasPrimaryAbove = hasPrimaryDecision)
+            failure != null -> JEmptyState(stringResource(R.string.chat_task_detail_failed), codedFailure ?: failure.trim(), icon = PhIcons.WarningCircle, action = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (codedFailure != null) {
+                        // Plain words lead; the hub's codes, paths and exit status stay behind the existing disclosure.
+                        Column(Modifier.padding(bottom = Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                            JTextButton(
+                                stringResource(if (failureDetails) persona.core.designsystem.R.string.designsystem_details_collapse
+                                else persona.core.designsystem.R.string.designsystem_details_expand),
+                                { failureDetails = !failureDetails },
+                                modifier = Modifier.testTag("assistant-task-start-failure-details"),
+                            )
+                            if (failureDetails) JCodeBlock(failure.trim(), small = true)
+                        }
+                    }
+                    if (state == TaskState.Failed) TaskShellQuestion(
+                        todo, failedTask, host.tasks, Modifier.padding(bottom = Tokens.Space.m),
+                    )
+                    val actions: @Composable () -> Unit = {
+                        if (instead != null) JButton(
+                            stringResource(persona.core.designsystem.R.string.designsystem_use_launcher_instead, instead),
+                            { host.tasks.retryTaskOnLauncher(todo, instead, host.onError) },
+                            kind = JButtonKind.Primary,
+                            size = JButtonSize.Medium,
+                            icon = PersonaIcons.retry,
+                            loading = persona.core.domain.tasks.TasksStore.retryKey(todo.id) in busy,
+                        )
+                        JButton(stringResource(R.string.chat_tasks_retry), { host.tasks.retryTask(todo, host.onError) },
+                            kind = JButtonKind.Secondary,
+                            size = JButtonSize.Medium, icon = PhIcons.ArrowClockwise,
+                            loading = persona.core.domain.tasks.TasksStore.retryKey(todo.id) in busy)
+                        JButton(stringResource(R.string.chat_task_detail_remove), onRemove,
+                            kind = JButtonKind.Destructive, size = JButtonSize.Medium, icon = PhIcons.Trash)
+                    }
+                    if (instead == null) Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) { actions() }
+                    else FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) { actions() }
+                }
+            })
+            else -> JEmptyState(stringResource(R.string.chat_task_detail_starting), stringResource(R.string.chat_task_detail_starting_body), icon = PhIcons.GearSix)
+        }
     }
 }
 
@@ -227,7 +289,7 @@ private fun TaskGone() {
     JEmptyState(stringResource(R.string.chat_task_detail_gone), stringResource(R.string.chat_task_detail_gone_body), icon = PhIcons.ListChecks)
 }
 
-/** "More" on a task nothing of it runs any more: the sheet's head and the page's bar, both opening [TaskRemoveSheet]. */
+/** "More" on a task nothing of it runs any more: the sheet's head and the page's bar, both opening [TaskRemoveConfirmation]. */
 @Composable
 private fun TaskMoreButton(onClick: () -> Unit) {
     JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_task_detail_more), onClick)
@@ -241,14 +303,28 @@ private fun taskStateLine(todo: Todo, state: TaskState): CoreText =
 private fun taskStateLineCautions(todo: Todo, state: TaskState): Boolean =
     state != TaskState.NeedsYou && todo.orphanedLine != null
 
-/** "Remove task", for a task nothing of it runs any more (iOS `TaskRemoveMenuItem`): the ⋯ menu of the sheet's head and of the page's bar. */
+/** Removing an Assistant task is permanent, including one whose agent never started (#18014). */
 @Composable
-private fun TaskRemoveSheet(todo: Todo, host: AssistantTaskHost, onDismiss: () -> Unit, onClose: () -> Unit) {
-    JActionSheet(listOf(JAction(stringResource(R.string.chat_task_detail_remove), PhIcons.Trash, destructive = true) {
-        host.tasks.removeTask(todo, host.onError)
-        onClose()
-        onDismiss()
-    }), onClose, title = todo.title)
+private fun TaskRemoveConfirmation(todo: Todo, host: AssistantTaskHost, onDismiss: () -> Unit, onRemoved: () -> Unit = {}) {
+    JDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.chat_task_detail_remove),
+        text = stringResource(R.string.chat_task_detail_remove_body, todo.title),
+        confirm = stringResource(R.string.chat_tasks_remove) to {
+            onDismiss()
+            host.tasks.removeTask(todo, host.onError)
+            onRemoved()
+        },
+        destructive = true,
+    )
+}
+
+@Composable
+internal fun TaskRemoveButton(todo: Todo, host: AssistantTaskHost, modifier: Modifier = Modifier, icon: PhIcon? = null, enabled: Boolean = true) {
+    var asking by remember(todo.id) { mutableStateOf(false) }
+    JButton(stringResource(R.string.chat_tasks_remove), { asking = true }, modifier = modifier,
+        kind = JButtonKind.Destructive, size = JButtonSize.Small, icon = icon, enabled = enabled)
+    if (asking) TaskRemoveConfirmation(todo, host, onDismiss = { asking = false })
 }
 
 /** An agent no task stands for, as a task's would show: it is an agent of its own, opened from the Agents page. */
@@ -296,27 +372,157 @@ private fun AgentDetail(session: Session?, host: AssistantTaskHost, onDismiss: (
 
 /** Where the agent runs, what it is on now, and the ways on: its whole page, or a word to it from the conversation. */
 @Composable
-private fun AgentSummary(session: Session, host: AssistantTaskHost, routeTo: String?, onDismiss: () -> Unit) {
+private fun AgentSummary(
+    session: Session,
+    host: AssistantTaskHost,
+    routeTo: String?,
+    onDismiss: () -> Unit,
+    hasPrimaryAbove: Boolean = false,
+) {
     val now = when (session.agentState) {
         AgentState.NeedsYou -> session.askingLine(host.cards[session.key])?.text() ?: stringResource(R.string.chat_tasks_now_needs_you)
         else -> TaskNow.of(session, session.agentState == AgentState.Working)?.text ?: session.lastText?.takeIf(String::isNotBlank)
             ?: stringResource(R.string.chat_tasks_now_quiet)
     }
-    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-        JGroupItem(GroupPosition.Single) {
-            JRow(session.displayTitle.ifBlank { session.agentLabel },
-                subtitle = listOf(listOfNotNull(host.machineName(session.machineId), session.folderName.takeIf(String::isNotBlank), session.agentLabel)
-                    .joinToString(" · "), now).joinToString("\n"),
-                subtitleLines = 6, leading = { JStatusDot(session.agentState.designStatus) })
+    val metadata = agentMetadataLine(host.machineName(session.machineId), session.cwd, session.agentLabel)
+    val subagents = TaskNow.subagents(session)
+    val body: @Composable () -> Unit = {
+        Column(
+            Modifier.fillMaxWidth().testTag("task-detail-agent-summary"),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            ) {
+                JStatusDot(session.agentState.designStatus)
+                Text(
+                    session.displayTitle.ifBlank { session.agentLabel },
+                    Modifier.weight(1f),
+                    style = PersonaTheme.type.bodyStrong,
+                    color = PersonaTheme.palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (metadata.isNotEmpty()) {
+                Text(
+                    metadata,
+                    Modifier.padding(start = Tokens.Space.l).testTag("task-detail-agent-meta"),
+                    style = PersonaTheme.type.caption,
+                    color = PersonaTheme.palette.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                summaryWords(now),
+                Modifier.padding(start = Tokens.Space.l).testTag("task-detail-agent-now"),
+                style = PersonaTheme.type.callout,
+                color = PersonaTheme.palette.ink2,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subagents.isNotEmpty()) {
+                Text(
+                    stringResource(R.string.chat_tasks_subagents, subagents.joinToString(stringResource(R.string.chat_tasks_list_separator))),
+                    Modifier.padding(start = Tokens.Space.l),
+                    style = PersonaTheme.type.caption,
+                    color = PersonaTheme.palette.ink3,
+                )
+            }
         }
-        val subagents = TaskNow.subagents(session)
-        if (subagents.isNotEmpty()) Text(stringResource(R.string.chat_tasks_subagents, subagents.joinToString(stringResource(R.string.chat_tasks_list_separator))),
-            style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3)
-        Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            JButton(stringResource(R.string.chat_task_detail_open_chat), { onDismiss(); host.onOpen(session.key) }, Modifier.weight(1f),
-                size = JButtonSize.Medium, icon = PhIcons.ChatCircle)
-            if (routeTo != null) JButton(stringResource(R.string.chat_tasks_say), { host.tasks.setRoute(host.conversation, routeTo); onDismiss() },
-                kind = JButtonKind.Secondary, size = JButtonSize.Medium, icon = PhIcons.PaperPlaneTilt)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+        if (hasPrimaryAbove) {
+            JDivider()
+            body()
+        } else {
+            JCard(Modifier.fillMaxWidth(), padding = Tokens.Space.l) { body() }
+        }
+        TaskDetailActionRow(
+            openKind = if (hasPrimaryAbove) JButtonKind.Secondary else JButtonKind.Primary,
+            equalWhenSideBySide = hasPrimaryAbove,
+            openChat = { modifier ->
+                JButton(
+                    stringResource(R.string.chat_task_detail_open_chat),
+                    { onDismiss(); host.onOpen(session.key) },
+                    modifier.testTag("task-detail-open-chat"),
+                    kind = if (hasPrimaryAbove) JButtonKind.Secondary else JButtonKind.Primary,
+                    size = JButtonSize.Medium,
+                    icon = PersonaIcons.message,
+                )
+            },
+            say = routeTo?.let { target ->
+                { modifier ->
+                    JButton(
+                        stringResource(R.string.chat_tasks_say),
+                        { host.tasks.setRoute(host.conversation, target); onDismiss() },
+                        modifier.testTag("task-detail-say"),
+                        kind = JButtonKind.Secondary,
+                        size = JButtonSize.Medium,
+                        icon = PersonaIcons.handToAI,
+                    )
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Places Open chat and Message side by side while both labels fit on one line, and stacks them full-width when
+ * narrow viewports or large text scales would otherwise truncate a label (DESIGN_SYSTEM.md 1.2 rule 3, 3.7).
+ */
+@Composable
+private fun TaskDetailActionRow(
+    openKind: JButtonKind,
+    equalWhenSideBySide: Boolean,
+    openChat: @Composable (Modifier) -> Unit,
+    say: (@Composable (Modifier) -> Unit)?,
+) {
+    if (say == null) {
+        openChat(Modifier.fillMaxWidth())
+        return
+    }
+    val gap = Tokens.Space.s
+    Layout(
+        content = {
+            openChat(Modifier.fillMaxWidth())
+            say(Modifier.fillMaxWidth())
+        },
+        modifier = Modifier.fillMaxWidth().testTag("task-detail-actions-${openKind.name.lowercase()}"),
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val gapPx = gap.roundToPx()
+        val w1 = measurables[0].maxIntrinsicWidth(Constraints.Infinity)
+        val w2 = measurables[1].maxIntrinsicWidth(Constraints.Infinity)
+        val fitsRow = maxW != Constraints.Infinity && w1 + gapPx + w2 <= maxW
+        if (fitsRow) {
+            val half = ((maxW - gapPx) / 2).coerceAtLeast(0)
+            val (firstW, secondW) = when {
+                equalWhenSideBySide && w1 <= half && w2 <= half -> half to (maxW - gapPx - half)
+                equalWhenSideBySide -> {
+                    val extra = (maxW - gapPx - w1 - w2).coerceAtLeast(0)
+                    (w1 + extra / 2) to (maxW - gapPx - (w1 + extra / 2))
+                }
+                else -> (maxW - gapPx - w2).coerceAtLeast(w1) to w2
+            }
+            val first = measurables[0].measure(Constraints.fixedWidth(firstW))
+            val second = measurables[1].measure(Constraints.fixedWidth(secondW))
+            val h = maxOf(first.height, second.height)
+            layout(maxW, h) {
+                first.placeRelative(0, (h - first.height) / 2)
+                second.placeRelative(firstW + gapPx, (h - second.height) / 2)
+            }
+        } else {
+            val widthConstraint = if (maxW == Constraints.Infinity) Constraints() else Constraints.fixedWidth(maxW)
+            val first = measurables[0].measure(widthConstraint)
+            val second = measurables[1].measure(widthConstraint)
+            val w = if (maxW == Constraints.Infinity) maxOf(first.width, second.width) else maxW
+            layout(w, first.height + gapPx + second.height) {
+                first.placeRelative(0, 0)
+                second.placeRelative(0, first.height + gapPx)
+            }
         }
     }
 }
@@ -325,7 +531,8 @@ private fun AgentSummary(session: Session, host: AssistantTaskHost, routeTo: Str
 @Composable
 private fun TaskBoardSheet(host: AssistantTaskHost, onDismiss: () -> Unit) {
     val todos by host.tasks.todos.collectAsStateWithLifecycle()
-    val rows = todos.filter { it.origin == host.conversation }.map { it to host.tasks.stateOf(it, host.sessions) }
+    val pendingCards = remember(host.pending) { indexPendingCards(host.pending) }
+    val rows = todos.filter { it.origin == host.conversation }.map { it to host.tasks.stateOf(it, host.sessions, host.pending) }
     val agents = host.tasks.agentsOf(host.conversation, host.sessions)
     var removing by remember { mutableStateOf<Todo?>(null) }
     JSheet(onDismiss, title = stringResource(R.string.chat_task_board_title), scrollable = true) {
@@ -339,9 +546,10 @@ private fun TaskBoardSheet(host: AssistantTaskHost, onDismiss: () -> Unit) {
             JSectionHeader(stringResource(title), count = count)
             tasks.forEachIndexed { index, (todo, state) ->
                 JGroupItem(GroupPosition.of(index, count)) {
-                    val lead = host.tasks.lead(todo, host.sessions)
+                    val lead = host.tasks.lead(todo, host.sessions, host.pending)
                     val asks = if (state == TaskState.NeedsYou) todo.waitingCard(lead, host.cards)?.askLine()?.text() else null
-                    JRow(todo.title, subtitle = boardSubtitle(todo, state, host, lead, asks).ifBlank { state.label.text() }, leading = { TaskMark(state) },
+                    val supervisorLabel = if (todo.isSupervisorHandling(state, pendingCards)) stringResource(R.string.chat_tray_supervisor_handling) else null
+                    JRow(todo.title, subtitle = boardSubtitle(todo, state, host, lead, asks, supervisorLabel).ifBlank { supervisorLabel ?: state.label.text() }, leading = { TaskMark(state) },
                         onClick = { host.sheet.value = TaskSheet.Task(todo.id) },
                         onLongClick = if (state.isRemovable) ({ removing = todo }) else null)
                 }
@@ -364,9 +572,7 @@ private fun TaskBoardSheet(host: AssistantTaskHost, onDismiss: () -> Unit) {
         section(R.string.chat_task_board_failed, rows.filter { it.second == TaskState.Failed })
     }
     removing?.let { todo ->
-        JActionSheet(listOf(JAction(stringResource(R.string.chat_task_detail_remove), PhIcons.Trash, destructive = true) {
-            host.tasks.removeTask(todo, host.onError)
-        }), { removing = null }, title = todo.title)
+        TaskRemoveConfirmation(todo, host, onDismiss = { removing = null })
     }
 }
 
@@ -379,14 +585,21 @@ private val Todo.startFailure: String?
  * why it did not start, or what it is on now. A waiting task's card comes first: an agent that once failed to start
  * must not hide what the one now waiting asks (as the task card).
  */
-private fun boardSubtitle(todo: Todo, state: TaskState, host: AssistantTaskHost, lead: Session?, asks: String? = null): String {
-    val after = asks ?: todo.startFailure?.trim() ?: TaskNow.of(lead, state == TaskState.Working)?.text
+private fun boardSubtitle(
+    todo: Todo,
+    state: TaskState,
+    host: AssistantTaskHost,
+    lead: Session?,
+    asks: String? = null,
+    supervisorLabel: String? = null,
+): String {
+    val after = asks ?: todo.startFailure?.trim() ?: supervisorLabel ?: TaskNow.of(lead, state == TaskState.Working)?.text
     return listOfNotNull(todo.place(host, lead), after).filter(String::isNotBlank).joinToString(" · ")
 }
 
 /** An agent's row in "All" (iOS agentSubtitle): computer · folder · agent · its last words. */
 private fun agentSubtitle(session: Session, host: AssistantTaskHost): String =
-    listOfNotNull(host.machineName(session.machineId), session.folderName, session.agentLabel, session.lastText?.trim())
+    listOfNotNull(host.machineName(session.machineId), session.folderName, session.agentLabel, plainSummaryText(session.lastText))
         .filter(String::isNotBlank).joinToString(" · ")
 
 /** "Edit" (iOS PlanEditSheet): each task's title, computer, folder, model, permission and first message before it starts. */
@@ -429,6 +642,13 @@ internal fun PlanEditSheet(plan: TaskPlan, host: AssistantTaskHost, onDismiss: (
                 JTextField(task.prompt, { v -> edit(i) { it.copy(prompt = v) } }, Modifier.fillMaxWidth(), label = stringResource(R.string.chat_plan_edit_prompt),
                     minLines = 3, maxLines = 8)
             }
+            PlanSecondOpinionSection(
+                plan = plan,
+                draftTasks = SecondOpinionHash.draftTasksFromPlan(tasks),
+                manager = host.manager,
+                reviewApi = host.review,
+                enabled = !starting,
+            )
         }
         Spacer(Modifier.height(Tokens.Space.m))
         JButton(stringResource(R.string.chat_tasks_plan_start), { onStart(tasks) }, Modifier.fillMaxWidth(),

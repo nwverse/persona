@@ -9,6 +9,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.PathRef
@@ -85,11 +86,32 @@ internal object PathLinks {
         }
     }
 
-    /** Opens `persona-path:` links with [open] (the path, its line); every other link goes on to [outer] (the page's link host). */
-    fun handler(outer: UriHandler, open: (String, Int?) -> Unit): UriHandler = object : UriHandler {
+    /**
+     * Opens `persona-path:` links and local Markdown file links (`[label](/path/to/file.md)`, `./notes.md#L12`,
+     * `C:/Users/me/doc.md`) with [open] (or [openImage] when the path is a message image); web, app (`persona:`), and
+     * non-local schemes go on to [outer].
+     */
+    fun handler(outer: UriHandler, open: (String, Int?) -> Unit): UriHandler =
+        handler(outer, open = open, openImage = null)
+
+    fun handler(outer: UriHandler, open: ((String, Int?) -> Unit)?, openImage: ((String) -> Boolean)?): UriHandler = object : UriHandler {
         override fun openUri(uri: String) {
             val path = pathOf(uri)
-            if (path != null) open(path, lineOf(uri)) else outer.openUri(uri)
+            if (path != null) {
+                val line = lineOf(uri)
+                if (line == null && openImage?.invoke(path) == true) return
+                if (open != null) open(path, line)
+                return
+            }
+            val local = LocalMarkdownPath.parseLocalPath(uri)
+            if (local != null) {
+                if (local.line == null && openImage?.invoke(local.path) == true) return
+                if (open != null) {
+                    open(local.path, local.line)
+                    return
+                }
+            }
+            outer.openUri(uri)
         }
     }
 
@@ -114,10 +136,10 @@ internal fun messageLinkAnnotations(text: String): AnnotatedString {
     val asked = remember(refs) { PathRefs.unique(refs) }
     LaunchedEffect(presence, asked) { presence.ask(asked) }
     val linked = PathLinks.plainLinks(text, refs, presence::linkable) // reads the answers: redraws when they come
-    val color = PersonaTheme.palette.accent
+    val color = PersonaTheme.palette.link
     val urls = remember(text) { ChatLinks.matches(text) }
     return remember(text, color, linked, open) {
-        val style = TextLinkStyles(SpanStyle(color = color, textDecoration = TextDecoration.Underline))
+        val style = TextLinkStyles(SpanStyle(color = color, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
             append(text)
             urls.forEach { addLink(LinkAnnotation.Url(it.url, style), it.start, it.end) }

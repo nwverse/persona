@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -8,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -80,7 +84,7 @@ func TestHiddenDirectoryFoldDoesNotCountChildren(t *testing.T) {
 		{SessionID: "hidden-child", ParentSessionID: "parent", IsSubagent: true, State: proto.StateNeedsYou, Hierarchy: &proto.SessionHierarchy{HiddenByDirectory: true}},
 		{SessionID: "visible-child", ParentSessionID: "parent", IsSubagent: true, State: proto.StateWorking},
 	}
-	foldSessions(list, nil).apply(list)
+	fleetinventory.FoldSessions(list, nil).Apply(list)
 	if got := list[0].Children(); got.Total != 1 || got.Working != 1 || got.NeedsYou != 0 {
 		t.Fatalf("hidden child's state leaked into parent: %+v", got)
 	}
@@ -91,6 +95,7 @@ func TestHiddenDirectoryFoldDoesNotCountChildren(t *testing.T) {
 
 func TestHiddenDirectoryArchiveRowsRemainHidden(t *testing.T) {
 	ft, rows := archiveTestService(t)
+	useAgentDirs(ft.s)
 	for i := range rows {
 		rows[i].Cwd = "/code/hidden"
 	}
@@ -120,7 +125,7 @@ func TestHiddenDirectoryArchiveRowsRemainHidden(t *testing.T) {
 }
 
 func TestHiddenDirectorySupervisedTaskStillObserved(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	e := newSupervisedEnvWith(t, false, newMemAgentDirs())
 	todo := e.task("conv1", "conv1")
 	hideExposureDirectory(e.s, "mac", "/code/app")
 	c, ok := e.s.decoratedSession("mac", supAgent)
@@ -140,7 +145,7 @@ func TestHiddenDirectorySupervisedTaskStillObserved(t *testing.T) {
 }
 
 func TestHiddenDirectorySupervisionNoticeDelivered(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	e := newSupervisedEnvWith(t, false, newMemAgentDirs())
 	todo := e.task("conv1", "conv1")
 	hideExposureDirectory(e.s, "mac", "/code/app")
 	e.f.mu.Lock()
@@ -165,11 +170,12 @@ func TestHiddenDirectorySupervisionNoticeDelivered(t *testing.T) {
 
 func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	database.UseTodoState(statestore.Machine{})
 	seedTodos(t, database, db.TodoRow{ID: "visibility-task", Title: "Check change"})
 	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "visibility-task", Supervisor: "main", UpdatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
@@ -178,7 +184,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 		t.Fatal(err)
 	}
 	ft := newFleetTest(t)
-	ft.s.store = func() Store { return database }
+	ft.s.setStore(func() Store { return database })
 	hideExposureDirectory(ft.s, "mac", "/code/hidden")
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "cold-agent", Cwd: "/code/hidden", Agent: "codex", Status: proto.StatusWorking}})
 	if ft.s.todosLoaded() {
@@ -198,15 +204,18 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	}
 }
 
-type visibilityTodoReadFailure struct{ *db.DB }
+type visibilityTodoReadFailure struct{}
 
 func (*visibilityTodoReadFailure) ListTodos(context.Context) ([]db.TodoRow, error) {
 	return nil, errors.New("task inventory unavailable")
 }
 
+// setStore binds the to-do state machine on a store with UseTodoState (#18538); this unreadable one has no database.
+func (*visibilityTodoReadFailure) UseTodoState(db.TodoStateMachine) {}
+
 func TestHiddenDirectoryKeepsUnknownSupervisionVisible(t *testing.T) {
 	ft := newFleetTest(t)
-	ft.s.store = func() Store { return &visibilityTodoReadFailure{} }
+	ft.s.setStore(func() Store { return overrideDB(nil, &visibilityTodoReadFailure{}) })
 	if !ft.s.directorySessionSupervised("mac", "agent") {
 		t.Fatal("unreadable inventory must not hide potentially supervised work")
 	}
@@ -215,7 +224,8 @@ func TestHiddenDirectoryKeepsUnknownSupervisionVisible(t *testing.T) {
 // get counts only what each rule hides now: an assistant conversation and an active supervised task under the folder
 // are not hidden (hiddenByDirectory), and each rule keeps its own count.
 func TestHiddenDirectorySettingCountsOnlyHiddenSessions(t *testing.T) {
-	e := newSupervisedEnv(t, false)
+	f := newMemAgentDirs()
+	e := newSupervisedEnvWith(t, false, f)
 	e.task("conv1", "conv1")
 	sup := supAgentSession()
 	sup.MachineID, sup.Status = "mac", proto.StatusIdle
@@ -223,7 +233,6 @@ func TestHiddenDirectorySettingCountsOnlyHiddenSessions(t *testing.T) {
 		proto.Session{SessionID: "plain", MachineID: "mac", Cwd: "/code/app/x", Status: proto.StatusIdle},
 		proto.Session{SessionID: "plain2", MachineID: "mac", Cwd: "/code/other", Status: proto.StatusIdle},
 		proto.Session{SessionID: "talk", MachineID: "mac", Cwd: "/code/app", Assistant: true, Status: proto.StatusIdle})
-	f := useAgentDirs(e.s)
 	f.set(t, "mac", proto.HiddenAgentDir{Pattern: "/code/app", Enabled: true}, proto.HiddenAgentDir{Pattern: "/code", Enabled: true})
 	got := settingsTool(e.s, `{"action":"get","key":"agents.hidden_dirs"}`)
 	if got.IsError {
@@ -244,7 +253,7 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 	for _, covered := range []bool{true, false} {
 		t.Run(map[bool]string{true: "covered", false: "not_covered"}[covered], func(t *testing.T) {
 			database := taskRecoveryDatabase(t)
-			e := newRouteEnv(t, database, true)
+			e := newRouteEnvWithAgentDirs(t, database, true, newMemAgentDirs())
 			t.Cleanup(func() { settleService(t, e.s) })
 			grant := routeStandingGrant()
 			grant.Actions, grant.Reversible = []string{"merge"}, true

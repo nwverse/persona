@@ -211,7 +211,7 @@ private fun isWake(it: Item) = it.wake == true && (it.kind == "notice" || (it.ki
 
 /** The transcript's "Interrupted" notice. Its tokens belong to the exchange it stopped; the notice stays its own line. */
 internal fun isTurnInterrupt(it: Item) =
-    it.kind == "notice" && it.task == null && (it.text ?: "").contains("中断") // i18n-ignore: the transcript's interrupt notice
+    it.kind == "notice" && it.task == null && isInterruptNoticeText(it.text)
 
 private val viewErrors = Regex("""<persona-view-errors\b[^>]*>[\s\S]*?</persona-view-errors>\s*""")
 

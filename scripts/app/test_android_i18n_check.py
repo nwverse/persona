@@ -83,6 +83,24 @@ class I18nCheckTest(unittest.TestCase):
                                   ['<string name="demo_hi">こんにちは</string>'])
         self.assertIn('values/ is the English fallback', '\n'.join(problems))
 
+    def test_string_arrays_validate_length_and_placeholders_by_index(self):
+        def array(*items):
+            return ('<string-array name="demo_items">' + ''.join(f'<item>{text}</item>' for text in items)
+                    + '</string-array>')
+
+        en = [array('Name %1$s', 'Label', 'Count %1$d')]
+        ja = [array('%1$s', 'Label', '%1$d')]
+        self.assertEqual([], self.resources(en, [array('%1$s', 'Label', '%1$d')], ja))
+        with self.subTest('missing item'):
+            self.assertEqual(['feature/demo: string-array "demo_items" has 3 items in values/ but 2 in values-zh/'],
+                             self.resources(en, [array('%1$s', '%1$d')], ja))
+        with self.subTest('placeholders swapped across items'):
+            problems = self.resources(en, [array('%1$d', 'Label', '%1$s')], ja)
+            self.assertEqual([
+                'feature/demo: string-array "demo_items" item 1 has placeholders [\'%1$s\'] in values/ but [\'%1$d\'] in values-zh/',
+                'feature/demo: string-array "demo_items" item 3 has placeholders [\'%1$d\'] in values/ but [\'%1$s\'] in values-zh/',
+            ], problems)
+
     def test_counts_code_literals_not_comments_or_ignored_lines(self):
         write(self.module, 'src/main/kotlin/A.kt', '\n'.join([
             '// 注释里的中文不算',
@@ -286,6 +304,44 @@ class I18nCheckTest(unittest.TestCase):
         self.assertEqual({}, baselines(self.root))
         self.assertIn('hardcoded English text', regressions({'a.kt': 2}, {'a.kt': 1}, 'English')[0])
         self.assertIn('hardcoded Chinese / Japanese text', regressions({'a.kt': 2}, {'a.kt': 1})[0])
+
+    def test_template_expressions_preserve_outer_and_nested_literals(self):
+        write(self.module, 'src/main/kotlin/A.kt', '\n'.join([
+            'val a = "Prefix ${x ?: "//"} 你好"',
+            'val b = "Prefix ${x ?: "完成"} suffix"',
+            'val c = "Prefix ${',
+            '    /* 你好 */',
+            '    x ?: "ok"',
+            '} suffix"',
+            'Text("Status ${if (ok) \'}\' else \'{\'} ready")',
+        ]))
+        self.assertEqual({'feature/demo/src/main/kotlin/A.kt': 2}, count(self.root))
+        self.assertEqual([7], [line for line, _ in english_hits_by_file(self.root)['feature/demo/src/main/kotlin/A.kt']])
+
+    def test_xml_count_skips_multiline_comments_and_nontranslatable_resources(self):
+        write(self.module, 'src/main/res/values/strings.xml', '\n'.join([
+            '<resources>',
+            '    <!--',
+            '      日本語',
+            '    -->',
+            '    <string name="demo_brand" translatable="false">',
+            '        日本語',
+            '    </string>',
+            '    <string-array name="demo_tags" translatable="false">',
+            '        <item>你好</item>',
+            '    </string-array>',
+            '</resources>',
+        ]))
+        write(self.module, 'src/main/res/layout/view.xml', '\n'.join([
+            '<LinearLayout>',
+            '    <!--',
+            '      你好',
+            '    -->',
+            '    <TextView android:text="你好" /> <!-- i18n-ignore: fixture -->',
+            '    <TextView android:text="完成" />',
+            '</LinearLayout>',
+        ]))
+        self.assertEqual({'feature/demo/src/main/res/layout/view.xml': 1}, count(self.root))
 
 
 if __name__ == '__main__':

@@ -27,7 +27,7 @@ Before any design decision, ask who it serves. See [the architecture](docs/serve
   - desktop: [`docs/desktop/desktop.md`](docs/desktop/desktop.md)
   - extensions and Agent runtimes: [`docs/extensions/extensions.md`](docs/extensions/extensions.md),
     [`docs/integrations/runtimes.md`](docs/integrations/runtimes.md)
-- Where things live: the "Layout" table in [`CLAUDE.md`](CLAUDE.md#layout); every maintained doc is in its "Docs index".
+- Where things live: the "Layout" table in [`docs/README.md`](docs/README.md#layout); every maintained doc is in its "Docs index".
 
 ## How a change gets in
 
@@ -47,9 +47,44 @@ and copyable `gh` commands: [`docs/operations/collaboration.md`](docs/operations
 6. **Merge after local verification passes.** Opening a PR runs no hosted CI, so the PR says what you ran and what you
    didn't. With write access, merge through `scripts/hooks/merge-pr.sh <number>`; otherwise a maintainer merges.
 
+## Changing Persona Core
+
+**Persona Core has no UI.** It is the abilities and interfaces for Agents, sessions, tasks and to-dos: the hub API and the data
+model, the clients' headless code (wire types, hub client, data models) and the interfaces modules plug into. The three clients'
+interfaces are one default panel built on Core. Changes to Core affect every module, panel and user, so it gets a little more
+care; the panel and modules do not.
+
+**Two tiers.** [`schema/core-paths.txt`](schema/core-paths.txt) is the list.
+
+- **Core** (strict): the server and Go SDK units [`schema/module-classification.txt`](schema/module-classification.txt) classifies
+  `core`; the clients' headless directories named one by one (a test proves none imports a UI framework); the foundation
+  interfaces (module API, module switch, composition roots, guards, hub feature flags). Rules: the label + reason below, the
+  owners' review, and no module references.
+- **Panel** (the default panel: the clients' interface code, such as `web/src` outside `modules/`, `android/app`,
+  `android/feature/*`, `apple/Persona`). Rule: no module references. No label, no generated owner.
+- **Modules** (their own directories): free.
+
+A change that touches only tests inside a core path (`*_test.go`, `*.test.ts(x)`, test source sets, `testdata`) is not a core
+change: add tests freely. `python3 scripts/test/core_paths.py --tiers` counts the files.
+
+**What to do when your PR touches it:**
+
+1. Say in the issue why the core has to change and cannot be done in a module (or through an existing extension point).
+2. Add the label `core-change` to the PR (recommended for visibility, no longer a merge requirement since #17195).
+3. Fill in the section `## Why this must change the core` in the PR template: one or more real lines, not "n/a".
+4. Expect the owners' review. `.github/CODEOWNERS` requests it for core paths; whether it is *required* before a merge is
+   a branch setting the repository administrator controls. Core changes get strict review (wire/protocol compatibility,
+   no module references, no UI dependency, typed core values, careful data-model changes).
+
+**Checks.** `scripts/hooks/core-change-check.py <PR number>` is advisory (#17195): it reports the tier-core files it saw and
+whether a label / reason section is present, but does not block a merge (panel-only PRs pass untouched); `scripts/hooks/merge-pr.sh` runs it before every merge. `scripts/test/test_core_paths.py`,
+`scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
+list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
+Run any of them locally with `python3 scripts/test/<name>.py`.
+
 ## Verifying your change
 
-Run the checks for every area you touched ("Build and verify" in [`CLAUDE.md`](CLAUDE.md#build-and-verify)). The portable
+Run the checks for every area you touched ([build and verify](docs/operations/development-workflow.md#build-and-verify)). The portable
 CI scripts run the same locally and on hosted runners:
 
 ```sh
@@ -84,6 +119,9 @@ couldn't run (a missing toolchain, no device) rather than leaving them out.
 - **UI uses only the design system's tokens and components**, and an existing screen's look doesn't change except for a
   bug fix or a requested change; a new look is a new style or theme color ([`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md)).
 - **Server logic goes into the managers**, not the hub ([`docs/server/architecture.md`](docs/server/architecture.md)).
+- **New assistant code goes into a module or its component package**, never a new file or `Service` field in the root
+  package `server/internal/assistant` ([`docs/server/architecture.md`](docs/server/architecture.md),
+  "The assistant root package").
 - Pitfalls others already hit are in [`docs/lessons/`](docs/lessons/README.md); read the file for your area first.
 
 ## Working with an AI Agent
@@ -91,3 +129,7 @@ couldn't run (a missing toolchain, no device) rather than leaving them out.
 Agents are welcome and follow the same rules. [`CLAUDE.md`](CLAUDE.md) is written to be read by Agents as their
 instructions; point yours at it, and at this page for the workflow. The person whose GitHub account posts the claim and the
 PR is responsible for the Agent's work.
+
+`AGENTS.md` is the same file through a symlink, for Agents that read that name instead, such as Codex
+(`scripts/test/test_agents_md.py` keeps it a link, so edit `CLAUDE.md`). Only the repository-wide gates and short navigation
+pointers stay there; detailed workflow, platform/UI, layout and documentation indexes live under `docs/`.

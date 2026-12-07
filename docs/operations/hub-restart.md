@@ -57,7 +57,7 @@ on the Mac, ssh machines go offline for 2–8 s, and their sessions disappear fr
 ### Work in progress inside the hub
 
 - The assistant (the Persona tab's main chat, side chats, scheduled tasks, the AI twin, Lark /agent, bots, channel extensions: `hub/assistant*.go`; the AI twin is the manager's `assistant/inbox_agent.go`; Lark /agent lives in the Lark extension (since #1571, opening chats through the hub's public API);
-  the Lark bot is `botSend` in `assistant/feishu_message.go`; channel extensions are `channelForward` in `assistant/channels_plugin.go`) all goes through `assistant.send` (bots and channel extensions now use it only to open new chats; continuing uses `session.send_once` via `sendOnce`), and **the node on the assistant's machine** starts a headless claude:
+  the Lark bot is `botSend` in `modules/lark/message.go`; channel extensions are `channelForward` in `assistant/channels_plugin.go`) all goes through `assistant.send` (bots and channel extensions now use it only to open new chats; continuing uses `session.send_once` via `sendOnce`), and **the node on the assistant's machine** starts a headless claude:
   `zsh -ic "<launcher> \"$@\"" … -p --input-format stream-json --output-format stream-json --include-partial-messages` (`spawnClaude` in `node/assistant_start.go`),
   in its own process group (`Setpgid`), with pipes for stdin / stdout.
 - Streaming output: `readAssistant` accumulates `text_delta` in memory in `p.partial` and sends a `session.delta` every 80 ms (`readAssistant`, `emitDelta` in `node/assistant.go`); the hub forwards it to subscribers
@@ -131,7 +131,8 @@ Other points:
 Why not two hubs serving at once (that gateway's parallel switch): the hub has many things that can only exist once at a time: machine connections, assistant processes, bots, connectors, extensions, and database migrations.
 Old and new coexist only during the standby self-check, with a 1–2 second hold at handover. Measured (NAS, 2026-11-06): one switch took 0.68 seconds, with 607 requests across 4 concurrent streams during it and 0 failures.
 
-Cases that bypass the edge: Windows, Docker (image updates), `PERSONA_HUB_EDGE=0`, a data directory path that is too long (Unix socket address limit). In these the hub listens itself as before.
+Cases that bypass the edge: Windows, `PERSONA_HUB_EDGE=0`, and a data directory path that is too long (Unix socket address limit). In these the hub listens itself as before.
+In Docker deployments (`deploy/docker/compose.yaml`, [docker.md](docker.md)), `edge` runs in external-slots mode (`hub edge --external-slots`) holding the published ports while `hub-blue` and `hub-green` register over the shared `run/hub-edge.sock` control socket (`hub slot --register`). Host-side `deploy/docker/switch.sh` orchestrates `standby self-check → hold → SIGTERM old slot → activate standby` without mounting `docker.sock` in any container, and CI plus preflight (`scripts/ci/migration_contract_check.py`, `db.CheckEmbeddedMigrations`) enforce expand-only SQL migrations so N-1 stays compatible with the new schema during cutover.
 The in-place exec problem on this path is fixed too: the fds from systemd are kept (close-on-exec), the flag is cleared before exec, and `LISTEN_FDS` / `LISTEN_PID` are passed along (`execKeepingListeners` in `listen.go`: it holds `syscall.ForkLock` for reading from clearing the flag to the exec, so no process started meanwhile inherits the sockets, and sets the flag again when the exec fails).
 
 ### Planned shutdown (`hub/restart.go`)
@@ -258,7 +259,7 @@ A manager that is not the hub's child keeps running when the hub stops: one made
   - Items are kept while the hub is not connected, and while older items still wait, so nothing overtakes them.
   - A push or update whose sending got no answer from the hub is kept too: the bus dropped, the call timed out, or the write failed. It may have arrived.
 - **Bounds.** Each kind is bounded on its own, so live updates never crowd out pushes: at most 1000 pushes and 200 updates, oldest out first.
-  - A push older than 24 hours is no news any more.
+  - A push older than 24 hours is no news any more. Source sync alerts also expire when their outage clears or the source is turned off. The manager checks current health before handing them to the hub.
   - A live update older than 10 minutes goes too. Apps of a hub that was away longer start a new event stream and load everything again ("Event resume"), and an old update would only take them back.
 - **What is not kept.** What the hub shows of the manager is reported whole on every connection anyway: the snapshot, the machines' sessions, the cards, the Live Activity.
 - **Handing over.** On every connection the manager first reports its state, its extensions (once they started, at most a minute) and its cards: a card's push needs the card, and an extension's update the extension. Only then does it send the outbox, oldest first, in batches (100 items, 4 MiB), with `manager.outbox {items:[{id, at, notification | message}]}` → `{done:[id…]}`, and it forgets what the hub took.
@@ -282,6 +283,10 @@ Unchanged: Docker deployment (`deploy/docker/`, no `LISTEN_FDS`, still listens i
 
 After blue-green switching ("Blue-green switching" above):
 
+- A successful `personad hub switch` checks the resident node service under the same state root. When the running
+  executable and the verified installed executable have different inodes, it sends one SIGHUP to the main process.
+  The node finishes active work before handing over its listener. `--hub-only` skips that request. An automatic Hub
+  update makes the same check after confirmation when automatic node updates are enabled.
 - Before replacing the hub binary, deploy.sh saves the old one as `personad.prev` (and `persona-hub.prev`, `persona-manager.prev` for the two programs it puts beside it).
 - When the unit has not changed and the hub is running, `hub-systemd.sh` first runs `personad hub switch --binary <personad> --prev …` (the program it means, not the default):
   - Exit code 0: switch complete, restart nothing;

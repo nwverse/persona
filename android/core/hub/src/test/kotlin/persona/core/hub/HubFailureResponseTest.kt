@@ -36,4 +36,25 @@ class HubFailureResponseTest {
         assertEquals("a structured detail is not the node's words", "示例摘要", structured.message)
         assertNull(structured.original)
     }
+
+    @Test fun dialogOpenFailureDecodesOptionalDialogTitle() {
+        val named = HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":"  Choose a workspace  "}"""))
+        assertEquals("dialog_open", named.code)
+        assertEquals("Choose a workspace", named.dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":"   "}""")).dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none","dialog":42}""")).dialog)
+        assertNull(HubFailure.from(response(409, """{"error":"a dialog is open","code":"dialog_open","delivered":"none"}""")).dialog)
+    }
+
+    @Test fun userMessageAndMachineNameAreDecodedAndTrimmed() {
+        val failure = HubFailure.from(response(502, """{"error":"Request failed","code":"internal","machine_name":"  Studio  ","user_message":"  Studio couldn't complete this request.  "}"""))
+        assertEquals("Studio", failure.machineName)
+        assertEquals("Studio couldn't complete this request.", failure.userMessage)
+        val blank = HubFailure.from(response(502, """{"error":"Request failed","code":"internal","machine_name":"   ","user_message":"   "}"""))
+        assertNull(blank.machineName)
+        assertNull(blank.userMessage)
+        val legacy = HubFailure.from(response(502, """{"error":"Request failed","code":"internal"}"""))
+        assertNull(legacy.machineName)
+        assertNull(legacy.userMessage)
+    }
 }

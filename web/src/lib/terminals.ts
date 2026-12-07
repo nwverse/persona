@@ -2,9 +2,10 @@
 // workspaces, tabs and panes of its terminal host, agent or plain shell) turned into the rows the page shows, plus the
 // Jump-To filter and which terminals the page keeps alive. Pure, so it is tested without a DOM.
 import { t } from "../i18n";
-import { baseName, sessionTitle, shortPath, stateOf } from "./format";
+import { baseName, sessionTitle, shortPath, activityOf } from "./format";
 import { agentSurface, type AgentSurface } from "./agent-kind";
 import type { AgentState, Session } from "./types";
+import { abilitiesOf, type HostAbilities, type PaneAbilitiesDTO } from "./host-abilities";
 
 // ── what the hub sends (proto/panes.go) ──────────────────
 
@@ -14,6 +15,9 @@ export interface PaneSpaceDTO {
   number?: number;
   cwd?: string;
   branch?: string;
+  /** "home": the computer's home space, the user's own shells (My terminals, docs/integrations/terminal.md §19); left
+   *  out for every other space and by older nodes. A role this client does not know counts as none. */
+  role?: string;
 }
 export interface PaneTabDTO {
   id: string;
@@ -48,6 +52,8 @@ export interface PaneHostDTO {
   new_tab: boolean;
   /** The host can make a Git worktree of a workspace's repository (an older node does not say). */
   worktree?: boolean;
+  /** What the node's menu methods do on this host (#17053); an older node does not say (lib/host-abilities.ts). */
+  abilities?: PaneAbilitiesDTO;
   workspaces: PaneSpaceDTO[];
   tabs: PaneTabDTO[];
   panes: PaneDTO[];
@@ -104,6 +110,10 @@ export interface TermSpace {
   canOpen: boolean;
   /** "New worktree…" can be offered on this workspace (#2431). */
   canWorktree?: boolean;
+  /** What the menus may do with the workspace, its tabs and panes: the host's abilities (lib/host-abilities.ts). */
+  abilities?: HostAbilities;
+  /** The computer's home space (PaneSpaceDTO.role): its label is the localized "My terminals", never the node's own. */
+  home?: boolean;
   tabs: TermTab[];
 }
 
@@ -111,7 +121,7 @@ const HOST_STATUS: Record<string, AgentState> = { working: "working", blocked: "
 
 /** An agent pane's state: the session's own (it knows unread and pending answers) else what the host says. */
 export function paneState(p: PaneDTO, session: Session | undefined): PaneState {
-  if (session) return stateOf(session);
+  if (session) return activityOf(session);
   if (!p.agent) return "shell";
   return HOST_STATUS[p.status ?? ""] ?? "unknown";
 }
@@ -159,6 +169,8 @@ export function buildTerminalTree(res: PanesResponse | undefined, sessions: read
     const orphans = [...new Set((host.panes ?? []).filter((p) => !known.has(p.workspace_id)).map((p) => p.workspace_id))];
     const spaces: PaneSpaceDTO[] = [...[...(host.workspaces ?? [])].sort(byNumber), ...orphans.map((id) => ({ id, label: id }))];
     for (const w of spaces) {
+      const home = w.role === "home";
+      const space = home ? t("lib-terminals.my_terminals") : w.label;
       const tabDTOs = [...(tabsOf.get(w.id) ?? [])].sort(byNumber);
       const listed = new Set(tabDTOs.map((t) => t.id));
       const strays = [...new Set((host.panes ?? []).filter((p) => p.workspace_id === w.id && !listed.has(p.tab_id)).map((p) => p.tab_id))];
@@ -172,7 +184,9 @@ export function buildTerminalTree(res: PanesResponse | undefined, sessions: read
             .sort((a, b) => paneNumber(a) - paneNumber(b) || a.pane.localeCompare(b.pane))
             .map((p): TermPane => {
               const session = p.session_id ? byId.get(p.session_id) : undefined;
-              const row = paneRow(p, session, p.agent_session ? byId.get(p.agent_session) : undefined);
+              // every shell of My terminals starts in the home folder: its row names a directory only once it is elsewhere
+              const shown = home && p.cwd && p.cwd === w.cwd ? { ...p, cwd: undefined } : p;
+              const row = paneRow(shown, session, p.agent_session ? byId.get(p.agent_session) : undefined);
               const label = t.label || t.id;
               return {
                 id: terminalId(p),
@@ -184,13 +198,13 @@ export function buildTerminalTree(res: PanesResponse | undefined, sessions: read
                 pane: p.pane,
                 sessionId: p.session_id ?? "",
                 agentSession: p.agent_session ?? "",
-                haystack: [row.title, row.detail, p.cwd, label, w.label, w.branch].join(" ").toLowerCase(),
+                haystack: [row.title, row.detail, p.cwd, label, space, w.branch].join(" ").toLowerCase(),
               };
             }),
         }))
         .filter((t) => t.panes.length > 0);
       if (tabs.length === 0 && !host.new_tab) continue;
-      out.push({ id: w.id, host: host.kind, label: w.label || w.id, branch: w.branch ?? "", cwd: w.cwd ?? "", canOpen: host.new_tab, canWorktree: host.worktree === true, tabs });
+      out.push({ id: w.id, host: host.kind, label: space || w.id, branch: w.branch ?? "", cwd: w.cwd ?? "", canOpen: host.new_tab, canWorktree: host.worktree === true, abilities: abilitiesOf(host), ...(home && { home }), tabs });
     }
   }
   return out;
@@ -223,6 +237,19 @@ export function paneTrail(spaces: readonly TermSpace[], id: string): string {
       if (p) return [sp.label, t.label === sp.label ? "" : t.label, p.title !== t.label ? p.title : ""].filter(Boolean).join(" › ");
     }
   return "";
+}
+
+/** The pane's title and owning workspace label for a compact terminal header breadcrumb. */
+export function paneHeaderInfo(spaces: readonly TermSpace[], id: string): { title: string; workspace: string } {
+  for (const sp of spaces)
+    for (const t of sp.tabs) {
+      const p = t.panes.find((x) => x.id === id);
+      if (p) {
+        const title = t.panes.length > 1 && t.label && t.label !== p.title && t.label !== sp.label ? `${t.label} · ${p.title}` : p.title || t.label;
+        return { title, workspace: sp.label };
+      }
+    }
+  return { title: "", workspace: "" };
 }
 
 /** The pane's working directory, "" when unknown. */

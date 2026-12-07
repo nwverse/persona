@@ -1,10 +1,12 @@
 {
   "conversation_tasks": "会話のタスク",
+  "inbox_chat": "会話",
   "conversation_tasks_empty": "この会話にはまだタスクがありません。",
   "resize_label": "ドラッグしてパネルの幅を調整",
   "resize_title": "ドラッグして幅を調整",
   "files": "ファイル",
   "link": "リンク",
+  "back": "戻る",
   "close": "パネルを閉じる",
   "preview": "プレビュー",
   "review": "レビュー",
@@ -13,5 +15,12 @@
   "background": "バックグラウンドタスク",
   "task": "タスク",
   "agent": "エージェント",
-  "sides": "子セッション"
+  "sides": "子セッション",
+  "subagent": "サブエージェント",
+  "usage": "サブスクリプションの利用上限",
+  "screen": "ライブ画面",
+  "screen_named": "{name} の画面",
+  "screen_enlarge": "拡大",
+  "screen_restore": "全画面を終了",
+  "screen_window": "新しいウインドウで開く"
 }

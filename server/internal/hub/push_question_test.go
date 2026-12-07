@@ -1,9 +1,11 @@
 package hub
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -53,5 +55,77 @@ func TestQuestionPushBody(t *testing.T) {
 		if body := alertOf(t, interactionPayloadIn(c.l, c.ix, "m1"))["body"]; body != c.want {
 			t.Errorf("%s: body %q, want %q", c.name, body, c.want)
 		}
+	}
+}
+
+// A question push names the agent only when the hub knows it; a card from an agent it can't name never names a model
+// (#18530, Principle 5): "Has a question", the words DESIGN_SYSTEM.md 5.6 gives a label that cannot name the agent.
+func TestQuestionPushTitleNamesNoModelItCannotName(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ix   proto.Interaction
+		want map[i18n.Lang]string
+	}{
+		{"no agent", proto.Interaction{Kind: proto.IxQuestion},
+			map[i18n.Lang]string{i18n.En: "Has a question", i18n.ZhHans: "在问你", i18n.Ja: "質問があります"}},
+		{"unlabeled runtime", proto.Interaction{Kind: proto.IxQuestion, Agent: "antigravity"},
+			map[i18n.Lang]string{i18n.En: "Has a question", i18n.ZhHans: "在问你", i18n.Ja: "質問があります"}},
+		{"claude code", proto.Interaction{Kind: proto.IxQuestion, Agent: "claude"},
+			map[i18n.Lang]string{i18n.En: "Claude has a question", i18n.ZhHans: "Claude 在问你", i18n.Ja: "Claudeから質問があります"}},
+		{"codex", proto.Interaction{Kind: proto.IxQuestion, Agent: "codex"},
+			map[i18n.Lang]string{i18n.En: "Codex has a question", i18n.ZhHans: "Codex 在问你", i18n.Ja: "Codexから質問があります"}},
+		{"assistant", proto.Interaction{Kind: proto.IxQuestion, ToolName: "ask_user"},
+			map[i18n.Lang]string{i18n.En: "Persona has a question", i18n.ZhHans: "Persona 在问你", i18n.Ja: "Personaから質問があります"}},
+		{"assistant on claude code", proto.Interaction{Kind: proto.IxQuestion, Agent: "claude", ToolName: "ask_user"},
+			map[i18n.Lang]string{i18n.En: "Persona has a question", i18n.ZhHans: "Persona 在问你", i18n.Ja: "Personaから質問があります"}},
+		{"manager on a claude agent's behalf", proto.Interaction{Kind: proto.IxQuestion, Agent: "claude", ToolName: workCardTool},
+			map[i18n.Lang]string{i18n.En: "Your call", i18n.ZhHans: "等你决定", i18n.Ja: "判断を待っています"}},
+	} {
+		for l, want := range c.want {
+			if got := alertOf(t, interactionPayloadIn(l, c.ix, "m1"))["title"]; got != want {
+				t.Errorf("%s (%s): title %q, want %q", c.name, l, got, want)
+			}
+		}
+	}
+	// A Claude Code permission card keeps its unnamed title: only the question names Claude.
+	if got := alertOf(t, interactionPayloadIn(i18n.En, proto.Interaction{Kind: proto.IxPermission, Agent: "claude"}, "m1"))["title"]; got != "Needs your permission" {
+		t.Errorf("claude permission title %q", got)
+	}
+}
+
+// A P1 card is held while grading is on but still delivered while grading is off; P0 cards always interrupt.
+func TestCardPushLevelHonoursGradingSwitch(t *testing.T) {
+	for _, gradingOn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[gradingOn], func(t *testing.T) {
+			h, _ := gradingHub(t)
+			if err := h.push.setPushGrading(context.Background(), gradingOn); err != nil {
+				t.Fatal(err)
+			}
+			attempts := gradingAttempts(h)
+			card := func(id string) proto.Interaction {
+				return proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion,
+					Questions: []proto.Question{{Question: "Continue?"}}}
+			}
+			h.notifyInteractionAt("", card("ix_p1"), "box", false, assistantwire.LevelP1, "")
+			wantP1 := 1
+			if gradingOn {
+				wantP1 = 0
+			}
+			if *attempts != wantP1 {
+				t.Fatalf("P1 alert attempts = %d, want %d", *attempts, wantP1)
+			}
+			h.notifyInteractionAt("", card("ix_p0"), "box", false, assistantwire.LevelP0, "")
+			if *attempts != wantP1+1 {
+				t.Fatalf("P0 alert attempts = %d, want %d", *attempts, wantP1+1)
+			}
+			held := h.push.heldPushesView("", 0)
+			if gradingOn {
+				if len(held) != 1 || held[0].RelatedKey != "ix:ix_p1" || held[0].Reason != interceptReasonP1 {
+					t.Fatalf("held pushes = %+v, want P1 only", held)
+				}
+			} else if len(held) != 0 {
+				t.Fatalf("grading off held pushes = %+v", held)
+			}
+		})
 	}
 }

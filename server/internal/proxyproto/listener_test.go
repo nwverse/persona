@@ -21,9 +21,7 @@ type reported struct {
 func listen(t *testing.T, timeout time.Duration, trusted ...string) (*Listener, <-chan reported) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	reports := make(chan reported, 16)
 	l := &Listener{Listener: ln, Timeout: timeout, Report: func(peer netip.AddrPort, h Header, err error) {
 		reports <- reported{peer, h, err}
@@ -39,9 +37,7 @@ func listen(t *testing.T, timeout time.Duration, trusted ...string) (*Listener, 
 func dial(t *testing.T, l net.Listener, what string) (client, server net.Conn) {
 	t.Helper()
 	client, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	t.Cleanup(func() { client.Close() })
 	if what != "" {
 		if _, err := client.Write([]byte(what)); err != nil {
@@ -51,9 +47,7 @@ func dial(t *testing.T, l net.Listener, what string) (client, server net.Conn) {
 	// Other processes on the machine may probe the port: take the connection that is this client's.
 	for {
 		server, err = l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		if socketPeer(server).String() == client.LocalAddr().String() {
 			break
 		}
@@ -132,6 +126,21 @@ func TestListenerLocalKeepsTheSocketAddress(t *testing.T) {
 	}
 }
 
+func TestListenerRejectLocal(t *testing.T) {
+	l, reports := listen(t, 0, "127.0.0.1/32")
+	l.RejectLocal = true
+	for _, tc := range []struct{ name, header string }{
+		{"v1 IPv4", "PROXY TCP4 127.0.0.2 192.0.2.1 1 443\r\n"},
+		{"v1 IPv6", "PROXY TCP6 ::1 2001:db8::1 1 443\r\n"},
+		{"v2 mapped IPv4", string(AppendV2(nil, netip.MustParseAddrPort("[::ffff:127.0.0.1]:1"), netip.MustParseAddrPort("[2001:db8::1]:443")))},
+		{"v2 LOCAL", string(v2(0, 0x00, nil))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRefusal(t, l, reports, tc.header+"client bytes", ErrLocalAddress, time.Second)
+		})
+	}
+}
+
 func TestListenerRefusesTrustedWithoutHeader(t *testing.T) {
 	l, reports := listen(t, 0, "127.0.0.1/32")
 	for _, tc := range []struct {
@@ -145,22 +154,27 @@ func TestListenerRefusesTrustedWithoutHeader(t *testing.T) {
 		{"malformed", "PROXY TCP4 203.0.113.7\r\n", ErrMalformed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, server := dial(t, l, tc.first)
-			if _, err := server.Read(make([]byte, 8)); !errors.Is(err, tc.want) {
-				t.Fatalf("Read: %v, want %v", err, tc.want)
-			}
-			if _, err := server.Write([]byte("HTTP/1.0 400 Bad Request\r\n\r\n")); err == nil {
-				t.Fatal("a refused connection was written to")
-			}
-			// The upstream sees the connection closed, with nothing written back.
-			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
-			if n, err := client.Read(make([]byte, 64)); n != 0 || err == nil {
-				t.Fatalf("client read %d bytes, %v", n, err)
-			}
-			if r := <-reports; !errors.Is(r.err, tc.want) {
-				t.Fatalf("report = %+v", r)
-			}
+			requireRefusal(t, l, reports, tc.first, tc.want, 5*time.Second)
 		})
+	}
+}
+
+func requireRefusal(t *testing.T, l *Listener, reports <-chan reported, first string, want error, timeout time.Duration) {
+	t.Helper()
+	client, server := dial(t, l, first)
+	var b [64]byte
+	if n, err := server.Read(b[:8]); n != 0 || !errors.Is(err, want) {
+		t.Fatalf("first read: %d bytes, %v; want %v", n, err, want)
+	}
+	if _, err := server.Write([]byte("HTTP/1.0 400 Bad Request\r\n\r\n")); err == nil {
+		t.Fatal("write succeeded on a refused connection")
+	}
+	if r := <-reports; !errors.Is(r.err, want) {
+		t.Fatalf("reported %v, want %v", r.err, want)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(timeout))
+	if n, err := client.Read(b[:]); n != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("upstream read %d bytes, %v; want a closed connection", n, err)
 	}
 }
 
@@ -210,13 +224,8 @@ func TestListenerHeaderTimeoutBlocksNoOne(t *testing.T) {
 	if time.Since(start) > 150*time.Millisecond {
 		t.Fatal("the second connection waited for the first one's header")
 	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("silent upstream: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the header deadline did not fire")
+	if err := receiveWithin(t, done, 5*time.Second, "the header deadline did not fire"); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("silent upstream: %v", err)
 	}
 	for range 2 {
 		r := <-reports
@@ -291,14 +300,31 @@ func TestListenerRemoteUpstreamLoopbackClient(t *testing.T) {
 		conn := pipeConn{Conn: a, local: &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443}, remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 40000}}
 		l := &Listener{Listener: &oneConnListener{c: conn}, Trusted: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")}}
 		server, err := l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		go func() { _, _ = b.Write([]byte(tc.header)) }()
 		if got := server.RemoteAddr().String(); got != tc.want {
 			t.Errorf("%q: RemoteAddr = %s, want %s", tc.header, got, tc.want)
 		}
 		a.Close()
 		b.Close()
+	}
+}
+
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T, timeout time.Duration, failure string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(timeout):
+		t.Fatal(failure)
+		var zero T
+		return zero
 	}
 }

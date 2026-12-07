@@ -78,7 +78,8 @@ func TestExtensionStatusHTTP(t *testing.T) {
 					t.Fatalf("warning %s absent: %v", key, out)
 				}
 			}
-			code, out = request("PUT", "/api/v1/extensions/example-status/-/config", `{"config":{"items":["x",0]}}`)
+			code, out = request("PUT", "/api/v1/extensions/example-status/-/config",
+				configEditAtRevision(t, out, `{"config":{"items":["x",0]}}`))
 			wantMessage := i18n.T(l, "extension-status.schema_item", i18n.Args{"count": 2, "err": i18n.T(l, "extension-status.schema_string")})
 			if code != 400 || out["field"] != "items" || out["message"] != wantMessage || out["error"] != "items: "+wantMessage {
 				t.Fatalf("nested validation: HTTP %d %v; want %s", code, out, wantMessage)
@@ -129,7 +130,7 @@ func TestExtensionMarketAndSandboxStatusLanguage(t *testing.T) {
 			t.Fatalf("market %s: HTTP %d %v", l, code, out)
 		}
 		state := h.extensions.sandboxOf(i18n.With(context.Background(), l), p)
-		want := i18n.T(l, "hub-extension_sandbox.unavailable", i18n.Args{"why": i18n.T(l, "extension-status.sandbox_no_bwrap")})
+		want := i18n.T(l, "hub-extension_sandbox.start_blocked", i18n.Args{"why": i18n.T(l, "extension-status.sandbox_no_bwrap")})
 		if state.Why != want {
 			t.Fatalf("sandbox %s: %q; want %q", l, state.Why, want)
 		}

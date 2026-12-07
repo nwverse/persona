@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -6,29 +8,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // goalFeatures are the bot's switches as a new install has them: reports on, the execution steps off (#3218).
 var goalFeatures = FeishuFeatures{Main: true, Cards: true, Reports: true}
 
-// waitReportQueue waits for the scheduled report send to finish, including batches that produce no card.
-func waitReportQueue(t *testing.T, s *Service) {
-	t.Helper()
-	waitFor(t, "the report queue", func() bool {
-		s.reports.sending.Lock()
-		defer s.reports.sending.Unlock()
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		return s.reports.timer == nil && len(s.reports.pending) == 0
-	})
-}
-
 // By default a task's turns are not pushed: a finished turn (whatever the agent said, a merged PR, "收工"), an
 // interruption and a closing by the judge are execution steps.
 func TestGoalReportsSkipExecutionSteps(t *testing.T) {
-	s, f, posts := reportServiceWith(t, goalFeatures)
+	s, f, posts := reportServiceWith(t, goalFeatures, repositorystore.New(todoTestDB(t)))
 	todo := startedTask(t, s, f)
+	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor",
+		"fix/login", "fix/login", "abc", "abc")
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "好的，收工。https://github.com/o/r/pull/901 已合并，临时 worktree 清掉了", 0)
 	waitReportQueue(t, s)
@@ -46,6 +39,7 @@ func TestGoalReportsSkipExecutionSteps(t *testing.T) {
 
 // A decision is pushed as its own answerable card, with no task report line around it.
 func TestGoalReportsDecisionIsItsOwnCard(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, posts := reportServiceWith(t, goalFeatures)
 	todo := startedTask(t, s, f)
 	agentTurn(s, f, proto.StatusBlocked, "", 1)
@@ -65,6 +59,7 @@ func TestGoalReportsDecisionIsItsOwnCard(t *testing.T) {
 // goal, where it is and the evidence with a link — no stage bar, no agent's words. It is told once; a finished turn
 // starts the count again.
 func TestGoalReportsStuckSaysGoalNowEvidence(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, posts := reportServiceWith(t, goalFeatures)
 	todo := startedTask(t, s, f)
 	s.taskReport(todo, reportFailed, "box", [2]string{}, "那台电脑离线", nil)
@@ -111,6 +106,7 @@ func TestGoalReportsStuckSaysGoalNowEvidence(t *testing.T) {
 
 // report_steps brings the card back as it was: a finished turn with the stage bar and what the agent said.
 func TestReportStepsSwitchBringsBackTheOldCard(t *testing.T) {
+	needsLarkLayer(t)
 	feats := goalFeatures
 	feats.ReportSteps = true
 	s, f, posts := reportServiceWith(t, feats)
@@ -125,6 +121,7 @@ func TestReportStepsSwitchBringsBackTheOldCard(t *testing.T) {
 
 // The conclusion card says the goal, where it is now — with how far the work went out — and the evidence's link.
 func TestConclusionCardSaysGoalNowEvidence(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, true)
 	waitsForReview(t, s, f, todo.ID, "查完了，见 https://docs.example.com/plan")
 	s.setTaskStage(context.Background(), todo.ID, "verify", "")
@@ -141,6 +138,7 @@ func TestConclusionCardSaysGoalNowEvidence(t *testing.T) {
 
 // Cuts that come quickly — the one making the task stuck replaced by a later one before the card went out — still tell it.
 func TestGoalReportsStuckSurvivesQuickCuts(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, posts := reportServiceWith(t, goalFeatures)
 	todo := startedTask(t, s, f)
 	for i := 0; i < reportStuckAfter+2; i++ {
@@ -149,5 +147,54 @@ func TestGoalReportsStuckSurvivesQuickCuts(t *testing.T) {
 	waitFor(t, "the stuck card", func() bool { return len(posts()) == 1 })
 	if card := posts()[0]; !strings.Contains(card, "连续 5 次被打断") {
 		t.Fatalf("card:\n%s", card)
+	}
+}
+
+// With report_steps off and only_conclusions on, non-conclusion items (including 3x cut-off
+// interruptions that goal mode would normally send as a stuck card) are filtered out instead of
+// falling into a dead else-if branch, while failed-to-start conclusions and waiting decisions still deliver.
+func TestGoalReportsOnlyConclusionsFiltersNonConclusions(t *testing.T) {
+	needsLarkLayer(t)
+	feats := goalFeatures
+	feats.ReportSteps = false
+	feats.OnlyConclusions = true
+	s, f, posts := reportServiceWith(t, feats)
+	todo := startedTask(t, s, f)
+
+	// Consecutive interruptions reaching reportStuckAfter are NOT conclusions -> filtered out.
+	for range reportStuckAfter {
+		s.taskReport(todo, reportInterrupted, "box", [2]string{"box", "s1"}, "模型服务断开", nil)
+	}
+	waitReportQueue(t, s)
+	// Intermediate finished turn is also filtered out.
+	s.taskReport(todo, reportDone, "box", [2]string{"box", "s1"}, "这一轮做完了", nil)
+	waitReportQueue(t, s)
+	if got := posts(); len(got) != 0 {
+		t.Fatalf("non-conclusion items posted with report_steps=false & only_conclusions=true:\n%s", strings.Join(got, "\n---\n"))
+	}
+
+	// A task that failed to start IS a conclusion (reportFailed) -> goal card still delivers.
+	s.taskReport(todo, reportFailed, "box", [2]string{}, "那台电脑离线", nil)
+	waitFor(t, "the failed conclusion goal card", func() bool { return len(posts()) == 1 })
+	waitReportQueue(t, s)
+	if card := posts()[0]; !strings.Contains(card, "那台电脑离线") {
+		t.Fatalf("failed conclusion goal card unexpected:\n%s", card)
+	}
+
+	// A waiting decision still gets its own answerable card (and is posted once, not duplicated).
+	agentTurn(s, f, proto.StatusBlocked, "", 1)
+	ix := proto.Interaction{
+		ID: "ix-oc-1", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
+		Questions: []proto.Question{{Question: "用哪个分支？", Options: []proto.QuestionOption{{Label: "main"}, {Label: "dev"}}}},
+	}
+	f.answerApp(AppInteractions, InteractionsGet, func(json.RawMessage) (any, error) {
+		return map[string]any{"ok": true, "interaction": ix}, nil
+	})
+	s.taskReport(todo, reportNeeds, "box", [2]string{"box", "s1"}, noticeAsk(ix), &ix)
+	waitFor(t, "the decision card", func() bool { return len(posts()) == 2 })
+	waitReportQueue(t, s)
+	got := posts()
+	if len(got) != 2 || !strings.Contains(got[1], `"a":"ix"`) {
+		t.Fatalf("decision card unexpected (count=%d):\n%s", len(got), strings.Join(got, "\n---\n"))
 	}
 }

@@ -6,29 +6,33 @@ import {
   cardSent,
   dayLabel,
   displayLines,
-  draftPlaceholder,
   field,
   loadedFrom,
   getFeedState,
+  loadBeforeClearFeed,
+  loadEarlierFeed,
   loadFeed,
+  loadToday,
   mergeInto,
   quickResult,
   receiptState,
-  removeTask,
-  retryKey,
-  retryTask,
-  sendMessage,
+  recordPlanDecision,
   sendRouted,
+  setFeedClearFloor,
   setRoute,
   startFailure,
   startInFlight,
   type FeedItem,
   type TaskPlan,
 } from "./feed";
+import { dismissPlan, draftPlaceholder, removeTask, retryKey, retryTask, sendMessage } from "./feed-actions";
 import { conversationCards } from "./assistant-views";
+import { BUILTIN_MANAGER, MANAGER_HEADER, noteConversation, resetManagerChoice } from "./manager-choice";
+import { loadRoster, resetRoster, setRoster, type Manager } from "./managers";
 import { retryOnLauncher, TASK_RETRY_LAUNCHER_FEATURE } from "./start-retry";
 import { getPanel, openPanel } from "./panel";
-import { getState, markConversationDeleted, refreshTodos, reset } from "./store";
+import { connect, disconnect, getState, markConversationDeleted, refreshTodos, reset } from "./store";
+import { resetInboxForTests } from "./inbox";
 import type { Todo } from "./todos";
 import type { ChatLine, Segment } from "./turns";
 import type { Item } from "./types";
@@ -41,6 +45,291 @@ function seg(id: string, userMin: number, steps: Segment["steps"] = []): ChatLin
 }
 
 const feed = (id: string, min: number, kind: FeedItem["kind"] = "task"): FeedItem => ({ id, conversation: "c1", at: ago(min), kind, ref: "t" });
+
+describe("negotiated feed windows", () => {
+  const manager: Manager = { id: "tail-manager", name: "Tail", online: true, feed_tail: true };
+  const legacy: Manager = { id: BUILTIN_MANAGER, name: "Legacy", online: true };
+  const at = (minute: string) => `2026-11-10T08:${minute}:00Z`;
+  const item = (conversation: string, id: string, minute: string): FeedItem => ({ id, conversation, at: at(minute), kind: "notice" });
+  const setup = (conversation: string, reply: (query: URLSearchParams) => Response | Promise<Response>, owner = manager) => {
+    setRoster({ managers: [legacy, manager], default: owner === legacy ? manager.id : legacy.id });
+    noteConversation(conversation, owner.id);
+    vi.stubGlobal("localStorage", { getItem: () => "tok" });
+    const queries: string[] = [];
+    const fetcher = vi.fn(async (input: string, init: RequestInit) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname.endsWith("/today")) return Response.json({ item: { ...item(conversation, "today", "55"), kind: "today" } });
+      if (!url.pathname.endsWith("/feed")) return Response.json({});
+      expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe(owner.id);
+      queries.push(url.search);
+      return reply(url.searchParams);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    return queries;
+  };
+  afterEach(() => {
+    resetRoster();
+    resetManagerChoice();
+    vi.unstubAllGlobals();
+  });
+
+  it("joins the initial roster read before choosing the main feed's request", async () => {
+    const conversation = "tail-await-roster";
+    noteConversation(conversation, manager.id);
+    vi.stubGlobal("localStorage", { getItem: () => "tok" });
+    let release!: (response: Response) => void;
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      paths.push(path);
+      if (path.endsWith("/managers")) return new Promise((resolve) => { release = resolve; });
+      return Response.json({ items: [], watermark: at("31") });
+    }));
+    const roster = loadRoster();
+    const opening = loadFeed(conversation);
+    try {
+      expect(paths).toEqual(["/api/v1/managers"]);
+    } finally {
+      release(Response.json({ managers: [legacy, manager], default: legacy.id }));
+      await Promise.all([roster, opening]);
+    }
+    expect(paths).toEqual(["/api/v1/managers", `/api/v1/assistant/conversations/${conversation}/feed?tail=200&plans=ref`]);
+  });
+
+  it("opens with a tail, completes the pending snapshot, then refreshes from server watermarks", async () => {
+    const conversation = "tail-pending";
+    const recent = item(conversation, "recent", "30");
+    const draft = { ...item(conversation, "draft", "05"), kind: "message" };
+    const evidence = { ...item(conversation, "report", "06"), kind: "report" };
+    const plan: TaskPlan = { id: "open-from-continuation", conversation, tasks: [], state: "open" };
+    const planItem = { ...item(conversation, "pending-plan-card", "07"), kind: "plan", ref: plan.id };
+    const card = { id: "task:pending", at: at("01"), updated_at: at("06"), state: "working", report_id: evidence.id };
+    const firstWatermark = "2026-11-10T08:31:00.123456789Z";
+    const nextWatermark = at("32");
+    const latestWatermark = at("33");
+    const replies = [
+      { items: [recent], pending_items: [draft], pending_cursor: "pending+2", older_cursor: "history", watermark: firstWatermark,
+        pending_plan_ids: [], view_blocks: ["choice"] },
+      { items: [], pending_items: [evidence, planItem], pending_plan_ids: [plan.id], plans: { [plan.id]: plan }, task_cards: [card] },
+      { items: [], watermark: nextWatermark, next_cursor: "delta" },
+      { items: [], next_cursor: "" },
+      { items: [], watermark: latestWatermark, next_cursor: "" },
+      { items: [], next_cursor: "" },
+      { items: [], next_cursor: "" },
+    ];
+    const queries = setup(conversation, () => Response.json(replies.shift()));
+    await loadToday(conversation);
+    await loadFeed(conversation);
+    expect(queries).toEqual(["?tail=200&plans=ref", "?pending_cursor=pending%2B2&plans=ref"]);
+    expect(getFeedState().feeds[conversation].slice(0, 4)).toEqual([draft, evidence, planItem, recent]);
+    expect(getFeedState().plans[plan.id]?.state).toBe("open");
+    expect(getFeedState().taskCards[conversation]).toEqual([card]);
+    expect(conversationCards(conversation).blocks.choice).toBe(true);
+    await loadFeed(conversation);
+    await loadFeed(conversation);
+    await loadFeed(conversation);
+    await loadFeed(conversation);
+    expect(queries.slice(2)).toEqual([
+      `?paginate=1&since=${encodeURIComponent(firstWatermark)}`, "?cursor=delta&snapshot=0",
+      `?paginate=1&since=${encodeURIComponent(nextWatermark)}`, `?paginate=1&since=${encodeURIComponent(latestWatermark)}`,
+      `?paginate=1&since=${encodeURIComponent(latestWatermark)}`,
+    ]);
+  });
+
+  it.each(["started", "dismissed"] as const)("recovers a missed %s decision from the tail plan index", async (state) => {
+    const conversation = `tail-missed-${state}`;
+    const open: TaskPlan = { id: `missed-${state}`, conversation, tasks: [], state: "open" };
+    recordPlanDecision(open, manager.id);
+    const card: FeedItem = { ...item(conversation, "plan-card", "15"), kind: "plan", ref: open.id };
+    const plan = { ...open, state };
+    const queries = setup(conversation, () => Response.json({
+      items: [card], plans: { [plan.id]: plan }, watermark: at("31"),
+    }));
+
+    await loadFeed(conversation);
+
+    expect(queries).toEqual(["?tail=200&plans=ref"]);
+    expect(getFeedState().feeds[conversation]).toEqual([card]);
+    expect(getFeedState().plans[plan.id]).toEqual({ ...plan, manager: manager.id });
+  });
+
+  it("pages through equal times and pending duplicates while keeping live updates", async () => {
+    const conversation = "tail-history";
+    const recent = item(conversation, "recent", "30");
+    const pending = item(conversation, "pending", "02");
+    const overlap = item(conversation, "pending-overlap", "21");
+    const duplicate = item(conversation, "shared", "20");
+    const equal = item(conversation, "equal", "20");
+    const old = item(conversation, "older", "19");
+    let release!: (response: Response) => void;
+    const queries = setup(conversation, (query) => {
+      if (query.has("tail")) return Response.json({ items: [recent], pending_items: [pending, overlap], watermark: at("31"), older_cursor: "one" });
+      if (query.get("older_cursor") === "one") return new Promise((resolve) => { release = resolve; });
+      return Response.json({ items: [old, equal], older_cursor: "unused" });
+    });
+    await loadFeed(conversation);
+    await loadEarlierFeed(conversation, Date.parse(at("40")));
+    expect(queries).toEqual(["?tail=200&plans=ref"]);
+    let socket!: Socket;
+    class Socket {
+      onmessage?: (message: { data: string }) => void;
+      constructor() { socket = this; }
+      close() {}
+    }
+    vi.stubGlobal("location", { protocol: "http:", host: "localhost" });
+    vi.stubGlobal("WebSocket", Socket);
+    connect();
+    try {
+      const earlier = loadEarlierFeed(conversation, Date.parse(overlap.at));
+      const joined = loadEarlierFeed(conversation, Date.parse(equal.at));
+      expect(joined).toBe(earlier);
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      const live = { ...duplicate, body: { text: "Updated live" } };
+      socket.onmessage?.({ data: JSON.stringify({ type: "assistant_feed", item: live, manager: manager.id }) });
+      release(Response.json({ items: [duplicate, overlap], older_cursor: "two" }));
+      await earlier;
+      expect(queries.slice(1)).toEqual(["?older_cursor=one&plans=ref", "?older_cursor=two&plans=ref"]);
+      expect(getFeedState().feeds[conversation]).toEqual([pending, old, equal, live, overlap, recent]);
+    } finally {
+      disconnect();
+    }
+  });
+
+  it("keeps known plan decisions and the first watermark when an older page arrives", async () => {
+    const conversation = "tail-history-decisions";
+    const started: TaskPlan = { id: "already-started", conversation, tasks: [], state: "started" };
+    const dismissed: TaskPlan = { ...started, id: "already-dismissed", state: "dismissed" };
+    const pending: TaskPlan = { ...started, id: "still-pending", state: "open" };
+    const recovered: TaskPlan = { ...dismissed, id: "recovered-from-history" };
+    const planItem = (plan: TaskPlan): FeedItem => ({
+      ...item(conversation, plan.id, "20"), kind: "plan", ref: plan.id, body: { plan },
+    });
+    const queries = setup(conversation, (query) => {
+      if (query.has("tail")) return Response.json({
+        items: [item(conversation, "recent", "30")], watermark: at("31"), older_cursor: "history",
+        plans: { [started.id]: started, [dismissed.id]: dismissed, [pending.id]: pending },
+      });
+      if (query.has("older_cursor")) return Response.json({
+        items: [planItem({ ...pending, state: "dismissed" }), planItem(recovered)],
+        plans: { [started.id]: { ...started, state: "open" }, [dismissed.id]: { ...dismissed, state: "started" } },
+        pending_plan_ids: [], watermark: at("59"),
+      });
+      return Response.json({ items: [] });
+    });
+    await loadFeed(conversation, { main: true });
+    await loadEarlierFeed(conversation, Date.parse(at("25")));
+    expect(getFeedState().plans[started.id]?.state).toBe("started");
+    expect(getFeedState().plans[dismissed.id]?.state).toBe("dismissed");
+    expect(getFeedState().plans[pending.id]?.state).toBe("open");
+    expect(getFeedState().plans[recovered.id]?.state).toBe("dismissed");
+    await loadFeed(conversation);
+    const [first, history, delta] = queries.map((query) => new URLSearchParams(query));
+    expect(first.get("tail")).toBe("40");
+    expect(history.get("older_cursor")).toBe("history");
+    expect(delta.get("since")).toBe(at("31"));
+  });
+
+  it("uses only the first answer's watermark and prunes after draining pending pages", async () => {
+    const conversation = "tail-pending-boundary";
+    const kept: TaskPlan = { id: "pending-on-last-page", conversation, tasks: [], state: "open" };
+    const obsolete = { ...kept, id: "missing-from-pending-snapshot" };
+    let release!: (response: Response) => void;
+    const queries = setup(conversation, (query) => {
+      if (query.has("tail")) return Response.json({ items: [], watermark: at("31"), pending_plan_ids: [], pending_cursor: "one" });
+      if (query.get("pending_cursor") === "one") return Response.json({ items: [], pending_plan_ids: [], pending_cursor: "two" });
+      if (query.get("pending_cursor") === "two") return new Promise((resolve) => { release = resolve; });
+      return Response.json({ items: [] });
+    });
+    recordPlanDecision(kept, manager.id);
+    recordPlanDecision(obsolete, manager.id);
+    const opening = loadFeed(conversation, { main: true });
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    try {
+      expect(getFeedState().plans[kept.id]?.state).toBe("open");
+      expect(getFeedState().plans[obsolete.id]?.state).toBe("open");
+    } finally {
+      release(Response.json({ items: [], pending_plan_ids: [kept.id], watermark: at("59") }));
+      await opening;
+    }
+    expect(getFeedState().plans[kept.id]?.state).toBe("open");
+    expect(getFeedState().plans[obsolete.id]).toBeUndefined();
+    await loadFeed(conversation);
+    expect(new URLSearchParams(queries.at(-1)).get("since")).toBe(at("31"));
+  });
+
+  it("uses the legacy cursor and timestamp paths for a manager without feed_tail", async () => {
+    const conversation = "legacy-feed-requests";
+    const later = item(conversation, "legacy-new", "11");
+    const replies = [
+      { items: [item(conversation, "legacy-old", "10")], next_cursor: "legacy-cursor" },
+      { items: [later], next_cursor: "" },
+      { items: [], next_cursor: "" },
+    ];
+    const queries = setup(conversation, () => Response.json(replies.shift()), legacy);
+    await loadFeed(conversation);
+    await loadEarlierFeed(conversation, Date.parse(at("01")));
+    await loadFeed(conversation);
+    expect(queries).toEqual(["?paginate=1", "?cursor=legacy-cursor&snapshot=0", `?paginate=1&since=${encodeURIComponent(later.at)}`]);
+  });
+
+  it("drops a cleared tail's cursors and ignores its in-flight history", async () => {
+    const conversation = "tail-cleared";
+    const floor = at("35");
+    const before = item(conversation, "old-tail", "30");
+    const after = item(conversation, "new-tail", "40");
+    const beforePlan: TaskPlan = { id: "old-plan", conversation, tasks: [], state: "open" };
+    let release!: (response: Response) => void;
+    let cleared = false;
+    const queries = setup(conversation, (query) => {
+      if (query.get("older_cursor") === "invalidated") return new Promise((resolve) => { release = resolve; });
+      if (query.has("older_cursor")) return Response.json({ items: [], older_cursor: "" });
+      if (!cleared) return Response.json({ items: [before], watermark: at("31"), older_cursor: "invalidated" });
+      if (query.has("tail")) return Response.json({ items: [after], watermark: at("41"), clear_floor_at: floor });
+      return Response.json({ items: [], next_cursor: "", clear_floor_at: floor });
+    });
+    await loadFeed(conversation);
+    const earlier = loadEarlierFeed(conversation, Date.parse(at("02")));
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    cleared = true;
+    setFeedClearFloor(conversation, floor);
+    try {
+      expect(loadEarlierFeed(conversation, Date.parse(at("38")))).toBeUndefined();
+      await loadFeed(conversation);
+    } finally {
+      release(Response.json({ items: [before], older_cursor: "stale", plans: { [beforePlan.id]: beforePlan } }));
+      await earlier;
+    }
+    await loadFeed(conversation);
+    expect(queries).toEqual(["?tail=200&plans=ref", "?older_cursor=invalidated&plans=ref", "?tail=200&plans=ref", `?paginate=1&since=${encodeURIComponent(at("41"))}`]);
+    expect(getFeedState().feeds[conversation]).toEqual([after]);
+    expect(getFeedState().plans[beforePlan.id]).toBeUndefined();
+  });
+
+  it("restarts the tail after a clear learned from an incremental response, then drops it on deletion", async () => {
+    const conversation = "tail-remote-clear";
+    const floor = at("35");
+    const replies = [
+      { items: [item(conversation, "before", "30")], watermark: at("31"), older_cursor: "before-clear" },
+      { items: [], clear_floor_at: floor, next_cursor: "" },
+      { items: [item(conversation, "after", "40")], clear_floor_at: floor, watermark: at("41"), older_cursor: "after-clear" },
+    ];
+    let release!: (response: Response) => void;
+    const queries = setup(conversation, () => replies.length ? Response.json(replies.shift()) : new Promise((resolve) => { release = resolve; }));
+    await loadFeed(conversation);
+    await loadFeed(conversation);
+    const earlier = loadEarlierFeed(conversation, Date.parse(at("38")));
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    markConversationDeleted("machine", conversation);
+    try {
+      expect(loadEarlierFeed(conversation, Date.parse(at("38")))).toBeUndefined();
+    } finally {
+      release(Response.json({ items: [item(conversation, "late", "37")], clear_floor_at: floor, older_cursor: "" }));
+      await earlier;
+    }
+    await loadFeed(conversation);
+    expect(queries).toEqual(["?tail=200&plans=ref", `?paginate=1&since=${encodeURIComponent(at("31"))}`, "?tail=200&plans=ref", "?older_cursor=after-clear&plans=ref"]);
+    expect(getFeedState().feeds[conversation]).toBeUndefined();
+  });
+});
 
 // Minutes ago of noon `n` days back, `m` minutes later: whatever the time now, never across midnight.
 const noon = (n: number, m = 0) => {
@@ -67,6 +356,36 @@ describe("the assistant's feed among the chat's lines (docs/assistant/unified-en
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(pages.shift()), { headers: { "Content-Type": "application/json" } })));
     for (let i = 0; i < 5; i++) await loadFeed(conversation);
     expect(getFeedState().taskCards[conversation]).toEqual([{ ...card, todo_id: "metadata-todo", state: "working", updated_at: "2026-11-10T08:02:00Z" }]);
+  });
+
+  it("replaces the feed window while retaining before_clear on earlier continuations", async () => {
+    const conversation = "direction-feed";
+    const at = "2026-03-01T10:00:00.000000003Z";
+    const older = { ...feed("old", 0), conversation, at: "2026-03-01T10:00:00.000000002Z" };
+    const newer = { ...older, id: "new", at: "2026-03-01T10:00:00.000000004Z" };
+    const reads: URLSearchParams[] = [];
+    const replies = [
+      { items: [older] },
+      { items: [newer], clear_floor_at: at },
+      { items: [older], clear_floor_at: at, next_cursor: "older-page-2" },
+      { items: [{ ...older, id: "old-next" }], clear_floor_at: at, next_cursor: "" },
+    ];
+    vi.stubGlobal("localStorage", { getItem: () => "jd_test" });
+    vi.stubGlobal("fetch", vi.fn(async (path) => {
+      reads.push(new URL(String(path), "http://localhost").searchParams);
+      return Response.json(replies.shift());
+    }));
+    await loadFeed(conversation);
+    expect(getFeedState().feeds[conversation]).toEqual([older]);
+    setFeedClearFloor(conversation, at);
+    expect(getFeedState().feeds[conversation]).toEqual([]);
+    await loadFeed(conversation);
+    expect(reads[1].has("since")).toBe(false);
+    expect(getFeedState().feeds[conversation]).toEqual([newer]);
+    await loadBeforeClearFeed(conversation, new AbortController().signal);
+    expect(reads.slice(2).map((query) => [query.get("before_clear"), query.get("cursor")])).toEqual([["1", null], ["1", "older-page-2"]]);
+    expect(getFeedState().beforeClearFeeds[conversation].map((item) => item.id)).toEqual(["old", "old-next"]);
+    expect(getFeedState().feeds[conversation]).toEqual([newer]);
   });
   it("keeps one copy of each item, oldest first", () => {
     const a = feed("a", 5), b = feed("b", 10);
@@ -105,6 +424,11 @@ describe("the assistant's feed among the chat's lines (docs/assistant/unified-en
     const res = (text: string, err = false) => ({ id: "r", seq: 2, role: "user", kind: "tool_result", text, is_error: err }) as Item;
     const ok = quickResult(use("mcp__persona__phone_reminders_create", "u1"), res(JSON.stringify({ id: "R1", title: "打电话", due: "2026-11-07T10:00:00+08:00", list: "提醒事项" })));
     expect(ok).toMatchObject({ kind: "reminder", title: "打电话", place: "提醒事项" });
+    const agyWrapped = quickResult(
+      use("mcp_persona_phone_reminders_create", "u1b"),
+      res("Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\n" + JSON.stringify({ id: "R2", title: "Call back", list: "Reminders" })),
+    );
+    expect(agyWrapped).toMatchObject({ kind: "reminder", title: "Call back", place: "Reminders" });
     expect(quickResult(use("mcp__persona__phone_reminders_list", "u2"), res(JSON.stringify({ id: "x" })))).toBeUndefined();
     expect(quickResult(use("phone_calendar_create_event", "u3"), res("denied", true))).toBeUndefined();
     const step = { kind: "tool" as const, id: "u1", use: use("phone_reminders_create", "u1"), result: res(JSON.stringify({ id: "R1", title: "t" })), images: [] };
@@ -169,13 +493,18 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
       return fetcher;
     };
 
-    it("deletes a task that never had an agent at once, and drops its route and its panel", async () => {
+    it("asks first even when no agent ever started (#18014), then drops its route and its panel", async () => {
       const fetcher = stub();
       setRoute("c1", "t1");
       openPanel({ kind: "task", todo: "t1" });
-      const ask = vi.fn((_message: string) => true);
-      expect(await removeTask(todo({ start_error: "x", done_at: "2026-11-04T10:00:05Z" }), ask)).toBe(true);
-      expect(ask).not.toHaveBeenCalled();
+      const unstarted = todo({ start_error: "x", done_at: "2026-11-04T10:00:05Z" });
+      expect(await removeTask(unstarted, async () => false)).toBe(false);
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(getFeedState().routes.c1).toBe("t1");
+      const ask = vi.fn(async (_message: string) => true);
+      expect(await removeTask(unstarted, ask)).toBe(true);
+      expect(ask).toHaveBeenCalledOnce();
+      expect(ask.mock.calls[0][0]).not.toContain("「Agents」页面");
       expect(fetcher.mock.calls.some(([url, init]) => String(url).endsWith("/todos/t1") && init?.method === "DELETE")).toBe(true);
       expect(getFeedState().routes.c1).toBeUndefined();
       expect(getPanel()).toBeNull();
@@ -233,7 +562,7 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
       expect(fetcher).not.toHaveBeenCalled();
       const ask = vi.fn((_message: string) => true);
       expect(await removeTask(ran, ask)).toBe(true);
-      expect(ask.mock.calls[0][0]).toContain("Agents 页");
+      expect(ask.mock.calls[0][0]).toContain("「Agents」页面");
       expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
     });
   });
@@ -250,6 +579,20 @@ describe("routing the next message to a task", () => {
     await refreshTodos();
   };
 
+  it("leaves the feed unchanged when a routed response has an empty item ID", async () => {
+    const conversation = "route-empty-item";
+    await tasks("task-empty-item");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce({
+      ...ok(),
+      text: async () => JSON.stringify({ item: { id: "" } }),
+    }));
+    setRoute(conversation, "task-empty-item");
+    const feeds = getFeedState().feeds;
+
+    expect(await sendRouted(conversation, "Continue.")).toBe(true);
+    expect(getFeedState().feeds).toEqual(feeds);
+  });
+
   it("addresses the original decision round and refreshes its card after a chat answer", async () => {
     await tasks("task-decision");
     const fetcher = vi.fn()
@@ -263,7 +606,7 @@ describe("routing the next message to a task", () => {
       text: "Use the alternative, but keep the current limits.",
     });
     expect(getFeedState().routes["decision-chat"]).toBeUndefined();
-    expect(fetcher.mock.calls.some(([url]) => url === "/api/v1/todos")).toBe(true);
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url), "http://hub").pathname === "/api/v1/todos")).toBe(true);
   });
 
   it("keeps the decision round attached when its answer fails to send", async () => {
@@ -357,7 +700,7 @@ describe("a message card's 发送 (#1519)", () => {
   it("reads sent from the card the hub keeps, with what went out (the draft for a card from before)", () => {
     expect(cardSent(card("m"))).toBeUndefined();
     expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z", sent: "修好了" }))).toEqual({ at: "2026-11-04T10:23:00Z", text: "修好了" });
-    expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z" }))?.text).toBe("在修了");
+    expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z" }))?.text).toBe("");
   });
 
   it("reads filed from the hub's filed_at only while the card is not sent (#4797)", () => {
@@ -381,14 +724,18 @@ describe("a message card's 发送 (#1519)", () => {
   });
 
   it("sends once however many taps, with the card, and draws it sent", async () => {
+    resetInboxForTests();
     let answer: (v: unknown) => void = () => {};
-    const fetcher = vi.fn((_url: string, init?: RequestInit) => (init?.method === "POST" ? new Promise((r) => (answer = r)) : Promise.resolve(ok({}))));
+    const fetcher = vi.fn((_url: string, init?: RequestInit) => (init?.method === "POST"
+      ? new Promise((r) => (answer = r)) : Promise.resolve(ok({ id: "example:1", status: "noise", now: "folded" }))));
     vi.stubGlobal("localStorage", { getItem: () => "jd_test" });
     vi.stubGlobal("fetch", fetcher);
     const c = card("m1");
     const first = sendMessage(c, "修好了");
     const second = sendMessage(c, "修好了");
     expect(getFeedState().busy.m1).toBe(true);
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/inbox/example:1");
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     answer(ok({ id: "example:1", done_by: "replied" }));
     await Promise.all([first, second]);
     const posts = fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
@@ -524,4 +871,54 @@ it("discards a feed response arriving after deletion, including its plan and car
   expect(getFeedState().plans.late).toBeUndefined();
   expect(getFeedState().taskCards[sid]).toBeUndefined();
   reset();
+});
+
+
+it("keeps an owner-dismissed plan when an older Main feed snapshot arrives", async () => {
+  const conversation = "pending-plan-race";
+  const plan: TaskPlan = { id: "pending-race", conversation, tasks: [], state: "open" };
+  let release!: (r: Response) => void;
+  vi.stubGlobal("localStorage", { getItem: () => "tok", setItem() {}, removeItem() {} });
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.includes("/dismiss")
+    ? Promise.resolve(Response.json({ plan: { ...plan, state: "dismissed" } }))
+    : new Promise<Response>((resolve) => { release = resolve; })));
+  try {
+    const reading = loadFeed(conversation);
+    await dismissPlan(plan);
+    release(Response.json({ items: [], plans: { [plan.id]: plan } }));
+    await reading;
+    expect(getFeedState().plans[plan.id]?.state).toBe("dismissed");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it("removes a pending plan after a reconnect snapshot no longer includes it", async () => {
+  const conversation = "pending-snapshot-main";
+  const plan: TaskPlan = { id: "snapshot-pending", conversation: "routine-snapshot", tasks: [], state: "open" };
+  let pending = true;
+  vi.stubGlobal("localStorage", { getItem: () => "tok", setItem() {}, removeItem() {} });
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [], plans: pending ? { [plan.id]: plan } : {}, pending_plan_ids: pending ? [plan.id] : [] })));
+  try {
+    await loadFeed(conversation);
+    expect(getFeedState().plans[plan.id]?.state).toBe("open");
+    pending = false;
+    await loadFeed(conversation);
+    expect(getFeedState().plans[plan.id]).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("clears an already-loaded side plan on the first authoritative empty Main snapshot", async () => {
+  const plan: TaskPlan = { id: "side-before-main", conversation: "side-before-main-chat", tasks: [], state: "open" };
+  vi.stubGlobal("localStorage", { getItem: () => "tok", setItem() {}, removeItem() {} });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.includes("side-before-main-chat")
+    ? { items: [], plans: { [plan.id]: plan } }
+    : { items: [], plans: {}, pending_plan_ids: [] })));
+  try {
+    await loadFeed(plan.conversation);
+    expect(getFeedState().plans[plan.id]?.state).toBe("open");
+    await loadFeed("first-empty-main-snapshot");
+    expect(getFeedState().plans[plan.id]).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); }
 });

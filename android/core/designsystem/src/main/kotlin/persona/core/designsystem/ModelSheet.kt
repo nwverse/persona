@@ -32,11 +32,18 @@ fun JModelSheet(
     custom: Boolean = false,
     /** The launcher's display name, repeated on every model row when this sheet is a start's picker. */
     owner: String? = null,
+    /** A per-session pick can describe how the ID is used. Model settings describes saving it. */
+    customDetail: String? = null,
+    acceptsCustomId: (String) -> Boolean = { true },
+    suggestCustomId: ((String) -> String?)? = null,
 ) {
     var query by remember { mutableStateOf(initialQuery) }
     val shown = remember(models, query) { models.filter { !it.isDefault && it.matches(query) } }
     val unlisted = selected.takeIf { custom && it.isNotEmpty() && models.none { m -> m.id == it } }
-    val typed = if (custom) customModelId(models, query) else null
+    val typed = if (custom) customModelId(models, query)?.takeIf(acceptsCustomId) else null
+    val trimmedQuery = query.trim()
+    val invalidCustomId = custom && trimmedQuery.isNotEmpty() && !acceptsCustomId(trimmedQuery)
+    val suggestion = if (invalidCustomId) suggestCustomId?.invoke(query) else null
     // Results start from the top: the list would otherwise keep the row it was at, and "Default" coming back in front of it
     // once the query is cleared would stay above the viewport.
     val scroll = rememberLazyListState()
@@ -64,8 +71,31 @@ fun JModelSheet(
                     if (loading) JSpinner() else JTextButton(stringResource(R.string.designsystem_model_refresh), onRefresh, icon = PhIcons.ArrowsClockwise)
                 })
             }
-            if (shown.isEmpty() && typed == null) item("none") {
-                JEmptyState(stringResource(R.string.designsystem_model_none), stringResource(R.string.designsystem_model_none_detail), icon = PhIcons.MagnifyingGlass)
+            if (shown.isEmpty() && typed == null) {
+                if (invalidCustomId) {
+                    item("invalid-id") {
+                        JInlineStatus(
+                            stringResource(R.string.designsystem_model_invalid_id),
+                            Modifier.padding(top = Tokens.Space.s),
+                            tone = InlineTone.Failed,
+                        )
+                    }
+                    suggestion?.let { id ->
+                        item("suggestion") {
+                            JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+                                ModelChoice(
+                                    stringResource(R.string.designsystem_model_use, id),
+                                    stringResource(R.string.designsystem_model_suggestion_detail),
+                                    null,
+                                    id == selected,
+                                    owner,
+                                ) { onPick(id); onDismiss() }
+                            }
+                        }
+                    }
+                } else item("none") {
+                    JEmptyState(stringResource(R.string.designsystem_model_none), stringResource(R.string.designsystem_model_none_detail), icon = PhIcons.MagnifyingGlass)
+                }
             }
             itemsIndexed(shown, key = { _, model -> model.id }) { index, model ->
                 JGroupItem(GroupPosition.of(index, shown.size)) {
@@ -75,7 +105,7 @@ fun JModelSheet(
             typed?.let { id ->
                 item("custom") {
                     JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.m)) {
-                        ModelChoice(stringResource(R.string.designsystem_model_use, id), stringResource(R.string.designsystem_model_use_detail), null, id == selected, owner) { onPick(id); onDismiss() }
+                        ModelChoice(stringResource(R.string.designsystem_model_use, id), customDetail ?: stringResource(R.string.designsystem_model_use_detail), null, id == selected, owner) { onPick(id); onDismiss() }
                     }
                 }
             }

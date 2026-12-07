@@ -18,7 +18,7 @@ vi.mock("../../lib/extensions", async (original) => ({
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { setExtensionConfig, setExtensionSecret } from "../../lib/extensions";
 import { toast } from "../../ui/atoms";
-import { Extensions } from "./Extensions";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 const open = async () => {
-  act(() => root.render(<Extensions open="example-gateway" onOpen={() => {}} />));
+  act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "example-gateway", manager: "assistant" }} />));
   await flush();
 };
 const openKeyDialog = async () => {
@@ -84,7 +84,7 @@ describe("a secret the extension turned down", () => {
     await act(async () => button("保存")!.click());
     await flush();
 
-    expect(setExtensionSecret).toHaveBeenCalledWith("example-gateway", "gateway_key", "ag-bad-key");
+    expect(setExtensionSecret).toHaveBeenCalledWith("example-gateway", "gateway_key", "ag-bad-key", expect.objectContaining({ managerId: "assistant" }));
     const alert = document.querySelector<HTMLElement>('[role="alert"]');
     expect(alert?.textContent).toContain(REFUSED);
     // under the field, tied to it

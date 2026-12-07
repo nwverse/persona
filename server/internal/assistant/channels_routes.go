@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -21,18 +23,26 @@ func (s *Service) channelRoutes() {
 		s.handle(pattern, func(w http.ResponseWriter, r *http.Request) { fn(w, withRequestLang(r)) })
 	}
 	handle("GET /api/v1/channels", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.ensureSettingsReadable(r.Context()); err != nil {
+			writeChannelReadError(w, err)
+			return
+		}
 		list, err := s.channelList(r.Context())
 		if err != nil {
-			apierr.Write(w, http.StatusBadGateway, err)
+			writeChannelReadError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"channels": list})
 	})
 	handle("GET /api/v1/channels/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.ensureSettingsReadable(r.Context()); err != nil {
+			writeChannelReadError(w, err)
+			return
+		}
 		d, ok, err := s.channelDetail(r.Context(), r.PathValue("id"))
 		switch {
 		case err != nil:
-			apierr.Write(w, http.StatusBadGateway, err)
+			writeChannelReadError(w, err)
 		case !ok:
 			apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("no such channel"))
 		default:
@@ -45,75 +55,179 @@ func (s *Service) channelRoutes() {
 				apierr.Write(w, http.StatusForbidden, errors.New("this device can only read and answer"))
 				return
 			}
-			v, ok, err := s.channelView(r.Context(), r.PathValue("id"))
-			switch {
-			case err != nil:
-				apierr.Write(w, http.StatusBadGateway, err)
-				return
-			case !ok:
-				apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("no such channel"))
-				return
-			case v.ReadOnly || v.Source == channel.SourceMarket:
-				apierr.WriteCode(w, http.StatusConflict, "read_only", errors.New(i18n.T(s.botLang(r.Context()), "assistant-channels.not_set_here", i18n.Args{"name": v.Name})))
+			if err := s.ensureSettingsReadable(r.Context()); err != nil {
+				writeChannelReadError(w, err)
 				return
 			}
-			f(w, r, v)
+			read, ok, err := s.channelView(r.Context(), r.PathValue("id"))
+			if !s.checkChannelWritable(w, r, read.view, ok, err) {
+				return
+			}
+			f(w, r, read.view)
 		}
 	}
-	detail := func(w http.ResponseWriter, r *http.Request, id string) {
-		s.forgetChannelList()
-		d, _, err := s.channelDetail(r.Context(), id)
+	handle("PUT /api/v1/channels/{id}", full(s.putChannel))
+	handle("DELETE /api/v1/channels/{id}/binding", full(func(w http.ResponseWriter, r *http.Request, v channel.View) {
+		ctx := r.Context()
+		s.chans.routingMu.Lock()
+		err := s.appCall(ctx, AppChannels, ChannelsUnbind, map[string]any{"channel": v.ID}, nil)
+		if err == nil {
+			s.forgetChannelTurns(v.ID)
+			if v.ID == channel.Feishu {
+				s.larkModule().Unpaired()
+			}
+			s.forgetChannelList()
+		}
+		s.chans.routingMu.Unlock()
 		if err != nil {
 			apierr.Write(w, http.StatusBadGateway, err)
 			return
 		}
-		apierr.WriteJSON(w, d)
-	}
-	handle("PUT /api/v1/channels/{id}", full(func(w http.ResponseWriter, r *http.Request, v channel.View) {
-		var in struct {
-			Enabled  *bool           `json:"enabled"`
-			Target   *channel.Target `json:"target"`
-			Features map[string]bool `json:"features"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+		detail, _, err := s.channelDetail(ctx, v.ID)
+		if err != nil {
+			writeChannelReadError(w, err)
 			return
 		}
-		if err := s.updateChannel(r.Context(), v, in.Enabled, in.Target, in.Features); err != nil {
-			var re *rpc.Error
-			if errors.As(err, &re) && re.Code == assistantwire.CodeNeedsTriageModel {
-				apierr.WriteCode(w, http.StatusConflict, re.Code, errors.New(re.Message))
-				return
-			}
-			apierr.WriteCode(w, http.StatusBadRequest, "invalid", err)
-			return
-		}
-		detail(w, r, v.ID)
-	}))
-	handle("DELETE /api/v1/channels/{id}/binding", full(func(w http.ResponseWriter, r *http.Request, v channel.View) {
-		if err := s.appCall(r.Context(), AppChannels, ChannelsUnbind, map[string]any{"channel": v.ID}, nil); err != nil {
-			apierr.Write(w, http.StatusBadGateway, err)
-			return
-		}
-		s.forgetChannelTurns(v.ID)
-		if v.ID == channel.Feishu {
-			s.feishuUnpaired()
-		}
-		detail(w, r, v.ID)
+		apierr.WriteJSON(w, detail)
 	}))
 	handle("POST /api/v1/channels/{id}/test", full(func(w http.ResponseWriter, r *http.Request, v channel.View) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		if err := s.testChannel(ctx, v); err != nil {
+		res, err := s.testChannel(ctx, v)
+		if err != nil {
+			var nc notConnectedError
+			if errors.As(err, &nc) {
+				apierr.WriteCode(w, http.StatusConflict, "not_connected", errors.New(nc.Error()))
+				return
+			}
+			if msg, ok := cannotSendMessage(err); ok {
+				if msg == "" {
+					msg = i18n.T(s.botLang(r.Context()), "assistant-channels.cannot_send", i18n.Args{"name": v.Name})
+				}
+				apierr.WriteCode(w, http.StatusConflict, channel.CodeCannotSend, errors.New(msg))
+				return
+			}
 			apierr.Write(w, http.StatusBadGateway, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, res)
 	}))
+}
+
+func channelReadOnly(v channel.View) bool { return v.ReadOnly || v.Source == channel.SourceMarket }
+
+func (s *Service) checkChannelWritable(w http.ResponseWriter, r *http.Request, v channel.View, found bool, err error) bool {
+	switch {
+	case err != nil:
+		writeChannelReadError(w, err)
+	case !found:
+		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("no such channel"))
+	case channelReadOnly(v):
+		apierr.WriteCode(w, http.StatusConflict, "read_only", errors.New(i18n.T(s.botLang(r.Context()), "assistant-channels.not_set_here", i18n.Args{"name": v.Name})))
+	default:
+		return true
+	}
+	return false
+}
+
+func (s *Service) putChannel(w http.ResponseWriter, r *http.Request, snapshot channel.View) {
+	var in struct {
+		channelUpdate
+		ExpectedRevision json.RawMessage `json:"expected_revision"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	expected, err := channelExpectedRevision(in.ExpectedRevision, snapshot.Revision)
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+
+	if saved, ok := s.commitChannelUpdate(w, r, snapshot.ID, expected, in.channelUpdate); ok {
+		apierr.WriteJSON(w, s.channelDetailFrom(r.Context(), saved))
+	}
+}
+
+func (s *Service) commitChannelUpdate(w http.ResponseWriter, r *http.Request, id string, expected string, in channelUpdate) (channelRead, bool) {
+	ctx := r.Context()
+	s.chans.routingMu.Lock()
+	defer s.chans.routingMu.Unlock()
+	read, found, err := s.channelViewLocked(ctx, id)
+	if !s.checkChannelWritable(w, r, read.view, found, err) {
+		return channelRead{}, false
+	}
+	if expected != read.view.Revision {
+		apierr.WriteCode(w, http.StatusConflict, "settings_moved", i18n.Err("extension-status.settings_moved"))
+		return channelRead{}, false
+	}
+	changesTransport := in.Enabled != nil || (id == channel.Feishu && len(in.Features) > 0)
+	err = s.updateChannelFields(ctx, read.view, in)
+	if changesTransport {
+		s.forgetChannelList()
+	}
+	if err != nil {
+		writeChannelUpdateError(w, err)
+		return channelRead{}, false
+	}
+	if changesTransport {
+		read, found, err = s.channelViewLocked(ctx, id)
+		if err == nil && !found {
+			apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("no such channel"))
+			return channelRead{}, false
+		}
+	} else {
+		read.view, read.prefs, err = s.channelViewWithRevision(ctx, read.view)
+	}
+	if err != nil {
+		writeChannelReadError(w, err)
+		return channelRead{}, false
+	}
+	return read, true
+}
+
+func writeChannelUpdateError(w http.ResponseWriter, err error) {
+	var re *rpc.Error
+	switch {
+	case errors.Is(err, errChannelSettingsWrite):
+		apierr.Write(w, http.StatusServiceUnavailable, errors.New(http.StatusText(http.StatusServiceUnavailable)))
+	case errors.Is(err, errChannelsUnread):
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+	case errors.As(err, &re) && re.Code == assistantwire.CodeNeedsTriageModel:
+		apierr.WriteCode(w, http.StatusConflict, re.Code, errors.New(re.Message))
+	default:
+		apierr.WriteCode(w, http.StatusBadRequest, "invalid", err)
+	}
+}
+
+func writeChannelReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errAssistantSettingsUnread) || errors.Is(err, errChannelsUnread) {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
+	}
+	apierr.Write(w, http.StatusBadGateway, err)
+}
+
+type channelUpdate struct {
+	Enabled         *bool               `json:"enabled"`
+	Target          *channel.Target     `json:"target"`
+	ThreadMode      *channel.ThreadMode `json:"thread_mode"`
+	ThreadIdleHours *int                `json:"thread_idle_hours"`
+	Features        map[string]bool     `json:"features"`
 }
 
 // updateChannel applies the app's changes: only what is given.
 func (s *Service) updateChannel(ctx context.Context, v channel.View, enabled *bool, target *channel.Target, features map[string]bool) error {
+	s.chans.routingMu.Lock()
+	defer s.chans.routingMu.Unlock()
+	return s.updateChannelFields(ctx, v, channelUpdate{Enabled: enabled, Target: target, Features: features})
+}
+
+// updateChannelFields writes a checked snapshot while routingMu is held. Transport calls run without mu so their
+// callbacks can take it.
+func (s *Service) updateChannelFields(ctx context.Context, v channel.View, in channelUpdate) error {
+	enabled, target, threadMode, threadIdleHours, features := in.Enabled, in.Target, in.ThreadMode, in.ThreadIdleHours, in.Features
 	l := s.botLang(ctx)
 	if target != nil {
 		if err := target.Check(); err != nil {
@@ -121,6 +235,16 @@ func (s *Service) updateChannel(ctx context.Context, v channel.View, enabled *bo
 		}
 		if target.Kind == channel.TargetConversation && !s.isAssistantConversation(ctx, target.MachineID, target.SessionID) {
 			return errors.New(i18n.T(l, "assistant-channels.assistant_chats_only"))
+		}
+	}
+	if threadMode != nil {
+		if err := threadMode.Check(); err != nil {
+			return err
+		}
+	}
+	if threadIdleHours != nil {
+		if err := channel.CheckThreadIdleHours(*threadIdleHours); err != nil {
+			return err
 		}
 	}
 	known := map[string]bool{}
@@ -133,43 +257,141 @@ func (s *Service) updateChannel(ctx context.Context, v channel.View, enabled *bo
 		}
 	}
 	if v.ID == channel.Feishu {
-		return s.updateFeishuChannel(ctx, enabled, target, features)
-	}
-	if v.Source != channel.SourcePlugin {
-		return errors.New(i18n.T(l, "assistant-channels.not_set_here", i18n.Args{"name": v.Name}))
-	}
-	if enabled != nil {
-		if err := s.appCall(ctx, AppChannels, ChannelsEnable, map[string]any{"channel": v.ID, "on": *enabled}, nil); err != nil {
-			return err
+		if threadMode != nil || threadIdleHours != nil {
+			return errors.New("thread_mode and thread_idle_hours are only supported for extension channels")
 		}
+	} else if v.Source != channel.SourcePlugin {
+		return errors.New(i18n.T(l, "assistant-channels.not_set_here", i18n.Args{"name": v.Name}))
 	}
 	c := &s.chans
 	c.mu.Lock()
+	s.loadChannelsLocked(ctx)
+	if !c.loaded {
+		c.mu.Unlock()
+		return errChannelsUnread
+	}
+	if v.ID == channel.Feishu || enabled != nil {
+		c.mu.Unlock()
+		var err error
+		if v.ID == channel.Feishu {
+			err = s.updateFeishuChannel(ctx, enabled, target, features)
+		} else {
+			err = s.appCall(ctx, AppChannels, ChannelsEnable, map[string]any{"channel": v.ID, "on": *enabled}, nil)
+		}
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 	s.loadChannelsLocked(ctx)
-	p := s.channelPrefLocked(v.ID)
-	if target != nil {
-		t := *target
-		t.Title = ""
-		p.Target = &t
-	}
-	for id, on := range features {
-		p.Features[id] = on
-		if id == channel.FeatureAllAsks && on {
-			p.Features[channel.FeatureAsks] = true
+	p := c.prefsForUpdate(v.ID)
+	if v.ID != channel.Feishu {
+		if target != nil {
+			t := *target
+			t.Title = ""
+			p.Target = &t
+		}
+		if threadMode != nil {
+			p.ThreadMode = *threadMode
+		}
+		if threadIdleHours != nil {
+			p.ThreadIdleHours = *threadIdleHours
+		}
+		if len(features) > 0 {
+			if p.Features == nil {
+				p.Features = maps.Clone(channel.DefaultFeatures)
+			} else {
+				p.Features = maps.Clone(p.Features)
+			}
+			maps.Copy(p.Features, features)
+			if features[channel.FeatureAllAsks] {
+				p.Features[channel.FeatureAsks] = true
+			}
 		}
 	}
-	s.saveChannelsLocked()
+	p.RoutingVersion++
+	if err := s.saveChannelsLocked(v.ID, p); err != nil {
+		// A connection can drop after COMMIT. The next edit must check the stored version again.
+		c.loaded = false
+		return err
+	}
 	return nil
 }
 
-// testChannel sends the owner (only them) a line, to see the channel reaches them.
-func (s *Service) testChannel(ctx context.Context, v channel.View) error {
-	if v.State != channel.StateConnected {
-		return errors.New(i18n.T(s.botLang(ctx), "assistant-channels.not_connected", i18n.Args{"name": v.Name}))
+type channelTestResult struct {
+	OK        bool   `json:"ok"`
+	ReplyOnly bool   `json:"reply_only,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+type cannotSendError struct {
+	msg string
+}
+
+func (e cannotSendError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return errCannotSend.Error()
+}
+
+func (e cannotSendError) Unwrap() error { return errCannotSend }
+
+type notConnectedError struct {
+	msg string
+}
+
+func (e notConnectedError) Error() string { return e.msg }
+
+func cannotSendMessage(err error) (string, bool) {
+	var cs cannotSendError
+	if errors.As(err, &cs) {
+		return sanitizeCannotSendReason(cs.msg), true
+	}
+	if errors.Is(err, errCannotSend) || errors.Is(err, channel.ErrCannotSend) {
+		return sanitizeCannotSendReason(err.Error()), true
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == CodeCannotSend || re.Code == channel.CodeCannotSend) {
+		return sanitizeCannotSendReason(re.Message), true
+	}
+	return "", false
+}
+
+func sanitizeCannotSendReason(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" || msg == errCannotSend.Error() || msg == channel.ErrCannotSend.Error() {
+		return ""
+	}
+	return msg
+}
+
+// testChannel sends the owner (only them) a line, to see the channel reaches them; for reply-only channels, it verifies
+// connectivity/readiness without invoking proactive channel.send.
+func (s *Service) testChannel(ctx context.Context, v channel.View) (channelTestResult, error) {
+	l := s.botLang(ctx)
+	if !v.Enabled || v.State != channel.StateConnected {
+		if v.State == channel.StateError && strings.TrimSpace(v.Error) != "" {
+			return channelTestResult{}, notConnectedError{msg: strings.TrimSpace(v.Error)}
+		}
+		return channelTestResult{}, notConnectedError{msg: i18n.T(l, "assistant-channels.not_connected", i18n.Args{"name": v.Name})}
+	}
+	if v.Capabilities.ReplyOnly {
+		return channelTestResult{
+			OK:        true,
+			ReplyOnly: true,
+			Note:      i18n.T(l, "assistant-channels.reply_only_test_ok", i18n.Args{"name": v.Name}),
+		}, nil
 	}
 	if v.ID == channel.Feishu {
-		return s.appCall(ctx, AppFeishu, FeishuTest, map[string]any{}, nil)
+		if err := s.appCall(ctx, AppFeishu, FeishuTest, map[string]any{}, nil); err != nil {
+			return channelTestResult{}, err
+		}
+		return channelTestResult{OK: true}, nil
 	}
-	return s.channelTell(ctx, v.ID, "", i18n.T(s.botLang(ctx), "assistant-channels.test_message"), channel.OutNote)
+	if err := s.channelTell(ctx, v.ID, "", i18n.T(l, "assistant-channels.test_message"), channel.OutNote); err != nil {
+		return channelTestResult{}, err
+	}
+	return channelTestResult{OK: true}, nil
 }

@@ -29,6 +29,10 @@ _terminated = False
 _config = None
 
 
+class MalformedTranscriptResult(RuntimeError):
+    """A final transcript result that cannot become valid by appending records."""
+
+
 def socket_request(request, timeout=90, socket_factory=socket.socket):
     """Keep long prompts in Herdr's JSON body, not an operating-system argv."""
     payload = json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
@@ -363,45 +367,54 @@ def transcript_result(path, marker, schema):
             continue
         marked.append((text, message.get("stop_reason")))
     if len(marked) > 1:
-        raise RuntimeError("interactive reviewer transcript result is not unique")
+        raise MalformedTranscriptResult("interactive reviewer transcript result is not unique")
     if not marked:
         raise RuntimeError("interactive reviewer transcript has no final result yet")
     text, stop_reason = marked[0]
     if stop_reason != "end_turn":
+        # A tool-use message may be split across transcript writes. Wait for its
+        # final assistant message instead of rejecting a partial marked text.
         raise RuntimeError("interactive reviewer transcript result is not final")
     matches = list(re.finditer(re.escape(marker), text))
     if len(matches) != 2:
-        raise RuntimeError("interactive reviewer transcript markers are not unique")
+        raise MalformedTranscriptResult("interactive reviewer transcript markers are not unique")
     body = text[matches[0].end():matches[1].start()].strip()
     if not body or text[:matches[0].start()].strip() or text[matches[1].end():].strip():
-        raise RuntimeError("interactive reviewer result must contain only its marked JSON")
+        raise MalformedTranscriptResult("interactive reviewer result must contain only its marked JSON")
     try:
         value = json.loads(body)
     except json.JSONDecodeError as error:
-        raise RuntimeError("interactive reviewer returned invalid marked JSON") from error
+        raise MalformedTranscriptResult("interactive reviewer returned invalid marked JSON") from error
     try:
         import jsonschema
         jsonschema.validate(value, json.loads(schema))
     except ImportError as error:
         raise RuntimeError("interactive reviewer requires the jsonschema validator") from error
     except (ValueError, jsonschema.ValidationError) as error:
-        raise RuntimeError("interactive reviewer result does not match the watcher schema") from error
+        raise MalformedTranscriptResult("interactive reviewer result does not match the watcher schema") from error
     return value
 
 
-def wait_transcript(path, marker, schema, pane, unit, timeout):
+def wait_transcript(path, marker, schema, pane, unit, timeout, accepted_stall=False):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if path.is_file():
             try:
                 return transcript_result(path, marker, schema)
-            except RuntimeError as error:
-                if "invalid marked JSON" in str(error) or "does not match" in str(error):
-                    raise
+            except MalformedTranscriptResult:
+                # A final malformed answer occupies no useful review work. Fail
+                # now so the owned scope closes and another PR can use the slot.
+                raise
+            except RuntimeError:
+                # Missing or unfinished transcript records are not review evidence;
+                # keep waiting for this same invocation's final assistant message.
+                pass
         agents = command("agent", "list", timeout=20).get("agents", [])
         agent = next((item for item in agents if item.get("pane_id") == pane), None)
-        if agent and agent.get("agent_status") == "blocked":
+        blocked = agent and agent.get("agent_status") == "blocked"
+        if blocked and not accepted_stall:
             raise RuntimeError("interactive reviewer requested an unexpected interaction")
+        accepted_stall = False
         if not scope_running(unit):
             if path.is_file():
                 return transcript_result(path, marker, schema)
@@ -461,6 +474,52 @@ def terminal_result(screen, marker, schema):
     except (ValueError, jsonschema.ValidationError) as error:
         raise RuntimeError("interactive reviewer result does not match the watcher schema") from error
     return value
+
+
+def agent_state(pane):
+    agents = command("agent", "list", timeout=20).get("agents", [])
+    return next((item for item in agents if item.get("pane_id") == pane), None)
+
+
+def prompt_started(pane, transcript, marker, schema, unit):
+    """Allow a delayed lifecycle update, never a resubmission or an idle pass."""
+    grace = int(_config.get("startup_grace_seconds", 30))
+    if not 1 <= grace <= 120:
+        raise RuntimeError("reviewer startup grace must be between 1 and 120 seconds")
+    deadline = time.monotonic() + grace
+    while True:
+        if not scope_running(unit):
+            raise RuntimeError("interactive reviewer scope exited during prompt startup")
+        agent = agent_state(pane)
+        status = agent and agent.get("agent_status")
+        if status in ("working", "blocked"):
+            return True
+        if status in ("idle", "done"):
+            try:
+                transcript_result(transcript, marker, schema)
+            except RuntimeError:
+                pass
+            else:
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def submit_prompt(pane, prompt, transcript, marker, schema, unit):
+    """Keep an accepted prompt on its original pane across observation stalls."""
+    try:
+        command("agent", "prompt", pane, prompt, "--wait", "--until", "working",
+                "--until", "blocked",
+                "--timeout", str(int(_config.get("lifetime_seconds", 7200)) * 1000),
+                timeout=int(_config.get("prompt_timeout_seconds", 120)))
+    except RuntimeError as error:
+        if "agent prompt produced no observed state change" not in str(error):
+            raise
+        if not prompt_started(pane, transcript, marker, schema, unit):
+            raise RuntimeError("interactive reviewer prompt did not start: " + str(error)) from error
+        return True
+    return False
 
 
 def run(slot, flags):
@@ -526,12 +585,9 @@ def run(slot, flags):
                 session_id = wait_session_id(session_path, pane, unit)
                 transcript = transcript_path(os.getcwd(), session_id)
                 wait_agent(pane, unit)
-                command("agent", "prompt", pane, prompt, "--wait", "--until", "working",
-                        "--until", "blocked",
-                        "--timeout", str(int(_config.get("lifetime_seconds", 7200)) * 1000),
-                        timeout=int(_config.get("prompt_timeout_seconds", 120)))
+                accepted_stall = submit_prompt(pane, prompt, transcript, marker, schema, unit)
                 value = wait_transcript(transcript, marker, schema, pane, unit,
-                                        int(_config.get("lifetime_seconds", 7200)))
+                                        int(_config.get("lifetime_seconds", 7200)), accepted_stall)
                 result = {"is_error": False, "subtype": "success", "result": "",
                           "structured_output": value, "permission_denials": []}
                 sys.stdout.write(json.dumps(result, separators=(",", ":")))

@@ -1,12 +1,12 @@
-import type { ReactNode } from "react";
 import { t } from "../../i18n";
-import { contextUsage } from "../../lib/context-usage";
+import { shortPath, sourceSubtitle } from "../../lib/format";
+import { currentContextTokens } from "../../lib/context-usage";
 import { togglePanel } from "../../lib/panel";
 import { countdown, liveAccounts, resetLabel, useUsageWindows, windowKey, type UsageAccount } from "../../lib/usage-windows";
-import type { Session } from "../../lib/types";
-import { useNow } from "../../ui/atoms";
+import type { Item, Session } from "../../lib/types";
+import { copyText, IconButton, Menu, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { ContextMeter } from "./ContextMeter";
+import { ContextMeter, hasSessionTokenUsage } from "./ContextMeter";
 
 function pathParts(path: string | undefined): string[] {
   return path?.replaceAll("\\", "/").split("/").filter(Boolean) ?? [];
@@ -37,13 +37,23 @@ export function sessionQuota(accounts: UsageAccount[], session: Session, now: nu
   return windows.length ? { account, windows } : null;
 }
 
-export function AgentStatusLine({ session, source }: { session: Session; source?: ReactNode }) {
-  const place = workingLocation(session);
-  const hasContext = contextUsage(session) !== null;
-  const accounts = useUsageWindows();
-  const now = useNow(30_000, accounts.length > 0);
-  const quota = sessionQuota(accounts, session, now);
-  if (!place && !hasContext && !quota && !source) return null;
+export function AgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked }: {
+  session: Session;
+  showSource?: boolean;
+  assistant?: boolean;
+  items?: readonly Item[];
+  onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
+  compactBlocked?: boolean;
+}) {
+  const isAssistant = Boolean(assistant || session.assistant);
+  const source = showSource && sourceSubtitle(session) ? <ComposerSource session={session} assistant /> : undefined;
+  const place = isAssistant ? null : workingLocation(session);
+  const hasContext = currentContextTokens(session) > 0 || hasSessionTokenUsage(items);
+  const accounts = useUsageWindows(!isAssistant);
+  const now = useNow(30_000, !isAssistant && accounts.length > 0);
+  const quota = isAssistant ? null : sessionQuota(accounts, session, now);
+  const externalTrigger = Boolean(session.botmux_external_trigger);
+  if (!place && !hasContext && !quota && !source && !externalTrigger) return null;
 
   const placeLabel = place && [place.folder || place.name, place.branch].filter(Boolean).join(" · ");
   const placeContent = place && (
@@ -67,7 +77,7 @@ export function AgentStatusLine({ session, source }: { session: Session; source?
             data-composer-source
             className={`touch-hit ${placeClass}`}
             title={placeLabel || undefined}
-            aria-label={`${t("chat-chatview.agent_status_repository")}: ${placeLabel}`}
+            aria-label={`${t("chat-agent-status.agent_status_repository")}: ${placeLabel}`}
             onClick={() => togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: session.cwd })}
           >
             {placeContent}
@@ -75,8 +85,9 @@ export function AgentStatusLine({ session, source }: { session: Session; source?
         ) : (
           <span data-composer-source className={placeClass} title={placeLabel || undefined}>{placeContent}</span>
         ))}
-        {hasContext && <ContextMeter session={session} />}
-        {source}
+        {isAssistant && source}
+        {hasContext && <ContextMeter session={session} items={items} assistant={isAssistant} onCompact={onCompact} compactBlocked={compactBlocked} />}
+        {!isAssistant && source}
         {quota && (
           <a
             href="/admin/usage"
@@ -93,6 +104,46 @@ export function AgentStatusLine({ session, source }: { session: Session; source?
           </a>
         )}
       </div>
+      {externalTrigger && (
+        <div role="status" data-testid="botmux-external-trigger-note" className="truncate pt-0.5 text-submeta text-ink-3">
+          {t(session.botmux_external_trigger_reason === "owner_unset" ? "chat-botmux.owner_unset_notice" : "chat-botmux.external_trigger_notice")}
+        </div>
+      )}
     </div>
   );
+}
+
+/** What the line under the composer says: where the chat comes from and, for an Agent, its folder (a Persona conversation
+ *  shows no folder). The launcher and model are the composer's model pill (#5032, #5033). */
+function composerSource(session: Session, assistant?: boolean): string[] {
+  return [sourceSubtitle(session), ...(assistant ? [] : [shortPath(session.cwd)])].filter((p): p is string => Boolean(p));
+}
+
+/** Under the composer at the left (#5324, as cindy's working-folder line): the source and folder in muted 12 px, truncating,
+ *  with the full values on hover. At phone width (#3533) it would show a letter or two, so it is a button that lists them. */
+export function ComposerSource({ session, assistant }: { session: Session; assistant?: boolean }) {
+  const parts = composerSource(session, assistant);
+  const info = useMenu();
+  if (!parts.length) return <span />;
+  return (
+    <span data-composer-source className="flex min-w-0 items-center gap-1 text-xs text-ink-3">
+      <span className="flex min-w-0 items-center gap-1 max-sm:hidden" title={[sourceSubtitle(session), session.cwd].filter(Boolean).join(" · ")}>
+        {!assistant && session.cwd && <Icon name="folder" size={12} className="shrink-0" />}
+        <span className="min-w-0 truncate">{parts.join(" · ")}</span>
+      </span>
+      <IconButton icon="info" label={t("chat-chatview.session_info")} onClick={info.open} active={Boolean(info.anchor)} size={22} iconSize={13} className="sm:hidden" />
+      {info.anchor && <Menu anchor={info.anchor} onClose={info.close} side="top" align="left" width={280} header={t("chat-chatview.session_info")} items={footerRows(session, assistant)} />}
+    </span>
+  );
+}
+
+/** The line under the composer as menu rows (#3533): the value in full (wrapped), what it is beside it; choosing one
+ *  copies it, except the source, which is a sentence to read rather than a value to paste. The launcher and model are
+ *  the model pill's (#5032). */
+export function footerRows(session: Session, assistant?: boolean): MenuItem[] {
+  const rows: [string, string, string | undefined][] = [
+    ["source", t("chat-chatview.composer_source"), sourceSubtitle(session)],
+    ...(assistant ? [] : ([["folder", t("chat-sessiondialogs.folder"), shortPath(session.cwd)]] as [string, string, string | undefined][])),
+  ];
+  return rows.filter(([, , v]) => v).map(([key, what, v]) => ({ key, label: v!, hint: what, wrap: true, onSelect: key === "source" ? () => {} : () => void copyText(key === "folder" ? session.cwd! : v!) }));
 }

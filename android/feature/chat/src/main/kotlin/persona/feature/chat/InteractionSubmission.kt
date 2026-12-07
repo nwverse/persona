@@ -4,6 +4,8 @@ import android.content.res.Resources
 import persona.core.contracts.Interaction
 import persona.core.contracts.Resolution
 import persona.core.contracts.api.ResolveOutcome
+import persona.core.contracts.api.CodexAnswerGoneException
+import persona.core.contracts.api.CodexAnswerUnconfirmedException
 import persona.core.contracts.api.InteractionGoneException
 import persona.core.contracts.api.InteractionPromptChangedException
 import persona.core.contracts.api.hubCodedFailure
@@ -17,12 +19,15 @@ internal fun AnswerDraft.forStorage(interaction: Interaction): AnswerDraft =
         persona.core.domain.answer.ElicitationForm.fields(interaction.elicitation?.requestedSchema).none { it.key == key && it.secret }
     }))
 
-internal enum class InteractionSubmission(@androidx.annotation.StringRes val notice: Int, val withdraw: Boolean) {
+enum class InteractionSubmission(@androidx.annotation.StringRes val notice: Int, val withdraw: Boolean) {
     Answered(R.string.chat_interaction_answered, true),
     /** The hub had this card answered already (here, its event missed, or elsewhere): nothing new was sent. */
     AlreadyAnswered(R.string.chat_interaction_already, true),
     ResolvedElsewhere(R.string.chat_interaction_resolved_elsewhere, true),
     PromptChanged(R.string.chat_interaction_prompt_changed, true),
+    Queued(R.string.chat_answer_queued, false),
+    DeliveryUnconfirmed(persona.core.designsystem.R.string.designsystem_core_codex_answer_unconfirmed, false),
+    CodexGone(persona.core.designsystem.R.string.designsystem_core_codex_answer_gone, true),
     /**
      * The hub said no, so nothing was done (#1881): a 4xx (the node could not type it, a device that may only pick the
      * card's own choices), or 503 `assistant_offline` after the retries. The card stays pending and can be answered again.
@@ -36,13 +41,14 @@ internal enum class InteractionSubmission(@androidx.annotation.StringRes val not
     val haptic: persona.core.designsystem.Haptic? get() = when (this) {
         Answered, AlreadyAnswered -> persona.core.designsystem.Haptic.Success
         PromptChanged -> persona.core.designsystem.Haptic.Attention
-        Refused, Unknown -> persona.core.designsystem.Haptic.Error
-        ResolvedElsewhere -> null
+        Refused, Unknown, DeliveryUnconfirmed -> persona.core.designsystem.Haptic.Error
+        ResolvedElsewhere, Queued, CodexGone -> null
     }
+    val awaitsDelivery: Boolean get() = this == Queued || this == DeliveryUnconfirmed
 }
 
 /** How one answer went, with what the hub said about a card that was over (docs/protocol/protocol.md, #1673). */
-internal data class InteractionReply(
+data class InteractionReply(
     val submission: InteractionSubmission,
     /** The answer that took effect, for [InteractionSubmission.AlreadyAnswered]. */
     val effective: Resolution? = null,
@@ -50,6 +56,9 @@ internal data class InteractionReply(
     val endedStatus: String? = null,
     /** The hub's words, for [InteractionSubmission.Refused] (none when it gave only a status). */
     val reason: String? = null,
+    /** Optional hub error status/code so validation refusals map cleanly to localized messages. */
+    val status: Int? = null,
+    val code: String? = null,
 ) {
     val withdraw: Boolean get() = submission.withdraw
 
@@ -59,6 +68,7 @@ internal data class InteractionReply(
      */
     val card: CardAnswer get() = when {
         withdraw -> CardAnswer.Withdrawn
+        submission.awaitsDelivery -> CardAnswer.DeliveryPending
         submission == InteractionSubmission.Unknown -> CardAnswer.Unconfirmed
         else -> CardAnswer.Refused
     }
@@ -71,7 +81,11 @@ internal data class InteractionReply(
         submission == InteractionSubmission.Answered && sent != null ->
             AnswerReceipt(interaction, sent).text(res) ?: res.getString(submission.notice)
         effective != null -> res.getString(R.string.chat_interaction_already_with, AnsweredText.summary(res, interaction, effective))
-        submission == InteractionSubmission.Refused && reason != null -> res.getString(R.string.chat_interaction_refused_reason, reason)
+        submission == InteractionSubmission.Refused ->
+            localizedPermissionRefusal(res, status, code, reason)
+                ?: reason?.let { res.getString(R.string.chat_interaction_refused_reason, it) }
+                ?: res.getString(submission.notice)
+        submission == InteractionSubmission.Unknown && reason != null -> res.getString(submission.notice) + " " + reason
         submission == InteractionSubmission.ResolvedElsewhere -> res.getString(when (endedStatus) {
             "expired" -> R.string.chat_interaction_ended_expired
             "cancelled" -> R.string.chat_interaction_ended_cancelled
@@ -83,19 +97,41 @@ internal data class InteractionReply(
     }
 }
 
-internal suspend fun submitInteraction(submit: suspend () -> ResolveOutcome): InteractionReply = try {
+internal suspend fun submitInteraction(
+    keepUnconfirmedReason: Boolean = false,
+    submit: suspend () -> ResolveOutcome,
+): InteractionReply = try {
     val outcome = submit()
-    if (outcome.already) InteractionReply(InteractionSubmission.AlreadyAnswered, effective = outcome.resolution)
+    if (outcome.queued) InteractionReply(InteractionSubmission.Queued)
+    else if (outcome.already) InteractionReply(InteractionSubmission.AlreadyAnswered, effective = outcome.resolution)
     else InteractionReply(InteractionSubmission.Answered)
 } catch (error: CancellationException) {
     throw error
-} catch (gone: InteractionGoneException) {
-    InteractionReply(InteractionSubmission.ResolvedElsewhere, endedStatus = gone.status)
-} catch (_: InteractionPromptChangedException) {
-    InteractionReply(InteractionSubmission.PromptChanged)
 } catch (error: Exception) {
-    if (refusedByHub(error)) InteractionReply(InteractionSubmission.Refused, reason = hubReason(error))
-    else InteractionReply(InteractionSubmission.Unknown)
+    classifyInteractionFailure(error, keepUnconfirmedReason)
+}
+
+fun classifyInteractionFailure(error: Exception, keepUnconfirmedReason: Boolean = false): InteractionReply = when {
+    error is CancellationException -> throw error
+    error is CodexAnswerGoneException -> InteractionReply(InteractionSubmission.CodexGone)
+    error is CodexAnswerUnconfirmedException -> InteractionReply(InteractionSubmission.DeliveryUnconfirmed)
+    error is InteractionGoneException -> InteractionReply(InteractionSubmission.ResolvedElsewhere, endedStatus = error.status)
+    error is InteractionPromptChangedException -> InteractionReply(InteractionSubmission.PromptChanged)
+    keepUnconfirmedReason && hubCodedFailure(error)?.code == "command_input_unconfirmed" ->
+        InteractionReply(InteractionSubmission.Unknown, reason = hubReason(error))
+    refusedByHub(error) -> {
+        val coded = hubCodedFailure(error)
+        val reason = hubReason(error)
+        val senderOrEdit = persona.core.domain.answer.OutboundSenderRules.isPermissionSenderError(coded?.status, coded?.code, reason) ||
+            persona.core.domain.answer.OutboundSenderRules.isPermissionEditedTextError(coded?.status, coded?.code, reason)
+        InteractionReply(
+            InteractionSubmission.Refused,
+            reason = reason,
+            status = if (senderOrEdit) coded?.status else null,
+            code = if (senderOrEdit) coded?.code else null,
+        )
+    }
+    else -> InteractionReply(InteractionSubmission.Unknown, reason = hubReason(error).takeIf { keepUnconfirmedReason })
 }
 
 /**

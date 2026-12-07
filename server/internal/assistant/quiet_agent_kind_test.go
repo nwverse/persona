@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -73,7 +75,7 @@ func TestQuietAgentKindSnapshot(t *testing.T) {
 					}
 				}
 				if test.path == "repair" {
-					s.healthRound(ctx, true)
+					s.models().HealthRound(ctx, true)
 				} else {
 					const args = `{"machine":"box","cwd":"/code/app","launcher":"work","prompt":"Verify release checks"}`
 					if _, err := s.runTool(ctx, "server", "conv1", "agent_start", json.RawMessage(args)); err != nil {
@@ -102,7 +104,7 @@ func TestQuietAgentKindSnapshot(t *testing.T) {
 					calls[c.Device+"/"+c.Method]++
 				}
 				f.mu.Unlock()
-				wantCalls := quietKindNodeCalls(test.path, test.launcher, database != nil)
+				wantCalls := quietKindNodeCalls(test.path, test.launcher)
 				if !maps.Equal(calls, wantCalls) {
 					t.Errorf("node calls = %v, want %v", calls, wantCalls)
 				}
@@ -144,23 +146,21 @@ func TestQuietAgentKindSnapshot(t *testing.T) {
 
 // These are the calls the existing start paths make without looking up an Agent kind.
 // Count the request's calls so an extra session, launcher or other node read fails the test.
-func quietKindNodeCalls(path, launcher string, stored bool) map[string]int {
+func quietKindNodeCalls(path, launcher string) map[string]int {
 	if path == "repair" {
 		calls := map[string]int{"*/devices.list": 5, "server/session.start": 1}
-		checks := 2 // the storeless setup also checks the built-in launcher
-		if stored {
-			checks = 1
-		}
 		for _, machine := range []string{"server", "l4", "box"} {
 			calls[machine+"/launchers.list"] = 1
-			calls[machine+"/launchers.check"] = checks
+			calls[machine+"/launchers.check"] = 1 // only the discovered "work" launcher
 		}
 		return calls
 	}
 	calls := map[string]int{"*/devices.list": 2, "server/session.get": 1, "box/launchers.list": 1,
 		"box/session.start": 1, "box/sessions.list": 1}
 	if path == "adopted" {
-		calls["box/sessions.list"]++
+		// #5732 first reconciles the lost start by its task creation id, then the existing exact-id / heuristic adoption
+		// reads the list once more. The actual Agent kind assertions above remain unchanged.
+		calls["box/sessions.list"] += 2
 	}
 	if launcher == "codex" {
 		calls["box/node.info"] = 1

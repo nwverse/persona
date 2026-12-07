@@ -53,6 +53,9 @@ func TestStatPaths(t *testing.T) {
 		if s.Kind != want[i] {
 			t.Errorf("%q: %s, want %s", s.Path, s.Kind, want[i])
 		}
+		if s.MissingConfirmed != (s.Path == "nope.go") {
+			t.Errorf("%q: confirmed missing = %t", s.Path, s.MissingConfirmed)
+		}
 	}
 	if got[0].Path != "~/a.go" || got[0].Size != int64(len("package a\n")) {
 		t.Fatalf("the path is echoed as asked, with the size: %+v", got[0])

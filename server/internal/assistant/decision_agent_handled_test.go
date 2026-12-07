@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -80,6 +82,7 @@ func TestPriorAgentReplyDoesNotPublishDecision(t *testing.T) {
 }
 
 func TestAgentReplyDoneWithdrawsDecisionAndLeavesReview(t *testing.T) {
+	needsLarkLayer(t)
 	for _, tc := range []struct {
 		name, status string
 		relay, quote bool

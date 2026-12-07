@@ -13,6 +13,12 @@ Keep Task dispatch helpers in Task-owned modules and leave shared scheduler and 
   language golden tests (empty when there is no supervisor). Keep the prompt and golden assertions unchanged, then
   compile and run the caller checks together.
 
+- An Inbox item is not a chat's message log. A larkx chat is one item carrying only its newest message, so a
+  follow-up that waits for one person's reply (`wake_on`) and filters that item by sender misses a reply someone
+  else talked over seconds later. Read the chat's conversation page and match every message since the wait was set;
+  keep the messages that woke a wait on the task, so the same message never wakes it again after a restart or a
+  re-armed wait.
+
 - A selected schedule copy is not its admitted execution snapshot (#6800). Initialize to-do progress history after
   reading the task and model together, including failed admission. A new or cleared association, or a change to a
   one-off, must describe that admitted task rather than the scheduler's older copy. Test those edits before any send.
@@ -34,11 +40,33 @@ Keep Task dispatch helpers in Task-owned modules and leave shared scheduler and 
   Keep an old run snapshot's runtime only as compatibility evidence so that task starts fresh; new Claude runs
   follow the CLI-only policy. Exercise stored-task reconstruction, outbound parameters and picker defaults, and
   adapt retry fixtures to the current fake CLI while retaining their same-model and no-fallback assertions.
+
+- A question the manager opens about a stopped conversation (`managerOwnedQuestion`) is not that conversation
+  waiting (#22136). Read as busy, a work card on a scheduled task's own conversation skipped every round until it
+  expired: only a new turn takes it down, and the busy guard kept that turn from starting. Read the row as it would be
+  without those cards, both for the busy guard and for the watch of the round that then goes in (a session review's
+  card stays up through later turns, and read as a wait it ended the round at its first poll). A running turn, a
+  terminal dialog, the owner's input that has not gone in and the conversation's own question still count; test each
+  beside the card.
 ## An old-node capability refusal happens before delivery (#6800)
 
 The device layer returns `node_outdated` before dispatching unsupported requests. A source-chat task may safely fall
 back to its own conversation on that typed refusal. Keep it distinct from timeouts, closed links and unclassified
 errors, which cannot prove that a turn never started and must not cause replacement sends.
+
+## Capability waits stay before delivery and updates need two handoffs (#11504)
+
+Retry only the marshaled transport call after a structured capability refusal. Re-entering `runTask` repeats model
+preparation, origin bookkeeping and possibly conversation creation; replaying an uncertain send can execute twice.
+Actual legacy omission is device evidence, not the task's `legacy_compatible` eligibility bit, so carry that evidence
+from the device boundary into run history. A structured timeout must keep its `ErrNotSent` / `DeadlineExceeded` chain
+through directory validation and must not arm the ordinary one-off retry.
+
+An update grace only in `ResidentReload.Prepare` is not enough: continuous headless turns can prevent `node.update.begin`
+from ever happening. Signal handoff during the manager's pre-transfer idle poll and gate new headless admission there,
+then keep the resident drain closed after its own grace while admitted replies and current turns finish. Preserve the
+natural-idle fast path and reopen admission after a failed deployment. A pre-transfer headless pause must survive the
+resident's general RPC `Resume` until the manager clears it.
 
 ## A new conversation's lost reply is not an unstarted task (#6800)
 
@@ -96,6 +124,10 @@ catalog is also unknown. Test zero sends for authoritative deletion and incompat
 bindings for older or unreadable discovery. Keep task-only inheritance behind an explicit picker purpose so ordinary
 Assistant defaults do not change. In the editor, scope every default and catalog read to the same chosen manager as
 the task write, and include that manager in response keys as well as effect dependencies.
+
+Share discovery within a task list request (#22219). A timed-out catalog stays unknown for the rest of the request so
+later rows on that computer can render. Reuse the node's answer across views of its hidden launchers. Use current
+discovery for display and keep launcher recovery in execution and validation.
 
 Exercise an undiscovered launcher's first save as well as a seeded run. A placeholder only in the run path can hide
 the generic validator's global-provider rejection in the save path. Share that task-specific validation between both

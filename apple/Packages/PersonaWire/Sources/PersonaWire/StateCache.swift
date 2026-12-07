@@ -1,5 +1,4 @@
 import Foundation
-import PersonaWire
 
 /// The app's last known state on disk (Caches/state/<name>.json): every page paints from it at once — offline, on a
 /// cold start, when switching tabs — and the network only refreshes it in the background.
@@ -25,6 +24,14 @@ public nonisolated enum StateCache {
         }
     }
 
+    /// Removes an entry after earlier `saveIfChanged` writes and before any later ones.
+    public static func removeInWriteOrder(_ name: String, in folder: URL? = nil) {
+        CacheWrites.enqueue {
+            guard let url = url(name, in: folder) else { return }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// Removes every entry whose name starts with `prefix`, before returning (a save made after it stays).
     public static func removeAll(prefix: String) {
         guard let dir = url(prefix)?.deletingLastPathComponent(), let leaf = url(prefix)?.deletingPathExtension().lastPathComponent,
@@ -38,9 +45,47 @@ public nonisolated enum StateCache {
         }
     }
 
+    /// Queues a cache snapshot in submission order and leaves identical JSON on disk alone.
+    public static func saveIfChanged<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
+        CacheWrites.enqueue {
+            guard let url = url(name, in: folder), let data = try? CacheWrites.encoder.encode(value) else { return }
+            CacheWrites.writeIfChanged(data, to: url)
+        }
+    }
+
     /// Writes before returning, for a background actor which serializes its own writes. Never call this on the main actor.
     public static func saveNow<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
         guard let url = url(name, in: folder), let data = try? JSON.encoder.encode(value) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+/// Serial disk work for the large todo and transcript caches. Submit directly from the snapshot owner so an older
+/// encode cannot overtake a newer save. The app can await the queue before giving up its background time.
+public nonisolated enum CacheWrites {
+    private static let queue = DispatchQueue(label: "persona.cache-writes", qos: .utility)
+
+    public static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
+
+    public static func enqueue(_ work: @escaping @Sendable () -> Void) {
+        queue.async { work() }
+    }
+
+    public static func drain() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    /// Call off the main actor. Reading the current file also handles cache eviction and retries after write errors.
+    public static func writeIfChanged(_ data: Data, to url: URL) {
+        guard (try? Data(contentsOf: url, options: .mappedIfSafe)) != data else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
     }
@@ -94,6 +139,12 @@ public final class Throttle {
         guard task != nil else { return }
         task?.cancel()
         fire()
+    }
+
+    public func cancel() {
+        task?.cancel()
+        task = nil
+        work = nil
     }
 
     private func fire() {

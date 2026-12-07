@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -18,42 +20,6 @@ import (
 
 // The to-do waiting for the owner carries its open ask (#2056): what the briefing's `accept[]` row says of it, so the apps
 // can show the recommendation and take it with POST /api/v1/todos/{id}/accept.
-
-// listedTodos is GET /api/v1/todos as the apps read it: each to-do as JSON, by id.
-func listedTodos(t *testing.T, s *Service) map[string]map[string]any {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/todos", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/todos: %d %s", rec.Code, rec.Body.String())
-	}
-	var out struct {
-		Todos []map[string]any `json:"todos"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]map[string]any{}
-	for _, x := range out.Todos {
-		id, _ := x["id"].(string)
-		byID[id] = x
-	}
-	return byID
-}
-
-// listedAsk is the `ask` of to-do id in GET /api/v1/todos (nil: none).
-func listedAsk(t *testing.T, s *Service, id string) map[string]any {
-	t.Helper()
-	x, ok := listedTodos(t, s)[id]
-	if !ok {
-		t.Fatalf("to-do %s is not listed", id)
-	}
-	ask, _ := x["ask"].(map[string]any)
-	if _, there := x["ask"]; there && ask == nil {
-		t.Fatalf("to-do %s: ask %v", id, x["ask"])
-	}
-	return ask
-}
 
 // acceptAt presses OK for to-do id with asked_at as a client read it.
 func acceptAt(s *Service, id, askedAt string) *httptest.ResponseRecorder {
@@ -90,6 +56,45 @@ func TestTodoListCarriesTheDecisionWaiting(t *testing.T) {
 	}
 	if ask := listedAsk(t, s, todo.ID); ask != nil {
 		t.Fatalf("still an ask once taken: %v", ask)
+	}
+}
+
+func TestTodoGetReportsTheCurrentPendingDecision(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "The rollout options are ready.")
+	get := func() string {
+		t.Helper()
+		args, _ := json.Marshal(map[string]string{"id": todo.ID})
+		got, err := s.runTool(t.Context(), "server", "conv1", "todo_get", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	const pending = "pending user decision (needs_user"
+	if got := get(); strings.Contains(got, pending) {
+		t.Fatalf("pending decision before task_review: %s", got)
+	}
+	reviewTask(t, s, todo.ID, map[string]any{
+		"verdict": "needs_user", "reason": "How should the release proceed?", "recommend": "Try a staged rollout",
+		"options": []DecisionOption{{Label: "Try a staged rollout", LeadsTo: "Check a small group first"}, {Label: "Wait for verification", LeadsTo: "Keep the current release"}},
+	})
+	ask := listedAsk(t, s, todo.ID)
+	at := ask["asked_at"].(string)
+	got := get()
+	for _, want := range []string{pending, at, "How should the release proceed?", "recommended: Try a staged rollout", "Wait for verification: Keep the current release"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("todo_get missing %q: %s", want, got)
+		}
+	}
+	rec := httptest.NewRecorder()
+	body, _ := json.Marshal(map[string]string{"asked_at": at, "option": "Wait for verification"})
+	s.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/todos/"+todo.ID+"/accept", strings.NewReader(string(body))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("choose the alternate option: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := get(); strings.Contains(got, pending) {
+		t.Fatalf("still pending after the answer: %s", got)
 	}
 }
 
@@ -143,6 +148,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 				ctx := context.Background()
+				setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
 				todo, err := e.s.createTodo(ctx, "Choose rollout", "Review rollout options", "conv1", "")
 				if err != nil {
 					t.Fatal(err)
@@ -205,7 +211,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 					}
 				}
 				// A later working report must not undo the user's choice, even with a needs_user ledger.
-				e.s.taskWorking(ctx, "box", "s1")
+				e.s.taskWorking(ctx, "box", "s1", startRow{})
 				if todoNow(e.s, todo.ID).DoneAt == nil {
 					t.Fatal("agent activity reopened the user-completed task")
 				}
@@ -265,22 +271,6 @@ func TestTodoAskChangesTellTheApps(t *testing.T) {
 	if todosEvents() == before {
 		t.Fatal("no todos event once the ask is taken")
 	}
-}
-
-// decidePushes are the "decide" pushes asked of the hub, as JSON (what goes over the bus).
-func decidePushes(t *testing.T, f *fakeHub) []map[string]any {
-	t.Helper()
-	var out []map[string]any
-	for _, n := range f.pushed() {
-		if n.Kind != "decide" {
-			continue
-		}
-		raw, _ := json.Marshal(n)
-		var m map[string]any
-		_ = json.Unmarshal(raw, &m)
-		out = append(out, m)
-	}
-	return out
 }
 
 // A decision with a recommendation is pushed once as a "decide" push: the to-do, the round's asked_at (what OK sends to
@@ -425,34 +415,33 @@ func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	}
 }
 
-// With the Lark bot off the decision is pushed all the same. The hub taking a push does not say any phone shows its OK,
-// so the supervisor still asks them as before, and is told OK on the push may take it first.
+// With the Lark bot off the decision is pushed all the same, with no card. The hub taking a push does not say any phone
+// shows its OK, so the supervisor still asks them as before, and is told OK on the push may take it first
+// (testdata/prompts/tool_results/task_review.golden).
 func TestDecisionWithoutTheBotIsPushedAndTheSupervisorStillAsks(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	if len(decidePushes(t, f)) != 1 {
 		t.Fatalf("no decide push with the bot off: %v", f.pushed())
 	}
-	if !strings.Contains(res, "Ask them") || !strings.Contains(res, "review it again once they decide") ||
-		!strings.Contains(res, "A push with your recommendation also went to their phone") || strings.Contains(res, "Don't ask them again") {
-		t.Fatalf("answer: %s", res)
+	if a := askOf(s, todo.ID); a == nil || a.MessageID != "" {
+		t.Fatalf("ask %+v, want one without a card", a)
 	}
 }
 
-// With the bot on, the card and the push both go, once each, and the supervisor hears of both.
+// With the bot on, the card and the push both go, once each, and the supervisor hears of both
+// (testdata/prompts/tool_results/task_review.golden).
 func TestDecisionWithTheBotIsCardedAndPushedOnce(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
-	if n := len(cardsWith(posts(), "结论：")); n != 1 {
-		t.Fatalf("%d conclusion cards", n)
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	if n := len(cardsWith(posts(), "拍板：")); n != 1 {
+		t.Fatalf("%d decision cards", n)
 	}
 	if n := len(decidePushes(t, f)); n != 1 {
 		t.Fatalf("%d decide pushes", n)
-	}
-	if !strings.Contains(res, "Don't ask them again") || !strings.Contains(res, "went to their phone") {
-		t.Fatalf("answer: %s", res)
 	}
 }
 
@@ -489,9 +478,11 @@ func TestAskRisk(t *testing.T) {
 			assistantwire.OwnerAskRiskOpen},
 		{"that deadline handled", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority, Deadline: deadline,
 			DueAt: deadline}, assistantwire.OwnerAskRiskOpen},
+		{"outside source can take its own recommendation", acceptAsk{OutsideID: "source", Conclusion: true, Outcome: outcomeDecide,
+			Recommend: legacyTerminalOption, Reversible: true}, assistantwire.OwnerAskRiskSafe},
 		{"a Please verify", acceptAsk{}, assistantwire.OwnerAskRiskSafe},
 	} {
-		if got := askRisk(&tc.a); got != tc.want {
+		if got := askRisk(&tc.a, nil); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -565,8 +556,8 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 		Risk      string     `json:"risk"`
 	}
 	// fixtureAsk is an acceptance ask todoAsks lists as l, and whether l says enough to tell its risk: a listed
-	// deadline taken by default can be undone, one never taken though it recommends an option cannot (todoAsks lists
-	// that only then), and with neither a deadline nor a default it had none. A deadline listed without its default (a
+	// decision with a deadline and a recommendation is open when the manager says its default is never taken.
+	// With neither a deadline nor a default it had none. A deadline listed without its default (a
 	// fixture's shorthand), or a default of never alone (a handled deadline, or no recommendation), could be either.
 	fixtureAsk := func(l listed) (acceptAsk, bool) {
 		a := acceptAsk{Outcome: l.Outcome, WhyOwner: l.WhyOwner}
@@ -621,7 +612,7 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 				if !told {
 					continue
 				}
-				if want := askRisk(&a); l.Risk != want {
+				if want := askRisk(&a, nil); l.Risk != want {
 					t.Errorf("%s %s: the ask lists risk %q, the manager gives %q", file, c.Name, l.Risk, want)
 				}
 				checked[c.Name]++
@@ -633,5 +624,104 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 		if checked[name] == 0 {
 			t.Errorf("%s: no listed ask was checked", name)
 		}
+	}
+}
+
+// GET /api/v1/todos exposes ask.link for valid http(s) evidence links (PRs, MRs, docs, sessions), while omitting
+// invalid schemes and redundant self-links to the to-do's own /todos/<id> page (#14659).
+func TestTodoListExposesValidAskLinkAndFiltersSelfAndUnsafeLinks(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "Ready for MR review.")
+	const mrURL = "https://gitlab.example.com/team/app/-/merge_requests/1468"
+	reviewTask(t, s, todo.ID, map[string]any{
+		"verdict":   "needs_user",
+		"reason":    "Approve assigning reviewers on MR !1468?",
+		"recommend": "Assign reviewers",
+		"link":      mrURL,
+	})
+	ask := listedAsk(t, s, todo.ID)
+	if ask == nil || ask["link"] != mrURL {
+		t.Fatalf("ask.link = %v, want %q", ask["link"], mrURL)
+	}
+
+	// Self-link to the to-do's own page and invalid/unsafe schemes are omitted from GET /api/v1/todos.
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"self link with webBase", "https://hub.example.com/todos/" + todo.ID, ""},
+		{"self link with trailing slash", "https://hub.example.com/todos/" + todo.ID + "/", ""},
+		{"self link on another host", "https://old.example.com/todos/" + todo.ID, ""},
+		{"other todo link kept", "https://hub.example.com/todos/todo_other", "https://hub.example.com/todos/todo_other"},
+		{"agent session link kept", "https://hub.example.com/s/box/s1", "https://hub.example.com/s/box/s1"},
+		{"github pr kept", "https://github.com/nwverse/persona/pull/14659", "https://github.com/nwverse/persona/pull/14659"},
+		{"javascript scheme rejected", "javascript:alert(1)", ""},
+		{"file scheme rejected", "file:///etc/passwd", ""},
+		{"bare scheme rejected", "https://", ""},
+		{"plain text rejected", "not a url", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.accept.mu.Lock()
+			s.accept.asks[todo.ID].Link = tc.raw
+			s.accept.mu.Unlock()
+			gotAsk := listedAsk(t, s, todo.ID)
+			got, present := gotAsk["link"]
+			if tc.want == "" {
+				if present {
+					t.Fatalf("link %q should be omitted, got %v", tc.raw, got)
+				}
+			} else if got != tc.want {
+				t.Fatalf("link %q: got %v, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUserCheckSummaryAndEvidenceOnListAndBrief(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "The itinerary is ready.")
+	const summary = "Both train connections leave time for transfers."
+	const link = "https://docs.example.com/itinerary"
+	reviewTask(t, s, todo.ID, map[string]any{
+		"verdict": "accepted", "user_check": true, "reason": "  " + summary + "  ",
+		"note": "Reviewed the final itinerary.", "link": link, "checks": completeReviewChecks(todoNow(s, todo.ID)),
+	})
+	ask := listedAsk(t, s, todo.ID)
+	if ask["summary"] != summary || ask["link"] != link || ask["outcome"] != nil {
+		t.Fatalf("verification ask = %+v", ask)
+	}
+	needsBriefingModule(t)
+	rows := s.briefBodyOf(s.briefFactsAt(t.Context(), time.Now(), ""), "Review").Accept
+	if len(rows) != 1 || rows[0].Detail != summary || rows[0].EvidenceLink != link || rows[0].Verdict != ask["verdict"] {
+		t.Fatalf("briefing acceptance = %+v", rows)
+	}
+}
+
+func TestVerificationDetailsFromOlderAsks(t *testing.T) {
+	const web = "https://hub.example.com"
+	const verdict = "Done: please verify the result"
+	w := awaitingAccept{todo: "trip", machine: "node", session: "worker",
+		review: &TaskReview{Verdict: reviewAccepted, Note: "  The route is ready. "}}
+	for _, tc := range []struct {
+		reason, link, wantSummary, wantLink string
+	}{
+		{"", web + "/s/node/worker?tab=chat", "The route is ready.", ""},
+		{" Checked both routes. ", web + "/todos/trip", "Checked both routes.", ""},
+		{verdict, "https://example.com/team/trips/pull/7", "", "https://example.com/team/trips/pull/7"},
+	} {
+		w.ask = acceptAsk{Reason: tc.reason, Link: tc.link}
+		if summary, link := w.verificationDetails(web, verdict); summary != tc.wantSummary || link != tc.wantLink {
+			t.Errorf("details = %q, %q; want %q, %q", summary, link, tc.wantSummary, tc.wantLink)
+		}
+	}
+	s, _, todo := acceptedForUserCheck(t)
+	before := listedAsk(t, s, todo.ID)
+	s.accept.mu.Lock()
+	s.accept.asks[todo.ID].Reason = before["verdict"].(string)
+	s.accept.mu.Unlock()
+	ask := listedAsk(t, s, todo.ID)
+	if ask["summary"] != nil || ask["link"] != nil || ask["asked_at"] != before["asked_at"] {
+		t.Errorf("legacy ask with duplicate verdict: %+v", ask)
 	}
 }

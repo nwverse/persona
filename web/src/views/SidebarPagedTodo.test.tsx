@@ -10,11 +10,12 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { loadPages } from "../lib/lazy-page";
-import { saveAgentsDisplay, refreshAgentsDisplay } from "../lib/agents-display";
+import { chooseAgentSort, saveAgentsDisplay, refreshAgentsDisplay } from "../lib/agents-display";
 import { connect, reset } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
+import { checkedGrouping, chooseGroupingFromMenu, closeListMenu, groupingRadios, openGroupingMenu, sortRadios } from "./sidebar-grouping.testkit";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class FakeSocket {
@@ -55,15 +56,15 @@ async function render(features: string[]) {
       return json({show_botmux: showBotmux, configured: true});
     }
     if (url.pathname.endsWith("/sessions")) {
-      const todo = q.get("todo"), state = q.get("state"), waiting = q.get("waiting"), only = q.get("pane_source"), not = q.get("exclude_pane_source");
-      const rows = rowsNow.filter((r) => (!todo || (todo === "none" ? !r.todo : r.todo?.id === todo)) && (!state || r.state === state) &&
+      const todo = q.get("todo"), state = q.get("state"), machine = q.get("machine_id"), waiting = q.get("waiting"), only = q.get("pane_source"), not = q.get("exclude_pane_source");
+      const rows = rowsNow.filter((r) => (!todo || (todo === "none" ? !r.todo : r.todo?.id === todo)) && (!state || r.state === state) && (!machine || r.machine_id === machine) &&
         (!waiting || Boolean(r.background_waiting) === (waiting === "1")) && (!only || origin(r) === only) && (!not || origin(r) !== not));
       if (q.has("counts")) {
         const count = (key: (r: Session) => string) => rows.reduce<Record<string, number>>((m, r) => ({ ...m, [key(r)]: (m[key(r)] ?? 0) + 1 }), {});
         return json({ total: rows.length, state: count((r) => r.state!), machine: count((r) => r.machine_id), group: {}, project: {}, todo: count((r) => r.todo?.id ?? ""),
           pane_source: count(origin), background_waiting: rows.filter((r) => r.background_waiting).length, revision: "r1" });
       }
-      return json({ sessions: q.has("since") ? [] : rows, remove: [], has_more: false, revision: "r1", total: rows.length });
+      return json({ sessions: rows, remove: [], has_more: false, revision: "r1", total: rows.length });
     }
     if (url.pathname.endsWith("/pins")) return json({ sessions: [], spaces: [] });
     if (url.pathname.endsWith("/machines")) return json({ machines: [{ id: "mac", name: "MacBook", online: true }, { id: "linux", name: "Linux box", online: true }] });
@@ -82,11 +83,18 @@ async function render(features: string[]) {
   await flush();
   return fetch;
 }
-const bar = () => host.querySelector('[role="radiogroup"][aria-label="Agent 分组"]');
-const segments = () => [...bar()!.querySelectorAll("button")].map((b) => b.textContent);
+// the grouping is a section of the Agents title row's ⋯ since #22669 (a button naming the current one before)
+/** The groupings the ⋯ offers and the ones it checks; the menu is closed again after. */
+const groupingMenu = async () => {
+  const choices = await openGroupingMenu(host);
+  const read = { labels: choices.map((b) => b.textContent), checked: choices.filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.textContent) };
+  await closeListMenu(host);
+  return read;
+};
+const segments = async () => (await groupingMenu()).labels;
 const sections = () => [...host.querySelectorAll<HTMLElement>("[data-session-group]")];
 const heading = (section: HTMLElement) => section.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-const rowTexts = (section: HTMLElement) => [...section.querySelectorAll<HTMLElement>("[data-session-row] a")].map((a) => a.textContent);
+const rowTexts = (section: HTMLElement) => [...section.querySelectorAll<HTMLElement>("[data-session-row] a")].map((a) => a.querySelector("span.truncate")?.textContent ?? "");
 const paths = (fetch: ReturnType<typeof vi.fn>) => fetch.mock.calls.map(([input]) => new URL(input as string, "http://hub.example.com")).filter((u) => u.pathname.endsWith("/api/v1/sessions"));
 
 beforeEach(() => {
@@ -100,7 +108,9 @@ beforeEach(() => {
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => {
-  act(() => root.unmount()); host.remove(); reset(); vi.unstubAllGlobals();
+  act(() => root.unmount()); host.remove(); reset(); vi.useRealTimers(); vi.unstubAllGlobals();
+  // the order this browser keeps lives past a test: back to the default
+  chooseAgentSort("priority");
 });
 
 beforeAll(() => loadPages(), 60_000);
@@ -109,11 +119,13 @@ describe("the sidebar's paged Agents by to-do", () => {
   it("draws each open to-do as an open section of its Agents, then Not on a to-do folded, under the complete list's bar", async () => {
     const fetch = await render(["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_todo"]);
     expect(host.querySelector("[data-paged-sessions]")).not.toBeNull();
-    expect(segments()).toEqual(["待办", "机器", "仓库", "项目", "状态"]);
-    expect(bar()!.querySelector('[aria-checked="true"]')!.textContent).toBe("待办");
+    expect(await segments()).toEqual(["按待办", "按机器", "按仓库", "按项目", "按状态"]);
+    // the ⋯'s one checked grouping is what the title row's button named
+    expect((await groupingMenu()).checked).toEqual(["按待办"]);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
     // the To-dos page's order (sortTodos), its titles
     expect(sections().map((s) => [heading(s).textContent, heading(s).getAttribute("aria-expanded")])).toEqual([
-      ["Submit for review", "true"], ["Ship 1.3", "true"], ["没挂待办的", "false"],
+      ["Submit for review", "true"], ["Ship 1.3", "true"], ["未关联待办", "false"],
     ]);
     const [review, ship, none] = sections();
     expect(rowTexts(ship)).toEqual([expect.stringMatching(/^Widget tests/)]);
@@ -128,7 +140,7 @@ describe("the sidebar's paged Agents by to-do", () => {
   it("reads the complete list for By to-do on a hub that cannot list sessions by to-do, with the same bar", async () => {
     const fetch = await render(["sessions_list", "sessions_lookup", "sessions_agents_only"]);
     expect(host.querySelector("[data-paged-sessions]")).toBeNull();
-    expect(segments()).toEqual(["待办", "机器", "仓库", "项目", "状态"]);
+    expect(await segments()).toEqual(["按待办", "按机器", "按仓库", "按项目", "按状态"]);
     expect(paths(fetch).some((u) => u.searchParams.get("summary") === "0" || !u.search)).toBe(true);
     expect(host.textContent).toContain("Ship 1.3");
   });
@@ -137,9 +149,11 @@ describe("the sidebar's paged Agents by to-do", () => {
     localStorage.setItem("persona.agentFilter", "working");
     const fetch = await render(["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_todo", "sessions_quick_filters"]);
     const chips = () => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="快速筛选"] button')];
-    expect(chips().map((b) => b.getAttribute("aria-label"))).toEqual(["全部", "需要你 1", "工作中 1", "后台等待中 1", "飞书群 1", "终端 5"]);
+    expect(chips().map((b) => b.getAttribute("aria-label"))).toEqual(["全部", "需要你 1", "进行中 1", "后台等待中 1", "飞书群 1"]); // In a tab is no longer offered
+    const filterBar = host.querySelector('[role="radiogroup"][aria-label="快速筛选"]')!.parentElement!;
+    expect([...filterBar.querySelectorAll("button")]).toEqual(chips());
     // the choice the complete list keeps: Working, without the one waiting in the background
-    expect(chips().find((b) => b.getAttribute("aria-checked") === "true")!.textContent).toMatch(/^工作中/);
+    expect(chips().find((b) => b.getAttribute("aria-checked") === "true")!.textContent).toMatch(/^进行中/);
     const reads = () => paths(fetch).map((u) => u.searchParams);
     expect(reads().some((q) => q.get("state") === "working" && q.get("waiting") === "0")).toBe(true);
     await act(async () => chips().find((b) => b.textContent!.startsWith("飞书群"))!.click());
@@ -148,7 +162,6 @@ describe("the sidebar's paged Agents by to-do", () => {
     expect(reads().some((q) => q.get("pane_source") === "feishu" && !q.has("state"))).toBe(true);
     // The Settings write hides its origin from every read; a stale selection
     // resolves to All without changing either saved preference.
-    expect(host.querySelector('button[aria-pressed]')?.textContent ?? "").not.toContain("botmux");
     fetch.mockClear();
     await act(async () => saveAgentsDisplay(false));
     await flush();
@@ -156,12 +169,13 @@ describe("the sidebar's paged Agents by to-do", () => {
     expect(reads().length).toBeGreaterThan(0);
     expect(reads().every((q) => q.get("exclude_pane_source") === "feishu")).toBe(true);
     expect(chips().some((b) => b.textContent!.startsWith("飞书群"))).toBe(false);
+    expect([...filterBar.querySelectorAll("button")]).toEqual(chips());
     expect(chips().find((b) => b.getAttribute("aria-checked") === "true")!.textContent).toBe("全部");
     // Another browser switched it back; the next refresh restores the rows/filter.
     showBotmux = true;
     await act(async () => refreshAgentsDisplay()); await flush();
     expect(chips().map((b) => b.getAttribute("aria-label"))).toContain("飞书群 1");
-
+    expect([...filterBar.querySelectorAll("button")]).toEqual(chips());
   });
 
   it("uses the same setting for complete lists without changing inventory or the old filter", async () => {
@@ -187,49 +201,87 @@ describe("the sidebar's paged Agents by to-do", () => {
     expect(chips.some((c) => c!.startsWith("已看"))).toBe(true);
   });
 
-  it("has the complete list's title row: fold all acts on the paged sections, the ⋯ holds its sorts and the archived Agents", async () => {
+  it("has the complete list's title row: the ⋯'s fold all acts on the paged sections and the ⋯ holds the archived Agents", async () => {
     await render(["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_todo", "agent_session_archives"]);
-    const foldAll = () => host.querySelector<HTMLButtonElement>("[data-testid=agents-fold-all]")!;
-    const open = () => sections().map((s) => heading(s).getAttribute("aria-expanded"));
-    expect(open()).toEqual(["true", "true", "false"]);
-    expect(foldAll().getAttribute("aria-label")).toBe("全部折叠");
-    await act(async () => foldAll().click());
-    await flush();
-    expect(open()).toEqual(["false", "false", "false"]);
-    expect(foldAll().getAttribute("aria-label")).toBe("全部展开");
-    await act(async () => foldAll().click());
-    await flush();
-    expect(open()).toEqual(["true", "true", "true"]);
-    // no archive icon of its own: the archived Agents are in the ⋯, as in the complete list
-    expect(host.querySelector('[aria-label="已归档的 Agent"]')).toBeNull();
     const menu = host.querySelector<HTMLButtonElement>('button[aria-label="Agent 列表选项"]')!;
-    await act(async () => menu.click());
-    await flush();
-    expect(menuItems()).toEqual(["状态优先", "最近更新", "已归档的 Agent"]);
-  });
-
-  it("orders the computers by their newest Agent under Recently updated, and offers no sort By status, as the complete list", async () => {
-    rowsNow = [row("Nightly build", 10, undefined, "idle", { machine_id: "linux" }), ...ROWS];
-    await render(["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_todo", "agent_session_archives"]);
-    const choose = async (label: string) => {
-      await act(async () => [...bar()!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label)!.click());
+    expect(menu.dataset.testid).toBe("agents-list-menu");
+    // Collapse all / Expand all is a row of the ⋯ (2026-12-02): opens it and chooses the row, which must say `label`
+    const foldAll = async (label: string) => {
+      await act(async () => menu.click());
+      await flush();
+      const row = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) => el.textContent === "全部折叠" || el.textContent === "全部展开")!;
+      expect(row.textContent).toBe(label);
+      await act(async () => row.click());
       await flush();
     };
+    const open = () => sections().map((s) => heading(s).getAttribute("aria-expanded"));
+    expect(open()).toEqual(["true", "true", "false"]);
+    await foldAll("全部折叠");
+    expect(open()).toEqual(["false", "false", "false"]);
+    await foldAll("全部展开");
+    expect(open()).toEqual(["true", "true", "true"]);
+    // no archive icon of its own: the archived Agents are in the ⋯, as in the complete list
+    expect(host.querySelector('[aria-label="已归档会话"]')).toBeNull();
+    await act(async () => menu.click());
+    await flush();
+    // the Filter and fold all first; the grouping (#22669), the order and the row style too (#18851), priority first and
+    // chosen until changed; archived Agents last
+    expect(menuItems().slice(0, 2)).toEqual(["筛选", "全部折叠"]);
+    expect(menuItems().at(-1)).toBe("已归档会话");
+    expect(menuItems().filter((label) => label === "已归档会话")).toHaveLength(1);
+    expect(sortRadios().map((el) => [el.textContent, el.getAttribute("aria-checked")])).toEqual([["智能优先", "false"], ["优先级", "true"], ["最近更新", "false"], ["固定顺序", "false"]]);
+    expect(groupingRadios()).toHaveLength(5);
+    expect(document.querySelectorAll('[role="menuitemradio"]')).toHaveLength(5 + 4 + 4);
+  });
+
+  it("keeps machine groups and tab rows stable through activity, hover, focus, refresh and reload (#11801)", async () => {
+    rowsNow = [
+      row("z-first", 1, undefined, "idle", { space_id: "alpha", space_name: "Alpha", space_index: 0, slot_id: "z-first", slot_index: 0 }),
+      row("a-second", 9, undefined, "idle", { space_id: "alpha", space_name: "Alpha", space_index: 0, slot_id: "a-second", slot_index: 1 }),
+      row("linux-one", 8, undefined, "idle", { machine_id: "linux", space_id: "gamma", space_name: "Gamma", space_index: 0, slot_id: "linux-one", slot_index: 0 }),
+    ];
+    const features = ["sessions_list", "sessions_lookup", "sessions_agents_only", "sessions_todo", "agent_session_archives"];
+    await render(features);
+    await chooseGroupingFromMenu("按机器", host);
+    await flush();
+    expect(await checkedGrouping(host)).toBe("按机器");
+    // the stable order of computers, workspaces and tabs (#11801) is the ⋯'s Fixed order; Priority (the default) moves a
+    // row by its state as the iPhone does
+    const listMenu = host.querySelector<HTMLButtonElement>('button[aria-label="Agent 列表选项"]')!;
+    await act(async () => listMenu.click());
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) => b.textContent === "固定顺序")!.click());
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await flush();
     const keys = () => sections().map((s) => s.getAttribute("data-session-group"));
-    const menu = () => host.querySelector<HTMLButtonElement>('button[aria-label^="Agent 列表选项"]');
-    await choose("机器");
-    // State first: the busiest computer first
+    const macRows = () => rowTexts(sections().find((s) => s.getAttribute("data-session-group") === "mac")!);
     expect(keys()).toEqual(["mac", "linux"]);
-    await act(async () => menu()!.click());
+    expect(macRows()).toEqual([expect.stringMatching(/^z-first/), expect.stringMatching(/^a-second/)]);
+
+    const focused = sections().find((s) => s.getAttribute("data-session-group") === "mac")!.querySelector<HTMLAnchorElement>('a[href="/s/mac/z-first"]')!;
+    act(() => {
+      focused.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      focused.focus();
+    });
+    rowsNow = [
+      ...rowsNow.map((r) => r.session_id === "z-first" ? { ...r, state: "needs_you" as const, updated_at: at(20) } : r),
+      row("linux-two", 21, undefined, "idle", { machine_id: "linux" }), row("linux-three", 22, undefined, "idle", { machine_id: "linux" }),
+    ];
+    vi.useFakeTimers();
+    await act(async () => {
+      FakeSocket.all.at(-1)!.push({ type: "sessions_list" });
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
     await flush();
-    await act(async () => [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find((el) => el.textContent === "最近更新")!.click());
-    await flush();
-    expect(keys()).toEqual(["linux", "mac"]);
-    expect(localStorage.getItem("persona.agentSort")).toBe("updated");
-    await choose("状态");
-    await act(async () => menu()!.click());
-    await flush();
-    expect(menuItems()).toEqual(["已归档的 Agent"]);
+    expect(keys()).toEqual(["mac", "linux"]);
+    expect(macRows()).toEqual([expect.stringMatching(/^z-first/), expect.stringMatching(/^a-second/)]);
+    expect(document.activeElement).toBe(focused);
+
+    act(() => root.unmount());
+    reset();
+    root = createRoot(host);
+    await render(features);
+    expect(keys()).toEqual(["mac", "linux"]);
+    expect(macRows()).toEqual([expect.stringMatching(/^z-first/), expect.stringMatching(/^a-second/)]);
   });
 });
 const menuItems = () => [...document.querySelectorAll('[role^="menuitem"]')].map((el) => el.textContent);

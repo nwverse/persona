@@ -16,10 +16,8 @@ import SwiftUI
     let drawer = AssistantDrawer()
     /// Assistant and Agents side by side: a drag sideways moves from one to the other (`ShellPager`).
     let pager = ShellPager()
-    #if os(iOS) || os(visionOS)
     /// The status row's link state and toasts (`ShellStatusRow`).
     let notices = ShellNotices()
-    #endif
     /// The page in front: 0 = Assistant, 1 = Agents, 2 = optional Messages.
     private(set) var page = 0
     /// Agents is built the first time it is selected or dragged in (TabView builds a tab when shown), then kept. Not
@@ -28,8 +26,14 @@ import SwiftUI
     /// Assistant likewise. Built while the app opened on Agents, its conversation appeared there unseen: subscribed, shown,
     /// marked seen, and whatever hangs off `onAppear` ran a second time at launch (2026-11-02, `ShellLaunchTests`).
     private(set) var assistantBuilt = false
-    private(set) var feishuBuilt = false
-    var feishuAtRoot = true
+    private(set) var messagesBuilt = false
+    var messagesAtRoot = true
+    /// Backward-compatible aliases for existing tests.
+    var feishuBuilt: Bool { messagesBuilt }
+    var feishuAtRoot: Bool {
+        get { messagesAtRoot }
+        set { messagesAtRoot = newValue }
+    }
     /// What the drawer or the home page asked the Assistant page to show; `serial` makes the same request count twice.
     private(set) var request: (page: ShellPage, serial: Int)?
     /// Each page says whether it is at its root: the drawer's drag only opens there (pushed pages swipe back).
@@ -56,19 +60,19 @@ import SwiftUI
         let page = min(max(0, page), max(1, pageCount) - 1)
         self.page = page
         pager.setPageCount(pageCount)
-        feishuBuilt = page == 2
+        messagesBuilt = page == 2
         agentsBuilt = page == 1
         assistantBuilt = page == 0
         pager.slide(to: page, animated: false)
         pager.settled = { [unowned self] p in select(p) }
         pager.began = { [unowned self] in
             agentsBuilt = true; assistantBuilt = true
-            if pager.pageCount > 2 { feishuBuilt = true }
+            if pager.pageCount > 2 { messagesBuilt = true }
         }
     }
 
     /// The page in front, with the root of the page in front (pushed pages swipe back instead of opening the drawer).
-    var atRoot: Bool { page == 2 ? feishuAtRoot : page == 1 ? workAtRoot : chatAtRoot }
+    var atRoot: Bool { page == 2 ? messagesAtRoot : page == 1 ? workAtRoot : chatAtRoot }
 
     func setPageCount(_ count: Int) {
         pager.setPageCount(count)
@@ -76,15 +80,11 @@ import SwiftUI
     }
 
     static func tab(for page: Int) -> AppTab {
-        #if os(iOS) || os(visionOS)
-        if page == 2 { return .feishu }
-        #endif
+        if page == 2 { return .messages }
         return page == 1 ? .chats : .assistant
     }
     static func index(for tab: AppTab) -> Int {
-        #if os(iOS) || os(visionOS)
-        if tab == .feishu { return 2 }
-        #endif
+        if tab == .messages { return 2 }
         return tab == .chats ? 1 : 0
     }
 
@@ -97,27 +97,23 @@ import SwiftUI
         self.model = model
         model.tabRouter = self
         route(model.selectedTab, in: model)
-        #if os(iOS) || os(visionOS)
         // The status row takes the link's state as it is set, like the tab (the toasts float, `ToastWindow`).
         model.connection.onShown = { [weak notices] in notices?.linkChanged($0) }
         notices.linkChanged(model.connection.shown)
-        #endif
     }
 
     func detach(from model: AppModel) {
         // Only while this shell is still the one on screen: a new one may have taken over already.
         guard model.tabRouter === self else { return }
         model.tabRouter = nil
-        #if os(iOS) || os(visionOS)
         model.connection.onShown = nil
-        #endif
     }
 
     /// `p` in front (0 = Assistant, 1 = Agents): the switch, a drag that settled there, a route. The strip slides there and
     /// the app's tab says so. Taps that come while the strip still moves are not lost: the last one is where it ends.
     func select(_ p: Int, animated: Bool = true) {
         let p = min(max(0, p), pager.pageCount - 1)
-        if p == 2 { feishuBuilt = true } else if p == 1 { agentsBuilt = true } else { assistantBuilt = true }
+        if p == 2 { messagesBuilt = true } else if p == 1 { agentsBuilt = true } else { assistantBuilt = true }
         if page != p {
             page = p
             #if DEBUG
@@ -130,8 +126,8 @@ import SwiftUI
         if let model, model.selectedTab != tab { model.selectedTab = tab }
     }
 
-    /// Routes that are not one of the two pages land on Assistant (the inbox) or in the sheet (Settings), and the tab goes
-    /// back to the page in front.
+    /// Routes that are not one of the primary strip pages land on Assistant (the inbox) or in the sheet (Settings),
+    /// and the tab goes back to the page in front.
     func route(_ t: AppTab, in model: AppModel) {
         #if DEBUG
         ShellTrace.shared.note("route \(t)")
@@ -139,9 +135,7 @@ import SwiftUI
         switch t {
         case .assistant: select(0)
         case .chats: select(1)
-        #if os(iOS) || os(visionOS)
-        case .feishu: select(pager.pageCount > 2 ? 2 : 0)
-        #endif
+        case .messages: select(pager.pageCount > 2 ? 2 : 0)
         case .mail:
             show(.inbox)
             select(0)
@@ -153,8 +147,11 @@ import SwiftUI
 }
 
 /// Pages the Assistant page pushes for the shell.
-enum ShellPage: Hashable, Sendable {
-    case newConversation, profile, inbox, todos, routines, knowledge, machines, health
+nonisolated enum ShellPage: Hashable, Sendable {
+    case newConversation, overview, profile, inbox, todos, routines, knowledge, machines, health
+    #if os(iOS)
+    case starred
+    #endif
     /// Recordings (meeting recordings started from the drawer, a Control, Siri…; docs/apple/recording.md): this device's.
     case recordings
     /// An extension's main-navigation page (nav_page) from the drawer.
@@ -162,12 +159,17 @@ enum ShellPage: Hashable, Sendable {
     /// The Sidebar layout (#6332): the conversation itself, nothing over it (its row picked, or a route to Persona), and
     /// Messages (the Lark chats, the Separate layout's third page or tab) beside the sidebar.
     case conversation, messages
+    /// A domain space (#13500): its latest conversation, else its home; and the new space form.
+    case space(String), newSpace
 }
 
 /// What the Assistant page pushes by value for the shell (the inbox and the machines push values of their own on top).
 /// Every place the sidebar opens is one, so what it pushes by value is part of the path it keeps (`ShellPlaces`).
-enum ShellRoute: Hashable, Sendable {
-    case inbox, todos, machines, profile, routines, knowledge, recordings
+nonisolated enum ShellRoute: Hashable, Sendable {
+    case overview, inbox, todos, machines, profile, routines, knowledge, recordings
+    #if os(iOS)
+    case starred
+    #endif
     case extensionPage(ExtensionNavRoute)
 }
 

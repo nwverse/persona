@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -31,9 +33,9 @@ func TestSnapshotFollowingThroughTheSnapshot(t *testing.T) {
 	waiting := followingReviewItem("lark:f1:1", &InboxFollow{Who: "张工", Next: "再问一次进度", CheckAt: &checkAt},
 		&InboxHandling{State: HandlingWaiting}, TierAction)
 	needs := followingReviewItem("lark:f1:2", nil, &InboxHandling{State: HandlingDone}, TierAction)
-	h.inbox.mu.Lock()
-	h.inbox.items[waiting.ID], h.inbox.items[needs.ID] = waiting, needs
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items[waiting.ID], h.Service.inbox.items[needs.ID] = waiting, needs
+	h.Service.inbox.mu.Unlock()
 
 	done := make(chan struct{})
 	h.Service.takeSnapshot(done)
@@ -74,10 +76,10 @@ func TestSnapshotFollowingLoadsColdInboxAndWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.inbox.mu.Lock()
-	delete(h.inbox.items, it.ID)
-	h.inbox.mu.Unlock()
-	h.inbox.loaded.Store(false)
+	h.Service.inbox.mu.Lock()
+	delete(h.Service.inbox.items, it.ID)
+	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.loaded.Store(false)
 	h.st.imu.Lock()
 	h.st.rows[it.ID] = raw
 	h.st.imu.Unlock()
@@ -88,9 +90,9 @@ func TestSnapshotFollowingLoadsColdInboxAndWritesNothing(t *testing.T) {
 	if got := h.Service.inbox.items[it.ID]; got == nil {
 		t.Fatal("the snapshot's read did not load the stored item: a cold start reads as an empty inbox")
 	}
-	h.inbox.mu.Lock()
-	before := briefFollowingTestCopy([]InboxItem{*h.inbox.items[it.ID]})[0]
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	before := briefFollowingTestCopy([]InboxItem{*h.Service.inbox.items[it.ID]})[0]
+	h.Service.inbox.mu.Unlock()
 
 	done = make(chan struct{})
 	h.Service.takeSnapshot(done)
@@ -101,9 +103,9 @@ func TestSnapshotFollowingLoadsColdInboxAndWritesNothing(t *testing.T) {
 	if writes != 0 {
 		t.Fatalf("reading the snapshot wrote the item %d times", writes)
 	}
-	h.inbox.mu.Lock()
-	after := h.inbox.items[it.ID]
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	after := h.Service.inbox.items[it.ID]
+	h.Service.inbox.mu.Unlock()
 	if !jsonEqual(t, after, &before) {
 		t.Fatalf("reading the snapshot changed the item:\n got %+v\nwant %+v", after, before)
 	}
@@ -177,7 +179,7 @@ func TestBriefFollowingReturnedMattersIgnoreTheCheckTime(t *testing.T) {
 	waitingTomorrow := InboxItem{ID: "tomorrow", Title: "tomorrow", Now: NowWaiting, Follow: &InboxFollow{CheckAt: &tomorrow}}
 	waitingNoCheck := InboxItem{ID: "no-check", Title: "no-check", Now: NowWaiting, Follow: &InboxFollow{CheckAt: &tomorrow}}
 
-	_, due := briefFollowing([]InboxItem{ask, dueNow, waitingToday, waitingTomorrow, waitingNoCheck}, now, time.UTC)
+	_, due := briefFollowing(t, []InboxItem{ask, dueNow, waitingToday, waitingTomorrow, waitingNoCheck}, now, time.UTC)
 	want := []string{"today", "ask", "due"}
 	if got := briefFollowingTestTitles(due); !reflect.DeepEqual(got, want) {
 		t.Fatalf("due titles = %v, want %v (the returned ones are due past today)", got, want)
@@ -209,7 +211,7 @@ func TestFollowingSelectionIsByStateKey(t *testing.T) {
 	}
 	wantIDs, dueIDs := []string{}, []string{}
 	for _, it := range items {
-		waitingRows, dueRows := briefFollowing([]InboxItem{it}, now, time.UTC)
+		waitingRows, dueRows := briefFollowing(t, []InboxItem{it}, now, time.UTC)
 		if len(waitingRows) > 0 {
 			wantIDs = append(wantIDs, it.ID)
 		}
@@ -247,9 +249,9 @@ func TestSnapshotFollowingSaysNoneWhenTheLastMatterEnds(t *testing.T) {
 	at := time.Date(2026, 11, 14, 3, 30, 0, 0, time.UTC)
 	it := followingReviewItem("lark:f1:1", &InboxFollow{Who: "张工", Next: "再问一次", CheckAt: &at},
 		&InboxHandling{State: HandlingWaiting}, TierAction)
-	h.inbox.mu.Lock()
-	h.inbox.items[it.ID] = it
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.mu.Unlock()
 
 	done := make(chan struct{})
 	h.Service.takeSnapshot(done)
@@ -259,9 +261,9 @@ func TestSnapshotFollowingSaysNoneWhenTheLastMatterEnds(t *testing.T) {
 	}
 
 	filedAt := time.Now()
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	it.DoneAt, it.DoneBy = &filedAt, "user"
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	done = make(chan struct{})
 	h.Service.takeSnapshot(done)
 	<-done

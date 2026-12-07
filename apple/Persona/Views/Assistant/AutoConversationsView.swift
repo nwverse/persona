@@ -9,7 +9,8 @@ struct AutoConversationsRoute: Identifiable, Hashable {
 
 /// All Chats (#3264, docs/protocol/protocol.md「Sidebar」): the assistant's conversations, newest first, filtered along the top by
 /// who opened them: All, Mine (the user's own), then each source of Auto Chats that has any. The sidebar's Auto Chats opens
-/// it on a source. A tap opens one; a swipe or a long press archives it, as in the sidebar.
+/// it on a source. A tap opens one; a swipe or a long press archives it, as in the sidebar. In the user's own order once
+/// there is one (#23285, `ConversationOrder`): a row pressed and held moves, as in Recent, and its menu moves it a step.
 struct AutoConversationsView: View {
     /// What the list shows: every conversation, the user's own, or one source's.
     enum Filter: Hashable {
@@ -43,13 +44,16 @@ struct AutoConversationsView: View {
         let split = AutoConversations(everyone, tasks: taskChats.known(on: model.api), current: nil,
                                       hubSays: model.hubFeatures.contains(AutoConversationSource.feature))
         let groups = split.bySource(tasks: taskChats.known(on: model.api))
-        let shown = AssistantSidebarGroups.newestFirst(Self.list(filter, all: everyone, mine: split.mine, groups: groups))
+        let shown = ConversationOrder.sorted(AssistantSidebarGroups.newestFirst(Self.list(filter, all: everyone, mine: split.mine, groups: groups)),
+                                             by: model.conversationOrder)
+        let ids = shown.map(\.sessionID)
         NavigationStack {
             List {
                 filters(groups, all: everyone.count, mine: split.mine.count)
                     .themedRow()
                     .listRowSeparator(.hidden)
-                ForEach(shown) { s in row(s).themedRow() }
+                ForEach(shown) { s in row(s, among: ids).themedRow() }
+                    .onMove { model.moveConversation(in: ids, from: $0, to: $1) }
             }
             .listStyle(.plain)
             .themedPage()
@@ -63,9 +67,6 @@ struct AutoConversationsView: View {
             #if os(iOS) || os(visionOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            #if os(macOS)
-            .macSheetDone { dismiss() }
-            #else
             .toolbar {
                 // ✕ at the leading corner, the page's own menu at the trailing one (#9653).
                 SheetClose { dismiss() }
@@ -73,11 +74,7 @@ struct AutoConversationsView: View {
                     ToolbarItem(placement: .primaryAction) { recentMenu(on) }
                 }
             }
-            #endif
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     /// The sidebar's Show Scheduled Task Chats (#8324) at the top left, opposite Done: the same setting as Assistant
@@ -128,7 +125,8 @@ struct AutoConversationsView: View {
         .accessibilityIdentifier("auto-filter-" + f.id)
     }
 
-    private func row(_ s: Session) -> some View {
+    /// `among`: the ids the list shows, in its order, for the menu's Move Up / Move Down.
+    private func row(_ s: Session, among: [String]) -> some View {
         let title = s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title
         let from = AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
         let opener = ConversationOpener.of(s) // the extension that opened it, whose own icon its mark draws when it can (#10358)
@@ -171,6 +169,7 @@ struct AutoConversationsView: View {
                 .tint(Theme.accent)
             }
         }
+        .moveDisabled(builtIn) // the background supervisor keeps its place (#23285)
         .contextMenu {
             if !builtIn {
                 // A direction is the hub's, for every device (#4331): a long press makes a conversation one, or ends it.
@@ -182,9 +181,12 @@ struct AutoConversationsView: View {
                     lead ? Label("Unpin [Assistant Sidebar b7c40e]", systemImage: Theme.Icon.unpin)
                         : Label("Pin [Assistant Sidebar 6d1f2a]", systemImage: Theme.Icon.pin)
                 }
+                // File it under a direction, or on its own (#11516): only where the hub files sessions.
+                MoveToMenu(key: s.key, title: title, state: s.state)
                 Button { Task { await model.archiveConversation(s.key, true) } } label: {
                     Label("Archive", systemImage: Theme.Icon.archive)
                 }
+                ConversationOrderMenu(id: s.sessionID, shown: among)
             }
         }
         .accessibleConfirmationDialog(
@@ -203,7 +205,7 @@ struct AutoConversationsView: View {
             Button("Cancel", role: .cancel) {}
         } message: { session in
             if model.assistantLeaders.contains(session.sessionID) {
-                Text(String(localized: "Unpin Confirmation Message \(title) [Leader Actions 6214]"))
+                Text(UnpinWords.message(String(localized: "Unpin Confirmation Message \(title) [Leader Actions 6214]"), model: model))
             } else {
                 Text(String(localized: "Pin Confirmation Message [Leader Actions 6214]"))
             }

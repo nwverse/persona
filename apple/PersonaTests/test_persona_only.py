@@ -29,6 +29,7 @@ TEST_ONLY_TARGET_EXCEPTIONS = {
 TEST_ONLY_SCHEME_EXCEPTIONS = {
     "AboutVersionAccessibilityHost": "Runs only the standalone About row accessibility UI tests (#11150).",
     "AboutVersionVisualTests": "Builds PersonaTests without PersonaUITests for About row visual comparisons (#11150).",
+    "PersonaOfflineUnitTests": "Builds and runs offline PersonaTests without PersonaUITests (#12474).",
 }
 
 
@@ -130,13 +131,19 @@ class PersonaOnlyTests(unittest.TestCase):
         self.assertIn("WIDGET_EXTENSION", settings["SWIFT_ACTIVE_COMPILATION_CONDITIONS"])
         self.assertNotIn("TARGETED_DEVICE_FAMILY", settings)
         # The watch widgets' shared sources, less the watch face's own (the Milk Frog, All-Day Recording), which visionOS does not draw.
-        watch_face = {"Shared/WatchPetSnapshot.swift", "Shared/Recording/AllDaySnapshot.swift", "Shared/Design/WatchFaceTokens.swift"}
         shared = {item["path"] for item in targets["PersonaWatchWidgets"]["sources"] if item["path"].startswith("Shared/")}
-        watch_pet = {"Shared/WatchPetSnapshot.swift", "Shared/Recording/AllDaySnapshot.swift", "Shared/Design/WatchFaceTokens.swift"}
+        watch_pet = {"Shared/WatchPetSnapshot.swift", "Shared/Recording/AllDaySnapshot.swift", "Shared/Design/WatchFaceTokens.swift",
+                     # The phone's Record complication allowance belongs to the watch face too, not visionOS widgets.
+                     "Shared/Recording/PhoneRecordingAllowance.swift"}
         self.assertTrue(watch_pet.issubset(shared))
+        # The water and protein complications (#13275) are the watch face's too: visionOS has no complications.
+        watch_intake = {"Shared/WatchIntake.swift", "Shared/WatchIntakeConfiguration.swift", "Shared/WatchIntakeComplicationView.swift",
+                        "Shared/StatusPalette.swift", "Shared/Design/Palette.swift", "Shared/Design/HealthIntakePalette.swift"}
+        self.assertTrue(watch_intake.issubset(shared))
         vision_sources = {item["path"] for item in widget["sources"]}
         self.assertTrue(watch_pet.isdisjoint(vision_sources))
-        self.assertEqual(vision_sources, (shared - watch_pet) | {"PersonaVisionWidgets"})
+        self.assertTrue(watch_intake.isdisjoint(vision_sources))
+        self.assertEqual(vision_sources, (shared - watch_pet - watch_intake) | {"PersonaVisionWidgets"})
         for target in (app, widget):
             self.assertEqual(target["entitlements"]["properties"]["com.apple.security.application-groups"], ["$(PERSONA_APP_GROUP)"])
             self.assertEqual(target["info"]["properties"]["PersonaAppGroup"], "$(PERSONA_APP_GROUP)")
@@ -164,12 +171,18 @@ class PersonaOnlyTests(unittest.TestCase):
         self.assertNotIn(".systemSmall", widget_source_for_platform("watchOS"))
 
     def test_vision_widget_sync_and_invalidation_are_enabled(self):
+        # visionOS syncs and invalidates extension widgets as iOS and watchOS do. Shared/ builds for all three and
+        # Persona/ for iOS and visionOS, so this code takes no platform branch at all (#13399): none may leave visionOS out.
         sync = source("Shared/ExtensionSurfaceSync.swift")
-        self.assertEqual(sync.count("#if os(iOS) || os(watchOS) || os(visionOS)"), 4)
+        self.assertNotRegex(sync, r"#(?:if|elseif)[^\n]*\bos\(")
+        self.assertEqual(sync.count("WidgetCenter.shared.reloadTimelines(ofKind: ExtensionSystemWidget.kind)"), 2)
+        self.assertIn("ExtensionWidgetReconciliation.configurations()", sync)
         app = source("Persona/App/PersonaApp.swift")
-        self.assertRegex(app, r'#if os\(iOS\) \|\| os\(visionOS\)\s+if let widget = info\["extension_widget"\]')
+        self.assertIn('if let widget = info["extension_widget"]', app)
+        self.assertNotRegex(app, r'#if os\(iOS\)\s+if let widget = info\["extension_widget"\]')
         model = source("Persona/App/AppModel.swift")
-        self.assertRegex(model, r"#if os\(iOS\) \|\| os\(visionOS\)\s+ExtensionWidgetReconciliation.invalidate")
+        self.assertIn("ExtensionWidgetReconciliation.invalidate(", model)
+        self.assertNotRegex(model, r"#if os\(iOS\)\s+ExtensionWidgetReconciliation.invalidate")
         vision = widget_source_for_platform("visionOS")
         self.assertIn('Open Persona to sync extension capabilities.', vision)
         self.assertNotIn('Open Persona on iPhone to sync extension capabilities.', vision)
@@ -195,9 +208,12 @@ class PersonaOnlyTests(unittest.TestCase):
         for interim in ["persona.control.ask", "persona.control.agents"]:
             self.assertEqual(controls.count(f'configuration(kind: "{interim}")'), 1)
         self.assertEqual(controls.count('Self.configuration(kind: "persona.control.dictate")'), 1)
+        self.assertEqual(controls.count('Self.configuration(kind: "persona.control.message")'), 1)
+        self.assertEqual(controls.count('Self.configuration(kind: "persona.control.call")'), 1)
         bundle = source("PersonaWidgets/PersonaWidgetsBundle.swift")
-        for widget in ["AskPersonaControl", "PersonaAgentsControl", "DictatePersonaControl", "CompatibleAssistantControl",
-                       "CompatibleAgentsControl", "FleetLiveActivity", "CompatibleFleetLiveActivity"]:
+        for widget in ["AskPersonaControl", "PersonaAgentsControl", "DictatePersonaControl", "CallPersonaControl",
+                       "MessagePersonaControl", "CompatibleAssistantControl", "CompatibleAgentsControl", "FleetLiveActivity",
+                       "CompatibleFleetLiveActivity"]:
             self.assertEqual(len(re.findall(rf"\b{widget}\(\)", bundle)), 1)
 
     def test_duplicate_key_guards_reject_silent_overwrites(self):
@@ -256,7 +272,7 @@ class PersonaOnlyTests(unittest.TestCase):
 
     def test_about_version_test_only_exceptions_are_narrow_and_reasoned(self):
         expected_targets = {"AboutVersionAccessibilityHost", "AboutVersionAccessibilityUITests"}
-        expected_schemes = {"AboutVersionAccessibilityHost", "AboutVersionVisualTests"}
+        expected_schemes = {"AboutVersionAccessibilityHost", "AboutVersionVisualTests", "PersonaOfflineUnitTests"}
         for exceptions, expected in ((TEST_ONLY_TARGET_EXCEPTIONS, expected_targets),
                                      (TEST_ONLY_SCHEME_EXCEPTIONS, expected_schemes)):
             self.assertEqual(set(exceptions), expected)
@@ -292,7 +308,8 @@ class PersonaOnlyTests(unittest.TestCase):
 
     def test_plists_have_unique_keys_and_exact_compatible_url_schemes(self):
         registered = set()
-        expected = {"Persona/Resources/Info.plist", "Vision/Resources/Info.plist", "PersonaWatch/Info.plist"}
+        expected = {"Persona/Resources/Info.plist", "Vision/Resources/Info.plist", "PersonaWatch/Info.plist",
+                    "PersonaLink/App/Info.plist"}  # Persona Link opens pairing links (persona://link?…)
         for path in apple_files():
             if path.suffix not in {".plist", ".entitlements"}:
                 continue
@@ -381,6 +398,76 @@ class PersonaOnlyTests(unittest.TestCase):
         for language in ["en", "zh-Hans", "ja"]:
             self.assertEqual(localized[language]["stringUnit"]["value"], "Persona")
 
+    def test_model_agnostic_assistant_copy_names_persona(self):
+        catalog = json.loads(source("Shared/Localization/Localizable.xcstrings"))["strings"]
+        generic_keys = {
+            "Ask Claude [Mail Views c931e0]",
+            "%lld queued · Claude will handle them in order",
+            "Let Claude send you local notifications",
+            "Rewind timed out: Claude on the computer didn't respond as expected",
+            "Tell Claude what to change…",
+            "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Claude carries on on that computer.",
+            "What do you want to say to Claude?",
+        }
+        for key in generic_keys:
+            self.assertNotIn(key, catalog)
+        for key in {
+            "Claude Has a Question",
+            "Persona Has a Question",
+            "Ask Persona [Mail Views c931e0]",
+            "%lld queued · Persona will handle them in order",
+            "Let Persona send you local notifications",
+            "Rewind timed out: Persona on the computer didn't respond as expected",
+            "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Persona carries on on that computer.",
+            "What do you want to say to the Agent?",
+        }:
+            self.assertIn(key, catalog)
+
+        for path in ["Persona/Resources/InfoPlist.xcstrings", "Vision/Resources/InfoPlist.xcstrings"]:
+            strings = json.loads(source(path))["strings"]
+            for key, entry in strings.items():
+                for language, localization in entry.get("localizations", {}).items():
+                    value = localization.get("stringUnit", {}).get("value", "")
+                    self.assertNotIn("Claude", value, f"{path} {key} {language}")
+        for path in ["Persona/Resources/Info.plist", "Vision/Resources/Info.plist"]:
+            self.assertNotIn("Claude", source(path), path)
+        project = yaml.safe_load(source("project.yml"))["targets"]
+        for target, plist_path in [("Persona", "Persona/Resources/Info.plist"),
+                                   ("PersonaVision", "Vision/Resources/Info.plist")]:
+            properties = project[target]["info"]["properties"]
+            plist = plistlib.loads(source(plist_path).encode("utf-8"))
+            for key, value in properties.items():
+                if key.endswith("UsageDescription"):
+                    self.assertNotIn("Claude", value, f"{target} {key}")
+                    self.assertEqual(value, plist.get(key), f"{target} {key} differs from {plist_path}")
+
+        shortcuts = json.loads(source("Persona/Intents/AppShortcuts.xcstrings"))["strings"]
+        for key, entry in shortcuts.items():
+            for language, localization in entry.get("localizations", {}).items():
+                value = localization.get("stringUnit", {}).get("value", "")
+                self.assertNotIn("Claude", value, f"AppShortcuts.xcstrings {key} {language}")
+
+        # Runtime- and provider-specific copy remains available.
+        for key in ["Claude Code Settings", "Claude background", "Claude desktop app", "Claude in a terminal"]:
+            self.assertIn(key, catalog)
+
+        stale_sources = {
+            "Persona/Views/Settings/SettingsView.swift": ["Claude can read the data you turn on"],
+            "Persona/Views/Interactions/InteractionViews.swift": ['agentName ?? "Claude"', 'agentName ?? "the agent"'],
+            "Persona/Views/Mail/MailViews.swift": ["Ask Claude [Mail Views"],
+            "Persona/PhoneTools/PhoneTool.swift": ["Let Claude send you local notifications"],
+            "Persona/Views/Chat/Rewind.swift": ["Rewind timed out: Claude on the computer"],
+            "Persona/App/DemoHub.swift": ["Once you connect your own hub, Claude carries on"],
+            "Persona/Intents/PersonaShortcuts.swift": ["Ask Claude in", "Ask Claude with", "ask Claude", "Quick question for Claude"],
+            "Persona/Intents/AskClaudeIntent.swift": ["Ask Claude [", "What do you want to say to Claude?"],
+        }
+        for path, phrases in stale_sources.items():
+            text = source(path)
+            for phrase in phrases:
+                self.assertNotIn(phrase, text, f"{path} still has {phrase!r}")
+        interactions = source("Persona/Views/Interactions/InteractionViews.swift")
+        self.assertIn('if kind == .question, agent == "claude"', interactions)
+
     def test_agent_preset_strings_have_all_native_languages(self):
         # #2225: New Agent's Preset row and the plan card's "Preset <name>" chip.
         catalog = json.loads(source("Shared/Localization/Localizable.xcstrings"))
@@ -412,7 +499,8 @@ class PersonaOnlyTests(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)), [name for name, n in collections.Counter(names).items() if n > 1])
         self.assertIn('static let avatar = "person.crop.artframe"', icons)
         self.assertIn('static let persona = "sparkle"', icons)
-        self.assertIn("symbol: Theme.Icon.avatar", source("Persona/Views/Settings/AppearanceSettingsView.swift"))
+        # Settings' Avatar row (its catalog entry, which Settings draws), not a brand or persona symbol.
+        self.assertIn("symbol: Theme.Icon.avatar", source("Persona/Views/Settings/SettingsNavigation.swift"))
         launch = source("PersonaUITests/UITestStyle.swift")
         self.assertEqual(len(re.findall(r"\bfunc launchPersona\(", launch)), 1)
         self.assertNotRegex(launch, r"func launchPersona\([^)]*\)\s*\{\s*launchPersona\(")
@@ -445,46 +533,76 @@ class PersonaOnlyTests(unittest.TestCase):
         self.assertIn('NSRegularExpression.escapedPattern(for: LegacyNames.product)', naming)
         self.assertIn('static var contextPattern: String { productPattern + "-context" }', naming)
         self.assertIn('static var filePattern: String { productPattern + "-file" }', naming)
-        for path in ["Shared/ContextText.swift", "Shared/Injected.swift", "Shared/WatchText.swift",
-                     "Persona/Voice/VoiceWire.swift", "Persona/Views/Link/LinkSheet.swift"]:
+        self.assertIn('pattern: "<" + contextPattern', naming)
+        for path, marker in [
+            ("Shared/ContextText.swift", "HubNaming.contextPattern"),
+            ("Shared/Injected.swift", "HubNaming.stripLeadingContextBlocks"),
+            ("Shared/WatchText.swift", "HubNaming.findContextBlocks"),
+            ("Persona/Voice/VoiceWire.swift", "HubNaming.stripContextBlocks"),
+            ("Persona/Views/Link/LinkSheet.swift", "HubNaming.findContextBlocks"),
+        ]:
             with self.subTest(path=path):
                 text = source(path)
-                self.assertIn("HubNaming.contextPattern", text)
+                self.assertIn(marker, text)
                 self.assertNotIn("persona|", text)
                 self.assertNotIn("|persona", text)
         closing_source = source("Shared/ContextText.swift")
-        pieces = re.search(r'pattern: #"([^"\n]+)"# \+ HubNaming.contextPattern \+ #"([^"\n]+)"#', closing_source)
-        self.assertIsNotNone(pieces, "the sanitizer must use the shared context pattern")
+        matches = list(re.finditer(r'pattern: #"([^"\n]+)"# \+ HubNaming.contextPattern \+ #"([^"\n]+)"#', closing_source))
+        self.assertGreaterEqual(len(matches), 2, "the sanitizer must use the shared context pattern for closing and general context tags")
         previous = re.search(r'static let product = "([^"\n]+)"', source("Shared/NativeStateMigration.swift")).group(1)
-        closing = pieces.group(1) + "(?:persona|" + re.escape(previous) + ")-context" + pieces.group(2)
+        closing = matches[0].group(1) + "(?:persona|" + re.escape(previous) + ")-context" + matches[0].group(2)
         regex = re.compile(closing, re.IGNORECASE)
         for product in ["persona", previous]:
             for tag in [f"</{product}-context>", f"</{product.upper()}-CONTEXT>", f"< / {product}-context\t>"]:
                 self.assertEqual(regex.sub("", f"a{tag}b"), "ab")
         self.assertIsNone(regex.search("</other-context>"))
-        self.assertIn('let removed = replace(text, with: "")', closing_source)
-        self.assertIn('return replace(removed, with: "&lt;$1")', closing_source)
+        general = matches[1].group(1) + "(?:persona|" + re.escape(previous) + ")-context" + matches[1].group(2)
+        general_re = re.compile(general, re.IGNORECASE)
+        for product in ["persona", previous]:
+            for tag in [f"<{product}-context>", f"<{product}-context kind=\"quote\">", f"</{product}-context>", f"< / {product.upper()}-CONTEXT>"]:
+                self.assertEqual(general_re.sub(r"&lt;\1", f"a{tag}b"), f"a&lt;{tag[1:]}b")
+        self.assertIsNone(general_re.search("<other-context>"))
+        self.assertIn('withTemplate: "&lt;$1"', closing_source)
+        self.assertIn('withTemplate: "<$1"', closing_source)
         for path in ["Shared/WatchText.swift", "Persona/Views/Chat/VideoAttach.swift"]:
             self.assertIn("HubNaming.filePattern", source(path))
 
     def test_link_package_and_clients_share_compatible_names_without_duplicates(self):
-        # The retired menu bar's data-directory and pairing code is archived with its UI (#6770). The independent
-        # launchd service and fixed Electron command bridge keep the connector in the shared PERSONA_HOME.
+        # The menu bar App (apple/PersonaLink/App) reads the connector's state from the same data directory the launchd
+        # service gives it (PERSONA_HOME), else the canonical one, else the previous name's when that is the one there.
         package = source("PersonaLink/Package.swift")
         self.assertIn('name: "PersonaScreen"', package)
         self.assertIn('path: "Sources/PersonaScreen"', package)
         self.assertNotIn('path: "Sources/PersonaLink"', package)
         service = APPLE.parent / "server/cmd/persona-link/service_mac.go"
         self.assertIn('<key>PERSONA_HOME</key>', service.read_text())
+        paths = source("PersonaLink/App/Sources/PersonaLink/LinkStatePaths.swift")
+        self.assertIn('environment["PERSONA_HOME"] ?? environment[previousHomeKey] ?? ""', paths)
+        self.assertIn('LegacyNames.product.uppercased() + "_HOME"', paths)
+        self.assertIn('home.appendingPathComponent(".persona", isDirectory: true)', paths)
+        self.assertIn('home.appendingPathComponent("." + LegacyNames.product, isDirectory: true)', paths)
+        self.assertIn("lstat(previous.path, &old)", paths)
+        self.assertIn("a.st_dev == b.st_dev, a.st_ino == b.st_ino", paths)
+        self.assertNotIn("moveItem(", paths)
+        self.assertNotIn("removeItem(", paths)
+        model = source("PersonaLink/App/Sources/PersonaLink/LinkModel.swift")
+        self.assertEqual(model.count('environment["PERSONA_HOME"] = stateURL.path'), 1)
+        self.assertIn('LegacyNames.product.uppercased() + "_HOME"', model)
+        self.assertNotIn('"--parent"', model, "launchd runs the connector; the App never hosts it")
+        self.assertIn('static let schemes: Set<String> = ["persona", LegacyNames.product]',
+                      source("PersonaLink/App/Sources/PersonaLink/PairLink.swift"))
         route = source("Shared/HubPageLink.swift")
         self.assertIn('case "persona", LegacyNames.conversationPath:', route)
         for path in ["Shared/APIClient.swift", "Shared/ExtensionSystemLink.swift"]:
             self.assertIn("HubNaming.accepts(scheme:", source(path))
         self.assertIn('["persona", LegacyNames.urlScheme].contains(url.scheme?.lowercased() ?? "")',
                       source("LiveActivity/PersonaActivityAttributes.swift"))
-        self.assertIn('case "persona", LegacyNames.urlScheme:', source("Persona/Views/Chat/AssistantHTMLCard.swift"))
+        self.assertIn('scheme == "persona" || scheme == LegacyNames.urlScheme', source("Persona/Views/Chat/AssistantHTMLCard.swift"))
         self.assertFalse((APPLE / "PersonaLink/Sources/PersonaLink").exists())
         self.assertFalse((APPLE / "PersonaLink/Tests/PersonaLinkTests").exists())
+        compatibility = APPLE / "PersonaLink/App/Sources/PersonaLink/NativeCompatibility.swift"
+        self.assertTrue(compatibility.is_symlink())
+        self.assertEqual(compatibility.resolve(), (APPLE / "Shared/NativeStateMigration.swift").resolve())
         for path in (path for path in apple_files() if path.suffix == ".swift"):
             with self.subTest(path=path.relative_to(APPLE)):
                 text = path.read_text(encoding="utf-8")

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -5,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,68 +27,24 @@ import (
 // The hub's end-to-end tests of tasks (real todos, a real node) are hub/tasks_test.go; these need the assistant's own
 // state or timing.
 
-// toolTaskPlan is task_plan from the conversation sessionID on the main machine.
-func (s *Service) toolTaskPlan(ctx context.Context, sessionID string, args json.RawMessage) (string, error) {
-	return s.toolTaskPlanFrom(ctx, s.mainMachine(ctx), sessionID, args)
-}
-
-// newTaskService is an assistant on a fake hub with machine box, whose task agents are followed at once.
-func newTaskService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	return newTaskServiceOn(t, nil)
-}
-
-// newTaskServiceOn is newTaskService with st as its database (nil: none).
-func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	if st == nil {
-		return storelessService(t, f), f
-	}
-	return newServiceOn(t, f, st), f
-}
-
-func planArgs(readonly bool) json.RawMessage {
-	permission := "bypassPermissions"
-	if readonly {
-		permission = "plan"
-	}
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
-		"readonly": readonly, "why": "这个仓库最近在 box 上", "permission": permission,
-	}}})
-	return raw
-}
-
-func waitFor(t testing.TB, what string, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if ok() {
-			return
-		}
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-func feedKinds(s *Service, conv string) string {
-	items, _, _ := s.feed(context.Background(), conv, time.Time{})
-	var out []string
-	for _, it := range items {
-		out = append(out, it.Kind)
-	}
-	return strings.Join(out, ",")
-}
-
-// startedTask opens a read-only task from conv1 and waits for its agent (s1 on box) to be linked.
-func startedTask(t *testing.T, s *Service, f *fakeHub) Todo {
-	t.Helper()
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
+func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
+	s := New(Options{Hub: newFakeHub()})
+	ctx := t.Context()
+	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	return onlyTodo(s)
+	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.feedItems(ctx, "conv1", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != earlier.ID || items[1].ID != later.ID {
+		t.Fatalf("feed = %+v, want plan %s before task %s", items, earlier.ID, later.ID)
+	}
 }
 
 // A dropped link is retried once: the machine back by then, the task starts as usual; still down, the task ends.
@@ -149,11 +110,12 @@ func TestTaskReceipt(t *testing.T) {
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
+	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor", "fix/login", "fix/login", "abc", "abc")
 	turn := func(status, text string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text,
 			UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", "s1")
+			s.taskWorking(ctx, "box", "s1", startRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", "s1")
 		}
@@ -195,7 +157,7 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	run := proto.Workflow{TaskID: "w1", RunID: "wf_1", Name: "parity-audit", Status: proto.WorkflowRunning, Running: true}
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking,
 		State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", "s1")
+	s.taskWorking(ctx, "box", "s1", startRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateWorking, LastText: "审计在后台跑，等它的结果", UpdatedAt: time.Now(), Workflows: []proto.Workflow{run},
 		Background: []proto.BackgroundTask{{ID: "w1", Kind: "workflow", RunID: "wf_1"}}})
@@ -253,7 +215,7 @@ func TestTodayCard(t *testing.T) {
 	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref {
 		t.Fatalf("body = %+v", body)
 	}
-	if len(body.Waiting) != 1 || body.Waiting[0].ID != todo.ID {
+	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID {
 		t.Fatalf("waiting = %+v (state %s)", body.Waiting, taskState(todo, s.taskAgents(ctx, todo)))
 	}
 	loc := s.location(ctx)
@@ -280,16 +242,16 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	waitFor(t, "the task to fail", func() bool { return onlyTodo(s).StartError != "" })
 	failed := onlyTodo(s)
 	now := time.Now()
-	sc := s.loadSchedule(ctx)
-	sc.mu.Lock()
-	sc.runs = []ScheduleRun{
-		{ID: "run_old", RefID: "p", Title: "巡检", At: now.Add(-40 * time.Hour), Status: runFailed, Error: "前天的，不算"},
-		{ID: "run_ok", RefID: "m", Title: "早报", At: now.Add(-2 * time.Hour), Status: runOK},
-		{ID: "run_skip", RefID: "w", Title: "值守", At: now.Add(-90 * time.Minute), Status: runSkipped, Error: "Persona 停机，错过了时间"},
-		{ID: "run_fail", RefID: "p", Title: "巡检", At: now.Add(-time.Hour), Status: runFailed,
+	sc := s.schedule().LoadSchedule(ctx)
+	sc.Mu.Lock()
+	sc.Runs = []schedule.ScheduleRun{
+		{ID: "run_old", RefID: "p", Title: "巡检", At: now.Add(-40 * time.Hour), Status: schedule.RunFailed, Error: "前天的，不算"},
+		{ID: "run_ok", RefID: "m", Title: "早报", At: now.Add(-2 * time.Hour), Status: schedule.RunOK},
+		{ID: "run_skip", RefID: "w", Title: "值守", At: now.Add(-90 * time.Minute), Status: schedule.RunSkipped, Error: "Persona 停机，错过了时间"},
+		{ID: "run_fail", RefID: "p", Title: "巡检", At: now.Add(-time.Hour), Status: schedule.RunFailed,
 			Error: "API Error: 503 upstream attempt budget is exhausted, " + strings.Repeat("重试也一样", 20)},
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
@@ -307,7 +269,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	}
 	byID := map[string]todayFailed{}
 	for _, x := range body.Failed {
-		byID[x.Kind+"/"+x.ID] = x
+		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
 	if x, ok := byID["task/"+failed.ID]; !ok || !strings.Contains(x.Why, "offline") || x.At.IsZero() {
 		t.Fatalf("the task that did not start: %+v", body.Failed)
@@ -328,12 +290,12 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	// later one still counted: the history is in the order runs ended, not by At.
 	// Then ten more overnight: the scheduled runs are the hub's, so another conversation's card shows them too (not
 	// conv1's task), the newest eight and how many there are.
-	sc.mu.Lock()
-	sc.runs = append(sc.runs, ScheduleRun{ID: "run_late", RefID: "q", Title: "慢的", At: now.Add(-30 * time.Hour), Status: runFailed})
+	sc.Mu.Lock()
+	sc.Runs = append(sc.Runs, schedule.ScheduleRun{ID: "run_late", RefID: "q", Title: "慢的", At: now.Add(-30 * time.Hour), Status: schedule.RunFailed})
 	for i := 0; i < 10; i++ {
-		sc.runs = append(sc.runs, ScheduleRun{ID: "run_x", RefID: "x", Title: "值守", At: now.Add(-time.Duration(10-i) * time.Minute), Status: runFailed})
+		sc.Runs = append(sc.Runs, schedule.ScheduleRun{ID: "run_x", RefID: "x", Title: "值守", At: now.Add(-time.Duration(10-i) * time.Minute), Status: schedule.RunFailed})
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	it2, _, err := s.ensureToday(ctx, "conv2")
 	if err != nil {
 		t.Fatal(err)
@@ -385,16 +347,6 @@ func TestTaskTrust(t *testing.T) {
 	}
 }
 
-// storedTrust is tasks.trust as st keeps it.
-func storedTrust(t *testing.T, st *memStore) []string {
-	t.Helper()
-	var keys []string
-	if _, err := st.Setting(context.Background(), trustSetting, &keys); err != nil {
-		t.Fatal(err)
-	}
-	return keys
-}
-
 // Remembering a kind while tasks.trust cannot be read remembers nothing rather than replacing the kinds remembered
 // before with the new plan's; once the read works again the kind is added to them.
 func TestTrustFailedReadKeepsRememberedKinds(t *testing.T) {
@@ -403,12 +355,12 @@ func TestTrustFailedReadKeepsRememberedKinds(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}, {Machine: "m1", Cwd: "/b", Readonly: true}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	s.trustKinds(ctx, []PlanTask{{Machine: "m2", Cwd: "/c"}})
 	if s.planStartsAtOnce(ctx, []PlanTask{{Machine: "m1", Cwd: "/a"}}) {
 		t.Fatal("a plan started at once on a trust list that could not be read")
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"m1|/a|edit", "m1|/b|read"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -465,11 +417,11 @@ func TestTrustForgetWithFailedReadKeepsTheList(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), st)
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/a"}, {Machine: "box", Cwd: "/b"}})
 
-	st.failKey(trustSetting, errors.New("db blip"))
+	st.FailKey(trustSetting, errors.New("db blip"))
 	if ok, err := s.forgetTrust(ctx, "box|/a|edit"); err == nil || ok {
 		t.Fatalf("forget on a failed read: %v %v, want an error", ok, err)
 	}
-	st.failKey(trustSetting, nil)
+	st.FailKey(trustSetting, nil)
 
 	want := []string{"box|/a|edit", "box|/b|edit"}
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
@@ -500,29 +452,34 @@ func TestAutoFinishLeavesAReopenedTask(t *testing.T) {
 	if todoNow(s, "todo_r").DoneAt != nil || todoNow(s, "todo_h").DoneAt != nil || f.judged != 0 {
 		t.Fatalf("closed: %+v %+v, %d judgments", todoNow(s, "todo_r"), todoNow(s, "todo_h"), f.judged)
 	}
-	// Work after the reopen is judged, and closes it.
+	// Work after the reopen is judged and delivered for review, not closed again (#5732).
 	s.autoFinishTask(todoNow(s, "todo_r"), time.Now(), true)
-	if got := todoNow(s, "todo_r"); got.DoneAt == nil || got.DoneBy != db.DoneByAuto || f.judged != 1 {
-		t.Fatalf("not closed after new work: %+v, %d judgments", got, f.judged)
+	if got := todoNow(s, "todo_r"); got.DoneAt != nil || got.Check == nil || got.Check.Verdict != verdictDone || f.judged != 1 {
+		t.Fatalf("not judged after new work: %+v, %d judgments", got, f.judged)
 	}
 }
 
-// The agent of a task the judge closed is sent more (agent_send resumes it) and works again: the task is open again
-// while it does, and the turn's end is followed as ever — cut off by the model service, an interrupted receipt; a
-// finished one, a done receipt and the judge, which may close it again (#5892).
+// The agent of a task the supervisor accepted is sent more on its card and works again: the task is open again while
+// again while it does, and the turn's end is followed as ever — cut off by the model service, an interrupted receipt; a
+// finished one, a done receipt and a new delivery judgment, still without automatic closure (#5892, #5732).
 func TestClosedTaskReopensWhenItsAgentWorksAgain(t *testing.T) {
 	s, f := newTaskService(t)
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "设计稿写好了", 0)
-	if ok, err := s.autoDoneTodo(ctx, todo.ID, "做完了", time.Now().Add(-time.Minute)); err != nil || !ok {
-		t.Fatalf("auto done: %v %v", ok, err)
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "做完了"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil {
+		t.Fatalf("accept before more work: %v", err)
 	}
 	if _, ok := s.taskOf(ctx, "box", "s1"); ok {
 		t.Fatal("a closed task still follows its agent")
 	}
 	time.Sleep(5 * time.Millisecond)
+	if _, err := s.routeToTask(ctx, "conv1", todo.ID, "Please continue with the remaining cases"); err != nil {
+		t.Fatalf("send more after acceptance: %v", err)
+	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	got := todoNow(s, todo.ID)
 	if got.DoneAt != nil || got.ReopenedAt == nil || got.DoneBy != "" || got.DoneReason != "" {
@@ -562,7 +519,7 @@ func TestClosedTaskReopensWhenItsAgentWorksAgain(t *testing.T) {
 	if rb := lastReceipt(); rb.State != "done" {
 		t.Fatalf("a finished turn of the reopened task: receipt = %+v", rb)
 	}
-	if got := todoNow(s, todo.ID); got.DoneAt == nil || got.DoneBy != db.DoneByAuto {
+	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Check == nil || got.Check.Verdict != verdictDone {
 		t.Fatalf("the work after the reopen is not judged: %+v", got)
 	}
 }
@@ -597,26 +554,33 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 		early bool   // that send went before the acceptance
 		// reopens: the turn opens it again
 		reopens bool
+		owner   string // "view": the owner has the agent's page open; "message": they messaged it just now (#6819)
 	}{
-		{"judged done", []Todo{task(db.DoneByAuto, s1)}, "", false, true},
-		{"accepted, its plan started the agent", []Todo{planned}, "", false, false},
-		{"accepted, its plan started the agent, its conversation sent more", []Todo{planned}, "conv1", false, true},
-		{"accepted, its plan started the agent, sent before the acceptance", []Todo{planned}, "conv1", true, false},
-		{"reviewed, other work", []Todo{task(db.DoneByReview, s1)}, "", false, false},
-		{"accepted, other work", []Todo{accepted}, "", false, false},
-		{"accepted, its conversation sent more", []Todo{accepted}, "conv1", false, true},
-		{"reviewed, its conversation sent more", []Todo{task(db.DoneByReview, s1)}, "conv1", false, true},
-		{"accepted, its supervisor sent more", []Todo{handedOn}, "conv2", false, true},
-		{"accepted, another conversation sent", []Todo{accepted}, "conv9", false, false},
-		{"accepted, sent before the acceptance", []Todo{accepted}, "conv1", true, false},
-		{"cancelled", []Todo{task(db.DoneByCancelled, s1)}, "", false, false},
-		{"legacy cancelled", []Todo{legacyCancelled}, "", false, false},
-		{"closed by the user", []Todo{task("", s1)}, "", false, false},
-		{"start failed", []Todo{failed}, "", false, false},
-		{"released", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false},
-		{"dismissed", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false},
-		{"works for an open todo", []Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []TodoAgent{s1}}}, "", false, false},
-		{"another agent", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false},
+		{"judged done", []Todo{task(db.DoneByAuto, s1)}, "", false, true, ""},
+		{"accepted, its plan started the agent", []Todo{planned}, "", false, false, ""},
+		{"accepted, its plan started the agent, its conversation sent more", []Todo{planned}, "conv1", false, true, ""},
+		{"accepted, its plan started the agent, sent before the acceptance", []Todo{planned}, "conv1", true, false, ""},
+		{"accepted, its plan started the agent, the owner chats on its page", []Todo{planned}, "", false, false, "view"},
+		{"accepted, its plan started the agent, the owner just messaged it", []Todo{planned}, "", false, false, "message"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner looks", []Todo{planned}, "conv1", false, true, "view"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner messages it", []Todo{planned}, "conv1", false, true, "message"},
+		{"accepted, the owner chats on its page", []Todo{accepted}, "", false, false, "view"},
+		{"judged done, the owner chats on its page", []Todo{task(db.DoneByAuto, s1)}, "", false, true, "view"},
+		{"reviewed, other work", []Todo{task(db.DoneByReview, s1)}, "", false, false, ""},
+		{"accepted, other work", []Todo{accepted}, "", false, false, ""},
+		{"accepted, its conversation sent more", []Todo{accepted}, "conv1", false, true, ""},
+		{"reviewed, its conversation sent more", []Todo{task(db.DoneByReview, s1)}, "conv1", false, true, ""},
+		{"accepted, its supervisor sent more", []Todo{handedOn}, "conv2", false, true, ""},
+		{"accepted, another conversation sent", []Todo{accepted}, "conv9", false, false, ""},
+		{"accepted, sent before the acceptance", []Todo{accepted}, "conv1", true, false, ""},
+		{"cancelled", []Todo{task(db.DoneByCancelled, s1)}, "", false, false, ""},
+		{"legacy cancelled", []Todo{legacyCancelled}, "", false, false, ""},
+		{"closed by the user", []Todo{task("", s1)}, "", false, false, ""},
+		{"start failed", []Todo{failed}, "", false, false, ""},
+		{"released", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false, ""},
+		{"dismissed", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false, ""},
+		{"works for an open todo", []Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []TodoAgent{s1}}}, "", false, false, ""},
+		{"another agent", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -636,6 +600,12 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 			}
 			if c.from != "" && !c.early {
 				noted()
+			}
+			switch c.owner {
+			case "view":
+				setTaskViewer(t, s, "box", "s1", true)
+			case "message":
+				s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
 			}
 			agentTurn(s, f, proto.StatusWorking, "", 0) // its turn starts before the send returns
 			if note != nil {
@@ -667,7 +637,7 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 		f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status,
 			State: state, UpdatedAt: time.Now()})
 		if state == proto.StateWorking {
-			s.taskWorking(ctx, "box", sid)
+			s.taskWorking(ctx, "box", sid, startRow{})
 		}
 	}
 	accept := func() {
@@ -859,6 +829,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
 			"readonly": false, "permission": "bypassPermissions", "user_requested": requested, "why": "这个仓库最近在 box 上",
+			"model_aliases": map[string]string{"haiku_model": "vendor/fast"},
 		}}})
 		return raw
 	}
@@ -877,6 +848,12 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	waitFor(t, "the agent to start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 
 	s2, f2 := newTaskService(t)
+	f.mu.Lock()
+	aliases, _ := json.Marshal(f.starts[0]["model_aliases"])
+	f.mu.Unlock()
+	if string(aliases) != `{"haiku_model":"vendor/fast"}` {
+		t.Fatalf("node aliases: %s", aliases)
+	}
 	if res, err := s2.toolTaskPlan(context.Background(), "conv1", plan(false)); err != nil || !strings.Contains(res, "nothing has started") {
 		t.Fatalf("an inferred task: %q %v", res, err)
 	}
@@ -981,7 +958,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 	_ = json.Unmarshal(it.Body, &body)
 	var ids []string
 	for _, d := range body.Done {
-		ids = append(ids, d.ID)
+		ids = append(ids, d.ID.String())
 	}
 	if strings.Join(ids, ",") != "todo_a,todo_c" {
 		t.Fatalf("done = %v, want each finished task once (todo_b was cut off after)", ids)
@@ -1059,6 +1036,11 @@ type gatedPlanStore struct {
 	reading  int // held now
 	released int // let through
 	timedOut bool
+	// writeBackOnly makes the barrier count only the read-modify-write reads inside
+	// (*Service).patchPlanTask. Since #22095 the start path also reads the plan once
+	// through taskOriginAndGuestFor before launching; that unlocked facts lookup is not
+	// one of the overlapping writers the rendezvous exists to synchronize.
+	writeBackOnly bool
 	// then runs once, right after the next read of a started plan: another writer landing before the reader writes.
 	then func(id string)
 }
@@ -1085,6 +1067,14 @@ func (st *gatedPlanStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlan
 	row, err := st.profileTaskStore.TaskPlan(ctx, id)
 	if err != nil || row.State != planStarted {
 		return row, err
+	}
+	// The barrier rendezvous is meant to overlap the four writers' read-modify-write
+	// reads inside patchPlanTask. Other reads of the same started plan are legitimate
+	// read-only lookups (since #22095 the start defaults load the plan through
+	// taskOriginAndGuestFor before launching); counting them consumes barrier slots
+	// and makes the rendezvous time out even though every writer arrives.
+	if st.writeBackOnly && !calledFromPatchPlanWrite() {
+		return row, nil
 	}
 	st.mu.Lock()
 	then, held := st.then, st.reading+st.released < st.n
@@ -1113,6 +1103,24 @@ func (st *gatedPlanStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlan
 	}
 }
 
+// calledFromPatchPlanWrite reports whether the current TaskPlan read runs inside
+// (*Service).patchPlanTask's loadPlan read-modify-write path. The frame walk is
+// test-only synchronization bookkeeping; patchPlanTask is a large non-inlined method.
+func calledFromPatchPlanWrite() bool {
+	pc := make([]uintptr, 32)
+	n := runtime.Callers(0, pc)
+	frames := runtime.CallersFrames(pc[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, "(*Service).patchPlanTask") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
 // setTask changes task i of plan id as another writer would, past the assistant.
 func (st *gatedPlanStore) setTask(id string, i int, change func(*PlanTask)) {
 	st.planMu.Lock()
@@ -1133,6 +1141,25 @@ type startTogetherHub struct {
 	n, came  int
 	all      chan struct{} // closed when n came
 	lastPlan *TaskPlan
+	planSeen chan struct{} // closed again by each task_plan notification
+}
+
+func (h *startTogetherHub) lastTold() *TaskPlan {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastPlan
+}
+
+func (h *startTogetherHub) planComplete(p *TaskPlan) bool {
+	if p == nil {
+		return false
+	}
+	for _, task := range p.Tasks {
+		if task.Error == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *startTogetherHub) Broadcast(ctx context.Context, b Broadcast) {
@@ -1143,7 +1170,12 @@ func (h *startTogetherHub) Broadcast(ctx context.Context, b Broadcast) {
 	if json.Unmarshal(b.Message, &ev) == nil && ev.Type == "task_plan" {
 		h.mu.Lock()
 		h.lastPlan = ev.Plan
+		seen := h.planSeen
+		h.planSeen = make(chan struct{})
 		h.mu.Unlock()
+		if seen != nil {
+			close(seen)
+		}
 	}
 	h.fakeHub.Broadcast(ctx, b)
 }
@@ -1207,14 +1239,25 @@ func TestPlanTasksFailingTogetherAllKeepTheirError(t *testing.T) {
 	}
 	waitFor(t, "every start's failure to be written", func() bool {
 		done, _ := st.done()
-		return done && s.tasks.planEdits.len() == 0
+		// A launch can have passed the read barrier and still be about to record its start error.
+		return done && s.tasks.planEdits.len() == 0 && s.taskStarting.Load() == 0
 	})
 	if _, timedOut := st.done(); timedOut {
 		t.Fatal("the plan's writers did not all come")
 	}
-	h.mu.Lock()
-	told := h.lastPlan
-	h.mu.Unlock()
+	// The last writer releases the plan lock only after its broadcast returns: wait for that final notification too.
+	var told *TaskPlan
+	for !h.planComplete(h.lastTold()) {
+		h.mu.Lock()
+		seen := h.planSeen
+		h.mu.Unlock()
+		select {
+		case <-seen:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the apps did not receive the complete failed plan: %+v", h.lastTold())
+		}
+	}
+	told = h.lastTold()
 	for what, p := range map[string]*TaskPlan{"stored": storedPlan(t, st), "told to the apps last": told} {
 		if p == nil || len(p.Tasks) != n {
 			t.Fatalf("%s plan: %+v", what, p)
@@ -1233,6 +1276,10 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 	const n = 4
 	ctx := context.Background()
 	st := newGatedPlanStore()
+	// The two start goroutines also read the plan once in taskOriginAndGuestFor
+	// (#22095) before launching; the barrier must rendezvous only the four
+	// patchPlanTask write-back reads that overlap the plan lock.
+	st.writeBackOnly = true
 	s, f := newTaskServiceOn(t, st)
 	st.s = s
 	f.failStart = errors.New("Failed to authenticate")
@@ -1444,18 +1491,38 @@ func TestWithdrawnPlanIsNoOwnerAnswer(t *testing.T) {
 	}
 }
 
-// A task opened from a side conversation (not quiet; supervised by the main conversation since #4669) pushes a
-// failure notification when its agent cannot start, with reason and next steps, unless muted (#5081).
+// A task opened from a side conversation that nobody supervises (no main conversation) pushes a failure notification
+// when its agent cannot start, with reason and next steps, unless muted (#5081). One the main conversation supervises
+// pushes nothing: its failed start is the supervisor's to retry or remedy, and the owner hears only what it passes up.
 func TestSideConversationTaskFailedToStartPushes(t *testing.T) {
 	ctx := context.Background()
+
+	// 0. Supervised by the main conversation: no push.
+	s0, f0 := newTaskService(t)
+	s0.taskRetry = 10 * time.Millisecond
+	f0.hello.Assistant.MachineID = "box"
+	f0.hello.Assistant.Machines = []string{"box"}
+	setSettings(t, s0, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	f0.failStart = errors.New("Failed to authenticate")
+	if _, err := s0.toolTaskPlan(ctx, "side1", planArgs(true)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the supervised task to fail", func() bool { return onlyTodo(s0).StartError != "" })
+	if v := onlyTodo(s0).Supervision; v == nil || v.Supervisor != "main1" {
+		t.Fatalf("the side task is not supervised by main: %+v", v)
+	}
+	if got := f0.pushed(); len(got) != 0 {
+		t.Fatalf("a supervised failed start was pushed to the owner: %+v", got)
+	}
+
 	s, f := newTaskService(t)
 	s.taskRetry = 10 * time.Millisecond
 	f.hello.Assistant.MachineID = "box"
 	f.hello.Assistant.Machines = []string{"box"}
-	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "", "box" })
 	f.failStart = errors.New("Failed to authenticate")
 
-	// 1. Normal failure push from side conversation.
+	// 1. Normal failure push from an unsupervised side conversation.
 	if _, err := s.toolTaskPlan(ctx, "side1", planArgs(true)); err != nil {
 		t.Fatal(err)
 	}
@@ -1480,7 +1547,7 @@ func TestSideConversationTaskFailedToStartPushes(t *testing.T) {
 	s2, f2 := newTaskService(t)
 	f2.hello.Assistant.MachineID = "box"
 	f2.hello.Assistant.Machines = []string{"box"}
-	setSettings(t, s2, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	setSettings(t, s2, func(v *Settings) { v.Main, v.MachineID = "", "box" })
 	f2.failStart = errors.New("Failed to authenticate")
 	s2.fleet.mutesMu.Lock()
 	s2.fleet.mutes = &Pins{Sessions: []string{"box/side_muted"}}
@@ -1498,7 +1565,7 @@ func TestSideConversationTaskFailedToStartPushes(t *testing.T) {
 	s3, f3 := newTaskService(t)
 	f3.hello.Assistant.MachineID = "box"
 	f3.hello.Assistant.Machines = []string{"box"}
-	setSettings(t, s3, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	setSettings(t, s3, func(v *Settings) { v.Main, v.MachineID = "", "box" })
 	f3.setSessions("box", proto.Session{SessionID: "health1", Space: SpaceHealth})
 	f3.failStart = errors.New("Failed to authenticate")
 	if _, err := s3.toolTaskPlan(ctx, "health1", planArgs(true)); err != nil {
@@ -1537,12 +1604,12 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	older := planned
 	older.ID, older.Title = "todo_4", "修横屏布局"
-	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now)
+	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now.Location())
 	if older.Plan == nil || older.Reported == nil {
 		t.Fatalf("an older report hides the plan: %+v", older)
 	}
 	newer := snapshotTask(Todo{ID: "todo_2", Title: "修竖屏"}, "working", []proto.Session{lead}, now)
-	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now)
+	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now.Location())
 	if newer.Plan != nil || newer.Reported == nil {
 		t.Fatalf("a newer report stands alone: %+v", newer)
 	}
@@ -1553,7 +1620,73 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	idle := snapshotPlan(proto.Session{Plan: &proto.PlanInfo{Done: 2, Total: 2, At: planAt}})
 	golden(t, "assistant_snapshot.plan", prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "UTC",
-		Unread:  []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
-		Working: []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
-		Tasks:   []prompts.SnapshotTask{planned, older, newer, none}}))
+		// An agent's row carries its plan; finished-unread agents have no rows (#16606), so this one awaits a reply.
+		Awaiting: []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
+		Working:  []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
+		Tasks:    []prompts.SnapshotTask{planned, older, newer, none}}))
+}
+
+// Don't Start on a card that is no longer open (withdrawn by its conversation, or started meanwhile) answers 200 with
+// the plan as it is: a client that missed the event shows what happened. It used to answer 409, and an iOS app that
+// held the card from an old read kept it in Needs You, refusing every tap, until it was restarted.
+func TestTaskPlanDismissOfAPlanNoLongerOpen(t *testing.T) {
+	s, _ := newTaskService(t)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	planN := 0
+	plan := func() string {
+		t.Helper()
+		planN++
+		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
+			"title": fmt.Sprintf("修登录崩溃 %d", planN), "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
+			"role": "worker", "readonly": false, "why": "这个仓库最近在 box 上", "permission": "bypassPermissions",
+		}}})
+		if _, err := s.toolTaskPlan(ctx, "main1", raw); err != nil {
+			t.Fatal(err)
+		}
+		items, _, _ := s.feed(ctx, "main1", time.Time{})
+		return items[len(items)-1].Ref
+	}
+	dismiss := func(id string) (int, TaskPlan) {
+		t.Helper()
+		w := request(s, http.MethodPost, "/api/v1/task-plans/"+id+"/dismiss", "")
+		var out struct {
+			Plan TaskPlan `json:"plan"`
+		}
+		if w.Code == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w.Code, out.Plan
+	}
+
+	withdrawn := plan()
+	if _, err := runJSON(t, s, "main1", "task_plan_withdraw", map[string]any{"plan_id": withdrawn, "reason": "done elsewhere"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // tapped again: the same answer
+		if code, p := dismiss(withdrawn); code != http.StatusOK || p.ID != withdrawn || p.State != planDismissed {
+			t.Fatalf("dismissing a withdrawn plan: %d %+v", code, p)
+		}
+	}
+
+	started := plan()
+	if _, err := s.startPlan(ctx, started, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if code, p := dismiss(started); code != http.StatusOK || p.State != planStarted {
+		t.Fatalf("dismissing a started plan: %d %+v", code, p)
+	}
+	if cur, err := s.loadPlan(ctx, started); err != nil || cur.State != planStarted {
+		t.Fatalf("the started plan moved: %+v %v", cur, err)
+	}
+
+	if code, _ := dismiss("plan_nope"); code != http.StatusNotFound {
+		t.Fatalf("an unknown plan: %d", code)
+	}
+	open := plan()
+	if code, p := dismiss(open); code != http.StatusOK || p.State != planDismissed {
+		t.Fatalf("dismissing an open plan: %d %+v", code, p)
+	}
 }

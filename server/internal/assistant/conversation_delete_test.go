@@ -1,12 +1,16 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,18 +114,18 @@ func TestDeletePersonaFormerMainAndStoredReferences(t *testing.T) {
 
 func TestDeletePersonaStorageFailure(t *testing.T) {
 	f := healthHub()
-	st := &memStore{vals: map[string][]byte{}}
+	st := &memStore{}
 	s := newServiceOn(t, f, st)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
-	st.failPut = errors.New("synthetic storage unavailable")
+	st.FailPuts(errors.New("synthetic storage unavailable"))
 	if err := s.deleteConversation(context.Background(), "server", "work-0000-0000"); err == nil {
 		t.Fatal("failed storage acknowledged")
 	}
-	st.failPut = nil
+	st.FailPuts(nil)
 	if err := s.conversationAvailable(context.Background(), "server", "work-0000-0000"); err != nil {
 		t.Fatalf("failed delete changed memory: %v", err)
 	}
-	st.failKey(deletedConversationsKey, errors.New("synthetic read failure"))
+	st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
 	s2 := newServiceOn(t, f, st)
 	if err := s2.deleteConversation(context.Background(), "server", "work-0000-0000"); err == nil {
 		t.Fatal("unread ledger overwritten")
@@ -144,7 +148,7 @@ func TestListedSessionUnreadDeletionLedger(t *testing.T) {
 	ft.s.deletedConversations.loaded = false
 	ft.s.deletedConversations.rows = nil
 	ft.s.deletedConversations.mu.Unlock()
-	ft.st.failKey(deletedConversationsKey, errors.New("synthetic read failure"))
+	ft.st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
 	// The privacy-preserving filter leaves no assistant row; listedSession must not index it (#10305).
 	if got, ok := ft.s.listedSession("mac", row.SessionID); ok || got.SessionID != "" {
 		t.Fatalf("unread deletion ledger exposed a listed assistant row: %+v, %v", got, ok)
@@ -238,6 +242,17 @@ func TestDeletePersonaWaitingAndAuthorization(t *testing.T) {
 	}
 }
 
+func TestDeletePersonaRefusesInternalRelay(t *testing.T) {
+	f := healthHub()
+	s := newTestService(t, f)
+	if _, ok := s.keepRelayLater("work-0000-0000", relayMsg{FromTitle: "Card ledger", Text: "internal", Internal: true, At: time.Now()}); !ok {
+		t.Fatal("could not keep the internal relay")
+	}
+	if err := s.deleteConversation(context.Background(), "server", "work-0000-0000"); convCode(err) != "conversation_busy" {
+		t.Fatalf("chat with an internal relay deleted: %v", err)
+	}
+}
+
 func TestDeletePersonaDiscardsReadAlreadyInFlight(t *testing.T) {
 	f := healthHub()
 	s := newTestService(t, f)
@@ -281,8 +296,18 @@ func TestDeletePersonaPostgresRoundTrip(t *testing.T) {
 	f := healthHub()
 	s := newServiceOn(t, f, database)
 	ctx := context.Background()
+	const preview = "/api/v1/assistant/conversations/work-0000-0000/delete-preview?machine_id=server"
+	if w := serve(s, "GET", preview, ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"dashboard_count":0}` {
+		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
+	}
+	if w := serveAs(s, roleAnswer, "GET", preview, ""); w.Code != 403 {
+		t.Fatalf("restricted preview: %d %s", w.Code, w.Body.String())
+	}
 	if err := s.deleteConversation(ctx, "server", "work-0000-0000"); err != nil {
 		t.Fatal(err)
+	}
+	if w := serve(s, "GET", strings.Replace(preview, "machine_id=server", "machine_id=other", 1), ""); w.Code != 200 {
+		t.Fatalf("another machine with the same session ID: %d %s", w.Code, w.Body.String())
 	}
 	s2 := newServiceOn(t, f, database)
 	if err := s2.conversationAvailable(ctx, "server", "work-0000-0000"); convCode(err) != "conversation_deleted" {
@@ -312,4 +337,168 @@ func TestDeletePersonaRefusesAnotherChatsUnfinishedSupervisor(t *testing.T) {
 	if err := s.conversationAvailable(ctx, "server", "work-0000-0000"); err != nil {
 		t.Fatalf("refusal hid supervisor: %v", err)
 	}
+}
+
+func TestDeletionRowsDurableCachesWithinTTLAndRefreshesAfter(t *testing.T) {
+	ctx := context.Background()
+	st := newDurableDeletionCountingStore()
+	f := healthHub()
+	f.sessions["server"] = append(f.sessions["server"],
+		proto.Session{MachineID: "server", SessionID: "cross-proc-0000", Assistant: true, Status: proto.StatusIdle, Title: "Cross process chat"},
+		proto.Session{MachineID: "server", SessionID: "hidden-seg-0000", Assistant: true, Status: proto.StatusIdle, Title: "Hidden segment"},
+	)
+	s := newServiceOn(t, f, st)
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	s.deletedConversations.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	base := []proto.Session{
+		{MachineID: "server", SessionID: "work-0000-0000", Assistant: true, Status: proto.StatusIdle, Title: "Work"},
+		{MachineID: "server", SessionID: "cross-proc-0000", Assistant: true, Status: proto.StatusIdle, Title: "Cross"},
+		{MachineID: "server", SessionID: "hidden-seg-0000", Assistant: true, Status: proto.StatusIdle, Title: "Hidden"},
+		{MachineID: "server", SessionID: "other-agent-0000", Status: proto.StatusIdle, Title: "Agent"},
+	}
+
+	// Warm the cache and issue 100 high-frequency deletionRows calls inside the TTL window.
+	st.settingReads.Store(0)
+	const calls = 100
+	for i := range calls {
+		if i == 50 {
+			advance(deletedConversationsTTL - time.Millisecond)
+		}
+		list := append([]proto.Session(nil), base...)
+		got := s.deletionRows(ctx, "server", list, true)
+		if len(got) != len(base) {
+			t.Fatalf("call %d: got %d rows, want %d", i, len(got), len(base))
+		}
+	}
+	if reads := st.settingReads.Load(); reads != 1 {
+		t.Fatalf("durable deletionRows performed %d DB reads over %d calls within TTL, want 1 (>95%% reduction)", reads, calls)
+	}
+
+	// Same-process deletion writes through immediately and refreshes the cache TTL.
+	if err := s.deleteConversation(ctx, "server", "work-0000-0000"); err != nil {
+		t.Fatal(err)
+	}
+	readsAfterDelete := st.settingReads.Load()
+	advance(time.Second) // would have expired the initial load, but not the write-through refresh
+	got := s.deletionRows(ctx, "server", append([]proto.Session(nil), base...), true)
+	if st.settingReads.Load() != readsAfterDelete {
+		t.Fatalf("deletionRows after write-through refresh performed extra DB read: got %d, want %d", st.settingReads.Load(), readsAfterDelete)
+	}
+	if !got[0].IsDeleted() || got[0].SessionID != "work-0000-0000" {
+		t.Fatalf("write-through tombstone missing from cached deletionRows: %+v", got[0])
+	}
+
+	// Cross-process write directly to durable store: authoritative single check sees it immediately;
+	// cached deletionRows stays cached until TTL elapses, then reloads and sees both tombstone and hidden segment.
+	crossRaw, _ := json.Marshal(deletedConversation{Machine: "server", ID: "cross-proc-0000", At: now})
+	if err := st.PutConversationDeletion(ctx, "server", "cross-proc-0000", crossRaw); err != nil {
+		t.Fatal(err)
+	}
+	hiddenRaw, _ := json.Marshal(deletedConversation{Hidden: true, Machine: "server", ID: "hidden-seg-0000", At: now})
+	if err := st.PutConversationDeletion(ctx, "server", "hidden-seg-0000", hiddenRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.conversationAvailable(ctx, "server", "cross-proc-0000"); convCode(err) != "conversation_deleted" {
+		t.Fatalf("single-row authoritative check missed cross-process tombstone: %v", err)
+	}
+	withinTTL := s.deletionRows(ctx, "server", append([]proto.Session(nil), base...), true)
+	if st.settingReads.Load() != readsAfterDelete {
+		t.Fatalf("deletionRows reloaded before TTL expired: %d != %d", st.settingReads.Load(), readsAfterDelete)
+	}
+	if withinTTL[1].IsDeleted() {
+		t.Fatalf("expected cached view before TTL expiry, got %+v", withinTTL[1])
+	}
+
+	advance(deletedConversationsTTL)
+	afterTTL := s.deletionRows(ctx, "server", append([]proto.Session(nil), base...), true)
+	if gotReads := st.settingReads.Load(); gotReads != readsAfterDelete+1 {
+		t.Fatalf("deletionRows after TTL expiry read %d times, want %d", gotReads, readsAfterDelete+1)
+	}
+	if len(afterTTL) != 3 {
+		t.Fatalf("expected hidden segment filtered out (3 rows), got %d: %+v", len(afterTTL), afterTTL)
+	}
+	if !afterTTL[0].IsDeleted() || afterTTL[0].SessionID != "work-0000-0000" ||
+		!afterTTL[1].IsDeleted() || afterTTL[1].SessionID != "cross-proc-0000" ||
+		afterTTL[2].IsDeleted() || afterTTL[2].SessionID != "other-agent-0000" {
+		t.Fatalf("unexpected rows after TTL refresh: %+v", afterTTL)
+	}
+
+	// Missing tombstone on complete=true is appended even when omitted from node inventory.
+	missingOnly := s.deletionRows(ctx, "server", nil, true)
+	if len(missingOnly) != 2 || missingOnly[0].SessionID != "cross-proc-0000" || missingOnly[1].SessionID != "work-0000-0000" {
+		t.Fatalf("complete=true missing tombstones: %+v", missingOnly)
+	}
+	if st.settingReads.Load() != readsAfterDelete+1 {
+		t.Fatalf("cached read after refresh hit DB unexpectedly: %d", st.settingReads.Load())
+	}
+}
+
+func BenchmarkDeletionRowsDurable(b *testing.B) {
+	ctx := context.Background()
+	st := newDurableDeletionCountingStore()
+	ledger := map[string]deletedConversation{}
+	at := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	for i := range 20 {
+		m := "box"
+		if i >= 10 {
+			m = "other"
+		}
+		sid := fmt.Sprintf("deleted-%03d", i)
+		ledger[runtimeListID(m, sid)] = deletedConversation{
+			Hidden:  i == 0,
+			Machine: m,
+			ID:      sid,
+			At:      at,
+		}
+	}
+	if err := st.PutSetting(ctx, deletedConversationsKey, ledger); err != nil {
+		b.Fatal(err)
+	}
+	f := newFakeHub()
+	f.devices = []Device{{ID: "box", Home: "/home/u"}}
+	d := newFleetDevs()
+	d.add("box", "Computer")
+	s := New(Options{Hub: f, Devices: d, Store: func() Store { return st }})
+
+	base := make([]proto.Session, 200)
+	for i := range base {
+		sid := fmt.Sprintf("session-%04d", i)
+		if i < 3 {
+			sid = fmt.Sprintf("deleted-%03d", i)
+		}
+		base[i] = proto.Session{
+			MachineID: "box",
+			SessionID: sid,
+			Assistant: i < 10,
+			Status:    proto.StatusIdle,
+			Title:     "Example session",
+		}
+	}
+	work := make([]proto.Session, 0, len(base)+16)
+	work = s.deletionRows(ctx, "box", append(work[:0], base...), true)
+
+	st.settingReads.Store(0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var ops int64
+	for b.Loop() {
+		ops++
+		work = s.deletionRows(ctx, "box", append(work[:0], base...), true)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(st.settingReads.Load())/float64(ops), "db-reads/op")
 }

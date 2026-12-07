@@ -25,6 +25,7 @@ import persona.core.hub.HttpHubSent
 import persona.core.hub.HttpMachineManagement
 import persona.core.hub.HttpAgentTriage
 import persona.core.hub.HttpKnowledgeSelection
+import persona.core.hub.HttpExecutionConfig
 import persona.core.hub.HttpModelConfiguration
 import persona.core.hub.HttpExtensionManagement
 import persona.core.hub.HttpProviderSetup
@@ -34,11 +35,14 @@ import persona.core.hub.OkHttpHubConnection
 import persona.core.hub.extensionStreamBindings
 import android.app.Application
 import persona.android.PersonaApp
+import persona.platform.notify.ExtensionChannelConnection
+import persona.platform.notify.ExtensionChannelSyncSource
 import persona.platform.notify.ExtensionNotificationEnvironment
 import persona.platform.notify.forExtensionNotification
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterIsInstance
@@ -49,8 +53,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.transform
+import persona.core.domain.secrets.hasEnabledSecretProvider
 import kotlinx.serialization.json.JsonObject
 import javax.inject.Singleton
 
@@ -120,6 +126,9 @@ object MachineManagementModule {
         override suspend fun <T> withPinnedConnection(block: suspend KnowledgeSelection.() -> T): T =
             HttpKnowledgeSelection(runtime.connection()).block()
         override suspend fun candidates(source: String) = api().candidates(source)
+        // The interface gives sources() a null default for older fakes, but the production Hilt binding must
+        // forward it: without this override the shipped app silently keeps the legacy capability guess (K2b #16266).
+        override suspend fun sources() = api().sources()
         override suspend fun documents() = api().documents()
         override suspend fun document(id: String) = api().document(id)
     }
@@ -130,6 +139,23 @@ object MachineManagementModule {
         override suspend fun purpose(id: String) = api().purpose(id)
         override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft) = api().save(purpose, draft)
         override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?) = api().providerModels(provider, refresh, machine)
+        override suspend fun profiles() = api().profiles()
+        override suspend fun applyProfile(id: String) = api().applyProfile(id)
+        override suspend fun rollbackProfile() = api().rollbackProfile()
+        override suspend fun saveProfile(id: String, input: ModelProfileSaveInput) = api().saveProfile(id, input)
+        override suspend fun deactivateProfile() = api().deactivateProfile()
+        override suspend fun deleteProfile(id: String, revision: Long?) = api().deleteProfile(id, revision)
+        override suspend fun clearProfiles(revision: Long?) = api().clearProfiles(revision)
+    }
+
+    @Provides @Singleton fun execution(runtime: ConnectionRuntime): ExecutionConfig = object : ExecutionConfig {
+        private fun api() = HttpExecutionConfig(runtime.connection())
+        override suspend fun catalog(machine: String?) = api().catalog(machine)
+        override suspend fun validate(spec: ExecutionSpec, machine: String?) = api().validate(spec, machine)
+        override suspend fun channels() = api().channels()
+        override suspend fun saveChannel(config: ChannelConfig, revision: Long?) = api().saveChannel(config, revision)
+        override suspend fun deleteChannel(name: String, revision: Long?) = api().deleteChannel(name, revision)
+        override suspend fun rollbackChannels(revision: Long?) = api().rollbackChannels(revision)
     }
 
     // The setup checklist's main-conversation steps: the selected group's hub, while its hello says assistant_readiness.
@@ -149,9 +175,23 @@ object MachineManagementModule {
         override suspend fun dismiss(dismissed: Boolean) = api().dismissReadiness(dismissed)
     }
 
+    // What each extension may read of the user's personal information (#13500): the selected group's hub, its default
+    // manager's grants (another manager's extension page leaves the group out).
+    @Provides @Singleton fun extensionTrust(runtime: ConnectionRuntime): ExtensionTrustSource = object : ExtensionTrustSource {
+        private fun api(): AssistantManagement {
+            val connection = runtime.connection()
+            val route = connection.route.value ?: throw HubFailure(HubError.NoNetwork)
+            return persona.core.hub.HttpAssistantManagement(route.endpoint.url, connection.token, connection.http.client) {
+                connection.route.value === route
+            }.forManager(null)
+        }
+        override suspend fun list() = api().extensionTrust()
+        override suspend fun set(id: String, trust: ExtensionTrust) = api().setExtensionTrust(id, trust)
+    }
+
     // "Add model provider" from model configuration: the selected group's hub keeps the provider.
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Provides @Singleton fun providers(runtime: ConnectionRuntime, application: Application): ProviderSetup = object : ProviderSetup {
+    @Provides @Singleton fun providers(runtime: ConnectionRuntime, application: Application, extensions: ExtensionManagement): ProviderSetup = object : ProviderSetup {
         private fun api() = HttpProviderSetup(runtime.connection())
         override fun ownsMachine(id: String) = GroupKeys.namespaceOf(id) == runtime.selected.value?.namespace
         override val builtinPresets: Flow<Boolean> = (application as PersonaApp).hub
@@ -163,6 +203,13 @@ object MachineManagementModule {
         override val launcherImportParse: Flow<Boolean> = (application as PersonaApp).hub
             .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
             .map { LauncherImportParseFeature in it }.distinctUntilChanged()
+        private val providerChanges = extensions.changes.map { }.onStart { emit(Unit) }
+        override val secretReferencesAvailable: Flow<Boolean> = (application as PersonaApp).hub
+            .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
+            .map { LauncherSecretReferencesFeature in it }.distinctUntilChanged()
+            .flatMapLatest { supported ->
+                if (!supported) flowOf(false) else providerChanges.mapLatest { hasEnabledSecretProvider(extensions) }
+            }.distinctUntilChanged()
         override suspend fun presets() = api().presets()
         override suspend fun add(provider: NewProvider) = api().add(provider)
         override suspend fun create(provider: NewProvider) = api().create(provider)
@@ -217,6 +264,7 @@ object MachineManagementModule {
         private val features = (application as PersonaApp).hub
             .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
         override val available: Flow<Boolean> = features.map { "extension_manager" in it || "plugin_manager" in it }.distinctUntilChanged()
+        override val secretReferencesAvailable: Flow<Boolean> = features.map(::supportsExtensionSecretReferences).distinctUntilChanged()
         // Extensions' UI slots (docs/extensions/extensions.md "UI slots") and the badge events of the selected hub.
         override val slotsAvailable: Flow<Boolean> = features.map { "extension_ui_slots" in it || "plugin_ui_slots" in it }.distinctUntilChanged()
         override val nativeStream = runtime.selected.flatMapLatest { group ->
@@ -236,10 +284,18 @@ object MachineManagementModule {
                     else -> null
                 }
             }
+        // Dashboards (#15017): the hub's assistant_pages event says the places list changed; the shell reads it again.
+        override val placesChanged: Flow<Unit> = (application as PersonaApp).hub
+            .flatMapLatest { hub -> hub?.connection?.events ?: emptyFlow() }
+            .filter { it === persona.core.contracts.AssistantPagesEvent }
+            .map { }
         // Source subscriptions (#2041): entry rows once the hub says they deliver.
         override val subscriptionsAvailable: Flow<Boolean> = features.map { "source_subscriptions" in it }.distinctUntilChanged()
         override val inboxSourcesAvailable: Flow<Boolean> = features.map { "inbox_sources" in it }.distinctUntilChanged()
         override suspend fun subscriptionSummary() = api().subscriptionSummary()
+        // #13402: the per-extension alert category list drives the Android notification channels; the guard
+        // ExtensionAlertCategoriesWiringTest pins this override so the interface's null default cannot ship dead.
+        override suspend fun notificationCategories() = api().notificationCategories()
         // A hub without the `extensions` feature (before #1844, or no hello yet) answers under /api/v1/plugins only;
         // a newer one under both.
         private fun api() = runtime.connection().let { HttpExtensionManagement(it, available, legacy = "extensions" !in it.serverFeatures.value) }
@@ -266,8 +322,11 @@ object MachineManagementModule {
         override suspend fun autoUpgrades() = api().autoUpgrades()
         override suspend fun setAutoUpgrades(auto: Boolean) = changed { api().setAutoUpgrades(auto) }
         override suspend fun setConfig(id: String, config: JsonObject) = api().setConfig(id, config)
+        override suspend fun setConfigPreservingEntries(id: String, config: JsonObject) = api().setConfigPreservingEntries(id, config)
         override suspend fun setSecret(id: String, name: String, value: String) = api().setSecret(id, name, value)
+        override suspend fun setSecretReference(id: String, name: String, reference: String) = api().setSecretReference(id, name, reference)
         override suspend fun clearSecret(id: String, name: String) = api().clearSecret(id, name)
+        override suspend fun removeHandoffRule(id: String, rule: String) = api().removeHandoffRule(id, rule)
         override suspend fun listing() = api().listing()
         override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = api().uiPlaces(placement, launcher, machine)
         override suspend fun renderUi(extension: String, ui: String, context: ExtensionUiContext?, state: String?) =
@@ -327,6 +386,59 @@ object MachineManagementModule {
                 }
             }
         }
+
+    /**
+     * #13402 multi-hub channel reconciliation source: one hello-generation key per OPEN GROUP (every connected hub,
+     * not only the selected one), and each group's category list is fetched on that group's own connection. The
+     * notify coordinator keeps the last good snapshot per connection and reconciles their union, so selecting a
+     * category-empty Hub A cannot delete Hub B's `ext.*` channels while B remains connected and emits alerts.
+     */
+    @Provides @Singleton
+    fun extensionChannelSyncSource(runtime: ConnectionRuntime): ExtensionChannelSyncSource =
+        object : ExtensionChannelSyncSource {
+            override val connections: Flow<List<ExtensionChannelConnection>> =
+                runtime.groups
+                    .flatMapLatest { groups ->
+                        if (groups.isEmpty()) {
+                            flowOf(emptyList())
+                        } else {
+                            combine(groups.map { group -> group.channelConnectionFlow() }) { keys -> keys.toList() }
+                        }
+                    }
+                    .distinctUntilChanged()
+
+            override suspend fun fetchCategories(key: ExtensionChannelConnection) =
+                runtime.groups.value.firstOrNull { it.id == key.connectionId }
+                    ?.connectionOrNull
+                    ?.let { connection ->
+                        // Same legacy-base rule as the selected-hub facade: a hello without the extensions feature
+                        // answers only under /api/v1/plugins; notificationCategories() maps 404/failure to null.
+                        HttpExtensionManagement(
+                            connection,
+                            flowOf(true),
+                            legacy = "extensions" !in connection.serverFeatures.value,
+                        ).notificationCategories()
+                    }
+        }
+
+    /** One group's current hello as a channel-sync key; a missing hello is a live-but-pending key (blocks authority). */
+    private fun GroupRuntime.channelConnectionFlow(): Flow<ExtensionChannelConnection> {
+        val connection = connectionOrNull ?: return flowOf(
+            ExtensionChannelConnection(connectionId = id, socketGeneration = 0L, features = emptySet(), helloKnown = false),
+        )
+        return connection.currentHello.map { socket ->
+            if (socket == null) {
+                ExtensionChannelConnection(connectionId = id, socketGeneration = 0L, features = emptySet(), helloKnown = false)
+            } else {
+                ExtensionChannelConnection(
+                    connectionId = id,
+                    socketGeneration = socket.generation,
+                    features = socket.hello.features.toSet(),
+                    helloKnown = true,
+                )
+            }
+        }
+    }
 
     // Settings › Hub version (docs/operations/hub-update.md "In the app"): the selected group's hub, following its `hub_update` pushes.
     @OptIn(ExperimentalCoroutinesApi::class)

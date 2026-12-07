@@ -1,10 +1,6 @@
-// Persona's model providers in pi (docs/integrations/pi.md "Persona's model providers", #8194): the providers of
-// Settings › Model providers that this computer is in scope for and that speak a protocol pi has, asked of the node
-// on this machine (node.sock, `launcher.pi`, with the machine's launch key as `personad launch` sends it) and
-// registered with pi.registerProvider(). Their keys stay in this process's memory: nothing is written to disk.
-//
-// The user's own pi configuration wins: a provider id their models.json already has is left to it, and a default
-// model their settings name, or a --model / --provider / --models on the command line, is not replaced.
+// Persona's model providers in pi (docs/integrations/pi.md, #8194): in-scope providers from Settings › Model
+// providers asked of node.sock (`launcher.pi` with launch.key) and registered via pi.registerProvider() in memory.
+// User configuration wins: provider ids in models.json, default models in settings, or CLI model flags stay theirs.
 
 import { readFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
@@ -36,6 +32,13 @@ export function askPersonaProviders({ socket = nodeSocketPath(), timeoutMs = 300
   return new Promise((resolve) => {
     let buf = ''
     let done = false
+    const parseAnswer = (line) => {
+      if (!line) return null
+      let answer = null
+      try { answer = JSON.parse(line) } catch {}
+      if (answer?.error) { log(`persona providers: ${answer.error}`); return null }
+      return Array.isArray(answer?.providers) ? answer : null
+    }
     const finish = (v) => {
       if (done) return
       done = true
@@ -44,19 +47,18 @@ export function askPersonaProviders({ socket = nodeSocketPath(), timeoutMs = 300
       resolve(v)
     }
     const conn = createConnection(socket)
+    conn.setEncoding('utf8')
     const timer = setTimeout(() => { log('persona providers: the node did not answer in time'); finish(null) }, timeoutMs)
+    timer.unref?.()
     conn.on('error', () => finish(null))
-    conn.on('close', () => finish(null))
+    conn.on('end', () => finish(parseAnswer(buf.trim())))
+    conn.on('close', () => finish(parseAnswer(buf.trim())))
     conn.on('connect', () => conn.write(JSON.stringify({ kind: 'launcher.pi', launch_key: key }) + '\n'))
     conn.on('data', (chunk) => {
       buf += chunk
       const nl = buf.indexOf('\n')
       if (nl < 0) return
-      let answer = null
-      try { answer = JSON.parse(buf.slice(0, nl)) } catch {}
-      if (answer?.error) { log(`persona providers: ${answer.error}`); answer = null }
-      else if (!Array.isArray(answer?.providers)) answer = null
-      finish(answer)
+      finish(parseAnswer(buf.slice(0, nl)))
     })
   })
 }
@@ -76,15 +78,19 @@ export function piAgentDir(env = process.env) {
  */
 export function userPiConfig({ agentDir = piAgentDir(), cwd = process.cwd() } = {}) {
   const models = readJSON(join(agentDir, 'models.json'))
-  const providers = new Set(models && typeof models.providers === 'object' && models.providers ? Object.keys(models.providers) : [])
-  const names = (s) => !!(s && typeof s === 'object' && (s.defaultProvider || s.defaultModel))
+  const providers = new Set(models?.providers && typeof models.providers === 'object' && !Array.isArray(models.providers) ? Object.keys(models.providers) : [])
+  const names = (s) => !!(s && typeof s === 'object' && !Array.isArray(s) && (s.defaultProvider || s.defaultModel))
   const defaultModel = names(readJSON(join(agentDir, 'settings.json'))) || names(readJSON(join(cwd, '.pi', 'settings.json')))
   return { providers, defaultModel }
 }
 
 /** The command line picks the model itself. */
 export function argvPicksModel(argv = process.argv) {
-  return argv.some((a) => ['--model', '--provider', '--models'].includes(a) || /^--(model|provider|models)=/.test(a))
+  for (const a of argv) {
+    if (a === '--') return false
+    if (['-m', '--model', '--provider', '--models'].includes(a) || /^(?:-m|--(?:model|provider|models))=/.test(a)) return true
+  }
+  return false
 }
 
 /** One provider of the node's answer as pi's registerProvider takes it. */

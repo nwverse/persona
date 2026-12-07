@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
@@ -24,14 +22,16 @@ import (
 var codexDesktopPipe = `\\.\pipe\codex-ipc`
 
 // codexDesktopAvailable: the App runs in this session (its pipe is there) and keeps its sidebar in home (its
-// .codex-global-state.json). The pipe is one per session whatever the home, so the state file is what ties it to one.
+// .codex-global-state.sqlite or .codex-global-state.json). The pipe is one per session whatever the home, so the
+// state file is what ties it to one.
 func codexDesktopAvailable(home string) bool {
 	if home == "" || !codexPipeUp(codexDesktopPipe) {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(home, ".codex-global-state.json"))
-	return err == nil
+	return codexGlobalStateExists(home)
 }
+
+func codexDesktopBusAvailable(home string) bool { return codexDesktopAvailable(home) }
 
 // codexPipeUp says whether the named pipe exists, from the pipe namespace's listing: opening it (os.Stat does, through
 // CreateFile) would take one of the App's free instances for a moment, or connect to it. Kept a few seconds, as the

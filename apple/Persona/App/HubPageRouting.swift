@@ -6,7 +6,27 @@ struct MessageJump: Equatable {
     var key: SessionKey
     var item: String
     var id = UUID() // the same message linked twice still moves there again
+    /// A task's card in the assistant's pager whose View in Chat opened this chat (#12625): `item` is found from it once the
+    /// chat's items are in (`CardSource.source`), the message that asked or, without a tool use id, the newest question.
+    var card: Interaction? = nil
+    #if os(iOS)
+    var starred: StarredSource? = nil
+    #endif
 }
+
+#if os(iOS)
+extension AppModel {
+    func openStarredMessage(_ star: StarredSnapshot, key: SessionKey) {
+        guard star.source.identifies(key) else { return }
+        messageJump = MessageJump(key: key, item: star.item_id, starred: star.source)
+        if star.conversation == .assistant {
+            openAssistantConversation(key, manager: star.source_manager)
+        } else {
+            open(key)
+        }
+    }
+}
+#endif
 
 /// Where a hub link leads in the app (#2696, HubPageLink): which paired group it is a page of, and the key it opens.
 extension AppModel {
@@ -80,9 +100,6 @@ extension AppModel {
         if session(key)?.assistant == true || key == assistantMain {
             openAssistantConversation(key)
         } else {
-            #if os(macOS)
-            MacShellState.shared.willOpen()
-            #endif
             open(key)
         }
     }
@@ -123,6 +140,9 @@ extension AppModel {
     /// hub-level group: a link never switches the hub the app shows.
     func openHubPage(_ page: HubPage, group: String) -> HubLinkOpen? {
         let hubLevel = group == hub?.group
+        #if os(iOS)
+        if hubLevel, returnToStartIfHidden(page.navigationPage) { return .opened }
+        #endif
         switch page {
         case .agent(let machine, let session, let item):
             openLinked(linkedSession(group, machine: machine, session: session), item: item)
@@ -144,14 +164,14 @@ extension AppModel {
         #if os(iOS)
         case .machines:
             showShellPage(.machines)
-        case .persona, .newConversation, .inbox, .inboxItem, .todos, .knowledge, .settings:
+        case .persona, .newConversation, .inbox, .inboxItem, .inboxHistory, .todos, .knowledge, .settings:
             guard hubLevel else { return nil }
             openHubLevel(page)
         #else
         // visionOS has no shell pages (docs/apple/vision.md, "Shell"): these links open as web pages, as before #9993.
         case .machines, .newConversation, .todos, .knowledge:
             return nil
-        case .persona, .inbox, .inboxItem, .settings:
+        case .persona, .inbox, .inboxItem, .inboxHistory, .settings:
             guard hubLevel else { return nil }
             openHubLevel(page)
         #endif
@@ -172,6 +192,8 @@ extension AppModel {
         case .inboxItem(let id, let manager):
             selectedTab = .mail
             inboxToOpen = InboxOpenRequest(id: id, manager: manager)
+        case .inboxHistory(let focus):
+            openInboxHistory(focus: focus)
         #if os(iOS)
         case .todos:
             showShellPage(.todos)
@@ -200,6 +222,7 @@ extension AppModel {
         case "avatar": [.persona]
         case "models": [.models]
         case "agents": [.agents]
+        case "appearance": [.appearance]
         case "channels": [.channels] + (item.map { [.channel($0)] } ?? [])
         case "connectors": item.map { [.connector($0)] } ?? []
         case "sources": [.inboxSources]
@@ -213,6 +236,13 @@ extension AppModel {
         settingsPath = NavigationPath(pages)
         showSettings()
     }
+}
+
+/// The Inbox's History tab asked for (#22964: a link to `/notifications` or `/inbox?view=history`, which was the
+/// Notifications page): the Inbox shows it, landing on `focus`'s record when one is named, and clears the request.
+struct InboxHistoryRequest: Equatable {
+    var focus: String?
+    var token = UUID() // asked twice, shown twice
 }
 
 /// An Inbox item a link asked to open (`/inbox/<id>`): the Inbox pushes it once it is listed.

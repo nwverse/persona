@@ -1,16 +1,24 @@
 // The hub's connectors (docs/extensions/connectors.md, docs/protocol/protocol.md "Connector API"): GitHub, Telegram, an extension's, as
 // GET /api/v1/connectors lists them, their sign-in a step at a time, their switches, and the threads their inbox items
-// open as (GET /api/v1/connectors/{id}/thread). Mail and Feishu keep their own pages (settings/Connectors.tsx).
+// open as (GET /api/v1/connectors/{id}/thread). The Integrations detail composes the individual service controls.
 // iOS: ConnectorsViews.swift, ConnectorSignInViews.swift, GitHubAuthViews.swift, GitHubInboxSettings.swift,
 // ConnectorThread/*.
 //
 // The pure parts (state words, rows, sign-in checks, footers, thread pages) are plain functions for the tests.
 
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { formatList, formatNumber, t } from "../i18n";
 import { api, enc } from "./api";
+import { connectorProfile } from "./connector-profiles";
 import { itemHeaders } from "./manager-choice";
 
 // ── wire types ───────────────────────────────────────────
+
+/** Where a connector is configured, as reported by GET /api/v1/connectors (`connector.Info.ConfigSource`). */
+export type ConnectorConfigSource = "hub_config" | "extension";
+
+/** Whether a connector uses account sign-in or runs accountless (`connector.Info.AuthMode`). */
+export type ConnectorAuthMode = "account" | "none";
 
 /** One of GET /api/v1/connectors (connector.Info). */
 export interface HubConnector {
@@ -19,7 +27,7 @@ export interface HubConnector {
    *  the default's. */
   manager?: string;
   name: string;
-  status: string; // ok | not_configured | not_signed_in | no_permission | rate_limited | error | disabled
+  status: string; // ok | starting | not_configured | not_signed_in | no_permission | rate_limited | error | disabled
   account?: string;
   via?: string;
   error?: string;
@@ -42,6 +50,10 @@ export interface HubConnector {
   inbox?: boolean;
   /** Its own settings (GitHub's: GitHubInboxOptions). */
   options?: unknown;
+  /** Where this connector is configured (`"hub_config"` for manager.json, `"extension"` for UI-managed extensions); absent on older hubs. */
+  config_source?: ConnectorConfigSource | (string & {});
+  /** Authentication model (`"account"` for account/sign-in connectors, `"none"` for accountless connectors); absent on older hubs. */
+  auth_mode?: ConnectorAuthMode | (string & {});
 }
 
 export interface PromptField {
@@ -122,6 +134,8 @@ export function connectorState(c: HubConnector): string {
   switch (c.status) {
     case "ok":
       return t("lib-connectors.state_ok");
+    case "starting":
+      return t("lib-connectors.state_starting");
     case "not_configured":
       return t("lib-connectors.state_not_configured");
     case "not_signed_in":
@@ -193,9 +207,90 @@ export function isSignedIn(c: HubConnector): boolean {
   return c.status === "ok" || c.status === "rate_limited";
 }
 
-/** Switched on and still starting: the page asks again every second for a while. */
+/** Signed-out wording a connector/extension may put in `error`/`guide` even when its coarse status is `ok`
+ *  (a secondary host integration keeps the status green while the chat account is signed out, #20212), or when an
+ *  `error` payload really means the saved session was dropped. */
+const SIGNED_OUT_TEXT = /not\s*signed\s*in|signed\s*out|sign[-\s]?in\s*(?:is\s*)?(?:required|expired|invalid)|未登录|还没登录|登录失效|登录已过期|请先登录|重新登录/i;
+
+/** The connector already has a bound account name in the hub's list. A transient `error` from its upstream
+ *  (a restart, a not-ready service) does not erase that binding, so the detail must not present the whole
+ *  first-time sign-in flow as if the account were gone. */
+export function hasBoundAccount(c: HubConnector): boolean {
+  return Boolean(c.account && c.account.trim());
+}
+
+/** Whether the connector's own `error`/`guide` text explicitly says the sign-in was lost (the #20212 signal). */
+export function connectorReportsSignedOut(c: HubConnector): boolean {
+  const signals = [c.error ?? "", ...(c.guide ?? [])];
+  return signals.some((s) => SIGNED_OUT_TEXT.test(String(s ?? "")));
+}
+
+/** The narrow #20212 contradiction: a `login`-capable connector whose coarse status is `ok`, has no account, and
+ *  whose error/guide carries signed-out wording (e.g. a chat bridge reporting `state:"ok"` because a host CLI
+ *  integration is present while the chat login expired). The plain `status === "ok"` gate hid SignInSteps. */
+export function hasSignedOutContradiction(c: HubConnector): boolean {
+  if (c.status !== "ok" || !signsInHere(c)) return false;
+  if (hasBoundAccount(c)) return false;
+  return connectorReportsSignedOut(c);
+}
+
+/**
+ * Whether the Settings detail should render the guided `<SignInSteps />` block for `c`.
+ *
+ * The coarse `status` is the hub's operational verdict and is not itself a login verdict. Equating this with
+ * `!isSignedIn(c)` made a connector with a bound account pop the full sign-in card whenever its upstream briefly
+ * restarted and reported `error`, and made `no_permission` (an account that lacks scopes) look like a logged-out
+ * state. The sign-in block is reserved for the cases that genuinely ask for credentials:
+ *  - `not_signed_in` / `not_configured`: the hub says no sign-in is in place;
+ *  - the #20212 contradictory `ok` payload (no account plus explicit signed-out wording);
+ *  - `error` / `no_permission` with no bound account AND explicit signed-out wording.
+ *
+ * `starting` and undescribed connectors keep their calm starting notice in the view; `ok` / `rate_limited` with a
+ * session do not render the block. A transient `error` / `no_permission` with a bound account (or without
+ * signed-out wording) is a recovery state: the error text, the hub's fix guide and a Recheck action cover it.
+ */
+export function needsSignIn(c: HubConnector): boolean {
+  switch (c.status) {
+    case "not_signed_in":
+    case "not_configured":
+      return true;
+    case "ok":
+      return hasSignedOutContradiction(c);
+    case "error":
+    case "no_permission":
+      return !hasBoundAccount(c) && connectorReportsSignedOut(c);
+    default:
+      // starting / rate_limited / disabled / an unknown newer-hub status: no guided sign-in block from this gate.
+      return false;
+  }
+}
+
+/** A broken or permission-limited connector whose detail should offer an in-context Recheck instead of the
+ *  sign-in flow: `error` / `no_permission` states that `needsSignIn` does not route to SignInSteps. When the hub
+ *  sent a `guide`, the fix-guide group already carries the Recheck button; the view adds the same entry for a
+ *  guide-less failure so the user always has a refresh action beside the error. */
+export function connectorNeedsRecheck(c: HubConnector): boolean {
+  return (c.status === "error" || c.status === "no_permission") && !needsSignIn(c);
+}
+
+/** True when `c.error` is a calm progress/wait notice rather than a failure alert. */
+export function isCalmConnectorNotice(c?: HubConnector | null): boolean {
+  return c?.status === "starting" || c?.status === "rate_limited";
+}
+
+export type ConnectorStartPollMode = "undescribed" | "starting" | null;
+
+/** Why and how a switched-on connector should poll while starting up; null once ready or switched off. */
+export function connectorStartPollMode(c?: HubConnector | null): ConnectorStartPollMode {
+  if (!c || !isEnabled(c)) return null;
+  if (undescribed(c)) return "undescribed";
+  if (c.status === "starting") return "starting";
+  return null;
+}
+
+/** Switched on and still starting: either undescribed (1s poll) or explicitly reporting starting (3s poll). */
 export function isStarting(c?: HubConnector | null): boolean {
-  return !!c && isEnabled(c) && undescribed(c);
+  return connectorStartPollMode(c) !== null;
 }
 
 /** The connectors that get rows of their own after "Mail" and Lark (those two keep their own groups; Lark's only shows on a
@@ -204,69 +299,26 @@ export function otherConnectors(list: HubConnector[], larkGroup = true): HubConn
   return list.filter((c) => c.id !== "mail" && c.id !== "larkcli" && !(larkGroup && c.id === "lark"));
 }
 
-// ── brand and wording, by id ─────────────────────────────
+// ── brand and wording, by id (connector-profiles.ts) ─────
 
-/** The marks that exist as files (ui/BrandMark.tsx); a connector with none of its own draws the generic icon. */
-export type BrandId = "github" | "telegram" | "lark";
-
-/** What this client knows about one connector by id. Everything is optional: a connector that is not in the table (any
- * plugin's) gets the generic icon and the generic wording, built from its own `name`. Whether an extension may bring its own
- * wording in its manifest is a protocol question, not settled here. */
-interface ConnectorProfile {
-  brand?: BrandId;
-  /** The inbox button for an item answered in the app itself ("Reply in Telegram"). */
-  openTitle?: string;
-  /** What switching it on brings in, in the switch's footer; the default is "its content". */
-  reads?: string;
-  /** The sign-in step's footer: where the credentials live and what is shown of them. */
-  signInFooter?: string;
-  /** Signing out also ends the session at the service (Telegram's log-out call); false or absent: the hub only forgets its copy. */
-  logoutEndsRemoteSession?: boolean;
-}
-
-// A Map, not an object: an extension's id may be `constructor` or `valueOf`.
-const PROFILES = new Map<string, ConnectorProfile>([
-  ["github", { brand: "github" }],
-  ["lark", { brand: "lark" }],
-  ["larkcli", { brand: "lark" }],
-  [
-    "telegram",
-    {
-      brand: "telegram",
-      openTitle: t("lib-connectors.telegram_open_title"),
-      reads: t("lib-connectors.telegram_reads"),
-      signInFooter: t("lib-connectors.telegram_sign_in_footer"),
-      logoutEndsRemoteSession: true,
-    },
-  ],
-]);
-
-/** Which mark a connector has of its own; others draw the generic one. */
-export function connectorBrand(id: string): BrandId | undefined {
-  return PROFILES.get(id)?.brand;
-}
-
-/** The inbox button for a connector's item that is answered in the app itself; undefined for a connector with no wording of its own. */
-export function connectorOpenTitle(id: string): string | undefined {
-  return PROFILES.get(id)?.openTitle;
-}
+export { connectorBrand, connectorOpenTitle, type BrandId } from "./connector-profiles";
 
 // ── its page ─────────────────────────────────────────────
 
 export function switchFooter(c: HubConnector): string {
   if (!storesData(c)) return isEnabled(c) ? t("lib-connectors.switch_footer_bot_on", { name: c.name }) : t("lib-connectors.switch_footer_bot_off");
   if (isEnabled(c)) return t("lib-connectors.switch_footer_on", { name: c.name });
-  return t("lib-connectors.switch_footer_off", { reads: PROFILES.get(c.id)?.reads ?? t("lib-connectors.reads_default") });
+  return t("lib-connectors.switch_footer_off", { reads: connectorProfile(c.id).reads ?? t("lib-connectors.reads_default") });
 }
 
 export function signInFooter(c: HubConnector): string {
-  return PROFILES.get(c.id)?.signInFooter ?? t("lib-connectors.sign_in_footer");
+  return connectorProfile(c.id).signInFooter ?? t("lib-connectors.sign_in_footer");
 }
 
 /** The sign-out confirmation. Only a connector known to end the remote session says so; every other one (GitHub's device
  * token, an extension's key) only has the hub forget its copy, so it says the authorization stays. */
 export function logoutMessage(c: HubConnector): string {
-  if (PROFILES.get(c.id)?.logoutEndsRemoteSession) return t("lib-connectors.logout_remote", { name: c.name });
+  if (connectorProfile(c.id).logoutEndsRemoteSession) return t("lib-connectors.logout_remote", { name: c.name });
   return t("lib-connectors.logout");
 }
 
@@ -418,31 +470,40 @@ export function mutableRepo(input: string, muted: string[]): string | null {
 // ── requests ─────────────────────────────────────────────
 
 /** The hub's connectors; `all` takes Feishu and mail too. */
-export async function listConnectors(all = false): Promise<HubConnector[]> {
-  const r = await api<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
+export async function listConnectors(all = false, client?: ScopedAssistantClient): Promise<HubConnector[]> {
+  const r = await (client?.request ?? api)<{ connectors?: HubConnector[] }>(`/connectors${all ? "?all=1" : ""}`);
   return r.connectors ?? [];
 }
 
-export function connectorLogin(id: string, step: string, values: Record<string, string>): Promise<ConnectorPrompt> {
-  return api<ConnectorPrompt>(`/connectors/${enc(id)}/login`, { method: "POST", json: { step, values } });
+/** A connector from a scoped list, with the unstamped shape from older hubs. */
+export function connectorOf(list: HubConnector[], id: string, manager: string): HubConnector | undefined {
+  return list.find((c) => c.id === id && c.manager === manager) ?? list.find((c) => c.id === id && !c.manager);
 }
 
-export function connectorLogout(id: string): Promise<unknown> {
-  return api(`/connectors/${enc(id)}/logout`, { method: "POST" });
+export function connectorLogin(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ConnectorPrompt> {
+  return (client?.request ?? api)<ConnectorPrompt>(`/connectors/${enc(id)}/login`, { method: "POST", json: { step, values } });
+}
+
+export function connectorLogout(id: string, client?: ScopedAssistantClient): Promise<unknown> {
+  return (client?.request ?? api)(`/connectors/${enc(id)}/logout`, { method: "POST" });
 }
 
 /** The switch (`enabled`), "Add to knowledge base" (`archive`), "Add to Inbox" (`inbox`) or its own settings (`options`).
  *  `manager`: whose connector (another manager's extension page names it); none: the default's, or the page's pin. */
-export function setConnector(id: string, body: { enabled?: boolean; archive?: boolean; inbox?: boolean; options?: unknown }, manager?: string): Promise<HubConnector> {
-  return api<HubConnector>(`/connectors/${enc(id)}/settings`, { method: "PUT", json: body, headers: itemHeaders(manager) });
+export function setConnector(id: string, body: { enabled?: boolean; archive?: boolean; inbox?: boolean; options?: unknown }, manager?: string, client?: ScopedAssistantClient): Promise<HubConnector> {
+  const path = `/connectors/${enc(id)}/settings`;
+  const mutation = { method: "PUT", json: body } as const;
+  return client
+    ? client.request<HubConnector>(path, mutation).then((next) => ({ ...next, manager: client.managerId }))
+    : api<HubConnector>(path, { ...mutation, headers: itemHeaders(manager) });
 }
 
-export function deleteConnectorData(id: string): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>(`/connectors/${enc(id)}/data`, { method: "DELETE" });
+export function deleteConnectorData(id: string, client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>(`/connectors/${enc(id)}/data`, { method: "DELETE" });
 }
 
-export function deleteConnectorArchive(id: string): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>(`/connectors/${enc(id)}/archive`, { method: "DELETE" });
+export function deleteConnectorArchive(id: string, client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>(`/connectors/${enc(id)}/archive`, { method: "DELETE" });
 }
 
 // ── Messages (iMessage): "Hand to Persona" and deleting what the hub kept (iOS MessagesConnectorView) ──
@@ -457,18 +518,18 @@ export interface IMessageStatus {
   ai?: boolean;
 }
 
-export function imessageStatus(): Promise<IMessageStatus> {
-  return api<IMessageStatus>("/imessage");
+export function imessageStatus(client?: ScopedAssistantClient, fresh = false): Promise<IMessageStatus> {
+  return client ? client.read<IMessageStatus>("/imessage", { fresh }) : api<IMessageStatus>("/imessage", { dedupe: !fresh });
 }
 
 /** "Hand to Persona" on or off: off stops at once, what the hub kept stays until deleteIMessageData. */
-export function setIMessageAI(on: boolean): Promise<IMessageStatus> {
-  return api<IMessageStatus>("/imessage/settings", { method: "PUT", json: { ai: on } });
+export function setIMessageAI(on: boolean, client?: ScopedAssistantClient): Promise<IMessageStatus> {
+  return (client?.request ?? api)<IMessageStatus>("/imessage/settings", { method: "PUT", json: { ai: on } });
 }
 
 /** What the hub kept of iMessage (knowledge base chats and people, inbox items); the hub refuses while "Hand to Persona" is on. */
-export function deleteIMessageData(): Promise<ConnectorDeleted> {
-  return api<ConnectorDeleted>("/imessage/data", { method: "DELETE" });
+export function deleteIMessageData(client?: ScopedAssistantClient): Promise<ConnectorDeleted> {
+  return (client?.request ?? api)<ConnectorDeleted>("/imessage/data", { method: "DELETE" });
 }
 
 /** The words under the "Hand to Persona" switch, as iOS says them. */
@@ -476,13 +537,13 @@ export function imessageAIFooter(on: boolean): string {
   return on ? t("lib-connectors.imessage_ai_on") : t("lib-connectors.imessage_ai_off");
 }
 
-export function githubAuth(): Promise<GitHubAuth> {
-  return api<GitHubAuth>("/connectors/github/auth");
+export function githubAuth(client?: ScopedAssistantClient): Promise<GitHubAuth> {
+  return (client?.request ?? api)<GitHubAuth>("/connectors/github/auth");
 }
 
 /** Where GitHub's token comes from: a machine's gh login, or the device flow (machine null). */
-export function setGitHubAuth(machine: string | null): Promise<GitHubAuth> {
-  return api<GitHubAuth>("/connectors/github/auth", { method: "PUT", json: machine ? { source: "machine", machine } : { source: "device" } });
+export function setGitHubAuth(machine: string | null, client?: ScopedAssistantClient): Promise<GitHubAuth> {
+  return (client?.request ?? api)<GitHubAuth>("/connectors/github/auth", { method: "PUT", json: machine ? { source: "machine", machine } : { source: "device" } });
 }
 
 // ── threads (an inbox item opened) ───────────────────────

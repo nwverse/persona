@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -10,33 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const taskHerdrWorkspaceID = "ws-task"
-
-// taskHerdrHub is a herdr node whose first session answer names the task workspace it created.
-// The new task-workspace inputs stay wire-level here: the base must compile and fail on behavior.
-func taskHerdrHub(t *testing.T, store Store) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, store)
-	f.answerNode("worktree.status", func(string, json.RawMessage) (any, error) {
-		return proto.WorktreeStatus{Worktree: true, Path: "/code/app", Root: "/code/app"}, nil
-	})
-	root := ""
-	f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
-		return map[string]any{"task_id": root, "task_workspace_id": taskHerdrWorkspaceID}, nil
-	})
-	f.startReply = func(params map[string]any, session *proto.Session) *proto.StartInstead {
-		root, _ = params["task_id"].(string)
-		if session.SessionID == "s1" {
-			session.WorkspaceID = taskHerdrWorkspaceID
-		}
-		if id, _ := params["workspace_id"].(string); id != "" {
-			session.WorkspaceID = id
-		}
-		return nil
-	}
-	return s, f
-}
 
 func taskWorktreeCreate(f *fakeHub) map[string]any {
 	f.mu.Lock()
@@ -68,7 +43,7 @@ func TestTaskLeaderHerdrWorkspaceSurvivesRestartAndGroupsWorkers(t *testing.T) {
 	if starts[0]["task_id"] != leader.ID || starts[0]["workspace_label"] != leader.Title {
 		t.Errorf("leader did not ask for its own named task workspace: %v", starts[0])
 	}
-	if starts[1]["workspace_id"] != taskHerdrWorkspaceID || starts[1]["workspace_label"] != nil {
+	if starts[1]["workspace_id"] != taskHerdrWorkspaceID || starts[1]["workspace_label"] != leader.Title {
 		t.Errorf("worker did not reopen the recorded task workspace after restart: %v", starts[1])
 	}
 	create := taskWorktreeCreate(f)
@@ -81,23 +56,6 @@ func TestTaskLeaderHerdrWorkspaceSurvivesRestartAndGroupsWorkers(t *testing.T) {
 	if worker.Agents[0].Via != leader.ID {
 		t.Fatalf("worker is not under the leader task: %+v", worker.Agents[0])
 	}
-}
-
-const resumedTaskLeaderSession = "leader01"
-
-func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f := taskHerdrHub(t, nil)
-	startReply := f.startReply
-	f.startReply = func(params map[string]any, session *proto.Session) *proto.StartInstead {
-		instead := startReply(params, session)
-		session.SessionID = resumedTaskLeaderSession
-		return instead
-	}
-	leader := startTaskLeader(t, s, f)
-	f.setSessions("box", stoppedBoxAgent(resumedTaskLeaderSession))
-	resumingNode(f)
-	return s, f, leader
 }
 
 func resumeTaskStarts(f *fakeHub) []map[string]any {
@@ -235,13 +193,13 @@ func TestTaskWorkspaceClosesOnlyAfterWholeLeaderTaskRetires(t *testing.T) {
 	}
 }
 
-func TestTaskWorkspacePlacementOnlyChangesHerdrLeaderTasks(t *testing.T) {
+func TestNonTaskAndUnsupportedHostKeepTheirPlacement(t *testing.T) {
 	for _, tc := range []struct {
 		name, engine, launcher string
 		leader                 bool
 	}{
 		{name: "ordinary herdr session", launcher: "claude"},
-		{name: "leader on Orca", engine: proto.EngineOrca, launcher: "claude", leader: true},
+		{name: "ordinary Orca session", engine: proto.EngineOrca, launcher: "claude"},
 		{name: "leader on Paseo", engine: proto.EnginePaseo, launcher: "claude-sub", leader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -370,7 +328,9 @@ func TestTaskLeaderHerdrBothUsesTaskWorkspace(t *testing.T) {
 func TestTaskWorkspaceCloseChecksEveryAgentMachine(t *testing.T) {
 	s, f, leader, worker := leaderWithAcceptedWorker(t)
 	const remote = "remote"
+	f.mu.Lock()
 	f.devices = append(f.devices, Device{ID: remote, Name: remote, Home: "/home/me", Online: true, Reachable: true})
+	f.mu.Unlock()
 	s.todos.mu.Lock()
 	s.todos.todos[worker.ID].Agents[0].MachineID = remote
 	s.todos.mu.Unlock()
@@ -411,11 +371,13 @@ func TestTaskWorkspaceCloseChecksEveryAgentMachine(t *testing.T) {
 	delete(f.nodes, DeviceSessionsList)
 	f.mu.Unlock()
 	f.setSessions(remote, remoteRow)
+	f.mu.Lock()
 	f.devices = []Device{
 		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
 		{ID: "box", Name: "box", Home: "/home/me", Online: true, Reachable: true},
 		{ID: remote, Name: remote, Home: "/home/me", Online: true, Reachable: true},
 	}
+	f.mu.Unlock()
 	boxList, boxErr := s.sessions(context.Background(), "box")
 	remoteList, remoteErr := s.sessions(context.Background(), remote)
 	lists := map[string][]proto.Session{"box": boxList, remote: remoteList}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,7 +33,13 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	am, c, err := s.findAgent(ctx, a.Machine, a.SessionID)
+	action := custody.ActionArchive()
+	if archived && a.Force {
+		action = custody.ActionForceClose()
+	} else if archived && a.Close {
+		action = custody.ActionClose()
+	}
+	am, c, err := s.findAgentFor(ctx, machine, self, a.Machine, a.SessionID, action)
 	if err != nil {
 		return "", err
 	}
@@ -48,24 +55,54 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 		if !c.Archived {
 			return fmt.Sprintf("%s is not archived: it is in the Agents list already. Nothing changed.", who), nil
 		}
-		if _, err := s.setAgentArchive(ctx, am.ID, c.SessionID, false); err != nil {
+		uctx := withArchiveSource(ctx, &proto.ArchiveSource{
+			Kind:      proto.ArchiveSourceAssistant,
+			Action:    proto.ArchiveActionUnarchive,
+			Tool:      "agent_unarchive",
+			SessionID: proto.ArchiveSessionID(self),
+		})
+		if _, err := s.setAgentArchive(uctx, am.ID, c.SessionID, false); err != nil {
 			return "", archiveToolError(who, err)
 		}
 		s.logf("agent_unarchive %s on %s (from %s)", short(c.SessionID), am.ID, short(self))
 		return fmt.Sprintf("Restored %s to the Agents list. Nothing was reopened on the computer; a message to it (agent_send) resumes it.%s",
-			who, nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, c.SessionID))), nil
+			who, nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))), nil
 	case a.Force:
-		if err := s.forceArchiveConfirmation(ctx, am.ID, c.SessionID); err != nil {
+		rel, err := s.custodyRelease(ctx, custodyReleaseRequest{
+			CallerMachine: machine,
+			CallerSession: self,
+			Target:        am,
+			Session:       c,
+			Mode:          custody.ReleaseForceClose(),
+			Tool:          "agent_archive",
+			Args:          args,
+		})
+		if err != nil {
 			return "", err
+		}
+		if rel.DeclinedText != "" {
+			return rel.DeclinedText, nil
 		}
 		return fmt.Sprintf("Archived and closed %s. Pending confirmations were rejected or cancelled; nothing was approved. Its transcript was kept; agent_unarchive restores the session.", who), nil
 	case a.Close:
 		return s.archiveAndCloseTool(ctx, machine, self, am, c, who, args)
 	case c.Archived:
-		return fmt.Sprintf("%s was archived already. Nothing changed.%s", who, nativeArchiveWords(s.nativeArchiveView(am.ID, c.SessionID))), nil
+		if self != "" {
+			s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
+		}
+		return fmt.Sprintf("%s was archived already. Nothing changed.%s", who, nativeArchiveWords(s.nativeArchiveView(am.ID, archiveSessionOf(c)))), nil
 	}
-	if _, err := s.setAgentArchive(ctx, am.ID, c.SessionID, true); err != nil {
+	actx := withArchiveSource(ctx, &proto.ArchiveSource{
+		Kind:      proto.ArchiveSourceAssistant,
+		Action:    proto.ArchiveActionArchive,
+		Tool:      "agent_archive",
+		SessionID: proto.ArchiveSessionID(self),
+	})
+	if _, err := s.setAgentArchive(actx, am.ID, c.SessionID, true); err != nil {
 		return "", archiveToolError(who, err)
+	}
+	if self != "" {
+		s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 	}
 	s.logf("agent_archive %s on %s (from %s)", short(c.SessionID), am.ID, short(self))
 	still := ""
@@ -74,38 +111,30 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 	}
 	return fmt.Sprintf("Archived %s: it left the Agents list and is under Archived in the app; nothing was deleted, and agent_unarchive "+
 		"brings it back. New activity in it brings it back by itself.%s%s", who, still,
-		nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, c.SessionID))), nil
+		nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))), nil
 }
 
-// archiveAndCloseTool is agent_archive with close: refused when busy, confirmed on the phone, then archived and closed.
+// archiveAndCloseTool translates agent_archive with close into custody.Release(close): custody ancestors, the space
+// lead, and main close directly without a card; callers outside the target's custody chain confirm on the phone.
 func (s *Service) archiveAndCloseTool(ctx context.Context, machine, self string, am Device, c proto.Session, who string, args json.RawMessage) (string, error) {
-	if agentCloseBusy(c) {
-		return "", archiveToolError(who, archiveBusyRefusal(c, true))
-	}
-	l := s.lang(ctx)
-	now := time.Now().UTC()
-	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission, ToolName: "agent_archive",
-		Summary: i18n.T(l, "assistant-tools.archive_close_card", i18n.Args{"agent": agentLabel(c), "machine": am.Name}), ToolInput: args,
-		SessionTitle: "Persona", CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
-	if conv, ok := s.session(ctx, machine, self); ok {
-		ix.Cwd = conv.Cwd
-	}
-	r, err := s.ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
-		return "The user wrote in the conversation instead of confirming: nothing changed (not archived, not closed).", nil
-	}
+	rel, err := s.custodyRelease(ctx, custodyReleaseRequest{
+		CallerMachine: machine,
+		CallerSession: self,
+		Target:        am,
+		Session:       c,
+		Mode:          custody.ReleaseClose(),
+		Tool:          "agent_archive",
+		Args:          args,
+	})
 	if err != nil {
 		return "", err
 	}
-	if r.Allow == nil || !*r.Allow {
-		return "The user declined on the phone (or did not answer): nothing changed (not archived, not closed).", nil
+	if rel.DeclinedText != "" {
+		return rel.DeclinedText, nil
 	}
-	res, err := s.archiveAndCloseAgentSession(ctx, am.ID, c.SessionID)
-	if err != nil {
-		return "", archiveToolError(who, err)
-	}
-	s.logf("agent_archive close %s on %s (from %s): %s", short(c.SessionID), am.ID, short(self), res.Outcome)
-	native := nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, c.SessionID))
+	res := rel.CloseResult
+	l := s.lang(ctx)
+	native := nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))
 	switch res.Outcome {
 	case archiveCloseClosed:
 		return fmt.Sprintf("Archived %s and closed its agent on the computer (close: closed): its tab and process are gone, its transcript "+
@@ -146,6 +175,9 @@ func nativeArchiveWords(n *proto.NativeArchive) string {
 	case nativeArchiveDone:
 		return fmt.Sprintf(" Its own tool has the %s too (native: done).", what)
 	case nativeArchiveUnsupported:
+		if e := strings.TrimSpace(n.Error); e != "" {
+			return fmt.Sprintf(" Its own tool could not follow the %s (native: unsupported, %s).", what, clip(oneLine(e), 200))
+		}
 		return " Its own tool has no archive Persona can drive, so the archive is Persona's alone (native: unsupported)."
 	}
 	out := fmt.Sprintf(" Its own tool has not followed the %s yet; Persona tries again by itself (native: pending", what)

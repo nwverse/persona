@@ -99,7 +99,7 @@ func TestRunHookWithoutANodePrintsNothing(t *testing.T) {
 	}
 }
 
-// A MessageDisplay hook (the Agents' plugin has it, node/doctor.go) hands its input to the node as hook.display and
+// A MessageDisplay hook (the Agents' plugin has it, node/generated.go) hands its input to the node as hook.display and
 // prints nothing, whatever the node says: printed, it would replace the lines on the terminal. A node that takes long
 // holds Claude's terminal no longer than displayWait.
 func TestRunHookPassesDisplayOn(t *testing.T) {
@@ -110,6 +110,9 @@ func TestRunHookPassesDisplayOn(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("HOME", dir)
 	t.Setenv("PERSONA_HOME", dir)
+	if err := os.MkdirAll(filepath.Dir(SocketPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("unix", SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +154,7 @@ func TestRunHookPassesDisplayOn(t *testing.T) {
 	}
 }
 
-// The live replies hook runs without a shell, so it is told its node's directory as an argument (node/doctor.go
+// The live replies hook runs without a shell, so it is told its node's directory as an argument (node/generated.go
 // displayHooks): it reaches that node's socket whatever its environment says.
 func TestRunHookHomeFlag(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "pd") // a short path: a socket's is bounded
@@ -271,5 +274,66 @@ func TestAskRequestQuestionLimitRegardlessOfFormat(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// dialWithFallback prefers the primary isolated socket path, falls back to the legacy socket only
+// when the primary cannot be reached (rolling upgrade compatibility), and never falls back when an
+// active standby node explicitly answers {"away":true} on the primary socket.
+func TestDialWithFallbackPrefersPrimaryAndRespectsAway(t *testing.T) {
+	dir, err := os.MkdirTemp("", "nc-fb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	primaryDir := filepath.Join(dir, "run", "sock")
+	if err := os.MkdirAll(primaryDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primary := filepath.Join(primaryDir, "node.sock")
+	legacy := filepath.Join(dir, "node.sock")
+
+	serveOnce := func(t *testing.T, path, reply string) net.Listener {
+		t.Helper()
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = bufio.NewReader(c).ReadBytes('\n')
+				_, _ = c.Write([]byte(reply + "\n"))
+				_ = c.Close()
+			}
+		}()
+		t.Cleanup(func() { _ = ln.Close() })
+		return ln
+	}
+
+	// 1. Primary missing -> falls back to legacy.
+	serveOnce(t, legacy, `{"ok":true,"source":"legacy"}`)
+	got, err := dialWithFallback(context.Background(), primary, legacy, Request{Kind: "ping"}, false)
+	if err != nil || string(got) != "{\"ok\":true,\"source\":\"legacy\"}\n" {
+		t.Fatalf("fallback dial = (%q, %v), want legacy response", string(got), err)
+	}
+
+	// 2. Primary answers {"away":true} -> must NOT fall back to legacy.
+	awayLn := serveOnce(t, primary, `{"away":true}`)
+	if _, err := dialWithFallback(context.Background(), primary, legacy, Request{Kind: "ping", AwayOK: true}, false); !errors.Is(err, ErrNoNode) || !errors.Is(err, errNodeAway) {
+		t.Fatalf("away primary dial = %v, want ErrNoNode wrapping errNodeAway", err)
+	}
+	_ = awayLn.Close()
+	_ = os.Remove(primary)
+
+	// 3. Primary answers normally -> primary wins over legacy.
+	serveOnce(t, primary, `{"ok":true,"source":"primary"}`)
+	got, err = dialWithFallback(context.Background(), primary, legacy, Request{Kind: "ping"}, false)
+	if err != nil || string(got) != "{\"ok\":true,\"source\":\"primary\"}\n" {
+		t.Fatalf("primary dial = (%q, %v), want primary response", string(got), err)
 	}
 }

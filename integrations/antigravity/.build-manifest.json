@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "esbuildVersion": "0.28.2",
+  "tsconfigSha256": "7a4f9c666ce2aabd39c7b37a3893ce108e8ceadb2cc1b81d67e1a148b68739ea",
+  "buildScriptSha256": "3b945eb1a6220b3ebf7768459b1059bd111533a78d6409a3d4207facbe5b3fdc",
+  "typeDeclarations": {
+    "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b"
+  },
+  "files": {
+    "src/cold-history.ts": {
+      "srcSha256": "19ee59e9a15eef1a49ed9433314d96a5a9c95ec53827fd950df53ab7b821f3fa",
+      "out": "lib/cold-history.js",
+      "outSha256": "80568ca479d4d0c43c99118cdd2b999a9d734eda0120fd1b8ba0849301c3a394"
+    },
+    "src/errors.ts": {
+      "srcSha256": "422792e58c998b5c6b7c513734400d82b7147bd431ff889837952c59b99a31e7",
+      "out": "lib/errors.js",
+      "outSha256": "c8b4ad430b17aa5c7a343be876863569a2d9570201c3f7b76d56815a0521047d"
+    },
+    "src/file-links.ts": {
+      "srcSha256": "cf7de4d7000fa95d034094102c3e796893266546fe2e270a70a0be80e63149b2",
+      "out": "lib/file-links.js",
+      "outSha256": "e0264161f777356b1626619dc6de1b8e0aadd4adc3b3d2ab351bfdcf7cc1cf16"
+    },
+    "src/live-tps.ts": {
+      "srcSha256": "10e1b761e7c0e9f1baf0ecd698e1763a2c8e6ce17759dee94aa9ab6537bf6e86",
+      "out": "lib/live-tps.js",
+      "outSha256": "67a3edbbb6d82fa5519aba66d34c4a17d12919e1d4fc68b04e4d419d3f53d01f"
+    },
+    "src/media.ts": {
+      "srcSha256": "9a126805e4c7595227baf140196ba1ac5c4002ca02e7398e4ecf16689f5f4597",
+      "out": "lib/media.js",
+      "outSha256": "dc7ef632324e959b1b829a07774b3c5af4150350eab1bd1d929ce25da61a5d08"
+    },
+    "src/models.ts": {
+      "srcSha256": "2737d452739b1e14b80f4d3ff7c8cf5429ee49e6590cc6cac1e57d61aea2c350",
+      "out": "lib/models.js",
+      "outSha256": "33d57ade278e867377805adbe0b4f7495c618ec5caf4126690cae429cbadf8db"
+    },
+    "src/remote-agent.ts": {
+      "srcSha256": "c16dcc5704ff0d644d4df5e2d116923fdcdd71ff420337e06cbb8bf59ac6dcfa",
+      "out": "lib/remote-agent.js",
+      "outSha256": "8b1dd77db7c896e8584807f2137ea304c45b3360af8d0bf2163f825b3db75b23"
+    },
+    "src/required-proxy.ts": {
+      "srcSha256": "aa24cb3112430afd3b39e6373cf0a08daf8ceecf1af04efa7ada6919c06c3ad3",
+      "out": "lib/required-proxy.js",
+      "outSha256": "9163d87dc4c8d95f056d8d7009fdc06e2916f88b635fdba80c11d7357708641a"
+    },
+    "src/session-state.ts": {
+      "srcSha256": "1e5468c00e65a494a182cadeced79bc5859a3fe01b7e8fed879e158cdbfe864c",
+      "out": "lib/session-state.js",
+      "outSha256": "ed6c0687399f338692ed8b1f4f2ec1991cb138252abaded29e9240f43d361175"
+    },
+    "src/sign-in.ts": {
+      "srcSha256": "ec496d6d6f252cabc1d995e0347589e054968c5fa2cd5aa44c528f617c7585b5",
+      "out": "lib/sign-in.js",
+      "outSha256": "169e4155cd9262a253f0354a564bbe655976f91c74a47e7e9feab00f29984e77"
+    },
+    "src/start-gate.ts": {
+      "srcSha256": "3dcc2352b33b35d9069774a3028cf1f69f07b22c357594a2f9acc7a9a696c7d6",
+      "out": "lib/start-gate.js",
+      "outSha256": "a1326cffd9334afe347bcb14e8904dfa2f7b2dcde350be747e731d2c5fabda4f"
+    },
+    "src/summary-db.ts": {
+      "srcSha256": "34fdbc2f820870827cae344f98733d3ce700393fad29fd6cc8b748ed924122b8",
+      "out": "lib/summary-db.js",
+      "outSha256": "c042ab82b811159ef560d1a622310e30252cd8d6cca3aafcf0fa125275dab9df"
+    },
+    "src/usage.ts": {
+      "srcSha256": "8f08eb3df90d7af3417d88a1158e5cc607da50ab56a4e1f6035593d470ab5cb7",
+      "out": "lib/usage.js",
+      "outSha256": "9231fcdd90dca28ee2a65ebafe1656ea4311327dac3864dd05933c4ee3f82955"
+    }
+  }
+}

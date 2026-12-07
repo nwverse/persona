@@ -2,11 +2,13 @@
 // A message that did not go stays in the chat as a failed bubble with why, Retry and Delete, the box empty (#1122). A
 // refused send in a Persona conversation also gets a card above the composer (docs/assistant/onboarding.md 4.6); the next
 // send that goes through takes it away, so it does not linger over a later setup step.
+import { openAgentMore } from "../../test/agent-menu";
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outgoing } from "./Composer";
-import type { Machine, Session } from "../../lib/types";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
+import type { Item, Machine, Session } from "../../lib/types";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -27,7 +29,7 @@ vi.mock("./ChatSearch", async load => {
 const captured = vi.hoisted(() => ({
   onSend: undefined as ((out: Outgoing) => Promise<boolean>) | undefined,
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle" } as Session | undefined,
-  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void> } | undefined,
+  composer: undefined as { placeholder?: string; disabled?: boolean; blocked?: { label: string }; onSendNow?: () => Promise<void>; top?: React.ReactNode } | undefined,
   // set: the hub answers the exact-session lookup (useRuntimeSession) and the page is connected
   features: [] as string[],
   // set: the computers the page knows (an Agent's computer away, #10661)
@@ -39,7 +41,7 @@ vi.mock("./Composer", async (importOriginal) => ({
   Composer: ({ onSend, ...props }: NonNullable<typeof captured.composer> & { onSend: (out: Outgoing) => Promise<boolean> }) => {
     captured.onSend = onSend;
     captured.composer = props;
-    return null;
+    return props.top;
   },
 }));
 // one transcript for every render: a new one each time would re-run the sending bubble's echo check forever
@@ -64,9 +66,10 @@ vi.mock("../../lib/panel", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/panel")>(),
   usePanel: () => null,
 }));
+const sessionRoute = { name: "session", mid: "hub", sid: "c1" } as const;
 vi.mock("../../lib/router", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/router")>(),
-  useRoute: () => ({ name: "session", mid: "hub", id: "c1" }),
+  useRoute: () => sessionRoute,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 vi.mock("../assistant/AssistantChat", () => ({
@@ -80,8 +83,6 @@ vi.mock("../assistant/Tasks", () => ({
   QuickResultCard: () => null,
   RouteChip: () => null,
   AssistantActionBar: () => null,
-  TaskDock: () => null,
-  TaskQuestions: () => null,
 }));
 
 // the wait for an ultracode change to go through (#3428): the test says when
@@ -119,12 +120,14 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
+const { keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
 // ChatView's own React.lazy notice must be ready before the missing-chat assertions, not only lazyPage's registry.
 await import("./NotFoundNotice");
+const { preloadQueuePanel } = await import("./QueueStrip");
+await preloadQueuePanel();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
@@ -136,6 +139,7 @@ const flush = async () => {
 };
 
 beforeEach(() => {
+  openFirstScreenGateForRoute(sessionRoute);
   searchRenders.count = 0;
   localStorage.clear();
   resetMessageFeedback();
@@ -161,6 +165,7 @@ describe("the deferred search dialog", () => {
     expect(document.querySelector("[data-chat-search]")).toBeNull();
     const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
     expect(more).toBeTruthy(); act(() => more.click()); await flush();
+    if (!assistant) openAgentMore();
     const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
     expect(search).toBeTruthy();
     await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
@@ -177,6 +182,7 @@ describe("the deferred search dialog", () => {
       await act(async () => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
       const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!;
       await act(async () => more.click()); await flush();
+      openAgentMore();
       const search = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === t("chat-chatview.search_menu"))!;
       await act(async () => { search.click(); await import("./ChatSearch"); }); await flush();
       const input = document.querySelector<HTMLInputElement>("[data-chat-search] input")!;
@@ -289,6 +295,295 @@ describe("message feedback before runtime execution", () => {
   });
 });
 
+describe("the working chat's outgoing queue", () => {
+  const working = { machine_id: "hub", session_id: "c1", agent: "claude", state: "working", status: "working" } as Session;
+  const photos = ["iVBORw0KGgo=", "aW1hZ2U="].map((data) => ({ mime: "image/png", data }));
+  const rows = () => [...host.querySelectorAll("[data-queue-panel] [data-queue-row]")];
+  const sending = (row: Element) => row.querySelector('[role="status"]');
+  const previews = (row: Element) => [...row.querySelectorAll("[data-queue-photo-thumb]")].map((img) => img.getAttribute("src"));
+  const preview = (i: number) => `data:image/png;base64,${photos[i].data}`;
+  const bodies: { text: string; client_msg_id: string }[] = [];
+  const replies: ((r: Response) => void)[] = [];
+  const editQueue = vi.fn<(keep: number[]) => Response | Promise<Response>>();
+  let previousSession: Session | undefined;
+  const pushQueue = async (queued: string[]) => {
+    captured.session = { ...captured.session!, queued };
+    act(() => applyCompleteSessions([captured.session!])); await flush();
+  };
+  const open = async (session = working, assistant = false) => {
+    captured.session = session;
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />)); await flush();
+  };
+  const sendFromBox = (out: Outgoing) => {
+    let sent!: Promise<boolean>;
+    act(() => { sent = captured.onSend!(out); });
+    return sent;
+  };
+  const finish = async (i: number, sent: Promise<boolean>, response = json({})) => {
+    await act(async () => { replies[i](response); await sent; }); await flush();
+  };
+
+  beforeEach(() => {
+    previousSession = captured.session;
+    bodies.length = 0;
+    replies.length = 0;
+    editQueue.mockReset();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/messages")) {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Promise<Response>((resolve) => replies.push(resolve));
+      }
+      if (String(input).endsWith("/queue")) return Promise.resolve(editQueue(JSON.parse(String(init?.body)).keep));
+      return Promise.resolve(json({}));
+    }));
+  });
+  afterEach(() => {
+    captured.session = previousSession;
+  });
+
+  it.each(["push", "HTTP"] as const)("keeps one row when the %s arrives first", async (first) => {
+    await open();
+    const text = "Check the screenshot";
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    const [row] = rows();
+    expect(row).toBeDefined();
+    expect(row.textContent).toContain(text);
+    expect(sending(row)?.textContent).toBe(t("chat-segmentview.sending"));
+    expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    expect(host.querySelector('[data-message-feedback]')).toBeNull();
+    act(() => receiveMessageSend({ machine_id: "hub", session_id: "c1", client_msg_id: bodies[0].client_msg_id, state: "processing", at: "2026-11-12T10:00:00Z" }));
+    expect(sending(row)?.textContent).toBe(t("chat-segmentview.processing"));
+
+    if (first === "HTTP") {
+      await finish(0, sent);
+      expect(rows()).toEqual([row]);
+      expect(sending(row)).not.toBeNull();
+    }
+    await pushQueue([text]);
+    expect(rows()).toEqual([row]);
+    expect(sending(row)).toBeNull();
+    expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    if (first === "push") await finish(0, sent);
+    await pushQueue([]);
+    expect(rows()).toEqual([]);
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+    transcript.items = [{ id: "u-echo#0", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
+    expect(host.querySelectorAll('[data-user-bubble]')).toHaveLength(1);
+    expect(host.querySelector('[data-user-bubble][data-items="u-echo#0"]')).not.toBeNull();
+    transcript.items = [];
+  });
+
+  it.each(["codex_app_server", "codex_history"])("uses a queued receipt for %s and restores the native queue after remount", async (source_kind) => {
+    const text = "Native follow-up";
+    await open({ ...working, agent: "codex", source_kind, capabilities: { send: true, queue_edit: false, queue_send_now: false } });
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    expect(rows()).toHaveLength(0); // No guessed queue support for older turn/steer peers.
+    await finish(0, sent, json({ ok: true, queued: true }));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
+    expect(host.querySelector('[data-user-bubble]')).toBeNull();
+    await open({ ...captured.session!, state: "needs_you", status: "blocked" });
+    expect(rows()).toHaveLength(1); // Queue acceptance does not become delivery when the current turn blocks.
+    await pushQueue([text]);
+    expect(rows()).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(host);
+    await open(captured.session!);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain(text);
+    expect(rows()[0].querySelector('[data-queue-edit]')).toBeNull();
+    transcript.items = [{ id: "native-delivered", seq: 1, role: "user", kind: "text", text, client_msg_id: bodies[0].client_msg_id, ts: new Date().toISOString() }];
+    await pushQueue([]);
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')?.textContent).toContain(text);
+    expect(bodies).toHaveLength(1);
+    transcript.items = [];
+  });
+
+  it("does not label a Codex steer receipt as queued", async () => {
+    await open({ ...working, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } });
+    const sent = sendFromBox({ text: "Steered follow-up", images: [] });
+    await flush();
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('[data-user-bubble]')).not.toBeNull();
+  });
+
+  it("reveals a new send past the queue's fold and keeps it visible after confirmation", async () => {
+    const queued = ["First", "Second", "Third", "Fourth", "Fifth"];
+    await open({ ...working, queued });
+    expect(rows()).toHaveLength(3);
+    const sent = sendFromBox({ text: "Latest follow-up", images: [] });
+    await flush();
+    const row = rows().at(-1)!;
+    expect(rows()).toHaveLength(6);
+    expect(row.textContent).toContain("Latest follow-up");
+    expect(sending(row)).not.toBeNull();
+    await pushQueue([...queued, "Latest follow-up"]);
+    expect(rows().at(-1)).toBe(row);
+    expect(sending(row)).toBeNull();
+    await finish(0, sent);
+  });
+
+  const savedPhoto = (name: string) => `\n<attached_images>\npath: /tmp/${name}.png\n</attached_images>`;
+  const attached = '<persona-context kind="context" title="Excerpt">\nEarlier words\n</persona-context>\n> Quoted words\n<persona-file path="/tmp/notes.txt" kind="file" />';
+  it.each([
+    ["photo with text", "Please check this screen", "[Image #1]\n\nPlease check this screen" + savedPhoto("screen")],
+    ["photo only with a path", "", "[Image #1]" + savedPhoto("screen")],
+    ["photo only with stand-in words", "", "[Image #1] Please look at the image" + savedPhoto("screen")],
+    ["photo only with no paths in the queue", "", ""],
+    ["photo, file, quote and context", attached, "[Image #1]\n" + attached + savedPhoto("screen")],
+  ])("keeps the local preview and one row for a %s", async (_, text, raw) => {
+    await open();
+    const sent = sendFromBox({ text, images: [photos[0]] });
+    await flush();
+    const [row] = rows();
+    expect(previews(row)).toEqual([preview(0)]);
+    const thumb = row.querySelector("[data-queue-photo-thumb]");
+    if (text === attached) expect(row.querySelectorAll('[data-queue-mark="file"], [data-queue-mark="context"]')).toHaveLength(2);
+    await pushQueue([raw]);
+    expect(rows()).toEqual([row]);
+    expect(sending(row)).toBeNull();
+    expect(row.querySelector("[data-queue-photo-thumb]")).toBe(thumb);
+    expect(previews(row)).toEqual([preview(0)]);
+    expect(host.querySelector("[data-user-bubble]")).toBeNull();
+    await finish(0, sent);
+  });
+
+  it("does not borrow the local preview for queued entries with other attachments", async () => {
+    await open();
+    const sent = sendFromBox({ text: attached, images: [photos[0]] });
+    await flush();
+    const [local] = rows();
+    const other = "[Image #1]\n" + attached.replace("notes.txt", "other.txt") + savedPhoto("other");
+    await pushQueue([other]);
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toBe(local);
+    expect(sending(local)).not.toBeNull();
+    const actual = "[Image #1]\n" + attached + savedPhoto("screen");
+    await pushQueue([other, actual]);
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toBe(local);
+    expect(sending(local)).toBeNull();
+    expect(previews(local)).toEqual([preview(0)]);
+    await finish(0, sent);
+  });
+
+  it.each(["", "Same words"])("pairs one occurrence at a time for rapid identical sends (%j) and keeps the surviving photo", async (text) => {
+    await open({ ...working, queued: [text, text], queued_relayed: 1 });
+    const first = sendFromBox({ text, images: [photos[0]] });
+    const second = sendFromBox({ text, images: [photos[1]] });
+    await flush();
+    const [already, a, b] = rows();
+    expect(rows()).toHaveLength(3);
+    expect(bodies).toHaveLength(1);
+    expect(previews(already)).toEqual([]);
+    expect(previews(a)).toEqual([preview(0)]);
+    expect(previews(b)).toEqual([preview(1)]);
+    await pushQueue([text, text, text]);
+    expect(rows()).toEqual([already, a, b]);
+    expect(sending(a)).toBeNull();
+    expect(sending(b)).not.toBeNull();
+    await finish(0, first);
+    await pushQueue([text, text, text, text]);
+    await finish(1, second);
+    expect(rows()).toEqual([already, a, b]);
+    expect(sending(b)).toBeNull();
+
+    let editReply!: (r: Response) => void;
+    editQueue.mockImplementation(() => new Promise((resolve) => { editReply = resolve; }));
+    act(() => a.querySelector<HTMLButtonElement>("[data-queue-delete]")!.click()); await flush();
+    expect(editQueue).toHaveBeenCalledWith([0, 2]);
+    await pushQueue([text, text, text]);
+    await act(async () => editReply(json({ queue: [text, text, text] }))); await flush();
+    expect(rows()).toEqual([already, b]);
+    expect(previews(b)).toEqual([preview(1)]);
+    expect(host.querySelector("[data-user-bubble]")).toBeNull();
+  });
+
+  it("pulls a local follow-up back to the draft before its POST starts", async () => {
+    await open();
+    const { onDraftEvent } = await import("../../lib/drafts");
+    const restore = vi.fn();
+    const off = onDraftEvent("hub/c1", restore);
+    const first = sendFromBox({ text: "First", images: [] });
+    const second = sendFromBox({ text: "Pull this back", images: [photos[0]] });
+    try {
+      await flush();
+      act(() => rows()[1].querySelector<HTMLButtonElement>("[data-queue-edit]")!.click()); await flush();
+      expect(rows()).toHaveLength(1);
+      expect(restore.mock.calls.map(([event]) => event)).toEqual([
+        { type: "append", text: "Pull this back" },
+        { type: "image", image: { name: "photo-1.png", ...photos[0] } },
+      ]);
+      await finish(0, first);
+      await act(async () => { await second; });
+      expect(bodies.map((b) => b.text)).toEqual(["First"]);
+      expect(editQueue).not.toHaveBeenCalled();
+    } finally {
+      off();
+    }
+  });
+
+  it("honors Delete pressed during a POST once the queue push arrives, even if the HTTP reply fails late", async () => {
+    await open();
+    editQueue.mockReturnValue(json({ queue: ["Remove this"] }));
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    act(() => rows()[0].querySelector<HTMLButtonElement>("[data-queue-delete]")!.click()); await flush();
+    expect(editQueue).not.toHaveBeenCalled();
+    await pushQueue(["Remove this"]);
+    await finish(0, sent, json({ error: "Late refusal" }, 400));
+    expect(editQueue).toHaveBeenCalledExactlyOnceWith([]);
+    await pushQueue([]);
+    expect(rows()).toEqual([]);
+    expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
+    expect(localStorage.getItem(`outbox-msg:hub/c1/${bodies[0].client_msg_id}`)).toBeNull();
+  });
+
+  it.each(["idle", "send now", "Codex steer"])("keeps direct sends in the transcript (%s)", async (mode) => {
+    await open(mode === "idle" ? { ...working, state: "idle" } : mode === "Codex steer" ? { ...working, agent: "codex" } : working);
+    const sent = sendFromBox({ text: "Direct follow-up", images: [], sendNow: mode === "send now" });
+    await flush();
+    expect(host.querySelector('[data-user-bubble][data-send-state="sending"]')?.textContent).toContain("Direct follow-up");
+    expect(rows()).toEqual([]);
+    await finish(0, sent);
+  });
+
+  it("hands a refused send back to the failed outbox with its payload", async () => {
+    await open();
+    const sent = sendFromBox({ text: "Follow-up while offline", images: [photos[0]] });
+    await flush();
+    expect(rows()).toHaveLength(1);
+    await finish(0, sent, json({ delivered: "none", error: "Computer offline" }, 503));
+    expect(rows()).toEqual([]);
+    expect(host.querySelector('[data-outbox] [data-send-state="failed"]')?.textContent).toContain("Follow-up while offline");
+    expect(getState().outbox["hub/c1"]).toMatchObject([{ images: [photos[0]], state: "failed" }]);
+  });
+
+  it("hands a kept follow-up to the session's undelivered copy", async () => {
+    await open({ ...working, assistant: true }, true);
+    const text = "Try this when it comes back";
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    expect(rows()).toHaveLength(1);
+    const kept = { id: bodies[0].client_msg_id, text, at: "2026-11-17T10:00:00Z", state: "waiting" as const, attempts: 1 };
+    await finish(0, sent, json({ delivered: "later", undelivered: kept }, 202));
+    await act(async () => {
+      captured.session = { ...captured.session!, undelivered: [kept] };
+      applyCompleteSessions([captured.session]);
+    }); await flush();
+    expect(rows()).toEqual([]);
+    expect(host.querySelector("[data-outbox]")).toBeNull();
+    expect(host.querySelector('[data-user-bubble][data-send-state="failed"]')?.textContent).toContain(text);
+  });
+});
+
 describe("a refused send's card", () => {
   it("is said once, by the failed bubble with its one Retry, when the send failed with nothing to set up (the hub away, HTTP 500)", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -309,6 +604,8 @@ describe("a refused send's card", () => {
     reply = () => json({ error: "模型没接好", code: "model_missing", action: "connect_model" }, 409);
     await act(async () => void (await captured.onSend!({ text: "你好", images: [] })));
     await flush();
+    // the card comes with its own chunk (ReadinessCards.tsx): under load it is drawn a moment after the send
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull(), { timeout: 5000 });
     const card = host.querySelector('[data-testid="readiness-failure"]');
     expect(card?.textContent).toContain("模型没接好");
     // its button is the setup step; its old "重新发送" went: the bubble's 重试 is the one way to send again
@@ -323,7 +620,7 @@ describe("a refused send's card", () => {
     reply = () => json({ error: "模型没接好", code: "model_missing", action: "connect_model" }, 409);
     await act(async () => void (await captured.onSend!({ text: "你好", images: [] })));
     await flush();
-    expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="readiness-failure"]')).not.toBeNull(), { timeout: 5000 });
     reply = () => json({});
     await act(async () => void (await captured.onSend!({ text: "再来", images: [] })));
     await flush();
@@ -353,7 +650,7 @@ describe("a message that did not go, in an agent's chat (#1122)", () => {
     await flush();
     expect(kept).toBe(true); // the composer does not put the words back
     expect(failed()?.textContent).toContain("你好");
-    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("没发出去：会话已结束");
+    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("发送失败：会话已结束");
     expect(button("重试")).toBeDefined();
     expect(button("删除")).toBeDefined();
     expect(localStorage.getItem("draft:hub/c1")).toBeNull();
@@ -460,8 +757,22 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     transcript.items = [];
   });
   const inDoubt = () => json({ error: "The message may have been sent: the computer did not answer in time.", delivered: "unknown" }, 502);
+  const returnToTab = async () => {
+    localStorage.setItem("persona.token", "fixture-token");
+    vi.useFakeTimers();
+    const stop = startOutboxRechecks();
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(250);
+      });
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  };
 
-  it("offers read-only Check instead of Retry; an inconclusive answer sends nothing", async () => {
+  it("quietly checks on return to the tab and offers a manual Check only after an inconclusive answer", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -470,19 +781,63 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     answer(inDoubt());
     await act(async () => void (await sending));
     await flush();
-    const check = action(t("chat-outboxbubbles.check"));
-    expect(check).toBeDefined();
+    expect(action(t("chat-outboxbubbles.check"))).toBeUndefined();
     expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
     expect(action(t("chat-outboxbubbles.delete"))).toBeDefined();
 
+    vi.mocked(toast).mockClear();
+    await returnToTab();
+    const id = bodies[0].client_msg_id;
+    expect(transcript.reload).toHaveBeenCalledOnce();
+    expect(toast).not.toHaveBeenCalled();
+
+    const check = action(t("chat-outboxbubbles.check"));
+    expect(check).toBeDefined();
     await act(async () => check!.click());
     await flush();
-    const id = bodies[0].client_msg_id;
-    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).endsWith(`/ops/${id}`))).toBe(true);
-    expect(transcript.reload).toHaveBeenCalledOnce();
+    const checks = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith(`/ops/${id}`));
+    expect(checks.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "GET"]);
     expect(bodies).toHaveLength(1);
     expect(action(t("chat-outboxbubbles.check"))).toBeDefined();
     expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
+  });
+
+  it("shows a lookup failure, then offers a same-ID retry when the hub confirms no operation", async () => {
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
+    // Let the lazy status line start its initial usage read before swapping in the lookup responses.
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    let sending!: Promise<boolean>;
+    act(() => { sending = captured.onSend!({ text: "A message interrupted during reconnect", images: [] }); });
+    await flush();
+    answer(inDoubt());
+    await act(async () => void (await sending));
+    await returnToTab();
+    const id = bodies[0].client_msg_id;
+
+    const fetcher = vi.fn().mockResolvedValueOnce(json({ error: "lookup unavailable" }, 503))
+      .mockResolvedValueOnce(json({ error: "no such operation", code: "not_found" }, 404))
+      .mockResolvedValueOnce(json({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    expect(toast).toHaveBeenCalledWith(t("lib-outbox.delivery_check_failed"), "error");
+    expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
+
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    expect(action(t("chat-outboxbubbles.check"))).toBeUndefined();
+    expect(action(t("chat-outboxbubbles.retry"))).toBeDefined();
+    expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain(t("lib-outbox.delivery_not_recorded"));
+    expect(fetcher.mock.calls.map(([url, init]) => [url, init.method ?? "GET"])).toEqual([
+      [`/api/v1/ops/${id}`, "GET"], [`/api/v1/ops/${id}`, "GET"],
+    ]);
+
+    await act(async () => action(t("chat-outboxbubbles.retry"))!.click());
+    const [url, init] = fetcher.mock.calls[2];
+    expect(url).toBe("/api/v1/sessions/hub/c1/messages");
+    expect(JSON.parse(init.body)).toMatchObject({ ...bodies[0], client_msg_id: id });
+    expect(new Headers(init.headers).get("X-Persona-Op-Id")).toBe(id);
+    expect(failed()).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
   it("a late Check answer settles only its original bubble, never the next chat or its draft", async () => {
@@ -494,6 +849,8 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     answer(inDoubt());
     await act(async () => void (await sending));
     await flush();
+    await returnToTab();
+    transcript.reload.mockClear();
     const id = bodies[0].client_msg_id;
     let finish!: (r: Response) => void;
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).endsWith(`/ops/${id}`)
@@ -577,6 +934,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).includes("/ops/")
       ? Promise.resolve(json({ id: bodies[0].client_msg_id, kind: "message", target: { path: "/api/v1/sessions/hub/c1/messages" }, state: "unknown" }))
       : Promise.resolve(json({}))));
+    await returnToTab();
     await act(async () => action(t("chat-outboxbubbles.check"))!.click());
     await flush();
     expect(toast).toHaveBeenCalledWith(t("lib-outbox.still_held"), "info");
@@ -607,6 +965,23 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     act(() => setOutbox("hub/c1", kept.map((e) => ({ ...e, error: t("lib-outbox.delivery_unknown") }))));
     await flush();
     expect(line()?.textContent).toContain(t("lib-outbox.peer_unconfirmed"));
+  });
+
+  // The screenshot case (#9025 follow-up): a busy Claude whose Persona plugin is from before busy delivery got the
+  // message through its inbox, which did not take it. The bubble says why and what fixes it, across a reload too.
+  it("an unconfirmed relay to a session with an older Persona plugin says to reopen it on the computer", async () => {
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    let sending!: Promise<boolean>;
+    act(() => { sending = captured.onSend!({ text: "可以派 subagent 分头处理", images: [] }); });
+    await flush();
+    answer(json({ code: "peer_unconfirmed", error: "not taken", delivered: "unknown", delivered_as: "relayed", relay_reason: "plugin_outdated" }, 409));
+    await act(async () => void (await sending));
+    await flush();
+    const line = () => host.querySelector("[data-outbox] [data-in-doubt]");
+    expect(line()?.getAttribute("data-in-doubt")).toBe("unknown");
+    expect(line()?.textContent).toContain(t("lib-outbox.peer_unconfirmed_old_plugin"));
+    expect(getState().outbox["hub/c1"]![0].relay).toBe("plugin_outdated");
   });
 
   it("a refusal stays failed even with the same words in the chat", async () => {
@@ -646,7 +1021,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await act(async () => void (went = await captured.onSend!({ text: "再看看测试", images: [] })));
     await flush();
     expect(went).toBe(true); // the box is free: its stop button too, while the turn runs
-    expect(host.textContent).toContain("等 ultracode 的切换在这一轮结束后生效，再发这条");
+    expect(host.textContent).toContain("此消息将在本轮结束、ultracode 切换生效后自动发送");
     expect(host.textContent).toContain("再看看测试");
     expect(host.querySelector('[data-testid="readiness-failure"]')).toBeNull();
     reply = () => json({});
@@ -654,7 +1029,7 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     await flush();
     expect(bodies.map((b) => b.text)).toEqual(["再看看测试", "再看看测试"]);
     expect(bodies[1].client_msg_id).not.toBe(bodies[0].client_msg_id);
-    expect(host.textContent).not.toContain("等 ultracode 的切换");
+    expect(host.textContent).not.toContain("ultracode 切换生效后自动发送");
   });
 
   it("not through in time: it stays as a failed bubble that says why, the box empty", async () => {
@@ -826,6 +1201,43 @@ describe("accepted messages waiting for their transcript copy (#2792)", () => {
       act(() => root.render(null));
       vi.useRealTimers();
     }
+  });
+
+  it("keeps attached pictures on a sent message after switching to another conversation and back (#13830)", async () => {
+    const images = [
+      { mime: "image/jpeg", data: "AAAA" },
+      { mime: "image/png", data: "BBBB" },
+    ];
+    act(() => root.render(<ChatView key="c1" mid="hub" sid="c1" />));
+    await flush();
+    await act(async () => void (await captured.onSend!({ text: "Look at these two pictures", images })));
+    await flush();
+    const id = bodies[0].client_msg_id;
+    const key = `outbox-msg:hub/c1/${id}`;
+    expect(host.querySelectorAll("[data-user-bubble] img")).toHaveLength(2);
+    expect(localStorage.getItem(key)).not.toContain("AAAA");
+
+    // Switch to another conversation and back in the same tab (hosts key ChatView by conversation).
+    act(() => root.render(<ChatView key="c2" mid="hub" sid="c2" />));
+    await flush();
+    act(() => root.render(<ChatView key="c1" mid="hub" sid="c1" />));
+    await flush();
+    const restoredImgs = [...host.querySelectorAll(`[data-outbox="${id}"] [data-user-bubble] img`)].map((img) => img.getAttribute("src"));
+    expect(restoredImgs).toEqual(["data:image/jpeg;base64,AAAA", "data:image/png;base64,BBBB"]);
+    expect(host.querySelector(`[data-outbox="${id}"] [data-user-bubble]`)?.getAttribute("data-send-state")).toBe("sent");
+
+    // When the transcript echo arrives, the outbox entry settles and its images render from the transcript.
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Look at these two pictures", client_msg_id: id },
+      { id: "u1#1", seq: 1, role: "user", kind: "image", image: { mime: "image/jpeg", lazy: true }, client_msg_id: id },
+      { id: "u1#2", seq: 1, role: "user", kind: "image", image: { mime: "image/png", lazy: true }, client_msg_id: id },
+    ];
+    act(() => root.render(<ChatView key="c1" mid="hub" sid="c1" />));
+    await flush();
+    expect(host.querySelector(`[data-outbox="${id}"]`)).toBeNull();
+    expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-user-bubble] img")).toHaveLength(2);
+    expect(localStorage.getItem(key)).toBeNull();
   });
 });
 
@@ -1029,15 +1441,18 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
-  it("holds a runtime's box to its full row once that row says it takes no messages", async () => {
+  it("offers continuation when the runtime's full row says it takes no messages", async () => {
     const full = { machine_id: "hub", session_id: "c1", title: "Runtime chat", cwd: "/code", status: "idle", state: "idle", source_kind: "antigravity", capabilities: { read: true } } as Session;
     captured.session = full;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [full], remove: [], has_more: false, revision: "r", total: 1 } : {}))));
     try {
       act(() => root.render(<ChatView mid="hub" sid="c1" />));
-      await flush();
-      expect(captured.composer).toMatchObject({ disabled: true });
+      await vi.waitFor(async () => {
+        await flush();
+        const footer = host.querySelector("[data-readonly-agent-line]");
+        expect([...footer?.querySelectorAll("button") ?? []].map((button) => button.textContent)).toEqual([t("chat-readonly-agent.start_new")]);
+      });
     } finally {
       captured.features = [];
     }
@@ -1051,6 +1466,12 @@ describe("sending in order, and with no row yet", () => {
       history.replaceState(null, "", "/persona/nope-0000");
       act(() => root.render(<ChatView mid="hub" sid="nope-0000" assistant={assistant} />));
       await flush();
+      // The exact-session read and React.lazy resolution are asynchronous: wait for the visible notice, not a fixed
+      // number of event-loop turns (which still loses under a loaded full suite).
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+        expect(host.querySelector("[data-chat-not-found]")?.textContent).toContain(t("chat-notfoundnotice.body"));
+      });
       expect(host.querySelector("[data-chat-title]")?.textContent).toBe(t("chat-chatview.not_found_title"));
       expect(host.textContent).not.toContain("nope-0000");
       // The notice is a React.lazy chunk: it suspends once on its first render even when the module is in, so it is
@@ -1137,38 +1558,6 @@ describe("sending in order, and with no row yet", () => {
     } finally {
       transcript.firstRead = true;
     }
-  });
-});
-
-// A message Claude queued shows in the queue strip, not as a sending bubble too, a photo-only one included (#10871):
-// Claude's queue holds it as `[Image #1]` and its path, which no text matches.
-describe("a queued message is not drawn as a sending bubble too", () => {
-  const photo = { mime: "image/png", data: "iVBORw0KGgo=" };
-  const queued = (q: string[]) => ({ machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", state: "working", status: "working", queued: q }) as unknown as Session;
-  it.each([
-    ["with words", "Please check this screen", "[Image #1]\n\nPlease check this screen\n<attached_images>\npath: /tmp/a.png\n</attached_images>"],
-    ["a photo only", "", "[Image #1]\n<attached_images>\npath: /tmp/a.png\n</attached_images>"],
-    ["a photo only without paths", "", ""],
-  ])("%s", async (_, text, raw) => {
-    captured.session = queued([]);
-    reply = () => json({});
-    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
-    await act(async () => void (await captured.onSend!({ text, images: [photo] }))); await flush();
-    expect(host.querySelector("[data-user-bubble][data-send-state]")).not.toBeNull(); // sending, until the queue says where it is
-    captured.session = queued([raw]);
-    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
-    expect(host.querySelector("[data-user-bubble][data-send-state]")).toBeNull();
-  });
-  it("one queued photo hides one of two photo-only sends, not both", async () => {
-    captured.session = queued([]);
-    reply = () => json({});
-    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
-    await act(async () => void (await captured.onSend!({ text: "", images: [photo] }))); await flush();
-    await act(async () => void (await captured.onSend!({ text: "", images: [photo] }))); await flush();
-    expect(host.querySelectorAll("[data-user-bubble][data-send-state]")).toHaveLength(2);
-    captured.session = queued(["[Image #1]\n<attached_images>\npath: /tmp/a.png\n</attached_images>"]);
-    act(() => root.render(<ChatView mid="hub" sid="c1" />)); await flush();
-    expect(host.querySelectorAll("[data-user-bubble][data-send-state]")).toHaveLength(1);
   });
 });
 
@@ -1276,7 +1665,12 @@ describe("a message to an Agent whose computer is away", () => {
     captured.machines = [laptop];
     captured.features = ["agent_message_hold"];
     await shown();
-    expect(captured.composer?.placeholder).toBe(await awayLine());
+    const expectedPlaceholder = await awayLine();
+    // The placeholder arrives through a lazy import after the generic flush; wait for that rendered value itself.
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(captured.composer?.placeholder).toBe(expectedPlaceholder);
+    }, { timeout: 5000, interval: 20 });
     expect(captured.composer?.disabled).toBe(false);
     // back online, in the same open chat: the box says what it said before
     captured.machines = [{ ...laptop, online: true }];
@@ -1346,11 +1740,107 @@ describe("a message to an Agent whose computer is away", () => {
     expect(line?.className).toContain("text-red");
     const buttons = [...bubble!.querySelectorAll<HTMLButtonElement>('[role="alert"] button')];
     expect(buttons.map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.retry"), t("chat-outboxbubbles.delete")]);
+    // The lazy mode-changes watcher may issue its GET after Retry; let it finish before asserting the last request.
+    await act(async () => { await vi.dynamicImportSettled(); }); await flush();
     await act(async () => buttons[0].click()); await flush();
     expect(fetched().at(-1)).toEqual({ url: "/api/v1/sessions/hub/c1/held/k1/retry", method: "POST" });
     // without the manager's words: the plain line in the page's language
     captured.session = { ...agentRow, undelivered: [{ ...held, error: undefined }] };
     await shown();
     expect(host.querySelector('[data-undelivered="k1"] [role="status"] span')?.textContent).toBe(t("chat-undeliveredbubbles.held_waiting", { computer: "Synthetic laptop" }));
+  });
+});
+
+describe("Assistant send UX continuity", () => {
+  const prevItems = transcript.items;
+  afterEach(() => {
+    transcript.items = prevItems;
+    captured.features = [];
+  });
+
+  it("keeps the sending bubble solid and Processing feedback continuous across WS working before HTTP 200 and echo", async () => {
+    let resolvePost!: (r: Response) => void;
+    let clientMsgId = "";
+    captured.features = ["message_send_state"];
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Conversation",
+      cwd: "/code",
+      assistant: true,
+      capabilities: { send: true },
+      status: "idle",
+      state: "idle",
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Earlier turn", ts: "2026-11-30T10:00:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Done", ts: "2026-11-30T10:00:01Z" },
+    ];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/messages")) {
+        clientMsgId = String(JSON.parse(String(init?.body ?? "{}")).client_msg_id ?? "");
+        return new Promise<Response>((resolve) => { resolvePost = resolve; });
+      }
+      return Promise.resolve(json({}));
+    }));
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+
+    let sendPromise!: Promise<boolean>;
+    act(() => { sendPromise = captured.onSend!({ text: "Check this carefully", images: [] }); });
+    await flush();
+
+    // 1. Online sending bubble stays solid (no opacity-60) and immediate feedback shows "sending".
+    const sendingBubble = host.querySelector('[data-send-state="sending"] [data-hit-target]');
+    expect(sendingBubble).not.toBeNull();
+    expect(sendingBubble?.className).not.toContain("opacity-60");
+    expect(host.querySelector("[data-message-feedback]")?.getAttribute("data-message-feedback")).toBe("sending");
+
+    // 2. Hub receipt moves feedback to "processing".
+    act(() => {
+      receiveMessageSend({
+        type: "message_send_state",
+        machine_id: "hub",
+        session_id: "c1",
+        client_msg_id: clientMsgId,
+        state: "processing",
+        at: "2026-11-30T10:00:02.000000001Z",
+      });
+    });
+    await flush();
+    expect(host.querySelector("[data-message-feedback]")?.getAttribute("data-message-feedback")).toBe("processing");
+
+    // 3. Hub pushes `working` before HTTP 200 and before transcript echo (handoffAuthority clears sendFeedback):
+    //    Assistant chat has no dock bar, so Processing must stay continuously mounted with zero blank gap.
+    const workingRow = {
+      ...captured.session!,
+      status: "working" as const,
+      state: "working" as const,
+      state_since: "2026-11-30T10:00:02Z",
+    };
+    captured.session = workingRow;
+    act(() => { applyCompleteSessions([workingRow]); });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(host.querySelector('[data-work-group="live"]')).toBeNull();
+    expect(host.querySelector("[data-message-feedback]")?.getAttribute("data-message-feedback")).toBe("processing");
+    expect(host.querySelector('[data-send-state="sending"] [data-hit-target]')?.className).not.toContain("opacity-60");
+
+    // 4. HTTP 200 resolves while transcript echo still hasn't arrived: still solid and Processing stays visible.
+    resolvePost(json({ ok: true }));
+    await act(async () => void (await sendPromise));
+    await flush();
+    expect(host.querySelector("[data-message-feedback]")?.getAttribute("data-message-feedback")).toBe("processing");
+
+    // 5. Transcript echo arrives -> live work group mounts and Processing hands off cleanly in place.
+    transcript.items = [
+      ...(transcript.items as Item[]),
+      { id: "u2#0", seq: 3, role: "user", kind: "text", text: "Check this carefully", client_msg_id: clientMsgId, ts: "2026-11-30T10:00:02Z" } as Item,
+    ];
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    expect(host.querySelector("[data-message-feedback]")).toBeNull();
   });
 });

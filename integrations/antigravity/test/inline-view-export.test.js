@@ -75,6 +75,7 @@ test('unexported settled turn syncs final persisted item id once native transcri
   ]
   writeTranscriptFile(directory, 'transcript_full.jsonl', initial)
   await node.peer.call('session.watch', { session_id: SESSION })
+  const before = (await node.peer.call('session.items', { session_id: SESSION })).history
 
   await node.peer.call('session.send', { session_id: SESSION, text: 'Show me options.', assistant: true })
   await promptCount(1)
@@ -84,7 +85,7 @@ test('unexported settled turn syncs final persisted item id once native transcri
 
   await until('settled unexported turn pushed with temporary item id', () => {
     const batch = node.last('session.items')
-    return batch?.history?.includes(':settled:') &&
+    return batch?.history === before &&
       batch.items?.some((it) => it.role === 'assistant' && it.kind === 'text' && it.text === CARD_REPLY)
   }, 15_000)
   const tempBatch = node.last('session.items')
@@ -98,7 +99,7 @@ test('unexported settled turn syncs final persisted item id once native transcri
   ]
   writeTranscriptFile(directory, 'transcript_full.jsonl', partial)
   const duringPartial = await node.peer.call('session.items', { session_id: SESSION })
-  assert.ok(duringPartial.history.includes(':settled:'))
+  assert.equal(duringPartial.history, before)
   assert.equal(duringPartial.items.at(-1).id, tempReply.id)
 
   // Real flushed transcript has shifted step_index and a thinking block, producing the final stable #1 item id.
@@ -116,20 +117,22 @@ test('unexported settled turn syncs final persisted item id once native transcri
   ]
   writeTranscriptFile(directory, 'transcript_full.jsonl', flushed)
 
-  await until('rewritten session.items pushed with final persisted item id', () => {
+  await until('rewritten session.items emits a tip reset', () => {
     const batch = node.last('session.items')
-    return batch && !batch.history?.includes(':settled:') && batch.to_seq === 6 &&
-      batch.items?.some((it) => it.role === 'assistant' && it.kind === 'text' && it.id.startsWith('6@') && it.id.endsWith('#1'))
+    return batch && batch.history !== before && batch.to_seq === 6 &&
+      batch.from_seq === 6 && batch.items?.length === 0
   }, 15_000)
 
   const finalBatch = node.last('session.items')
-  const finalReply = finalBatch.items.findLast((it) => it.role === 'assistant' && it.kind === 'text')
-  assert.equal(finalBatch.from_seq, 0)
-  assert.notEqual(finalReply.id, tempReply.id)
-  assert.equal(finalReply.text, CARD_REPLY)
+  assert.deepEqual(finalBatch.items, [])
+  assert.equal(finalBatch.from_seq, finalBatch.to_seq)
 
   const page = await node.peer.call('session.items', { session_id: SESSION })
-  assert.equal(page.items.at(-1).id, finalReply.id)
+  const finalReply = page.items.findLast((it) => it.role === 'assistant' && it.kind === 'text')
+  assert.ok(finalReply.id.startsWith('6@') && finalReply.id.endsWith('#1'))
+  assert.notEqual(finalReply.id, tempReply.id)
+  assert.equal(finalReply.text, CARD_REPLY)
+  assert.equal(page.items.at(-1).kind, 'turn_duration')
 })
 
 test('unwatched settled turn clears unexportedTurns and publishes updated rev once native transcript flushes', { timeout: 20_000 }, async (t) => {
@@ -139,6 +142,7 @@ test('unwatched settled turn clears unexportedTurns and publishes updated rev on
     { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-01T00:00:01Z', content: 'Ready.' },
   ]
   writeTranscriptFile(directory, 'transcript_full.jsonl', initial)
+  const before = (await node.peer.call('session.items', { session_id: SESSION })).history
 
   await node.peer.call('session.send', { session_id: SESSION, text: 'Show options while unwatched.', assistant: true })
   await promptCount(1)
@@ -147,7 +151,7 @@ test('unwatched settled turn clears unexportedTurns and publishes updated rev on
 
   await until('unwatched settled turn exposes temporary item id', async () => {
     const page = await node.peer.call('session.items', { session_id: SESSION })
-    return page.history.includes(':settled:') && page.items.some((it) => it.role === 'assistant' && it.text === CARD_REPLY)
+    return page.history === before && page.items.some((it) => it.role === 'assistant' && it.text === CARD_REPLY)
   }, 15_000)
 
   const flushed = [
@@ -171,7 +175,7 @@ test('unwatched settled turn clears unexportedTurns and publishes updated rev on
   }, 15_000)
 
   const page = await node.peer.call('session.items', { session_id: SESSION })
-  assert.equal(page.history.includes(':settled:'), false)
+  assert.notEqual(page.history, before)
   const reply = page.items.findLast((it) => it.role === 'assistant' && it.kind === 'text')
   assert.ok(reply.id.startsWith('8@') && reply.id.endsWith('#1'), `expected final persisted id, got ${reply.id}`)
   assert.equal(reply.text, CARD_REPLY)
@@ -191,7 +195,8 @@ test('compact-to-full transcript transition at the same step_index pushes final 
     const batch = node.last('session.items')
     return batch?.history?.includes(':compact') && batch.to_seq === 2
   }, 15_000)
-  const compactReply = node.last('session.items').items.findLast((it) => it.role === 'assistant' && it.kind === 'text')
+  const compactReply = (await node.peer.call('session.items', { session_id: SESSION })).items
+    .findLast((it) => it.role === 'assistant' && it.kind === 'text')
   assert.ok(compactReply.id.endsWith('#0'))
 
   const full = [
@@ -203,9 +208,11 @@ test('compact-to-full transcript transition at the same step_index pushes final 
   await until('full transcript replaces compact history at the same step_index', () => {
     const batch = node.last('session.items')
     return batch && !batch.history?.includes(':compact') && batch.to_seq === 2 &&
-      batch.items?.some((it) => it.role === 'assistant' && it.kind === 'text' && it.id.endsWith('#1'))
+      batch.from_seq === 2 && batch.items?.length === 0
   }, 15_000)
-  const fullReply = node.last('session.items').items.findLast((it) => it.role === 'assistant' && it.kind === 'text')
+  const fullReply = (await node.peer.call('session.items', { session_id: SESSION })).items
+    .findLast((it) => it.role === 'assistant' && it.kind === 'text')
   assert.notEqual(fullReply.id, compactReply.id)
+  assert.ok(fullReply.id.endsWith('#1'))
   assert.equal(fullReply.text, CARD_REPLY)
 })

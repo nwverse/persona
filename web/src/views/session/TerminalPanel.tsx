@@ -7,10 +7,10 @@
 // Beside that single-pane surface the panel has a second, "Full view" (docs/integrations/terminal.md "Full herdr UI"): herdr's own
 // client with its sidebar, tabs and splits (terminal/FullTerminal.tsx). The header's switch chooses, and the two give
 // way to each other with a short slide and fade. Each surface draws its own controls into the header's slot.
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { resumeAgent, useResume } from "../../lib/agent-resume";
-import { isStoppedAgent, sessionTitle, stateOf } from "../../lib/format";
+import { isStoppedAgent, sessionTitle, activityOf } from "../../lib/format";
 import { machineWithHub } from "../../lib/mesh";
 import { registerShortcut } from "../../lib/shortcuts";
 import { getSession, useStore } from "../../lib/store";
@@ -47,7 +47,7 @@ import { KEYBAR_KEY, savedKeyBar } from "./terminal/keybar-pref";
 import { LinkStatus } from "./terminal/LinkStatus";
 import { PaneActions } from "./terminal/PaneActions";
 import { ModeToggle } from "./terminal/ModeToggle";
-import { ShortcutsEditor } from "./terminal/Shortcuts";
+import { ShortcutsEditor, ShortcutsPopover } from "./terminal/Shortcuts";
 import { lazyDialog } from "../LazyOverlay";
 import { Surface } from "./terminal/Surface";
 import { TerminalOptions } from "./terminal/TerminalOptions";
@@ -65,8 +65,9 @@ function useFeed(feed: TerminalFeed | null): FeedView | null {
   return useSyncExternalStore(feed?.subscribe ?? nothing, () => feed?.snapshot() ?? null);
 }
 
-/** The single-pane surface: the panel as it has always been, less its header (the panel draws that; this draws its controls into `slot`). */
-function PaneTerminal({
+/** The single-pane surface: the panel as it has always been, less its header (the panel draws that; this draws its controls
+ *  into `slot`). The Terminal page (`/shell`, views/terminal/ShellPage.tsx) draws it alone: no Full view, no mode switch. */
+export function PaneTerminal({
   mid,
   sid,
   cwd,
@@ -75,6 +76,15 @@ function PaneTerminal({
   live,
   resumable,
   onOffline,
+  compact,
+  fullSupported,
+  onSplit,
+  aboveKeyBar,
+  shortcutDefaults,
+  shortcutsInHeader,
+  tabItems,
+  omitPaneItems,
+  onFeed,
 }: {
   mid: string;
   sid: string;
@@ -87,16 +97,36 @@ function PaneTerminal({
   resumable?: boolean;
   /** Whether the stream says the session is not running (the panel's Resume line says the terminal is gone). */
   onOffline?: (offline: boolean) => void;
+  /** Compact standalone header: fold secondary actions into a single overflow menu. */
+  compact?: boolean;
+  fullSupported?: boolean;
+  onSplit?: () => void;
+  /** Drawn under the terminal, over the key bar (the Terminal page's bar of shells on a phone). */
+  aboveKeyBar?: ReactNode;
+  /** The saved commands shown while nobody edited them (the Terminal page's are a shell's, lib/terminal.ts). */
+  shortcutDefaults?: readonly string[];
+  /** The saved commands from a button in the header too, wherever the key bar is not shown (the Terminal page: a mouse
+   *  has no key bar by default), so every pointer reaches them. */
+  shortcutsInHeader?: boolean;
+  /** The tab's own items (the Terminal page's Rename tab…, Close tab), first in the compact header's ⋯. */
+  tabItems?: MenuItem[];
+  /** The pane's items the ⋯ leaves out, by key (PaneActions `omit`). */
+  omitPaneItems?: readonly string[];
+  /** Hands the terminal's feed to the page while this surface has it (the Terminal page types a command waiting for it,
+   *  views/terminal/pending-paste.ts); null once it goes. */
+  onFeed?: (feed: TerminalFeed | null) => void;
 }) {
   const session = useStore(() => getSession(mid, sid));
   const canDrive = useStore((s) => s.features.includes("terminal_control"));
   const host = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  const overflowAnchor = useRef<HTMLElement | null>(null);
   const [feed, setFeed] = useState<TerminalFeed | null>(null);
   const v = useFeed(feed);
   const [keyBar, setKeyBar] = useState(savedKeyBar);
   const [options, setOptions] = useState<HTMLElement | null>(null);
   const [editing, setEditing] = useState(false);
+  const [headerShortcuts, setHeaderShortcuts] = useState(false);
   const [labs, setLabs] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const [find, dispatchFind] = useReducer(findReducer, FIND_CLOSED);
@@ -119,6 +149,11 @@ function PaneTerminal({
   useEffect(() => {
     if (feed) feed.cwd = dir;
   }, [feed, dir]);
+  useEffect(() => {
+    if (!onFeed || !feed) return;
+    onFeed(feed);
+    return () => onFeed(null);
+  }, [feed, onFeed]);
 
   // Resume (#4754): once the Agent is back (the hub answered, or its row no longer says stopped) the stream is asked for
   // again at once instead of after the back-off.
@@ -135,11 +170,21 @@ function PaneTerminal({
   }, [back, stopped]);
 
   const streaming = v?.mode === "stream";
-  const takeBack = Boolean(v && streaming && v.wants && v.control === "declined" && v.why !== "unsupported");
-  const driving = v?.control === "active" || v?.control === "starting";
+  // The switch: a stream the hub lets this page drive, or a screen read that takes keys through /keys (#19343).
+  const switching = Boolean(v && ((streaming && canDrive) || v.screenKeys));
+  // Taken from this page: Take control again (a screen read only where it is fitted to the panel again: a touch device).
+  const takeBack = Boolean(v && (streaming || v.phoneFit) && v.wants && v.control === "declined" && v.why !== "unsupported");
+  // driving (or about to): no history above the screen; a terminal fitted to the panel too, which keeps the panel's size
+  const driving = v?.control === "active" || v?.control === "starting" || v?.control === "fitted";
+  const typing = Boolean(v?.typing);
   const drawn = Boolean(v?.screen);
   const older = v?.older ?? [];
-  const showKeyBar = Boolean(feed && v && keyBar && streaming && canDrive && v.wants);
+  const showKeyBar = Boolean(feed && v && keyBar && switching && v.wants);
+  // the header's saved commands: where they are asked for and the key bar (which has them) is not shown
+  const headerCommands = Boolean(shortcutsInHeader && feed && v && switching && v.wants && !showKeyBar);
+  useEffect(() => {
+    if (!typing || !headerCommands) setHeaderShortcuts(false);
+  }, [typing, headerCommands]);
 
   // A page of history placed above keeps what is on screen where it was; the drawn screen follows its end unless the
   // user scrolled up.
@@ -240,7 +285,7 @@ function PaneTerminal({
         window.getSelection()?.removeAllRanges();
       },
     };
-    return terminalMenu({ selection: menu?.selection ?? false, driving }).map((m) => ({
+    return terminalMenu({ selection: menu?.selection ?? false, driving: typing }).map((m) => ({
       key: m.key,
       label: m.label,
       icon: icons[m.key],
@@ -260,28 +305,82 @@ function PaneTerminal({
     >
       {slot && live && createPortal(
           <>
-            {v && <SizeLabel v={v} switching={Boolean(feed && canDrive && streaming)} />}
-            {feed && v && canDrive && streaming && <ModeSwitch v={v} onChange={(on) => feed.setWants(on)} />}
-            {feed && v && !driving && (
-              <IconButton
-                icon="wrap"
-                label={v.wrap ? t("session-terminalpanel.wrap_on") : t("session-terminalpanel.wrap_off")}
-                active={v.wrap}
-                onClick={() => feed.setWrap(!v.wrap)}
-              />
+            {v && <SizeLabel v={v} switching={Boolean(feed && switching)} />}
+            {feed && v && switching && <ModeSwitch v={v} onChange={(on) => feed.setWants(on)} />}
+            {headerCommands && feed && (
+              <span className="relative flex shrink-0">
+                <IconButton
+                  icon="bolt"
+                  label={t("session-terminal-keybar.shortcuts")}
+                  active={headerShortcuts}
+                  disabled={!typing}
+                  onClick={() => setHeaderShortcuts((o) => !o)}
+                />
+                {headerShortcuts && (
+                  <ShortcutsPopover
+                    placement="header"
+                    defaults={shortcutDefaults}
+                    // a pick types it and the terminal has the keyboard again: Return (or ↵) runs it, as at the prompt
+                    onPick={(text, run) => {
+                      feed.typeText(text, run);
+                      setHeaderShortcuts(false);
+                      feed.focus();
+                    }}
+                    onEdit={() => {
+                      setHeaderShortcuts(false);
+                      setEditing(true);
+                    }}
+                    onClose={() => setHeaderShortcuts(false)}
+                  />
+                )}
+              </span>
             )}
-            {onFiles && dir && <IconButton icon="folder" label={t("session-terminalpanel.files")} onClick={onFiles} className="max-lg:hidden" />}
-            <IconButton
-              icon="gear"
-              label={t("session-terminalpanel.settings")}
-              active={Boolean(options)}
-              disabled={!feed}
-              onClick={(e) => {
-                const target = e.currentTarget;
-                setOptions((o) => (o ? null : target));
-              }}
-            />
-            <IconButton icon="retry" label={t("session-terminalpanel.reconnect")} onClick={() => feed?.retry()} disabled={!feed} />
+            {compact ? (
+              <PaneActions
+                mid={mid}
+                sid={sid}
+                fullSupported={Boolean(fullSupported)}
+                onSplit={onSplit ?? (() => {})}
+                compact
+                omit={omitPaneItems}
+                onButton={(el) => { overflowAnchor.current = el; }}
+                extraItems={withTabItems(tabItems, [
+                  ...(feed && v && !driving && !typing ? [{
+                    key: "wrap",
+                    label: v.wrap ? t("session-terminalpanel.wrap_on") : t("session-terminalpanel.wrap_off"),
+                    icon: "wrap" as const,
+                    checked: v.wrap,
+                    onSelect: () => feed.setWrap(!v.wrap),
+                  }] : []),
+                  ...(onFiles && dir ? [{ key: "files", label: t("session-terminalpanel.files"), icon: "folder" as const, onSelect: onFiles }] : []),
+                  { key: "settings", label: t("session-terminalpanel.settings"), icon: "gear" as const, disabled: !feed, onSelect: () => setOptions(overflowAnchor.current) },
+                  { key: "reconnect", label: t("session-terminalpanel.reconnect"), icon: "retry" as const, disabled: !feed, onSelect: () => feed?.retry() },
+                ])}
+              />
+            ) : (
+              <>
+                {feed && v && !driving && !typing && (
+                  <IconButton
+                    icon="wrap"
+                    label={v.wrap ? t("session-terminalpanel.wrap_on") : t("session-terminalpanel.wrap_off")}
+                    active={v.wrap}
+                    onClick={() => feed.setWrap(!v.wrap)}
+                  />
+                )}
+                {onFiles && dir && <IconButton icon="folder" label={t("session-terminalpanel.files")} onClick={onFiles} className="max-lg:hidden" />}
+                <IconButton
+                  icon="gear"
+                  label={t("session-terminalpanel.settings")}
+                  active={Boolean(options)}
+                  disabled={!feed}
+                  onClick={(e) => {
+                    const target = e.currentTarget;
+                    setOptions((o) => (o ? null : target));
+                  }}
+                />
+                <IconButton icon="retry" label={t("session-terminalpanel.reconnect")} onClick={() => feed?.retry()} disabled={!feed} />
+              </>
+            )}
           </>,
           slot,
         )}
@@ -332,9 +431,10 @@ function PaneTerminal({
             {v.stale && !(resumable && v.offline) && <LinkStatus feed={feed} />}
             {v.uploading && <UploadStatus text={v.uploading} />}
             {takeBack && (
-              <div className="pointer-events-auto flex items-center gap-2 rounded-control bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised" style={{ animation: "fade-in 160ms ease-out both" }}>
+              <div className="pointer-events-auto flex items-center gap-2 rounded-[12px] bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised" style={{ animation: "fade-in 160ms ease-out both" }}>
                 <Icon name="info" size={13} className="shrink-0 text-ink-3" />
-                <span className="min-w-0 flex-1 truncate">{v.why === "taken" ? t("session-terminalpanel.taken_elsewhere") : v.note}</span>
+                {/* a stream taken by another device says so; a terminal fitted to this panel says who took it (the hub's words: someone at the computer, Orca's phone app) */}
+                <span className="min-w-0 flex-1 truncate" title={v.note || undefined}>{v.why === "taken" && streaming ? t("session-terminalpanel.taken_elsewhere") : v.note}</span>
                 <button
                   type="button"
                   onClick={() => feed.takeOver()}
@@ -365,7 +465,16 @@ function PaneTerminal({
           </div>
         )}
       </div>
-      {showKeyBar && feed && v && <KeyBar feed={feed} v={v} onEditShortcuts={() => setEditing(true)} />}
+      {aboveKeyBar === undefined ? (
+        showKeyBar && feed && v && <KeyBar feed={feed} v={v} onEditShortcuts={() => setEditing(true)} shortcutDefaults={shortcutDefaults} />
+      ) : (
+        // the page's bar and the key bar, one block the toasts keep clear of on a phone (ui/toast-lift.tsx); a page
+        // with no bar here (a desktop's, a layer behind) leaves the toasts where they are
+        <div data-toast-clear={aboveKeyBar !== null || undefined} className="shrink-0">
+          {aboveKeyBar}
+          {showKeyBar && feed && v && <KeyBar feed={feed} v={v} onEditShortcuts={() => setEditing(true)} shortcutDefaults={shortcutDefaults} />}
+        </div>
+      )}
       {options && feed && v && (
         <TerminalOptions
           anchor={options}
@@ -393,6 +502,7 @@ function PaneTerminal({
       <LabsDialog open={labs} onClose={() => setLabs(false)} />
       <ShortcutsEditor
         open={editing}
+        defaults={shortcutDefaults}
         onClose={() => {
           setEditing(false);
           feed?.focus();
@@ -414,7 +524,8 @@ function PaneTerminal({
           </>
         }
       >
-        <p className="text-[13px] leading-relaxed text-ink-2">{t("session-terminalpanel.busy_detail")}</p>
+        {/* read by screen, what holds it is Orca's own phone app: taking control fits the terminal to this screen instead */}
+        <p className="text-[13px] leading-relaxed text-ink-2">{v?.mode === "poll" ? t("session-terminalpanel.busy_detail_screen") : t("session-terminalpanel.busy_detail")}</p>
       </Dialog>
 
       <Dialog
@@ -438,6 +549,12 @@ function PaneTerminal({
   );
 }
 
+/** The tab's own items first in the ⋯, a hairline, then the terminal's. */
+function withTabItems(tab: MenuItem[] | undefined, rest: MenuItem[]): MenuItem[] {
+  if (!tab?.length) return rest;
+  return [...tab.map((it, i) => (i === 0 ? { ...it, divider: false } : it)), ...rest.map((it, i) => (i === 0 ? { ...it, divider: true } : it))];
+}
+
 /** Terminals whose mode was chosen with the switch in this page's life (the last choice and Settings decide for the others). */
 const chosen = new Map<string, TerminalMode>();
 
@@ -455,14 +572,19 @@ export function TerminalPanel({
   mid,
   sid,
   label,
+  context,
   cwd,
   onFiles,
   onClose,
   embedded,
+  standalone,
+  onToggleSidebar,
 }: {
   mid: string;
   sid: string;
   label?: string;
+  /** Secondary workspace / machine breadcrumb for the compact standalone header. */
+  context?: string;
   /** The pane's working directory when the page knows it (else the session's): dropped Files entries are named relative to it. */
   cwd?: string;
   /** Opens the Files panel beside the terminal (the terminal page; as a side panel the Files panel would replace this one). */
@@ -470,6 +592,10 @@ export function TerminalPanel({
   onClose: () => void;
   /** Shown under a header of the page's own (a session's terminal view): this panel's header shrinks to a toolbar of its controls. */
   embedded?: boolean;
+  /** Standalone terminal workspace card (/terminal/<mid>/<id>): collapses header and toolbar into one compact 44px bar. */
+  standalone?: boolean;
+  /** Narrow-screen sidebar drawer button inside the compact standalone bar. */
+  onToggleSidebar?: () => void;
 }) {
   const session = useStore(() => getSession(mid, sid));
   const machine = useStore((s) => machineWithHub(mid, s.machines));
@@ -533,9 +659,11 @@ export function TerminalPanel({
   const [paneOffline, setPaneOffline] = useState(false);
   const resume = useResume(mid, sid);
   const agentRow = Boolean(session && (!session.source_kind || isStoppedAgent(session)) && !session.assistant && !isPaneAddress(sid));
-  const resumable = agentRow && (isStoppedAgent(session) || (paneOffline && stateOf(session!) === "offline") || resume.phase === "resuming");
+  const resumable = agentRow && (isStoppedAgent(session) || (paneOffline && activityOf(session!) === "offline") || resume.phase === "resuming");
 
   const dir = cwd || session?.cwd || "";
+  const primaryTitle = label || (session ? sessionTitle(session) : "") || t("session-terminalpanel.title");
+  const contextText = context ?? machine;
   const subtitle = [label ?? (session ? sessionTitle(session) : ""), machine].filter(Boolean).join(" · ");
   // pane → full: the pane surface still drives its own pane while it fades, so the other opens after it
   const waitFor = (mode: TerminalMode) => (surfaces.from === "pane" && mode === "full" ? SURFACE_MS + 40 : 0);
@@ -543,12 +671,31 @@ export function TerminalPanel({
 
   return (
     <div ref={root} className="@container flex min-h-0 flex-1 flex-col">
-      {!embedded && <PanelHeader icon="terminal" title={t("session-terminalpanel.title")} subtitle={subtitle} onClose={onClose} />}
-      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1" data-terminal-toolbar>
-        {supported && <ModeToggle mode={surfaces.shown} onChange={choose} />}
-        <PaneActions key={key} mid={mid} sid={sid} fullSupported={supported} onSplit={() => choose("full")} />
-        <span ref={setSlot} className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2" />
-      </div>
+      {standalone ? (
+        <header data-terminal-header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md">
+          {onToggleSidebar && <IconButton icon="sidebar" label={t("shellswitch.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
+          <span aria-hidden data-terminal-icon className="flex size-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-inset text-ink-2">
+            <Icon name="terminal" size={13} />
+          </span>
+          <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-meta" title={[primaryTitle, contextText].filter(Boolean).join(" · ")}>
+            <span className="truncate font-medium text-ink">{primaryTitle}</span>
+            {contextText && <span className="min-w-0 shrink truncate text-label text-ink-3">· {contextText}</span>}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {supported && <ModeToggle mode={surfaces.shown} onChange={choose} />}
+            <span ref={setSlot} className="flex shrink-0 items-center gap-1.5" />
+          </div>
+        </header>
+      ) : (
+        <>
+          {!embedded && <PanelHeader icon="terminal" title={t("session-terminalpanel.title")} subtitle={subtitle} onClose={onClose} />}
+          <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1" data-terminal-toolbar>
+            {supported && <ModeToggle mode={surfaces.shown} onChange={choose} />}
+            <PaneActions key={key} mid={mid} sid={sid} fullSupported={supported} onSplit={() => choose("full")} />
+            <span ref={setSlot} className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2" />
+          </div>
+        </>
+      )}
       {resumable && <ResumeLine mid={mid} sid={sid} closed={paneOffline} />}
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {order.map((mode) => {
@@ -556,7 +703,19 @@ export function TerminalPanel({
           return (
             <Surface key={mode} leaving={leaving} enter={!leaving && surfaces.from !== null} dir={slideFrom(surfaces.shown)}>
               {mode === "pane" ? (
-                <PaneTerminal mid={mid} sid={sid} cwd={cwd} onFiles={onFiles} slot={slot} live={!leaving} resumable={resumable} onOffline={setPaneOffline} />
+                <PaneTerminal
+                  mid={mid}
+                  sid={sid}
+                  cwd={cwd}
+                  onFiles={onFiles}
+                  slot={slot}
+                  live={!leaving}
+                  resumable={resumable}
+                  onOffline={setPaneOffline}
+                  compact={standalone}
+                  fullSupported={supported}
+                  onSplit={() => choose("full")}
+                />
               ) : (
                 <FullTerminal
                   mid={mid}
@@ -568,6 +727,7 @@ export function TerminalPanel({
                   delay={waitFor(mode)}
                   onFallback={() => choose("pane")}
                   onFailed={fallBack}
+                  compact={standalone}
                 />
               )}
             </Surface>
@@ -608,6 +768,7 @@ function HistoryStatus({ v, onLoad }: { v: FeedView; onLoad: () => void }) {
         {t("session-terminalpanel.loading_older")}
       </div>
     );
+  if (v.dropped) return <div className={cls}>{t("session-terminalpanel.history_dropped")}</div>;
   if (v.atLimit) return <div className={cls}>{t("session-terminalpanel.history_limit")}</div>;
   if (!v.hasOlder) return <div className={cls}>{t("session-terminalpanel.history_start")}</div>;
   return (
@@ -629,8 +790,9 @@ function SizeLabel({ v, switching }: { v: FeedView; switching: boolean }) {
   if (!v.ready || !v.loaded) return null;
   if (v.control === "starting") return <span className="hidden shrink-0 whitespace-nowrap text-[11.5px] text-ink-3 @md:inline">{t("session-terminalpanel.size_starting")}</span>;
   // The switch is the truth only when it shows what happens: "Take control" while the keys go in, or "View only" chosen.
-  if (switching && (v.control === "active" || !v.wants)) return null;
-  const title = v.mode === "poll" ? t("session-terminalpanel.size_poll_hint") : t("session-terminalpanel.size_watch_hint");
+  if (switching && (v.typing || !v.wants)) return null;
+  const title =
+    v.mode !== "poll" ? t("session-terminalpanel.size_watch_hint") : v.pollFast ? t("session-terminalpanel.size_poll_fast_hint") : t("session-terminalpanel.size_poll_hint");
   return (
     <span title={title} className="hidden shrink-0 whitespace-nowrap text-[11.5px] text-ink-3 @md:inline">
       {t("session-terminalpanel.size_watch_only")}
@@ -640,15 +802,21 @@ function SizeLabel({ v, switching }: { v: FeedView; switching: boolean }) {
 
 /**
  * "Take control (can type)": the pane takes the panel's size and keys go in; "View only": the pane as the computer has it. The words say
- * the difference; the hint adds the grid in plain columns and rows (#3667).
+ * the difference; the hint adds the grid in plain columns and rows (#3667). A terminal read by screen (#19343): Control types
+ * into it through `/keys`, fitted to the panel where the hub fitted it (a touch device) and at the computer's size elsewhere;
+ * the hints say which, and how often the screen is read.
  */
 function ModeSwitch({ v, onChange }: { v: FeedView; onChange: (drive: boolean) => void }) {
   const drive = v.wants;
-  const grid = v.cols && v.rows ? { cols: v.cols, rows: v.rows } : null;
-  const withGrid = (hint: string, key: string) => (grid ? `${hint}\n${t(key, grid)}` : hint);
+  const read = v.mode === "poll";
+  // a screen read has a grid of its own only fitted (the panel's xterm is not the pane's size)
+  const grid = read ? (v.control === "fitted" ? v.fit : null) : v.cols && v.rows ? { cols: v.cols, rows: v.rows } : null;
+  const pace = !read ? "" : v.pollFast ? t("session-terminalpanel.size_poll_fast_hint") : t("session-terminalpanel.size_poll_hint");
+  const lines = (...parts: string[]) => parts.filter(Boolean).join("\n");
+  const control = read && !grid ? t("session-terminalpanel.mode_control_read_hint") : t("session-terminalpanel.mode_control_hint");
   const options: [string, boolean, string][] = [
-    [t("session-terminalpanel.mode_control"), true, withGrid(t("session-terminalpanel.mode_control_hint"), "session-terminalpanel.grid_panel")],
-    [t("session-terminalpanel.mode_watch"), false, withGrid(t("session-terminalpanel.mode_watch_hint"), "session-terminalpanel.grid_pane")],
+    [t("session-terminalpanel.mode_control"), true, lines(control, grid ? t("session-terminalpanel.grid_panel", grid) : "", pace)],
+    [t("session-terminalpanel.mode_watch"), false, lines(t("session-terminalpanel.mode_watch_hint"), grid && !read ? t("session-terminalpanel.grid_pane", grid) : "", pace)],
   ];
   return (
     <SegmentedTrack

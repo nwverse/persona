@@ -164,10 +164,11 @@ class AgentsPaginationScreenTest {
         assertTrue("the reader is below the beginning of the viewport", before > viewport.top + viewport.height / 4)
         rule.onNodeWithText(first.title.orEmpty()).assertIsDisplayed()
 
-        // The first visible session stays Working. The reader and its neighbors move well above it when they become Unread.
+        // The first visible session stays Working. The reader and its neighbors move well above it when the manager ranks
+        // their unseen replies first (`view.rank`, #15397).
         rule.runOnIdle {
             repository.sessions.value = repository.sessions.value.map { session ->
-                if (session.key in promoted) session.copy(state = "unread", status = "done") else session
+                if (session.key in promoted) session.copy(state = "unread", status = "done", view = promotedView) else session
             }
         }
         rule.waitUntil(5_000) {
@@ -252,7 +253,7 @@ class AgentsPaginationScreenTest {
 
         rule.runOnIdle {
             repository.sessions.value = repository.sessions.value.map { session ->
-                if (session.key in promoted) session.copy(state = "unread", status = "done") else session
+                if (session.key in promoted) session.copy(state = "unread", status = "done", view = promotedView) else session
             }
         }
         rule.waitUntil(5_000) {
@@ -271,7 +272,7 @@ class AgentsPaginationScreenTest {
         val search = rule.onNode(hasSetTextAction())
         search.performTextInput("OA")
         search.assertTextContains("OA")
-        search.performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
+        search.performSemanticsAction(SemanticsActions.SetSelection) { val _ = it(1, 1, false) }
         search.performTextInput("R")
         search.assertTextContains("ORA")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
@@ -414,4 +415,8 @@ class AgentsPaginationScreenTest {
         override fun back() = Unit
         override fun selectTab(tab: AppTab) = Unit
     }
+
+    /** An unseen reply the manager ranks above the working rows (the list sorts by `view.rank` only). */
+    private val promotedView = persona.core.contracts.generated.AgentView(persona.core.contracts.generated.AgentPhase.Done,
+        persona.core.contracts.generated.ReasonUnseen(), rank = 5)
 }

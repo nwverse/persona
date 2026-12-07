@@ -2,6 +2,7 @@
 // Agent rows" says. The model is the composer's model pill (#5032), not the usage row's.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { t } from "../../i18n";
 import { setAgentDetails } from "../../lib/context-usage";
 import type { Session } from "../../lib/types";
 import { ContextMeter } from "./ContextMeter";
@@ -36,26 +37,70 @@ describe("ContextMeter", () => {
     expect(html).toContain("text-orange");
     expect(html).toContain("/compact");
   });
-  it("shows nothing while the window is unknown, the model alone included", () => {
+  it("shows nothing for a model without any observed usage", () => {
     setAgentDetails(true);
-    expect(renderToStaticMarkup(<ContextMeter session={{ ...s, context_window: undefined }} />)).toBe("");
+    expect(renderToStaticMarkup(<ContextMeter session={{ ...s, context_tokens: undefined, context_window: undefined }} />)).toBe("");
   });
   it("names both shares for assistive technology and in the tooltip", () => {
     const html = renderToStaticMarkup(<ContextMeter session={s} />);
     expect(html).toMatch(/^<button type="button" aria-haspopup="dialog" aria-expanded="false"/);
-    expect(html).toContain('aria-label="上下文 39%（已用），还剩 61%"');
-    expect(html).toContain('role="progressbar" aria-label="上下文 39%（已用），还剩 61%" aria-valuenow="39"');
-    expect(html).toMatch(/title="上下文 39%（已用），还剩 61%\n上下文是 Agent/);
-    expect(html).toContain('aria-description="上下文是 Agent 在这段对话里能记住的量');
+    expect(html).toContain('aria-label="上下文已用 39%，剩余 61%"');
+    expect(html).toContain('role="progressbar" aria-label="上下文已用 39%，剩余 61%" aria-valuenow="39"');
+    expect(html).toMatch(/title="上下文已用 39%，剩余 61%\n上下文表示 Agent/);
+    expect(html).toContain('aria-description="上下文表示 Agent 在当前对话中能够记住的内容容量');
     expect(html).not.toContain("opus");
   });
   it("keeps the labelled share and popover button in compact mode", () => {
     const html = renderToStaticMarkup(<ContextMeter session={s} compact />);
     expect(html).toMatch(/^<button type="button" aria-haspopup="dialog"/);
     expect(html).toContain(">上下文 39%<");
-    expect(html).toContain('aria-label="上下文 39%（已用），还剩 61%"');
+    expect(html).toContain('aria-label="上下文已用 39%，剩余 61%"');
     expect(html).not.toContain("progressbar");
     expect(html).not.toContain("opus");
-    expect(renderToStaticMarkup(<ContextMeter session={{ ...s, context_window: undefined }} compact />)).toBe("");
+    expect(renderToStaticMarkup(<ContextMeter session={{ ...s, context_tokens: 0 }} compact />)).toBe("");
+  });
+  it("shows current agy context ahead of cumulative usage when the window is unknown", () => {
+    const html = renderToStaticMarkup(
+      <ContextMeter session={{ ...s, agent: "agy", model: "custom", context_tokens: 7200, context_window: 0 }}
+        items={[{ id: "1", seq: 1, role: "assistant", kind: "text", usage: [{ in: 25_000 }] }]} />,
+    );
+    expect(html).toContain(t("context.current_tokens", { tokens: "7.2K" }));
+    expect(html).not.toMatch(/progressbar|%|25K/);
+  });
+  it("shows a compact token pill when context window is unknown but item token usage exists", () => {
+    const html = renderToStaticMarkup(
+      <ContextMeter
+        session={{ ...s, context_tokens: undefined, context_window: undefined, assistant: true }}
+        items={[{ id: "1", seq: 1, role: "assistant", kind: "text", usage: [{ in: 2500, out: 1500 }] }]}
+        assistant
+      />,
+    );
+    expect(html).toContain("4K tok");
+    expect(html).not.toContain("progressbar");
+  });
+  it("deduplicates subagent reports by per-field maxima so the pill total matches aggregateSessionTokens", () => {
+    const html = renderToStaticMarkup(
+      <ContextMeter
+        session={{ ...s, context_tokens: undefined, context_window: undefined }}
+        items={[
+          {
+            id: "1",
+            seq: 1,
+            role: "assistant",
+            kind: "text",
+            usage: [{ id: "sub-1", model: "anthropic/claude-opus-4-5", in: 1200, out: 400 }],
+          },
+          {
+            id: "2",
+            seq: 2,
+            role: "assistant",
+            kind: "text",
+            usage: [{ id: "sub-1", model: "claude-opus-4-5-20250929", in: 900, out: 700 }],
+          },
+        ]}
+      />,
+    );
+    // max(1200, 900) + max(400, 700) = 1900 -> 1.9K tok (not max(1600, 1600) = 1.6K tok)
+    expect(html).toContain("1.9K tok");
   });
 });

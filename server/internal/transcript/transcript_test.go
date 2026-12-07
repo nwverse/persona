@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -171,13 +173,109 @@ func testSnapshotIsStripped(t *testing.T, tag string) {
 	}
 }
 
-// /compact (typed, or sent by Persona to an idle assistant conversation) is a notice, not a message: it must not count
-// as activity either, or a compacted conversation would turn up unread.
+// Resource labels are Antigravity export syntax, not generic user-message markup.
+func TestOtherEnginesPreserveContextResourceLabels(t *testing.T) {
+	const text = "Content of persona-context:///snapshot.txt:\nPlease reply OK."
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, line string
+		codex      bool
+	}{
+		{"Claude", `{"type":"user","uuid":"u1","message":{"role":"user","content":` + string(quoted) + `}}`, false},
+		{"Codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":` + string(quoted) + `}]}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := only(t, ParseLine(1, []byte(tc.line), &Meta{Codex: tc.codex}))
+			if it.Role != "user" || it.Text != text {
+				t.Fatalf("got %+v, want literal user text %q", it, text)
+			}
+		})
+	}
+}
+
+// /compact (typed, or sent by Persona with instructions to compact an assistant conversation) is a notice, not a
+// message: it must not count as a user turn or activity either, or a compacted conversation would turn up unread.
 func TestCompactCommandIsANotice(t *testing.T) {
 	items, meta := parse(t, `{"type":"user","uuid":"u1","timestamp":"2026-11-01T07:00:00Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}`)
 	it := only(t, items)
-	if it.Role != "system" || it.Kind != proto.KindNotice || it.Text != "压缩上下文" || !meta.LastActivity.IsZero() {
-		t.Fatalf("got %+v, activity %v", it, meta.LastActivity)
+	if it.Role != "system" || it.Kind != proto.KindNotice || it.Text != "压缩上下文" || !meta.LastActivity.IsZero() || meta.Turns != 0 {
+		t.Fatalf("got %+v, activity %v, turns %d", it, meta.LastActivity, meta.Turns)
+	}
+}
+
+func TestCompactCommandWithInstructionsIsANotice(t *testing.T) {
+	command := func(args string) string {
+		return "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args>" + args + "</command-args>"
+	}
+	marshalLine := func(t *testing.T, v map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	cases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "zh-Hans managed instructions",
+			line: marshalLine(t, map[string]any{
+				"type": "user", "uuid": "u1", "timestamp": "2026-11-01T07:00:00Z",
+				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("zh-Hans"))},
+			}),
+		},
+		{
+			name: "en managed instructions",
+			line: marshalLine(t, map[string]any{
+				"type": "user", "uuid": "u2", "timestamp": "2026-11-01T07:00:00Z",
+				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("en"))},
+			}),
+		},
+		{
+			name: "ja managed instructions",
+			line: marshalLine(t, map[string]any{
+				"type": "user", "uuid": "u3", "timestamp": "2026-11-01T07:00:00Z",
+				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("ja"))},
+			}),
+		},
+		{
+			name: "block array with persona-context and instructions",
+			line: marshalLine(t, map[string]any{
+				"type": "user", "uuid": "u4", "timestamp": "2026-11-01T07:00:00Z",
+				"message": map[string]any{
+					"role": "user",
+					"content": []map[string]any{
+						{"type": "text", "text": "<persona-context>\nsnapshot\n</persona-context>"},
+						{"type": "text", "text": command(prompts.RenderCompactInstructions("zh-Hans"))},
+					},
+				},
+			}),
+		},
+		{
+			name: "system local_command with custom focus",
+			line: marshalLine(t, map[string]any{
+				"type": "system", "subtype": "local_command", "uuid": "s1", "timestamp": "2026-11-01T07:00:00Z",
+				"content": command("focus on auth tests"),
+			}),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			items, meta := parse(t, tc.line)
+			it := only(t, items)
+			if it.Role != "system" || it.Kind != proto.KindNotice || it.Text != CompactNotice {
+				t.Fatalf("got %+v, want system notice %q", it, CompactNotice)
+			}
+			if !meta.LastActivity.IsZero() || meta.Turns != 0 || meta.FirstUser != "" || meta.TurnOpen {
+				t.Fatalf("unexpected meta mutation: activity=%v turns=%d firstUser=%q turnOpen=%v",
+					meta.LastActivity, meta.Turns, meta.FirstUser, meta.TurnOpen)
+			}
+		})
 	}
 }
 
@@ -514,6 +612,43 @@ func TestFirstUserFromContentBlocks(t *testing.T) {
 	}
 }
 
+// A busy Claude Code turn absorbs a supervision send as a queued_command whose prompt is three blocks.
+// The relay id in the message-source block survives the snapshot and the interjection, and the item stays queued.
+func TestQueuedCommandSupervisionKeepsRelayID(t *testing.T) {
+	const relayID = "relay-ef32e35ccac983c49fc6771c"
+	sent := prompts.RelayMessageText("supervision digest", &proto.MessageSource{Kind: proto.SourceSupervision}, relayID)
+	blocks := []map[string]string{
+		{"type": "text", "text": "<persona-context>snapshot</persona-context>"},
+		{"type": "text", "text": prompts.RenderInterject(prompts.Interject{})},
+		{"type": "text", "text": sent},
+	}
+	raw, err := json.Marshal(map[string]any{
+		"type":      "attachment",
+		"uuid":      "absorbed",
+		"timestamp": "2026-12-01T11:58:55.211Z",
+		"attachment": map[string]any{
+			"type":        "queued_command",
+			"commandMode": "prompt",
+			"delivery_id": "8d5488aa-5a8d-49cb-be73-403925f81bab",
+			"prompt":      blocks,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta Meta
+	items := ParseLine(1, raw, &meta)
+	if len(items) != 1 || items[0].Role != "user" || items[0].Kind != proto.KindText || !items[0].Queued {
+		t.Fatalf("items = %+v", items)
+	}
+	if got := prompts.RelayMessageID(items[0].Text); got != relayID {
+		t.Fatalf("relay id = %q, want %q\ntext: %s", got, relayID, items[0].Text)
+	}
+	if items[0].ClientMsgID != "" {
+		t.Fatalf("runtime delivery_id became ClientMsgID %q", items[0].ClientMsgID)
+	}
+}
+
 func TestQueuedInputShowsAsUserText(t *testing.T) {
 	var m Meta
 	items := ParseLine(1, []byte(`{"type":"attachment","uuid":"a","attachment":{"type":"queued_command","prompt":"顺便修一下这个","commandMode":"prompt","origin":{"kind":"human"}}}`), &m)
@@ -568,6 +703,33 @@ func TestQueueOperations(t *testing.T) {
 	ParseLine(9, []byte(`{"type":"queue-operation","operation":"popAll","content":"B"}`), &m)
 	if len(m.Queue) != 0 {
 		t.Fatalf("queue after popAll = %v", m.Queue)
+	}
+}
+
+func TestQueueOperationPopOne(t *testing.T) {
+	var m Meta
+	for i, l := range []string{
+		`{"type":"queue-operation","operation":"enqueue","content":"first"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"second"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"third"}`,
+		`{"type":"queue-operation","operation":"popOne","content":"second"}`,
+	} {
+		ParseLine(i+1, []byte(l), &m)
+	}
+	if len(m.Queue) != 2 || m.Queue[0] != "first" || m.Queue[1] != "third" {
+		t.Fatalf("queue after matching popOne = %v", m.Queue)
+	}
+	ParseLine(5, []byte(`{"type":"queue-operation","operation":"popOne"}`), &m)
+	if len(m.Queue) != 1 || m.Queue[0] != "third" {
+		t.Fatalf("queue after empty-content popOne = %v", m.Queue)
+	}
+	ParseLine(6, []byte(`{"type":"queue-operation","operation":"popOne","content":"third"}`), &m)
+	if len(m.Queue) != 0 {
+		t.Fatalf("queue after last popOne = %v", m.Queue)
+	}
+	ParseLine(7, []byte(`{"type":"queue-operation","operation":"popOne","content":"missing"}`), &m)
+	if len(m.Queue) != 0 {
+		t.Fatalf("queue after popOne on empty queue = %v", m.Queue)
 	}
 }
 
@@ -665,19 +827,19 @@ func TestBackgroundTaskOutcomeRetention(t *testing.T) {
 
 	// Reusing an id clears its old outcome instead of showing it for the new run.
 	meta.pend("tu2", proto.BackgroundTask{Kind: "shell", Command: "make test again", StartedAt: end.Add(time.Second)})
-	meta.backgroundStarted("tu2", "Command running in background with ID: shell. Output is being written to: /tmp/new.out", false, end.Add(time.Second))
+	meta.backgroundStarted("tu2", "Command running in background with ID: shell. Output is being written to: /tmp/new.out", false, end.Add(time.Second), nil)
 	if len(meta.BackgroundEnded) != 0 || len(meta.Background) != 1 || meta.Background[0].Command != "make test again" {
 		t.Fatalf("id reuse: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
 
 	// A denied stop leaves the command running. Only a successful result records the stop.
 	meta.trackBackground("stop", "TaskStop", json.RawMessage(`{"task_id":"shell"}`), end.Add(2*time.Second))
-	meta.backgroundStarted("stop", "Permission denied", true, end.Add(2*time.Second))
+	meta.backgroundStarted("stop", "Permission denied", true, end.Add(2*time.Second), nil)
 	if len(meta.Background) != 1 || len(meta.BackgroundEnded) != 0 {
 		t.Fatalf("denied stop: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
 	meta.trackBackground("stop2", "TaskStop", json.RawMessage(`{"task_id":"shell"}`), end.Add(3*time.Second))
-	meta.backgroundStarted("stop2", "Stopped background task shell", false, end.Add(3*time.Second))
+	meta.backgroundStarted("stop2", "Stopped background task shell", false, end.Add(3*time.Second), nil)
 	if len(meta.Background) != 0 || len(meta.BackgroundEnded) != 1 {
 		t.Fatalf("stop: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
@@ -704,11 +866,11 @@ func TestBackgroundTaskOutcomeRetention(t *testing.T) {
 	meta.Background = nil
 	meta.BackgroundEnded = nil
 	for i := range backgroundEndedKept + 2 {
-		id := strconv.Itoa(i)
-		meta.Background = append(meta.Background, proto.BackgroundTask{ID: id, Kind: "shell", StartedAt: start})
-		meta.finishBackground(id, "completed", nil, "", end.Add(time.Duration(i)*time.Second))
+		id := proto.BackgroundTaskID(strconv.Itoa(i))
+		meta.Background = append(meta.Background, proto.BackgroundTask{ID: id, Kind: proto.BackgroundTaskKindShell, StartedAt: start})
+		meta.finishBackground(id, proto.BackgroundTaskStatusCompleted, nil, "", end.Add(time.Duration(i)*time.Second))
 	}
-	if len(meta.BackgroundEnded) != backgroundEndedKept || meta.BackgroundEnded[0].ID != "2" || meta.BackgroundEnded[len(meta.BackgroundEnded)-1].ID != strconv.Itoa(backgroundEndedKept+1) {
+	if len(meta.BackgroundEnded) != backgroundEndedKept || meta.BackgroundEnded[0].ID != "2" || meta.BackgroundEnded[len(meta.BackgroundEnded)-1].ID != proto.BackgroundTaskID(strconv.Itoa(backgroundEndedKept+1)) {
 		t.Fatalf("bounded history: %+v", meta.BackgroundEnded)
 	}
 }
@@ -1238,5 +1400,75 @@ func TestQueuedSystemNoticeIsNotAUserMessage(t *testing.T) {
 	parse(queue("popAll", "A"))
 	if len(m.Queue) != 0 {
 		t.Fatalf("queue = %q, want it empty", m.Queue)
+	}
+}
+
+func TestSnapshotStripPreservesQuotedLiteralContextTags(t *testing.T) {
+	legacy := compat.ContextNames()[0]
+	snapshot := "<persona-context>\n- 现在：2026-11-27 12:29\n</persona-context>\n\n"
+	cases := []struct {
+		name  string
+		quote string
+	}{
+		{"unclosed legacy tag in legacy quote", "<" + legacy + ` kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <" + legacy + "> 标签\n</" + legacy + ">\n\n修"},
+		{"unclosed canonical tag in canonical quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <persona-context> 标签\n</persona-context>\n\n修"},
+		{"paired tags in quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n前 <persona-context>中</persona-context> 后\n</persona-context>\n\n修"},
+		{"mixed prefixes in quote", "<" + legacy + ` kind="quote" title="Persona" url="" msg="m1">` + "\n前 <persona-context> 和 </persona-context> 后\n</" + legacy + ">\n\n修"},
+		{"escaped tags in quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n前 &lt;persona-context> 和 &lt;/persona-context> 后\n</persona-context>\n\n修"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := snapshot + tc.quote
+			quoted, err := json.Marshal(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			it := only(t, ParseLine(1, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":`+string(quoted)+`}}`), &Meta{}))
+			if it.Text != tc.quote {
+				t.Fatalf("claude text = %q, want %q", it.Text, tc.quote)
+			}
+			codex := `{"timestamp":"2026-11-27T04:29:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":` + string(quoted) + `}]}}}`
+			cit := only(t, ParseLine(1, []byte(codex), &Meta{Codex: true}))
+			if cit.Text != tc.quote {
+				t.Fatalf("codex text = %q, want %q", cit.Text, tc.quote)
+			}
+		})
+	}
+}
+
+func TestAssistantReplyPageLimitAndExternalNoticeDetection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "reply.jsonl")
+	mediumReply := strings.Repeat("代码块说明。\n", 2100) // ~39.9 KB: above 24 KB, within 48 KB pageReplyLen
+	hugeReply := strings.Repeat("x", pageReplyLen+2048)
+	lines := []string{
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":"explain"}}`,
+		`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":` + strconv.Quote(mediumReply) + `}]}}`,
+		`{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"text","text":` + strconv.Quote(hugeReply) + `}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	items, _, _ := f.Page(0, 10)
+	if items[1].FullSize != 0 || items[1].Text != mediumReply {
+		t.Fatalf("medium reply was truncated: full_size=%d len=%d", items[1].FullSize, len(items[1].Text))
+	}
+	if items[2].FullSize != len(hugeReply) || !strings.Contains(items[2].Text, clipNotePrefix) {
+		t.Fatalf("huge reply not marked cut at pageReplyLen: full_size=%d", items[2].FullSize)
+	}
+	full, err := f.Full(items[2].ID)
+	if err != nil || full.Text != hugeReply || full.FullSize != 0 {
+		t.Fatalf("Full() failed to recover huge reply: err=%v full_size=%d", err, full.FullSize)
+	}
+
+	if !IsAntigravityExternalOutputNotice("The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/steps/299/output.txt.\n\npreview") {
+		t.Fatal("expected external output notice to match")
+	}
+	if IsAntigravityExternalOutputNotice("normal command output mentioning output.txt") {
+		t.Fatal("false positive on normal tool output")
 	}
 }

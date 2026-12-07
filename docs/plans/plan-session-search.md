@@ -113,8 +113,9 @@ Never thinking, injected prompts or images.
 listing so the two cannot drift (PR 2 lifts it out of `server/internal/node/sessions_offline.go` and the Codex
 registry). Left out, by the rules the listing already uses:
 
-- assistant conversations, the health space and meeting rooms: `isAssistantProject` (the assistant's projects
-  directory, its `-health` sibling, meeting-room directories, the former state directory's names), and Codex threads
+- assistant conversations, the health space and meeting rooms: `ownPersona.assistantProject` (this node's assistant
+  projects directory, its `-health` sibling, meeting-room directories, under any spelling of its data directory, the
+  former state directory's names included; another Persona's on the computer are not its own, #22961), and Codex threads
   whose start directory is the assistant's (`identity.IsAssistantDir`, `server/internal/node/codex_registry.go`).
   `assistant_search` keeps those, so nothing is found twice;
 - other platforms' runs (`agentFiltered`), one-shot `claude -p` runs (`oneShotRun`) and launcher health checks
@@ -334,9 +335,6 @@ A new route rather than a new mode of `search=`:
 - Full-credential devices only: the route is `-` in `server/internal/hub/testdata/route_scopes.txt`, as
   `GET /api/v1/assistant/search` is. Not extension tokens (`agents.read`) and not answer-only devices.
 - The manager asks only its own computers, so a manager never searches another manager's.
-- Work computers (`machines[].trust: "work"`, `docs/operations/config.md`) keep personal data off them. The owner's
-  apps search every computer, as they already show every session. A search made by the assistant from a work computer
-  (`isWorkMachine` in `server/internal/assistant/machine_privacy.go`) covers work computers only.
 - Agents do not get the tool in this plan; guest conversations get only their own tools, as today.
 
 ### 8. The apps

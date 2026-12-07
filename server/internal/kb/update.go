@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // Ingest durably archives a source's messages. Nonempty IDs are scoped by the
@@ -31,6 +32,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	// run while a connector downloads, so reread their metadata before commit.
 	e.Store.ingestMu.Lock()
 	defer e.Store.ingestMu.Unlock()
+	// After every other deferred unlock (chatMu below), still under ingestMu: gateway lines a fuller sync message
+	// supersedes go once that message is written (align_loose.go).
+	defer e.settleSuperseded(ChatID(src.Name(), sc.ID))
 	cut := e.textCutoff()
 	e.Store.chatMu.Lock()
 	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
@@ -42,6 +46,12 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		return 0, err
 	}
 	sel, ret, facts := e.selection(), e.Retention(), ChatFactsOf(src.Name(), sc)
+	// A chat-domain source (a connector declaring chat history, or a built-in chat module) gets the unified
+	// unknown-kind rule: an empty/unknown kind normalizes to group instead of bypassing the selection. Non-chat
+	// sources (mail, issues, subscriptions) do not implement ChatDomainSource and keep their domain kinds outside.
+	if cd, ok := src.(ChatDomainSource); ok && cd.ChatDomain() {
+		facts.ChatDomain = true
+	}
 	selecting := sel != nil && facts.Selected()
 	unchanged := func() (int, error) {
 		if exists {
@@ -59,7 +69,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if !sel.ReadChat(ret, facts).Read {
 			return unchanged()
 		}
-		if span = sel.MineContext(); span > 0 {
+		if span = sel.MineContext(facts.Source); span > 0 {
 			if win, err = e.Store.mineWindow(c.ID, src.Name(), sc.ID); err != nil {
 				return 0, err
 			}
@@ -71,11 +81,29 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		late bool // stored with a later message of the owner's: older than lines written before it
 	}
 	var picks []pick
+	// dups: messages another source already archived (Engine.Align), by ID: received, never written.
+	var dups map[string]time.Time
+	// repairs: already-received larksync messages arriving with a resolved SenderName to backfill pre-#15486 "?:" lines.
+	var repairs []SourceMessage
 	for _, m := range msgs {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		if _, seen := r.IDs[m.ID]; m.ID != "" && seen {
+			if exists && syncSource(src) && !m.Mine && strings.TrimSpace(m.SenderName) != "" {
+				if lr, hasLine := r.Lines[m.ID]; hasLine && !lr.Mine && lr.Hash != "" {
+					repairs = append(repairs, m)
+				}
+			}
+			continue
+		}
+		if e.Align != nil && e.Align(src, sc, m) {
+			if m.ID != "" {
+				if dups == nil {
+					dups = map[string]time.Time{}
+				}
+				dups[m.ID] = m.At
+			}
 			continue
 		}
 		if !selecting {
@@ -139,10 +167,26 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		kept = append(kept, m)
 	}
+	needChatNameFill := exists && syncSource(src) && sc.Name != "" && c.Name == ""
+	if len(repairs) > 0 || needChatNameFill {
+		if err := e.repairLarkSyncSenders(src, sc, cut, repairs); err != nil {
+			return 0, err
+		}
+		if needChatNameFill {
+			c.Name = sc.Name
+		}
+	}
 	if len(lines) == 0 {
 		if err := saveWindow(); err != nil {
 			return 0, err
 		}
+		if len(dups) > 0 && exists {
+			if err := e.receiveOnly(src, sc, cut, dups); err != nil {
+				return 0, err
+			}
+		}
+		// A chat not stored yet keeps no receipts for its duplicates: an empty chat would list beside the one that
+		// has the messages. They are asked about again when they come again.
 		return unchanged()
 	}
 	if err := ctx.Err(); err != nil {
@@ -156,6 +200,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	}
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
+	}
+	for id, at := range dups {
+		r.IDs[id] = at
 	}
 	for i, m := range kept {
 		if m.ID != "" {
@@ -198,6 +245,24 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	return len(lines), nil
 }
 
+// receiveOnly records the IDs of dups (messages another source already archived) in a stored chat's receipts without
+// writing a line, so they are not aligned again. The caller holds ingestMu.
+func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[string]time.Time) error {
+	e.Store.chatMu.Lock()
+	defer e.Store.chatMu.Unlock()
+	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
+	if err != nil || !exists {
+		return err
+	}
+	if err := attributeChat(c, src); err != nil {
+		return err
+	}
+	for id, at := range dups {
+		r.IDs[id] = at
+	}
+	return e.Store.commitIngest(c, nil, r, false, "")
+}
+
 // Defined in the contract package kbwire (docs/server/architecture.md "Contract packages"); the old names stay.
 type (
 	Detail    = kbwire.Detail
@@ -208,7 +273,7 @@ type (
 	Evidence   = kbwire.Evidence
 )
 
-var ErrNotFound = errors.New("not found")
+var ErrNotFound = kbwire.ErrNotFound
 
 // Get reads one entity. recentChars bounds a chat's latest messages in bytes, a recording's transcript in characters
 // (0: none).
@@ -234,13 +299,14 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var recording map[string][]byte
 	var meeting *Meeting
 	var hub HubTranscript
+	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
 	var err error
 	var project *Project
 	if kind == KindRecording {
-		// Its files with its meeting.json and the hub's transcript, read together: detail.segments is the transcript of
-		// record, detail.meta has the transcription.
-		recording, meeting, hub, err = e.Store.recordSnapshot(id)
+		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is
+		// the transcript of record (with speaker labels when a timeline exists), detail.meta has the transcription.
+		recording, meeting, hub, speakerTurns, err = e.Store.recordSnapshotWithSpeakers(id)
 		raw = recording["meta.json"]
 		if err == nil && raw == nil {
 			err = ErrNotFound
@@ -254,7 +320,18 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	if err != nil {
 		return nil, ErrNotFound
 	}
+	if kind == KindChat || kind == KindPerson {
+		raw = sanitizeMetaCommunicationStyle(raw)
+	}
 	d.Meta = raw
+	if kind == KindDoc {
+		var docMeta struct {
+			Summary string `json:"summary"`
+		}
+		if json.Unmarshal(raw, &docMeta) == nil && docMeta.Summary != "" {
+			d.Summary = docMeta.Summary
+		}
+	}
 	if kind == KindRecording {
 		d.Meta = metaWithNameSource(metaWithMeeting(raw, meeting))
 	}
@@ -269,12 +346,25 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	}
 	if kind == KindRecording {
 		d.Segments = nonNilSegments(recordOf(recording, meeting, hub))
+		var recMeta Recording
+		hasRecMeta := json.Unmarshal(recording["meta.json"], &recMeta) == nil
+		if hasRecMeta && recMeta.ID == "" {
+			recMeta.ID = recordingwire.ID(id)
+		}
+		var minutesRaw []byte
 		if raw, err := os.ReadFile(e.Store.path(kind, id, "minutes.json")); err == nil && json.Valid(raw) {
-			var r Recording
-			if json.Unmarshal(recording["meta.json"], &r) == nil {
-				raw = minutesWithSpan(raw, &r, e.Store.Zone())
+			minutesRaw = raw
+			if hasRecMeta {
+				raw = minutesWithSpan(raw, &recMeta, e.Store.Zone())
 			}
 			d.Minutes = raw
+		}
+		if meeting != nil && meeting.Speakers != nil {
+			var recPtr *Recording
+			if hasRecMeta {
+				recPtr = &recMeta
+			}
+			d.Speakers, d.Segments = e.speakerDetail(recPtr, meeting, hub, speakerTurns, d.Segments, minutesRaw)
 		}
 		d.Meta, d.Recap = e.dayDetail(id, d.Meta)
 		if d.Summary == "" && d.Recap != nil {
@@ -289,6 +379,11 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 		if recentChars > 0 {
 			raw := recording["transcript.md"]
 			d.Recent = clip(string(raw), recentChars)
+		}
+		if e.recordings == nil { // without the recording module: what waits for it is said, never rewritten
+			if r, ok := e.Store.Recording(id); ok {
+				d.Paused = e.recordingPaused(r)
+			}
 		}
 	}
 	if kind == KindChat && recentChars > 0 {
@@ -331,7 +426,7 @@ func (e *Engine) itemEntries(refs []string) []Entry {
 		}
 		if kind == KindRecording {
 			if r, ok := e.Store.Recording(id); ok {
-				by[kind] = append(by[kind], recordingEntry(r))
+				by[kind] = append(by[kind], e.recordingEntryOf(r))
 			}
 			continue
 		}
@@ -433,16 +528,26 @@ func (e *Engine) applyUser(kind, id string, uu UserUpdate) (string, error) {
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	uu.Update = u
+	var tree treeEdit
 	if kind == KindProject {
 		if err := e.projectSourceUpdate(id, &uu); err != nil {
 			return "", err
 		}
+		var err error
+		if tree, err = e.projectTreeUpdate(id, uu); err != nil {
+			return "", err
+		}
 		u = e.projectUpdate(u)
+	} else {
+		uu.Parent, uu.Milestones, uu.Milestone = nil, nil, nil
 	}
 	uu.Update = u
 	out, err := e.apply(kind, id, uu, userEdit(uu), UserWriter)
 	if err == nil && u.MergeInto == "" {
 		err = e.claim(kind, out, u, "", nil, nil)
+	}
+	if err == nil && kind == KindProject {
+		err = e.writeTree(out, tree)
 	}
 	if err == nil && profile != nil {
 		_, err = e.putProfile(out, UserWriter, profile)
@@ -546,6 +651,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		for _, cid := range u.Chats {
 			c, ok, err := e.Store.editChat(cid, func(c *Chat) {
 				c.Projects = addUnique(c.Projects, p.Slug)
+				if le.user { // an extension's link does not lift what the user held
+					c.HeldOffProjects = false
+				}
 				if u.Lock == nil || *u.Lock {
 					c.LockedFields = addUnique(c.LockedFields, "projects")
 				}
@@ -557,7 +665,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if ok {
 				p.Chats = addUnique(p.Chats, c.ID)
 				le.linked(&p.Tagging, "chats", c.ID)
-				p.People = addUnique(p.People, p.kept("people", c.People)...) // not the people the user took off it
+				p.People = addUnique(p.People, taggingKept(&p.Tagging, "people", c.People)...) // not the people the user took off it
 			}
 		}
 		if u.Log != "" {
@@ -606,12 +714,21 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if u.Name != "" {
 				c.Name = u.Name
 			}
+			if u.CommunicationStyle != nil {
+				c.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
+			}
 			for _, pr := range linked {
 				c.Projects = addUnique(c.Projects, pr.Slug)
 				le.linked(&c.Tagging, "projects", pr.Slug)
 			}
+			if le.user && (len(linked) > 0 || len(le.allow["projects"]) > 0) { // the user's own link, not an extension's
+				c.HeldOffProjects = false
+			}
 			c.People = removeStrings(c.People, u.RemovePeople)
 			c.Projects = removeStrings(c.Projects, u.RemoveProjects)
+			if le.user && le.lockLists && len(u.RemoveProjects) > 0 && len(c.Projects) == 0 {
+				c.HeldOffProjects = true // took off every project and held the list: compression links it to none
+			}
 			le.removed(&c.Tagging, "people", e.existing(KindPerson, u.RemovePeople)...)
 			le.removed(&c.Tagging, "projects", e.existing(KindProject, u.RemoveProjects)...)
 			le.allowed(&c.Tagging, "people", "projects")
@@ -670,6 +787,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			protectUpdate(u, &p.Tagging, le)
 			if u.Note != "" {
 				p.Note = oneLine(u.Note)
+			}
+			if u.CommunicationStyle != nil {
+				p.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
 			}
 			if u.Status != "" {
 				p.Status = u.Status
@@ -774,17 +894,20 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if !ok {
 			return "", ErrNotFound
 		}
+		if uu.ExpectedPinned != nil && r.Pinned != *uu.ExpectedPinned {
+			return "", ErrConflict
+		}
 		tagUpdate(u, &r.Tagging)
 		protectUpdate(u, &r.Tagging, le)
 		for _, slug := range u.Projects {
 			if pr, ok := e.Store.Project(slug); ok {
 				r.Projects = addUnique(r.Projects, pr.Slug)
-				pr.Items = addUnique(pr.Items, kind+"/"+r.ID)
+				pr.Items = addUnique(pr.Items, kind+"/"+string(r.ID))
 				if u.Lock == nil || *u.Lock {
 					pr.LockedFields = addUnique(pr.LockedFields, "items")
 				}
 				le.linked(&r.Tagging, "projects", pr.Slug)
-				le.linked(&pr.Tagging, "items", kind+"/"+r.ID)
+				le.linked(&pr.Tagging, "items", kind+"/"+string(r.ID))
 				if err := e.Store.putEntity(KindProject, pr.Slug, pr, &pr.Tagging, true); err != nil {
 					return "", err
 				}
@@ -793,14 +916,14 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		r.Projects = removeStrings(r.Projects, u.RemoveProjects)
 		le.removed(&r.Tagging, "projects", e.existing(KindProject, u.RemoveProjects)...)
 		le.allowed(&r.Tagging, "projects")
-		if err := e.Store.putEntity(kind, r.ID, r, &r.Tagging, true); err != nil {
+		if err := e.Store.putEntity(kind, string(r.ID), r, &r.Tagging, true); err != nil {
 			return "", err
 		}
-		if err := e.unlink(kind, r.ID, u, le); err != nil {
+		if err := e.unlink(kind, string(r.ID), u, le); err != nil {
 			return "", err
 		}
-		e.index(kind, r.ID, r.Name, r.Tagging, r.OneLine, r.StartedAt)
-		return r.ID, nil
+		e.index(kind, string(r.ID), r.Name, r.Tagging, r.OneLine, r.StartedAt)
+		return string(r.ID), nil
 	}
 	return "", fmt.Errorf("unknown kind %q", kind)
 }

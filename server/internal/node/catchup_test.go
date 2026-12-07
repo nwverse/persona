@@ -73,14 +73,32 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 	return end
 }
 
+// testNode is a Node as New leaves it: identity.PrepareHome has made its private data directory, <home>/.persona,
+// before anything runs. Every Claude and Codex conversation is hosted by a runner launched with --data-dir (the
+// runner refuses an empty one), and tests derive the expected layout from home, so the fixture keeps the default
+// layout rather than a separate temporary directory (which would make it a custom data directory). Long socket paths
+// are handled by noderunner's deterministic short-socket mirror.
 func testNode(t testing.TB) (*Node, string) {
 	t.Helper()
+	n, home := testNodeBeforePrepareHome(t)
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return n, home
+}
+
+// testNodeBeforePrepareHome is testNode with no state directory made in home yet: its data directory is the one
+// identity.DataDir names, <home>/.persona, but nothing is there. Tests that lay out the state directory themselves (a
+// custom PERSONA_HOME, the former name with or without an alias, a link, none at all) start from it.
+func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
+	t.Helper()
 	home := t.TempDir()
-	n := &Node{home: home, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond}
+	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.starts.close)
 	return n, home
 }
@@ -223,13 +241,14 @@ func TestQuickMetaCountsBigToolResultsAsActivity(t *testing.T) {
 	}
 }
 
-// Parsed transcripts are kept for the 16 offline sessions used last; a watched one and a live one stay however old.
+// Parsed transcripts are kept for the maxFiles offline sessions used last; a watched one and a live one stay however old.
 func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	n, home := testNode(t)
 	dir := filepath.Join(home, ".claude", "projects", "-work")
 	_ = os.MkdirAll(dir, 0o700)
 	id := func(i int) string { return fmt.Sprintf("11111111-2222-3333-4444-%012d", i) }
-	for i := 0; i < 20; i++ {
+	total := maxFiles + 4
+	for i := 0; i < total; i++ {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
 	withHub(t, n)
@@ -240,7 +259,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	n.mu.Lock()
 	n.agents[id(1)] = host.Agent{}
 	n.mu.Unlock()
-	for i := 1; i < 20; i++ {
+	for i := 1; i < total; i++ {
 		if _, err := n.file(id(i)); err != nil {
 			t.Fatal(err)
 		}
@@ -250,7 +269,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	if len(n.files) != maxFiles {
 		t.Fatalf("%d parsed transcripts kept, want %d", len(n.files), maxFiles)
 	}
-	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(19)] == nil || n.files[id(2)] != nil {
+	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(total-1)] == nil || n.files[id(2)] != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
 	}
 }

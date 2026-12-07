@@ -1,9 +1,13 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,42 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// queuedRunHub builds a channel run whose own message never reached the conversation: the transcript
-// only holds the previous turn (its question and its closing words). status is the conversation's
-// status at check time; the run was seen working and has waited past QueuedMost.
-func queuedRunHub(t *testing.T, status string) (*Service, *[]map[string]any, *channel.Run) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	h := &pagedHub{fakeHub: f, page: 4, full: map[string]string{}, items: []proto.Item{
-		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "上一轮的问题"},
-		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "上一轮的收尾话"},
-	}}
-	var sent []map[string]any
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
-			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 200}}}}, nil
-	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	now := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
-	r := &channel.Run{ID: "examplechat_m9", Channel: "examplechat", MachineID: "server", SessionID: "s1", ReplyTo: "m9",
-		MsgIDs: []string{"wechat-9"}, Probe: "全新的排队问题", Started: now.Add(-channel.QueuedMost - time.Minute), Seen: true}
-	prog := &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{})}
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, r)
-	s.chans.live = map[string]*chanLive{r.ID: prog}
-	s.chans.mu.Unlock()
-	return s, &sent, r
-}
 
 // The previous turn ended leaving its closing words, and the queued message still never showed up
 // past QueuedMost: the channel gets a neutral "please resend" note, never the previous turn's text.
@@ -268,5 +236,136 @@ func TestSendParamsEndsHeldRunBeforeOwnerSend(t *testing.T) {
 	}
 	if runs := s.channelRuns("examplechat"); len(runs) != 1 || !runs[0].Held {
 		t.Fatalf("the manager's own message ended its held run: %+v", runs)
+	}
+}
+
+// Tool-result images use the user role but belong to the background continuation. Both live
+// session.items and polling (including restored held state) must retain and route its answer.
+func TestHeldToolImageContinuation(t *testing.T) {
+	for _, mode := range []string{"poll", "live", "restored live"} {
+		for _, background := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/background=%d", mode, background), func(t *testing.T) {
+				items := []proto.Item{
+					{ID: "n3", Seq: 3, Role: "user", Kind: proto.KindNotice, Wake: true, Text: "Background command finished"},
+					{ID: "t4", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "read-1", ToolName: "Read"},
+					{ID: "i5", Seq: 5, Role: "user", Kind: proto.KindImage, ToolUseID: "read-1"},
+					{ID: "a6", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "The screenshot confirms the result."},
+				}
+				s, sent, r := heldRunHub(t, items, background, 1)
+				if mode == "restored live" {
+					raw, err := json.Marshal(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					restored := new(channel.Run)
+					if err := json.Unmarshal(raw, restored); err != nil {
+						t.Fatal(err)
+					}
+					s.chans.mu.Lock()
+					s.chans.st.Runs[0] = restored
+					s.chans.mu.Unlock()
+					r = restored
+				}
+				if mode != "poll" {
+					s.SessionItems(context.Background(), SessionItems{MachineID: r.MachineID, SessionID: r.SessionID, Items: items[:3]})
+					if runs := s.channelRuns("examplechat"); len(runs) != 1 || !runs[0].Held {
+						t.Fatalf("tool image ended the live held run: %+v", runs)
+					}
+				}
+				s.checkChannelRun(r.ID)
+				if len(*sent) != 1 {
+					t.Fatalf("sends = %v, want one continuation answer", *sent)
+				}
+				want := "The screenshot confirms the result."
+				if background > 0 {
+					want += "\n\n" + i18n.T("", "channel-turns.background", i18n.Args{"count": background})
+				}
+				if (*sent)[0]["text"] != want || (*sent)[0]["reply_to"] != "m9" {
+					t.Fatalf("continuation routed incorrectly: %v", *sent)
+				}
+				runs := s.channelRuns("examplechat")
+				if background == 0 && len(runs) != 0 || background > 0 && (len(runs) != 1 || !runs[0].Held || runs[0].Base != 6) {
+					t.Fatalf("unexpected final/held state: %+v", runs)
+				}
+				s.checkChannelRun(r.ID)
+				if len(*sent) != 1 {
+					t.Fatalf("repeated check duplicated answer: %v", *sent)
+				}
+			})
+		}
+	}
+}
+
+func TestHeldToolImageThenLiveOwnerInput(t *testing.T) {
+	for _, kind := range []string{proto.KindText, proto.KindImage} {
+		t.Run(kind, func(t *testing.T) {
+			s, sent, r := heldRunHub(t, nil, 1)
+			s.SessionItems(context.Background(), SessionItems{MachineID: r.MachineID, SessionID: r.SessionID, Items: []proto.Item{
+				{ID: "i3", Seq: 3, Role: "user", Kind: proto.KindImage, ToolUseID: "read-1"},
+				{ID: "u4", Seq: 4, Role: "user", Kind: kind, Text: "An unrelated question"},
+				{ID: "a5", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "A private answer."},
+			}})
+			assertHeldRunFinishedQuietly(t, s, sent)
+		})
+	}
+}
+
+// A repeated live image notification can race the polling completion. It must neither
+// supersede the run nor produce another final answer.
+func TestHeldToolImageConcurrentCompletion(t *testing.T) {
+	items := []proto.Item{
+		{ID: "i3", Seq: 3, Role: "user", Kind: proto.KindImage, ToolUseID: "read-1"},
+		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "The screenshot confirms the result."},
+	}
+	s, sent, r := heldRunHub(t, items, 0)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			s.SessionItems(context.Background(), SessionItems{MachineID: r.MachineID, SessionID: r.SessionID, Items: items[:1]})
+		})
+		wg.Go(func() { <-start; s.checkChannelRun(r.ID) })
+	}
+	close(start)
+	wg.Wait()
+	if len(*sent) != 1 || (*sent)[0]["text"] != "The screenshot confirms the result." || (*sent)[0]["reply_to"] != "m9" {
+		t.Fatalf("concurrent completion sent %v, want one routed answer", *sent)
+	}
+	if runs := s.channelRuns("examplechat"); len(runs) != 0 {
+		t.Fatalf("completed run retained: %+v", runs)
+	}
+}
+
+func TestHeldToolImageAnswerRetriesFailedDelivery(t *testing.T) {
+	s, sent, r := heldRunHub(t, []proto.Item{
+		{ID: "i3", Seq: 3, Role: "user", Kind: proto.KindImage, ToolUseID: "read-1"},
+		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "The screenshot confirms the result."},
+	}, 0)
+	f := s.hub.(*pagedHub).fakeHub
+	attempts := 0
+	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, fmt.Errorf("synthetic send failure")
+		}
+		var m map[string]any
+		if err := json.Unmarshal(p, &m); err != nil {
+			return nil, err
+		}
+		*sent = append(*sent, m)
+		return map[string]any{}, nil
+	})
+	s.checkChannelRun(r.ID)
+	if len(*sent) != 0 || len(s.channelRuns("examplechat")) != 1 {
+		t.Fatalf("failed delivery lost the held run or sent an answer: %v", *sent)
+	}
+	s.checkChannelRun(r.ID)
+	s.checkChannelRun(r.ID)
+	if attempts != 2 || len(*sent) != 1 || (*sent)[0]["text"] != "The screenshot confirms the result." || (*sent)[0]["reply_to"] != "m9" {
+		t.Fatalf("delivery retries = %d attempts, sent %v", attempts, *sent)
+	}
+	if runs := s.channelRuns("examplechat"); len(runs) != 0 {
+		t.Fatalf("delivered run retained: %+v", runs)
 	}
 }

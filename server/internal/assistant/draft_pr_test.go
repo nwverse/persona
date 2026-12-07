@@ -101,8 +101,8 @@ func TestDraftPRSignalsSupervisedTasks(t *testing.T) {
 			if ok != tc.want {
 				t.Fatalf("draft signal = %+v, %v; want %v", g, ok, tc.want)
 			}
-			if tc.want && (!g.urgent() || g.level() != supervisionTriage) {
-				t.Fatalf("draft signal is not actionable and urgent: %+v", g)
+			if tc.want && (g.immediate() || g.level() != supervisionTriage) {
+				t.Fatalf("a draft PR is a triage notice, told on the routine schedule (#22427): %+v", g)
 			}
 			got := todoNow(s, task.ID)
 			if tc.draft && triageWaitingForMerge(listedTodo{Todo: got}, "unread", time.Now()) {
@@ -111,7 +111,7 @@ func TestDraftPRSignalsSupervisedTasks(t *testing.T) {
 			if tc.want && (got.DoneAt != nil || tc.parked && got.Supervision.State != reviewParked) {
 				t.Fatal("draft detection accepted the task or changed its parking")
 			}
-			sendPendingPRConflicts(s)
+			sendPendingPRConflicts(t, s)
 			notices := hub.notices()
 			if !tc.want {
 				if len(notices) != 0 {
@@ -206,14 +206,14 @@ func TestDraftPRBusySupervisorRevalidatesBeforeDelivery(t *testing.T) {
 			want := 0
 			if existing {
 				s.signal(superviseSignal{Todo: task.ID, Kind: sigStalled, Key: "earlier"})
-				sendPendingPRConflicts(s)
+				sendPendingPRConflicts(t, s)
 				want = 1
 			}
 			status := TodoPRStatus{URL: task.PRURL, State: "open", Draft: true, Own: true, HeadOID: "head-a", CheckedAt: time.Now()}
 			if err := s.applyPRStatus(ctx, task, status); err != nil {
 				t.Fatal(err)
 			}
-			sendPendingPRConflicts(s)
+			sendPendingPRConflicts(t, s)
 			if _, pending := pendingDraftPR(s, task.ID, task.PRURL); !pending || s.queuedFor("conv1") != want || len(hub.notices()) != 0 {
 				t.Fatal("draft was not left pending outside the rendered relay queue")
 			}
@@ -236,7 +236,7 @@ func TestDraftPRBusySupervisorRevalidatesBeforeDelivery(t *testing.T) {
 			if existing {
 				waitFor(t, "the unrelated relay to drain", func() bool { return len(hub.notices()) == want })
 			}
-			sendPendingPRConflicts(s)
+			sendPendingPRConflicts(t, s)
 			if len(hub.notices()) != want {
 				t.Fatalf("a ready PR's draft signal escaped: %q", hub.notices())
 			}
@@ -259,7 +259,7 @@ func TestDraftPRRetriesAndDeduplicatesEachHead(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 0 {
-			sendPendingPRConflicts(s)
+			sendPendingPRConflicts(t, s)
 			if len(hub.notices()) != 0 {
 				t.Fatal("busy supervisor received a draft")
 			}
@@ -270,7 +270,7 @@ func TestDraftPRRetriesAndDeduplicatesEachHead(t *testing.T) {
 		s.supervise.mu.Lock()
 		clear(s.supervise.sent)
 		s.supervise.mu.Unlock()
-		sendPendingPRConflicts(s)
+		sendPendingPRConflicts(t, s)
 		want := 1
 		if i >= 2 {
 			want = 2
@@ -291,7 +291,7 @@ func TestDraftPRSignalsEachFollowedOwnDraft(t *testing.T) {
 			t.Fatalf("no own-draft signal for followed PR %s", url)
 		}
 	}
-	sendPendingPRConflicts(s)
+	sendPendingPRConflicts(t, s)
 	if notices := hub.notices(); len(notices) != 1 || strings.Count(notices[0], "signal=draft_pr") != 2 {
 		t.Fatalf("the task's drafts were not independently delivered: %q", notices)
 	}
@@ -300,9 +300,7 @@ func TestDraftPRSignalsEachFollowedOwnDraft(t *testing.T) {
 func TestDraftPRFailedPersistenceDoesNotSignal(t *testing.T) {
 	store := &memStore{}
 	s, _, task := newPRConflictTask(t, store)
-	store.mu.Lock()
-	store.failPut = errors.New("synthetic stage write failure")
-	store.mu.Unlock()
+	store.FailPuts(errors.New("synthetic stage write failure"))
 	err := s.applyPRStatus(t.Context(), task, TodoPRStatus{URL: task.PRURL, State: "open", Draft: true, Own: true,
 		HeadOID: "head-a", CheckedAt: time.Now()})
 	if err == nil {

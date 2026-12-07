@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -177,6 +178,28 @@ type claudeSeen struct {
 	at      time.Time
 }
 
+// claudeAuthTarget identifies one claude.auth_status check for the main chat: the machine, the launcher its next turn
+// runs, Main chat's new-conversation Claude profile setting ("" for Persona's own, "legacy" for the machine's setup),
+// and the main conversation id (when one exists). Changing any of these checks the new target rather than reusing a
+// cached status from another profile (#14424).
+type claudeAuthTarget struct {
+	machine      string
+	launcher     string
+	configDir    string
+	conversation string
+}
+
+func (t claudeAuthTarget) params() map[string]any {
+	p := map[string]any{"name": t.launcher, "purpose": "assistant"}
+	if t.configDir != "" {
+		p["config_dir"] = t.configDir
+	}
+	if t.conversation != "" {
+		p["conversation"] = t.conversation
+	}
+	return p
+}
+
 // claudeAuth is a launcher's sign-in status on a machine as its node's claude.auth_status found it.
 type claudeAuth struct {
 	known bool // the node answered (an old one has no such method)
@@ -196,8 +219,8 @@ type readinessBook struct {
 	claude   map[string]claudeSeen    // by machine
 	claudeIn map[string]chan struct{} // the self-checks on their way, closed when done
 
-	auth   map[string]claudeAuth    // by machine + "/" + launcher
-	authIn map[string]chan struct{} // the questions on their way, closed when done
+	auth   map[claudeAuthTarget]claudeAuth    // by machine, launcher, profile setting and main conversation
+	authIn map[claudeAuthTarget]chan struct{} // the questions on their way, closed when done
 }
 
 // readinessLoadLocked reads the record once (with no database, or one that does not answer, it starts empty and
@@ -254,6 +277,9 @@ func (s *Service) startRefused(ctx context.Context, machine, launcher string, er
 	if err != nil && !coded {
 		return
 	}
+	if coded && re.Code == proto.CodeLauncherMissing {
+		s.models().InvalidateLauncherListCache(machine)
+	}
 	cur := s.readinessRecordNow(ctx).Start
 	if err == nil && (cur == nil || cur.Machine != machine || cur.Launcher != launcher) {
 		return // nothing to clear: no write on every start
@@ -286,6 +312,7 @@ func (s *Service) readinessRoutes() {
 		q := r.URL.Query().Get("probe")
 		// A probe spends tokens: only a full device starts one (the hub relays this route for full devices alone).
 		probe := (q == "1" || q == "true") && fullRole(r)
+		// The hub can apply a connection report before the local callback clears the cache.
 		apierr.WriteJSON(w, s.readiness(r.Context(), probe, readinessWaitGet))
 	})
 	s.handle("POST /api/v1/assistant/readiness/dismiss", func(w http.ResponseWriter, r *http.Request) {
@@ -328,9 +355,9 @@ type readinessEvidence struct {
 // readiness works out the main conversation's readiness; probe runs the one-word check first (or reuses one made in
 // the last readinessProbeReuse); wait bounds how long it waits for the node's self-check.
 func (s *Service) readiness(ctx context.Context, probe bool, wait time.Duration) Readiness {
-	lang := s.requestCtxLang(ctx)
+	lang := s.models().RequestCtxLang(ctx)
 	v := s.settings(ctx)
-	launcher := s.launcherNow(ctx)
+	launcher := s.mainLauncherNow(ctx)
 	out := Readiness{Version: 1, Launcher: launcher, CheckedAt: time.Now().UTC().Truncate(time.Second)}
 
 	d, has := s.device(ctx, v.MachineID)
@@ -364,14 +391,15 @@ func (s *Service) readiness(ctx context.Context, probe bool, wait time.Duration)
 		// The steps after the computer are of the launcher the main conversation's next turn runs: its kept pick's
 		// when that is on another launcher than Main chat's, which "Try it" checks too (readinessTurnLauncher).
 		turn := s.readinessTurnLauncher(ctx, d.ID, launcher)
-		s.askAhead(d.ID, turn)
+		authTarget := s.readinessAuthTarget(ctx, d.ID, turn, v.Main)
+		s.askAhead(d.ID, authTarget)
 		if probe {
 			out.Probe = s.readinessProbe(ctx, d.ID, v)
 		}
 		deadline := time.Now().Add(wait) // the node's two answers are waited for together, not one after the other
 		rec := s.readinessRecordNow(ctx)
 		main, hasMain := s.readinessMain(ctx, d.ID, v.Main)
-		auth, _ := s.claudeAuthStatus(ctx, d.ID, turn, time.Until(deadline))
+		auth, _ := s.claudeAuthStatus(ctx, authTarget, time.Until(deadline))
 		model, modelOK := s.readinessModel(ctx, lang, d, launcher, turn, rec, main, hasMain, auth)
 		first := s.readinessFirst(ctx, lang, d, rec, v, main, hasMain)
 		// One button for the try: the first message's step offers it, and every client shows the try's spinner and
@@ -427,7 +455,7 @@ func (s *Service) readinessQuick(ctx context.Context, within time.Duration) *Rea
 	}
 	b.mu.Unlock()
 	if last != nil {
-		last.Suggestions = readinessSuggestions(s.requestCtxLang(ctx), last.Mode)
+		last.Suggestions = readinessSuggestions(s.models().RequestCtxLang(ctx), last.Mode)
 	}
 	return last
 }
@@ -440,7 +468,9 @@ func readinessBlocks(st ReadinessStep) bool {
 		return true
 	case StepProblem:
 		return st.Code != proto.TurnErrorRateLimited && st.Code != proto.TurnErrorModelFallbackUnavailable &&
-			st.Code != proto.TurnErrorToolSearchUnsupported // the node already loads every tool there: a retry works
+			st.Code != proto.TurnErrorToolSearchUnsupported && // the node already loads every tool there: a retry works
+			st.Code != proto.TurnErrorImagesTooLarge && // conversation pictures are over the limit, not a model-setup issue
+			st.Code != proto.TurnErrorUpstreamUnavailable // temporary upstream outage: never lock the composer (#13372)
 	}
 	return false
 }
@@ -487,6 +517,7 @@ func (s *Service) readinessMain(ctx context.Context, machine, main string) (prot
 				sess.TurnError, sess.TurnErrorKind = text, kind
 			}
 			sess.TurnErrorCode = sessionTurnErrorCode(sess)
+			putUpstreamTurn(&sess, s.upstreamMarks(machine))
 			return sess, true
 		}
 	}
@@ -531,19 +562,21 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 		}
 	}
 	// A launcher only the terminal cannot run says nothing of the main conversation, which runs in the login shell.
-	if h, ok := s.launcherHealth(ctx, d.ID, launcher); ok && h.State != "" && h.Kind != errKindNotInTerminal {
+	if h, ok := s.models().LauncherHealth(ctx, d.ID, launcher); ok && h.State != "" && h.Kind != models.ErrKindNotInTerminal {
 		switch {
-		case h.Kind == errKindUsageLimit:
+		case h.Kind == models.ErrKindUsageLimit:
 			// The subscription's limit, used up: it recovers on its own, and says nothing once it reset.
-			if h.unusable() {
+			if h.Unusable() {
 				occurrence := h.CheckedAt.UTC().Format(time.RFC3339Nano)
-				if reset, ok := h.limitReset(); ok {
+				if reset, ok := h.LimitReset(); ok {
 					occurrence = reset.UTC().Format(time.RFC3339Nano) // repeated checks of one reset window are one occurrence
 				}
 				ev = append(ev, readinessEvidence{at: h.CheckedAt, code: proto.TurnErrorRateLimited, occurrence: occurrence})
 			}
-		case time.Since(h.CheckedAt) >= healthStale:
-		case h.State == healthOK:
+		case h.State == models.HealthNotLoggedIn:
+			ev = append(ev, readinessEvidence{at: h.CheckedAt, code: proto.TurnErrorNotLoggedIn})
+		case time.Since(h.CheckedAt) >= models.HealthStale:
+		case h.State == models.HealthOK:
 			ev = append(ev, readinessEvidence{at: h.CheckedAt, ok: true})
 		case missingCode(h.Error) == "": // a start that found no claude is the claude step's
 			ev = append(ev, readinessEvidence{at: h.CheckedAt, text: h.Error})
@@ -581,6 +614,9 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 	}
 	if newest != nil {
 		code := newest.code
+		if code == proto.TurnErrorRuntimeStepDesync {
+			code = "" // the runtime cancelled its own tool steps: nothing about the model's setup (#18239)
+		}
 		if code == "" {
 			code = turnErrorCode(newest.text)
 		}
@@ -597,6 +633,10 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 				action = "" // recovery is a new conversation or the TUI's /model, neither is a model-settings action
 			case proto.TurnErrorToolSearchUnsupported:
 				action = "test_assistant" // nothing to set up: try again (toolSearchWords)
+			case proto.TurnErrorImagesTooLarge:
+				action = "" // conversation pictures are over the limit; compact in the chat, not a model-settings action
+			case proto.TurnErrorUpstreamUnavailable:
+				action = "test_assistant" // upstream capacity outage: nothing on the computer is broken (#13372)
 			}
 			st := s.toolSearchWords(lang, d, s.readinessStep(lang, StepModel, StepProblem, code, d.Name, launcher, action))
 			if code == proto.TurnErrorRateLimited {
@@ -677,7 +717,7 @@ func (s *Service) readinessClaude(ctx context.Context, lang i18n.Lang, d Device,
 		s.clearStart(ctx, *st)
 	}
 	plain := launcher == "" || launcher == "claude"
-	if h, ok := s.launcherUnusable(ctx, d.ID, launcher); ok && !modelOK && h.Kind != errKindNotInTerminal {
+	if h, ok := s.models().LauncherUnusable(ctx, d.ID, launcher); ok && !modelOK && h.Kind != models.ErrKindNotInTerminal {
 		switch missingCode(h.Error) { // the launcher's health record: its start or check found no such command
 		case proto.CodeClaudeMissing:
 			// One miss, from a node that found Claude Code on this connection, can be a check caught in Claude Code's
@@ -736,7 +776,7 @@ func (s *Service) readinessFirst(ctx context.Context, lang i18n.Lang, d Device, 
 	}
 	if hasMain && main.TurnErrorCode != "" {
 		action := "test_assistant"
-		if main.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable {
+		if main.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable || main.TurnErrorCode == proto.TurnErrorImagesTooLarge {
 			action = ""
 		}
 		return s.toolSearchWords(lang, d, s.readinessStep(lang, StepFirstMessage, StepProblem, main.TurnErrorCode, d.Name, "", action))
@@ -752,7 +792,7 @@ func (s *Service) toolSearchWords(lang i18n.Lang, d Device, st ReadinessStep) Re
 	if st.Code != proto.TurnErrorToolSearchUnsupported {
 		return st
 	}
-	if nodes, ok := s.devs.(nodeAnnouncer); ok && nodes.NodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
+	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && nodes.NodeAnnounced(d.ID, nodeproto.AssistantToolSearchFallback) {
 		st.Detail = i18n.T(lang, "assistant-readiness.tool_search_unsupported_fallback_detail")
 	}
 	return st
@@ -804,13 +844,13 @@ func readinessSuggestions(lang i18n.Lang, mode string) []ReadinessSuggestion {
 func (s *Service) readinessProbe(ctx context.Context, machine string, v Settings) *proto.LauncherCheck {
 	t, err := s.readinessProbeTarget(ctx, machine, v)
 	if err != nil {
-		return &proto.LauncherCheck{Error: i18n.Localize(err, s.requestCtxLang(ctx))} // the message's refusal: said, not kept
+		return &proto.LauncherCheck{Error: i18n.Localize(err, s.models().RequestCtxLang(ctx))} // the message's refusal: said, not kept
 	}
 	if proto.IsExternalLauncher(t.launcher) {
 		// An external adapter's launcher runs only through the adapter, and the node refuses to check one
 		// (adapter_probe_unsupported): there is nothing to try. Said, not kept: a failure would count against a chat that
 		// works, and the first message stays unanswered until it is.
-		return &proto.LauncherCheck{Error: i18n.T(s.requestCtxLang(ctx), "assistant-readiness.probe_external")}
+		return &proto.LauncherCheck{Error: i18n.T(s.models().RequestCtxLang(ctx), "assistant-readiness.probe_external")}
 	}
 	b := &s.ready
 	for {
@@ -843,15 +883,15 @@ func (s *Service) readinessProbe(ctx context.Context, machine string, v Settings
 	// The check goes on when the client stops waiting (its own time ran out, the page closed): its result is kept, and
 	// a try within readinessProbeReuse gets it instead of starting another check that is cut off at the same point (#1892).
 	ctx = context.WithoutCancel(ctx)
-	cctx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+	cctx, cancel := context.WithTimeout(ctx, models.HealthCheckTimeout)
 	defer cancel()
-	observed, _ := s.launcherHealth(ctx, machine, t.launcher) // the health record the check's result may update
+	observed, _ := s.models().LauncherHealth(ctx, machine, t.launcher) // the health record the check's result may update
 	var res proto.LauncherCheck
 	if err := s.call(cctx, machine, assistantwire.DeviceLaunchersCheck, t.params(), &res); err != nil {
 		// Not the model's answer (the machine could not be asked): said, not kept.
-		return &proto.LauncherCheck{Error: i18n.Localize(err, s.requestCtxLang(ctx))}
+		return &proto.LauncherCheck{Error: i18n.Localize(err, s.models().RequestCtxLang(ctx))}
 	}
-	cleanCheck(&res) // an un-updated node still sends the terminal's escapes and startup noise
+	models.CleanCheck(&res) // an un-updated node still sends the terminal's escapes and startup noise
 	// Detached from the client, the save needs its own deadline: one the database does not answer would hold the
 	// readiness lock, and every readiness request behind it, for good.
 	wctx, wcancel := context.WithTimeout(ctx, historyTimeout)
@@ -874,14 +914,14 @@ func (s *Service) readinessProbe(ctx context.Context, machine string, v Settings
 // setup card and the start detours it drives go at once; a failure of a record still in force says the launcher still
 // fails now, not when it was first seen; one timeout says nothing yet (probeLauncherWithRetry). Without a failing
 // record nothing is kept, and a failure never starts one (Test's rule: the checks and the starts judge failures).
-func (s *Service) readinessProbeHealth(ctx context.Context, machine, launcher string, res proto.LauncherCheck, observed LauncherHealth) {
+func (s *Service) readinessProbeHealth(ctx context.Context, machine, launcher string, res proto.LauncherCheck, observed models.LauncherHealth) {
 	switch {
-	case observed.State == "" || observed.State == healthOK:
+	case observed.State == "" || observed.State == models.HealthOK:
 	case res.OK:
-		s.recordTestPassed(ctx, machine, launcher, res, observed)
-	case observed.unusable() && classifyLauncherError(res.Error) != errKindTimeout:
-		s.recordHealth(ctx, machine, launcher, healthResult{agent: res.Agent, model: res.Model, millis: res.Millis, err: res.Error,
-			source: healthSourceCheck, observed: &observed})
+		s.models().RecordTestPassed(ctx, machine, launcher, res, observed)
+	case observed.Unusable() && models.ClassifyLauncherError(res.Error) != models.ErrKindTimeout:
+		s.models().RecordHealth(ctx, machine, launcher, models.HealthResult{Agent: res.Agent, Model: res.Model, Millis: res.Millis, Err: res.Error,
+			Source: models.HealthSourceCheck, Observed: &observed})
 	}
 }
 
@@ -900,14 +940,14 @@ const (
 func (s *Service) signedOutOptions(ctx context.Context, machine, launcher string) (others int, desktop bool) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	picker, err := s.pickerLaunchers(cctx, machine)
+	picker, err := s.models().PickerLaunchers(cctx, machine)
 	if err != nil {
 		return 0, false
 	}
 	desktop = slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
 		return compat.Source(l.Source) == proto.SourceClaudeDesktop
 	})
-	fits, err := s.assistantLaunchersOf(cctx, machine, picker)
+	fits, err := s.models().AssistantLaunchersOf(cctx, machine, picker)
 	if err != nil {
 		return 0, desktop
 	}
@@ -938,23 +978,23 @@ func notLoggedInDetail(others, desktop bool) string {
 func (s *Service) readinessLauncher(ctx context.Context, machine, launcher string) (string, int) {
 	// A managed launcher runs Claude Code through personad launch, and so does a direct API provider speaking Messages
 	// (its gateway, #2455); other direct API protocols cannot start Claude.
-	if i := slices.IndexFunc(s.storedLaunchers(ctx), func(l storedLauncher) bool {
-		return l.Name == launcher && !(l.Kind == "api" && !messagesAPI(l.API))
+	if i := slices.IndexFunc(s.models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool {
+		return l.Name == launcher && !(l.Kind == "api" && !models.MessagesAPI(l.API))
 	}); i >= 0 {
-		if s.scopeReason(s.storedLaunchers(ctx)[i], machine) != "" {
+		if s.models().ScopeReason(s.models().StoredLaunchers(ctx)[i], machine) != "" {
 			return "", launcherGone // out of this computer's device scope (models_launchers_scope.go): it does not run here
 		}
 		return "", launcherThere
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, err := s.machineLaunchers(cctx, machine)
+	list, err := s.models().MachineLaunchers(cctx, machine)
 	if err != nil {
 		return "", launcherUnknownHere
 	}
 	i := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == launcher })
 	if i < 0 {
-		if _, known := s.storedLaunchersKnown(ctx); !known {
+		if _, known := s.models().StoredLaunchersKnown(ctx); !known {
 			// machineLaunchers adds the managed providers from that same read: with the read failed the list only has
 			// what the node found in its shell, and a missing name says nothing about a configured launcher. Refusing
 			// the message as launcher_missing here would tell the user their provider was deleted when it was not.
@@ -1045,23 +1085,33 @@ func (s *Service) askClaudeVersion(machine string, done chan struct{}) {
 	close(done)
 }
 
-// askAhead starts the node's two free answers the readiness waits for (Claude Code's version, the launcher's sign-in
-// status) when they are not cached, so that they run at the same time.
-func (s *Service) askAhead(machine, launcher string) {
-	s.claudeVersion(context.Background(), machine, 0, time.Time{})
-	s.claudeAuthStatus(context.Background(), machine, launcher, 0)
+// readinessAuthTarget builds the claude.auth_status target for the main chat's next turn on machine and launcher:
+// Main chat's configured new-conversation Claude profile ("" for Persona's private profile, "legacy" for this
+// computer's setup) and the main conversation id (when present).
+func (s *Service) readinessAuthTarget(ctx context.Context, machine, launcher, main string) claudeAuthTarget {
+	t := claudeAuthTarget{machine: machine, launcher: launcher, conversation: main}
+	if b, err := s.models().ResolveModel(ctx, "assistant"); err == nil && b.ConfigDir != "" {
+		t.configDir = b.ConfigDir
+	}
+	return t
 }
 
-// claudeAuthStatus is launcher's sign-in status on machine (claude.auth_status), cached readinessAuthFresh, and
+// askAhead starts the node's two free answers the readiness waits for (Claude Code's version, the launcher's sign-in
+// status) when they are not cached, so that they run at the same time.
+func (s *Service) askAhead(machine string, auth claudeAuthTarget) {
+	s.claudeVersion(context.Background(), machine, 0, time.Time{})
+	s.claudeAuthStatus(context.Background(), auth, 0)
+}
+
+// claudeAuthStatus is target's sign-in status on target.machine (claude.auth_status), cached readinessAuthFresh, and
 // readinessClaudeRetry when signed out or not answered (readinessAuthFresh for an old node). An expired answer that
 // said nothing is answered at once while it is asked again. done false when the node did not answer within wait (the
 // question goes on, and is cached).
-func (s *Service) claudeAuthStatus(ctx context.Context, machine, launcher string, wait time.Duration) (claudeAuth, bool) {
-	key := machine + "/" + launcher
+func (s *Service) claudeAuthStatus(ctx context.Context, target claudeAuthTarget, wait time.Duration) (claudeAuth, bool) {
 	b := &s.ready
 	b.mu.Lock()
 	var stale *claudeAuth
-	if a, ok := b.auth[key]; ok {
+	if a, ok := b.auth[target]; ok {
 		fresh := readinessAuthFresh
 		saidNothing := !a.known && !a.old ||
 			a.st.State == proto.ClaudeAuthUnknown && (a.st.Reason == proto.ClaudeAuthTimeout || a.st.Reason == proto.ClaudeAuthUnreadable)
@@ -1080,14 +1130,14 @@ func (s *Service) claudeAuthStatus(ctx context.Context, machine, launcher string
 			stale = &a
 		}
 	}
-	ch := b.authIn[key]
+	ch := b.authIn[target]
 	if ch == nil {
 		ch = make(chan struct{})
 		if b.authIn == nil {
-			b.authIn = map[string]chan struct{}{}
+			b.authIn = map[claudeAuthTarget]chan struct{}{}
 		}
-		b.authIn[key] = ch
-		go s.askClaudeAuth(machine, launcher, key, ch)
+		b.authIn[target] = ch
+		go s.askClaudeAuth(target, ch)
 	}
 	b.mu.Unlock()
 	if stale != nil {
@@ -1107,19 +1157,19 @@ func (s *Service) claudeAuthStatus(ctx context.Context, machine, launcher string
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.auth[key], true
+	return b.auth[target], true
 }
 
-// askClaudeAuth asks machine's node whether Claude Code is signed in as launcher runs it, and keeps the answer.
-func (s *Service) askClaudeAuth(machine, launcher, key string, done chan struct{}) {
+// askClaudeAuth asks target.machine's node whether Claude Code is signed in for target, and keeps the answer.
+func (s *Service) askClaudeAuth(target claudeAuthTarget, done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a := claudeAuth{at: time.Now()}
-	if err := s.call(ctx, machine, assistantwire.DeviceClaudeAuthStatus, map[string]any{"name": launcher}, &a.st); err != nil {
+	if err := s.call(ctx, target.machine, assistantwire.DeviceClaudeAuthStatus, target.params(), &a.st); err != nil {
 		// An old node has none: unknown, and not asked (or logged) again every minute.
 		a.old = strings.Contains(err.Error(), "unknown method")
 		if !a.old {
-			s.logf("assistant: readiness: claude.auth_status on %s: %v", machine, err)
+			s.logf("assistant: readiness: claude.auth_status on %s: %v", target.machine, err)
 		}
 	} else {
 		a.known = true
@@ -1127,10 +1177,10 @@ func (s *Service) askClaudeAuth(machine, launcher, key string, done chan struct{
 	b := &s.ready
 	b.mu.Lock()
 	if b.auth == nil {
-		b.auth = map[string]claudeAuth{}
+		b.auth = map[claudeAuthTarget]claudeAuth{}
 	}
-	b.auth[key] = a
-	delete(b.authIn, key)
+	b.auth[target] = a
+	delete(b.authIn, target)
 	b.mu.Unlock()
 	close(done)
 }

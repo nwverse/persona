@@ -6,8 +6,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,7 +25,9 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -29,7 +35,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikepenz.markdown.model.ImageData
@@ -38,6 +46,7 @@ import com.mikepenz.markdown.model.ImageWidth
 import com.mikepenz.markdown.model.PlaceholderConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import persona.core.contracts.api.ReplyImageSource
 import persona.core.designsystem.*
@@ -48,14 +57,18 @@ import persona.core.designsystem.R as DesignR
 @Composable
 internal fun ReplyMarkdown(text: String, id: String, ownReply: Boolean, selectable: Boolean = false,
     viewKeys: ((Int) -> String)? = null, streaming: Boolean? = null) {
-    val actions = LocalChatRowActions.current
-    val source = actions?.replyImages
-    if (source == null || "![" !in text || LocalInPicture.current) {
-        ChatMarkdown(text, id, selectable = selectable, viewKeys = viewKeys, streaming = streaming)
-        return
-    }
-    WithReplyPictures(text, id, source, ownReply, actions.openImages) { markdown ->
-        ChatMarkdown(markdown, id, selectable = selectable, viewKeys = viewKeys, streaming = streaming)
+    ReadingContent {
+        val actions = LocalChatRowActions.current
+        val source = actions?.replyImages
+        val localImages = actions?.localImages
+        val mayHave = ReplyImageDocument.mayContainPictures(text, allowLocal = localImages != null)
+        if ((source == null && localImages == null) || !mayHave || LocalInPicture.current) {
+            ChatMarkdown(text, id, selectable = selectable, viewKeys = viewKeys, streaming = streaming)
+        } else {
+            WithReplyPictures(text, id, source, localImages, actions.paths, ownReply, actions.openImages, actions.openPath) { markdown ->
+                ChatMarkdown(markdown, id, selectable = selectable, viewKeys = viewKeys, streaming = streaming)
+            }
+        }
     }
 }
 
@@ -64,28 +77,38 @@ internal fun ReplyMarkdown(text: String, id: String, ownReply: Boolean, selectab
 fun ExternalReplyMarkdown(text: String, source: ReplyImageSource, modifier: Modifier = Modifier) {
     var viewer by remember(source, text) { mutableStateOf<ViewerRequest?>(null) }
     Box(modifier) {
-        WithReplyPictures(text, text, source, ownReply = false, open = { images, index -> viewer = ViewerRequest(images, index) }) { markdown ->
-            ChatMarkdown(markdown, selectable = false)
+        WithReplyPictures(text, text, source, localImages = null, paths = null, ownReply = false,
+            open = { images, index -> viewer = ViewerRequest(images, index) }, openPath = null) { markdown ->
+            ReadingContent { ChatMarkdown(markdown, selectable = false) }
         }
     }
     viewer?.let { persona.feature.chat.media.ChatImageViewer(it.images, it.index, onDismiss = { viewer = null }) }
 }
 
 @Composable
-private fun WithReplyPictures(text: String, id: String, source: ReplyImageSource, ownReply: Boolean,
-    open: (List<ViewerImage>, Int) -> Unit, content: @Composable (String) -> Unit) {
-    key(id, source, ownReply) {
-        val document by produceState<ReplyImageDocument?>(null, text) {
-            value = withContext(Dispatchers.Default) { ReplyImageDocument.parse(text) }
+private fun WithReplyPictures(text: String, id: String, source: ReplyImageSource?, localImages: LocalMarkdownImages?,
+    paths: PathPresence?, ownReply: Boolean, open: (List<ViewerImage>, Int) -> Unit, openPath: ((String, Int?) -> Unit)?,
+    content: @Composable (String) -> Unit) {
+    key(id, source, localImages, ownReply) {
+        val allowLocal = localImages != null
+        val cwd = localImages?.effectiveCwd.orEmpty()
+        val document by produceState<ReplyImageDocument?>(null, text, allowLocal, cwd) {
+            value = withContext(Dispatchers.Default) { ReplyImageDocument.parse(text, allowLocal = allowLocal, cwd = cwd) }
         }
         val doc = document?.takeIf { text.startsWith(it.original) }
         if (doc == null) content(text)
         else {
-            val features by source.features.collectAsStateWithLifecycle()
-            val through = ReplyImageSource.FEATURE in features
-            val allowed = remember(through, ownReply) { mutableStateMapOf<String, Boolean>() }
-            val gallery = remember(doc, source, through, ownReply, open) {
-                ReplyGallery(doc, source, through, ownReply, allowed, open)
+            val localPaths = remember(doc) { doc.pictures.mapNotNull(ReplyPicture::localPath).distinct() }
+            if (paths != null && localPaths.isNotEmpty()) {
+                LaunchedEffect(paths, localPaths) { paths.ask(localPaths) }
+            }
+            val messageGallery = LocalMessageImageGallery.current
+            val features by (source?.features ?: remember { MutableStateFlow(emptySet<String>()) }).collectAsStateWithLifecycle()
+            val through = source != null && ReplyImageSource.FEATURE in features
+            val localAllowed = remember(through, ownReply) { mutableStateMapOf<String, Boolean>() }
+            val allowed = messageGallery?.allowed ?: localAllowed
+            val gallery = remember(doc, source, localImages, paths, through, ownReply, allowed, open, openPath, messageGallery) {
+                ReplyGallery(doc, source, localImages, paths, through, ownReply, allowed, open, openPath, messageGallery)
             }
             CompositionLocalProvider(LocalReplyGallery provides gallery) {
                 content(doc.markdown)
@@ -94,20 +117,79 @@ private fun WithReplyPictures(text: String, id: String, source: ReplyImageSource
     }
 }
 
-internal class ReplyGallery(val document: ReplyImageDocument, val source: ReplyImageSource, val throughHub: Boolean,
-    private val ownReply: Boolean, private val allowed: MutableMap<String, Boolean>,
-    private val open: (List<ViewerImage>, Int) -> Unit) {
-    fun canLoad(picture: ReplyPicture) = (throughHub && ownReply) || allowed[picture.url] == true
-    fun allow(picture: ReplyPicture) { allowed[picture.url] = true }
+internal class ReplyGallery(
+    val document: ReplyImageDocument,
+    val source: ReplyImageSource?,
+    val localImages: LocalMarkdownImages?,
+    val paths: PathPresence?,
+    val throughHub: Boolean,
+    private val ownReply: Boolean,
+    private val allowed: MutableMap<String, Boolean>,
+    private val open: (List<ViewerImage>, Int) -> Unit,
+    val openPath: ((String, Int?) -> Unit)? = null,
+    private val messageGallery: MessageImageGallery? = null,
+) {
+    val effectiveCwd: String get() = localImages?.effectiveCwd ?: "~"
+
+    fun canLoad(picture: ReplyPicture): Boolean =
+        if (picture.isLocal) localImages != null
+        else source != null && ((throughHub && ownReply) || allowed[picture.url] == true)
+
+    fun allow(picture: ReplyPicture) {
+        if (!picture.isLocal) allowed[picture.url] = true
+    }
+
+    fun isLocalDegraded(picture: ReplyPicture): Boolean {
+        val lp = picture.localPath ?: return false
+        val kind = paths?.kind(lp)
+        if (kind == "missing" || kind == "dir") return true
+        return localImages?.failureOf(lp) != null
+    }
+
+    fun shouldShowDegradedRow(picture: ReplyPicture): Boolean {
+        val lp = picture.localPath ?: return false
+        if (!isLocalDegraded(picture)) return false
+        if (localImages?.failureOf(lp) != null) return true
+        val kind = paths?.kind(lp)
+        return (kind == "missing" || kind == "dir") && (picture.standalone || !picture.fromCodeSpan)
+    }
+
+    fun linkableLocalPaths(): Set<String> {
+        if (localImages == null) return emptySet()
+        return document.pictures.mapNotNullTo(LinkedHashSet()) { pic ->
+            pic.localPath?.takeUnless { isLocalDegraded(pic) }
+        }
+    }
+
+    fun openLocalPath(rawPath: String): Boolean {
+        if (messageGallery != null) return messageGallery.openLocalPath(rawPath)
+        if (localImages == null || !LocalMarkdownPath.isImagePath(rawPath)) return false
+        val idx = document.localIndexOf(rawPath, effectiveCwd) ?: return false
+        if (isLocalDegraded(document.pictures[idx])) return false
+        show(idx)
+        return true
+    }
 
     fun show(index: Int) {
-        val images = document.pictures.mapIndexed { i, picture ->
-            ViewerImage("$i:${picture.url}", picture.alt.ifEmpty { picture.host }, askToLoad = !canLoad(picture)) {
-                // A gated gallery page, including one composed ahead of a swipe, waits for its own button.
-                source.load(picture.url, ReplyImageLayout.viewer, allowDirect = !throughHub)
-            }
+        val clicked = document.pictures.getOrNull(index) ?: return
+        if (messageGallery != null && messageGallery.openPicture(clicked)) return
+
+        fun canonKey(pic: ReplyPicture): String =
+            pic.localPath?.let { "local:${LocalMarkdownPath.resolve(it, effectiveCwd)}" } ?: "web:${pic.url}"
+
+        val deduped = ArrayList<ReplyPicture>(document.pictures.size)
+        val seen = HashSet<String>()
+        for (pic in document.pictures) {
+            if (pic.localPath != null && (localImages == null || isLocalDegraded(pic))) continue
+            if (pic.localPath == null && source == null) continue
+            if (seen.add(canonKey(pic))) deduped += pic
         }
-        open(images, index)
+        val targetKey = canonKey(clicked)
+        val targetIndex = deduped.indexOfFirst { canonKey(it) == targetKey }.takeIf { it >= 0 } ?: return
+        val images = deduped.mapIndexed { i, picture ->
+            toViewerImage(i, picture, source, localImages, throughHub, canLoad(picture))
+        }
+        open(images, targetIndex)
     }
 }
 
@@ -115,92 +197,257 @@ internal val LocalReplyGallery = staticCompositionLocalOf<ReplyGallery?> { null 
 
 private sealed interface TileState {
     data object Loading : TileState
-    data object Failed : TileState
+    data class Failed(val reason: String? = null) : TileState
     class Ready(val bitmap: Bitmap) : TileState
 }
 
 @Composable
-private fun thumbnail(gallery: ReplyGallery, picture: ReplyPicture, size: Int, allowed: Boolean, attempt: Int): TileState =
-    key(gallery.source, picture.url, size, allowed, attempt) {
+private fun thumbnail(gallery: ReplyGallery, picture: ReplyPicture, size: Int, allowed: Boolean, attempt: Int): TileState {
+    val localPath = picture.localPath
+    val localImages = gallery.localImages
+    if (localPath != null && localImages != null) {
+        val resources = LocalResources.current
+        val recordedFailure = localImages.failureOf(localPath)
+        if (recordedFailure != null) return TileState.Failed(recordedFailure.reason)
+        val cached = remember(localImages, localPath, size, attempt) {
+            if (attempt == 0) localImages.cachedThumbnail(localPath, size) else null
+        }
+        if (cached != null) return TileState.Ready(cached)
+        return key(localImages, localPath, size, attempt) {
+            val state by produceState<TileState>(TileState.Loading) {
+                value = try {
+                    val bitmap = localImages.thumbnail(localPath, size, attempt)
+                    localImages.clearFailure(localPath)
+                    TileState.Ready(bitmap)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    val reason = LocalMarkdownImages.failureReason(resources, e)
+                    localImages.recordFailure(localPath, attempt, reason)
+                    TileState.Failed(reason)
+                }
+            }
+            state
+        }
+    }
+    return key(gallery.source, picture.url, size, allowed, attempt) {
         val state by produceState<TileState>(TileState.Loading) {
-            if (allowed) value = try {
-                val bytes = gallery.source.load(picture.url, size, allowDirect = !gallery.throughHub)
+            val source = gallery.source
+            if (allowed && source != null) value = try {
+                val bytes = source.load(picture.url, size, allowDirect = !gallery.throughHub)
                 TileState.Ready(withContext(Dispatchers.Default) { decodePicture(bytes, size) })
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                TileState.Failed
+                TileState.Failed()
             }
         }
         state
     }
+}
+
+internal const val BACKTICK_IMAGE_STRIP_TAG = "backtick-image-strip"
 
 @Composable
-internal fun ReplyPictureRun(gallery: ReplyGallery, range: IntRange) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val column = minOf(maxWidth.value, ReplyImageLayout.maximumWidth)
-        if (range.first == range.last) {
-            ReplyTile(gallery, range.first, column, square = null)
-        } else {
-            val count = range.last - range.first + 1
-            val square = ReplyImageLayout.square(count, column)
-            val shown = range.take(ReplyImageLayout.mostShown)
-            Column(verticalArrangement = Arrangement.spacedBy(ReplyImageLayout.gap.dp)) {
-                for (row in shown.chunked(ReplyImageLayout.columns(count))) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(ReplyImageLayout.gap.dp)) {
-                        for (i in row) ReplyTile(gallery, i, column, square,
-                            more = if (i == shown.last()) count - shown.size else 0)
+internal fun ReplyPictureRun(gallery: ReplyGallery, indices: List<Int>) {
+    val active = indices.filter { !gallery.isLocalDegraded(gallery.document.pictures[it]) }
+    val degraded = indices.filter { gallery.shouldShowDegradedRow(gallery.document.pictures[it]) }
+    if (active.isEmpty() && degraded.isEmpty()) return
+    val compactStrip = indices.any { gallery.document.pictures[it].fromCodeSpan }
+    DisableSelection {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+            if (active.isNotEmpty()) {
+                if (compactStrip) {
+                    val tileSize = Tokens.Size.box80
+                    Row(
+                        Modifier.fillMaxWidth().testTag(BACKTICK_IMAGE_STRIP_TAG).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                    ) {
+                        for (i in active) {
+                            ReplyTile(
+                                gallery = gallery,
+                                index = i,
+                                column = tileSize.value,
+                                square = tileSize,
+                            )
+                        }
+                    }
+                } else {
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val column = minOf(maxWidth.value, ReplyImageLayout.maximumWidth)
+                        if (active.size == 1) {
+                            ReplyTile(gallery, active[0], column, square = null)
+                        } else {
+                            val count = active.size
+                            val square = ReplyImageLayout.square(count, column).dp
+                            val shown = active.take(ReplyImageLayout.mostShown)
+                            Column(verticalArrangement = Arrangement.spacedBy(ReplyImageLayout.gap.dp)) {
+                                for (row in shown.chunked(ReplyImageLayout.columns(count))) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(ReplyImageLayout.gap.dp)) {
+                                        for (i in row) ReplyTile(gallery, i, column, square,
+                                            more = if (i == shown.last()) count - shown.size else 0)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            degraded.forEach { idx ->
+                DegradedLocalImageRow(gallery, gallery.document.pictures[idx])
             }
         }
     }
 }
 
 @Composable
-private fun ReplyTile(gallery: ReplyGallery, index: Int, column: Float, square: Float?, more: Int = 0) {
+private fun DegradedLocalImageRow(gallery: ReplyGallery, picture: ReplyPicture) {
+    val localPath = picture.localPath ?: return
+    val localImages = gallery.localImages
+    val kind = gallery.paths?.kind(localPath)
+    val failure = localImages?.failureOf(localPath)
+    val fileName = LocalMarkdownPath.fileName(localPath)
+    val displayPath = if (localPath != fileName) localPath else null
+    val reason = when {
+        kind == "dir" -> null
+        failure != null -> failure.reason
+        kind == "missing" -> stringResource(R.string.chat_local_image_not_found)
+        else -> stringResource(R.string.chat_local_image_load_failed)
+    }
+    val retryLabel = stringResource(R.string.chat_delivery_retry)
+    val openLabel = stringResource(R.string.chat_file_open)
+    val copyLabel = stringResource(R.string.chat_file_copy_path)
+    val pathCopied = stringResource(R.string.chat_file_path_copied)
+    val copy = rememberCopy()
+    val palette = PersonaTheme.palette
+    val shape = PersonaTheme.shapes.controlShape
+    val canOpenFile = gallery.openPath != null && kind != "missing"
+    val triggerRetry: () -> Unit = {
+        localImages?.retry(localPath)
+        gallery.paths?.ask(listOf(localPath))
+    }
+    InterfaceContent {
+        Row(
+            Modifier.clip(shape).background(palette.sunken)
+                .border(Tokens.Size.hairline, palette.line, shape)
+                .combinedClickable(
+                    role = Role.Button,
+                    onClickLabel = if (canOpenFile) openLabel else retryLabel,
+                    onLongClickLabel = copyLabel,
+                    onLongClick = { copy(localPath, pathCopied) },
+                    onClick = {
+                        if (canOpenFile) gallery.openPath?.invoke(localPath, null)
+                        else triggerRetry()
+                    },
+                )
+                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            JIcon(if (kind == "dir") PersonaIcons.folder else PersonaIcons.fileImage, tint = palette.ink3, size = Tokens.Size.iconXS)
+            Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+                Text(picture.alt.ifEmpty { fileName }, style = PersonaTheme.type.callout, color = palette.ink,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                val detail = listOfNotNull(displayPath, reason).joinToString(" · ")
+                if (detail.isNotEmpty()) {
+                    Text(detail, style = PersonaTheme.type.caption, color = palette.ink2,
+                        maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                }
+            }
+            if (kind != "dir") {
+                Text(
+                    retryLabel,
+                    style = PersonaTheme.type.caption,
+                    color = palette.accent,
+                    modifier = Modifier.clickable(role = Role.Button, onClick = triggerRetry),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyTile(gallery: ReplyGallery, index: Int, column: Float, square: Dp?, more: Int = 0) {
     val picture = gallery.document.pictures[index]
+    val localPath = picture.localPath
+    val localImages = gallery.localImages
     val allowed = gallery.canLoad(picture)
-    var attempt by remember(picture.url) { mutableIntStateOf(0) }
-    val longSide = square ?: maxOf(ReplyImageLayout.height, column)
+    var webAttempt by remember(picture.url) { mutableIntStateOf(0) }
+    val attempt = if (localPath != null && localImages != null) localImages.attemptOf(localPath) else webAttempt
+    val longSide = square?.value ?: maxOf(ReplyImageLayout.height, column)
     val state = thumbnail(gallery, picture, ReplyImageLayout.request(longSide, LocalDensity.current.density), allowed, attempt)
     val bitmap = (state as? TileState.Ready)?.bitmap
-    val (w, h) = when {
+    val failedState = state as? TileState.Failed
+    val (tileWidth, tileHeight) = when {
         square != null -> square to square
-        state == TileState.Failed -> Tokens.Size.box80.value to Tokens.Size.box80.value
-        else -> ReplyImageLayout.single(bitmap?.width, bitmap?.height, column)
+        failedState != null -> Tokens.Size.box80 to Tokens.Size.box80
+        else -> ReplyImageLayout.single(bitmap?.width, bitmap?.height, column).let { (w, h) -> w.dp to h.dp }
     }
     val load = stringResource(DesignR.string.designsystem_load_image)
-    val label = picture.alt.ifEmpty { picture.host }
+    val retryLabel = stringResource(R.string.chat_delivery_retry)
+    val label = picture.alt.ifEmpty { if (localPath != null) LocalMarkdownPath.fileName(localPath) else picture.host }
     val action = when {
         !allowed -> load
-        state == TileState.Failed -> stringResource(R.string.chat_delivery_retry)
+        failedState != null -> retryLabel
         bitmap != null -> label
         else -> null
     }
     val uri = LocalUriHandler.current
+    val copy = rememberCopy()
     val original = stringResource(R.string.chat_reply_image_original)
+    val openFileLabel = stringResource(R.string.chat_local_image_open_file)
+    val copyPathLabel = stringResource(R.string.chat_file_copy_path)
+    val pathCopied = stringResource(R.string.chat_file_path_copied)
     var menu by remember(picture.url) { mutableStateOf(false) }
     val palette = PersonaTheme.palette
     val shape = PersonaTheme.shapes.controlShape
-    Box(Modifier.size(w.dp, h.dp).clip(shape).background(palette.sunken)
+    val triggerRetry: () -> Unit = {
+        if (localPath != null && localImages != null) localImages.retry(localPath)
+        else webAttempt++
+    }
+    Box(Modifier.size(tileWidth, tileHeight).clip(shape).background(palette.sunken)
         .border(Tokens.Size.hairline, palette.line, shape)
-        .combinedClickable(role = Role.Button, onClickLabel = action, onLongClickLabel = original,
-            onLongClick = { menu = true }, onClick = {
-                when { !allowed -> gallery.allow(picture); state == TileState.Failed -> attempt++; bitmap != null -> gallery.show(index) }
+        .combinedClickable(role = Role.Button, onClickLabel = action,
+            onLongClickLabel = if (localPath != null) openFileLabel else original,
+            onLongClick = { menu = true },
+            onClick = {
+                when {
+                    !allowed -> gallery.allow(picture)
+                    failedState != null -> triggerRetry()
+                    bitmap != null -> gallery.show(index)
+                }
             }).semantics { contentDescription = if (more > 0) "$label +$more" else label }, contentAlignment = Alignment.Center) {
         val opacity by animateFloatAsState(if (bitmap != null) 1f else 0f,
             animationSpec = if (PersonaTheme.reduceMotion) tween(Tokens.Motion.reduced) else SharedMotion.reveal(), label = "reply picture")
         if (bitmap != null) Image(bitmap.asImageBitmap(), null, Modifier.fillMaxSize().alpha(opacity), contentScale = ContentScale.Crop)
-        else if (!allowed) Text(load, style = PersonaTheme.type.callout, color = palette.ink2)
-        else if (state == TileState.Failed) JIcon(PersonaIcons.photo, tint = palette.ink3)
+        else if (!allowed) InterfaceContent { Text(load, style = PersonaTheme.type.callout, color = palette.ink2) }
+        else if (failedState != null) JIcon(PersonaIcons.photo, tint = palette.ink3)
         if (more > 0) Box(Modifier.fillMaxSize().background(palette.scrim), contentAlignment = Alignment.Center) {
-            Text("+$more", style = PersonaTheme.type.title, color = palette.onMediaBackdrop)
+            InterfaceContent { Text("+$more", style = PersonaTheme.type.title, color = palette.onMediaBackdrop) }
         }
-        if (menu) JMenu(true, { menu = false }, listOf(JAction(original, PersonaIcons.openExternal, section = picture.host) {
-            menu = false
-            uri.openUri(picture.url)
-        }))
+        if (menu) InterfaceContent {
+            val menuActions = if (localPath != null) {
+                val sec = LocalMarkdownPath.fileName(localPath)
+                buildList {
+                    gallery.openPath?.let { open ->
+                        add(JAction(openFileLabel, PersonaIcons.openExternal, section = sec) {
+                            menu = false
+                            open(localPath, null)
+                        })
+                    }
+                    add(JAction(copyPathLabel, PersonaIcons.copy, section = if (gallery.openPath == null) sec else null) {
+                        menu = false
+                        copy(localPath, pathCopied)
+                    })
+                }
+            } else {
+                listOf(JAction(original, PersonaIcons.openExternal, section = picture.host) {
+                    menu = false
+                    uri.openUri(picture.url)
+                })
+            }
+            if (menuActions.isNotEmpty()) JMenu(true, { menu = false }, menuActions)
+        }
     }
 }
 
@@ -235,14 +482,16 @@ private class InlineReplyPictures(private val gallery: ReplyGallery, private val
         val uri = LocalUriHandler.current
         val original = stringResource(R.string.chat_reply_image_original)
         var menu by remember(picture.url) { mutableStateOf(false) }
-        if (menu) JMenu(true, { menu = false }, listOf(JAction(original, PersonaIcons.openExternal, section = picture.host) {
-            menu = false
-            uri.openUri(picture.url)
-        }))
+        if (menu) InterfaceContent {
+            JMenu(true, { menu = false }, listOf(JAction(original, PersonaIcons.openExternal, section = picture.host) {
+                menu = false
+                uri.openUri(picture.url)
+            }))
+        }
         return ImageData(painter, Modifier.combinedClickable(role = Role.Button,
-            onClickLabel = if (!allowed) load else if (state == TileState.Failed) retry else description,
+            onClickLabel = if (!allowed) load else if (state is TileState.Failed) retry else description,
             onLongClickLabel = original, onLongClick = { menu = true }, onClick = {
-                when { !allowed -> gallery.allow(picture); state == TileState.Failed -> attempt++; bitmap != null -> gallery.show(index) }
+                when { !allowed -> gallery.allow(picture); state is TileState.Failed -> attempt++; bitmap != null -> gallery.show(index) }
             }), contentDescription = description, colorFilter = if (bitmap == null) ColorFilter.tint(PersonaTheme.palette.ink3) else null)
     }
 

@@ -8,8 +8,10 @@ import SwiftUI
 /// the way Mail shows a list and a message side by side; the split view also keeps its columns clear of the fold
 /// when the device is partly folded. Both share `path`, so folding or unfolding keeps the page that was open.
 ///
-/// In the split, the list's own links (`NavigationLink(value:)`) replace what the detail column shows; code in the list
-/// should do the same (`path = NavigationPath([value])`, which in the single stack is the same as appending).
+/// In the split, the list opens a page as the detail column's first page, `path = NavigationPath([value])` (in the single
+/// stack that is the same as appending); on iOS its column has `splitOpen` for that. A `NavigationLink(value:)` in the
+/// list column shows its page by the split's own selection instead, outside `path`: `path` stays empty, and nothing that
+/// page pushes opens (#12035).
 struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     /// Whether the list column shows (its button in the toolbar closes it).
@@ -17,6 +19,10 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// What the split hands the pages under it, the same objects for its life (#10303): `SplitShowList`.
     @State private var showList = SplitShowList()
     @State private var pusher = SplitPush()
+    #if os(iOS)
+    /// What the split hands its list column (`splitOpen`), the same object for its life, as `showList`.
+    @State private var opener = SplitOpen()
+    #endif
     @Binding var path: NavigationPath
     /// iOS: whether the list column is shown, remembered under this key (`SplitListMemory`), and slid by a finger
     /// (`SplitColumnControl`); nil: nothing kept, no slide.
@@ -50,10 +56,11 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// The system's bars down the side (the open iPhone Duo on its side) beside the Sidebar layout's column: nothing is
     /// above the columns there (`topPad`, #4853).
     @Environment(\.splitSideBars) private var sideBars
-    /// Each column's own top safe area, outside the margin it is given (the page's has the system's bar room under side
-    /// bars, the list's does not). Read under side bars only, where `topPad` uses them (`readsSafeTop`).
-    @State private var listSafeTop: CGFloat = 0
-    @State private var pageSafeTop: CGFloat = 0
+    /// Each column's settled top safe-area padding under side bars, computed from `SplitColumnState.topPad` (quantized,
+    /// echo-guarded, and latched across interactive navigation transitions so `_UINavigationParallaxTransition` never
+    /// triggers a safe-area feedback loop, #12777).
+    @State private var listPad: CGFloat = Theme.Space.l
+    @State private var pagePad: CGFloat = Theme.Space.l
     #else
     /// No system bars down the side off iOS (#9310): visionOS's split passes `SplitDetail` none, as the Mac's does.
     private var sideBars: Bool { false }
@@ -86,56 +93,37 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
         #if os(iOS)
             .environment(\.splitDrawer, nil)
             .environment(\.splitSideBars, false)
+            // Set again on this split's own list column (`layout`); a split inside keeps its own.
+            .environment(\.splitOpen, nil)
         #endif
     }
 
     @ViewBuilder private var layout: some View {
         if widthClass == .regular {
-            #if os(macOS)
-            // The list in the content column (flush; the sidebar column floats as a glass card on macOS 26 and stays
-            // empty). A value link in the content column replaces the detail column's stack, as one in the sidebar did.
-            NavigationSplitView(columnVisibility: $columns) {
-                SplitColumns.noSidebar
-            } content: {
-                // The look the list had in the sidebar column (no row lines, footers as before) on the window's white,
-                // as the Persona and Agents lists beside the sections are; lists that pick a style keep it. Inside the
-                // destinations, so the style stays in this column whichever environment the pushed pages are built in.
-                sidebar
-                    .listStyle(.sidebar)
-                    .scrollContentBackground(.hidden)
-                    .modifier(destinations)
-                    .modifier(SidebarWidth())
-            } detail: {
-                NavigationStack(path: $path) {
-                    empty.modifier(destinations)
-                }
-                // The page keeps a width it can be read at; narrowing the window narrows the list first (#1200).
-                .navigationSplitViewColumnWidth(min: Theme.Size.macDetailMin, ideal: Theme.Size.macWindowWidth)
-                .onGeometryChange(for: Bool.self) { $0.size.width < Theme.Size.macSplitSquished } action: { squished in
-                    SplitColumns.log.notice("detail squished: \(squished) (columns \(String(describing: columns), privacy: .public), depth \(path.count))")
-                }
-            }
-            .navigationSplitViewStyle(.balanced)
-            .environment(\.splitDetail, SplitDetail(isFirstPage: firstPage))
-            // The detail column once came out a few points wide, the chat squeezed into it (2026-11-02, not reproduced):
-            // what the columns and the stack did, for the next time (`log show --predicate 'category == "split"'`).
-            .onChange(of: columns) { old, new in
-                SplitColumns.log.notice("columns \(String(describing: old), privacy: .public) → \(String(describing: new), privacy: .public)")
-            }
-            .onChange(of: path.count) { old, new in SplitColumns.log.notice("depth \(old) → \(new)") }
-            #else
             NavigationSplitView(columnVisibility: $columns) {
                 // No stack of its own: a value link in the sidebar column replaces the detail column's stack. A sidebar
                 // stack that refused its pushes (a path binding that always read empty) first slid the list away, then
                 // back: the sidebar folded and unfolded on every tap.
-                sidebar.modifier(destinations)
+                sidebar
+                    #if os(iOS)
+                    // The list opens its pages through `path` (#12035). Set on the list only, below where the
+                    // destinations are registered: the pages they build take the environment from there, without it.
+                    .environment(\.splitOpen, opener.set { [path = $path] value in
+                        var opened = NavigationPath()
+                        opened.append(value)
+                        path.wrappedValue = opened
+                    })
+                    #endif
+                    .modifier(destinations)
                     #if os(iOS)
                     // Roots (#8603): the column has its own fold button and each root its own sidebar button
-                    // (`ListButtonItem`); the system's toggle was not drawn again after a root's drill-down was popped.
-                    // Under side bars (the Duo on its side) their Show Sidebar is the system's, and stays.
-                    .toolbar(removing: rootsSwap && !sideBars ? .sidebarToggle : nil)
-                    .safeAreaPadding(.top, topPad(listSafeTop))
-                    .background { readsSafeTop { listSafeTop = $0 } }
+                    // (`ListButtonItem`; an Agent's chat its header's, or under side bars its side column's first item);
+                    // the system's toggle was not drawn again after a root's drill-down was popped. Under side bars (the
+                    // Duo on its side) too (#11636): there it was missing after a pop as well, and on an Agent's chat,
+                    // which removes the bar's title row the toggle is drawn in, always.
+                    .toolbar(removing: rootsSwap ? .sidebarToggle : nil)
+                    .safeAreaPadding(.top, sideBars ? listPad : 0)
+                    .background { readsSafeTop { recordListSafeTop($0) } }
                     #endif
                     // Last, on the column's root: under the top margin's padding the column's width no longer reached
                     // the split (on the Duo on its side).
@@ -145,8 +133,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
                     empty.modifier(destinations)
                 }
                 #if os(iOS)
-                .safeAreaPadding(.top, topPad(pageSafeTop))
-                .background { readsSafeTop { pageSafeTop = $0 } }
+                .safeAreaPadding(.top, sideBars ? pagePad : 0)
+                .background { readsSafeTop { recordPageSafeTop($0) } }
                 .background { columnControl }
                 .modifier(SplitPageMin())
                 #endif
@@ -183,7 +171,13 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             // A new root the sidebar picked, with no path to change (#8359): the content is already replaced, the list's
             // sliding away is the only motion.
             .onChange(of: selection) { hideOverlay() }
-            #endif
+            .onChange(of: sideBars) { _, on in
+                if !on {
+                    columnState.topPad.reset()
+                    if listPad != Theme.Space.l { listPad = Theme.Space.l }
+                    if pagePad != Theme.Space.l { pagePad = Theme.Space.l }
+                }
+            }
             #endif
         } else {
             #if os(iOS)
@@ -213,15 +207,42 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     }
 
     #if os(iOS)
-    /// Under side bars both columns start lower (#4853): at least `Theme.Space.l`, as ChatGPT's open Duo, so the column's
-    /// head and the conversation's top bar stay on one line. Never from the page's own top (#8359): that is the root's
-    /// navigation bar, 0 on the conversation (its bar floats over it), 82 pt on a place, 24 on an Agent's chat, and the
-    /// column's head followed it down on every page but the conversation. The column's head stays where the conversation
-    /// has it; a page with a bar of its own takes no more. Set inside each column: the split's columns do not take a safe
-    /// area given around it.
-    private func topPad(_ own: CGFloat) -> CGFloat {
-        guard sideBars else { return 0 }
-        return max(0, max(Theme.Space.l, listSafeTop) - own)
+    /// Records the sidebar column's measured top safe area through the quantized, echo-guarded, transition-latched
+    /// `SplitTopPadState` (#4853, #12777), publishing to `@State` only when the resulting padding changes.
+    private func recordListSafeTop(_ raw: CGFloat) {
+        let transitioning = columnState.detailTransitioning
+        let now = ProcessInfo.processInfo.systemUptime
+        if columnState.topPad.updateList(raw, transitioning: transitioning, now: now) {
+            publishTopPads()
+        } else if transitioning {
+            columnState.whenDetailSettled { flushPendingTopPads() }
+        }
+    }
+
+    /// Records the detail column's measured top safe area through `SplitTopPadState`, latching during interactive
+    /// navigation transitions so `.safeAreaPadding(.top, ...)` never mutates mid-swipe (#12777).
+    private func recordPageSafeTop(_ raw: CGFloat) {
+        let transitioning = columnState.detailTransitioning
+        let now = ProcessInfo.processInfo.systemUptime
+        if columnState.topPad.updatePage(raw, transitioning: transitioning, now: now) {
+            publishTopPads()
+        } else if transitioning {
+            columnState.whenDetailSettled { flushPendingTopPads() }
+        }
+    }
+
+    private func flushPendingTopPads() {
+        guard sideBars, !columnState.detailTransitioning else { return }
+        if columnState.topPad.flushPending(now: ProcessInfo.processInfo.systemUptime) {
+            publishTopPads()
+        }
+    }
+
+    private func publishTopPads() {
+        let nextList = columnState.topPad.listPad(sideBars: sideBars, minimum: Theme.Space.l)
+        let nextPage = columnState.topPad.pagePad(sideBars: sideBars, minimum: Theme.Space.l)
+        if abs(listPad - nextList) >= LayoutEchoGuard.tolerance { listPad = nextList }
+        if abs(pagePad - nextPage) >= LayoutEchoGuard.tolerance { pagePad = nextPage }
     }
 
     /// A column's own top safe area, for `topPad`: read under side bars only, by a clear view behind the column, which comes
@@ -230,7 +251,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// each fold's end and show's start on the iPad (#4206).
     @ViewBuilder private func readsSafeTop(_ read: @escaping (CGFloat) -> Void) -> some View {
         if sideBars {
-            Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.safeAreaInsets.top }, action: read)
+            Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.safeAreaInsets.top.rounded() }, action: read)
         }
     }
 
@@ -260,19 +281,112 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     #endif
 }
 
+/// Keeps `SplitNavigation`'s under-side-bars top safe-area padding from oscillating during layout passes or
+/// interactive back-swipe transitions (#12777, performance.md P7).
+///
+/// Three defenses work together:
+/// 1. Sub-pixel quantization: raw `safeAreaInsets.top` values are clamped to `>= 0`, rounded to whole points, and
+///    ignored when within `LayoutEchoGuard.tolerance` (0.5 pt) of the settled value.
+/// 2. Transition latching: while the detail `UINavigationController` has an active `transitionCoordinator` (e.g. an
+///    interactive pop under `_UINavigationParallaxTransition`), incoming measurements are buffered as pending and never
+///    written back into `.safeAreaPadding(.top, ...)` until the transition completes.
+/// 3. Echo guard: any rapid `A -> B -> A` bounce within `LayoutEchoGuard.window` (0.5 s) is refused so layout cannot
+///    loop even outside a tracked UIKit transition.
+nonisolated struct SplitTopPadState: Sendable {
+    private(set) var listSafeTop: CGFloat = 0
+    private(set) var pageSafeTop: CGFloat = 0
+    private var listGuard: LayoutEchoGuard
+    private var pageGuard: LayoutEchoGuard
+    private(set) var pendingList: CGFloat?
+    private(set) var pendingPage: CGFloat?
+
+    init() {
+        var list = LayoutEchoGuard()
+        var page = LayoutEchoGuard()
+        _ = list.accepts(0, now: -.infinity)
+        _ = page.accepts(0, now: -.infinity)
+        self.listGuard = list
+        self.pageGuard = page
+    }
+
+    /// Top padding for a column whose own safe area top is `own`, keeping both columns aligned at `max(minimum, listSafeTop)`.
+    static func pad(sideBars: Bool, listSafeTop: CGFloat, own: CGFloat, minimum: CGFloat) -> CGFloat {
+        guard sideBars else { return 0 }
+        return max(0, max(minimum, listSafeTop) - own)
+    }
+
+    func listPad(sideBars: Bool, minimum: CGFloat) -> CGFloat {
+        Self.pad(sideBars: sideBars, listSafeTop: listSafeTop, own: listSafeTop, minimum: minimum)
+    }
+
+    func pagePad(sideBars: Bool, minimum: CGFloat) -> CGFloat {
+        Self.pad(sideBars: sideBars, listSafeTop: listSafeTop, own: pageSafeTop, minimum: minimum)
+    }
+
+    private static func quantize(_ raw: CGFloat) -> CGFloat? {
+        guard raw.isFinite else { return nil }
+        return max(0, raw).rounded()
+    }
+
+    /// Records a sidebar column top safe-area measurement. Returns `true` only when `listSafeTop` changes.
+    mutating func updateList(_ raw: CGFloat, transitioning: Bool, now: TimeInterval) -> Bool {
+        guard let value = Self.quantize(raw) else { return false }
+        if transitioning {
+            pendingList = value
+            return false
+        }
+        pendingList = nil
+        guard abs(value - listSafeTop) >= LayoutEchoGuard.tolerance else { return false }
+        guard listGuard.accepts(value, now: now) else { return false }
+        listSafeTop = value
+        return true
+    }
+
+    /// Records a detail column top safe-area measurement. Returns `true` only when `pageSafeTop` changes.
+    mutating func updatePage(_ raw: CGFloat, transitioning: Bool, now: TimeInterval) -> Bool {
+        guard let value = Self.quantize(raw) else { return false }
+        if transitioning {
+            pendingPage = value
+            return false
+        }
+        pendingPage = nil
+        guard abs(value - pageSafeTop) >= LayoutEchoGuard.tolerance else { return false }
+        guard pageGuard.accepts(value, now: now) else { return false }
+        pageSafeTop = value
+        return true
+    }
+
+    /// Applies any buffered measurement captured during a transition once settled. Returns `true` if either value changed.
+    mutating func flushPending(now: TimeInterval) -> Bool {
+        var changed = false
+        if let pending = pendingList {
+            pendingList = nil
+            if abs(pending - listSafeTop) >= LayoutEchoGuard.tolerance, listGuard.accepts(pending, now: now) {
+                listSafeTop = pending
+                changed = true
+            }
+        }
+        if let pending = pendingPage {
+            pendingPage = nil
+            if abs(pending - pageSafeTop) >= LayoutEchoGuard.tolerance, pageGuard.accepts(pending, now: now) {
+                pageSafeTop = pending
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// Clears settled values and echo history (e.g. when leaving side bars).
+    mutating func reset() {
+        self = SplitTopPadState()
+    }
+}
+
 /// What a split shows when its list is out: the list beside the page. On the Mac the list is the content column of a
 /// three-column split whose sidebar column stays empty (`noSidebar`): macOS 26 draws the sidebar column as a glass card
 /// floating off the window's edges, the window's backdrop showing round it (2026-11-02 user: like floating on a backdrop, with a gap).
 /// The shell's sections column is the window's sidebar there.
 enum SplitColumns {
-    #if os(macOS)
-    static let shown = NavigationSplitViewVisibility.doubleColumn
-
-    /// The empty sidebar column, and no system button to bring it out.
-    static var noSidebar: some View { Color.clear.toolbar(removing: .sidebarToggle) }
-
-    static let log = Logger(subsystem: "persona", category: "split")
-    #else
     static let shown = NavigationSplitViewVisibility.all
     static let log = Logger(subsystem: "persona", category: "split")
 
@@ -285,7 +399,6 @@ enum SplitColumns {
     /// In a split this wide the page beside the list column keeps its least width (`SplitPageMin`): the column lies beside
     /// it; else over it.
     @MainActor static func fitsBeside(width: CGFloat) -> Bool { width - listWidth >= Theme.Size.splitPageMin }
-    #endif
     #endif
 }
 
@@ -371,6 +484,10 @@ extension EnvironmentValues {
     /// Opens the list column of the split the page is in again (iOS); nil in a single stack.
     @Entry var splitShowList: SplitShowList?
     #if os(iOS)
+    /// Set on the list column of a split at regular width: opens a page as the detail column's first page, through the
+    /// split's path (#12035). nil in a single stack, where the list is the stack's root and its `NavigationLink(value:)`
+    /// pushes.
+    @Entry var splitOpen: SplitOpen?
     /// The drawer the next `SplitNavigation` puts its list in at a phone's width (the Sidebar layout, #6332).
     @Entry var splitDrawer: AssistantDrawer?
     /// The system puts its bars down the side beside the next `SplitNavigation` (the Sidebar layout on the open iPhone Duo
@@ -423,6 +540,21 @@ extension EnvironmentValues {
     }
 }
 
+/// Opens a page from a split's list column as the detail column's first page (`splitOpen`). One for the split's life,
+/// as `SplitShowList`.
+@MainActor final class SplitOpen {
+    private(set) var open: (any Hashable) -> Void
+
+    init(open: @escaping (any Hashable) -> Void = { _ in }) {
+        self.open = open
+    }
+
+    func set(_ open: @escaping (any Hashable) -> Void) -> SplitOpen {
+        self.open = open
+        return self
+    }
+}
+
 extension View {
     /// A page the list opens: in the split's detail column its first page has no back button. `ownsBack`: the page
     /// shows or hides the system's back itself (an Agents chat); on iOS this leaves it alone, as an outer
@@ -437,9 +569,6 @@ private struct SplitDetailPage: ViewModifier {
     var ownsBack = false
 
     func body(content: Content) -> some View {
-        #if os(macOS)
-        content.modifier(MacDetailBack(shown: !ownsBack && split?.isFirstPage == false))
-        #else
         // `ownsBack` is fixed for a page (no identity change as the path grows).
         Group {
             if ownsBack { content } else { content.navigationBarBackButtonHidden(split?.isFirstPage == true) }
@@ -448,9 +577,9 @@ private struct SplitDetailPage: ViewModifier {
         // The Sidebar layout on a phone (#6332): a first page opens the drawer where its back would be.
         .modifier(DrawerButtonItem(shown: !ownsBack && split?.drawer == true && split?.isFirstPage == true))
         // A first page with its list folded beside or over it (#8603): the sidebar's button where a back would be.
-        .modifier(ListButtonItem(shown: !ownsBack && split?.roots == true && split?.drawer != true && split?.sideBars != true
+        // Under side bars it is the side column's first item, where Back is on a sub-page (#11636).
+        .modifier(ListButtonItem(shown: !ownsBack && split?.roots == true && split?.drawer != true
                                     && split?.isFirstPage == true && split?.listHidden == true))
-        #endif
         #endif
     }
 }

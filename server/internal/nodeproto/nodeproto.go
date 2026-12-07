@@ -15,11 +15,24 @@ const (
 	CodeRestarting  = "node_restarting"
 )
 
+// MethodConfigure hands startup settings or a partial update to the node.
+const MethodConfigure = "node.configure"
+
+// MethodUpdateTriggerBundle asks a bundle-managed macOS node to trigger its enclosing Persona Link.app updater.
+const MethodUpdateTriggerBundle = "node.update.trigger_bundle"
+
+// RPCReadLimit is the inbound message budget on both ends of an established node RPC connection.
+// Whole snapshots can exceed 64 MiB even on a link that splits them into small frames.
+const RPCReadLimit = 128 << 20
+
 // TaskInstructions separates delegated framework rules from the first user message.
 const TaskInstructions = "task_instructions_v1"
 
 // EventUpdatePreflightFailed reports a refused resident reload for a committed node update.
 const EventUpdatePreflightFailed = "node.update.preflight_failed"
+
+// EventUpdateDraining reports that a committed node update is draining idle work before handover.
+const EventUpdateDraining = "node.update.draining"
 
 // PersonaContracts is the optional bidirectional naming capability. It does not
 // change the node protocol floor or become a required capability.
@@ -34,9 +47,20 @@ const MCPWait = "mcp_wait_v1"
 // contract. A legacy peer remains compatible, but cannot produce idle evidence.
 const ManagerUpdateInventory = "manager_update_inventory_v1"
 
+// SessionExists is the additive, read-only sessions.exists inventory probe.
+// Older nodes omit the capability and answer the method as unknown.
+const SessionExists = "session_exists_v1"
+
+// StopIfIdle is an additive automatic-stop RPC. Old peers refuse it before
+// stopping anything; callers must never fall back to unconditional session.stop.
+const StopIfIdle = "session.stop_if_idle"
+
 // ExternalLauncherInventory is optional source-scoped discovery from a trusted node-local adapter registration.
 // It is announced dynamically only while that registration is enabled, never as execution authority.
 const ExternalLauncherInventory = "external_launcher_inventory_v1"
+
+// RepoAdapters is announced only by nodes with a valid local repository adapter registration.
+const RepoAdapters = "repo_adapters_v1"
 
 // Version is the node protocol this code speaks. Raise it only for a change an older peer cannot follow (a method
 // whose params or results changed meaning); additions go in as capabilities instead.
@@ -58,6 +82,8 @@ const (
 	Sessions = "sessions"
 	// SessionEchoStatus supports checking and conditionally resending a held message by its client_msg_id.
 	SessionEchoStatus = "session_echo_status"
+	// SessionImagePreview supports the optional preview long edge in session.image.
+	SessionImagePreview = "session_image_preview_v1"
 	// ModelConfiguration: assistant.send / assistant.warm / session.start / session.send take a launcher's model and
 	// model_fingerprint (docs/assistant/model-config.md). Older nodes said so with node.info's model_configuration.
 	ModelConfiguration = "model_configuration"
@@ -67,23 +93,38 @@ const (
 	// AssistantSupervisionInstructions: per-conversation system policy, including explicit
 	// removal, is applied on startup/resume and isolated by the process fingerprint.
 	AssistantSupervisionInstructions = "assistant_supervision_instructions"
+	// AssistantSegmentClear adds turn inspection and guarded interruption for a segment.
+	AssistantSegmentClear = "assistant_segment_clear_v1"
 	// SessionSkills: session.skills and validated explicit skill selections on ordinary session.send.
 	SessionSkills = "session_skills_v1"
 	// TaskExecution validates task directories and refuses execution substitutions.
 	TaskExecution = "task_execution"
+	// TaskInput validates structured scheduled prompt selections before save and delivery.
+	TaskInput = "task_input"
 	// OwnerControls separates verified owner actions from legacy RPCs that can carry arbitrary params.
 	OwnerControls = "owner_controls_v1"
 	// SourcePermissions isolates node-attested Agent messages from caller parameters.
 	SourcePermissions = "source_permissions_v1"
+	// BrowserSiteAllowlist: browser.call honors internal site_policy and allowed_sites and keeps an extension's
+	// browser.run navigation inside its declared HTTPS origins.
+	BrowserSiteAllowlist = "browser_site_allowlist_v1"
 	// AssistantServiceTier: assistant.send takes service_tier for a new Codex conversation and acknowledges it before
 	// the first turn. A node without it would start the conversation and silently drop an explicit, billable choice.
 	AssistantServiceTier = "assistant_service_tier"
 	// SessionStartSpeed: session.start and session.start.work take speed for a new terminal Codex or Claude Code Agent.
 	// A node without it would silently drop the explicit choice and start at the launcher's own speed.
 	SessionStartSpeed = "session_start_speed"
+	// SessionStartServiceTier lets session.start apply a native Codex service_tier before the first turn.
+	SessionStartServiceTier = "session_start_service_tier"
+	// SessionStartModelAliases: session.start and session.start.work take model_aliases for a new Claude Code
+	// terminal session. A node without it would drop the requested aliases and run the launcher's models.
+	SessionStartModelAliases = "session_start_model_aliases"
 	// NodeUpdate: the node.update.* methods (docs/operations/node-update.md). Whether an update can run right now is still
 	// node.info's node_update / node_update_reason.
 	NodeUpdate = "node_update"
+	// MacBundleUpdate indicates the macOS resident node runs inside Persona Link.app and updates via the
+	// atomic .app bundle updater (Sparkle 2 + node.sock bundle_update.* handover) rather than raw Mach-O RPC push.
+	MacBundleUpdate = "mac_bundle_update_v1"
 	// Engines: engine.use and node.info's engine / engines (docs/integrations/engines.md).
 	Engines = "engines"
 	// MachineUID: node.info's machine_uid (docs/server/mesh.md).
@@ -103,15 +144,35 @@ const (
 	// another manager's health space (health-<id>, docs/assistant/managers.md "Directories on a computer"). A node without it
 	// would use the built-in manager's.
 	HealthSpaces = "health_spaces"
+	// DenyDirs: assistant.prepare takes deny_dirs, the track directories (each with its track's slug) the assistant's
+	// other conversations' Read and Edit are denied, and the node tells a conversation in one as that track's
+	// (docs/assistant/health.md "Registry and policy"). A node without it knows the health space only: a conversation
+	// of another track is not started on it.
+	DenyDirs = "deny_dirs_v1"
 	// Preview: preview.servers / preview.start / preview.open, dev server previews in a headless browser on the
 	// computer (docs/web/preview.md).
 	Preview = "preview"
 	// SecretRun: secret.run, commands the user approved on the password card run with the password they typed on
 	// their stdin (docs/assistant/assistant.md "Password card"). A node on Windows announces it and refuses the run.
 	SecretRun = "secret_run"
+	// SecretRunEnv: secret.run also accepts explicit delivery=env, putting the password in each approved command's
+	// PERSONA_SECRET. An older node would silently ignore the field, so the manager refuses it before the card.
+	SecretRunEnv = "secret_run_env"
 	// SecretEnv: secret.stage and session.start's secret_ticket, values the user approved on the hand-off card put
 	// in one Agent start's environment (docs/extensions/secret-providers.md "The hand-off to one Agent run").
 	SecretEnv = "secret_env"
+	// SecretEnvLaunchers: a session.start with secret_ticket also takes a Claude Code launcher the computer lists as a
+	// wrapper script on PATH or a function or alias of the login shell, not only a Persona-managed provider or plain
+	// claude (#20563, docs/extensions/secret-providers.md "The hand-off to one Agent run"). Announced with SecretEnv.
+	SecretEnvLaunchers = "secret_env_launchers_v1"
+	// BrowserSecretFill: secret.stage takes fill, and browser.call takes secrets: values the user approved on the
+	// hand-off card filled into a page by the node itself, never by the assistant's script
+	// (docs/extensions/secret-providers.md "Filling a page in the browser"). A resident node's only, as SecretEnv is.
+	BrowserSecretFill = "browser_secret_fill_v1"
+	// ComputerSecretFill: computer.call's run_steps takes secrets, values the user approved on the hand-off card that
+	// the node puts into one app's fields by role and name (docs/extensions/secret-providers.md "Filling an app").
+	// Announced with BrowserSecretFill, a resident node's only.
+	ComputerSecretFill = "computer_secret_fill_v1"
 	// Clipboard: clipboard.get / clipboard.set and node.info's clipboard (docs/operations/clipboard.md).
 	Clipboard = "clipboard"
 	// LauncherSwitch: session.modes takes launcher, a switch of a running Claude Code Agent to another launcher that
@@ -131,6 +192,8 @@ const (
 	// ModelRun: model.run, an API purpose's request answered by a launcher's CLI run headless on this computer
 	// (docs/assistant/model-config.md "Running API purposes on a launcher").
 	ModelRun = "model_run"
+	// WebBundleReviewModels adds Codex and built-in agy to the isolated Web bundle review RPC.
+	WebBundleReviewModels = "web_bundle_review_models"
 	// LauncherSwitchNow: session.send takes switch_now, the assistant's agent_switch (#5973): the switch it picked is
 	// carried out with that message now, or the message is refused (switch_busy and the other switch codes) with
 	// nothing typed and the switch dropped. A node without it would take the message as apply_switch alone: typed on the
@@ -140,21 +203,34 @@ const (
 	// moment before is carried out with no message, or refused (switch_busy and the other switch codes) with nothing
 	// done and the switch dropped.
 	LauncherSwitchIdle = "launcher_switch_idle"
+	// SessionClear restarts an idle terminal Agent with an empty conversation in its existing pane.
+	SessionClear = "session_clear"
+	// MethodSessionClear is the terminal Agent context reset operation.
+	MethodSessionClear = "session.clear"
 	// PaneCwd: panes.new takes cwd, a folder to start the new terminal in (the file page's Open Terminal Here, #5832);
 	// without it the hub answers node_outdated rather than open the terminal somewhere else.
 	PaneCwd = "pane_cwd"
 	// PaneNewSpace: panes.new with cwd on a computer whose engine opens tabs but has no workspace opens a new workspace
 	// there (#6362). The hub answers node_outdated to a request that asks for this (new_space) when the node lacks it.
 	PaneNewSpace = "pane_new_space"
-	// NodeUpdateIdle: node.update.commit waits only for what the restart would interrupt, the conversations the node
-	// runs headless and launches still starting; terminal Agents and their background work do not hold it back
-	// (docs/operations/node-update.md "Usage"). sessions.list answers update_busy, that check, and the hub waits on it;
-	// for a node without it (or a list without the field) it waits on the old rule, every Agent idle.
+	// NodeUpdateIdle is the legacy "wait for the restart not to cut work" handshake: older nodes answer
+	// sessions.list with update_busy for busy headless conversations and launches still starting, and the hub's
+	// retained legacy deployment path (devices/deploy_legacy.go) waits on it. Current session_host_v1 nodes hand
+	// busy sessions over at the exit and no longer emit update_busy; the capability stays in Announced so older
+	// managers and the legacy path keep recognizing the protocol.
 	NodeUpdateIdle = "node_update_idle"
+	// NodeUpdateDrain: a resident node reports node.update.draining and node.info's update_draining while draining
+	// active work after node.update.commit, and announces node.restarting when handover begins so the hub can anchor
+	// its post-restart confirmation deadline to handover rather than the pre-drain commit reply.
+	NodeUpdateDrain = "node_update_drain_v1"
 	// MachineDiagnose: machine.diagnose and machine.cleanup, a computer's bounded self-description (largest process
 	// groups, folders, rebuildable caches, tools) and the emptying of caches from its own catalog
 	// (docs/server/machines.md "Diagnosis and cleanup"). Without it the manager answers node_outdated.
 	MachineDiagnose = "machine_diagnose"
+	// MachineStorageUsage: machine.storage.usage, .trash, .untrash, .purge and .check, the disk usage map's scan, its
+	// guarded move to the trash and the protection rules an offload's paths are checked against
+	// (docs/server/machine-usage-map.md). Without it the manager answers node_outdated.
+	MachineStorageUsage = "machine_storage_usage"
 	// StartContinue: start.continue, an answer to the startup question a start's new tab stopped on (shell_waiting),
 	// typed into the kept tab while the question is still there, and the start run again there under the same id
 	// (docs/protocol/protocol.md "Answering a start's question"). Without it the manager answers node_outdated.
@@ -176,6 +252,11 @@ const (
 	// AgentDirsBlocked: node.configure's agent_dirs_blocked, the Agent folder rules that block (#10053): the node keeps
 	// sessions working there out of every list and sends nothing of them. Without it the manager only hides them.
 	AgentDirsBlocked = "agent_dirs_blocked"
+	// HerdrSessionsBlocked: node.configure's herdr_sessions_blocked and herdr.sessions.list (#14898): named herdr
+	// sessions kept out of Persona on this computer.
+	HerdrSessionsBlocked = "herdr_sessions_blocked"
+	// PersonaStartedSessionsOnly supports filtering current sessions and history by their launch origin.
+	PersonaStartedSessionsOnly = "persona_started_sessions_only"
 	// NodeLanes: the node answers rpc.lanes and frames its connection when the manager asks, its messages on the lanes of
 	// ControlLane and BulkLane (docs/protocol/protocol.md "Lanes"). Without it the manager never asks, and the connection
 	// stays JSON lines.
@@ -184,6 +265,28 @@ const (
 	// when the manager comes again with its token (rpc.Peer.EnableResume, docs/protocol/protocol.md "Resuming"). Only
 	// a resident node announces it: one started for the connection ends with it. Without it the manager never asks.
 	NodeResume = "node_resume_v1"
+	// ResidentPending: the node serves its connection itself (`node --stdio`, not relayed), though a resident node has
+	// run on the computer (its attach socket is there) and did not listen when the connection began. Once one listens
+	// and ending the connection would cut nothing, the node ends it as a planned restart (EventRestarting and the
+	// restart barrier), and the manager's next connection is relayed to the resident node (#24268). A node announcing
+	// neither this nor NodeResume serves its connection itself with no resident node installed, or is older.
+	ResidentPending = "resident_pending_v1"
+	// ResumeOutsideHealth: session.start takes resume_outside_health, the hub's mark on a resume an extension's token
+	// asked for of a conversation its computer does not list (#10941): the node resumes it only when it has the
+	// conversation and every directory it knows it by (where it started, where it last was, its record's) is outside
+	// the health space and the Agent folders kept out of Persona, else refuses resume_unknown before anything else
+	// reads the id. Without it the hub refuses such a resume itself: an older node would start a new conversation
+	// under an id it has nothing of.
+	ResumeOutsideHealth = "resume_outside_health"
+	// StartOpID: session.start and session.start.work record op_id on the started session (persisted via state.put)
+	// and answer start.status for reconnect reconciliation of held Agent starts (#10674).
+	StartOpID = "start_op_id_v1"
+	// StartIdempotency reserves session.start's idempotency_key on disk before dispatch.
+	StartIdempotency = "start_idempotency_v1"
+	// OrcaBots: the node answers agentbot.roster and agentbot.items, and agentbot.describe / history / send take a
+	// bot_id they resolve to the bot's open Home Chat (docs/integrations/orca.md "Bots found on a computer",
+	// #16891). Without it the manager finds no bots there; endpoints registered by hand work as before.
+	OrcaBots = "orca_bots_v1"
 )
 
 // ResumeWindowSeconds is how long the manager tries to resume a dropped connection that can resume, from when it
@@ -204,6 +307,11 @@ var (
 	ControlLane = []string{"ping", "stream.ack"}
 	// BulkLane: what carries a file's or a package's bytes, and a forwarded port's.
 	BulkLane = []string{"file.chunk", "file.read", "file.upload.chunk", "node.update.chunk", "stream.data"}
+	// NodeCreditReplies: the node's answers that can run to megabytes (a page of a transcript, an item whole, an
+	// image) wait for credit on the interactive lane (rpc.Peer.CreditReplies), ahead of bulk. Its own session.items
+	// pushes go on the bulk lane with credit (rpc.Peer.NotifyBulk); a runtime's, forwarded from that runtime's read
+	// loop, do not (#13677).
+	NodeCreditReplies = []string{"session.items", "session.item", "session.image"}
 )
 
 // Error codes in the manager's answers to a resident node's replayed notifications (a notify with spool_id,
@@ -235,14 +343,100 @@ const RestartExitCode = 75
 // TaskWorkspace supports explicit backend-created task workspaces.
 const TaskWorkspace = "task_workspace_v1"
 
+// ScratchWorkspace supports workspace.scratch.prepare, creating or safely reusing a
+// node-managed isolated scratch directory under <persona-data>/scratch/<todo_id> for
+// non-repository task_plan dispatches. Older nodes without it fail clearly instead of
+// falling back to an arbitrary or assistant directory.
+const ScratchWorkspace = "scratch_workspace_v1"
+
+// MethodWorkspaceScratchPrepare is the node RPC method gated by ScratchWorkspace.
+const MethodWorkspaceScratchPrepare = "workspace.scratch.prepare"
+
+// ScratchID is a validated single-segment identifier for a managed scratch directory.
+type ScratchID string
+
+// ScratchWorkspaceRequest is the params for workspace.scratch.prepare.
+type ScratchWorkspaceRequest struct {
+	TodoID ScratchID `json:"todo_id"`
+	DryRun bool      `json:"dry_run,omitempty"`
+}
+
+// ScratchWorkspaceResult is the reply to workspace.scratch.prepare.
+type ScratchWorkspaceResult struct {
+	Path    string `json:"path"`
+	Created bool   `json:"created,omitempty"`
+	Reused  bool   `json:"reused,omitempty"`
+}
+
+// ValidScratchID reports whether id is a safe single path segment for a managed scratch
+// directory: 1-96 ASCII characters starting with a letter or digit, followed by letters,
+// digits, hyphens, or underscores (no dots, separators, whitespace, or control bytes).
+func ValidScratchID(id string) bool {
+	if len(id) == 0 || len(id) > 96 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// TaskWorkspaceCapabilities is the reply to task.workspace.capabilities.
+type TaskWorkspaceCapabilities struct {
+	Capability        string `json:"capability"`
+	Start             bool   `json:"start,omitempty"`
+	EmptyRepositories bool   `json:"empty_repositories,omitempty"`
+	LocalGit          bool   `json:"local_git,omitempty"`
+}
+
+// OwnerLines: the node reports its Agent sessions' user lines (assistantwire.MethodOwnerLines, #22405) once its manager
+// names the feature in node.configure's manager_features, full or partial. A manager sends a partial node.configure
+// with manager_features only to a node announcing this: an older one would take it for an update of nothing else.
+const OwnerLines = "owner_lines_v1"
+
+// MarkdownCloseout means the node recognizes the terminal-readable work report as well as archived XML.
+const MarkdownCloseout = "closeout.markdown.v1"
+
 // Announced is what a node built from this code announces.
-var Announced = []string{TaskWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantServiceTier, SessionStartSpeed, TaskExecution, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, PaneNewSpace, MachineDiagnose, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, NodeLanes}
+var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionExists, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, WebBundleReviewModels, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, ComputerSecretFill, OwnerLines}
+
+// NodeInstance: node.info's instance, the node process answering now ({id, pid, started_at}; a new id each time the
+// process starts, an in-place exec included). Older nodes leave both the capability and the field out.
+const NodeInstance = "node_instance_v1"
+
+// Legacy hot-update capability names (docs/operations/node-update.md "Hot update"): NodeRunner marks headless
+// conversations hosted by runner processes outside the node's process tree; NodeHotUpdate marks a node that switches
+// its control plane and hands those conversations to the new image. Current nodes announce only SessionHost
+// ("session_host_v1", see session_host.go); these two names stay defined and in Reserved so older nodes and the hub's
+// retained legacy deployment path (devices/deploy_legacy.go, removed by the E2 cleanup) keep negotiating them. They
+// are never in Announced or Required, and a manager must not read their absence from a current node as an error.
+const (
+	NodeRunner    = "node_runner_v1"
+	NodeHotUpdate = "node_hot_update_v1"
+)
+
+// Reserved are the legacy hot-update capability names, pinned by tests and never in Announced or Required.
+var Reserved = []string{NodeRunner, NodeHotUpdate}
 
 // ShareProjection is the bounded complete-source sharing projection, not light Items.
 const ShareProjection = "share_projection.v1"
 
 // CreationReceipt preserves opaque creation IDs on every ordinary new-start path.
 const CreationReceipt = "creation_receipt.v1"
+
+// TodoCreationID separates assistant to-do auto-link correlation (todo_creation_id)
+// from opaque sharing creation receipts (creation_id/incarnation).
+const TodoCreationID = "todo_creation_id.v1"
 
 // These methods are emitted only by the devices manager after owner verification.
 const (
@@ -252,3 +446,23 @@ const (
 
 // SourceSend is emitted only by a devices manager holding source provenance.
 const SourceSend = "session.source_send"
+
+// ToolVisibility advertises that the manager sends visibility decisions when a node requests them.
+const ToolVisibility = "tool_visibility"
+
+// NodeInfoQuery is sent by the manager during connection setup.
+type NodeInfoQuery struct {
+	ManagerFeatures  []string `json:"manager_features,omitempty"`
+	RouteEpochPrefix string   `json:"route_epoch_prefix,omitempty"`
+	// Replay: where the last manager's reading of this node's connection stopped, handed over when it stopped
+	// (devices/replay.go). A node that still has that connection writes again, before its answer, the events it wrote
+	// on it after that point (rpc.Unread); an older node ignores it.
+	Replay *ReplayPoint `json:"replay,omitempty"`
+}
+
+// ReplayPoint is a connection's resume token (rpc.Peer.ResumePoint) and the last frame the manager read on it. The
+// token is a credential for that connection: never logged.
+type ReplayPoint struct {
+	Token string `json:"token"`
+	Read  uint64 `json:"read"`
+}

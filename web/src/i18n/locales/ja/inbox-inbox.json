@@ -2,11 +2,18 @@
   "sidebar": "サイドバー",
   "back_to_inbox": "受信トレイに戻る",
   "title": "受信トレイ",
+  "views": "受信トレイまたは履歴",
+  "view_inbox": "受信トレイ",
+  "view_history": "履歴",
+  "refresh_history": "履歴を更新",
   "compose": "メールを作成",
   "compose_no_account": "メールを作成（先に設定 › コネクタでメールアカウントを追加してください）",
   "refresh": "更新（Lark とメールを今すぐ取得）",
   "list": "受信トレイの一覧",
   "detail": "詳細",
   "select": "選択",
-  "select_done": "完了"
+  "select_done": "完了",
+  "source_problem": "{name} を読み込めません",
+  "reconnect_source": "再接続",
+  "dismiss_source_problem": "ソースの警告を閉じる"
 }

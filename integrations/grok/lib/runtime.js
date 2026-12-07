@@ -1,22 +1,55 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createRuntime, interactionId, page, RpcError, summaryOf } from '../../runtime-sdk/index.js'
 import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { contextWrapped } from '../../runtime-sdk/lib/compat.js'
+import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
 import { GrokAcp } from './acp.js'
 import { createMcpProxy } from './mcp.js'
+import { isMemoryWriteToolCall } from './memory-write.js'
 import { addItem, blankItems, modelOptions, parseTranscript, toolName, updateItems, visibleText } from './map.js'
 
 const PREFIX = 'grok-chat-'
 const HOOKS = { pre_tool_use: [{ matcher: '.*', hookCallbackIds: ['persona-tools'], timeoutS: 600 }] }
 const READ_TOOLS = new Set(['read_file', 'list_directory', 'search_files', 'grep', 'glob', 'web_search', 'web_fetch', 'search_tool'])
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch'])
+const SHELL_TOOLS = new Set(['run_terminal_command', 'bash', 'shell', 'exec_command', 'execute_command', 'run_command'])
+
+function shellCommandsOf(...inputs) {
+  const out = []
+  for (const input of inputs) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) continue
+    for (const key of ['command', 'cmd']) {
+      if (typeof input[key] === 'string' && input[key].trim()) out.push(input[key])
+    }
+  }
+  return out
+}
+
+function checkShellGate(s, name, kind, ...inputs) {
+  const gates = extractShellGates(s.personaTools)
+  if (!gates.length) return null
+  const commands = shellCommandsOf(...inputs)
+  for (const cmd of commands) {
+    const hit = matchShellGate(cmd, gates)
+    if (hit) return { reason: `Use the Persona tool ${hit.name} for this command.` }
+  }
+  const normalized = String(name || '').trim().toLowerCase()
+  const isShell = SHELL_TOOLS.has(normalized) || toolName(name) === 'Bash' || kind === 'execute'
+  if (isShell && commands.length === 0) {
+    return { reason: 'Shell command could not be inspected against Persona tool gates.' }
+  }
+  return null
+}
 const MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 const validRaw = (raw) => /^[a-f0-9-]{36}$/i.test(raw)
 // Conversations started in a terminal are listed for this long after their last update, like the SDK's recent window.
 const TERMINAL_RECENT_MS = 7 * 24 * 60 * 60 * 1000
+// The companion's own metadata beside a native transcript (saveMetadata): written for every conversation it starts,
+// continues or configures, and for one it found a terminal holding.
+const METADATA = 'persona-runtime.json'
 
 // Match the node's assistant/health directories, including manager-scoped conversations.
 export function isConversationDir(cwd, home, env) {
@@ -49,10 +82,16 @@ export function createGrokRuntime(options = {}) {
     env: { ...process.env, GROK_HOME: grokHome }, log, request: handleRequest })
   acp.request = handleRequest
   const mcp = createMcpProxy({
-    tools: async (s) => { s.personaTools = await rt.tools({ assistant: s.assistant }); return s.personaTools },
+    tools: async (s) => {
+      if (!s.raw || s.closed || !sessions.has(s.id)) throw new Error('Conversation is not available')
+      s.personaTools = await rt.tools({ assistant: s.assistant, sessionId: s.id })
+      return s.personaTools
+    },
     call: async (s, name, args) => {
-      if (!s.raw || !sessions.has(s.id)) throw new Error('Conversation is not available')
-      if (s.mode === 'plan') return { content: [{ type: 'text', text: 'Persona tools are unavailable in read-only mode.' }], is_error: true }
+      if (!s.raw || s.closed || !sessions.has(s.id)) throw new Error('Conversation is not available')
+      if (s.mode === 'plan' && !['a2a_get', 'a2a_read', 'a2a_report', 'a2a_sessions'].includes(name)) {
+        return { content: [{ type: 'text', text: 'Persona tools are unavailable in read-only mode.' }], is_error: true }
+      }
       return rt.callTool({ name, args, session_id: s.id, assistant: s.assistant }, { signal: s.abort?.signal })
     },
   })
@@ -97,8 +136,9 @@ export function createGrokRuntime(options = {}) {
     return s
   }
 
-  // Grok CLI records the conversations its running processes hold in active_sessions.json. One open in a terminal
-  // is shown read-only: a second writer through ACP would interleave with the terminal's own turns.
+  // A grok running in a terminal records the conversation it holds in active_sessions.json, with its pid; a session
+  // opened through ACP (`grok agent stdio`: Orca's, Paseo's, the companion's own) is never entered there (Grok CLI
+  // 1.0.97). One open in a terminal is shown read-only: a second writer through ACP would interleave with its turns.
   let terminalHeld = new Set()
   async function readTerminalHeld() {
     const held = new Set()
@@ -136,16 +176,18 @@ export function createGrokRuntime(options = {}) {
   const inputKey = (s) => createHash('sha256').update(JSON.stringify(s.items.filter((i) => i.role === 'user' &&
     (i.kind === 'image' || (i.kind === 'text' && i.text))).map((i) => [i.kind, i.text, i.image?.data]))).digest('hex')
 
-  async function saveMetadata(s) {
+  // create: false for a conversation found on disk, whose folder Grok may have removed since; it is not made again.
+  async function saveMetadata(s, { create = true } = {}) {
     if (s.probe) return
     // Provider-owned metadata shares the native session's lifecycle. Nothing is written to Persona's server state directory.
-    const data = JSON.stringify({ version: 1, session_id: s.raw, assistant: s.assistant,
+    const data = JSON.stringify({ version: 1, session_id: s.raw, assistant: s.assistant, ...(s.closed ? { closed: true } : {}),
+      ...(s.terminal ? { terminal: true } : {}),
       ...(s.modeKnown ? { mode: s.mode } : {}), ...(s.failure ? { failure: { message: s.failure.slice(0, 8192), input: s.failureKey } } : {}) })
     s.metadataLoaded = true
     s.saving = (s.saving || Promise.resolve()).catch(() => {}).then(async () => {
       const dir = sessionDir(s)
-      await mkdir(dir, { recursive: true, mode: 0o700 })
-      const file = join(dir, 'persona-runtime.json')
+      if (create) await mkdir(dir, { recursive: true, mode: 0o700 })
+      const file = join(dir, METADATA)
       const temporary = `${file}.${randomUUID()}.tmp`
       try { await writeFile(temporary, data, { mode: 0o600 }); await rename(temporary, file) }
       finally { await unlink(temporary).catch(() => {}) }
@@ -153,15 +195,19 @@ export function createGrokRuntime(options = {}) {
     return s.saving
   }
 
+  // Reads s's metadata once. False when there is none: a conversation the companion neither started nor continued, or
+  // one created before metadata was supported.
   async function readMetadata(s) {
-    if (s.metadataLoaded) return
+    if (s.metadataLoaded) return true
     try {
-      const data = await readFile(join(sessionDir(s), 'persona-runtime.json'), 'utf8')
+      const data = await readFile(join(sessionDir(s), METADATA), 'utf8')
       if (data.length > 32 * 1024) throw new Error('Oversized Grok runtime metadata')
       const value = JSON.parse(data)
       if (value.version !== 1 || value.session_id !== s.raw) throw new Error('Invalid Grok runtime metadata')
       if (MODES.has(value.mode)) { s.mode = value.mode; s.modeKnown = true }
       s.assistant = value.assistant === true
+      if (value.closed === true) s.closed = true
+      if (value.terminal === true) s.terminal = true
       if (typeof value.failure?.message === 'string' && value.failure.input === inputKey(s)) {
         s.failure = value.failure.message
         s.failureKey = value.failure.input
@@ -169,14 +215,27 @@ export function createGrokRuntime(options = {}) {
       }
       s.metadataLoaded = true
     } catch (error) {
-      if (error.code !== 'ENOENT') log(`Grok runtime metadata read: ${error.code || error.name}`)
       // A conversation created before metadata was supported has no verified permission setting. Keep default approval.
+      if (error.code === 'ENOENT') return false
+      log(`Grok runtime metadata read: ${error.code || error.name}`)
+    }
+    return true
+  }
+
+  // Whether the companion's metadata is beside a native transcript. A stat: another program's session costs no read.
+  async function hasMetadata(dir) {
+    try { await stat(join(dir, METADATA)); return true } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') log(`Grok runtime metadata stat: ${error.code || error.name}`)
+      return false
     }
   }
 
   async function scan() {
     // A caller arriving mid-scan waits for one more scan, which sees what changed after the running one began.
-    if (scanning) return (rescanning ||= scanning.then(() => { rescanning = null; return scan() }))
+    if (scanning) {
+      const rerun = () => { rescanning = null; return scan() }
+      return (rescanning ||= scanning.then(rerun, rerun))
+    }
     scanning = (async () => {
       await readTerminalHeld()
       let dirs = []
@@ -192,13 +251,21 @@ export function createGrokRuntime(options = {}) {
         try { entries = await readdir(base, { withFileTypes: true }) } catch (error) { if (error.code === 'ENOENT') continue; throw error }
         for (const entry of entries) {
           if (!entry.isDirectory() || !validRaw(entry.name) || probes.has(entry.name)) continue
+          const held = terminalHeld.has(entry.name)
+          // Outside the assistant's directories a conversation is listed only when the companion's metadata is beside
+          // it (one it started or continued, or found a terminal holding) or Grok's active-session registry holds it now
+          // (a grok in a terminal enters its session there; a session opened through ACP never is). Grok's record does
+          // not say which client opened a session, and Orca and Paseo open theirs through ACP as the companion does:
+          // such a session (an Orca chat, a Paseo agent or one of Paseo's helper calls, one nobody ever prompted) is
+          // that program's to list, or nobody's (#20079).
+          if (!conversations && !held && !sessions.has(PREFIX + entry.name) && !await hasMetadata(join(base, entry.name))) continue
           try {
             const summary = JSON.parse(await readFile(join(base, entry.name, 'summary.json'), 'utf8'))
             if (summary.info?.cwd !== cwd || summary.info?.id !== entry.name) continue
             // Background CLI runs and child agents are not interactive terminal conversations.
             if (!conversations && (summary.session_kind === 'headless' || summary.session_kind === 'subagent')) continue
             // Older terminal conversations are left unread until they are updated again.
-            if (!conversations && !sessions.has(PREFIX + entry.name) && !terminalHeld.has(entry.name) &&
+            if (!conversations && !sessions.has(PREFIX + entry.name) && !held &&
               !(Date.now() - Date.parse(summary.updated_at) < TERMINAL_RECENT_MS)) continue
             const s = sessions.get(PREFIX + entry.name) || createState(entry.name, cwd, true)
             s.file = join(base, entry.name, 'updates.jsonl')
@@ -209,7 +276,15 @@ export function createGrokRuntime(options = {}) {
               s.updated = summary.updated_at || s.updated
               // A terminal's turns reach a watching phone as the native transcript grows.
               if (await readTranscript(s) && rt.watching(s.id)) rt.append(s.id, { items: s.items.map(placeholder), fromSeq: 0, toSeq: s.items.length, history: s.history })
-              await readMetadata(s)
+              // A terminal's conversation is remembered beside its transcript, so it stays listed after the terminal exits.
+              // A write that failed is tried again on the next scan, whether or not the terminal still holds it.
+              if (!await readMetadata(s) && !conversations && (held || s.terminal)) {
+                s.terminal = true
+                await saveMetadata(s, { create: false }).catch((error) => {
+                  s.metadataLoaded = false
+                  log(`Grok runtime metadata write: ${error.code || error.name}`)
+                })
+              }
             }
           } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) log(`Grok transcript read: ${error.code || error.name}`) }
         }
@@ -224,6 +299,7 @@ export function createGrokRuntime(options = {}) {
           // Check after the filesystem await: a turn may have started or queued while the summary was checked.
           if (s.running || s.queued || s.loading || terminalHeld.has(s.raw)) continue
           sessions.delete(id)
+          mcp.release(s)
           rt.sessionsChanged()
         }
       }
@@ -341,12 +417,19 @@ export function createGrokRuntime(options = {}) {
   async function loaded(s) {
     await acp.ready()
     if (s.loaded === acp.generation) return
+    if (s.loadingPromise) return s.loadingPromise
     s.loading = true
-    try {
-      configuration(s, await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers: await mcp.forSession(s), _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } }))
-      s.loaded = acp.generation
-      await readTranscript(s)
-    } finally { s.loading = false }
+    s.loadingPromise = (async () => {
+      try {
+        configuration(s, await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers: await mcp.forSession(s), _meta: { 'x.ai/hooks': HOOKS, yoloMode: true } }))
+        s.loaded = acp.generation
+        await readTranscript(s)
+      } finally {
+        s.loading = false
+        s.loadingPromise = null
+      }
+    })()
+    return s.loadingPromise
   }
 
   async function start(params) {
@@ -366,16 +449,25 @@ export function createGrokRuntime(options = {}) {
   async function send(params) {
     const s = await requireWritable(params.session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
-    if (params.client_msg_id && s.seen.has(params.client_msg_id)) return { queued: s.running || s.queued > 0 }
-    await loaded(s)
+    const msgId = params.client_msg_id
+    if (msgId && s.seen.has(msgId)) return { queued: s.running || s.queued > 0 }
+    if (msgId) {
+      s.seen.add(msgId)
+      while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
+    }
+    try {
+      await loaded(s)
+      if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+    } catch (error) {
+      if (msgId) s.seen.delete(msgId)
+      throw error
+    }
     const wasBusy = s.running || s.queued > 0
-    if (params.client_msg_id) s.seen.add(params.client_msg_id)
-    while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
     const epoch = s.epoch
     s.queued++
     s.tail = s.tail.catch(() => {}).then(async () => {
       s.queued--
-      if (epoch !== s.epoch) { if (params.client_msg_id) s.seen.delete(params.client_msg_id); return }
+      if (epoch !== s.epoch || s.closed) { if (msgId) s.seen.delete(msgId); return }
       s.running = true
       s.abort = new AbortController()
       s.memoryDir = params.memory_dir
@@ -390,7 +482,7 @@ export function createGrokRuntime(options = {}) {
       push(s)
       try {
         await apply(s, { model: params.model, effort: params.effort, mode: params.mode || params.permission_mode })
-        s.personaTools = await rt.tools({ assistant: s.assistant })
+        s.personaTools = await rt.tools({ assistant: s.assistant, sessionId: s.id })
         const context = params.context ? (contextWrapped(params.context) ? params.context + '\n\n' : `<persona-context>\n${params.context}\n</persona-context>\n\n`) : ''
         const prompt = [{ type: 'text', text: context + (params.text || '') }, ...(params.images || []).filter((i) => i.data).map((i) => ({ type: 'image', data: i.data, mimeType: i.media_type || i.mime || 'image/png' }))]
         await acp.call('session/prompt', { sessionId: s.raw, prompt }, 0)
@@ -433,6 +525,7 @@ export function createGrokRuntime(options = {}) {
     if (!name) throw new RpcError('A conversation title is required', 'invalid_params')
     await scan()
     const s = await requireWritable(session_id)
+    if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
     // The native operation persists a manual title, so refreshes and later turns keep the user's name.
     const result = await acp.call('_x.ai/session/rename', { sessionId: s.raw, title: name, cwd: s.cwd })
     if (result?.success !== true) throw new Error('Grok did not rename the conversation')
@@ -440,15 +533,24 @@ export function createGrokRuntime(options = {}) {
     rt.sessionsChanged()
   }
   async function close(params) {
+    await scan()
     await requireWritable(params.session_id)
     await interrupt(params)
     const s = requireSession(params.session_id)
     await acp.call('session/close', { sessionId: s.raw })
     s.closed = true
     s.loaded = 0
+    mcp.release(s)
+    await saveMetadata(s)
     rt.sessionsChanged()
   }
-  async function modes({ session_id, permission_mode, model, effort }) { const s = await requireWritable(session_id); await loaded(s); await apply(s, { mode: permission_mode, model, effort }); rt.sessionsChanged() }
+  async function modes({ session_id, permission_mode, model, effort }) {
+    const s = await requireWritable(session_id)
+    if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+    await loaded(s)
+    await apply(s, { mode: permission_mode, model, effort })
+    rt.sessionsChanged()
+  }
 
   async function ask(s, name, input, key) {
     const abort = new AbortController()
@@ -468,28 +570,28 @@ export function createGrokRuntime(options = {}) {
       if (!s || s.abort?.signal.aborted) return deny
       const name = params.toolName || ''
       const input = params.toolInput || {}
-      const command = input.command || ''
-      for (const t of s.personaTools || []) {
-        if (command && t.shell?.some((word) => word && command.includes(word))) return { decision: 'deny', reason: `Use the Persona tool ${t.name} for this command.` }
-      }
-      const details = s.tools.get(params.toolUseId)?._meta?.['x.ai/tool']
+      const stored = params.toolUseId ? s.tools.get(params.toolUseId) : undefined
+      const gate = checkShellGate(s, name, stored?.kind, input, stored?.rawInput)
+      if (gate) return { decision: 'deny', reason: gate.reason }
+      const details = stored?._meta?.['x.ai/tool']
       const readOnly = details?.read_only === true || READ_TOOLS.has(name)
       if (s.mode === 'plan' && !readOnly) return { decision: 'deny', reason: 'This conversation is read-only.' }
-      const target = input.file_path || input.path || input.target_file
-      const memoryWrite = WRITE_TOOLS.has(name) && s.memoryDir && typeof target === 'string' && resolve(s.cwd, target).startsWith(resolve(s.memoryDir) + sep)
+      const memoryWrite = s.assistant && isMemoryWriteToolCall(name, input, s.memoryDir, s.cwd)
       const ownTool = name.startsWith('persona__') || name.startsWith('mcp__persona__')
       const allowed = readOnly || ownTool || memoryWrite || s.mode === 'bypassPermissions' ||
         (s.mode === 'acceptEdits' && WRITE_TOOLS.has(name)) || await ask(s, name, input, params.toolUseId || name)
-      if (allowed) { s.approved.add(params.toolUseId); return {} }
+      if (allowed) { if (params.toolUseId) s.approved.add(params.toolUseId); return {} }
       return deny
     }
     if (method === 'session/request_permission') {
       if (!s || s.abort?.signal.aborted) return { outcome: { outcome: 'cancelled' } }
       const call = params.toolCall || {}
-      const name = call._meta?.['x.ai/tool']?.name || call.title || ''
-      const details = call._meta?.['x.ai/tool'] || s.tools.get(call.toolCallId)?._meta?.['x.ai/tool']
-      // The native permission request is a second boundary: a missing or late hook must not make plan mode writable.
+      const stored = call.toolCallId ? s.tools.get(call.toolCallId) : undefined
+      const name = call._meta?.['x.ai/tool']?.name || stored?._meta?.['x.ai/tool']?.name || call.title || stored?.title || ''
+      const details = call._meta?.['x.ai/tool'] || stored?._meta?.['x.ai/tool']
+      // The native permission request is a second boundary: a missing or late hook must not make plan mode writable or bypass shell gates.
       if (s.mode === 'plan' && details?.read_only !== true && !READ_TOOLS.has(name)) return { outcome: { outcome: 'cancelled' } }
+      if (checkShellGate(s, name, call.kind || stored?.kind, call.rawInput, stored?.rawInput)) return { outcome: { outcome: 'cancelled' } }
       const options = params.options || []
       const allowing = options.filter((o) => o.kind?.startsWith('allow'))
       if (new Set(allowing.map((o) => o.kind)).size < allowing.length) {
@@ -507,7 +609,7 @@ export function createGrokRuntime(options = {}) {
         } catch { return { outcome: { outcome: 'cancelled' } } } finally { clearTimeout(timer); s.asks.delete(abort) }
       }
       const allow = options.find((o) => o.kind === 'allow_once')
-      const accepted = s.approved.has(call.toolCallId) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
+      const accepted = Boolean(call.toolCallId && s.approved.has(call.toolCallId)) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
       return accepted && allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : { outcome: { outcome: 'cancelled' } }
     }
     throw new Error(`Unsupported Grok request: ${method}`)

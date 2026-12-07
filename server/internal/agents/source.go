@@ -1,5 +1,5 @@
-// Package agents is Persona' single view of the agents it can reach. The hub has no Source of its own: every one is
-// a running plugin's agent_sources contribution (extmgr/extension_agents.go), such as the Lark plugin's.
+// Package agents is Persona's single view of the agents it can reach. Sources are running plugins' agent_sources
+// contributions (extmgr/extension_agents.go) and the manager's explicitly registered bot endpoints (bot.go).
 // A session's public id is "<source>:<sessionKey>" (the Lark gateway's own keys already start with "agent:").
 package agents
 
@@ -42,9 +42,12 @@ type SearchHit struct {
 
 // Status is one source's health and the agents it serves.
 type Status struct {
-	Source  string `json:"source"`
-	Enabled bool   `json:"enabled"`
-	Error   string `json:"error,omitempty"`
+	Source string `json:"source"`
+	// Extension is the id of the extension that contributes the source, for a source an extension contributes; the
+	// apps open that extension's own pages (its accounts) from a conversation's settings. Empty for a bot endpoint.
+	Extension string `json:"extension,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	Error     string `json:"error,omitempty"`
 	// Setup is why a reachable source has nothing to list yet (SetupMissing / SetupDisabled / SetupNoAccounts); the
 	// apps say what to do about it.
 	Setup     string          `json:"setup,omitempty"`

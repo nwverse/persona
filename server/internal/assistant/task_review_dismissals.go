@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const taskReviewDismissalsKey = "assistant.task_review_dismissals"
@@ -222,8 +224,8 @@ func (s *Service) changeDecisionDismissalLocked(ctx context.Context, id string, 
 }
 
 func (s *Service) taskReviewDismissalRoutes() {
-	register := func(path string, undo bool) {
-		s.handle("POST /api/v1/todos/{id}/"+path, func(w http.ResponseWriter, r *http.Request) {
+	register := func(path, task string, undo bool) {
+		s.handleTodoAndTask("POST /api/v1/todos/{id}/"+path, task, func(w http.ResponseWriter, r *http.Request) {
 			if !fullRole(r) {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("http-status.forbidden"))
 				return
@@ -240,6 +242,10 @@ func (s *Service) taskReviewDismissalRoutes() {
 				apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-tasks.decision_review_fields"))
 				return
 			}
+			var preHash string
+			if !undo {
+				preHash, _ = s.secondOpinionDecisionSnapshot(r.Context(), r.PathValue("id"))
+			}
 			state, err := s.changeDecisionDismissal(r.Context(), r.PathValue("id"), at, in.DismissalID, undo)
 			if err != nil {
 				status := http.StatusConflict
@@ -249,10 +255,13 @@ func (s *Service) taskReviewDismissalRoutes() {
 				apierr.Write(w, status, err)
 				return
 			}
+			if !undo {
+				s.recordSecondOpinionDecisionOutcome(r.Context(), r.PathValue("id"), modapi.SecondOpinionActionRejected, preHash)
+			}
 			s.askChanged(r.Context())
 			apierr.WriteJSON(w, state)
 		})
 	}
-	register("decision-dismiss", false)
-	register("decision-undo-dismiss", true)
+	register("decision-dismiss", assistantwire.RouteTaskDecisionDismiss, false)
+	register("decision-undo-dismiss", assistantwire.RouteTaskDecisionUndoDismiss, true)
 }

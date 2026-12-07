@@ -1,8 +1,6 @@
 import Foundation
 import Observation
-#if os(iOS) || os(visionOS)
 import UIKit
-#endif
 
 /// The app's voice call: at most one at a time, whichever page or surface started it (docs/assistant/voice.md 6.3). ChatView only
 /// asks `isBound(to:)`; the bar and the thread's tail read `current` themselves.
@@ -61,7 +59,6 @@ import UIKit
 
     init(watchesApp: Bool = false) {
         self.watchesApp = watchesApp
-        #if os(iOS) || os(visionOS)
         guard watchesApp else { return }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
                                                                 queue: .main) { @Sendable [weak self] _ in
@@ -71,7 +68,6 @@ import UIKit
                                                                 queue: .main) { @Sendable [weak self] _ in
             MainActor.assumeIsolated { self?.appWillEnterForeground() }
         })
-        #endif
     }
 
     /// Starts a call bound to `key`. The same conversation's call from the same surface is left as it is (or picked up
@@ -81,26 +77,30 @@ import UIKit
     /// while a system call to Persona is on and `endingCall` is not set (the page asked the user first and they said end
     /// it). With `endingCall`, that call ends first and the new one waits for its audio to go (`endSystemCall`).
     @discardableResult
-    func start(_ key: SessionKey, extensionID: String, surface: VoiceSurface, recent: [VoiceLine] = [], deps: VoiceDeps,
-               endingCall: Bool = false) async -> VoiceUnavailableNote? {
+    func start(_ key: SessionKey, extensionID: String, manager: String? = nil, surface: VoiceSurface, recent: [VoiceLine] = [],
+               deps: VoiceDeps, endingCall: Bool = false, fresh: Bool = false) async -> VoiceUnavailableNote? {
         if let refused = refusal(surface) ?? callRefusal(surface, endingCall: endingCall) { return refused }
         if let refused = await handOff(surface) { return refused }
         if let call = current {
             // A system call that ended has no system call behind it any more: it is never picked up again.
-            if call.key == key, call.extensionID == extensionID, call.surface == surface, surface != .call {
+            // `fresh`: a new call even on the same conversation (CarPlay's Ask Persona, whose `recent` is its question).
+            if call.key == key, call.extensionID == extensionID, call.manager == manager, call.surface == surface, surface != .call,
+               !fresh {
                 if call.phase.isEnded { await call.restart() }
                 return nil
             }
             call.end(.replaced)
             current = nil
         }
-        let call = VoiceConversation(key: key, extensionID: extensionID, surface: surface, recent: recent, deps: deps)
+        let call = VoiceConversation(key: key, extensionID: extensionID, manager: manager, surface: surface, recent: recent, deps: deps)
         current = call
         away = false
         call.appInBackground(inBackground)
-        // The phone's voice chat goes on in the background, through its group's tunnels (`AppModel.callTunnelGroup`):
-        // once it ends there, they close.
-        if watchesApp, surface == .phone { call.onEnded = { [group = key.group] _ in AppModel.shared.callEnded(group: group) } }
+        // The phone's and CarPlay's voice chats go on while the phone app is in the background, through their group's
+        // tunnels (`AppModel.callTunnelGroup`): once they end there, those tunnels close.
+        if watchesApp, surface == .phone || surface == .carPlay {
+            call.onEnded = { [group = key.group] _ in AppModel.shared.callEnded(group: group) }
+        }
         await call.begin()
         return nil
     }
@@ -231,5 +231,19 @@ import UIKit
     func appWillEnterForeground() {
         inBackground = false
         current?.appInBackground(false)
+    }
+}
+
+extension VoiceCalls {
+    /// The call bound to `key`, live or ended.
+    func call(on key: SessionKey) -> VoiceConversation? {
+        guard let call = current, call.key == key else { return nil }
+        return call
+    }
+
+    /// A call bound to `key` is on (not ended): the page's footer keeps out of its way.
+    func isLive(on key: SessionKey) -> Bool {
+        guard let call = call(on: key) else { return false }
+        return !call.isOver
     }
 }

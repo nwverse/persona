@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
@@ -54,15 +56,19 @@ func (n *Node) closeoutStart(parent context.Context, req sockRequest, in hookInp
 	if identity.IsAssistantDir(in.Cwd) || n.isAssistantSession(in.SessionID) {
 		return nil
 	}
-	if st, ok := n.state.get(in.SessionID); ok && strings.Contains(st.TaskInstructions, "<closeout") {
+	// Persistent instructions survive every restart. Fallback instructions arrive in the first message on startup.
+	if st, ok := n.state.get(in.SessionID); ok &&
+		(st.TaskInstructionChannel == "claude" || (st.TaskInstructionChannel == "" && in.Source == "startup")) &&
+		(strings.Contains(st.TaskInstructions, "<closeout") || closeout.HasMarkdownInstructions(st.TaskInstructions)) {
 		return nil
 	}
 	text, ok := n.closeoutBriefs.get(in.SessionID)
 	if !ok {
 		ctx, cancel := context.WithTimeout(parent, closeoutStartWait)
 		defer cancel()
-		var result assistantwire.CloseoutBriefResponse
-		if err := n.peer.Call(ctx, assistantwire.MethodCloseoutBrief, assistantwire.CloseoutBriefRequest{SessionID: in.SessionID, Cwd: in.Cwd}, &result); err != nil {
+		input := assistantwire.CloseoutBriefRequest{SessionID: in.SessionID, Cwd: in.Cwd}
+		result, err := buswire.Call(ctx, n.peer, assistantwire.CloseoutBriefMethod, input)
+		if err != nil {
 			return nil
 		}
 		text = result.Context

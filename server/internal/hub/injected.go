@@ -10,22 +10,39 @@ import (
 
 // withInjected marks, on items going to the apps, the user lines Persona wrote for the model (a task's notice, a
 // scheduled run, a wake-up…): the apps show one line instead of a bubble with the model's instructions in it
-// (docs/protocol/protocol.md "Messages injected by Persona"). Read off the text, so old lines and older nodes' get it too; a line an app
-// sent (client_msg_id) is the user's whatever it says. A task notice is tied to its task when the assistant's report
-// names one open task by that title.
+// (docs/protocol/protocol.md "Messages injected by Persona"). Read off the text so old lines get it too.
+// App delivery IDs keep their messages user-authored. Internal logical supervision IDs can carry provenance.
+// A task notice is tied to its task when the assistant's report names one open task by that title. A reply's language
+// (text_lang) comes from the node with the item and passes through unchanged.
 func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 	for i := range items {
 		it := &items[i]
+		explicitSupervisionSource := it.Source != nil && it.Source.Kind == proto.SourceSupervision
 		it.Source = prompts.ItemSource(*it)
 		if it.Source != nil && it.Source.Kind == proto.SourceScheduledTask {
 			continue // already classified by the runtime; its visible instructions are not a Persona envelope
 		}
-		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID != "" || it.From != "" || it.Injected != nil || prompts.UserAuthoredContext(it.Text) {
+		logicalRelay := strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-")
+		if it.Role != "user" || it.Kind != proto.KindText || (it.ClientMsgID != "" && !logicalRelay) || it.From != "" || it.Injected != nil || prompts.UserAuthoredContext(it.Text) {
 			continue
 		}
 		in := prompts.ParseInjected(it.Text)
-		if in == nil {
+		logicalSupervision := logicalRelay && it.Source != nil && it.Source.Kind == proto.SourceSupervision
+		if in == nil || logicalRelay && !logicalSupervision && !prompts.IsApprovalResult(in) {
 			continue
+		}
+		if prompts.IsRoutedCardInjected(in) {
+			// Routed-card review classification cannot be self-attested from historical
+			// text alone: require a non-self-attesting server/runtime delivery credential.
+			relayID := prompts.RelayMessageID(it.Text)
+			trustedDelivery := explicitSupervisionSource ||
+				(logicalSupervision && relayID != "" && it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID)
+			if !trustedDelivery {
+				if !explicitSupervisionSource {
+					it.Source = nil
+				}
+				continue
+			}
 		}
 		if in.Kind == proto.InjectedTaskNotice {
 			in.TodoID = h.taskByTitle(in.Title)
@@ -59,6 +76,18 @@ func (h *Hub) taskByTitle(title string) string {
 // the model read it; localized wakes carry a structured marker and legacy messages retain their template fallback.
 // The line follows the viewer's language. ParseInjected supplies the canonical zh-Hans line.
 func injectedLine(l i18n.Lang, in *proto.Injected) string {
+	if prompts.IsApprovalResult(in) {
+		return prompts.ApprovalResultLine(l, in)
+	}
+	if in.Kind == proto.InjectedExtensionEvent {
+		if in.Line != "" {
+			return in.Line
+		}
+		if in.Title != "" {
+			return i18n.T(l, "injected.extension_event", i18n.Args{"title": in.Title})
+		}
+		return i18n.T(l, "injected.extension_event_generic")
+	}
 	if l == i18n.ZhHans {
 		return in.Line
 	}
@@ -74,6 +103,8 @@ func injectedLine(l i18n.Lang, in *proto.Injected) string {
 			return i18n.T(l, "injected.wake", args)
 		case "limit_continue":
 			return i18n.T(l, "injected.limit_continue")
+		case "limit_fallback":
+			return i18n.T(l, "injected.limit_fallback")
 		case "once":
 			return i18n.T(l, "injected.followup_due", args)
 		case "daily", "interval":
@@ -81,13 +112,17 @@ func injectedLine(l i18n.Lang, in *proto.Injected) string {
 		}
 	case proto.InjectedSystem:
 		switch in.State {
+		case "supervise":
+			if prompts.IsRoutedCardInjected(in) {
+				return i18n.T(l, "injected.internal_card_review")
+			}
 		case "answer_again":
 			return i18n.T(l, "injected.answer_again")
 		case "inbox":
 			return i18n.T(l, "injected.inbox_update", args)
 		case "ask_answered":
 			return i18n.T(l, "injected.ask_answered", args)
-		case "ask_expired", "ask_closed":
+		case "ask_expired", "ask_closed", "ask_todo_answered", "ask_todo_defaulted", "ask_todo_dropped":
 			return i18n.T(l, "injected."+in.State)
 		}
 		if in.State == "lost_tasks" {

@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 )
 
-// Starting sessions in the Herdr app (#2532, docs/plans/plan-orca-support.md "herdr-core host"). A new terminal opens the
+// Starting sessions in the Herdr app (#2532, docs/integrations/herdr-core.md "herdr-core host"). A new terminal opens the
 // way the app opens one — the machine's shell, kept, with the app's terminal identity and labels — and goes into the
 // app's layout document as a tab of its own, so the app shows it like a tab the user opened. The document is the app's:
 // the node edits it as generic JSON, only adding a space or a tab and renaming, so whatever else the app keeps there is
@@ -298,15 +298,31 @@ func (h *herdrCoreHost) createUnplaced(ctx context.Context, cwd string, env []st
 	return &host.Created{SpaceID: dirSpace + t.Cwd, Pane: host.PaneRef{Kind: host.HerdrCore, ID: t.Address}, Shell: t.Argv[0]}, nil
 }
 
-// openShell records the core's actual shell, which can differ from the node's login shell. An unknown program
+// openShell starts a prepared Windows program, or records the core's actual shell, which can differ from the node's login shell. An unknown program
 // cannot safely select command syntax, even if a later terminal.get happens to show a shell in front. The shell gets
 // the app's terminal identity and env (for a start's tab, startShellEnv: shellEnv).
 func (h *herdrCoreHost) openShell(ctx context.Context, cwd string, labels map[string]string, env []string) (*herdrcore.Terminal, error) {
-	t, err := h.c.Run(ctx, herdrcore.RunOpts{Cwd: cwd, Env: shellEnv(env), Keep: true, NoParent: true, Labels: labels})
+	opts := herdrcore.RunOpts{Cwd: cwd, Env: shellEnv(env), Keep: true, NoParent: true, Labels: labels}
+	program := herdrCoreProgramIn(ctx)
+	if program != nil {
+		opts.Argv, opts.Keep = program.Argv, false
+		if program.Cwd != "" {
+			opts.Cwd = program.Cwd
+		}
+		opts.Env = maps.Clone(opts.Env)
+		maps.Copy(opts.Env, program.Env)
+		// For a native start, terminal.run dispatches the agent before typeStart can run.
+		if backend := backendLaunchFrom(ctx); backend != nil {
+			if err := backend.beforeDispatch(program.expectedSessionID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	t, err := h.c.Run(ctx, opts)
 	if err != nil {
 		return nil, hcErr(err)
 	}
-	if len(t.Argv) == 0 || !hcShell(t.Argv[0]) {
+	if len(t.Argv) == 0 || program == nil && !hcShell(t.Argv[0]) {
 		err := host.Mark(fmt.Errorf("herdr-core: %s did not report its shell", t.Address), host.ErrNotDelivered)
 		return nil, h.failedTerminal(ctx, t, err)
 	}

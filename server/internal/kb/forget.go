@@ -22,6 +22,12 @@ type Forgotten struct {
 // connector. Explicit ownership takes precedence over names and ID prefixes.
 // Callers stop collection first, including any in-flight source reads.
 func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotten, error) {
+	return e.ForgetSourceWithIndex(source, archiveSources, nil)
+}
+
+// ForgetSourceWithIndex removes derived index rows while the canonical files
+// still identify them, so a failed index write can be retried.
+func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
 	if e.Store.ReadOnly() {
 		return Forgotten{}, ErrReadOnly
 	}
@@ -70,7 +76,7 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 			_, _, err := e.Store.updatePerson(p.ID, true, nil, func(p *Person) bool {
 				kept := slices.DeleteFunc(slices.Clone(p.Chats), func(id string) bool { return slices.Contains(out.Chats, id) })
 				removed := len(p.Excluded["chats"])
-				p.include("chats", out.Chats...) // the chats the user had removed go with them
+				taggingInclude(&p.Tagging, "chats", out.Chats...) // the chats the user had removed go with them
 				if len(kept) == len(p.Chats) && len(p.Excluded["chats"]) == removed {
 					return false
 				}
@@ -88,7 +94,7 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 		}
 		kept := slices.DeleteFunc(slices.Clone(c.People), func(id string) bool { return slices.Contains(out.People, id) })
 		removed := len(c.Excluded["people"])
-		c.include("people", out.People...)
+		taggingInclude(&c.Tagging, "people", out.People...)
 		if len(kept) != len(c.People) || len(c.Excluded["people"]) != removed {
 			c.People = kept
 			if err := e.Store.putEntity(KindChat, c.ID, c, &c.Tagging, true); err != nil {
@@ -117,14 +123,15 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 	}
 	goneMoment := func(m ProjectMoment) bool { return slices.Contains(out.Posts, m.ID) }
 	var cut []string // projects whose timeline lost lines
+	var changedProjects []*Project
 	for _, p := range e.Store.Projects() {
 		before := entityMap(p)
 		p.Chats = slices.DeleteFunc(slices.Clone(p.Chats), func(id string) bool { return slices.Contains(out.Chats, id) })
 		p.People = slices.DeleteFunc(slices.Clone(p.People), func(id string) bool { return slices.Contains(out.People, id) })
 		p.Items = slices.DeleteFunc(slices.Clone(p.Items), func(id string) bool { return itemKeys[id] })
-		p.include("chats", out.Chats...)
-		p.include("people", out.People...)
-		p.include("items", slices.Collect(maps.Keys(itemKeys))...)
+		taggingInclude(&p.Tagging, "chats", out.Chats...)
+		taggingInclude(&p.Tagging, "people", out.People...)
+		taggingInclude(&p.Tagging, "items", slices.Collect(maps.Keys(itemKeys))...)
 		p.Moments = slices.DeleteFunc(slices.Clone(p.Moments), goneMoment)
 		if m := p.Merge; m != nil {
 			m.Chats = slices.DeleteFunc(m.Chats, func(id string) bool { return slices.Contains(out.Chats, id) })
@@ -153,44 +160,77 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 		if reflect.DeepEqual(before, entityMap(p)) {
 			continue
 		}
-		p.Dirty = true
-		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, true); err != nil {
-			return out, err
-		}
-		lines := len(e.Store.timeline(p.Slug))
-		if err := e.Store.dropLogLines(p.Slug, func(source string) bool { return names[source] }); err != nil {
-			return out, err
-		}
-		if len(e.Store.timeline(p.Slug)) != lines {
+		if slices.ContainsFunc(e.Store.timeline(p.Slug), func(line string) bool { return forgottenLogLine(line, names) }) {
 			cut = append(cut, p.Slug)
 		}
-		out.Projects = append(out.Projects, p.Slug)
+		changedProjects = append(changedProjects, p)
 	}
 	if err := e.forgetTrash(out.Chats, out.People, out.Posts, itemKeys, names); err != nil {
 		return out, err
 	}
 	// Knowledge points from the forgotten chats, or from timeline lines that were theirs, go too (topics.go).
-	topics, err := e.forgetTopicSources(out.Chats, cut)
+	topics, err := e.forgetTopicSources(out.Chats, cut, unindex)
 	if len(topics) > 0 {
 		out.Items[KindTopic] = topics
 	}
 	if err != nil {
 		return out, err
 	}
+	for _, p := range changedProjects {
+		// Keep the associations until their dependent timeline and topic
+		// work is done. A retry can then still find an unfinished project.
+		if err := e.Store.dropLogLines(p.Slug, names); err != nil {
+			return out, err
+		}
+		p.Dirty = true
+		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, true); err != nil {
+			return out, err
+		}
+		out.Projects = append(out.Projects, p.Slug)
+	}
+	if unindex != nil {
+		for _, entry := range []struct {
+			kind string
+			ids  []string
+		}{{KindChat, out.Chats}, {KindPerson, out.People}} {
+			if err := unindex(entry.kind, entry.ids); err != nil {
+				return out, err
+			}
+		}
+		for kind, ids := range out.Items {
+			if kind != KindTopic {
+				if err := unindex(kind, ids); err != nil {
+					return out, err
+				}
+			}
+		}
+	}
+	var forgottenChats, forgottenPeople []string
+	defer func() {
+		for _, id := range forgottenChats {
+			e.Store.noteCommunicationStyle(KindChat, id, false)
+		}
+		for _, id := range forgottenPeople {
+			e.Store.noteCommunicationStyle(KindPerson, id, false)
+		}
+	}()
 	e.Store.metaMu.Lock()
 	defer e.Store.metaMu.Unlock()
 	for _, id := range out.Chats {
-		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
-			return out, err
-		}
 		if err := removeForgottenFile(e.Store.historyStatePath(id)); err != nil {
 			return out, err
 		}
+		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
+			return out, err
+		}
+		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
+		forgottenChats = append(forgottenChats, id)
 	}
 	for _, id := range out.People {
 		if err := os.RemoveAll(e.Store.path(KindPerson, id)); err != nil {
 			return out, err
 		}
+		forgottenPeople = append(forgottenPeople, id)
 	}
 	for kind, ids := range out.Items {
 		for _, id := range ids {
@@ -244,8 +284,17 @@ func removeForgottenFile(path string) error {
 	return nil
 }
 
-// dropLogLines rewrites a project's timeline without the lines whose source ("- time · source · content") gone says.
-func (s *Store) dropLogLines(slug string, gone func(source string) bool) (err error) {
+func forgottenLogLine(line string, names map[string]bool) bool {
+	rest, ok := strings.CutPrefix(line, "- ")
+	if !ok {
+		return false
+	}
+	parts := strings.SplitN(rest, " · ", 3)
+	return len(parts) == 3 && names[parts[1]]
+}
+
+// dropLogLines rewrites a project's timeline without the lines from forgotten sources.
+func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	s.mu.Lock()
 	defer func() {
 		s.mu.Unlock()
@@ -265,15 +314,6 @@ func (s *Store) dropLogLines(slug string, gone func(source string) bool) (err er
 		return err
 	}
 	lines := strings.SplitAfter(string(raw), "\n")
-	kept := lines[:0]
-	for _, l := range lines {
-		if rest, ok := strings.CutPrefix(l, "- "); ok {
-			parts := strings.SplitN(rest, " · ", 3)
-			if len(parts) == 3 && gone(parts[1]) {
-				continue
-			}
-		}
-		kept = append(kept, l)
-	}
+	kept := slices.DeleteFunc(lines, func(line string) bool { return forgottenLogLine(line, names) })
 	return archiveWrite(p, []byte(strings.Join(kept, "")))
 }

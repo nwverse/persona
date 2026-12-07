@@ -20,6 +20,10 @@ XCODE_RUNNER="${PERSONA_XCODE_RUNNER:-$HOME/.local/bin/xcode-slot}"
 if [ -x "$XCODE_RUNNER" ] && [ "${PERSONA_XCODE_SLOT_HELD:-}" != 1 ]; then
   exec env PERSONA_XCODE_SLOT_HELD=1 "$XCODE_RUNNER" bash "$PWD/scripts/release/release.sh" "$@"
 fi
+if [ -n "${PERSONA_RELEASE_SOURCE:-}" ]; then
+  echo "Using the staged Apple release source and its Meta-specific resolved package input: $PERSONA_RELEASE_SOURCE"
+  cd "$PERSONA_RELEASE_SOURCE"
+fi
 _env=$(python3 scripts/persona_config.py env) || exit $?
 eval "$_env"; unset _env
 python3 scripts/persona_config.py xcconfig
@@ -41,7 +45,10 @@ OUT=build-release
 BUILD="${1:-$(date +%Y%m%d%H%M)}"
 # Keep every archive where Xcode Organizer looks, so each version's dSYMs stay around for symbolicating crashes.
 ARCHIVE="$HOME/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)/Persona $BUILD.xcarchive"
-AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+AUTH=()
+if [ -n "${ASC_KEY_PATH:-}" ] && [ -f "$ASC_KEY_PATH" ]; then
+  AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+fi
 
 mkdir -p "$OUT"
 cd apple
@@ -56,7 +63,7 @@ cd ..
 xcodebuild -project apple/Persona.xcodeproj -scheme Persona -configuration Release \
   -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" -derivedDataPath "$OUT/DerivedData" \
   -disableAutomaticPackageResolution \
-  CURRENT_PROJECT_VERSION="$BUILD" "${AUTH[@]}" clean archive | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)"
+  CURRENT_PROJECT_VERSION="$BUILD" ${AUTH[@]+"${AUTH[@]}"} clean archive | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)"
 
 APP="$ARCHIVE/Products/Applications/Persona.app"
 WATCH="$APP/Watch/Persona.app"
@@ -78,30 +85,48 @@ python3 scripts/release/debug_switches.py check "$APP/Persona"
 python3 scripts/release/entitlements.py check "$ARCHIVE"
 # An iPhone app on a Mac must not strongly bind a symbol the Mac's frameworks lack (dyld stops before app code).
 python3 scripts/release/check_mac_imports.py "$APP/Persona"
+# Static archives linked without -force_load can silently drop cross-file Swift conformances such as
+# MarkdownUI.BlockNode: SwiftUI.View (#17178), causing swift_getAssociatedTypeWitnessSlow to abort at runtime.
+python3 scripts/release/check_swift_conformances.py "$APP/Persona"
 
-OPTS=$(mktemp -t export).plist
+OPTS_DIR=""
+IPA_DIR=""
+cleanup() {
+  [ -z "$OPTS_DIR" ] || rm -rf "$OPTS_DIR"
+  [ -z "$IPA_DIR" ] || rm -rf "$IPA_DIR"
+}
+trap cleanup EXIT
+
+_tmpdir="${TMPDIR:-/tmp}"
+OPTS_DIR="$(mktemp -d "${_tmpdir%/}/persona-export.XXXXXX")"
+unset _tmpdir
+OPTS="$OPTS_DIR/export-options.plist"
 if [ -n "$EXPORT_ONLY" ]; then
-  python3 scripts/persona_config.py export-options "$OPTS" export
+  (umask 077 && python3 scripts/persona_config.py export-options "$OPTS" export)
   rm -rf "$OUT/export"
 else
-  python3 scripts/persona_config.py export-options "$OPTS" upload
+  (umask 077 && python3 scripts/persona_config.py export-options "$OPTS" upload)
 fi
 # The archive itself is signed automatically with a development profile (that is why its aps-environment reads
 # `development`); this step re-signs both bundles with the App Store profiles, which is where the shipped binary gets
 # aps-environment=production.
-xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$OUT/export" "${AUTH[@]}" \
+xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$OUT/export" ${AUTH[@]+"${AUTH[@]}"} \
   | grep -E "error:|EXPORT (SUCCEEDED|FAILED)|Upload"
+rm -rf "$OPTS_DIR"
+OPTS_DIR=""
 
 if [ -n "$EXPORT_ONLY" ]; then
   # Check the binary that would have been uploaded: re-signed entitlements must carry production push.
-  rm -rf "$OUT/ipa"
-  unzip -o -q "$OUT/export/Persona.ipa" -d "$OUT/ipa"
-  if ! codesign -d --entitlements :- "$OUT/ipa/Payload/Persona.app" 2>/dev/null | grep -q "<key>aps-environment</key><string>production</string>"; then
+  IPA_DIR="$PWD/$OUT/ipa"
+  rm -rf "$IPA_DIR"
+  unzip -o -q "$OUT/export/Persona.ipa" -d "$IPA_DIR"
+  if ! codesign -d --entitlements :- "$IPA_DIR/Payload/Persona.app" 2>/dev/null | grep -q "<key>aps-environment</key><string>production</string>"; then
     echo "aps-environment is not production in the exported ipa:" >&2
-    codesign -d --entitlements :- "$OUT/ipa/Payload/Persona.app" 2>/dev/null >&2
+    codesign -d --entitlements :- "$IPA_DIR/Payload/Persona.app" 2>/dev/null >&2
     exit 1
   fi
-  rm -rf "$OUT/ipa"
+  rm -rf "$IPA_DIR"
+  IPA_DIR=""
   python3 scripts/release/entitlements.py check "$OUT/export/Persona.ipa"
 fi
 if [ -z "${NO_UPLOAD:-}" ] && [ "${UPLOADER:-}" = asc ]; then

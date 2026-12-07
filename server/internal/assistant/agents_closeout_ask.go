@@ -87,15 +87,16 @@ func (s *Service) sendCloseoutAsk(ctx context.Context, e db.SessionWork, c proto
 	}
 	e.WakeAt, e.Work.CloseoutAsk = nil, closeoutAskSent
 	s.putWork(ctx, e)
-	if err := s.sendToSession(ctx, k[0], c.SessionID, renderCloseoutAsk(answerLanguage(s.hello(ctx).Locale))); err != nil {
+	language := answerLanguage(s.hello(ctx).Locale)
+	if err := s.sendToSession(ctx, k[0], c.SessionID, renderCloseoutAsk(language, s.closeoutForm(k[0], language))); err != nil {
 		s.logf("work %s/%s: %s: %v", k[0], short(k[1]), closeoutAskSentEvent, err)
 		at := now.Add(2 * time.Minute).UTC()
 		e.WakeAt, e.Work.CloseoutAsk = &at, closeoutAskPending
 		s.putWork(ctx, e)
 		return
 	}
-	s.logf("work %s/%s: asked for its status (no closeout, %s)", k[0], short(k[1]), cmpOr(e.Work.Phase, "unsure"))
-	s.workEvent(k[0], k[1], closeoutAskSentEvent, map[string]any{"after": now.Sub(e.TurnAt).Seconds(), "phase": e.Work.Phase})
+	s.logf("work %s/%s: asked for its status (no closeout, %s)", k[0], short(k[1]), cmpOr(string(e.Work.Phase), "unsure"))
+	s.workEvent(k[0], k[1], closeoutAskSentEvent, map[string]any{"after": now.Sub(e.TurnAt).Seconds(), "phase": string(e.Work.Phase)})
 }
 
 // closeoutAskOutcome is the event for the turn after a status question, w being what the triage found of it.
@@ -106,6 +107,6 @@ func closeoutAskOutcome(w proto.WorkState) string {
 	return closeoutAskIgnoredEvent
 }
 
-func renderCloseoutAsk(language string) string {
-	return prompts.RenderAgentCloseoutAsk(prompts.AgentCloseoutAsk{Form: closeout.Example, Language: language})
+func renderCloseoutAsk(language, form string) string {
+	return prompts.RenderAgentCloseoutAsk(prompts.AgentCloseoutAsk{Form: form, Language: language})
 }

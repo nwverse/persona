@@ -2,7 +2,10 @@ import { t } from "../i18n";
 import { api, ApiError, credentialOwner, errorText, getToken } from "./api";
 import { defaultKnown, defaultManager, MANAGER_HEADER } from "./manager-choice";
 import { sameValue } from "./stable-lines";
+import { sameDirectory } from "./workspace-directory";
 import type { Session } from "./types";
+
+export { directory, directoryKey, sameDirectory } from "./workspace-directory";
 
 export interface BoardColumn { id: string; title: string }
 export interface BoardCard {
@@ -13,7 +16,7 @@ export interface BoardCard {
 export type { HostWorkspace as Workspace } from "./workspace-catalog";
 import type { HostWorkspace as Workspace } from "./workspace-catalog";
 export interface BoardState { revision: number; columns: BoardColumn[]; cards: BoardCard[]; can_write?: boolean; batch_cards?: boolean; activity?: boolean }
-export interface WorkspaceList { workspaces: Workspace[]; errors?: { machine_id: string; error: string }[] }
+export interface WorkspaceList { stale?: boolean; workspaces: Workspace[]; errors?: { machine_id: string; error: string }[] }
 export interface BoardCardChange {
   id: string; column_id?: string; before_id?: string; pinned?: boolean; archived?: boolean;
 }
@@ -22,6 +25,8 @@ export interface BoardMutation {
   changes?: BoardCardChange[];
   id?: string; column_id?: string; before_id?: string; title?: string; pinned?: boolean; archived?: boolean;
   machine_id?: string; workspace_id?: string; cwd?: string; move_to?: string;
+  create_directory?: boolean;
+  desktop_app?: "codex_app" | "claude_desktop";
 }
 
 /** A removed selection falls back to the first persisted workflow column. */
@@ -36,31 +41,6 @@ export function columnCards(board: BoardState, column: string, opts: { search?: 
     && (!opts.machine || c.machine_id === opts.machine)
     && (!q || `${c.title} ${c.cwd} ${c.branch ?? ""} ${c.machine_id}`.toLocaleLowerCase().includes(q)));
   return [...cards.filter((c) => c.pinned), ...cards.filter((c) => !c.pinned)];
-}
-/** Match the hub's CanonicalCwd for remote POSIX, Windows drive and UNC syntax. */
-export function directory(p: string): string | null {
-  if (!p || p.includes("\0")) return null;
-  const clean = (path: string) => {
-    const parts: string[] = [];
-    for (const part of path.split("/")) {
-      if (!part || part === ".") continue;
-      if (part === "..") parts.pop(); else parts.push(part);
-    }
-    return `/${parts.join("/")}`;
-  };
-  if (/^[a-z]:/i.test(p)) return /^[a-z]:[\\/]/i.test(p) ? p.slice(0, 2).toLowerCase() + clean(p.slice(2).replaceAll("\\", "/")) : null;
-  if (p.startsWith("\\\\") || p.startsWith("//")) {
-    const parts = p.slice(2).replaceAll("\\", "/").split("/");
-    if (parts.length < 2 || parts.slice(0, 2).some((v) => !v || v === "." || v === "..")) return null;
-    const root = `//${parts[0].toLowerCase()}/${parts[1].toLowerCase()}`;
-    const rest = clean(parts.slice(2).join("/"));
-    return root + (rest === "/" ? "" : rest);
-  }
-  return p.startsWith("/") ? clean(p) : null;
-}
-export function sameDirectory(a: string, b: string): boolean {
-  const canonical = directory(a);
-  return canonical !== null && canonical === directory(b);
 }
 export function cardSessions(card: BoardCard, sessions: readonly Session[]): Session[] {
   return sessions.filter((s) => s.machine_id === card.machine_id && sameDirectory(s.workspace_cwd || s.cwd, card.cwd));
@@ -118,12 +98,13 @@ export interface BoardSnapshot {
   /** The last read said this hub has no board (boardUnsupported): Retry can't help, updating the hub does. */
   unsupported: boolean;
 }
-type Transport = <T>(path: string, init?: RequestInit & { json?: unknown }) => Promise<T>;
+type Transport = <T>(path: string, init?: RequestInit & { json?: unknown; query?: Record<string, string> }) => Promise<T>;
 export class BoardModel {
   private state: BoardSnapshot = { board: null, discovery: { workspaces: [] }, loading: true, busy: false, readonly: false, error: "", discoveryError: "", unsupported: false, canUndo: false };
   private listeners = new Set<() => void>();
   private reads = 0;
   private refreshAfterWrite = false;
+  private needsFresh = false;
   private undoEntry: { revision: number; changes: BoardCardChange[] } | null = null;
   // A mounted board is keyed by these identities. Retired requests may finish, but must never recover or write
   // through the next manager/credential. The transport captures its headers synchronously at invocation.
@@ -153,13 +134,15 @@ export class BoardModel {
   private canUndo(board = this.state.board): boolean {
     return Boolean(board?.batch_cards && board.can_write !== false && this.undoEntry?.revision === board.revision && !this.state.readonly);
   }
-  async refresh() {
+  async refresh(fresh = false) {
     if (!this.current()) return;
     // A pushed change during a write must be read after its acknowledgement, never silently discarded.
     if (this.state.busy) { this.refreshAfterWrite = true; return; }
-    await this.load();
+    await this.load(fresh);
   }
-  private async load() {
+  private async load(fresh = false) {
+    this.needsFresh ||= fresh;
+    const requireFresh = this.needsFresh;
     const read = ++this.reads;
     await Promise.allSettled([
       this.request<BoardState>("/workspace-board").then((board) => {
@@ -177,8 +160,11 @@ export class BoardModel {
         if (denied || boardUnsupported(e)) this.undoEntry = null;
         this.set({ error: boardError(e), unsupported: boardUnsupported(e), canUndo: Boolean(this.undoEntry), ...(denied ? { readonly: true } : {}) });
       }),
-      this.request<WorkspaceList>("/workspaces").then((discovery) => {
-        if (read === this.reads && this.current()) this.set({ discovery: sameValue(discovery, this.state.discovery) ? this.state.discovery : discovery, discoveryError: "" });
+      this.request<WorkspaceList>("/workspaces", requireFresh ? { query: { fresh: "1" } } : undefined).then((discovery) => {
+        if (read === this.reads && this.current()) {
+          if (requireFresh && !discovery.stale) this.needsFresh = false;
+          this.set({ discovery: sameValue(discovery, this.state.discovery) ? this.state.discovery : discovery, discoveryError: "" });
+        }
       }).catch((e) => { if (read === this.reads && this.current()) this.set({ discoveryError: errorText(e) }); }),
     ]);
     if (read === this.reads && this.current()) this.set({ loading: false });
@@ -221,13 +207,13 @@ export class BoardModel {
         if (conflict) {
           // Keep write admission closed until authoritative recovery finishes.
           this.refreshAfterWrite = false;
-          await this.load();
+          await this.load(true);
         }
         // The caller clears its submitted selection when this promise resolves. Keep controls busy until queued
         // reads finish too, so a newly selected card cannot be cleared by the previous submission's continuation.
         while (this.refreshAfterWrite && this.current()) {
           this.refreshAfterWrite = false;
-          await this.load();
+          await this.load(true);
         }
         if (this.current()) {
           if (failure && !this.state.error) this.set({ error: conflict ? t("lib-workspace-board.conflict_reloaded") : failure });

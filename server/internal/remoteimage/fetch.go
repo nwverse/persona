@@ -107,7 +107,9 @@ func (f *Fetcher) dialPublic(ctx context.Context, network, address string) (net.
 		return nil, fail(CodeBadURL, http.StatusBadRequest, "bad address")
 	}
 	var ips []net.IPAddr
+	literal := false
 	if ip, err := netip.ParseAddr(host); err == nil {
+		literal = true
 		ips = []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}
 	} else {
 		ips, err = f.o.resolve(ctx, host)
@@ -119,7 +121,7 @@ func (f *Fetcher) dialPublic(ctx context.Context, network, address string) (net.
 		return nil, fail(CodeFetchFailed, http.StatusBadGateway, "%s has no usable address", host)
 	}
 	// Behind a fake-IP proxy every answer is the proxy's: the real ones come from DoH, or the picture is refused (doh.go).
-	if fakeOnly(ips) {
+	if !literal && fakeOnly(ips) {
 		real, err := f.realAddrs(ctx, host)
 		if err != nil {
 			return nil, fail(CodeNotAllowed, http.StatusForbidden, "%s resolves only to a proxy's fake addresses, and DNS-over-HTTPS gave none: %v", host, err)
@@ -167,7 +169,10 @@ func (f *Fetcher) fetch(ctx context.Context, u *url.URL) ([]byte, error) {
 		case ctx.Err() != nil || isTimeout(err):
 			return nil, fail(CodeTimeout, http.StatusGatewayTimeout, "%s took longer than %s", u.Hostname(), f.o.timeout)
 		}
-		return nil, fail(CodeFetchFailed, http.StatusBadGateway, "%s: %v", u.Hostname(), errors.Unwrap(err))
+		if inner := errors.Unwrap(err); inner != nil {
+			err = inner
+		}
+		return nil, fail(CodeFetchFailed, http.StatusBadGateway, "%s: %v", u.Hostname(), err)
 	}
 	if status != http.StatusOK {
 		return nil, fail(CodeFetchFailed, http.StatusBadGateway, "%s answered %d", u.Hostname(), status)

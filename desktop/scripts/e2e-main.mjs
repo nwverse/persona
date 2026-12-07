@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { app, BrowserWindow, ipcMain, nativeTheme, Notification, powerMonitor, shell, Tray } from "electron";
+import { buildViewportProbeScript, waitForTargetInViewport } from "./e2e-viewport.mjs";
 
 /**
  * Development-only end-to-end acceptance smoke for the desktop shell (#6770).
@@ -52,14 +53,16 @@ let island; // the shell's notch island (island.ts), seen with the web's first s
 /** The rows the island keeps: the web's last ones, none once their page is gone. */
 const islandRows = () => island?.state.rows.length ?? 0;
 /** What a Mac draws: the island's page from the shell's own scheme, as a packaged app must load it (its fuses keep
- *  file:// out of the asar), with its stylesheet (the black pill) and its script (the leading count). */
+ *  file:// out of the asar), with its stylesheet (the pill opaque and near black, whatever its exact shade: #050506
+ *  since #14553; transparent without the stylesheet) and its script (the leading count). */
 async function islandDrawn() {
   const w = island?.window;
   if (!w || w.isDestroyed()) throw new Error("no island window");
   const url = w.webContents.getURL();
   const seen = w.webContents.isLoading() ? { loading: true } : await w.webContents.executeJavaScript(
     "({ pill: getComputedStyle(document.querySelector('#island')).backgroundColor, left: document.querySelector('#left').textContent })");
-  if (url !== "persona-island://app/island.html" || seen.pill !== "rgb(0, 0, 0)" || !/^\d+\+?$/.test(seen.left ?? "")) {
+  const pill = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(seen.pill ?? "");
+  if (url !== "persona-island://app/island.html" || !pill || pill.slice(1).some(c => Number(c) > 16) || !/^\d+\+?$/.test(seen.left ?? "")) {
     throw new Error(`the island's page at ${url} shows ${JSON.stringify(seen)}`);
   }
   return seen;
@@ -269,20 +272,27 @@ async function rootScenario() {
   await screen("Inbox", "/inbox", "document.querySelectorAll('main [data-inbox-list-scroll] [data-item]').length > 0", "06-inbox");
   await screen("To-dos", "/todos", "document.querySelectorAll('main [data-testid=\"todo-title\"]').length > 0 && !!document.querySelector('main [data-testid=\"todos-detail-column\"]')", "07-todos");
   await step("signed-in desktop options keep the hub session and Link separate", async () => {
+    await go("/settings?tab=appearance");
+    await until("appearance choices", () => page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].length === 3"));
+    await shot("08-settings-light");
+    nativeTheme.themeSource = "dark";
+    await page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].find(b => b.textContent.trim() === 'Dark').click(); true");
+    await until("the app's Dark choice is selected", () => page("document.documentElement.classList.contains('dark') && [...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].some(b => b.getAttribute('aria-pressed') === 'true' && b.textContent.trim() === 'Dark')"));
+    await shot("09-settings-dark");
+    nativeTheme.themeSource = "light";
+    await page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].find(b => b.textContent.trim() === 'Light').click(); true");
+    await until("the app's Light choice is selected", () => page("!document.documentElement.classList.contains('dark') && [...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].some(b => b.getAttribute('aria-pressed') === 'true' && b.textContent.trim() === 'Light')"));
     await go("/settings");
     await until("desktop options entry", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] button')"));
     const before = localSettings.length;
-    const entry = "document.querySelector('[data-settings-group=\"desktop-options\"]')";
-    await page(`${entry}.scrollIntoView({block: 'center'}); true`);
-    await until("settings entry in the captured viewport", () => page(`(() => { const r = ${entry}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`));
-    await shot("08-settings-light");
-    nativeTheme.themeSource = "dark";
-    await page("[...document.querySelectorAll('button')].find(b => b.getAttribute('aria-pressed') !== null && b.textContent.trim() === 'Dark').click(); true");
-    await until("the app's Dark choice is selected", () => page("document.documentElement.classList.contains('dark') && [...document.querySelectorAll('button')].some(b => b.getAttribute('aria-pressed') === 'true' && b.textContent.trim() === 'Dark')"));
-    await shot("09-settings-dark");
-    nativeTheme.themeSource = "light";
-    await page("[...document.querySelectorAll('button')].find(b => b.getAttribute('aria-pressed') !== null && b.textContent.trim() === 'Light').click(); true");
-    await until("the app's Light choice is selected", () => page("!document.documentElement.classList.contains('dark') && [...document.querySelectorAll('button')].some(b => b.getAttribute('aria-pressed') === 'true' && b.textContent.trim() === 'Light')"));
+    await waitForTargetInViewport({
+      label: "settings entry in the captured viewport",
+      probe: ({ scroll }) => page(buildViewportProbeScript({
+        targetSelector: '[data-settings-group="desktop-options"]',
+        controlSelector: "button",
+        scroll,
+      })),
+    });
     await page("document.querySelector('[data-settings-group=\"desktop-options\"] button').click(); true");
     const options = await until("local options window", () => localSettings[before]);
     options.show();

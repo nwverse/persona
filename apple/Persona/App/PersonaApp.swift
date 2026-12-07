@@ -1,7 +1,5 @@
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 import UserNotifications
 import PersonaWire
 
@@ -18,6 +16,7 @@ struct PersonaApp: App {
                 .personaCallCover() // the call to Persona's page and the bar back to it (#9290, CallScreen.swift)
                 .urgentCallCover() // an answered urgent call's page, over everything (UrgentCallView.swift)
                 .overlay { MeetingFloatingWindow() } // a meeting recording with its room put away (#8731 V5)
+                .locationAlwaysOffer() // once, after a location read failed in the background (#13200)
                 #endif
                 #if DEBUG && os(iOS)
                 .task { ProductionContinuityShadow.shared.install() } // Lazy: no core is created until a real input arrives.
@@ -36,20 +35,34 @@ struct PersonaApp: App {
                     return .handled
                 })
                 .rootHubLinkSheet($model.linkSheet)
+                .sheet(isPresented: Binding(get: { model.templateLink != nil }, set: { if !$0 { model.templateLink = nil } })) {
+                    NavigationStack { NativeTemplatesView() }
+                        .environment(model) // the sheet has its own environment; NativeTemplatesView reads AppModel
+                }
                 // A pairing link from outside the app asks before it pairs (#9929).
-                .pairConfirmation($model.pairToConfirm) { model.pairFromLink($0.config) }
+                .pairConfirmation($model.pairToConfirm) { model.pairFromLink($0.link) }
                 #if os(iOS)
                 // A redial from the Phone app's Recents (#9290), where SwiftUI hands it over rather than the scene's delegate;
                 // the two are one tap (`PersonaCalls.continueActivity` takes it once).
                 .onContinueUserActivity(PersonaCalls.activityTypes[0]) { PersonaCalls.shared.continueActivity($0) }
                 .onContinueUserActivity(PersonaCalls.activityTypes[1]) { PersonaCalls.shared.continueActivity($0) }
                 #endif
+                #if os(iOS)
+                .onChange(of: model.hiddenNavigationPages) {
+                    QuickAction.publish()
+                    if case .todo? = model.linkSheet { model.returnToStartIfHidden(.todos) }
+                }
+                #endif
                 .task(id: model.fleetLook) { LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces } }
                 .onOpenURL { url in
+                    if let template = NativeTemplateLink.parameter(url) {
+                        model.openNativeTemplate(template)
+                        return
+                    }
                     #if os(iOS)
                     if ShortcutCallbacks.shared.handle(url) { return } // a shortcut Persona ran came back (#2283)
                     #endif
-                    if MetaGlasses.shared.handle(url) { return } // the Meta AI app's callback (docs/apple/meta-glasses.md)
+                    if Modules.registry.handle(url) { return } // a module's own URL, as the Meta AI app's callback (docs/apple/ios.md, "Modules")
                     #if os(iOS)
                     if let link = FleetLink.session(url) { // tapped the Live Activity
                         // "group|machine" for another group's row (FleetMerge); a row the hub pushed names no group.
@@ -63,12 +76,16 @@ struct PersonaApp: App {
                     if SentSettingsLink.matches(url) { model.openSentRecords(); return }
                     if let link = ProviderImportLink.text(url) { model.openProviderImport(link); return } // a gateway's or a shared provider import link (#5428)
                     if IPhoneSetupLink.matches(url) { model.openIPhoneSetup(); return }
-                    // The web sign-in page's code, read by the Camera app: only the scanner in Settings › Devices
+                    // The web sign-in page's code, read by the Camera app: only the scanner in Settings › Advanced › Devices & Pairing › Devices
                     // approves a browser (#10293), so a link says where to scan it and does nothing else.
                     if BrowserLoginLink.matches(url) {
-                        model.toast = Toast(String(localized: "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code."))
+                        model.toast = Toast(String(localized: "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code."))
                         return
                     }
+                    #if os(iOS)
+                    if let (group, page) = model.hubPage(url), page.navigationPage != nil,
+                       model.openNavigationLink(page, group: group) != nil { return }
+                    #endif
                     // A page of Persona's (persona://open<path>, an older persona:// form, #9926): only opens it.
                     if let opened = model.openOwnLink(url) {
                         if case .sheet(let page) = opened { model.linkSheet = page }
@@ -79,7 +96,7 @@ struct PersonaApp: App {
                         model.toast = Toast(String(localized: "Open this link on the computer you're adding"))
                         return
                     }
-                    guard let cfg = ServerConfig(pairURL: url.absoluteString) else {
+                    guard let link = PairingLink(link: url.absoluteString) else {
                         // A pairing link without its address or token did nothing at all: tapped again and again (#4273).
                         if ServerConfig.isPairLink(url.absoluteString) {
                             model.toast = Toast(String(localized: "The pairing link is incomplete. Copy it again."), style: .error)
@@ -88,7 +105,7 @@ struct PersonaApp: App {
                         return
                     }
                     // A link only opens pages: pairing waits for the user's Connect (#9929).
-                    model.askToPair(cfg)
+                    model.askToPair(link)
                 }
         }
         #if os(visionOS)
@@ -101,8 +118,11 @@ struct PersonaApp: App {
                 model.retryRegistry() // launched in the background before the first unlock: the pairing reads now
                 PushRegistrar.shared.foreground() // notifications allowed in Settings since a denial: register now (#1861)
                 model.resumeLinks()
+                PortForwarder.shared.ensureReadyAll()
                 model.refreshExtensionSurfaces()
+                model.textLookup.foreground() // the lookup extension turned on or off elsewhere (#10977), at most once a minute
                 #if os(iOS)
+                model.refreshPageVisibility()
                 HomeWidgetWriter.shared.tellHub() // whether the hub should wake it for its widgets (#5721)
                 #endif
                 // Rolling recordings expire even when no segment arrives and the recording page stays closed.
@@ -128,16 +148,26 @@ struct PersonaApp: App {
                 // Refresh the health summary snapshot while unlocked, so a locked-phone phone_health_summary
                 // call later can serve it instead of HealthKit's inaccessible-database error.
                 Task { await HealthTool.refreshSnapshot() }
+                // And the watched health types' sample snapshots (phone_health_watch, #13740); throttled.
+                Task { await HealthSampleWatcher.shared.foreground() }
+                Task { await HealthIntakeSync.shared.refresh(model: model) }
                 SiriCalls.askOnce(paired: model.hub != nil) // a build with app.siri_calls only (#9290)
+                BackgroundLocation.shared.cameToFront() // offers Always once after a read refused in the background
                 #endif
             } else if new == .background {
                 #if os(iOS)
                 ClipboardOfferWatcher.shared.left()
+                // The Live Activity follows the first group's hub (LiveActivityController.report): without a push route
+                // there it would only go stale (#12982).
+                LiveActivityController.shared.left(health: PushHealthStore.shared.health, group: model.links.first?.api.group)
                 #endif
                 // A suspended app's socket looks alive to the hub until it times out, and phone_* calls sent to it hang.
                 // Closed, the hub knows the phone is away and wakes it with a silent push instead; and nothing opens it
                 // again until the app is back (the network returning, a refresh ending: LiveConnection.suspended).
                 model.suspendLinks()
+                // A refresh still running from the last return to the app stops before its next write to the App Group:
+                // iOS ends an app that is suspended holding that store's lock (0xdead10cc, #11360).
+                ExtensionSurfaceForegroundRefresh.shared.cancel()
                 // All-day recording: a run or request in progress finishes only inside a grant of background time, and a
                 // model download a run started in front stops.
                 RecordingDayTranscriber.shared.background()
@@ -166,17 +196,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         ErrorReports.installExceptionHandler(queue: .shared) // first: a crash while launching is reported too (#5621)
+        ExtensionSurfaceAppLease.install() // background time around the App Group store's lock, before anything writes it (#11360)
+        LogWaterRefresh.writeSnapshot = { group in
+            AppModel.shared.handle(.healthIntake, group: group)
+            #if os(iOS)
+            await HomeWidgetWriter.shared.flushAndWait()
+            #endif
+        }
         // Developing Persona carries on recording when it was left on (#9460); reads two defaults otherwise.
         DevMode.shared.launch(tab: UserDefaults.standard.string(forKey: "app.tab").flatMap(AppTab.init(rawValue:)) ?? .assistant)
         _ = KeyboardState.shared // watches the keyboard from the start: a card may come while it is already up
         UNUserNotificationCenter.current().delegate = self
         Task { await ExtensionNotificationActions.preserveAndRegister { NotificationActions.categories } }
-        MetaGlasses.shared.configure() // a no-op without the Meta Wearables SDK (docs/apple/meta-glasses.md)
+        ModuleState.shared.launch() // the active modules' launch hooks, as the Meta glasses' set-up (docs/apple/ios.md, "Modules")
         #if os(iOS)
         QuickAction.publish()
         // Here, for HealthKit to wake the app after a workout (#2526); only a build with background delivery reads the
         // reports' small state file this early.
         if WorkoutReports.deliversInBackground { WorkoutReports.shared.observe() }
+        // The observers of the types phone_health_watch keeps current (#13740), for the same reason; a small defaults list.
+        HealthSampleWatcher.shared.start()
+        // Here too, for a launch iOS made for a significant location change: the Always session and the service are kept
+        // only a few seconds after a relaunch (#13200). Asks nothing; one manager whose level arrives in a callback.
+        BackgroundLocation.shared.launch()
         // Urgent calls' PushKit registry, when they are on: a VoIP push that launches the app reaches only one made now.
         UrgentCallPush.shared.start()
         #endif
@@ -204,6 +246,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // `-openOwnerCall YES`: calls Persona (#9290) once the hub is there, as the main conversation's Call does (on the
         // Simulator through `SimulatedCallSystem`); `-openOwnerCallSeconds <n>` hangs up n seconds after it connected.
+        // On a hub without a voice service that offers one (#23926), the hub's steps open (`-openSpeechSetup system-key`:
+        // at the key field).
         if d.bool(forKey: "openOwnerCall") {
             let seconds = d.integer(forKey: "openOwnerCallSeconds")
             Task { @MainActor in
@@ -244,12 +288,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
         // `-openPairLink <persona://pair?…>`: pairs as a scanned link does (`pair`, then the device token trade), unlike
         // `-pairURL`; `-openPairLinkTimes 2` handles the same link again a few seconds later (#2766).
-        if let s = d.string(forKey: "openPairLink"), let cfg = ServerConfig(pairURL: s) {
+        if let s = d.string(forKey: "openPairLink"), let link = PairingLink(link: s) {
             let times = max(1, d.integer(forKey: "openPairLinkTimes"))
             Task { @MainActor in
                 for i in 0..<times {
                     if i > 0 { try? await Task.sleep(for: .seconds(3)) }
-                    do { try await AppModel.shared.pair(cfg) } catch { AppModel.shared.showPairing(error) }
+                    do { try await AppModel.shared.pair(link) } catch { AppModel.shared.showPairing(error) }
                 }
             }
         }
@@ -268,7 +312,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // `-openAgentsFresh YES`: the Agents list's saved look forgotten (AgentsListTests).
         if d.bool(forKey: "openAgentsFresh") {
             for k in ["dev.machineFilter", HubFilter.key, "dev.grouping", "dev.sort", "dev.compact", "dev.folded", AgentRowStyle.key,
-                      "agents.list.width", "agents.list.closed"] { d.removeObject(forKey: k) }
+                      "agents.list.width", "agents.list.closed", SeenRows.key, SeenRows.noticedKey] { d.removeObject(forKey: k) }
         }
         // `-openSplitFresh YES`: the lists beside the pages shown (SplitListTests, #2624, #4206).
         if d.bool(forKey: "openSplitFresh") {
@@ -285,21 +329,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             model.composerContexts = [:]
             model.composerComments = [:]
         }
-        // `-openScreenFresh YES`: no Mac's Screen Sharing sign-in remembered, One-Tap Unlock off (ScreenPasswordTests, #1322).
-        if d.bool(forKey: "openScreenFresh") {
-            ScreenCredentials.forgetAll()
-            ScreenUnlock.forgetAll()
-        }
-        #if DEBUG
-        // `-openScreenDemo YES`: open the live-screen page on a placeholder Mac (no hub needed) for screenshots of the
-        // picture switcher and the connection-stats overlay; pair with -showScreenStatsDemo / -showScreenFallbackDemo (#3954).
-        if d.bool(forKey: "openScreenDemo") {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(600))
-                AppModel.shared.screenOpen = ScreenOpen(machine: MachineRef(id: "Studio"))
-            }
-        }
-        #endif
+        // `-openScreenFresh` and `-openScreenDemo` belong to the screen-share module (its launch hook).
         // `-showLarkSendFresh YES`: no Feishu draft and no outbox (unsent, failed messages) from an earlier run:
         // LarkSendTests found earlier runs' failed messages and drafts in the chat (#1627).
         if d.bool(forKey: "showLarkSendFresh") {
@@ -308,11 +338,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: dir))
             }
         }
-        #if os(iOS) || os(visionOS)
         PagePerf.runIfAsked()
         PagePerf.offsetIfAsked()
         FrameProbe.listenIfAsked()
-        #endif
         // Every tab a UI test can ask for. One it asks for and this does not know leaves the tab the last run saved
         // (`app.tab`): after a run with `-tab settings`, the shell opened on the Settings sheet and the
         // Feishu tests that asked for `-tab feishu` never saw the Messages page (#1664).
@@ -321,9 +349,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case "mail": AppModel.shared.selectedTab = .mail
         case "settings": AppModel.shared.selectedTab = .settings
         case "assistant": AppModel.shared.selectedTab = .assistant
-        case "feishu": AppModel.shared.selectedTab = LarkHomePreference.shared.shows ? .feishu : .assistant
+        case "messages", "feishu": AppModel.shared.selectedTab = MessagesPreference.shared.shows ? .messages : .assistant
         default: break
         }
+        #if os(iOS)
+        // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
+        if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
+        #endif
         // "machine/session", or "group|machine/session" for another group.
         if let open = d.string(forKey: "openSession") {
             // `-openFromDoneNotice YES`: as a tap on its "Done" notification (lands on the latest answer).
@@ -429,6 +461,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         LiveActivityController.shared.start()
         // A hub that retired this device's push registration answers its writes 409 (#9612): register again, then retry.
         APIClient.onPushRegistrationRequired = { group in await PushRegistrar.shared.registrationRequired(group: group).value }
+        // Registers only where notifications are already allowed: the system's prompt waits for Persona's own ask
+        // (PushPermissionAsk, HIG-069, #18008), never over the first screen.
         if !automation { PushRegistrar.shared.registerIfPossible() }
         return true
     }
@@ -462,7 +496,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             completionHandler(.noData)
             return
         }
-        #if os(iOS) || os(visionOS)
+        if WaterReminderActions.reminderID(info) != nil {
+            guard let group = WaterReminderOrigin(info).group(AppModel.shared) else {
+                completionHandler(.noData)
+                return
+            }
+            nonisolated(unsafe) let done = completionHandler
+            Task {
+                await LogWaterRefresh.run(group: group)
+                done(.newData)
+            }
+            return
+        }
         if let widget = info["extension_widget"] as? [String: Any],
            let owner = widget["extension"] as? String, let id = widget["id"] as? String,
            !owner.isEmpty, !id.isEmpty, !AppModel.shared.isDemo {
@@ -476,7 +521,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             }
             return
         }
-        #endif
+        if let entries = info["resolved_interactions"] as? [[String: Any]] {
+            // Occurrence-bound entries protect a same-ID replacement whose alert arrived during the gathering delay.
+            let cards = entries.compactMap { entry -> NotificationWithdrawal.Resolved? in
+                guard let id = entry["id"] as? String, !id.isEmpty else { return nil }
+                return NotificationWithdrawal.Resolved(interactionID: id, interactionCreatedAt: entry["created_at"] as? String)
+            }
+            nonisolated(unsafe) let done = completionHandler
+            AppModel.shared.withdrawResolvedOccurrences(cards, group: AppModel.shared.pushGroup(info)) { done(.newData) }
+            return
+        }
         if let ids = info["resolved_interaction_ids"] as? [String] {
             // Cards answered elsewhere while suspended (#4349): their notifications leave the lock screen.
             nonisolated(unsafe) let done = completionHandler
@@ -492,11 +546,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let group = AppModel.shared.pushGroup(info)
         AppModel.shared.wakeLinks(group)
         #if os(iOS)
+        Task {
+            await HomeWidgetData.shared.restore()
+            HomeWidgetWriter.shared.tellHub(forceRefresh: true) // a cold wake obtains the installed widget kinds
+        }
         HomeWidgetData.shared.refresh() // the calendar, Health and the usage the widgets show, when due
+        let intakeSync = Task { await HealthIntakeSync.shared.refresh(model: .shared) }
         #endif
         nonisolated(unsafe) let done = completionHandler
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
             #if os(iOS)
+            intakeSync.cancel()
             HomeWidgetWriter.shared.flush() // the hub woke it for the widgets (#5721), or anything they show changed
             #endif
             if UIApplication.shared.applicationState == .background { AppModel.shared.suspendLinks() }
@@ -509,18 +569,37 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     // queue, do the work there and call back from there.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        let ref = PushCrypto.notificationInfo(notification.request.content.userInfo).flatMap(Self.sessionRef)
+        let info = PushCrypto.notificationInfo(notification.request.content.userInfo)
+        let ref = info.flatMap(Self.sessionRef)
+        let waterOrigin = info.flatMap { WaterReminderActions.reminderID($0) == nil ? nil : WaterReminderOrigin($0) }
         nonisolated(unsafe) let content = notification.request.content.copy() as! UNNotificationContent
         nonisolated(unsafe) let done = completionHandler
+        // Time-sensitive: the hub's level for an approval an agent is blocked on (#18008); the relay's pushes get it
+        // from the notification service extension (PushCrypto.apply).
+        let urgent = content.interruptionLevel == .timeSensitive
+        let words = ForegroundPresentation.words(title: content.title, body: content.body)
+        let opensLatest = info?["interaction_id"] == nil
         Task { @Sendable in
             await ExtensionNotificationActions.register(content: content)
             DispatchQueue.main.async {
-                let (key, visible, quiet) = MainActor.assumeIsolated {
+                let presentation = MainActor.assumeIsolated {
+                    if let waterOrigin, let group = waterOrigin.group(AppModel.shared) {
+                        Task { await LogWaterRefresh.run(group: group) }
+                    }
+                    let model = AppModel.shared
                     let key = ref.flatMap(Self.sessionKey)
                     // A quiet task's agent (#1731) is the main conversation's to tell; a hub that knows sends no push for it.
-                    return (key, AppModel.shared.visibleSession, key.map(AppModel.shared.isQuiet) ?? false)
+                    let shown = ForegroundPresentation.of(key: key, visible: model.visibleSession,
+                                                          quiet: key.map(model.isQuiet) ?? false, urgent: urgent)
+                    // Another chat's, not urgent: a light banner in the app instead of the system's banner and sound.
+                    if shown == .inApp, let ref, !words.isEmpty, ForegroundPresentation.mayReplace(model.toast) {
+                        model.toast = .foreground(words) {
+                            model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: opensLatest)
+                        }
+                    }
+                    return shown
                 }
-                done(key != nil && (key == visible || quiet) ? [] : [.banner, .sound, .list])
+                done(presentation.options)
             }
         }
     }
@@ -575,19 +654,40 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let action = response.actionIdentifier
         let text = (response as? UNTextInputNotificationResponse)?.userText
         let ixID = info["interaction_id"] as? String
+        let ixCreatedAt = info["interaction_created_at"] as? String
         let extensionNotice = info["extension_notification"] != nil
         let pair = PairPush(info) // a pairing receipt (#4199); nil from an older hub: a plain notification
         let decision = NotificationActions.decision(action: action, info: info) // Take Recommendation on a decision's push
         #if os(iOS)
         let pushedRecording = MeetingTalk.recordingID(info) // a meeting's minutes (#3862 phase 6)
+        // End on a meeting's reminder (#22604): the meeting it is about ends (here, or through the hub).
+        let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
+                                                     action: action, info: info)
+        let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
         #endif
+        let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
         let event = ExtensionNotificationEvent(id: response.notification.request.identifier, info: info,
                                               category: response.notification.request.content.categoryIdentifier,
                                               actionID: action, text: text)
+        let water = WaterReminderActions.request(category: response.notification.request.content.categoryIdentifier,
+                                                 action: action, info: info, text: text)
+        // Reuse the extension event's strict origin routing, even though this is a built-in notification.
+        let waterOrigin = WaterReminderOrigin(info)
         nonisolated(unsafe) let done = completionHandler
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
+                if let water {
+                    let model = AppModel.shared
+                    if let group = waterOrigin.group(model) {
+                        AppDelegate.inBackground("water-reminder", done: done) { await WaterReminderActions.run(water, group: group) }
+                    } else {
+                        AppDelegate.inBackground("water-reminder", done: done) {
+                            await WaterReminderActions.show(String(localized: "Can't find the hub this notification came from. Reconnect, then do it in the app."), id: water.reminder)
+                        }
+                    }
+                    return
+                }
                 if extensionNotice {
                     if let event { ExtensionNotificationDelivery.run(event, done: done) }
                     else { done() }
@@ -606,6 +706,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     done()
                     return
                 }
+                #if os(iOS)
+                if let endMeeting {
+                    let group = AppModel.shared.pushGroup(endMeetingRouting)
+                    AppDelegate.inBackground("meeting-reminder-end", done: done) { await MeetingGuardPush.end(endMeeting, group: group) }
+                    return
+                }
+                #endif
                 // The group the push came from (docs/protocol/multi-hub.md「Push and notifications」): its hub settles the button, its session opens.
                 let key = ref.flatMap(Self.sessionKey)
                 if let key, let reply = NotificationActions.replyText(action: action, text: text) {
@@ -618,9 +725,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     AppDelegate.inBackground("take-recommendation", done: done) { await NotificationActions.take(decision, group: key?.group ?? ref?.group) }
                     return
                 }
-                if let ixID, let resolution = NotificationActions.resolution(action: action, text: text) {
-                    // A button on the notification: settle it in the background, the app stays where it is.
-                    AppDelegate.resolveFromNotification(ixID, group: key?.group ?? ref?.group, resolution, action: action, done: done)
+                if let ixID, let resolution = NotificationActions.resolution(action: action, text: text),
+                   NotificationActions.answerable(ixID, occurrence: ixCreatedAt, action: action, among: AppModel.shared.pendingInteractions) {
+                    // A button on the notification: settle it in the background, the app stays where it is. A card its
+                    // task's supervisor holds is not settled from here: the tap opens its session below, as a plain tap does.
+                    AppDelegate.resolveFromNotification(ixID, group: key?.group ?? ref?.group, resolution, occurrence: ixCreatedAt, action: action, done: done)
                     return
                 }
                 #if os(iOS)
@@ -633,6 +742,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 #endif
+                // A push that names its page (#19126): the module that claims it opens it; else, and from a hub that
+                // doesn't name one, the session the push names, as before.
+                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier, Modules.registry.handle(pushedLink) {
+                    done()
+                    return
+                }
                 // No interaction: a turn finished ("Done"), opened at its answer like from the list.
                 if action != UNNotificationDismissActionIdentifier, let ref {
                     let model = AppModel.shared
@@ -646,10 +761,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// Runs a notification button against the hub. iOS may have launched the app in the background just for this, so
     /// hold a background task until the request is answered; a failure comes back as a local notification, because
     /// the user is not looking at the app.
-    static func resolveFromNotification(_ id: String, group: String?, _ resolution: Resolution, action: String, done: @escaping () -> Void) {
+    static func resolveFromNotification(_ id: String, group: String?, _ resolution: Resolution, occurrence: String? = nil, action: String, done: @escaping () -> Void) {
         inBackground("resolve-interaction", done: done) {
             do {
-                try await AppModel.shared.outside(HubStore.client(group: group)) { try await $0.resolve(id, resolution) }
+                try await AppModel.shared.outside(HubStore.client(group: group)) { try await $0.resolve(id, resolution, occurrence: occurrence) }
             } catch {
                 await NotificationActions.reportFailure(id: id, title: NotificationActions.failureTitle(action: action), error: error)
             }
@@ -659,16 +774,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// `work` under a background task: iOS may have launched the app in the background just for a notification's
     /// button, and suspends it the moment `done` is called.
     static func inBackground(_ name: String, done: @escaping () -> Void, _ work: @escaping () async -> Void) {
-        let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask(withName: name) {
-            app.endBackgroundTask(task)
-            task = .invalid
-        }
+        let lease = BackgroundTaskLease.begin(named: name)
         Task {
             await work()
             done()
-            if task != .invalid { app.endBackgroundTask(task) }
+            lease.end()
         }
     }
 
@@ -719,7 +829,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         content.body = ask.verdict ?? todo.title
         content.subtitle = todo.title
         content.categoryIdentifier = NotificationActions.decideCategory
-        content.userInfo = ["machine_id": "test", "session_id": "test",
+        content.userInfo = ["machine_id": "test", "session_id": "test", "todo_id": todo.id,
                             "todo": ["id": todo.id, "asked_at": ask.askedAt, "recommend": ask.recommend ?? ""]]
         try? await center.add(UNNotificationRequest(identifier: "test-decide", content: content,
                                                      trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)))

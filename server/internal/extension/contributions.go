@@ -31,10 +31,12 @@ func (m *Manifest) SwitchedElsewhere(point, id string) bool {
 }
 
 // Without is the manifest with the contributions in disabled ("<point>/<id>") taken out: what takes effect. Keys it
-// does not have and the ones switched elsewhere (SwitchedElsewhere) are ignored. The manifest itself when nothing is
-// taken out.
+// does not have and the ones switched elsewhere (SwitchedElsewhere) are ignored.
 func (m *Manifest) Without(disabled []string) *Manifest {
-	if m == nil || len(disabled) == 0 {
+	if m == nil {
+		return nil
+	}
+	if len(disabled) == 0 {
 		return m
 	}
 	var out *Manifest
@@ -205,15 +207,19 @@ func (r *Registry) SetContribution(ctx context.Context, id, point, cid string, o
 	if same {
 		return nil
 	}
-	if err := r.put(ctx, row); err != nil {
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
+	revision, err := r.put(ctx, row)
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	p.Record.DisabledContributions = off
+	p.Record.UpdatedAt = revision
 	p.Manifest = p.Full.Without(off)
 	r.mu.Unlock()
 	unlock()
 	r.audit(ctx, id, "contribution", actor, map[string]any{"contribution": key, "enabled": on})
-	r.changed(Change{ID: id, Kind: "contributions"})
+	mutation.changed(Change{ID: id, Kind: "contributions"})
 	return nil
 }

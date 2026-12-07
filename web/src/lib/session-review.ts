@@ -4,16 +4,17 @@
 // views/session/ReviewPanel.tsx.
 import { api, enc } from "./api";
 import { codeQuote, type DiffScope } from "./comments";
-import { hunkRows, type Hunk, type Thread } from "./code-view";
+import type { Hunk, Thread } from "./code-view";
+import { hunkRows } from "./hunk-rows";
 import { withQuoteBlock, type DraftQuote } from "./drafts";
 import type { UIItem } from "./extension-ui";
 import { uuid } from "./format";
 import { useSyncExternalStore } from "react";
 
-/** The hub feature that says it has git/review. */
-export const REVIEW_FEATURE = "git_review";
+/** The hub feature that says it has git/review: lib/types.ts, so the chat reads it without loading this module. */
+export { REVIEW_FEATURE } from "./types";
 
-export type ReviewScope = "uncommitted" | "branch" | "commit";
+export type ReviewScope = "uncommitted" | "branch" | "commit" | "turn" | "session";
 
 export interface GitReviewFile {
   path: string;
@@ -35,21 +36,31 @@ export interface GitReviewFile {
 export interface GitReview {
   root: string;
   scope: ReviewScope;
+  session?: string;
   base: { hash?: string; short?: string; subject?: string; ref?: string; empty?: boolean };
+  target?: { hash?: string; short?: string; subject?: string; ref?: string; working?: boolean };
+  turn?: number;
   head?: { hash: string; short: string; branch?: string };
   files: GitReviewFile[];
   truncated?: boolean;
 }
 
-/** What is reviewed: a scope, and the commit (commit) or branch (branch) it is against when one was picked. */
+/** What is reviewed: a scope, and the commit (commit) or branch (branch) it is against when one was picked.
+ *  A turn names its session; base and target pin a review already read, so a big file is the same review. */
 export interface ReviewTarget {
   scope: ReviewScope;
   base?: string;
+  session?: string;
+  target?: string;
+  live?: boolean;
 }
 
 export function reviewURL(mid: string, cwd: string, t: ReviewTarget, paths: readonly string[] = []): string {
   const q = new URLSearchParams({ cwd, scope: t.scope });
   if (t.base) q.set("base", t.base);
+  if (t.session) q.set("session", t.session);
+  if (t.target) q.set("target", t.target);
+  if (t.live) q.set("live", "1");
   for (const p of paths) q.append("path", p);
   return `/machines/${enc(mid)}/git/review?${q}`;
 }
@@ -58,7 +69,14 @@ export const loadReview = (mid: string, cwd: string, t: ReviewTarget, signal?: A
 
 /** One file asked for on its own (it came `big`): against the same base, so it is the same review. */
 export async function loadReviewFile(mid: string, cwd: string, res: GitReview, f: GitReviewFile): Promise<GitReviewFile | null> {
-  const target: ReviewTarget = res.base.hash ? { scope: "commit", base: res.base.hash } : { scope: res.scope };
+  const target: ReviewTarget =
+    res.scope === "turn" || res.scope === "session"
+      ? { scope: res.scope, session: res.session, base: res.base.hash, ...(res.target?.hash ? { target: res.target.hash } : { live: true }) }
+      : res.scope === "branch" && res.target?.hash
+        ? { scope: "branch", base: res.base.ref || res.base.hash, target: res.target.ref || res.target.hash }
+        : res.base.hash
+          ? { scope: "commit", base: res.base.hash }
+          : { scope: res.scope };
   const got = await api<GitReview>(reviewURL(mid, cwd, target, f.old_path ? [f.old_path, f.path] : [f.path]));
   return got.files.find((x) => x.path === f.path) ?? null;
 }
@@ -68,12 +86,31 @@ export function reviewTotals(files: readonly GitReviewFile[]): { added: number; 
   return files.reduce((s, f) => ({ added: s.added + f.added, deleted: s.deleted + f.deleted }), { added: 0, deleted: 0 });
 }
 
-/** The scope as a comment's `Diff:` line says it: `uncommitted`, `branch since <hash>`, `since <hash>` (Git's own
- *  short hash of the base, unique in the repository). */
-export function reviewDiff(res: Pick<GitReview, "scope" | "base">): DiffScope {
-  const base = res.base.short || res.base.hash?.slice(0, 8);
+/** The scope as a comment's `Diff:` line says it: `uncommitted`, `branch since <hash>`, `since <hash>`, `turn <hash>`
+ *  (Git's own short hash of the base, unique in the repository). */
+export function reviewDiff(res: Pick<GitReview, "scope" | "base" | "target">): DiffScope {
+  if ((res.scope === "turn" || res.scope === "session") && res.base.empty) {
+    const target = res.target?.hash;
+    return {
+      kind: "review",
+      scope: res.scope,
+      base: res.target?.short ?? target?.slice(0, 7) ?? "",
+      emptyBase: true,
+      ...(target ? { target } : {}),
+      ...(res.target?.working ? { live: true } : {}),
+    };
+  }
+  const base = res.base.short || res.base.hash?.slice(0, 8) || res.target?.short || res.target?.hash?.slice(0, 8);
   if (res.scope === "uncommitted" || !base) return { kind: "review", scope: "uncommitted" };
-  return { kind: "review", scope: res.scope, base };
+  return {
+    kind: "review",
+    scope: res.scope,
+    base,
+    ...(res.base.hash ? { baseHash: res.base.hash } : {}),
+    ...(res.base.ref ? { ref: res.base.ref } : {}),
+    ...(res.target?.hash ? { target: res.target.hash } : {}),
+    ...((res.scope === "turn" || res.scope === "session") && res.target?.working ? { live: true } : {}),
+  };
 }
 
 // ── the comments of the review under way ──────────────
@@ -160,22 +197,56 @@ export function pendingComment(
 ): PendingComment {
   const from = pick.start_line ?? pick.line;
   const to = pick.line;
-  const rows = (f.hunks ?? []).flatMap((h) => hunkRows(h));
-  const num = (r: (typeof rows)[number]) => (pick.side === "old" ? r.old : r.new);
-  const first = rows.findIndex((r) => num(r) === from);
-  const last = rows.findLastIndex((r) => num(r) === to);
+  const hunks = f.hunks ?? [];
+  const hasGapLines = !hunks.some((h) => h.new_start === 0);
   const code: string[] = [];
-  if (first >= 0 && last >= first) {
-    for (const r of rows.slice(first, last + 1)) {
-      if (r.kind === "note") continue;
-      code.push((r.kind === "add" ? "+" : r.kind === "del" ? "-" : " ") + r.text);
-    }
-  } else {
-    // lines shown from between hunks (the new side's): unchanged
-    for (let n = from; n <= to; n++) {
-      const l = rows.find((r) => num(r) === n)?.text ?? shownLine(n);
+  const pushRow = (r: ReturnType<typeof hunkRows>[number]) => {
+    if (r.kind !== "note") code.push((r.kind === "add" ? "+" : r.kind === "del" ? "-" : " ") + r.text);
+  };
+  const pushGap = (gapStart: number, gapEnd: number, delta: number) => {
+    if (!hasGapLines) return;
+    for (let k = Math.max(from, gapStart); k <= Math.min(to, gapEnd); k++) {
+      const l = shownLine(pick.side === "old" ? k - delta : k);
       if (l !== undefined) code.push(" " + l);
     }
+  };
+  if (from <= to) {
+    let oldPos = 1;
+    let newPos = 1;
+    for (const h of hunks) {
+      const hRows = hunkRows(h);
+      let oldCount = 0;
+      let newCount = 0;
+      for (const r of hRows) {
+        if (r.old !== undefined) oldCount++;
+        if (r.new !== undefined) newCount++;
+      }
+      const hOldStart = oldCount === 0 && h.old_start > 0 && newCount > 0 ? h.old_start + 1 : h.old_start;
+      const hNewStart = newCount === 0 && h.new_start > 0 && oldCount > 0 ? h.new_start + 1 : h.new_start;
+      const hStart = pick.side === "old" ? hOldStart : hNewStart;
+      const sideCount = pick.side === "old" ? oldCount : newCount;
+      const hEnd = hStart + sideCount;
+      pushGap(pick.side === "old" ? oldPos : newPos, hStart - 1, oldPos - newPos);
+      const num = (r: (typeof hRows)[number]) => (pick.side === "old" ? r.old : r.new);
+      const first = hRows.findIndex((r) => {
+        const n = num(r);
+        return n !== undefined && n >= from && n <= to;
+      });
+      if (first >= 0) {
+        const last = hRows.findLastIndex((r) => {
+          const n = num(r);
+          return n !== undefined && n >= from && n <= to;
+        });
+        const sliceStart = from < hStart ? 0 : first;
+        const sliceEnd = to >= hEnd ? hRows.length - 1 : last;
+        for (let i = sliceStart; i <= sliceEnd; i++) pushRow(hRows[i]);
+      } else if (sideCount === 0 && from < hStart && to >= hStart) {
+        for (const r of hRows) pushRow(r);
+      }
+      oldPos = Math.max(oldPos, hOldStart + oldCount);
+      newPos = Math.max(newPos, hNewStart + newCount);
+    }
+    pushGap(pick.side === "old" ? oldPos : newPos, to, oldPos - newPos);
   }
   return { id: uuid(), path: f.path, side: pick.side, line: to, ...(pick.start_line && pick.start_line < to ? { start_line: from } : {}), body, code, diff, at: new Date().toISOString() };
 }

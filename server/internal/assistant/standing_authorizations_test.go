@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -14,16 +16,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func standingRegistryGrant() StandingAuthorization {
-	return StandingAuthorization{MachineID: "box", Directory: "/code/example", Actions: []string{"merge"}, Conditions: []string{"ci_green", "no_conflicts"}, Quote: "Merge the example project when checks pass and there are no conflicts.", Source: "main conversation, user message", Reversible: true}
-}
-func standingJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	raw, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
+func TestStandingAuthorizationSettingStillRequiresApprovalWhenSwitchOn(t *testing.T) {
+	database := taskRecoveryDatabase(t)
+	f := newFakeHub().withMachine()
+	f.hello.Assistant.AutoApproveReversibleSettings = true
+	s := newServiceOn(t, f, database)
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+	grant := standingRegistryGrant()
+	value := standingJSON(t, StandingAuthorizations{Authorizations: []StandingAuthorization{grant}})
+	requireReversibleApproval(t, s, standingAuthorizationsKey, string(value), false)
+	list, err := s.standingAuthorizations(context.Background())
+	if err != nil || list.Revision != 0 || len(list.Authorizations) != 0 {
+		t.Fatalf("declined standing authorization changed: %+v %v", list, err)
 	}
-	return raw
 }
 
 func TestStandingAuthorizationRegistryDatabaseAndRoutes(t *testing.T) {

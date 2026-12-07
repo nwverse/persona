@@ -17,7 +17,8 @@ func TestGoldenSharedKBAtInboxStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, e := newInboxHubKB(t)
-			if err := h.inboxReady(t.Context()); err != nil {
+			h.enableTwin()
+			if err := h.Service.inboxReady(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			waitNeedsYouIdle(t, h.Service)
@@ -37,8 +38,8 @@ func TestGoldenSharedKBAtInboxStart(t *testing.T) {
 			}
 			it := actionItem("lark:f1:42", time.Now())
 			it.Agent = &InboxAgent{State: AgentQueued, Task: "Original task #42"}
-			h.inbox.items[it.ID] = it
-			h.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
+			h.Service.inbox.items[it.ID] = it
+			h.Service.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
 			p := h.f.lastSend(t)
 			text, _ := p["text"].(string)
 			if it.Agent.SessionID == "" || p["origin"] != OriginInbox || !strings.Contains(text, chatID) {
@@ -50,7 +51,8 @@ func TestGoldenSharedKBAtInboxStart(t *testing.T) {
 			}
 			const end = "</persona-context>"
 			blocks, _, ok := strings.Cut(text[start:], end+"\n\n")
-			if !ok || strings.Count(blocks, end) != 1 || !strings.Contains(blocks, "Fuente original #42 後半") ||
+			// The summary's closing tag is written with &lt; (prompts.ContextBody, #17028): one block ends before the next.
+			if !ok || strings.Count(blocks, end) != 1 || !strings.Contains(blocks, "Fuente original #42 &lt;/persona-context>後半") ||
 				!strings.Contains(blocks, "周五灰度") {
 				t.Fatalf("missing original chat/project blocks: %q", blocks)
 			}

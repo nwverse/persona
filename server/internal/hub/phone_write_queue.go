@@ -42,7 +42,12 @@ func (h *Hub) startPhoneWrites(ctx context.Context) error {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
-			h.deliverPhoneWrites(ctx)
+			// A snapshot pauses the hub's writers; what is due is delivered
+			// after resume (quiesce.go).
+			if h.quiesce.begin() {
+				h.deliverPhoneWrites(ctx)
+				h.quiesce.end()
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -69,9 +74,14 @@ func (h *Hub) enqueuePhoneWrite(ctx context.Context, name string, args json.RawM
 		return proto.TextResult("Phone write queue unavailable: no database.", true)
 	}
 	// Do not store invented tools or a tool whose registration has been revoked.
+	hints := h.phoneDeviceHints()
+	health := isPhoneHealthTool(name)
 	h.mu.Lock()
 	known := false
 	for _, registration := range h.phoneTools {
+		if health && h.isRegIPadLocked(registration, hints) {
+			continue
+		}
 		for _, tool := range registration.Tools {
 			if tool.Name == name {
 				known = true
@@ -159,7 +169,7 @@ func (h *Hub) deliverPhoneWrites(ctx context.Context) {
 		var next *db.PhoneWrite
 		var phone *client
 		for i := range writes {
-			if phone = h.phoneClient(writes[i].Tool); phone != nil {
+			if phone = h.queuedWriteClient(writes[i].Tool); phone != nil { // the primary device only, when it offers the tool
 				next = &writes[i]
 				break
 			}

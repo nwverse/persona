@@ -23,6 +23,20 @@ test('a human prompt becomes user text and image items; injected context does no
   assert.match(settled[0].text, /review done/)
 })
 
+test('row preview finds the latest visible assistant text across blocks and events', () => {
+  const marker = 'BOTMUX_NOTHING_TO_SEND'
+  const message = (seq, ...texts) => ({
+    type: 'assistant/message', seq,
+    data: { message: { role: 'assistant', content: texts.map(text => ({ type: 'text', text })) } },
+  })
+  const mention = `The guide mentions ${marker}.`
+  const mixed = `${mention}\n${marker}`
+  const answer = message(2, mixed, marker)
+  assert.equal(lastText([message(1, 'older answer'), answer, message(3, marker)]), mention)
+  assert.equal(lastText([message(1, marker)]), '')
+  assert.deepEqual(eventItems(answer).map(item => item.text), [mixed, marker])
+})
+
 test('assistant blocks become thinking, text and tool calls under the apps\' tool names', () => {
   const items = eventItems({ type: 'assistant/message', seq: 39, time: 0, surfaceOp: 'append', data: { message: { role: 'assistant', content: [
     { type: 'reasoning', text: 'look at the file' },
@@ -116,4 +130,38 @@ test('a subagent call is the apps\' Agent, with its description', () => {
   assert.equal(toolName('subagent'), 'Agent')
   assert.equal(toolName('subagent_fork'), 'Agent')
   assert.equal(toolName('bash'), 'Bash')
+})
+
+test('eventItems guards non-finite or out-of-range timestamps and non-array content', () => {
+  for (const badTime of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20, -1e20]) {
+    const items = eventItems({
+      type: 'user/message',
+      seq: 1,
+      time: badTime,
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] },
+    })
+    assert.equal(items.length, 1)
+    assert.ok(Number.isFinite(Date.parse(items[0].ts)), `expected valid ISO ts for ${badTime}`)
+  }
+
+  for (const badContent of ['plain string', { text: 'obj' }, 42]) {
+    assert.deepEqual(
+      eventItems({ type: 'user/message', seq: 2, time: 0, data: { source: { kind: 'user' }, content: badContent } }),
+      [],
+    )
+    assert.deepEqual(
+      eventItems({ type: 'assistant/message', seq: 3, time: 0, data: { message: { content: badContent } } }),
+      [],
+    )
+    const toolItems = eventItems({
+      type: 'tool/result',
+      seq: 4,
+      time: 0,
+      surfaceOp: 'append',
+      data: { message: { toolCallId: 'c1', content: badContent } },
+    })
+    assert.equal(toolItems.length, 1)
+    assert.equal(toolItems[0].kind, 'tool_result')
+    assert.equal(toolItems[0].text, '')
+  }
 })

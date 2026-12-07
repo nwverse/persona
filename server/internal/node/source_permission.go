@@ -28,7 +28,7 @@ func (n *Node) sourcePermission(c net.Conn, session, name string, args json.RawM
 
 func (n *Node) sourcePermissionIn(pids []int, session, name string, args json.RawMessage) proto.SourcePermission {
 	switch name {
-	case "agent_send", "report_to_supervisor", "task_review", "task_plan", "task_retry", "conversation_send":
+	case "agent_send", "a2a_send", "report_to_supervisor", "task_review", "task_plan", "task_retry", "conversation_send":
 	default:
 		return proto.SourcePermission{}
 	}
@@ -36,24 +36,36 @@ func (n *Node) sourcePermissionIn(pids []int, session, name string, args json.Ra
 		return proto.SourcePermission{}
 	}
 	live := n.liveClaudes()
-	// The nearest known Agent owns the socket's words. A nested Agent must not
-	// name its more privileged parent and inherit that parent's class.
-	roots := map[int]string{}
-	n.mu.Lock()
-	for id, p := range n.procs {
-		if p != nil && p.cmd != nil && p.cmd.Process != nil {
-			roots[p.cmd.Process.Pid] = id
+	liveByPID := make(map[int]claudeProc, len(live))
+	for _, c := range live {
+		if c.Spare || c.SessionID == "" {
+			continue
+		}
+		liveByPID[c.pid] = c
+	}
+	for _, pid := range pids {
+		if c, ok := n.liveClaudeForPID(pid); ok {
+			// Direct lookup checks pid's own CLAUDE_CONFIG_DIR first, so prefer it over
+			// a global scan entry if the scan missed a custom profile or wrapper binary.
+			liveByPID[pid] = c
 		}
 	}
-	n.mu.Unlock()
-	for _, c := range live {
-		if id, ok := roots[c.pid]; ok && id != c.SessionID {
-			return proto.SourcePermission{}
+	// The nearest known Agent owns the socket's words. A nested Agent must not
+	// name its more privileged parent and inherit that parent's class.
+	roots := n.localAssistantRoots()
+	ambiguous := map[int]bool{}
+	for pid, c := range liveByPID {
+		if id, ok := roots[pid]; ok && id != c.SessionID {
+			ambiguous[pid] = true
+			continue
 		}
-		roots[c.pid] = c.SessionID
+		roots[pid] = c.SessionID
 	}
 	nearest := ""
 	for _, pid := range pids {
+		if ambiguous[pid] {
+			return proto.SourcePermission{}
+		}
 		if id, ok := roots[pid]; ok {
 			nearest = id
 			break
@@ -84,15 +96,16 @@ func (n *Node) sourcePermissionIn(pids []int, session, name string, args json.Ra
 		}
 		return proto.SourcePermission{}
 	}
-	for _, c := range live {
-		if c.SessionID != session || !slices.Contains(pids, c.pid) {
+	for _, pid := range pids {
+		c, ok := liveByPID[pid]
+		if !ok || c.SessionID != session {
 			continue
 		}
 		mark := sourceGeneration(c.pid)
 		if !sourceRegistryMatches(c, mark) {
 			continue
 		}
-		evidence.Class = peerSessionClass(n, c, session)
+		evidence.Class = permissionClass(peerSessionModeAt(context.Background(), n, c, session))
 		evidence.Generation = fmt.Sprintf("%d/%s", c.pid, mark)
 		// Recheck after reading the transcript: never attest a reused process id.
 		if evidence.Valid() && sourceGeneration(c.pid) == mark {

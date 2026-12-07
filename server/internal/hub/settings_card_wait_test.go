@@ -48,6 +48,44 @@ type playedManager struct {
 // do (assistant.NewBusHub).
 func playManager(t *testing.T, h *Hub, answer rpc.Handler) *playedManager {
 	t.Helper()
+	return playManagerRaw(t, h, func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method != assistantwire.MethodFleetAskPrepared {
+			return answer(ctx, method, params)
+		}
+		// Existing played managers still express their answer as fleet.ask's
+		// Resolution. Adapt that answer to the prepared outcome and consume the
+		// retained hub handle exactly as the real coordinator's apply bus call does.
+		raw, err := answer(ctx, assistantwire.MethodFleetAsk, params)
+		if err != nil {
+			return nil, err
+		}
+		encoded, _ := json.Marshal(raw)
+		var r proto.Resolution
+		if err := json.Unmarshal(encoded, &r); err != nil {
+			return nil, err
+		}
+		var in struct {
+			Interaction proto.Interaction `json:"interaction"`
+		}
+		if err := json.Unmarshal(params, &in); err != nil {
+			return nil, err
+		}
+		switch {
+		case r.UserAllowed():
+			text, err := h.applyPreparedSetting(ctx, assistantwire.AssistantID, in.Interaction.ID, r)
+			return approval.Outcome{Text: text}, err
+		case r.UserDenied():
+			return approval.Outcome{Text: "The user declined the change: nothing changed."}, nil
+		default:
+			return approval.Outcome{Text: prompts.RenderSettingUnanswered()}, nil
+		}
+	})
+}
+
+// playManagerRaw connects a played manager with onRequest installed before peer.Serve starts so tests that handle
+// MethodFleetAskPrepared directly do not race against rpc.(*Peer).handle reading OnRequest.
+func playManagerRaw(t *testing.T, h *Hub, onRequest rpc.Handler) *playedManager {
+	t.Helper()
 	h.bus.idents = &memIdents{}
 	mux := http.NewServeMux()
 	h.busRoutes(mux)
@@ -80,38 +118,7 @@ func playManager(t *testing.T, h *Hub, answer rpc.Handler) *playedManager {
 	})
 	conn := bus.NewConn(ctx, ws)
 	peer := rpc.New("s", conn)
-	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		if method != assistantwire.MethodFleetAskPrepared {
-			return answer(ctx, method, params)
-		}
-		// Existing played managers still express their answer as fleet.ask's
-		// Resolution. Adapt that answer to the prepared outcome and consume the
-		// retained hub handle exactly as the real coordinator's apply bus call does.
-		raw, err := answer(ctx, assistantwire.MethodFleetAsk, params)
-		if err != nil {
-			return nil, err
-		}
-		encoded, _ := json.Marshal(raw)
-		var r proto.Resolution
-		if err := json.Unmarshal(encoded, &r); err != nil {
-			return nil, err
-		}
-		var in struct {
-			Interaction proto.Interaction `json:"interaction"`
-		}
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		switch {
-		case r.UserAllowed():
-			text, err := h.applyPreparedSetting(ctx, assistantwire.AssistantID, in.Interaction.ID, r)
-			return approval.Outcome{Text: text}, err
-		case r.UserDenied():
-			return approval.Outcome{Text: "The user declined the change: nothing changed."}, nil
-		default:
-			return approval.Outcome{Text: prompts.RenderSettingUnanswered()}, nil
-		}
-	}
+	peer.OnRequest = onRequest
 	peer.Cancels = map[string]bool{assistantwire.MethodApp: true}
 	go func() { _ = peer.Serve(ctx, conn) }()
 	if err := peer.Call(ctx, busHello, map[string]string{"id": assistantwire.AssistantID}, nil); err != nil {
@@ -345,6 +352,41 @@ func TestHubCardWithoutExpiryWaitsForTheManager(t *testing.T) {
 	})
 }
 
+func TestHubFleetAskBusWait(t *testing.T) {
+	const delay = 3 * time.Minute
+	for _, tc := range []struct {
+		name                       string
+		allowAfter, expiresAfter   time.Duration
+		wantDuration, wantWithdraw time.Duration
+	}{
+		{name: "no expiry", allowAfter: delay, wantDuration: delay},
+		{name: "expiry with grace", expiresAfter: delay, wantDuration: delay + cardAnswerGrace, wantWithdraw: delay + cardAnswerGrace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newTestHub(t)
+				h.askVia = nil
+				card := &askedCard{start: time.Now(), allowAfter: tc.allowAfter}
+				playManager(t, h, card.answer)
+				ix := hubSettingCard()
+				ix.ExpiresAt = time.Time{}
+				if tc.expiresAfter != 0 {
+					ix.ExpiresAt = card.start.Add(tc.expiresAfter).UTC()
+				}
+
+				r, err := h.waitInteraction(t.Context(), ix)
+				waited := time.Since(card.start)
+				synctest.Wait()
+				if wantAllow := tc.allowAfter != 0; err != nil || r.UserAllowed() != wantAllow || r.Dismiss == wantAllow ||
+					waited != tc.wantDuration || card.withdrawnAfter() != tc.wantWithdraw {
+					t.Fatalf("fleet ask after %s = %+v, %v, withdrawn after %s; want allowed %v, wait %s, withdrawal %s",
+						waited, r, err, card.withdrawnAfter(), wantAllow, tc.wantDuration, tc.wantWithdraw)
+				}
+			})
+		})
+	}
+}
+
 // The hub's own card goes with its caller, as before: one that stops waiting after five minutes leaves no card.
 func TestHubSettingCardGoesWithItsCaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -440,7 +482,7 @@ func TestOtherBusCallsKeepTwoMinutes(t *testing.T) {
 			switch call := hubCallOf(method, params); {
 			case call == extwire.HubSettingsList:
 				return map[string]any{"settings": []extwire.Setting{{Key: "inbox.rules", Title: "Inbox rules", Actions: []string{"get", "set"}}}}, nil
-			case call != "" || method == unanswered:
+			case call != "" || method == unanswered || method == assistantwire.MethodStart:
 				<-ctx.Done() // a manager that does not answer
 				return nil, ctx.Err()
 			}
@@ -452,6 +494,10 @@ func TestOtherBusCallsKeepTwoMinutes(t *testing.T) {
 		}{
 			{"a call to the manager", func() error {
 				return h.callBus(context.Background(), assistantwire.AssistantID, unanswered, nil, nil)
+			}},
+			{"starting an assistant conversation", func() error {
+				_, err := h.asst().Start(context.Background(), assistantwire.StartParams{Text: "Start a conversation"})
+				return err
 			}},
 			{"what the hub asks of the manager's extensions", func() error {
 				return h.extCall(context.Background(), extwire.HubGitHubLogin, map[string]any{}, nil)

@@ -199,24 +199,24 @@
         }
       }
     },
-    "${applicationName}, ask Claude" : {
+    "${applicationName}, ask an Agent" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName}, ask Claude"
+            "value" : "${applicationName}, ask an Agent"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName}、Claudeに聞いて"
+            "value" : "${applicationName}、エージェントに聞いて"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName} 问 Claude"
+            "value" : "${applicationName} 问 Agent"
           }
         }
       },
@@ -403,47 +403,47 @@
       },
       "extractionState" : "manual"
     },
-    "Ask Claude in ${applicationName}" : {
+    "Ask an Agent in ${applicationName}" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ask Claude in ${applicationName}"
+            "value" : "Ask an Agent in ${applicationName}"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName}でClaudeに聞いて"
+            "value" : "${applicationName}でエージェントに聞いて"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用 ${applicationName} 问 Claude"
+            "value" : "用 ${applicationName} 问 Agent"
           }
         }
       },
       "extractionState" : "manual"
     },
-    "Ask Claude with ${applicationName}" : {
+    "Ask an Agent with ${applicationName}" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ask Claude with ${applicationName}"
+            "value" : "Ask an Agent with ${applicationName}"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName}を使ってClaudeに聞いて"
+            "value" : "${applicationName}を使ってエージェントに聞いて"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ask Claude with ${applicationName}"
+            "value" : "用 ${applicationName} 问 Agent"
           }
         }
       }
@@ -720,24 +720,24 @@
       },
       "extractionState" : "manual"
     },
-    "Quick question for Claude in ${applicationName}" : {
+    "Quick question for an Agent in ${applicationName}" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quick question for Claude in ${applicationName}"
+            "value" : "Quick question for an Agent in ${applicationName}"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "${applicationName}でClaudeにちょっと聞いて"
+            "value" : "${applicationName}でエージェントにちょっと聞いて"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用 ${applicationName} 问一下 Claude"
+            "value" : "用 ${applicationName} 问一下 Agent"
           }
         }
       },
@@ -1013,6 +1013,98 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "${applicationName} 通话"
+          }
+        }
+      }
+    },
+    "Type to ${applicationName}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Type to ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${applicationName}に入力"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "给 ${applicationName} 打字"
+          }
+        }
+      }
+    },
+    "Write to ${applicationName}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Write to ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${applicationName}に書く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写给 ${applicationName}"
+          }
+        }
+      }
+    },
+    "Open my ${applicationName} chat" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open my ${applicationName} chat"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${applicationName}のチャットを開く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开我的 ${applicationName} 对话"
+          }
+        }
+      }
+    },
+    "Open the keyboard in ${applicationName}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the keyboard in ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${applicationName}でキーボードを開く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 ${applicationName} 里打开键盘"
           }
         }
       }

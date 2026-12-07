@@ -9,11 +9,12 @@ A manager is the assistant's process, `personad assistant` (`docs/assistant/assi
 
 ## Repository references
 
-Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`, not a hub-wide catalog.
-The document uses Settings CAS and a revision; at most 200 active records contain a stable ID, provider, HTTP(S)
-instance, full namespace path, canonical URL, optional name/aliases/purpose and `verified_at`. No credentials,
-computer or checkout are stored. HTTP(S), `git@host:path.git` and `ssh://git@host/path.git` normalize to the same
-identity. GitHub Enterprise and self-hosted GitLab require an explicit provider; nested GitLab groups are preserved.
+Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`. The document uses
+Settings CAS and one revision for its at most 200 active records. Each record has a stable ID, provider, HTTP(S)
+instance, full namespace path, canonical URL, and optional name, aliases and purpose. Only a successful provider check
+sets `verified_at`. The catalog stores addresses and metadata without credentials, computers or checkout locations.
+In the default save mode, GitHub Enterprise and self-hosted GitLab require an explicit provider. Nested GitLab groups
+are preserved.
 A provider extension (#10330, `docs/extensions/repository-providers.md`) is the source of the hosts it claims: an
 address on one of them with no provider chosen goes to it (`repo.parse`, then `repo.check` when saving), its provider
 is `ext:<extension>/<contribution>`, and its name is kept as `provider_name`. An explicit `github` / `gitlab` still wins.
@@ -33,8 +34,8 @@ GitLab paths without `/-/` keep every namespace segment; ambiguous old page URLs
 segments. Explicit credential-bearing URLs and credential query parameters remain invalid. Only exact known
 aliases (`www.github.com`, `api.github.com/repos/...`, SSH `ssh.github.com` and `altssh.gitlab.com`) map to public
 providers; lookalike subdomains never imply trust. Public HTTP/SSH references become HTTPS web roots. Custom
-instances keep their web scheme/port, while an unknown SSH port cannot imply a web port. No `.git`, page suffix,
-query, fragment or clone form is stored. Static parsing never claims remote existence.
+instances keep their web scheme and port. SSH ports never imply web ports. Canonical URLs omit the `.git` suffix,
+page suffix, query and fragment. Static parsing never claims remote existence.
 
 The checker makes one anonymous GitHub REST or GitLab projects metadata GET, never a Git subprocess, clone, content
 fetch or model call. Its total budget stays eight seconds (including DNS/body), with three-second TCP/TLS limits,
@@ -54,16 +55,38 @@ also require the HTTP proxy to permit CONNECT to their port. A rate limit is not
 The shared server routes serve every caller; repository binding UI currently exists only on the web, not Apple or
 Android. Browser fixtures cover synthetic saves, while Go route and isolated database tests cover persistence.
 
-The manager-owned `/api/v1/assistant/repositories` routes list/create; `/{id}` reads/updates/unbinds;
-`/preview` parses without contacting a remote (a provider extension's address is read by that extension, answering
-`provider_name` beside the identity); `GET /providers` lists the sources (`docs/protocol/protocol.md`). Mutations require full access. `/{id}/restore` accepts the unbind
-receipt once within ten minutes and restores the original ID and verification evidence, without a new probe.
-The latest 20 removed references are retained for undo. A failed persistence acknowledgement is not success.
+The manager-owned `/api/v1/assistant/repositories` routes list and create bindings. `/{id}` reads, updates and unbinds
+one binding. `/preview` parses an address, and an extension's preview includes its `provider_name` beside the identity.
+`GET /providers` lists the sources (`docs/protocol/protocol.md`). Preview and mutations require full access.
+`/{id}/restore` accepts the unbind receipt once within ten minutes and restores the original ID and verification
+evidence. The latest 20 removed references are retained for undo.
 
-Creation and remote-identity changes require positive, matching provider repository metadata (including empty
-repositories). Descriptive edits and reads do not probe or synchronize. Checks are anonymous and establish only
-existence, never identity, membership, ownership, roles or push permission. Hidden/private 404, login HTML,
-authentication failures, rate limits, timeouts and ambiguous metadata cannot pass verification.
+For an offline save (#19417), send `save_mode: "reference"` to `POST /preview`, `POST /api/v1/assistant/repositories`
+or `PUT /api/v1/assistant/repositories/{id}` with a bare HTTPS or Git SSH repository root. Leave `provider` unset or
+send `"reference"`. The server parses the address locally and rejects credentials, query strings and fragments.
+HTTPS and SSH forms with the same host and path share one canonical HTTPS root. The root drops default ports and a
+trailing `.git`, preserves path case on custom hosts and retains only a nondefault port supplied on an HTTPS address.
+An optional `clone_url` must resolve to the same root. The catalog can retain the original transport, including a
+custom SSH port, for an explicitly selected to-do binding, workspace or mirror. Preview returns the canonical URL in `identity` and the proposed
+`name` (derived from the last path component when omitted) so the owner can confirm before saving. Preview leaves the
+catalog and its revision untouched.
+
+An optional `agent_check_url` links to the Agent's own check. It accepts credential-free HTTP(S) and is echoed by
+preview when present. Descriptive edits preserve the link when omitted, and a changed canonical address clears it.
+This evidence stays separate from the provider's verification status and timestamp.
+
+Catalog HTTP responses derive `verification_status` from `verified_at`. Offline rows are `"unverified"` and omit
+`verified_at`. Checked rows with a saved timestamp are `"verified"`. The list advertises
+`supports_repository_references: true`. Append `?include_references=true` to the list or detail GET to read unverified
+rows. Older clients receive the verified rows with the same catalog revision. Updates target a single ID, so editing
+the older view preserves hidden rows.
+
+Omit `save_mode` to use the provider-checked path. Creation and remote identity changes require positive, matching
+provider metadata, including for empty repositories. To check an offline row, send a provider-checked `PUT /{id}` with
+its address, the provider selection used for a checked save, and the details to keep. A successful check keeps the ID
+and records `verified_at`. A failed check leaves the row and revision intact. Descriptive edits of verified rows retain
+their timestamp. Checks establish existence only. Hidden/private 404, login HTML, authentication failures, rate limits,
+timeouts and ambiguous metadata cannot pass verification.
 
 Checks retain a self-hosted instance's HTTP(S) scheme and web port, reject redirects, use no repository
 cookies/credentials, cap body/headers/time, validate all DNS answers and dial pinned numeric destinations with
@@ -79,6 +102,16 @@ The exact HTTP(S) instance (including nondefault port) and private CIDR must bot
 CIDRs cannot opt in private networks. Configure only infrastructure the operator trusts; this is not a connector
 or sign-in system. Public-only installations need no configuration.
 
+Built-in GitLab also reads a task's merge request when its delivery is checked (#11584,
+`server/internal/assistant/code_host_gitlab.go`): on gitlab.com, and on the self-hosted instances this manager's
+`manager.json` names. `token_file` (0600, read at each call, never logged or shown to a model) holds a token with
+`read_api`; without one only public projects answer. A private instance also needs its `repository_trusted_targets`
+entry above.
+
+```json
+{"gitlab":{"instances":[{"instance_url":"https://gitlab.example.com","token_file":"~/.persona/gitlab.token"}]}}
+```
+
 The remote image route (`docs/protocol/protocol.md` "Remote images (#9473)") asks a DNS-over-HTTPS service for a picture
 host's real addresses when this machine's resolver answers only a fake-IP proxy's (#9550). `remote_images.doh` in this
 manager's `manager.json` names that service's JSON API; without it `https://dns.alidns.com/resolve` is asked, and `""`
@@ -88,21 +121,20 @@ asks none (those pictures are then refused). The service learns the host names o
 {"remote_images":{"doh":"https://dns.alidns.com/resolve"}}
 ```
 
-Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return only this manager's saved
-metadata. Search covers name, aliases, namespace path and purpose (200-character query, at most 50 records/page).
+Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return this manager's saved
+metadata, including `verification_status` and any `agent_check_url`. Search covers name, aliases, namespace path and purpose
+(200-character query, at most 50 records/page).
 Cursors are bounded and tied to query/document revision; edits invalidate old cursors. Neither tool accepts a
 manager selector or fetches source. Their descriptions and the existing `task_plan` description guide identity
 resolution: explicit user URLs/paths win, references grant no authorization, and machine/cwd must never be inferred.
 There is no forced lookup preflight, injected list, new prompt or launcher-dependent behavior.
 
-Assistant-only MCP `repository_add(url, provider?, name?, aliases?, purpose?)` (an address on a provider extension's
-host needs no provider) adds a reference through the same
-`saveRepository` service, including normalization, anonymous existence checks, uniqueness, limits and CAS. The
-permission card shows the canonical repository URL and proposed details; only the user's own approval saves it.
-It neither clones nor grants access. The saved ID and verification time are returned and immediately visible to
-Settings and the existing retrieval tools. On a lost/uncertain response, list/get before retrying; duplicates are
-refused. Remove the binding in Settings to reverse the addition. No manager, machine, credential or verification
-selector is accepted from the model.
+Assistant-only MCP `repository_add` uses the same catalog service. It accepts a URL, an optional provider, name, aliases
+and purpose, and the optional `save_mode: "reference"` and `agent_check_url`. It checks for duplicates before it
+opens the permission card. The card shows the canonical URL, proposed name and any Agent check link. Only the owner's
+approval saves the binding. Decline, expiry or a concurrent duplicate leaves the catalog and revision alone.
+The result includes the saved `repo_id`, `verification_status` and any `agent_check_url`. On an uncertain response,
+list or get the saved entries before retrying. Remove the binding in Settings to reverse the addition.
 
 ## Steps
 
@@ -113,12 +145,25 @@ selector is accepted from the model.
 
 ## Roster
 
-The roster is the bus's identity table `bus_identities` (`docs/protocol/protocol.md`, "Bus"): every row with role `manager` is a manager. Migration 0419 adds where its last handshake said it runs (`host`, `os`, `arch`, `deploy`, `version`) and `last_seen` (recorded on handshake and on disconnect), so the app can show an offline manager's place and "Last synced…".
+The roster is the bus's identity table `bus_identities` (`docs/protocol/protocol.md`, "Bus"): every row with role `manager` is a manager. Migration 0419 adds where its last handshake said it runs (`host`, `os`, `arch`, `deploy`, `version`) and `last_seen` (recorded on handshake and on disconnect), and a later migration adds `machine_uid` (the host's `~/.persona/machine-uid` when present, additive/omitempty), so clients can correlate hosted managers with their host computer even when display names differ and still show an offline manager's place and "Last synced…". While connected, the hub also keeps ephemeral `pending_restart` in memory (`manager.hello` and live `manager.status` events), cleared on disconnect.
 
+- `extension_info_access_scoped` is true in `GET /api/v1/managers` for a connected Assistant when the hub enforces the scoped authorization contract and that Assistant advertises `extension_info_access_scoped` in `manager.hello`. Clients can offer information-access settings for a non-default Assistant once its roster entry reports this capability and its explicitly targeted trust list loads. An absent field keeps the legacy entry rules. The capability is independent of the `integrations_v2` Labs setting.
 - The hub gives the assistant it starts a new token on every start, but **the name stays**: a name the user gave it is kept.
 - Manager ids: `m-` plus 6 hex digits for one made in the app; `assistant` for the hub's own.
 - **The hub's own can be kept out of the switcher while it is not used (#9055)**: `PATCH /api/v1/managers/assistant {"hide": true}` stores the choice in the hub's settings (`managers.builtin_hide`). The roster then says `hide` and, while it is not the default, owns no machine and has nothing in its inbox that needs the user (`inbox_needs_you`), `hidden`. A machine that falls back to it (its manager revoked) or making it the default shows it again, the choice kept. It is refused (`409 builtin_in_use`) while it is in use; showing it again always works. It stays the carrier, and nothing else changes.
 - Names: 1–40 characters, no control characters (C0 or C1) and no bidirectional formatting characters.
+
+### Restart an online manager
+
+`POST /api/v1/managers/{id}/restart` requires the owner's full credential and takes no body. A `200` response
+`{"ok":true,"manager":"<id>","mode":"<deploy>"}` confirms that the restart was requested. The roster shows when
+the assistant reconnects. An unknown ID returns `404 no_manager`, and an offline manager returns `503 assistant_offline`.
+
+The Hub stops and starts its child and refuses with `409 manager_quiesced` during a backup or update pause. An
+independent manager advertises `manager_restart_v1` and takes `manager.restart` over the Manager Bus. It shuts down
+cleanly when running in an installed systemd, launchd or Docker service. A custom supervisor can set
+`PERSONA_SUPERVISED=1` when it restarts the process after a clean exit. `409 not_supervised` and
+`409 restart_unsupported` tell the owner to restart the assistant manually.
 
 ## Install codes
 
@@ -255,6 +300,7 @@ The answers of `POST /api/v1/managers` and `POST /api/v1/managers/{id}/code` car
 
 - `personad manager join <hub> <code> [--dir D] [--database-url U] [--fingerprint F] [--install]`: first checks that there will be a database (no Docker and no `--database-url`: it stops without using the code, exit 2), then trades the code and writes `manager.json`. A directory that is already another manager's is not overwritten: the new manager goes to its own default directory.
 - `personad manager run [--dir D] [--join <hub> <code>]`: runs it. `--dir` can be left out when this computer has only one manager. `--join`: trades the code first when the directory has no `manager.json` yet (a container runs the same command on every start, and from the second start on the join is skipped). Configuration mistakes (no `manager.json`, no database to use) exit 2, which the systemd service doesn't restart (`RestartPreventExitStatus=2`). A container's `--restart unless-stopped` restarts on exit 2 too, so when the join itself can't work (the code was used or expired, a plaintext join was refused, no database it can have) `run --join --dir D` prints one line and waits, polling `D`'s `manager.json` as it does after a revoke (without `--dir` it exits 2: there is no directory to wait on, and it never takes up another manager's). Get a new code in the app, then run the new install command (the docker script makes again a manager container that never joined, see "Containers"), or write `manager.json` into the directory with `personad manager join <hub> <new code> --dir <its directory>`.
+  - **Following a co-located node Redeploy (supervised service mode, #14963)**: when `personad manager run` runs under a service supervisor (`PERSONA_ASSISTANT_DEPLOY=service`, as set by `personad manager install`'s systemd unit and launchd plist, and never for one-shot CLI runs, Docker containers, hub child processes or development trial workers), it records its startup executable identity (`dev`/`ino` on Unix, size/mtime fallback) and checks the path on disk every minute. If the executable was atomically replaced by a different, valid binary (regular executable file whose `version -v` answers within 30 seconds), it never interrupts active assistant turns or supervision work: when idle it stops and exits cleanly so systemd/launchd starts the new binary automatically; while busy it immediately reports `pending_restart: true` to the hub (`manager.status` and `manager.hello` across reconnects) and exits cleanly as soon as it becomes idle (cancelling `pending_restart` if the file on disk is reverted or removed before idle). A restart-loop guard (`.binary-restart.json` in the manager's directory plus re-verification after stopping) prevents repeated restarts onto a broken binary or a binary already attempted within 5 minutes.
 - `personad manager install [--dir D]`: first sets up its database (its own container, see "Database"; a database it was given is just used), then on Linux writes the systemd user unit `persona-manager-<id>.service` (`Restart=always`, `RestartPreventExitStatus=2`, with a reminder about linger); on a Mac the launchd agent `com.persona.manager.<id>` (its log is `manager.log` in its directory). The binary it runs is the hub machine's `~/.persona/bin/personad` when there is one (so it upgrades with the hub), else the current one. On other systems, or without a systemd user instance, it says how to keep it running yourself.
 - `personad manager uninstall [--dir D] [--purge]`: stops and removes the service and says what happens to the data. Its database container is stopped and **its volume, with all the data, stays**; `install` again picks it up. **`--purge` removes the container and the volume**, so the data is gone and the next install starts with an empty database. A database given with `--database-url` is never touched. The directory stays either way (deleting the manager in the app is what makes the hub stop accepting its token).
 - `personad manager status [--dir D]`: this computer's managers, with directory, hub, database (and whether its container runs; Docker not running or missing is said as such) and service state.
@@ -276,8 +322,8 @@ To remove it: `docker rm -f persona-mgr-<id> persona-mgr-<id>-pg && docker netwo
 
 The built-in manager runs on the hub's machine: its extensions call the hub there (`hub.json`'s `listen`), with a token of the scopes they were granted or, the old way (`hub_api`, the extensions in `manager.json`), the hub's own token (`docs/extensions/extensions.md`, "Permissions"). Another manager has neither: it may run on another computer and reach the hub only at its `manager.json`'s `hub`, across the internet with a pinned key the extensions don't know, and it never has the hub's token. So its extensions reach the hub through it: it is **relayed** (`extmgr` `relayed()`). Every manager but the built-in one is relayed; the built-in one becomes relayed with that one switch once it is a service of its own (step 3), and until then its extensions get exactly what they always did.
 
-- **The token** is made by the manager each time it starts the extension's program, kept in its memory only (nothing written to its directory or any `hub.json`; its database records the token's SHA-256 and what it was for, never the token, and nothing recorded is read back as a credential: `extension_tokens`, `docs/extensions/extensions.md` "Permissions"), and dropped when the extension stops for good, is switched off, upgraded, reconfigured or uninstalled. It opens what the extension was granted and no more: the scopes its manifest asks for and the user agreed to (`permissions.hub`). Only an extension that asks for no scope but for the hub's full token the old way (`hub_api`, and the extensions written in `manager.json`) gets a token of **every scope** instead of the hub's own: every route an extension may be granted (`extwire.RouteScopes`, any `extensions.call:<id>` too) except the named-only `agents.permission_mode`, `assistant.start_defaults` and `market.refresh_own`, which an extension gets only when its manifest names them and the owner approves them; none of those open to full credentials only (pairing, tokens, managers, the admin pages, `/api/v1/ws`…; `TestAllScopesOpenNoFullOnlyRoute` goes through every route the hub lists). The manager never hands out its bus token, and a token in a `hub.json` that happens to be in its directory is not read for this.
-- **The address** is the manager's relay to the hub (`internal/extension/hubrelay`): it listens on the loopback, on a port the system picks, once an extension needs it, and passes each request (WebSockets too) on to its `manager.json`'s `hub` with its own client, the one that pins the hub's key. It passes on only the hub's API (`/api/…`, no `.` or `..` segment) with a live token of one of its own extensions (the header, else `?token=`, as the hub reads them), as the extension sent it: no cookie, no `X-Forwarded-*`, nothing of the extension's making but the request. Anything else gets 401 or 404 from it and never reaches the hub. While the manager is off the hub's bus (a hub restart, a network blip) it answers `503 manager_offline` with `Retry-After` itself and sends nothing on: the hub could not ask it whose a token is. A hub can also lose the manager before the manager notices (it crashed and came back, the connection is half open: the manager's keepalive finds out within a minute or so). So when the hub's auth layer refuses a token the relay knows (`401`, or `503 manager_offline`), the relay holds its extensions' requests the same way until the manager's next bus connection, or for a minute at most (a refusal that was not about the connection); a refusal of a token that went meanwhile (its extension stopped), or of a request sent on an earlier connection than the manager's now (it came back after a reconnect), holds nothing. The hub's auth layer says it is its own refusal with `X-Persona-Auth-Refused` (`token` on the 401, `manager_offline` on the 503) and takes that header off every other response, a manager's or an extension's passed on included, as the response's head actually leaves (outside gzip, which may hold it back): a `401` that comes from further on (a route whose own upstream refused its token) holds nothing. The extensions get it as `PERSONA_HUB_URL` and in `initialize`'s `hub.url`; the sandbox's egress proxy points `hub.persona.internal` at it.
+- **The token** is made by the manager each time it starts the extension's program, kept in its memory only (nothing written to its directory or any `hub.json`; its database records the token's SHA-256 and what it was for, never the token, and nothing recorded is read back as a credential: `extension_tokens`, `docs/extensions/extensions.md` "Permissions"), and dropped when the extension stops for good, is switched off, upgraded, reconfigured or uninstalled. It opens what the extension was granted and no more: the scopes its manifest asks for and the user agreed to (`permissions.hub`). Only an extension that asks for no scope but for the hub's full token the old way (`hub_api`, and the extensions written in `manager.json`) gets a token of **every scope** instead of the hub's own: every route an extension may be granted (`extwire.RouteScopes`, any `extensions.call:<id>` too) except the named-only `agents.permission_mode`, `assistant.start_defaults`, `decisions.raise`, `dispatch.guard`, `push.grading` and `market.refresh_own`, which an extension gets only when its manifest names them and the owner approves them; none of those open to full credentials only (pairing, tokens, managers, the admin pages, `/api/v1/ws`…; `TestAllScopesOpenNoFullOnlyRoute` goes through every route the hub lists). The manager never hands out its bus token, and a token in a `hub.json` that happens to be in its directory is not read for this.
+- **The address** is the manager's relay to the hub (`internal/extension/hubrelay`): it listens on the loopback, on a port the system picks, once an extension needs it, and passes each request (WebSockets too) on to its `manager.json`'s `hub` with its own client, the one that pins the hub's key. It passes on only the hub's API (`/api/…`, no `.` or `..` segment) with a live token of one of its own extensions (the header, else `?token=`, as the hub reads them), as the extension sent it: no cookie, no `X-Forwarded-*`, nothing of the extension's making but the request. Anything else gets 401 or 404 from it and never reaches the hub. While the manager is off the hub's bus (a hub restart, a network blip) it answers `503 manager_offline` with `Retry-After` itself and sends nothing on: the hub could not ask it whose a token is. A hub can also lose the manager before the manager notices (it crashed and came back, the connection is half open: the manager's keepalive finds out within a minute or so). So when the hub's auth layer refuses a token the relay knows (`401`, or `503 manager_offline`), the relay holds its extensions' requests the same way until the manager's next bus connection, or for a minute at most (a refusal that was not about the connection); a refusal of a token that went meanwhile (its extension stopped), or of a request sent on an earlier connection than the manager's now (it came back after a reconnect), holds nothing. When the hub's 401 says that the manager is still in its roster but off the bus (`X-Persona-Auth-Refused: manager_offline`), the relay replaces it with `503 manager_offline` and `Retry-After`, even after a reconnect, because the extension takes a 401 to mean the token is gone. A plain `token` 401, including the answer after the manager is revoked, still passes through as terminal; on the connection that started the hold it also holds later requests until the next connection. The hub's auth layer says it is its own refusal with `X-Persona-Auth-Refused` (`token` on an unknown or revoked token's 401, `manager_offline` on the 503 and on a retryable away-manager 401) and takes that header off every other response, a manager's or an extension's passed on included, as the response's head actually leaves (outside gzip, which may hold it back): a `401` that comes from further on (a route whose own upstream refused its token) holds nothing. The extensions get it as `PERSONA_HUB_URL` and in `initialize`'s `hub.url`; the sandbox's egress proxy points `hub.persona.internal` at it.
 - **The proof**: on each request the relay adds `X-Persona-Manager-Proof` (`extwire` `SignProof`): an HMAC-SHA256 over the method, the path with its query, the hash of the extension's token, a time and a random nonce, with the manager's id. Its key is made from the manager's bus token (`extwire.ProofKey`: an HMAC of a fixed label keyed by the token); the token itself is never sent. The hub makes the same key from the token as the manager connects and keeps it with that connection, in memory only: it is not the hash of the token the hub's database keeps, so reading the database or a backup forges no proof. An extension never sees it and cannot make one. The proof is set as each request goes out, so a bodiless `GET` or `HEAD` the hub refuses as sent before (`proof_replayed`: the transport may send a request again, nonce and all, on a connection that dropped) is sent once more with a new one.
 - **Who it is**: the extensions of a manager other than the built-in one get `PERSONA_MANAGER=<id>` and `initialize`'s `hub.manager`; the built-in manager's get neither, as before.
 - **The hub** asks each manager whose a token is, as for any extension's (`extensions.authorize`); the one that knows it is the manager the extension acts as, and only as it ("Ownership" above: `impliedManager`, `extensionReach`). From this machine or the LAN that is all, as before. From the internet (over TLS only, like any credential: `tls_required`) it takes an extension's token only with its manager's proof: one that names that manager, is signed with the key of that manager's **live** bus connection (no lookup), for this request (method, path and query) and this token, within 60 seconds of the hub's clock either way, with a nonce it has not seen. Without a proof the manager signed it is `403 extension_token_local_only`, counted against the source like a bad token: so a token that leaked is no use on its own from the internet, and the built-in manager's extensions, which send no proof, are refused there as ever. Extensions' tokens that fail from the internet (unknown, or without a good proof) count in a bucket of their own, which gates only extensions' tokens: a relayed manager's extensions call from its address, so calls the hub can't place must never lock out the manager's own bus dial, the apps or any other credential from there (an address locked out by other credentials is still locked out for extensions' tokens too). There is nothing to guess in one: it is 32 random bytes, new each start. A proof that names a manager of the roster with no live bus connection here (the hub restarted, and the manager has not noticed) gets `503 manager_offline` with `Retry-After`, not counted and before any manager is asked: without that connection nobody can tell whose the token is, nor check the proof, and a 503 says nothing of the token. That is only within two minutes of the hub's start, or of that manager's bus connection ending here (kept in memory): about the time a manager takes to notice and come back. Outside that window such a proof is counted as any other, or the answer would tell anyone, for free and again and again, which managers are in the roster and off the bus. Whether such a manager is in the roster is kept for 5 seconds (a database lookup at most every 5 seconds per manager named, however many requests), and dropped when the manager is revoked. A manager that does not answer whose a token is (it timed out, or is not ready yet) gives no verdict: the hub answers `503 manager_unreachable` with `Retry-After`, not counted and without `X-Persona-Auth-Refused` (the token is not known to be nobody's); only when every manager asked answered "not mine" is it a `401` that says so. From the internet that 503 is only for a request its manager's proof vouches for (signed with that manager's live key, fresh); anything else is counted as before. A proof naming no manager of the roster, a malformed one, or one failing against a connected manager's key is counted as above. A proof the manager did sign but that is refused is not counted, since the source is the manager's: out of the window is `403 clock_skew` (the manager's computer and the hub need their clocks within a minute of each other; the relay says so in its log when the hub's `Date` is 30 seconds off), sent twice is `403 proof_replayed`, and while that manager has 65536 nonces kept (each until its proof is stale) its proofs get `429 proof_busy` with `Retry-After`, no other manager's. The hub drops the proof before anything else sees the request. The nonces are in memory only: after a hub restart, a proof captured in the minute before it could be taken once more (capturing one means breaking the TLS it came over).
@@ -285,6 +331,20 @@ The built-in manager runs on the hub's machine: its extensions call the hub ther
 - **Never logged**: neither the relay nor the hub logs a token, a proof or its key (the relay says only the method of a request that failed, the hub never logs headers and only fixed paths for refusals), and the token is not in the program's start environment the manager keeps, only in the one it hands the program each start. The tests look for them in every log line.
 
 Not yet covered: the built-in voice extension (off until it is turned on) also calls routes open to full credentials only (`/api/v1/ws`, `/api/v1/channels`, `/api/v1/agents/triage`). Turned on in another manager, those calls are refused.
+
+### Extension information access
+
+`GET /api/v1/assistant/extension-trust` and `PUT /api/v1/assistant/extension-trust/{id}` require a full-access client.
+The request's Assistant owns the trust and category grants. Use `X-Persona-Manager` to name the Assistant, including
+the default Assistant when addressing a known owner.
+
+For reads served by the hub, `extensions.authorize` adds an optional `owner` boolean. The Assistant that recognizes
+the token reads the current trust row from its own database. A current Assistant grants the extra reads through
+`owner: true` and the existing route scope on a live connection. A missing trust row or a failed lookup produces
+`owner: false`. An older Assistant that omits the verdict can establish owner trust through `Profile.ExtensionOwners`
+in its latest snapshot on the same connection. A missing profile, a disconnected or replaced connection, or an
+advertised capability with a missing verdict leaves the extension with ordinary third-party access. Current
+Assistants still send `Profile.ExtensionOwners` for older hubs.
 
 ### After it is revoked
 
@@ -319,7 +379,7 @@ The built-in manager (the assistant the hub starts) has its own directory, `~/.p
 
 ### Its own secret.key
 
-On an upgraded install the manager's `secret.key` began as the same bytes as the hub's, so each part could open the other's secrets. Once its data is in its own database ([server.md](../server/server.md) ("The default manager's own database")), the built-in manager rotates to a key of its own, once, at its start, before anything of it reads a secret (`server/internal/assistant/keyrotate.go`):
+On an upgraded install the manager's `secret.key` began as the same bytes as the hub's, so each part could open the other's secrets. Once its data is in its own database ([server.md](../server/server.md) ("The default manager's own database")), the built-in manager rotates to a key of its own, once, at its start, before anything of it reads a secret (`server/internal/assistant/models/keyrotate.go`):
 
 1. Under an advisory lock in its database (two starts at once: one rotates, the other finds it done), it keeps the key it has in `secret.key.prev` and writes a fresh one to `secret.key.next-<its fingerprint>` (each attempt its own file, so one never overwrites another's).
 2. One transaction seals every one of its secrets in its database again with the new key, and records the new key's fingerprint (`sealing_key`; an HMAC that does not tell the key): mail passwords and OAuth tokens, connectors' and extensions' secrets, extension markets' tokens, the model providers' keys, headers and environment, the Lark bot's app secret and the Outlook client ID (`db.sealedTables` and `db.sealedSettings`; guard tests fail for a sealed column or a place that seals which is not listed). A value that opens with no key it has is left as it was, and the log says where. The transaction first checks that the record is still what the rotation read, so a process whose lock was lost cannot seal over another's work.
@@ -338,9 +398,74 @@ On an upgraded install the manager's `secret.key` began as the same bytes as the
 
 ## Automatic updates for an independent manager
 
-An independent manager's executable is separate from the Hub and the node. Updating either
-of those does not update that manager. Older `manager run` processes have no update command
-or RPC. Their first update is driven externally by the existing release publisher, executing
+An independent assistant runs its own manager executable and deploys the node programs
+on the computers it owns. Each installation confirms its own update.
+
+Independent managers on Linux and macOS can follow a confirmed release or direct Hub deploy
+when automatic node updates are enabled. A co-located manager with its own executable can also
+follow the confirmed build when Redeploy installs that build on its host's node. The manager
+verifies its package and waits for idle before the supervised trial. Existing managers from
+before package negotiation use their installed service's replacement watcher or release bootstrap.
+
+On a shared Hub state root the service watcher uses the inode of the running executable and
+checks which build the Hub serves. It waits through a Hub self-update trial. Built-in child
+managers start with the Hub, while independent services wait for their own active work to finish.
+
+### Following a Web development commit
+
+When a Linux or macOS Hub with a built-in child assistant confirms a Web development
+update, it sends capable independent managers the confirmed commit, version and build.
+A pending candidate and a failed Hub update never become manager update targets.
+
+The manager authenticates to the Hub, requests a package for its own platform and
+verifies the archive and executable hashes. If the manifest lacks that platform,
+the manager can use Git and Go on its host to build the same detached commit from the
+canonical Persona repository. The program must match the target's version, commit and
+build. Missing tools or failed verification leave the running manager in place.
+
+The manager waits until it is idle to replace its program and keeps its previous
+executable through startup. If the new manager fails to start, recovery restores the
+previous program. The manager also obtains packages for the computers it owns and reports
+each deployment separately. See [Node packages](../operations/node-update.md#node-packages).
+
+A remote assistant with its own storage can keep running during the Hub's backup. Another
+manager installed under the Hub's runtime, or extra databases or data roots in that backup,
+requires a pair of local quiesce and resume hooks. See [Web development updates](../operations/hub-update.md#web-development-updates).
+
+### Standalone Manager controlled updates
+
+This section is for operators and release contributors. A standalone Manager checks its local install journal
+and its existing database generation before binding, configuring, or writing to the database. An incompatible
+generation leaves a local `controlled-upgrade/compatibility.json` diagnostic next to the installation's private
+configuration. An active recovery fence points to `controlled-upgrade/attempt.json` or the legacy recovery checklist
+when it is the only surviving record.
+
+The release's `manager_from_generation` declaration opts matching standalone databases into a stopped cutover.
+Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
+Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
+confirms its own update before independent Managers follow the package. While the Manager is still serving,
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
+check or a failure after stopping writers and before commit keeps the package eligible and defers another
+attempt for the same executable's SHA-256 for 20 seconds.
+The external Manager's supervisor waits for its previous worker to exit and records that its database writers
+stopped. The formal Darwin guardian also checks the prerequisites before it
+unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
+An older launcher that cannot acknowledge a stop needs an ordinary update first.
+
+The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
+receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
+after `may_commit`, startup or readiness failure keeps the previous program fenced out and preserves the database
+archive, configuration, keys, and matching predecessor executable in the local recovery material. Stop the Manager and its
+supervisors, then follow the private manifest's `park_command` and `restore_command` on the original PostgreSQL
+cluster. Restore the listed files and programs to their targets, including the package selection state, before
+retiring the live journal and service markers.
+The [standalone split-table drill](../../server/internal/managerupdate/controlled_reference_test.go) runs those
+commands and starts the previous reference Manager process on the restored database.
+
+### Release bootstrap for older managers
+
+Older `manager run` processes have no update command or RPC. Their first update is
+driven externally by the existing release publisher, executing
 the **new, same-source release artifact** as `personad manager update`. It does not ask the
 old process to execute a new command, reinstall or join again.
 
@@ -497,7 +622,7 @@ By default the hub starts the built-in manager as its child (`personad assistant
 - **Its service.** `persona-manager install --builtin [--join <hub address>]` (`personad manager install --builtin`) installs it on Linux as the systemd user unit `persona-manager-assistant.service`, and on a Mac as the launchd agent `com.persona.manager.assistant` (log: `managers/assistant/manager.log` in the data directory). The unit runs `<data dir>/bin/persona-manager assistant` when that is beside `<data dir>/bin/personad` and its build (`version -v`), else `<data dir>/bin/personad assistant` (the binary updates replace; without one there, the running program); a new agent on a Mac by the same rules, but on a Mac installed with `personad` it stays on `personad`: its own agent ran it, or, before it has one, the hub's agent runs it (Full Disk Access lists `personad` for the node of the hub's computer, and moving would need another program added there); `install --builtin` says so when `persona-manager` is beside it, and says which program Full Disk Access needs when it moves an agent ([server.md](../server/server.md) ("Programs")). Each runs it with `PERSONA_ASSISTANT_DEPLOY=service` and `PERSONA_HOME` set to the data directory. The unit restarts it on any exit but 2 (`RestartPreventExitStatus=2`: not bound, another one running). With `--join` and a code in `PERSONA_MANAGER_CODE` (which it takes out of its environment once read, so `systemctl` and `launchctl` don't get it), it keeps a binding whose token the hub still takes: it checks with a bare dial, which takes nothing over, and leaves the code to run out. Otherwise it trades the code first. Without a working binding and a code it installs nothing (exit 2). No systemd user instance, or another system, stops it before the code is spent; `install --builtin --check` checks just that, changing nothing. The unit is started when it does not run, restarted when it changed or the binding is new, and left alone otherwise. A unit or agent that ran another program is moved to this one, and it says so (`it runs … now, not …`); one under the former name keeps `personad`, and `PERSONA_SPLIT_PROGRAMS=0` in its environment keeps `personad` too, written into the unit or agent until `install --builtin` runs again without it ([server.md](../server/server.md) ("Programs")). On a Mac, `bootstrap` right after `bootout` is tried up to 5 times, a second apart. `persona-manager join --builtin <hub address> [<code>] --install` (the code given, or in `PERSONA_MANAGER_CODE`) always trades the code, then installs it the same way. `persona-manager uninstall --builtin` stops and removes the service; the binding and the data stay. `persona-manager status` lists it too (`status --builtin`: only it).
 - **A new binary.** Updates (the hub's self-update swaps `personad` and its programs together) and `install.sh` replace the file the service runs from, and nothing else restarts the service. So the service looks at that file every minute. When another file is there, or this one was written over:
   - **Check:** the new file must be an executable regular file whose `version -v` answers within 30 seconds (one that hangs is killed with what it started). One that doesn't is not used: the service goes on with the code it runs, says so in its log, and doesn't check that file again until another one is there.
-  - **Idle:** with a file that runs, it waits until nothing is going on. That means no request being answered (an app's call or an extension's through the hub; an agent's tool call or a write the gate forwarded from a computer), no hub event left to handle, and no request or stream of the extensions' open (a voice call, or a live view such as an extension's log page left open, which holds it up to the 30 minutes below). None of its own conversations may be on a turn (or their machine not answering), no agent's finished turn being looked at, and no scheduled task's message or channel's answer going out. A task agent's start also keeps it busy, counted before its goroutine is launched until linking, failure bookkeeping or entering a retained-tab remedy finishes; normal starts and both retry paths are covered (#3251). A computer's card or question waits on a person and is taken up again after a restart, so it doesn't count. Its outbox doesn't hold it back: what it keeps waits in its database. It logs what it waits for. A check of all this that doesn't answer within 10 seconds counts as busy, and its late answer is dropped. After 30 minutes it goes ahead anyway, saying so.
+  - **Idle:** with a file that runs, it waits until nothing is going on. That means no request being answered (an app's call or an extension's through the hub; an agent's tool call or a write the gate forwarded from a computer), no hub event left to handle, and no request or stream of the extensions' open (a voice call, or a live view such as an extension's log page left open). None of its own conversations may be on a turn (or their machine not answering), no agent's finished turn being looked at, and no scheduled task's message or channel's answer going out. A task agent's start also keeps it busy, counted before its goroutine is launched until linking, failure bookkeeping or entering a retained-tab remedy finishes; normal starts and both retry paths are covered (#3251). A computer's card or question waits on a person and is taken up again after a restart, so it doesn't count. Its outbox doesn't hold it back: what it keeps waits in its database. It logs what it waits for. A check of all this that doesn't answer within 10 seconds counts as busy, and its late answer is dropped.
   - **Restart:** then it stops and starts again in place on the new file, after one more check (as after a refused token, with the same exec).
   - **Failure:** when the check or the exec fails then, it runs again on its old code, and that file isn't tried again. The file that was there when it started isn't started on, not even when that very file is renamed back while it waits. A rollback that copies the old binary back in is a new file, so the service starts again once more, onto the old version. After a refused token it starts again only on a file that passes the same check.
 - **Binding by hand.**
@@ -531,6 +656,8 @@ Nothing one manager reports replaces another's (`server/internal/hub/manager_sta
 | Pending cards (`fleet.interaction(s)`) | By manager (each card names the manager that reported it) | Answering a card goes to its manager (`interactionOwner`). Removing a manager withdraws its cards: the apps get `interaction_resolved` for each. The push of a card from a manager other than the built-in assistant replaces only that manager's push of the card: its `apns-collapse-id` is `card:` and a hash of the manager and the card id. The built-in assistant's card keeps the card id, unless the id is longer than APNs' 64 bytes, when it gets the same `card:` form. |
 | Inbox "Needs you" count (`inbox.needs_you {count}`) | By the manager's connection, in memory: gone when it disconnects, unknown until the new connection says it | The inbox is the manager's; the hub reads none of it. Each manager counts its open items under "Needs you" and tells the hub after each handshake and after every inbox change. The roster gives it as `inbox_needs_you` for the apps' badges (absent while not known), and a number that differs from the one before pushes `{"type":"managers"}` a second later, once for the numbers that change within it (a round's items triaged one by one move it a step each, and the apps reload more than the roster on that push). |
 | Machines (`devices.state`) | By manager, in the database (`hub_settings` `hub.machine_entries`, `hub/machine_entries.go`): each of its own entries (from `entries[].cfg`; a manager from before sends none, so the state's `config`, else the entry the hub handed it), the computer as its node last described itself (`info`), and when it was last seen (a machine connected as it is written, or as its manager goes away, is seen then). Secrets stay with the manager: the tailcat address is left out, a proxy's password cut | A hub that restarts without the warm hand-over (a crash, a stop longer than 2 minutes) shows every manager's machines offline as last reported (host name, OS, versions, `last_seen`) until their manager reports them, and a manager that stays away, its machines so. Only the machines the hub hands the manager count; any other id its report names is refused and logged once. Written within a second of a change to an entry or its `info`, when a manager goes away, at the hub's stop, and at least every 10 minutes while reports come. Moving a machine hands its entry to the new manager; removing a machine drops it; removing a manager hands its machines' entries to the carrier, which they go back to. Read at start without the machines and managers that are gone. A mesh record lists each computer as its own manager reaches it (`entries[].avail`, `rtt_ms`), unreachable while that manager is away. |
+
+The roster includes the main conversation and its routing machine as cold-start hints when both are known from an online manager's snapshot in the current hub process.
 
 When several managers report a to-do link for the same machine/session pair, the hub uses the session owner's link (`sessionOwner`: the machine's owner). If that owner has no link, it uses the built-in assistant's link, then the first link encountered from another manager; ties among those other managers have no guaranteed order. Each non-nil report rebuilds the merged links using current ownership. A nil report keeps the manager's previous links, while an empty report withdraws them. A single manager's behavior is unchanged.
 
@@ -657,11 +784,30 @@ list or old mtime never proves completion. An unloaded persisted main is covered
 only after the complete live sources have answered. Snapshot data includes no
 prompts, task commands, transcript content or credentials.
 
+Each configured host needs an audited fresh read for this (`SnapshotForUpdate`,
+`server/internal/node/update_inventory_hosts.go`); a host without one fails the
+inventory. herdr, the Herdr App and Orca have one. Orca's
+(`server/internal/node/hostorca_update.go`) reads `terminal.list` with its
+layouts, a full `worktree.ps` outside the listing's snapshot series and a new
+process scan, none from the listing's caches; either list cut short at Orca's limit,
+a failed `worktree.ps` or an unreadable process table fails it, and Orca not running
+is an empty source. It also stands for the built-in Orca bridge, whose sessions are
+Orca's chats: any chat open on this machine that has had a turn refuses the read
+(a chat's row is Orca's display state, with no background or child inventory; a
+chat with no turn yet runs nothing, and one listed closed is not open in Orca),
+and only while Orca's read
+stands for it is the bridge's connection, told by its hello instance, not counted
+as a runtime of its own.
+
 An explicitly remote Codex terminal can use the configured app-server's authority.
-The supported command form is `codex resume --remote <configured-local-endpoint> <thread-id>`:
+The supported command forms are `codex resume --remote <configured-local-endpoint> <thread-id>`
+and the one Persona's own Codex start writes, `codex --remote <configured-local-endpoint> [--no-alt-screen] resume <thread-id>`,
+word for word:
 the host must report that exact session, its foreground PID must match the owner's
 process inventory, and kernel argv must bind that PID to the same endpoint and
-thread. Argument boundaries come from `/proc/<pid>/cmdline` on Linux and
+thread. Orca reports no agent session, so for an Orca pane the session is the
+thread its foreground Codex's kernel argv resumes; two different threads in one
+pane, or an argv that cannot be read, leave it without one. Argument boundaries come from `/proc/<pid>/cmdline` on Linux and
 `KERN_PROCARGS2` on macOS, never the formatted `ps` command or a title. The endpoint
 must already be a configured, connected local app-server; collection neither starts
 one nor resumes the terminal. A matching historical thread ID alone is insufficient.
@@ -777,7 +923,7 @@ transport is a separate capability and is not required for local collection.
 
 ## Clients (step 4)
 
-What the hub gives the apps for several managers; each app's pages are in its own docs (web: `docs/web/web.md`, Android: `docs/android/android.md`, iOS and the Mac: `docs/apple/ios.md`). **Once a roster is known (read in this run, or kept from the last launch), web, Android and Apple show the current assistant's identity and switcher, including with one installed manager** (those still installing do not count as installed). The frozen Mac follows Apple's shared sidebar code. A legacy hub without a roster shows no switcher and keeps the client's earlier header and controls; on Apple, the sidebar's title is the persona's name. Product branding and the user's chosen Persona look stay unchanged. On all three clients the behavior gate is still multiple installed managers: with one installed manager or no roster, filtering, badges, extra requests, `X-Persona-Manager`, `?manager=` and `needs_you` reads remain off, and behavior with multiple installed managers is unchanged.
+What the hub gives the apps for several managers; each app's pages are in its own docs (web: `docs/web/web.md`, Android: `docs/android/android.md`, iOS and the Mac: `docs/apple/ios.md`). **Once a roster is known (read in this run, or kept from the last launch), web and Apple show the current assistant's identity as a static title for one installed manager and as a switcher for two or more; Android keeps its switcher, including with one** (those still installing do not count as installed). Settings keeps the roster reachable with one installed manager. The frozen Mac follows Apple's shared sidebar code. A legacy hub without a roster shows no switcher and keeps the client's earlier header and controls; on Apple, the sidebar's title is the persona's name. Product branding and the user's chosen Persona look stay unchanged. On all three clients the behavior gate is still multiple installed managers: with one installed manager or no roster, filtering, badges, extra requests, `X-Persona-Manager`, `?manager=` and `needs_you` reads remain off, and behavior with multiple installed managers is unchanged.
 
 ### The current assistant
 
@@ -785,9 +931,9 @@ An app shows one assistant at a time, the **current assistant**, picked in a swi
 
 - **Names**: what people read says assistant (助手, アシスタント): New assistant, Manage assistants…, Settings › Assistants, Default assistant; the settings row for the assistant's own profile is Assistant profile (助手资料). Code, the protocol, `manager.json` and these docs keep `manager`.
 - **The pick** is kept on the device, per hub, across launches. A device that never picked follows the hub's default, and a pick whose manager left the roster (deleted, or never installed) goes back to it. Requests name the pick with `X-Persona-Manager: <id>`; with the default current none is sent, so a hub with one manager gets the requests it always got. Until the roster is read after a launch, the kept pick already counts: the pages list its things only and the switcher shows the name the roster last gave it, rather than every assistant's and the hub's own name for a moment.
-- **One identity for the default assistant (#6401)**: the default manager is the Persona of the main conversation, so every client shows the chosen look's face in the switcher's head — not the first-letter monogram every other assistant keeps — with the same presence and needs-you corner marks. Changing the look changes that face. Its name is the manager name the hub keeps (`PATCH /api/v1/managers/{id}`), shown in the switcher's head, the main conversation's row (on Apple the row says Main Chat under the head instead and Persona's top bar names it, #9973), the profile and the composer; on web and Apple the profile edits it directly (a pencil on the name), and every client can rename it from Settings › Assistants. A hub without a roster keeps the look's own name and the earlier header, read-only.
+- **One identity for the default assistant (#6401)**: the default manager is the Persona of the main conversation, so every client shows the chosen look's face in the switcher's head — not the first-letter monogram every other assistant keeps — with the same presence and needs-you corner marks. Changing the look changes that face. Its name is the manager name the hub keeps (`PATCH /api/v1/managers/{id}`), shown in the switcher's head, the main conversation's row (on Apple the row says Main Chat under the head instead and Persona's top bar names it, #9973), the profile and the composer; every client's profile/Details page edits it directly (web and Apple use a pencil on the name, Android a **Rename** row), and every client can also rename it from Settings › Assistants. A hub without a roster keeps the look's own name and the earlier header, read-only.
 
-- **The switcher** shows the current assistant's avatar, name and status (Online · its computer, Offline · last synced …). It opens the roster: the installed managers, the default first and tagged Default, the current one checked, an offline one's whole row faded (avatar, name and line) but still selectable (its pages show what the app last read, as below); then the ones still installing (Installing · code expires in n minutes), where choosing one opens its install code and commands instead of switching; then **New assistant** and **Manage assistants…** (Settings › Assistants). With one installed manager, web, Android and Apple show the same switcher and a one-row roster without a Default tag; New assistant and Manage assistants… remain available. New assistant also remains in Settings › Assistants. With two or more installed managers, all three use the switcher above, including offline managers; pending installs alone do not enable it. On Apple, a hub without a roster keeps the persona's name as the sidebar's title; web and Android keep their earlier header and controls.
+- **The switcher** is shown by Android with one or more installed managers and by web and Apple with two or more. It shows the current assistant's avatar, name and status (Online · its computer, Offline · last synced …). It opens the roster: the installed managers, the default first and tagged Default, the current one checked, an offline one's whole row faded (avatar, name and line) but still selectable (its pages show what the app last read, as below); then the ones still installing (Installing · code expires in n minutes), where choosing one opens its install code and commands instead of switching; then **New assistant** and **Manage assistants…** (Settings › Assistants). With one installed manager, web and Apple show a static title instead of a switcher; the roster, New assistant and Manage assistants… remain reachable from Settings' Switch, and New assistant also remains in Settings › Assistants. Android's one installed manager keeps the switcher and a one-row roster without a Default tag, with New assistant and Manage assistants… in that list. With two or more installed managers, all three use the switcher above, including offline managers; pending installs alone do not enable it. On Apple, a hub without a roster keeps the persona's name as the sidebar's title; web and Android keep their earlier header and controls. With several hubs on one device (`docs/protocol/multi-hub.md`), Apple's switcher lists the hubs first, the current one checked, then the current hub's assistants under its name (hub › its assistants, #12594); picking a hub makes it the current hub and closes the list.
 - **A hidden built-in assistant** (`hidden` in the roster, #9055) is left out of the switcher's rows on every client. It still counts as installed, so scoping, badges and the Default tag are unchanged; a pick that becomes hidden goes back to the default. Settings' page of the built-in manager has a **Show in the switcher** switch (在切换器里显示, 切り替えに表示): off sends `hide: true`, which cannot be turned off while it is the default or has a computer; on sends `hide: false`.
 - **Avatars** are a disc with the first character of the name. The default manager's is the AI purple; any other takes one of five hues by the sum of its id's UTF-8 bytes modulo 5, in the order blue, green, orange, pink, indigo, each client using its own design system's color of that name. A mark at its foot gives its status (online green, offline neutral, installing orange), and on the sidebar's head a mark at its top says another assistant has something waiting. Where a client already shows the user's chosen Persona look, it keeps the look and changes only the name beside it.
 - **Counts** (one definition on every client): an assistant's count = its agents waiting for the user + its `inbox_needs_you` from the roster (`docs/protocol/protocol.md`; absent counts as 0). An agent waiting is a session of that assistant that is not a quiet task's, is not muted, and has at least one pending card or is in Needs you; each session counts once. A pending card on no session counts 1 each. The current assistant's row shows no count. The mark on the sidebar's avatar means another assistant's count is above 0. Clients count from the sessions and cards the hub already pushes with their `manager`, and again after every `managers` push. The Apple apps get no session pushes from a hub with bounded lists (`sessions_list`), so there they read the hub's sessions in Needs you for it.

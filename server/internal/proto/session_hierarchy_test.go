@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The hierarchy's members are keys of the row itself, each only when set, and come back as they went (#5120).
@@ -345,5 +348,212 @@ func TestSessionHiddenByDirectoryCopyOnWrite(t *testing.T) {
 	a.SetHiddenByDirectory(false)
 	if a.HiddenByDirectory() || a.FoldedUnder() != "parent" {
 		t.Fatal("visibility update dropped other metadata")
+	}
+}
+
+// Cross-machine hierarchy fields (folded_under_machine_id, parent_machine_id, a2a_task_id, subagent_origin)
+// live in sparse SessionHierarchy, round-trip cleanly on the wire, remain zero-alloc when unchanged, and omit
+// empty keys for ordinary same-machine rows.
+func TestSessionHierarchyCrossMachineWire(t *testing.T) {
+	var child Session
+	child.MachineID = "box"
+	child.SessionID = "sub-1"
+	child.IsSubagent = true
+	child.ParentSessionID = "lead-1"
+	child.SetSubagentProvenance("mac", "task-123", SubagentOriginA2A)
+	child.SetFoldWithMachine("mac", "lead-1", "", "", nil)
+
+	b, err := json.Marshal(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"folded_under":"lead-1"`,
+		`"folded_under_machine_id":"mac"`,
+		`"parent_machine_id":"mac"`,
+		`"a2a_task_id":"task-123"`,
+		`"subagent_origin":"a2a"`,
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s missing %s", b, want)
+		}
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&child)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, child) {
+		t.Fatalf("round trip: %+v vs %+v (err=%v)", back.Hierarchy, child.Hierarchy, err)
+	}
+
+	// Copy-on-write and zero-alloc on unchanged provenance / fold.
+	clone := child
+	kept := child.Hierarchy
+	if n := testing.AllocsPerRun(100, func() {
+		child.SetSubagentProvenance("mac", "task-123", SubagentOriginA2A)
+		child.SetFoldWithMachine("mac", "lead-1", "", "", nil)
+	}); n != 0 || child.Hierarchy != kept {
+		t.Fatalf("unchanged cross-machine setters allocated %v times", n)
+	}
+	clone.SetFoldWithMachine("", "", "", "", nil)
+	if clone.FoldedUnder() != "" || clone.FoldedUnderMachineID() != "" || child.FoldedUnderMachineID() != "mac" {
+		t.Fatalf("clearing clone mutated original or left dangling machine: clone=%+v child=%+v", clone.Hierarchy, child.Hierarchy)
+	}
+	clone.SetSubagentProvenance("", "", "")
+	if clone.Hierarchy != nil {
+		t.Fatalf("emptying all sparse fields left hierarchy: %+v", clone.Hierarchy)
+	}
+
+	// Interaction carries folded_under_machine_id only when set.
+	ixBytes, err := json.Marshal(Interaction{ID: "ix-1", MachineID: "box", SessionID: "sub-1", FoldedUnder: "lead-1", FoldedUnderMachineID: "mac"})
+	if err != nil || !strings.Contains(string(ixBytes), `"folded_under":"lead-1","folded_under_machine_id":"mac"`) {
+		t.Fatalf("interaction wire: %s (err=%v)", ixBytes, err)
+	}
+	if plainIx, _ := json.Marshal(Interaction{ID: "ix-2", FoldedUnder: "lead-1"}); strings.Contains(string(plainIx), "folded_under_machine_id") {
+		t.Fatalf("same-machine interaction wrote folded_under_machine_id: %s", plainIx)
+	}
+}
+
+func TestSessionExecutionMachineIDWire(t *testing.T) {
+	var switched Session
+	switched.MachineID = "origin-mac"
+	switched.SessionID = "chat-1"
+	switched.Assistant = true
+	switched.SetExecutionMachineID(wireids.MachineID("target-box"))
+
+	b, err := json.Marshal(switched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"machine_id":"origin-mac"`) || !strings.Contains(string(b), `"execution_machine_id":"target-box"`) {
+		t.Fatalf("switched session wire missing logical or execution machine: %s", b)
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&switched)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, switched) {
+		t.Fatalf("round trip: got=%+v want=%+v (err=%v)", back.Hierarchy, switched.Hierarchy, err)
+	}
+
+	// Copy-on-write and zero-alloc on unchanged execution machine.
+	clone := switched
+	kept := switched.Hierarchy
+	if n := testing.AllocsPerRun(100, func() {
+		switched.SetExecutionMachineID(wireids.MachineID("target-box"))
+	}); n != 0 || switched.Hierarchy != kept {
+		t.Fatalf("unchanged SetExecutionMachineID allocated %v times", n)
+	}
+	clone.SetExecutionMachineID("")
+	if clone.ExecutionMachineID() != "" || clone.Hierarchy != nil || switched.ExecutionMachineID() != wireids.MachineID("target-box") {
+		t.Fatalf("clearing clone mutated original or left dangling hierarchy: clone=%+v orig=%+v", clone.Hierarchy, switched.Hierarchy)
+	}
+	plainBytes, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "execution_machine_id") {
+		t.Fatalf("same-machine session must omit execution_machine_id: %s", plainBytes)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Session{}) > sessionSizeClass-mallocHeader {
+		t.Fatalf("Session exceeded size class: %d > %d", unsafe.Sizeof(Session{}), sessionSizeClass-mallocHeader)
+	}
+}
+
+func TestSessionBotmuxExternalTriggerWire(t *testing.T) {
+	var s Session
+	s.SessionID = "botmux-1"
+	if s.BotmuxExternalTrigger() || s.Hierarchy != nil {
+		t.Fatalf("zero session should have false flag and nil hierarchy")
+	}
+	s.SetBotmuxExternalTrigger(BotmuxTriggerOwnerUnset)
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"botmux_external_trigger":true`) ||
+		!strings.Contains(string(b), `"botmux_external_trigger_reason":"owner_unset"`) {
+		t.Fatalf("missing top-level botmux_external_trigger and its reason: %s", b)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !back.BotmuxExternalTrigger() ||
+		back.BotmuxExternalTriggerReason() != BotmuxTriggerOwnerUnset || !reflect.DeepEqual(back, s) {
+		t.Fatalf("round trip mismatch: %+v vs %+v (err=%v)", back.Hierarchy, s.Hierarchy, err)
+	}
+	upgrade := s
+	upgrade.SetBotmuxExternalTrigger(BotmuxTriggerUpgrade)
+	if !upgrade.BotmuxExternalTrigger() || upgrade.BotmuxExternalTriggerReason() != BotmuxTriggerUpgrade ||
+		s.BotmuxExternalTriggerReason() != BotmuxTriggerOwnerUnset {
+		t.Fatalf("changing the reason must copy on write: upgrade=%+v orig=%+v", upgrade.Hierarchy, s.Hierarchy)
+	}
+	clone := s
+	clone.SetBotmuxExternalTrigger("")
+	if clone.BotmuxExternalTrigger() || clone.Hierarchy != nil || !s.BotmuxExternalTrigger() {
+		t.Fatalf("clearing clone failed copy-on-write or empty cleanup: clone=%+v orig=%+v", clone.Hierarchy, s.Hierarchy)
+	}
+	if bFalse, _ := json.Marshal(clone); strings.Contains(string(bFalse), "botmux_external_trigger") {
+		t.Fatalf("false flag must be omitted on wire: %s", bFalse)
+	}
+}
+
+func TestParseBotmuxOwnerUnionID(t *testing.T) {
+	for in, want := range map[string]BotmuxOwnerUnionID{
+		"":                               "",
+		"  ":                             "",
+		" on_abc123 ":                    "on_abc123",
+		"on_A-b_9":                       "on_A-b_9",
+		"on_" + strings.Repeat("a", 125): BotmuxOwnerUnionID("on_" + strings.Repeat("a", 125)),
+	} {
+		if got, ok := ParseBotmuxOwnerUnionID(in); !ok || got != want {
+			t.Errorf("ParseBotmuxOwnerUnionID(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"on_", "ou_abc", "on_a b", "on_中文", "ON_abc", "on_abc@example.com", "on_" + strings.Repeat("a", 126)} {
+		if got, ok := ParseBotmuxOwnerUnionID(in); ok || got != "" {
+			t.Errorf("ParseBotmuxOwnerUnionID(%q) = %q, %v; want refused", in, got, ok)
+		}
+	}
+}
+
+// An activity's summary and the Agent's own words (#24549) are top-level wire keys kept in the row's hierarchy, so a
+// Session stays its size: the hand-written encoder writes what the reflect one does, they come back from the wire,
+// setting them copies the hierarchy rather than writing a copy's, setting the same again allocates nothing, and
+// clearing them on a row with no other rare field leaves no hierarchy.
+func TestSessionActivityPartsWire(t *testing.T) {
+	var s Session
+	s.SessionID, s.Activity = "s1", "Running Send the group message"
+	s.SetActivityParts("Running a command", "Send the group message")
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"activity_summary":"Running a command","activity_original":"Send the group message"`) {
+		t.Fatalf("wire: %s", b)
+	}
+	if ref, _ := json.Marshal(wireOf((*sessionJSON)(&s))); string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || back.ActivitySummary() != "Running a command" || back.ActivityOriginal() != "Send the group message" {
+		t.Fatalf("round trip: %+v %v", back.Hierarchy, err)
+	}
+	clone, kept := s, s.Hierarchy
+	s.SetActivityParts("Running tests", "")
+	if clone.Hierarchy != kept || clone.ActivitySummary() != "Running a command" || s.ActivitySummary() != "Running tests" {
+		t.Fatal("setting the parts wrote the copy's hierarchy")
+	}
+	if n := testing.AllocsPerRun(100, func() { s.SetActivityParts("Running tests", "") }); n != 0 {
+		t.Fatalf("setting the same parts allocated %v times", n)
+	}
+	if s.SetActivityParts("", ""); s.Hierarchy != nil {
+		t.Fatalf("no parts and no other rare field left a hierarchy: %+v", s.Hierarchy)
 	}
 }

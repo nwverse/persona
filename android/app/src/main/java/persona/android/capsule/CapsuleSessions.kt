@@ -30,7 +30,7 @@ import persona.feature.agents.AgentsPreferencesSnapshot
 import persona.feature.agents.listSession
 import persona.feature.chat.ChatWiringSource
 import persona.feature.chat.ChatAppBindings
-import persona.feature.inbox.InboxSnapshot
+import persona.core.inbox.InboxSnapshot
 import persona.platform.capsule.*
 import java.util.UUID
 
@@ -52,7 +52,7 @@ internal fun capsuleUnreadSessions(sessions: List<Session>, preferences: AgentsP
  */
 private fun capsuleNotifiableUnreadSessions(sessions: List<Session>, preferences: AgentsPreferencesSnapshot, hierarchy: Boolean = false): List<Session> =
     foldRows(sessions.distinctBy { it.key }.map { it.listSession(preferences) }, hierarchy).filter { row ->
-        !row.session.quiet && row.let {
+        !row.session.quiet && !(row.session.isAgentIntroduced && preferences.hidesAgentIntroducedUnread(row.session)) && row.let {
             it.state == AgentState.Unread && !it.isNestedSubtask && !preferences.mutes.mutes(it)
         }
     }.map { it.session }.sortedByDescending { it.updatedAt.orEmpty() }
@@ -67,7 +67,7 @@ private fun capsuleActivity(sessions: List<Session>, main: SessionKey?, requests
     val rows = foldRows(sessions.map { it.listSession(preferences) }, hierarchy)
     val going = rows.filter { row -> !row.session.quiet && (!preferences.mutes.mutes(row) || row.session.key == main) }
         .map { row -> row to capsuleEntry(row.session, requests) }
-        .filter { (row, entry) -> entry.state != CapsuleState.Idle && !(entry.state == CapsuleState.Done && row.isNestedSubtask) }
+        .filter { (row, entry) -> entry.state != CapsuleState.Idle && !(entry.state == CapsuleState.Done && (row.isNestedSubtask || (row.session.isAgentIntroduced && preferences.hidesAgentIntroducedUnread(row.session)))) }
     val listed = going.mapTo(HashSet()) { (row, _) -> row.id }
     val folded = foldedSubtasks(rows) { it.id in listed }
     return going.filterNot { (row, _) -> row.id in folded }.map { it.second }.sortedBy { it.state.ordinal }
@@ -176,7 +176,8 @@ internal class CapsuleSessions(
     private val acknowledged = MutableStateFlow<Set<String>>(emptySet())
     private val agents = combine(session.sessions.sessions, session.assistant.assistant, session.interactions.pending,
         session.preferences.snapshots) { list, assistant, pending, preferences ->
-        CapsuleAgents((list + assistant.conversations).distinctBy { it.key }, assistant.mainSession, pending, preferences)
+        CapsuleAgents((list + assistant.conversations).distinctBy { it.key }, assistant.mainSession,
+            pending.filterNot { it.isDisplayMirror }, preferences)
     }
     // Session lists change several times a second while agents run; the capsule's catalog (every session's dates
     // parsed, sorted and grouped) is built from the latest of them only, never once per queued change.
@@ -389,7 +390,8 @@ internal class CapsuleSessions(
         if (current.agentState != AgentState.Unread || wiring.bindingsFor(key).value?.connection?.state?.value != ConnectionState.Online ||
             "${capsuleId(key)}|${current.updatedAt.orEmpty()}|${current.rev ?: ""}" != version) return false
         return try {
-            session.preferences.markSeen(listOf(current))
+            // the reply was on screen, not a Mark as read: with Manual mark as read on it stays Unread (#7356)
+            if (!session.preferences.markLooked(current)) return false
             acknowledged.value += version
             if (noticeMemory.pending?.targetId == capsuleId(key)) { noticeMemory.clearPending(); pendingNotice.value = null }
             true

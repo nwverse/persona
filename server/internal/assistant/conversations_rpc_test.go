@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -17,52 +19,6 @@ import (
 
 // assistant.conversations / assistant.messages (conversations_rpc.go, #1288): what an extension granted
 // assistant.read reads of the assistant's conversations.
-
-var convDay = time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-
-// conversationsService is an assistant on "server" with its own conversations (main, work, an archived one, a
-// guest's), the health space's, and an agent's session; f.items is what every session.items answers.
-func conversationsService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := healthHub()
-	at := func(h int) time.Time { return convDay.Add(time.Duration(h) * time.Hour) }
-	f.sessions["server"] = []proto.Session{
-		{MachineID: "server", SessionID: "main-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Persona", UpdatedAt: at(5)},
-		{MachineID: "server", SessionID: "work-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "0102 | 研究 | 一件事", UpdatedAt: at(3), Origin: OriginTask},
-		{MachineID: "server", SessionID: "old0-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "assistant", UpdatedAt: at(-48)},
-		{MachineID: "server", SessionID: "arch-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Archived: true, UpdatedAt: at(2)},
-		{MachineID: "server", SessionID: "gues-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, UpdatedAt: at(4)},
-		{MachineID: "server", SessionID: "slee-0000-0000", Cwd: "/home/me/.persona/health", Assistant: true, Space: SpaceHealth, UpdatedAt: at(4)},
-		{MachineID: "server", SessionID: "agen-0000-0000", Cwd: "/home/me/code", UpdatedAt: at(4)},
-	}
-	s := newTestService(t, f)
-	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
-	if err := s.guestSet(context.Background(), "server", "gues-0000-0000", []string{"lark_agent_reply"}); err != nil {
-		t.Fatal(err)
-	}
-	return s, f
-}
-
-func askConversations(t *testing.T, s *Service, method, params string, out any) error {
-	t.Helper()
-	res, ok, err := s.conversationsRequest(context.Background(), method, json.RawMessage(params))
-	if !ok {
-		t.Fatalf("%s not answered", method)
-	}
-	if err != nil {
-		return err
-	}
-	b, _ := json.Marshal(res)
-	return json.Unmarshal(b, out)
-}
-
-func convCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
 
 func TestExtensionConversationsListOnlyTheAssistantsOwn(t *testing.T) {
 	s, _ := conversationsService(t)
@@ -220,6 +176,57 @@ func TestExtensionMessagesRefuse(t *testing.T) {
 	}
 	if _, ok, _ := s.conversationsRequest(context.Background(), "assistant.send", nil); ok {
 		t.Fatal("another method answered here")
+	}
+}
+
+func TestExtensionReadRPCRejectsUnknownParams(t *testing.T) {
+	s, _ := conversationsService(t)
+	for _, method := range []string{
+		assistantwire.MethodExtensionTrustForget,
+		assistantwire.MethodAssistantExtensionRead,
+		assistantwire.MethodAssistantConversations,
+		assistantwire.MethodAssistantMessages,
+		assistantwire.MethodAssistantEntriesList,
+		assistantwire.MethodAssistantMemory,
+	} {
+		var out json.RawMessage
+		err := askConversations(t, s, method, `{"unsupported":true}`, &out)
+		var wireErr *rpc.Error
+		if !errors.As(err, &wireErr) || wireErr.Code != bus.CodeInvalidParams || wireErr.Message != method+`: json: unknown field "unsupported"` {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
+}
+
+func TestExtensionReadRPCWire(t *testing.T) {
+	s, f := conversationsService(t)
+	f.items = []proto.Item{convItem(1, "user", proto.KindText, "x < y & z > w")}
+	const params = `{"extension":"example","method":"assistant.messages","params":{"id":"main-0000-0000"}}`
+	const want = `{"messages":[{"seq":1,"at":"2026-01-02T09:01:00Z","role":"user","text":"x < y & z > w"}]}`
+	var out json.RawMessage
+	if err := askConversations(t, s, assistantwire.MethodAssistantExtensionRead, params, &out); err != nil || string(out) != want {
+		t.Fatalf("assistant read: %s, %v, want %s", out, err, want)
+	}
+}
+
+func TestExtensionReadRPCDispatch(t *testing.T) {
+	s, _ := conversationsService(t)
+	for _, tc := range []struct {
+		name, params, message string
+	}{
+		{"read allowlist", `{"extension":"example","method":"assistant.entries.list"}`, `assistant.extension_read: method must be an assistant read`},
+		{"omitted params", `{"extension":"example","method":"assistant.conversations"}`, `assistant.conversations: since is required (an RFC 3339 time)`},
+		{"unknown inner field", `{"extension":"example","method":"assistant.messages","params":{"unsupported":true}}`,
+			`assistant.messages: json: unknown field "unsupported"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out json.RawMessage
+			err := askConversations(t, s, assistantwire.MethodAssistantExtensionRead, tc.params, &out)
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != bus.CodeInvalidParams || re.Message != tc.message {
+				t.Fatalf("error = %v, want %q", err, tc.message)
+			}
+		})
 	}
 }
 

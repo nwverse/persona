@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -15,10 +17,10 @@ func TestNorthStarWeeklyContractAndReadOnly(t *testing.T) {
 	ctx := context.Background()
 	_, database, _, dsn := northStarWeeklyDB(t)
 	seedWeeklyRows(t, database, []time.Time{time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)})
-	ro, err := attachReadOnly(ctx, dsn, db.ManagerSet)
+	ro, err := db.AttachReadOnly(ctx, dsn, db.ManagerSet)
 	mustDo(t, err)
 	t.Cleanup(ro.Close)
-	if err := ro.PutSetting(ctx, "north-star-weekly-write-probe", 1); err == nil || !strings.Contains(err.Error(), "read-only") {
+	if err := ro.PutSetting(ctx, "north-star-weekly-write-probe", 1); !refusedAsReadOnly(err) {
 		t.Fatalf("weekly connection could write: %v", err)
 	}
 	weekly, err := northStarWeeklyCommand(ctx, ro, ro, "2026-11-04", "UTC", time.Date(2026, 11, 4, 0, 0, 0, 0, time.UTC))
@@ -53,6 +55,7 @@ func TestNorthStarWeeklyContractAndReadOnly(t *testing.T) {
 }
 
 func TestNorthStarWeeklyMissingSchemaIsUnknown(t *testing.T) {
+	freshDatabases(t) // drops tables and columns
 	for _, fixture := range []struct {
 		name, sql, config, row string
 	}{

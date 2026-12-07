@@ -82,15 +82,23 @@ fun ExpandedComposer(
     val focus = remember { FocusRequester() }
     val hardwareModifier = if (hardware == null) Modifier else Modifier.onPreviewKeyEvent { event ->
         if (value.composition != null) return@onPreviewKeyEvent false
+        val nativeCode = event.nativeKeyEvent.keyCode
+        val isEscape = event.key == Key.Escape || nativeCode == android.view.KeyEvent.KEYCODE_ESCAPE
+        val isEnter = event.key == Key.Enter || event.key == Key.NumPadEnter ||
+            nativeCode == android.view.KeyEvent.KEYCODE_ENTER ||
+            nativeCode == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER
+        val isCtrlOrMeta = event.isCtrlPressed || event.isMetaPressed ||
+            event.nativeKeyEvent.isCtrlPressed || event.nativeKeyEvent.isMetaPressed ||
+            (event.nativeKeyEvent.metaState and (android.view.KeyEvent.META_CTRL_MASK or android.view.KeyEvent.META_META_MASK)) != 0
         when {
-            event.key == Key.Escape -> {
+            isEscape -> {
                 if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) {
                     val collapse = hardware.collapseForEscape
                     if (collapse != null) collapse(onCollapse) else onCollapse()
                 }
                 true
             }
-            (event.key == Key.Enter || event.key == Key.NumPadEnter) && (event.isCtrlPressed || event.isMetaPressed) -> {
+            isEnter && isCtrlOrMeta -> {
                 if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0 && hardware.send != null) {
                     val collapse = hardware.collapseForSend
                     if (collapse != null) collapse(onCollapse) else onCollapse()
@@ -102,23 +110,29 @@ fun ExpandedComposer(
         }
     }
     JFullScreen(onCollapse) {
-        Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().testTag("composer-expanded")) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp.dense), horizontalArrangement = Arrangement.End) {
-                ComposerExpandButton(expanded = true, onClick = onCollapse)
+        InterfaceContent {
+            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().testTag("composer-expanded")) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp.dense), horizontalArrangement = Arrangement.End) {
+                    ComposerExpandButton(expanded = true, onClick = onCollapse)
+                }
+                ReadingContent {
+                    BasicTextField(
+                        value, onValueChange, Modifier.then(hardwareModifier).weight(1f).fillMaxWidth().padding(horizontal = 20.dp.dense).focusRequester(focus).hardwareShortcutTextInput().testTag("composer-expanded-input"),
+                        enabled = enabled, textStyle = PersonaTheme.type.body.copy(color = palette.ink), cursorBrush = SolidColor(palette.ink),
+                        decorationBox = { field ->
+                            Box {
+                                if (value.text.isEmpty()) InterfaceContent {
+                                    Text(placeholder, style = PersonaTheme.type.body, color = palette.ink3)
+                                }
+                                field()
+                            }
+                        },
+                    )
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp.dense, vertical = 4.dp.dense), horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically, content = send)
             }
-            BasicTextField(
-                value, onValueChange, Modifier.then(hardwareModifier).weight(1f).fillMaxWidth().padding(horizontal = 20.dp.dense).focusRequester(focus).hardwareShortcutTextInput().testTag("composer-expanded-input"),
-                enabled = enabled, textStyle = PersonaTheme.type.body.copy(color = palette.ink), cursorBrush = SolidColor(palette.ink),
-                decorationBox = { field ->
-                    Box {
-                        if (value.text.isEmpty()) Text(placeholder, style = PersonaTheme.type.body, color = palette.ink3)
-                        field()
-                    }
-                },
-            )
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp.dense, vertical = 4.dp.dense), horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically, content = send)
         }
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) { val _ = runCatching { focus.requestFocus() } }
 }

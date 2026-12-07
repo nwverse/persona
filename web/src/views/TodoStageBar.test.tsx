@@ -3,7 +3,7 @@
 // (stage_done, #11590) ends with Done after the steps it went through.
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { t } from "../i18n";
+import { initI18n, t } from "../i18n";
 import { TODO_STAGES } from "../lib/todo-stage";
 import { TodoStageBar } from "./TodoStageBar";
 
@@ -120,7 +120,7 @@ describe("TodoStageBar", () => {
 
   it("names a PR address without a number just PR, and draws no link for anything but http(s)", () => {
     expect(html(undefined, "https://example.com/merge_requests")).toContain(">" + t("todos.stage_pr") + "<");
-    ["javascript:alert(1)", "data:text/html,x", "ftp://example.com/project/merge_requests/42", "not a url"].forEach((url) => {
+    ["javascript:alert(1)", "data:text/html,x", "ftp://example.com/project/merge_requests/42", "not a url", "https://user:pass@example.com/project/pull/7", "https://evil.example\\@example.com/project/pull/7", "https:/example/project/pull/7"].forEach((url) => {
       expect(html(undefined, url)).toBe("");
       expect(html("review", url, "general")).toBe("");
       expect(html("review", url, "code")).not.toContain("href=");
@@ -155,5 +155,18 @@ describe("TodoStageBar", () => {
     expect(html(undefined, undefined, "code", true)).toBe("");
     expect(html("develop", undefined, "code", false)).toBe(html("develop", undefined, "code"));
     expect(currentSteps(html("develop", undefined, "code", false))).toEqual(["develop"]);
+  });
+
+  it("refreshes localized stage labels when language switches without stale module-level caching (#18345)", async () => {
+    await initI18n("en");
+    const enMarkup = html("review", undefined, "code");
+    expect(enMarkup).toContain("Review");
+
+    await initI18n("zh-Hans");
+    const zhMarkup = html("review", undefined, "code");
+    expect(zhMarkup).toContain(t("todos.stage_review"));
+    expect(zhMarkup).not.toContain(">Review<");
+
+    await initI18n("en");
   });
 });

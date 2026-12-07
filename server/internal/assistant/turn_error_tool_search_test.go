@@ -1,9 +1,12 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,7 +34,7 @@ func TestToolSearchRefusalIsItsOwnTurnError(t *testing.T) {
 	if userTurnError(proto.TurnErrorToolSearchUnsupported) {
 		t.Error("a tool-search refusal is not the user's to fix")
 	}
-	if got := classifyLauncherError(toolSearchRefusal); got == errKindModelRoute || got == errKindAuth {
+	if got := models.ClassifyLauncherError(toolSearchRefusal); got == models.ErrKindModelRoute || got == models.ErrKindAuth {
 		t.Errorf("launcher health class %q", got)
 	}
 
@@ -53,9 +56,9 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 		s        *Service
 		fallback bool
 	}{
-		{"a node that falls back", &Service{devs: toolSearchDevs{announced: true}}, true},
-		{"an older node", &Service{devs: toolSearchDevs{}}, false},
-		{"no node to ask", &Service{}, false},
+		{"a node that falls back", withKnowledge(&Service{devs: toolSearchDevs{announced: true}}), true},
+		{"an older node", withKnowledge(&Service{devs: toolSearchDevs{}}), false},
+		{"no node to ask", withKnowledge(&Service{}), false},
 	} {
 		details := map[string]bool{}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -72,8 +75,8 @@ func TestToolSearchRefusalReadinessStep(t *testing.T) {
 			t.Errorf("%s: not worded in each language: %v", tc.name, details)
 		}
 	}
-	other := (&Service{devs: toolSearchDevs{announced: true}}).toolSearchWords(i18n.En, d,
-		(&Service{}).readinessStep(i18n.En, StepModel, StepProblem, proto.TurnErrorModelRoute, "mac", "gw", "connect_model"))
+	other := (withKnowledge(&Service{devs: toolSearchDevs{announced: true}})).toolSearchWords(i18n.En, d,
+		(withKnowledge(&Service{})).readinessStep(i18n.En, StepModel, StepProblem, proto.TurnErrorModelRoute, "mac", "gw", "connect_model"))
 	if strings.Contains(other.Detail, "every tool") {
 		t.Errorf("another code took the tool-search words: %q", other.Detail)
 	}

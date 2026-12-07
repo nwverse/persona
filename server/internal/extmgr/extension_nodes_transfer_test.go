@@ -49,6 +49,7 @@ func testNodePackage(t *testing.T) (proto.PluginNodeProgram, nodePackage, []byte
 
 func TestNodePackageSlowPipeKeepsPingResponsive(t *testing.T) {
 	prog, pkg, data := testNodePackage(t)
+	open := func() (*os.File, error) { return os.Open(pkg.file) }
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		h2nR, h2nW := io.Pipe()
@@ -94,7 +95,7 @@ func TestNodePackageSlowPipeKeepsPingResponsive(t *testing.T) {
 		go node.Serve(ctx, h2nR)
 		m := &Machine{peer: hub}
 		done := make(chan error, 1)
-		go func() { done <- putNodePackage(ctx, m, prog, pkg) }()
+		go func() { done <- putNodePackage(ctx, m, prog, pkg, open) }()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		pings := 0
@@ -154,7 +155,10 @@ func TestNodePackageLeaseRetries(t *testing.T) {
 		begins, commits := 0, 0
 		fail := true
 		m := &Machine{cfg: MachineConfig{ID: "box"}, online: true, info: proto.NodeInfo{OS: "linux", Arch: "amd64"}}
-		m.peer = packageCaller{call: func(_ context.Context, method string, params, out any) error {
+		m.peer = packageCaller{call: func(callCtx context.Context, method string, params, out any) error {
+			if err := callCtx.Err(); err != nil {
+				return err
+			}
 			switch method {
 			case "plugin.node.put.begin":
 				begins++
@@ -190,8 +194,89 @@ func TestNodePackageLeaseRetries(t *testing.T) {
 	})
 }
 
+func TestNodePackageLeaseRetryOutlivesRenewTimeout(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	reg := h.extensions.reg
+	ctx := t.Context()
+	pv, err := reg.Preview(ctx, "dir:"+helperPackage(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install(ctx, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSecret(ctx, "example-helper", "api_key", "example", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSecret(ctx, "example-helper", "hub_only", "example", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetConfig(ctx, "example-helper", json.RawMessage(`{"computers":["box"]}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		begins, commits := 0, 0
+		fail := true
+		slow := false
+		m := &Machine{cfg: MachineConfig{ID: "box"}, online: true, info: proto.NodeInfo{OS: "linux", Arch: "amd64"}}
+		m.peer = packageCaller{call: func(callCtx context.Context, method string, params, out any) error {
+			if err := callCtx.Err(); err != nil {
+				return err
+			}
+			switch method {
+			case "plugin.node.put.begin":
+				begins++
+				return json.Unmarshal([]byte(`{"upload_id":"upload"}`), out)
+			case "plugin.node.put.chunk":
+				if fail {
+					return errors.New("connection lost")
+				}
+				if slow {
+					// Package uploads can take longer than extensionRenewTimeout (10s).
+					timer := time.NewTimer(extensionRenewTimeout + 5*time.Second)
+					defer timer.Stop()
+					select {
+					case <-callCtx.Done():
+						return callCtx.Err()
+					case <-timer.C:
+					}
+				}
+			case "plugin.node.put.commit":
+				commits++
+			}
+			return nil
+		}}
+		h.fleetMu.Lock()
+		h.machines = append(h.machines, m)
+		h.byID[m.cfg.ID] = m
+		h.fleetMu.Unlock()
+		if err := h.syncExtensionNodes(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if begins != 1 || commits != 0 {
+			t.Fatalf("expected initial upload failure: begins=%d commits=%d", begins, commits)
+		}
+		fail, slow = false, true
+		h.renewExtensionLeases(ctx)
+		// Advance past extensionRenewTimeout so the slow chunk upload completes if not bound to renew's timeout.
+		timer := time.NewTimer(extensionLeaseEvery)
+		<-timer.C
+		h.renewExtensionLeases(ctx)
+		synctest.Wait()
+		uploadTimer := time.NewTimer(extensionRenewTimeout + 10*time.Second)
+		<-uploadTimer.C
+		synctest.Wait()
+		if begins != 2 || commits != 1 {
+			t.Fatalf("lease-triggered retry should survive renew return and timeout: begins=%d commits=%d", begins, commits)
+		}
+	})
+}
+
 func TestNodePackageRetryAfterReconnect(t *testing.T) {
 	prog, pkg, _ := testNodePackage(t)
+	open := func() (*os.File, error) { return os.Open(pkg.file) }
 	synctest.Test(t, func(t *testing.T) {
 		begins, chunks := 0, 0
 		have, fail := false, true
@@ -218,12 +303,12 @@ func TestNodePackageRetryAfterReconnect(t *testing.T) {
 			}}
 		}
 		m := &Machine{peer: peer()}
-		if err := putNodePackage(t.Context(), m, prog, pkg); !errors.Is(err, lost) {
+		if err := putNodePackage(t.Context(), m, prog, pkg, open); !errors.Is(err, lost) {
 			t.Fatalf("first failure: %v", err)
 		}
 		for range 3 {
 			m.peer = peer()
-			if err := putNodePackage(t.Context(), m, prog, pkg); !errors.Is(err, lost) {
+			if err := putNodePackage(t.Context(), m, prog, pkg, open); !errors.Is(err, lost) {
 				t.Fatalf("reconnect failure: %v", err)
 			}
 		}
@@ -232,18 +317,18 @@ func TestNodePackageRetryAfterReconnect(t *testing.T) {
 		}
 		next := prog
 		next.Version = "1.0.1"
-		if err := putNodePackage(t.Context(), m, next, pkg); !errors.Is(err, lost) || begins != 2 {
+		if err := putNodePackage(t.Context(), m, next, pkg, open); !errors.Is(err, lost) || begins != 2 {
 			t.Fatalf("another version must not inherit cooldown: begins=%d err=%v", begins, err)
 		}
-		if err := putNodePackage(t.Context(), m, prog, pkg); !errors.Is(err, lost) || begins != 2 {
+		if err := putNodePackage(t.Context(), m, prog, pkg, open); !errors.Is(err, lost) || begins != 2 {
 			t.Fatalf("another failure erased original cooldown: begins=%d err=%v", begins, err)
 		}
 		have = true
-		if err := putNodePackage(t.Context(), m, prog, pkg); err != nil {
+		if err := putNodePackage(t.Context(), m, prog, pkg, open); err != nil {
 			t.Fatalf("already installed package must bypass retry delay: %v", err)
 		}
 		have, fail = false, false
-		if err := putNodePackage(t.Context(), m, prog, pkg); err != nil {
+		if err := putNodePackage(t.Context(), m, prog, pkg, open); err != nil {
 			t.Fatalf("have=true must clear the old failure: %v", err)
 		}
 		if begins != 3 || !have {

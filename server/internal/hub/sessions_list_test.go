@@ -52,7 +52,7 @@ func TestRuntimeAgentsOnly(t *testing.T) {
 	h.machines, h.byID["demo"] = []*Machine{m}, m
 	h.sessionListIndex()
 	m.sessions = []proto.Session{
-		{MachineID: "demo", SessionID: "agent-a", State: "working"},
+		{MachineID: "demo", SessionID: "agent-a", State: "working", ContextRestartRecommended: true},
 		{MachineID: "demo", SessionID: "agent-b", State: "idle"},
 		{MachineID: "demo", SessionID: "assistant", State: "working", Assistant: true},
 		{MachineID: "demo", SessionID: "former-main", State: "working", Assistant: true, Archived: true},
@@ -88,7 +88,8 @@ func TestRuntimeAgentsOnly(t *testing.T) {
 		t.Fatalf("ordinary list changed: %+v", page)
 	}
 	first := runtimePage(t, h, "limit=1&summary=1&agents_only=1")
-	if first.Total != 2 || !first.HasMore || len(first.Sessions) != 1 || first.Sessions[0].SessionID != "agent-a" {
+	if first.Total != 2 || !first.HasMore || len(first.Sessions) != 1 || first.Sessions[0].SessionID != "agent-a" ||
+		!first.Sessions[0].ContextRestartRecommended {
 		t.Fatalf("first page: %+v", first)
 	}
 	var counts sessionlist.Counts
@@ -532,7 +533,7 @@ func fullIndexItems(mid string, list []proto.Session, encoded []sentSession) []s
 		items = append(items, sessionlist.Item{
 			ID: string(id), Machine: mid, Project: cmp.Or(row.RepoRoot, row.WorkspaceCwd, row.Cwd), Group: cmp.Or(row.SpaceID, row.WorkspaceID),
 			PaneSource: sessionorigin.Of(row), State: row.State, BackgroundWaiting: row.BackgroundWaiting, Source: row.SourceKind,
-			Provider: row.Agent, UpdatedAt: row.UpdatedAt, Fold: fold, Private: healthSession(&row), Assistant: row.Assistant,
+			Provider: row.Agent, UpdatedAt: row.UpdatedAt, Fold: fold, Private: spaceSession(&row), Assistant: row.Assistant,
 			SearchText: strings.Join([]string{row.Title, row.Cwd, row.RepoRoot, row.Branch, row.SpaceName, row.SlotName, row.AgentName, row.LastText}, "\n"),
 			Summary:    json.RawMessage(summary),
 			Full: runtimeListFields(full[row.SessionID], struct {
@@ -578,7 +579,7 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 		func(r *proto.Session, n int) { r.UpdatedAt = r.UpdatedAt.Add(time.Second) },
 		func(r *proto.Session, n int) {
 			wake := base.Add(time.Hour)
-			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: &wake}, {Phase: "blocked", On: "user", Wait: "answer"},
+			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: wake}, {Phase: "blocked", On: "user", Wait: "answer"},
 				{Phase: "done", Line: strings.Repeat("w", 181)}}[n%4]
 		},
 		func(r *proto.Session, n int) {
@@ -1080,5 +1081,220 @@ func TestRuntimeSummaryKeepsBypassPending(t *testing.T) {
 	}
 	if got, ok := fields["bypass_pending"]; !ok || got != true {
 		t.Fatalf("summary lost the queued restart: %s", body)
+	}
+}
+
+func TestRuntimeSummaryKeepsForegroundStall(t *testing.T) {
+	stamp := proto.UnixTime32Of(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	for _, since := range []proto.UnixTime32{0, stamp} {
+		body, err := json.Marshal(runtimeSummary(proto.Session{Status: proto.StatusWorking, ForegroundStalledSince: since}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got proto.Session
+		if err := json.Unmarshal(body, &got); err != nil || got.ForegroundStalledSince != since {
+			t.Fatalf("summary foreground stall = %v, want %v: %v", got.ForegroundStalledSince, since, err)
+		}
+	}
+}
+
+// A session in the computer's home space keeps its space role in the summary row, as clients group it by that and
+// never by its space's label (#24420).
+func TestRuntimeSummaryKeepsSpaceRole(t *testing.T) {
+	body, err := json.Marshal(runtimeSummary(proto.Session{SpaceID: "w3", SpaceName: "Persona ~/", SpaceRole: proto.SessionSpaceHome}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got proto.Session
+	if err := json.Unmarshal(body, &got); err != nil || got.SpaceRole != proto.SessionSpaceHome {
+		t.Fatalf("summary lost the space role: %s, %v", body, err)
+	}
+}
+
+func TestRuntimeSummaryKeepsAutoDegraded(t *testing.T) {
+	body, err := json.Marshal(runtimeSummary(proto.Session{AutoDegraded: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := fields["auto_degraded"]; !ok || got != true {
+		t.Fatalf("summary lost auto_degraded: %s", body)
+	}
+	cleanBody, err := json.Marshal(runtimeSummary(proto.Session{AutoDegraded: false}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleanFields map[string]any
+	if err := json.Unmarshal(cleanBody, &cleanFields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cleanFields["auto_degraded"]; ok {
+		t.Fatalf("summary should omit auto_degraded when false: %s", cleanBody)
+	}
+}
+
+func TestSessionListPlanItemsBoundedAndCloned(t *testing.T) {
+	at := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	big := make([]proto.PlanStep, 16)
+	for i := range big {
+		st := proto.PlanStepPending
+		if i < 6 {
+			st = proto.PlanStepDone
+		} else if i == 6 {
+			st = proto.PlanStepInProgress
+		}
+		big[i] = proto.PlanStep{Text: fmt.Sprintf("Step %d\nignored", i+1), Status: st}
+	}
+	big = append(big, proto.PlanStep{Text: "bad", Status: proto.PlanStepStatus("invalid")})
+	origPlan := &proto.PlanInfo{Done: 6, Total: 16, Current: strings.Repeat("p", 200), At: at, Items: big}
+	sess := proto.Session{MachineID: "m1", SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Plan: origPlan}
+
+	summary := runtimeSummary(sess)
+	if summary.Plan == nil || summary.Plan.Total != 16 || len(summary.Plan.Items) != proto.PlanItemsMax {
+		t.Fatalf("runtimeSummary plan = %+v", summary.Plan)
+	}
+	if summary.Plan.Items[0].Text != "Step 4" || summary.Plan.Items[3].Text != "Step 7" {
+		t.Fatalf("runtimeSummary window = %+v", summary.Plan.Items)
+	}
+	// Must not mutate origPlan.
+	if len(origPlan.Items) != 17 || origPlan.Items[0].Text != "Step 1\nignored" {
+		t.Fatalf("runtimeSummary mutated original PlanInfo: %+v", origPlan.Items[0])
+	}
+
+	cut := sess
+	legacyListCut(&cut)
+	if cut.Plan == nil || len(cut.Plan.Items) != proto.PlanItemsMax || cut.Plan.Items[0].Text != "Step 4" {
+		t.Fatalf("legacyListCut plan = %+v", cut.Plan)
+	}
+	if len(origPlan.Items) != 17 || origPlan.Current != strings.Repeat("p", 200) {
+		t.Fatalf("legacyListCut mutated original PlanInfo")
+	}
+}
+
+func TestLegacyListCutDoesNotMutateSharedPointers(t *testing.T) {
+	long200 := strings.Repeat("a", 200)
+	long260 := strings.Repeat("t", 260)
+	long150 := strings.Repeat("r", 150)
+
+	origCloseout := &proto.Closeout{
+		Status:  "waiting",
+		Waiting: long200,
+		Missing: long200,
+	}
+	origWork := &proto.WorkState{
+		Phase:    "running",
+		Line:     long200,
+		Wait:     long200,
+		Then:     long200,
+		Closeout: origCloseout,
+	}
+	origTodo := &proto.TodoRef{ID: "todo-1", Title: long260}
+	origGoal := &proto.GoalInfo{Objective: long200, Reason: long200}
+	origLoop := &proto.LoopInfo{Prompt: "keep this loop prompt", Reason: long150}
+
+	orig := proto.Session{
+		MachineID: "m1",
+		SessionID: "s1",
+		Status:    proto.StatusWorking,
+		State:     proto.StateWorking,
+		Work:      origWork,
+		Todo:      origTodo,
+		Goal:      origGoal,
+		Loop:      origLoop,
+	}
+
+	// Run concurrently under -race to verify retained pointers are never mutated in place.
+	const workers = 4
+	errs := make(chan string, workers)
+	for range workers {
+		go func() {
+			cut := orig
+			legacyListCut(&cut)
+			switch {
+			case cut.Work == nil || len(cut.Work.Line) != 180 || len(cut.Work.Wait) != 180 || len(cut.Work.Then) != 180:
+				errs <- "Work fields were not bounded"
+			case cut.Work.Closeout == nil || len(cut.Work.Closeout.Waiting) != 180 || len(cut.Work.Closeout.Missing) != 180:
+				errs <- "Work.Closeout fields were not bounded"
+			case cut.Todo == nil || len(cut.Todo.Title) != 256:
+				errs <- "Todo.Title was not bounded"
+			case cut.Goal == nil || len(cut.Goal.Objective) != 180 || len(cut.Goal.Reason) != 180:
+				errs <- "Goal fields were not bounded"
+			case cut.Loop == nil || cut.Loop.Prompt != "" || len(cut.Loop.Reason) != 120:
+				errs <- "Loop fields were not bounded"
+			default:
+				errs <- ""
+			}
+		}()
+	}
+	for range workers {
+		if msg := <-errs; msg != "" {
+			t.Fatal(msg)
+		}
+	}
+
+	if origWork.Line != long200 || origWork.Wait != long200 || origWork.Then != long200 {
+		t.Fatalf("legacyListCut mutated original WorkState: %+v", origWork)
+	}
+	if origCloseout.Waiting != long200 || origCloseout.Missing != long200 {
+		t.Fatalf("legacyListCut mutated original Closeout: %+v", origCloseout)
+	}
+	if origTodo.Title != long260 {
+		t.Fatalf("legacyListCut mutated original TodoRef: %+v", origTodo)
+	}
+	if origGoal.Objective != long200 || origGoal.Reason != long200 {
+		t.Fatalf("legacyListCut mutated original GoalInfo: %+v", origGoal)
+	}
+	if origLoop.Prompt != "keep this loop prompt" || origLoop.Reason != long150 {
+		t.Fatalf("legacyListCut mutated original LoopInfo: %+v", origLoop)
+	}
+}
+
+func TestLegacyListCutDoesNotMutateShortLoopPrompt(t *testing.T) {
+	origLoop := &proto.LoopInfo{Prompt: "short prompt", Reason: "short reason"}
+	orig := proto.Session{MachineID: "m1", SessionID: "s1", Loop: origLoop}
+
+	cut := orig
+	legacyListCut(&cut)
+	if cut.Loop == nil || cut.Loop.Prompt != "" || cut.Loop.Reason != "short reason" {
+		t.Fatalf("cut.Loop = %+v, want empty Prompt and preserved Reason", cut.Loop)
+	}
+	if origLoop.Prompt != "short prompt" {
+		t.Fatalf("legacyListCut cleared original LoopInfo.Prompt: %q", origLoop.Prompt)
+	}
+}
+
+func TestLegacyListCutCloseoutOnlyChangeDoesNotMutateWork(t *testing.T) {
+	long200 := strings.Repeat("c", 200)
+	origCloseout := &proto.Closeout{Status: "waiting", Waiting: long200, Missing: "ok"}
+	origWork := &proto.WorkState{Phase: "running", Line: "short", Closeout: origCloseout}
+	orig := proto.Session{MachineID: "m1", SessionID: "s1", Work: origWork}
+
+	cut := orig
+	legacyListCut(&cut)
+	if cut.Work == origWork {
+		t.Fatalf("legacyListCut reused origWork pointer when Closeout changed")
+	}
+	if cut.Work.Closeout == origCloseout || len(cut.Work.Closeout.Waiting) != 180 {
+		t.Fatalf("cut.Work.Closeout = %+v", cut.Work.Closeout)
+	}
+	if origWork.Closeout != origCloseout || origCloseout.Waiting != long200 {
+		t.Fatalf("legacyListCut mutated origWork/origCloseout")
+	}
+
+	// Fast path: when all fields are already within bounds (and Loop.Prompt is empty), pointers are reused without allocating.
+	boundedCloseout := &proto.Closeout{Status: "done", Waiting: "ok", Missing: ""}
+	boundedWork := &proto.WorkState{Phase: "idle", Line: strings.Repeat("界", 180), Closeout: boundedCloseout}
+	boundedTodo := &proto.TodoRef{ID: "t1", Title: "ok"}
+	boundedGoal := &proto.GoalInfo{Objective: "ok", Reason: "ok"}
+	boundedLoop := &proto.LoopInfo{Prompt: "", Reason: "ok"}
+	bounded := proto.Session{MachineID: "m1", SessionID: "s2", Work: boundedWork, Todo: boundedTodo, Goal: boundedGoal, Loop: boundedLoop}
+	cutBounded := bounded
+	legacyListCut(&cutBounded)
+	if cutBounded.Work != boundedWork || cutBounded.Work.Closeout != boundedCloseout ||
+		cutBounded.Todo != boundedTodo || cutBounded.Goal != boundedGoal || cutBounded.Loop != boundedLoop {
+		t.Fatalf("legacyListCut unexpectedly allocated on already-bounded session")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -13,18 +14,20 @@ import (
 
 // pagedSource is a transcript read page items at a time (more_after while more follow), its cut items whole from full.
 type pagedSource struct {
-	items []proto.Item
-	page  int
-	full  map[string]string
-	fail  error
-	after []int    // the seq each page was asked after
-	fulls []string // the items asked whole
+	items   []proto.Item
+	page    int
+	full    map[string]string
+	fail    error
+	history string
+	toSeq   int      // optional explicit end seq (overrides default when non-zero; simulates shrunk transcript)
+	after   []int    // the seq each page was asked after
+	fulls   []string // the items asked whole
 }
 
-func (p *pagedSource) ItemsAfter(_ context.Context, after int) ([]proto.Item, bool, int, error) {
+func (p *pagedSource) ItemsAfter(_ context.Context, after int) ([]proto.Item, bool, int, string, error) {
 	p.after = append(p.after, after)
 	if p.fail != nil {
-		return nil, false, 0, p.fail
+		return nil, false, 0, p.history, p.fail
 	}
 	var page []proto.Item
 	for _, it := range p.items {
@@ -32,15 +35,17 @@ func (p *pagedSource) ItemsAfter(_ context.Context, after int) ([]proto.Item, bo
 			continue
 		}
 		if len(page) == p.page {
-			return page, true, page[len(page)-1].Seq, nil
+			return page, true, page[len(page)-1].Seq, p.history, nil
 		}
 		page = append(page, it)
 	}
 	to := after
 	if len(page) > 0 {
 		to = page[len(page)-1].Seq
+	} else if p.toSeq > 0 {
+		to = p.toSeq
 	}
-	return page, false, to, nil
+	return page, false, to, p.history, nil
 }
 
 func (p *pagedSource) Full(_ context.Context, id string) (proto.Item, error) {
@@ -121,6 +126,20 @@ func TestReadTurnAnswerKeepsTheReportBeforeATool(t *testing.T) {
 	}
 }
 
+func TestReadTurnOmitsLongProgressBeforeCompleteReply(t *testing.T) {
+	const first = "I found the report builder in `internal/example/status_report_builder.go`. I'll compare `BuildStatusReport` with the output from the last run."
+	// This update fits the rune limit and exceeds it in UTF-8 bytes.
+	const second = "我已经拿到了两次发布检查的原始输出，确认构建和上传记录都写入了 `reports/fixtures/example/expected_release_status.md`。接下来我会逐项核对报告中的汇总与原始记录是否一致，并检查每项结果的时间顺序和对应的构建编号，再说明哪些后续动作还需要人工确认。"
+	const final = "Both release checks passed.\n\n- The report includes both results.\n- No follow-up is required."
+	src := &pagedSource{page: 2, items: numbered(
+		userSays("lark-1", "Check the report."), agentSays(first), toolUse, toolResult,
+		agentSays(second), toolUse, toolResult, agentSays(final))}
+	rd, err := ReadTurn(t.Context(), src, &Run{MsgIDs: []string{"lark-1"}})
+	if err != nil || !rd.Found || rd.Answer != final {
+		t.Fatalf("ReadTurn = %+v, %v, want answer %q", rd, err, final)
+	}
+}
+
 // The answer's cut items are read whole (/full); a message found by its probe may be cut before what the user wrote.
 func TestReadTurnReadsCutItemsWhole(t *testing.T) {
 	long := agentSays("The answer, cut…")
@@ -161,6 +180,311 @@ func TestReadTurnWaits(t *testing.T) {
 	}
 }
 
+// Independent requests can share a base while queued on the same conversation.
+// Each waits for its own input and reads only the answer before the next input.
+func TestReadTurnIsolatesIndependentRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		echoIDs bool
+	}{
+		{"client message IDs", true},
+		{"probe fallback", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs := []Run{
+				{MsgIDs: []string{"chat-1"}, Probe: "Check the build."},
+				{MsgIDs: []string{"chat-2"}, Probe: "Show the warnings."},
+				{MsgIDs: []string{"chat-3"}, Probe: "Summarize the report."},
+			}
+			answers := []string{"The build passed. Show the warnings.", "There are no warnings.", "The report is ready."}
+			var items []proto.Item
+			for i, r := range runs {
+				id := ""
+				if tc.echoIDs {
+					id = r.MsgIDs[0]
+				}
+				items = append(items, userSays(id, r.Probe), agentSays(answers[i]))
+			}
+			items = numbered(items...)
+
+			// The second request is still queued. Its probe occurs in the first
+			// answer, which is insufficient evidence that the request arrived.
+			src := &pagedSource{page: 2, items: items[:2]}
+			if rd, err := ReadTurn(t.Context(), src, &runs[1]); err != nil || rd.Found || rd.Answer != "" {
+				t.Fatalf("request still queued: ReadTurn = %+v, %v", rd, err)
+			}
+			src.items = items[:3]
+			if rd, err := ReadTurn(t.Context(), src, &runs[0]); err != nil || !rd.Found || !rd.Words || rd.Answer != answers[0] {
+				t.Fatalf("next turn has started: ReadTurn = %+v, %v, want %q", rd, err, answers[0])
+			}
+			src.items = items
+			for i := range runs {
+				if rd, err := ReadTurn(t.Context(), src, &runs[i]); err != nil || !rd.Found || !rd.Words || rd.Answer != answers[i] {
+					t.Errorf("run %d: ReadTurn = %+v, %v, want %q", i+1, rd, err, answers[i])
+				}
+			}
+		})
+	}
+}
+
+func TestReadTurnKeepsStopBeforeNextAnswer(t *testing.T) {
+	stopped := proto.Item{Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice}
+	src := &pagedSource{page: 2, items: numbered(
+		userSays("chat-1", "first"), stopped, userSays("chat-2", "second"), agentSays("second answer"),
+	)}
+	rd, err := ReadTurn(t.Context(), src, &Run{MsgIDs: []string{"chat-1"}})
+	if err != nil || !rd.Found || rd.Answer != "" || rd.Stopped != transcript.InterruptedNotice {
+		t.Fatalf("first run: ReadTurn = %+v, %v, want an interrupted turn without an answer", rd, err)
+	}
+}
+
+func TestReadTurnProbeDoesNotMatchAnOlderRequest(t *testing.T) {
+	old := userSays("", "Repeated request")
+	old.TS = t0
+	r := &Run{MsgIDs: []string{"chat-2"}, Probe: old.Text, Started: t0.Add(time.Second)}
+	src := &pagedSource{page: 2, items: numbered(old, agentSays("old answer"))}
+	if rd, err := ReadTurn(t.Context(), src, r); err != nil || rd.Found {
+		t.Fatalf("the new request has not arrived: %+v, %v", rd, err)
+	}
+	newer := userSays("", old.Text)
+	newer.TS = r.Started
+	src.items = numbered(old, agentSays("old answer"), newer, agentSays("new answer"))
+	if rd, err := ReadTurn(t.Context(), src, r); err != nil || !rd.Found || rd.Answer != "new answer" {
+		t.Fatalf("the new request's answer: %+v, %v", rd, err)
+	}
+}
+
+func TestReadTurnPrefersEchoOverAnEarlierPageProbeMatch(t *testing.T) {
+	src := &pagedSource{page: 2, items: numbered(
+		userSays("", "same text"), agentSays("earlier answer"),
+		userSays("chat-2", "same text"), agentSays("own answer"),
+	)}
+	r := &Run{MsgIDs: []string{"chat-2"}, Probe: "same text"}
+	if rd, err := ReadTurn(t.Context(), src, r); err != nil || !rd.Found || rd.Answer != "own answer" {
+		t.Fatalf("echo on the second page: %+v, %v", rd, err)
+	}
+}
+
+func TestReadTurnIsolatesConversationStartingRequest(t *testing.T) {
+	src := &pagedSource{page: 2, items: numbered(
+		userSays("", "start a chat"), agentSays("first answer"),
+		userSays("chat-2", "continue"), agentSays("second answer"),
+	)}
+	if rd, err := ReadTurn(t.Context(), src, &Run{Head: true}); err != nil || !rd.Found || rd.Answer != "first answer" {
+		t.Fatalf("conversation-starting request: %+v, %v", rd, err)
+	}
+}
+
+// Manager continuations and wakes (transient error retry, usage-limit continue, external/CI wait wakes, work-card
+// answers, or untagged continuations on a run that records FollowContinuations) belong to the stopped run's span,
+// while genuinely separate requests and supervision turns still bound the span.
+func TestReadTurnFollowsManagerContinuationsAndBoundsNewRequests(t *testing.T) {
+	sup := proto.Item{Role: "user", Kind: proto.KindText, Text: "supervision check", Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
+	autoContinue := proto.Item{
+		Role:        "user",
+		Kind:        proto.KindText,
+		Text:        "Continue",
+		ClientMsgID: "model-retry:s1:100:1",
+		Source:      &proto.MessageSource{Kind: proto.SourceAutoContinue},
+	}
+	limitContinue := proto.Item{
+		Role:        "user",
+		Kind:        proto.KindText,
+		Text:        "<persona-limit-continue />\ncontinue",
+		ClientMsgID: "work-wake:limit_continued:0123456789abcdef01234567",
+		Source:      &proto.MessageSource{Kind: proto.SourceAutoContinue},
+		Injected:    &proto.Injected{Kind: proto.InjectedFollowup, State: "limit_continue"},
+	}
+	workWake := proto.Item{
+		Role:        "user",
+		Kind:        proto.KindText,
+		Text:        "<persona-wake>{\"title\":\"CI\"}</persona-wake>\ncheck CI",
+		ClientMsgID: "work-wake:woke:0123456789abcdef01234567",
+		Injected:    &proto.Injected{Kind: proto.InjectedFollowup, State: "wake", Title: "CI"},
+	}
+	ciWake := userSays("ci-"+strings.Repeat("a", 64), "CI passed.\n\n<persona-wake>{\"title\":\"CI\"}</persona-wake>\ncontinue")
+
+	for _, tc := range []struct {
+		name  string
+		run   Run
+		items []proto.Item
+		want  string
+	}{
+		{
+			name: "transient error with untagged manager continuation",
+			run:  Run{MsgIDs: []string{"voice-1"}, FollowContinuations: true},
+			items: numbered(
+				userSays("voice-1", "run tests"),
+				agentSays("API Error: 529 overloaded"),
+				userSays("", "continue"),
+				agentSays("All tests passed."),
+			),
+			want: "All tests passed.",
+		},
+		{
+			name: "blocked wait with multiple untagged manager wakes",
+			run:  Run{MsgIDs: []string{"voice-1"}, FollowContinuations: true},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Waiting on CI."),
+				userSays("", "check CI"),
+				agentSays("CI still running."),
+				userSays("", "check CI"),
+				agentSays("CI passed, deployed."),
+			),
+			want: "CI passed, deployed.",
+		},
+		{
+			name: "transient error with production model-retry id and auto-continue source",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "run tests"),
+				agentSays("API Error: 529 overloaded"),
+				autoContinue,
+				agentSays("All tests passed."),
+			),
+			want: "All tests passed.",
+		},
+		{
+			name: "transient error with production model-retry id only",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "run tests"),
+				agentSays("API Error: 529 overloaded"),
+				userSays("model-retry:s1:100:1", "Continue"),
+				agentSays("All tests passed."),
+			),
+			want: "All tests passed.",
+		},
+		{
+			name: "usage-limit continue with work-wake id and auto-continue source",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "run tests"),
+				agentSays("Usage limit reached."),
+				limitContinue,
+				agentSays("All tests passed."),
+			),
+			want: "All tests passed.",
+		},
+		{
+			name: "blocked wait with production work-wake id and injected wake",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Waiting on CI."),
+				workWake,
+				agentSays("CI passed, deployed."),
+			),
+			want: "CI passed, deployed.",
+		},
+		{
+			name: "blocked wait with production CI wake id",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Waiting on CI."),
+				ciWake,
+				agentSays("CI passed, deployed."),
+			),
+			want: "CI passed, deployed.",
+		},
+		{
+			name: "work-card answer continues the run",
+			run:  Run{MsgIDs: []string{"voice-1"}},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Need confirmation."),
+				userSays("work-answer:work_1:abcdef", "Continue"),
+				agentSays("Deployed."),
+			),
+			want: "Deployed.",
+		},
+		{
+			name: "separate tagged request still bounds a continued run",
+			run:  Run{MsgIDs: []string{"voice-1"}, FollowContinuations: true},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Waiting on CI."),
+				userSays("", "check CI"),
+				agentSays("CI passed, deployed."),
+				userSays("chat-2", "separate question"),
+				agentSays("Separate answer."),
+			),
+			want: "CI passed, deployed.",
+		},
+		{
+			name: "supervision turn still bounds a continued run",
+			run:  Run{MsgIDs: []string{"voice-1"}, FollowContinuations: true},
+			items: numbered(
+				userSays("voice-1", "deploy"),
+				agentSays("Waiting on CI."),
+				userSays("", "check CI"),
+				agentSays("CI passed, deployed."),
+				sup,
+				agentSays("Internal supervision note."),
+			),
+			want: "CI passed, deployed.",
+		},
+		{
+			name: "ordinary ci channel message still bounds a normal run",
+			run:  Run{MsgIDs: []string{"chat-1"}},
+			items: numbered(
+				userSays("chat-1", "first"),
+				agentSays("First answer."),
+				userSays("ci-msg-2", "second"),
+				agentSays("Second answer."),
+			),
+			want: "First answer.",
+		},
+		{
+			name: "untagged independent request still bounds a normal standalone run",
+			run:  Run{MsgIDs: []string{"chat-1"}, Probe: "first"},
+			items: numbered(
+				userSays("chat-1", "first"),
+				agentSays("First answer."),
+				userSays("", "second"),
+				agentSays("Second answer."),
+			),
+			want: "First answer.",
+		},
+		{
+			name: "folded run keeps auto-continue answer in first part",
+			run:  Run{MsgIDs: []string{"wechat-1", "wechat-2"}},
+			items: numbered(
+				userSays("wechat-1", "first"),
+				agentSays("API Error: 529 overloaded"),
+				autoContinue,
+				agentSays("First done."),
+				userSays("wechat-2", "second"),
+				agentSays("Second done."),
+			),
+			want: "First done.\n\nSecond done.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &pagedSource{page: 2, items: tc.items}
+			rd, err := ReadTurn(t.Context(), src, &tc.run)
+			if err != nil || !rd.Found || !rd.Words || rd.Answer != tc.want {
+				t.Fatalf("ReadTurn = %+v, %v; want Found=true, Words=true, Answer=%q", rd, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("wordless first turn duration does not finish pending continuation", func(t *testing.T) {
+		dur := proto.Item{Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{DurationMS: 500}}
+		src := &pagedSource{page: 2, items: numbered(
+			userSays("voice-1", "run tests"),
+			proto.Item{Role: "system", Kind: proto.KindNotice, Text: transcript.APIErrorPrefix + "529 overloaded"},
+			dur,
+			autoContinue,
+		)}
+		if rd, err := ReadTurn(t.Context(), src, &Run{MsgIDs: []string{"voice-1"}}); err != nil || rd.Found {
+			t.Fatalf("pending continuation should keep waiting: %+v, %v", rd, err)
+		}
+	})
+}
+
 // A message sent while an earlier one waited is folded into one run: once both are in, each message's own answer, in
 // the conversation's order, read across pages.
 func TestReadTurnFoldedAcrossPages(t *testing.T) {
@@ -172,7 +496,7 @@ func TestReadTurnFoldedAcrossPages(t *testing.T) {
 		userSays("voice-1", "fix it"), toolUse, toolResult, agentSays("fixed"), duration,
 		userSays("voice-2", "and lint"), toolUse, toolResult, agentSays("lint clean"), duration)}
 	rd, err := ReadTurn(context.Background(), src, second)
-	if err != nil || !rd.Found || rd.Answer != "fixed\n\nlint clean" {
+	if err != nil || !rd.Found || rd.Answer != "fixed\n\nlint clean" || !rd.Completed {
 		t.Fatalf("%+v %v", rd, err)
 	}
 	if src.after[0] != 1 {
@@ -192,6 +516,11 @@ func TestFoldedRunAnswer(t *testing.T) {
 		all   bool
 	}{
 		{"two turns", []proto.Item{userSays("wechat-1", "一"), toolUse, toolResult, agentSays("答一"), userSays("wechat-2", "二"), toolUse, toolResult, agentSays("答二")}, "答一|答二", true},
+		{"another chat between folded turns", []proto.Item{
+			userSays("wechat-1", "first"), agentSays("first answer"),
+			userSays("wechat-other", "another chat"), agentSays("unrelated answer"),
+			userSays("wechat-2", "second"), agentSays("second answer"),
+		}, "first answer|second answer", true},
 		{"the later one first", []proto.Item{userSays("wechat-2", "二"), agentSays("答二"), userSays("wechat-1", "一"), agentSays("答一")}, "答二|答一", true},
 		{"taken in mid-turn", []proto.Item{userSays("wechat-1", "一"), toolUse, userSays("wechat-2", "二"), toolResult, agentSays("一起答")}, "一起答", true},
 		{"one not in yet", []proto.Item{userSays("wechat-1", "一"), agentSays("答一")}, "", false},
@@ -203,9 +532,264 @@ func TestFoldedRunAnswer(t *testing.T) {
 			t.Errorf("%s: %q, %v; want %q, %v", c.name, texts(got), all, c.want, c.all)
 		}
 	}
-	if got, _ := RunAnswer(&Run{MsgIDs: []string{"wechat-1"}}, []proto.Item{userSays("wechat-1", "一"), agentSays("答一"), userSays("x", "y"), agentSays("答y")}); texts(got) != "答y" {
-		t.Errorf("one message: %q (as before: the last words)", texts(got))
+	if got, all := RunAnswer(&Run{MsgIDs: []string{"wechat-1"}}, []proto.Item{userSays("wechat-1", "一"), agentSays("答一"), userSays("x", "y"), agentSays("答y")}); !all || texts(got) != "答一" {
+		t.Errorf("one message: %q, %v; want the first answer, true", texts(got), all)
 	}
+}
+
+// A supervision turn injected after a channel message's answer in the same main conversation must not overwrite the
+// channel message's own answer (for either single-message or folded runs).
+func TestRunAnswerIsolatesSupervisionTurns(t *testing.T) {
+	sup := proto.Item{Role: "user", Kind: proto.KindText, Text: "督办检查任务", Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
+	single := []proto.Item{
+		userSays("feishu-1", "帮我查一下状态"),
+		agentSays("状态正常"),
+		sup,
+		agentSays("内部督办结论"),
+	}
+	if got, all := RunAnswer(&Run{MsgIDs: []string{"feishu-1"}}, single); !all || texts(got) != "状态正常" {
+		t.Fatalf("single message hijacked by supervision turn: %q, all=%v", texts(got), all)
+	}
+	folded := []proto.Item{
+		userSays("feishu-1", "问题一"),
+		agentSays("答一"),
+		sup,
+		agentSays("内部督办一"),
+		userSays("feishu-2", "问题二"),
+		agentSays("答二"),
+		sup,
+		agentSays("内部督办二"),
+	}
+	if got, all := RunAnswer(&Run{MsgIDs: []string{"feishu-1", "feishu-2"}}, folded); !all || texts(got) != "答一|答二" {
+		t.Fatalf("folded run hijacked by supervision turns: %q, all=%v", texts(got), all)
+	}
+}
+
+// Reading.Completed is scoped strictly to the last answered turn: an earlier folded turn's turn_duration or an
+// injected supervision turn's turn_duration must not mark a truncated current reply as Completed/EndDone on offline.
+func TestReadTurnCompletedScopedToLastTurn(t *testing.T) {
+	userWithID := func(id, clientID, text string) proto.Item {
+		return proto.Item{ID: id, Role: "user", Kind: proto.KindText, Text: text, ClientMsgID: clientID}
+	}
+	durFor := func(userItemID string) proto.Item {
+		return proto.Item{Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{DurationMS: 5, UserItemID: userItemID}}
+	}
+	plainDur := proto.Item{Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{DurationMS: 5}}
+	sup := proto.Item{ID: "sup-1", Role: "user", Kind: proto.KindText, Text: "supervision check", Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
+
+	t.Run("folded_first_complete_second_truncated", func(t *testing.T) {
+		first := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+		second := &Run{Base: 3, MsgIDs: []string{"m2"}, Started: t0.Add(10 * time.Second), Seen: true}
+		second.Fold(first)
+		src := &pagedSource{page: 10, items: numbered(
+			userWithID("u1", "m1", "first question"),
+			agentSays("first answer"),
+			durFor("u1"),
+			userWithID("u2", "m2", "second question"),
+			agentSays("partial second answer"),
+		)}
+		rd, err := ReadTurn(context.Background(), src, second)
+		if err != nil || !rd.Found {
+			t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+		}
+		if rd.Answer != "first answer\n\npartial second answer" {
+			t.Fatalf("Answer = %q", rd.Answer)
+		}
+		if rd.Completed {
+			t.Fatalf("second turn has no TurnDuration, want Completed=false: %+v", rd)
+		}
+		res := second.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: true})
+		if res == nil || res.End != EndOffline {
+			t.Fatalf("truncated second turn offline: got %+v, want EndOffline", res)
+		}
+	})
+
+	t.Run("folded_second_gets_stale_first_turn_duration", func(t *testing.T) {
+		first := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+		second := &Run{Base: 2, MsgIDs: []string{"m2"}, Started: t0.Add(10 * time.Second), Seen: true}
+		second.Fold(first)
+		src := &pagedSource{page: 10, items: numbered(
+			userWithID("u1", "m1", "first question"),
+			agentSays("first answer"),
+			userWithID("u2", "m2", "second question"),
+			agentSays("partial second answer"),
+			durFor("u1"),
+		)}
+		rd, err := ReadTurn(context.Background(), src, second)
+		if err != nil || !rd.Found {
+			t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+		}
+		if rd.Completed {
+			t.Fatalf("stale TurnDuration for u1 must not complete u2: %+v", rd)
+		}
+		res := second.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: true})
+		if res == nil || res.End != EndOffline {
+			t.Fatalf("offline with mismatched UserItemID: got %+v, want EndOffline", res)
+		}
+	})
+
+	t.Run("trailing_completed_supervision_turn_does_not_complete_partial_reply", func(t *testing.T) {
+		r := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+		src := &pagedSource{page: 10, items: numbered(
+			userWithID("u1", "m1", "check status"),
+			agentSays("half written reply"),
+			sup,
+			agentSays("supervision done"),
+			durFor("sup-1"),
+		)}
+		rd, err := ReadTurn(context.Background(), src, r)
+		if err != nil || !rd.Found {
+			t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+		}
+		if rd.Answer != "half written reply" {
+			t.Fatalf("Answer = %q, want half written reply", rd.Answer)
+		}
+		if rd.Completed {
+			t.Fatalf("completed supervision turn must not mark partial user reply Completed: %+v", rd)
+		}
+		res := r.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: true})
+		if res == nil || res.End != EndOffline {
+			t.Fatalf("offline after partial reply + supervision turn: got %+v, want EndOffline", res)
+		}
+	})
+
+	t.Run("supervision_turn_duration_in_tail_with_no_user_answer_before_it", func(t *testing.T) {
+		r := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+		src := &pagedSource{page: 10, items: numbered(
+			userWithID("u1", "m1", "check status"),
+			sup,
+			agentSays("supervision done"),
+			plainDur,
+		)}
+		rd, err := ReadTurn(context.Background(), src, r)
+		if err != nil || !rd.Found {
+			t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+		}
+		if rd.Answer != "" || rd.Completed {
+			t.Fatalf("the supervision turn cannot answer or complete the channel run: %+v", rd)
+		}
+	})
+
+	t.Run("last_turn_with_own_turn_duration_preserves_EndDone_on_offline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			dur  proto.Item
+		}{
+			{"matching_user_item_id", durFor("u2")},
+			{"plain_closing_turn_duration", plainDur},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				first := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+				second := &Run{Base: 3, MsgIDs: []string{"m2"}, Started: t0.Add(10 * time.Second), Seen: true}
+				second.Fold(first)
+				src := &pagedSource{page: 10, items: numbered(
+					userWithID("u1", "m1", "first question"),
+					agentSays("first answer"),
+					durFor("u1"),
+					userWithID("u2", "m2", "second question"),
+					agentSays("second complete answer"),
+					tc.dur,
+					sup,
+					agentSays("supervision note"),
+					durFor("sup-1"),
+				)}
+				rd, err := ReadTurn(context.Background(), src, second)
+				if err != nil || !rd.Found {
+					t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+				}
+				if rd.Answer != "first answer\n\nsecond complete answer" {
+					t.Fatalf("Answer = %q", rd.Answer)
+				}
+				if !rd.Completed {
+					t.Fatalf("last turn has its own TurnDuration, want Completed=true: %+v", rd)
+				}
+				res := second.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: true})
+				if res == nil || res.End != EndDone {
+					t.Fatalf("completed turn offline: got %+v, want EndDone", res)
+				}
+			})
+		}
+	})
+
+	t.Run("trailing_supervision_failure_or_interrupt_does_not_pollute_stopped_or_endOf", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			notice string
+		}{
+			{"interrupted", transcript.InterruptedNotice},
+			{"api_error", transcript.APIErrorPrefix + "overloaded"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+				src := &pagedSource{page: 10, items: numbered(
+					userWithID("u1", "m1", "check status"),
+					agentSays("all systems healthy"),
+					durFor("u1"),
+					sup,
+					proto.Item{Role: "system", Kind: proto.KindNotice, Text: tc.notice},
+				)}
+				rd, err := ReadTurn(context.Background(), src, r)
+				if err != nil || !rd.Found {
+					t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+				}
+				if rd.Answer != "all systems healthy" {
+					t.Fatalf("Answer = %q, want all systems healthy", rd.Answer)
+				}
+				if rd.Stopped != "" {
+					t.Fatalf("trailing supervision %s polluted Reading.Stopped: %q", tc.name, rd.Stopped)
+				}
+				if !rd.Completed {
+					t.Fatalf("expected Completed=true, got %+v", rd)
+				}
+				for _, offline := range []bool{false, true} {
+					res := r.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: offline})
+					if res == nil || res.End != EndDone {
+						t.Fatalf("offline=%v: got %+v, want EndDone", offline, res)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("queued_supervision_mid_turn_does_not_truncate_answer_or_completion", func(t *testing.T) {
+		queuedSup := proto.Item{
+			ID:     "sup-queued",
+			Role:   "user",
+			Kind:   proto.KindText,
+			Text:   "supervision reminder absorbed mid-turn",
+			Queued: true,
+			Source: &proto.MessageSource{Kind: proto.SourceSupervision},
+		}
+		r := &Run{Base: 0, MsgIDs: []string{"m1"}, Started: t0, Seen: true}
+		src := &pagedSource{page: 10, items: numbered(
+			userWithID("u1", "m1", "check deploy"),
+			agentSays("checking deploy logs..."),
+			toolUse,
+			toolResult,
+			queuedSup,
+			agentSays("deploy succeeded cleanly"),
+			durFor("u1"),
+			sup,
+			proto.Item{Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice},
+		)}
+		rd, err := ReadTurn(context.Background(), src, r)
+		if err != nil || !rd.Found {
+			t.Fatalf("ReadTurn failed: %+v %v", rd, err)
+		}
+		if rd.Answer != "deploy succeeded cleanly" {
+			t.Fatalf("queued supervision truncated answer: got %q, want %q", rd.Answer, "deploy succeeded cleanly")
+		}
+		if rd.Stopped != "" {
+			t.Fatalf("unexpected Stopped=%q", rd.Stopped)
+		}
+		if !rd.Completed {
+			t.Fatalf("queued supervision broke Completed detection: %+v", rd)
+		}
+		res := r.Decide(rd, Look{Now: t0.Add(time.Minute), Offline: true})
+		if res == nil || res.End != EndDone {
+			t.Fatalf("completed turn with mid-turn queued supervision offline: got %+v, want EndDone", res)
+		}
+	})
 }
 
 // Whole-turn durations follow the answers but do not turn them into unfinished parts.
@@ -395,5 +979,228 @@ func TestFoldedRunQueuedInterruptedDoesNotFinishEarly(t *testing.T) {
 	}
 	if rd.Found {
 		t.Fatalf("folded run with queued message should not finish early on stopped notice: %+v", rd)
+	}
+}
+
+// When an active synthetic projection inflated r.Base and the exported transcript later renumbered under a new history
+// so the queued channel message and its reply land at seq <= r.Base, ReadTurn rescans from seq 0 and recovers the turn
+// without mutating r.Base.
+func TestReadTurnRescansWhenHistoryChangesAndSeqShrinksBelowBase(t *testing.T) {
+	src := &pagedSource{
+		page:    3,
+		history: "agy:s1:projected:export1",
+		toSeq:   6,
+		items: numbered(
+			userSays("", "check status"),
+			agentSays("older reply without id"),
+			userSays("feishu-m1", "check status"),
+			agentSays("older reply with other id"),
+			userSays("feishu-m2", "check status"),
+			agentSays("queued reply after export"),
+		),
+	}
+	run := &Run{
+		ID:          "fb_m2",
+		Base:        12,
+		BaseHistory: "agy:s1:projected:live1",
+		MsgIDs:      []string{"feishu-m2"},
+		Probe:       "check status",
+		Started:     t0,
+	}
+	rd, err := ReadTurn(context.Background(), src, run)
+	if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "queued reply after export" || rd.Last != 6 || rd.History != "agy:s1:projected:export1" {
+		t.Fatalf("rescanned reading: %+v err=%v", rd, err)
+	}
+	if run.Base != 12 || run.BaseHistory != "agy:s1:projected:live1" {
+		t.Fatalf("ReadTurn mutated run base/history: %+v", run)
+	}
+	if len(src.after) < 2 || src.after[0] != 12 || src.after[1] != 0 {
+		t.Fatalf("expected initial read at 12 then rescan from 0, got %v", src.after)
+	}
+}
+
+// Even when the renumbered transcript later grows past the original inflated r.Base (to_seq >= r.Base), a changed
+// history generation still triggers the safe rescan and recovers the queued message at seq <= r.Base.
+func TestReadTurnRescansWhenHistoryChangesAndTranscriptGrowsPastBase(t *testing.T) {
+	src := &pagedSource{
+		page:    4,
+		history: "agy:s1:projected:export2",
+		items: numbered(
+			userSays("feishu-m1", "earlier turn"),
+			agentSays("earlier reply"),
+			userSays("feishu-m2", "queued question"),
+			toolUse, toolResult, toolUse, toolResult, toolUse, toolResult,
+			agentSays("long queued turn answer"),
+		),
+	}
+	run := &Run{
+		Base:        8, // transcript ends at seq 10 (> 8), but feishu-m2 landed at seq 3 (<= 8)
+		BaseHistory: "agy:s1:projected:live1",
+		MsgIDs:      []string{"feishu-m2"},
+		Probe:       "queued question",
+		Started:     t0,
+	}
+	rd, err := ReadTurn(context.Background(), src, run)
+	if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "long queued turn answer" || rd.Last != 10 {
+		t.Fatalf("grown-past-base rescan: %+v err=%v", rd, err)
+	}
+}
+
+// An older persisted run (BaseHistory == "") or older node without history still recovers when to_seq shrinks below Base,
+// while an older node that omits both history and to_seq does not trigger spurious rescans.
+func TestReadTurnRescansOnSeqShrinkWithoutBaseHistory(t *testing.T) {
+	src := &pagedSource{
+		page:  4,
+		toSeq: 4,
+		items: numbered(
+			userSays("feishu-m1", "first"),
+			agentSays("first reply"),
+			userSays("feishu-m2", "second"),
+			agentSays("second reply"),
+		),
+	}
+	rd, err := ReadTurn(context.Background(), src, &Run{Base: 10, MsgIDs: []string{"feishu-m2"}, Started: t0})
+	if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "second reply" || rd.Last != 4 {
+		t.Fatalf("shrink without history: %+v err=%v", rd, err)
+	}
+
+	// Older node omitting to_seq (decoded as 0) and history: must not rescan.
+	legacy := &pagedSource{page: 4, items: numbered(userSays("feishu-m1", "first"), agentSays("first reply"))}
+	// Make ItemsAfter return to=0 when empty by simulating an older node with a custom wrapper.
+	rd, err = ReadTurn(context.Background(), legacyZeroSpan{legacy}, &Run{Base: 10, MsgIDs: []string{"feishu-m2"}, Started: t0})
+	if err != nil || rd.Found || rd.Rescanned {
+		t.Fatalf("older node without to_seq should not rescan: %+v err=%v", rd, err)
+	}
+	if !slices.Equal(legacy.after, []int{10}) {
+		t.Fatalf("older node unexpectedly rescanned: %v", legacy.after)
+	}
+}
+
+type legacyZeroSpan struct{ *pagedSource }
+
+func (l legacyZeroSpan) ItemsAfter(ctx context.Context, after int) ([]proto.Item, bool, int, string, error) {
+	items, more, _, _, err := l.pagedSource.ItemsAfter(ctx, after)
+	return items, more, 0, "", err
+}
+
+// Rescanning from seq 0 must never false-match an older turn carrying the same text:
+// - runs with MsgIDs match only by exact client_msg_id;
+// - Probe-only runs reject items at or before Base that have a client_msg_id, no timestamp, or TS < WaitFrom().
+func TestReadTurnRescanDoesNotFalseMatchOlderTurnWithSameText(t *testing.T) {
+	t.Run("msg_ids_never_fall_back_to_probe", func(t *testing.T) {
+		items := numbered(
+			userSays("", "ok"),
+			agentSays("older turn reply"),
+		)
+		items[0].TS = t0.Add(time.Second) // even with TS >= WaitFrom (e.g., clock skew)
+		src := &pagedSource{page: 4, history: "h2", toSeq: 2, items: items}
+		run := &Run{Base: 10, BaseHistory: "h1", MsgIDs: []string{"feishu-m2"}, Probe: "ok", Started: t0}
+		rd, err := ReadTurn(context.Background(), src, run)
+		if err != nil || rd.Found || rd.Answer != "" {
+			t.Fatalf("msg_ids run falsely matched older turn via probe: %+v err=%v", rd, err)
+		}
+	})
+
+	t.Run("probe_only_rejects_old_or_untimed_items_and_matches_fresh_item", func(t *testing.T) {
+		old := userSays("", "ok")
+		old.TS = t0.Add(-time.Second)
+		untimed := userSays("", "ok")
+		otherID := userSays("other-1", "ok")
+		otherID.TS = t0.Add(time.Second)
+
+		src := &pagedSource{page: 4, history: "h2", toSeq: 6, items: numbered(
+			old, agentSays("old reply"),
+			untimed, agentSays("untimed reply"),
+			otherID, agentSays("other id reply"),
+		)}
+		run := &Run{Base: 10, BaseHistory: "h1", Probe: "ok", Started: t0}
+		rd, err := ReadTurn(context.Background(), src, run)
+		if err != nil || rd.Found || rd.Answer != "" {
+			t.Fatalf("probe-only run falsely matched old/untimed/other-id turn: %+v err=%v", rd, err)
+		}
+
+		// Once the real message lands with TS >= WaitFrom and no client_msg_id, probe-only recovers it.
+		fresh := userSays("", "ok")
+		fresh.TS = t0.Add(2 * time.Second)
+		src.toSeq = 8
+		src.items = numbered(
+			old, agentSays("old reply"),
+			untimed, agentSays("untimed reply"),
+			otherID, agentSays("other id reply"),
+			fresh, agentSays("fresh reply"),
+		)
+		rd, err = ReadTurn(context.Background(), src, run)
+		if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "fresh reply" {
+			t.Fatalf("probe-only run did not recover fresh message: %+v err=%v", rd, err)
+		}
+
+		// Without Started (WaitFrom is zero), probe-only must not match at or before Base.
+		rd, err = ReadTurn(context.Background(), src, &Run{Base: 10, BaseHistory: "h1", Probe: "ok"})
+		if err != nil || rd.Found {
+			t.Fatalf("probe-only without WaitFrom should not match before Base: %+v err=%v", rd, err)
+		}
+	})
+}
+
+// Unnamed held runs never rescan from seq 0 (which would re-deliver an already-answered turn),
+// while folded runs recover when an earlier folded message landed at or before Base and a later one landed after Base.
+func TestReadTurnRescanRespectsHeldAndFoldedSemantics(t *testing.T) {
+	t.Run("held_unnamed_does_not_rescan", func(t *testing.T) {
+		src := &pagedSource{
+			page:    4,
+			history: "h2",
+			toSeq:   2,
+			items:   numbered(userSays("feishu-m1", "first"), agentSays("already answered")),
+		}
+		held := &Run{Base: 10, BaseHistory: "h1", Held: true, Started: t0}
+		rd, err := ReadTurn(context.Background(), src, held)
+		if err != nil || rd.Answer != "" || rd.Rescanned {
+			t.Fatalf("held run should not rescan or replay older answer: %+v err=%v", rd, err)
+		}
+		if !slices.Equal(src.after, []int{10}) {
+			t.Fatalf("held run rescanned: %v", src.after)
+		}
+	})
+
+	t.Run("folded_message_split_across_base", func(t *testing.T) {
+		duration := proto.Item{Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{DurationMS: 5}}
+		src := &pagedSource{
+			page:    4,
+			history: "h2",
+			items: numbered(
+				userSays("feishu-m0", "before"), agentSays("before reply"), duration,
+				userSays("feishu-m1", "first folded"), agentSays("first answer"), duration,
+				userSays("feishu-m2", "second folded"), agentSays("second answer"), duration,
+			),
+		}
+		// Base=6 sits between m1 (seq 4) and m2 (seq 7), while history changed from h1 to h2.
+		folded := &Run{Base: 6, BaseHistory: "h1", MsgIDs: []string{"feishu-m1", "feishu-m2"}, Started: t0}
+		rd, err := ReadTurn(context.Background(), src, folded)
+		if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "first answer\n\nsecond answer" {
+			t.Fatalf("folded rescan across Base: %+v err=%v", rd, err)
+		}
+	})
+}
+
+// HoldIn, AskAgainIn, and Fold keep BaseHistory aligned across renumbers so continuations never stay stuck on an
+// inflated pre-export seq.
+func TestRunHistoryTransitionsOnRenumber(t *testing.T) {
+	r := &Run{ID: "r1", Base: 20, BaseHistory: "h_live", Started: t0, MsgIDs: []string{"m1"}, FollowContinuations: true}
+	r.HoldIn(7, "h_export", true, t0.Add(time.Minute))
+	if r.Base != 7 || r.BaseHistory != "h_export" || !r.Held || r.FollowContinuations {
+		t.Fatalf("HoldIn after renumber: %+v", r)
+	}
+
+	a := &Run{ID: "r2", Base: 20, BaseHistory: "h_live", Started: t0, MsgIDs: []string{"m2"}, FollowContinuations: true}
+	a.AskAgainIn(7, "h_export", true, "m2-again", "please answer", t0.Add(time.Minute))
+	if a.Base != 7 || a.BaseHistory != "h_export" || !a.Asked() || a.FollowContinuations {
+		t.Fatalf("AskAgainIn after renumber: %+v", a)
+	}
+
+	earlier := &Run{ID: "o1", Base: 20, BaseHistory: "h_live", Started: t0, MsgIDs: []string{"m1"}}
+	later := &Run{ID: "o2", Base: 12, BaseHistory: "h_export", Started: t0.Add(10 * time.Second), MsgIDs: []string{"m2"}}
+	later.Fold(earlier)
+	if later.Base != 12 || later.BaseHistory != "h_live" {
+		t.Fatalf("Fold across history rewrite should keep smaller Base and earlier BaseHistory: %+v", later)
 	}
 }

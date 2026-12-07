@@ -22,8 +22,11 @@ larkTop
 loadAll
 newAssistant
 openAbout
+openAdvancedSettings
 openAgent
+openAgentSettings
 openAgentsFresh
+openAlarms
 openAllWork
 openAppearance
 openAssistant
@@ -54,6 +57,7 @@ openConnectorMessages
 openConnectorPlugin
 openConnectorTelegram
 openConnectors
+openCoreTask
 openDayCatchUp
 openDayRecap
 openDesktopSheet
@@ -87,13 +91,16 @@ openInboxFirst
 openInboxItem
 openInboxRule
 openInboxSources
+openIntegrations
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
+openLabsSettings
 openLauncherDetails
 openLauncherEditor
 openLauncherPage
 openLauncherPicker
+openLinkSwitch
 openLinkURL
 openLiveScreenSettings
 openLocalProxy
@@ -105,8 +112,11 @@ openMacTodo
 openMachineClipboard
 openMachineDetail
 openMachineFiles
+openMachineLimit
+openMachineMonitor
 openMachinePage
 openMachines
+openMachinesFootnote
 openMailLabel
 openMailThread
 openManagerPage
@@ -144,6 +154,7 @@ openPeople
 openPeopleQuery
 openPermissionModes
 openPersona
+openPersonalTodos
 openPlugin
 openPluginMarket
 openPluginMarkets
@@ -157,6 +168,7 @@ openRecapsFresh
 openRecording
 openReportRecord
 openRescheduleTitled
+openResourcesSection
 openSSHTunnel
 openScreenDemo
 openScreenFresh
@@ -187,12 +199,15 @@ openTerminalTips
 openTerminalsPage
 openThreadAt
 openTodoDetail
+openTodoPlace
 openTodoTitled
+openTodosChoice
 openTokenUsage
 openTranslationSettings
 openTriageSettings
 openUploadDemo
 openUrgentCallSettings
+openUsageMap
 openViewedImage
 openVoice
 openWelcome
@@ -221,8 +236,13 @@ showAssistantSwitcher
 showAttachCamera
 showAutoScroll
 showAvatarCrop
+showAvatarCropColor
 showAvatarCropName
+showAvatarCropPage
 showAvatarDelete
+showAvatarDropTarget
+showAvatarEdit
+showAvatarStatePicture
 showBlankLanding
 showBrowserLoginSample
 showButtonContrast
@@ -247,6 +267,7 @@ showCloseoutSample
 showCompactChrome
 showComposerPhoto
 showConnection
+showConnectionAddresses
 showConnectionCycle
 showContexts
 showContinuityShadow
@@ -283,7 +304,11 @@ showFreezeProbe
 showFromSeq
 showFullOutput
 showGitReload
+showGroupAccess
 showHandOffNewAgent
+showHealthActivityExample
+showHealthHomeTrendsExample
+showHealthItemsEditor
 showHealthTrends
 showHerdrStart
 showHomeState
@@ -306,6 +331,7 @@ showInboxSuggestionEdit
 showInboxSuggestionStale
 showInboxTodo
 showInfo
+showIntakeSyncStatus
 showJumpPerf
 showKeyMods
 showKnowledgeDay
@@ -328,6 +354,8 @@ showLauncherCheck
 showLauncherHelp
 showLiftLines
 showListOffset
+showLocationAlwaysOffer
+showLocationLevel
 showLookBlink
 showLoopDraft
 showMacDropCover
@@ -348,6 +376,7 @@ showMinutesSearch
 showMinutesTab
 showModelConfigSheet
 showModelSearch
+showModules
 showNewAgentPrompt
 showNewChat
 showNewMain
@@ -425,6 +454,7 @@ showSwiftUIJumps
 showSystemCallService
 showTaskBoard
 showTaskDetail
+showTellHealthResult
 showTerminalUpload
 showTerminalsUnlinked
 showTestNotification
@@ -439,6 +469,7 @@ showUnlockWithoutAuth
 showUpcomingSample
 showUrgentCallSample
 showUrgentCallSampleTitle
+showUsageCardsDemo
 showViewerChromeHidden
 showViewerDecodeDelay
 showViewerDecodeDuringPan

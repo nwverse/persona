@@ -2,6 +2,7 @@ import Foundation
 import HealthKit
 import Testing
 import UIKit
+import UserNotifications
 @testable import Persona
 import PersonaWire
 
@@ -84,6 +85,12 @@ struct PhoneToolsTests {
             "phone_health_write_sample",
             "phone_workouts_recent",
             "phone_workout_detail",
+            // Every Apple Health type sample by sample (#13740)
+            "phone_health_types",
+            "phone_health_samples",
+            "phone_health_sources",
+            "phone_health_request_access",
+            "phone_health_watch",
             "phone_photos_recent",
             "phone_photo_get",
             "phone_device_info",
@@ -122,6 +129,14 @@ struct PhoneToolsTests {
         for name in expected where Self.offered(name) {
             #expect(names.contains(name), "missing tool \(name)")
         }
+    }
+
+    @Test func phoneNotifyContentHonorsHush() {
+        let audible = NotificationsTool.notificationContent(title: "Build", body: "Finished", hush: false)
+        let hushed = NotificationsTool.notificationContent(title: "Build", body: "Finished", hush: true)
+        #expect(audible.sound != nil)
+        #expect(hushed.sound == nil)
+        #expect(hushed.title == audible.title && hushed.body == audible.body)
     }
 
     // MARK: - Enabled specs
@@ -164,11 +179,11 @@ struct PhoneToolsTests {
         for source in [PhoneDataSource.contacts, .calendar, .reminders, .location, .photos, .notifications] {
             #expect(source.asksWhenUsed, "\(source) asks the first time a tool uses it")
             #expect(source.offered(.notDetermined) && source.offered(.granted))
-            #expect(!source.offered(.denied))
+            #expect(!source.offered(.denied) && !source.offered(.unavailable))
         }
         for source in [PhoneDataSource.health, .alarms, .media, .home] {
             #expect(!source.asksWhenUsed, "\(source) asks only from Settings")
-            #expect(!source.offered(.notDetermined) && source.offered(.granted))
+            #expect(!source.offered(.notDetermined) && !source.offered(.unavailable) && source.offered(.granted))
         }
         let calendar = PhoneDataSource.calendar, reminders = PhoneDataSource.reminders
         let before = (calendar.isEnabled, reminders.isEnabled)

@@ -3,15 +3,14 @@
 // the theme color in four steps by rank. Its line says today's and the last 30 days' tokens; a clicked day (or the
 // arrow keys on the grid) shows that day's tokens and four kinds. Read when the page opens and when the tab comes back
 // to the front, never on a timer. Not on the first screen: a lazy import, its strings the namespace `tokencalendar`.
-// The line opens Token usage (#10042, TokenUsagePage.tsx) in a dialog (a sheet on a phone), in this chunk (a chunk of
-// its own would name itself on the first screen); there the calendar is drawn again with only a picked day's line
-// (`page`).
+// The line opens the Resources page at its token usage (#21789; it was a dialog, #10042), where Token usage
+// (TokenUsagePage.tsx) draws the calendar again with only a picked day's line (`page`).
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { formatDate, formatNumber, t } from "../../i18n";
+import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
+import { navigate } from "../../lib/router";
+import { formatTokens } from "../../lib/tokens";
 import { calendarLayout, dayTotal, fetchUsageDays, lastDays, weeksThatFit, type UsageDay, type UsageDays } from "../../lib/usage-history";
-import { Dialog } from "../../ui/atoms";
-import TokenUsage from "./TokenUsagePage";
 
 // The squares' size and spacing (the iPhone's Theme.Heat, a little smaller for a page's 13 px text), and the theme
 // color's strength at each step above none: inline, so no class is added to the first screen's styles.
@@ -27,7 +26,6 @@ function fill(level: number): string {
   return level >= STEPS.length ? "var(--accent)" : `color-mix(in srgb, var(--accent) ${STEPS[level - 1]}%, transparent)`;
 }
 
-const short = (n: number) => formatNumber(n, { notation: "compact", maximumSignificantDigits: 3 });
 const utc = (date: string) => new Date(`${date}T00:00:00Z`);
 const dayName = (date: string) => formatDate(utc(date), { month: "short", day: "numeric", weekday: "short", timeZone: "UTC" });
 
@@ -54,7 +52,6 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
   const data = days !== undefined ? days : own;
   const [width, setWidth] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
-  const [opened, setOpened] = useState(false);
   // The squares' room, measured where they are drawn: a narrower window shows fewer weeks.
   const measure = useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
@@ -83,16 +80,16 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
       <div className="text-meta text-ink-2" aria-live="polite">
         {day && picked ? (
           <>
-            <div>{tRich("tokencalendar.day_line", { day: <b className="font-semibold text-ink">{dayName(picked)}</b>, tokens: <b className="font-semibold text-ink">{short(dayTotal(day))}</b> })}</div>
+            <div>{tRich("tokencalendar.day_line", { day: <b className="font-semibold text-ink">{dayName(picked)}</b>, tokens: <b className="font-semibold text-ink">{formatTokens(dayTotal(day))}</b> })}</div>
             <div className="mt-0.5 text-submeta">
-              {t("tokencalendar.kinds", { input: short(day.in ?? 0), output: short(day.out ?? 0), write: short(day.cache_write ?? 0), read: short(day.cache_read ?? 0) })}
+              {t("tokencalendar.kinds", { input: formatTokens(day.in ?? 0), output: formatTokens(day.out ?? 0), write: formatTokens(day.cache_write ?? 0), read: formatTokens(day.cache_read ?? 0) })}
             </div>
           </>
         ) : page ? null : (
-          <button type="button" onClick={() => setOpened(true)} title={t("tokencalendar.open_page")} aria-haspopup="dialog" className="text-left hover:underline" data-token-calendar-line>
+          <button type="button" onClick={() => navigate({ name: "machines" }, false, { resourcesSection: "tokens" })} title={t("tokencalendar.open_page")} className="text-left hover:underline" data-token-calendar-line>
             {tRich("tokencalendar.line", {
-              today: <b className="font-semibold text-ink">{short(lastDays(data.days, 1))}</b>,
-              month: <b className="font-semibold text-ink">{short(lastDays(data.days, 30))}</b>,
+              today: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 1))}</b>,
+              month: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 30))}</b>,
             })}
           </button>
         )}
@@ -115,7 +112,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
           <div
             role="img"
             tabIndex={0}
-            aria-label={picked && day ? t("tokencalendar.read_day", { day: dayName(picked), tokens: short(dayTotal(day)) }) : t("tokencalendar.grid")}
+            aria-label={picked && day ? t("tokencalendar.read_day", { day: dayName(picked), tokens: formatTokens(dayTotal(day)) }) : t("tokencalendar.grid")}
             onKeyDown={(e) => {
               const by = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 }[e.key];
               if (by) {
@@ -132,7 +129,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
                 ) : (
                   <span
                     key={cell.date}
-                    title={`${dayName(cell.date)} · ${short(dayTotal(byDate.get(cell.date) ?? { date: cell.date }))}`}
+                    title={`${dayName(cell.date)} · ${formatTokens(dayTotal(byDate.get(cell.date) ?? { date: cell.date }))}`}
                     onClick={() => setPicked(picked === cell.date ? null : cell.date)}
                     style={{
                       background: fill(cell.level),
@@ -149,11 +146,6 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
           </div>
         </div>
       </div>
-      {!page && (
-        <Dialog open={opened} onClose={() => setOpened(false)} title={t("tokencalendar.title")} width={720}>
-          {opened && <TokenUsage />}
-        </Dialog>
-      )}
     </div>
   );
 }

@@ -6,8 +6,9 @@ import "strings"
 // hub an extension's token may call names one (extmgr/extension_scopes.go); a route naming none is for full tokens
 // only.
 const (
-	ScopeKBRead  = "kb.read"
-	ScopeKBWrite = "kb.write"
+	ScopeKBImportStatus = "kb.import_status"
+	ScopeKBRead         = "kb.read"
+	ScopeKBWrite        = "kb.write"
 	// ScopeSentRead reveals which archived messages Persona sent as the user (kb.day).
 	ScopeSentRead      = "sent.read"
 	ScopeInboxRead     = "inbox.read"
@@ -15,13 +16,38 @@ const (
 	ScopeAgentsRead    = "agents.read"
 	ScopeAgentsControl = "agents.control"
 	ScopeMachinesRead  = "machines.read"
-	ScopeNotify        = "notify"
-	ScopeAssistantAsk  = "assistant.ask"
-	ScopeTodosRead     = "todos.read"
-	ScopeTodosWrite    = "todos.write"
-	// ScopeLeadersRead: being told of the leader conversations (leader.changed) and what they report (leader.report),
-	// and listing them (GET /api/v1/assistant/leaders); #3484.
+	// ScopeMachinesPair lets an extension request a one-time active-mode pairing link (machines.pair_link) for a
+	// pending link computer and read its connection status (machines.status). Granted by name only; newly added
+	// computers still wait for the owner's "This is my computer" confirmation.
+	ScopeMachinesPair = "machines.pair"
+	// ScopeLaunchersRead opens the read-only launcher list (GET /api/v1/launchers) through a redacted selector view:
+	// a launcher's name, display name, kind, agent, model, small model and effort, its models' id and name, has_key,
+	// hidden and pi. It never includes the base URL, proxy, args, shell rc files, machine topology, versions, origins,
+	// header or env metadata, key references or quota, and opens neither a launcher's detail, quota, uses or health
+	// routes nor the per-machine launcher routes. Granted by name only.
+	ScopeLaunchersRead = "launchers.read"
+	// ScopeBrowserRun lets an extension list browser-enabled computers (browser.machines) and run scripts inside an
+	// extension-isolated task space (browser.run) via a pluggable BrowserBackend (e.g. ego lite, future CDP). Granted
+	// by name only (#12866).
+	ScopeBrowserRun = "browser.run"
+	ScopeNotify     = "notify"
+	// ScopePushGrading lets an extension manage its own push grading layer and preview grading decisions.
+	// It is granted by name only and does not include reading held pushes or changing the owner's base settings.
+	ScopePushGrading  = "push.grading"
+	ScopeAssistantAsk = "assistant.ask"
+	ScopeTodosRead    = "todos.read"
+	ScopeTodosWrite   = "todos.write"
+	// ScopeDecisionsRaise lets an explicitly authorized caller raise, poll and
+	// withdraw its own pending owner decisions. It never grants owner answers.
+	ScopeDecisionsRaise = "decisions.raise"
+	// ScopeLeadersRead: being told of directions (leader.changed) and what they report (leader.report), listing them
+	// (GET /api/v1/assistant/leaders), and reading one direction's details and filed sessions
+	// (GET /api/v1/assistant/directions/{id}); #3484, #22440. A direction need not have a Persona conversation (#8236).
 	ScopeLeadersRead = "leaders.read"
+	// ScopeLeadersWrite: creating a conversationless direction, reporting any current direction's progress, and filing
+	// sessions under a direction (PUT /api/v1/assistant/sessions/{mid}/{sid}/direction); #8236, #22440.
+	// It does not imply ScopeLeadersRead.
+	ScopeLeadersWrite = "leaders.write"
 	// ScopeAssistantDispatchPolicy: reading and writing the assistant's dispatch policy
 	// (GET/PUT /api/v1/assistant/dispatch-policy), the organization rule for which conversations may hand out work.
 	ScopeAssistantDispatchPolicy = "assistant.dispatch_policy"
@@ -50,6 +76,18 @@ const (
 	// ScopeMarketRefreshOwn: asking for a background read of only the marketplace the calling extension was installed
 	// from. It is never inherited through an all-scope token; the manifest must name it and the owner must approve it.
 	ScopeMarketRefreshOwn = "market.refresh_own"
+	// ScopeAssistantEvents: telling the assistant's existing main conversation about something the extension observed
+	// (assistant.event). It starts, restarts and replaces nothing, and reads nothing back: assistant.ask and
+	// assistant.read do not include it.
+	ScopeAssistantEvents = "assistant.events"
+	// ScopeLarkMessagesRead: receiving event.lark.messages metadata notifications when Lark user sync commits new
+	// messages to the outbox (binding, chat_id, message_id, sender_open_id, at, type; no message body). Granted by
+	// name only, not covered by the legacy full-hub grant.
+	ScopeLarkMessagesRead = "lark.messages.read"
+	// ScopeAgentsAttention: being told that an Agent needs the owner (event.agent.needs_you) or finished
+	// (event.agent.finished), with the session's machine, id and title, and nothing else (#19435). Event-only: it opens
+	// no route, so no RouteScopes entry names it. agents.read includes it.
+	ScopeAgentsAttention = "agents.attention"
 	// ScopeCallPrefix and an extension's id: calling that extension's own HTTP (/api/v1/extensions/<id>/…).
 	ScopeCallPrefix = "extensions.call:"
 )

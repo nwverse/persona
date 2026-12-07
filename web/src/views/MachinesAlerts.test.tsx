@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 // The Machines page's alerts (#8037): a chip per alert on each card, worst first and the worst computers first; a chip
-// opens the alert sheet on its alert without opening the computer; the hand-off sends one request to Persona's main
-// chat; the Capabilities view lists every computer and is remembered.
+// opens the alert sheet without opening the computer. A confirmed handoff queues a background job.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MachineHandoffRequest } from "../lib/machine-handoff-wire";
+import type { Todo } from "../lib/todos";
 import type { Machine, MachineMetrics, Session } from "../lib/types";
 
 vi.hoisted(() => {
@@ -12,10 +13,10 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 
-const fake = vi.hoisted(() => ({ machines: [] as Machine[], sessions: [] as Session[] }));
+const fake = vi.hoisted(() => ({ machines: [] as Machine[], sessions: [] as Session[], todos: [] as Todo[] }));
 vi.mock("../lib/store", async (load) => {
   const real = await load<typeof import("../lib/store")>();
-  const state = () => ({ ...real.getState(), loaded: true, machines: fake.machines, version: "v1-202611141020", assistant: { machine_id: "hub", main: "main-chat", conversations: [] } });
+  const state = () => ({ ...real.getState(), loaded: true, machines: fake.machines, todos: fake.todos, version: "v1-202611141020", assistant: { machine_id: "hub", main: "main-chat", machine_handoffs: true, conversations: [] } });
   return { ...real, getState: state, refresh: () => Promise.resolve(), useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) => select(state()) };
 });
 vi.mock("../lib/sessions", async (load) => {
@@ -40,13 +41,21 @@ const metric = (mid: string, mem: number, disk = 0.3): MachineMetrics => ({ mach
 let metricsList: MachineMetrics[] = [];
 let health: unknown[] = [];
 const requests: string[] = [];
+const handoffs: MachineHandoffRequest[] = [];
+let refuseHandoff = false;
 
 function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input), "http://x");
   requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
+  if (url.pathname === "/api/v1/assistant/machine-handoffs" && init?.method === "POST") {
+    handoffs.push(JSON.parse(String(init.body)) as MachineHandoffRequest);
+    if (refuseHandoff) return Promise.resolve(json({ error: "Unable to confirm receipt" }, 503));
+    return Promise.resolve(json({ id: "move-one", conversation: "main-chat", kind: "machine_handoff" }, 202));
+  }
   if (url.pathname === "/api/v1/metrics") return Promise.resolve(json({ machines: metricsList }));
   if (url.pathname === "/api/v1/launchers/health") return Promise.resolve(json({ records: health }));
-  const m = /^\/api\/v1\/machines\/([^/]+)\/(diagnosis|launchers)$/.exec(url.pathname);
+  if (url.pathname === "/api/v1/launchers/health/check") return Promise.resolve(json({ records: [] }));
+  const m =/^\/api\/v1\/machines\/([^/]+)\/(diagnosis|launchers)$/.exec(url.pathname);
   if (m?.[2] === "diagnosis") return Promise.resolve(json({ machine_id: m[1], at: 1, tools: [{ id: "git", version: "2.47" }], processes: { mem_total: 32 * GB, count: 10, groups: [] } }));
   if (m?.[2] === "launchers") return Promise.resolve(json({ launchers: [{ name: "claude" }, { name: "codex", agent: "codex" }] }));
   return Promise.resolve(json({ error: "not found", code: "not_found" }, 404));
@@ -55,6 +64,7 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const $ = (sel: string) => document.body.querySelector(sel);
@@ -71,8 +81,11 @@ beforeEach(() => {
   resetTools();
   resetCapabilityCache();
   sent.length = 0;
+  handoffs.length = 0;
+  refuseHandoff = false;
   requests.length = 0;
   health = [];
+  fake.todos = [];
   fake.machines = [
     { id: "ok", name: "Office Mini", online: true, os: "darwin", system: { cores: 8, memory: 32 * GB } },
     { id: "box", name: "Build Box", online: true, os: "linux", system: { cores: 8, memory: 32 * GB } },
@@ -83,6 +96,7 @@ beforeEach(() => {
   fake.sessions = [
     { machine_id: "laptop", session_id: "w1", title: "Build the widget", cwd: "/code", status: "working", state: "working", todo: { id: "t1", title: "Ship 1.3" } },
     { machine_id: "laptop", session_id: "i1", title: "Draft the email", cwd: "/code", status: "idle", state: "idle" },
+    { machine_id: "nas", session_id: "off1", title: "Sort the archives", cwd: "/code", status: "offline", state: "offline", todo: { id: "t2", title: "Archive reports" } },
   ];
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   vi.stubGlobal("fetch", vi.fn(hub));
@@ -103,7 +117,7 @@ afterEach(() => {
 describe("alert chips on the Machines page", () => {
   it("puts a chip per alert on each card, and the worst computers first", async () => {
     health = [{ machine: "ok", launcher: "codex", state: "failing", kind: "usage_limit" }, { machine: "ok", launcher: "claude", state: "ok" }];
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     expect([...host.querySelectorAll("section h2")].map((h) => h.textContent).filter((n) => n !== "今日 Token")).toEqual(["Garage NAS", "Travel Laptop", "Office Mini", "Build Box"]); // two warnings keep the hub's order
     const chips = (name: string) => [...(card(name)?.querySelectorAll("[data-alert]") ?? [])].map((b) => `${b.getAttribute("data-alert")}:${b.getAttribute("data-severity")}`);
@@ -113,29 +127,46 @@ describe("alert chips on the Machines page", () => {
     expect(chips("Garage NAS")).toEqual(["offline:critical"]);
     const memory = card("Travel Laptop")!.querySelector("[data-alert=memory]")!;
     expect(memory.tagName).toBe("BUTTON");
-    expect(memory.getAttribute("aria-label")).toBe("严重：内存紧张 · 95%");
-    expect(card("Garage NAS")!.querySelector("[data-alert]")?.textContent).toBe("离线 · 排查");
+    expect(memory.getAttribute("aria-label")).toBe("严重：内存占用 · 95%");
+    expect(card("Garage NAS")!.querySelector("[data-alert]")?.textContent).toBe("离线 · 排查建议");
     // the offline card keeps its one red notice
     expect(card("Garage NAS")!.querySelectorAll(".bg-red-tint")).toHaveLength(1);
+    // what load counts, once, under the cards (#12519)
+    expect(host.querySelectorAll("[data-testid=load-definition]")).toHaveLength(1);
+    expect(host.querySelector("[data-testid=load-definition]")?.textContent).toMatch(/^负载指/);
   });
 
-  it("opens the sheet on the chip's alert and stays on the page", async () => {
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+  it("takes the disk chip to recovery on the affected computer without starting a cleanup", async () => {
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    await click(card("Build Box")!.querySelector("[data-alert=disk]"));
-    expect(location.pathname).toBe("/machines");
-    expect($("[data-testid=alert-sheet]")?.getAttribute("data-kind")).toBe("disk");
-    expect($("[data-testid=alert-sheet]")?.getAttribute("data-machine")).toBe("box");
-    expect($("[data-testid=alert-sheet-title]")?.textContent).toBe("Build Box 的问题");
-    // a click inside the sheet doesn't open the computer either
-    await click($("[data-part=what]"));
-    expect(location.pathname).toBe("/machines");
+    await click(card("Build Box")!.querySelector('[data-alert="disk"]'));
+    expect(location.pathname + location.search).toBe("/machines/box/storage?mode=reclaim");
+    expect($("[data-testid=alert-sheet]")).toBeNull();
+    expect(requests.some(r => r.startsWith("POST") && r.includes("/cleanup"))).toBe(false);
+  });
+
+  // A check that answers no record for its launcher (#14534): the page reads the records again, so a record the hub
+  // no longer holds leaves the sheet and the card instead of staying as it was.
+  it("reads the launcher records again after a check with no result", async () => {
+    health = [{ machine: "ok", launcher: "codex", state: "failing", kind: "cli_outdated", error: "Method not found: session/set_mode", checked_at: new Date().toISOString() }];
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
+    await flush();
+    await click(card("Office Mini")!.querySelector("[data-alert=launcher]"));
+    expect($$("[data-testid=failing-launchers] [data-launcher]").map((l) => l.getAttribute("data-launcher"))).toEqual(["codex"]);
+    const reads = () => requests.filter((r) => r === "GET /api/v1/launchers/health").length;
+    const before = reads();
+    health = [];
+    await click($("[data-launcher=codex] [data-testid=test-again]"));
+    expect(requests).toContain("POST /api/v1/launchers/health/check?machine=ok&launcher=codex");
+    expect(reads()).toBe(before + 1);
+    expect($$("[data-testid=failing-launchers] [data-launcher]")).toEqual([]);
+    expect(card("Office Mini")!.querySelector("[data-alert=launcher]")).toBeNull();
   });
 
   it("opens the version sheet from the mismatch strip's Details", async () => {
     fake.machines = [{ id: "studio", name: "Studio Mac", online: true, kind: "ssh", node_mismatch: true, can_deploy: true, node_version: "v1-202611110815" }];
     metricsList = [];
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     expect(card("Studio Mac")!.querySelector("[data-alert]")).toBeNull(); // the strip says it, not a chip as well
     await click(card("Studio Mac")!.querySelector("[data-testid=deploy-details]"));
@@ -143,8 +174,8 @@ describe("alert chips on the Machines page", () => {
     expect(location.pathname).toBe("/machines");
   });
 
-  it("hands work to another computer through one message to Persona's main chat", async () => {
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+  it("queues a structured handoff and leaves the main chat alone", async () => {
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     await click(card("Travel Laptop")!.querySelector("[data-alert=memory]"));
     await click($("[data-testid=handoff]"));
@@ -154,26 +185,48 @@ describe("alert chips on the Machines page", () => {
     // Office Mini: same system, more free memory than Build Box, no alert
     expect(($("[data-testid=handoff-targets] [data-target]") as HTMLElement).getAttribute("data-target")).toBe("ok");
     expect((target("ok")?.querySelector("input") as HTMLInputElement).checked).toBe(true);
-    // the to-do's Agent is picked, the loose idle one is not
     expect(($("[data-session=w1] input") as HTMLInputElement).checked).toBe(true);
-    expect(($("[data-session=i1] input") as HTMLInputElement).checked).toBe(false);
+    expect($("[data-session=i1]")).toBeNull();
     await click($("[data-testid=handoff-next]"));
     expect($("[data-testid=handoff-confirm-list]")?.textContent).toContain("Build the widget");
-    expect(sent).toHaveLength(0);
+    expect(handoffs).toHaveLength(0);
     await click($("[data-testid=handoff-confirm]"));
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ mid: "hub", sid: "main-chat" });
-    expect(sent[0].text).toContain("Travel Laptop（电脑 ID：laptop）");
-    expect(sent[0].text).toContain("Office Mini（电脑 ID：ok）");
-    expect(sent[0].text).toContain("会话 ID：w1");
-    expect(sent[0].text).toContain("待办 ID：t1");
-    expect(sent[0].text).not.toContain("i1");
+    expect(handoffs).toEqual([{
+      request_id: expect.stringMatching(/^[a-f0-9]{32}$/),
+      source_machine_id: "laptop", target_machine_id: "ok", session_ids: ["w1"],
+    }]);
+    expect(sent).toHaveLength(0);
+    expect(location.pathname).toBe("/machines");
+  });
+
+  it("offers an offline Agent from a hand-made to-do and retries the same request after a failed acknowledgement", async () => {
+    fake.sessions = fake.sessions.filter((s) => s.machine_id !== "nas");
+    fake.todos = [{
+      id: "t2", title: "Archive reports", created_at: "", updated_at: "",
+      agents: [{ machine_id: "nas", session_id: "off1", title: "Sort the archives", cwd: "/code", linked_at: "" }],
+    }];
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
+    await flush();
+    await click(card("Garage NAS")!.querySelector("[data-alert=offline]"));
+    await click($("[data-testid=handoff]"));
+    expect(($("[data-session=off1] input") as HTMLInputElement).checked).toBe(true);
+    await click($("[data-testid=handoff-next]"));
+    expect($("[data-testid=handoff-confirm-list]")?.textContent).toContain("Sort the archives");
+    expect($("[data-testid=handoff-confirm-list]")?.parentElement?.textContent).toContain("24 小时");
+    refuseHandoff = true;
+    await click($("[data-testid=handoff-confirm]"));
+    refuseHandoff = false;
+    await click($("[data-testid=handoff-confirm]"));
+    expect(handoffs).toHaveLength(2);
+    expect(handoffs[0]).toMatchObject({ source_machine_id: "nas", session_ids: ["off1"] });
+    expect(handoffs[1]).toEqual(handoffs[0]);
+    expect(sent).toHaveLength(0);
   });
 });
 
 describe("the Capabilities view", () => {
   it("lists every computer with what it can run, reads tools and launchers lazily, and is remembered", async () => {
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+    await act(async () => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     await click([...host.querySelectorAll("[role=radio]")].find((b) => b.textContent === "能力") ?? null);
     await flush();
@@ -184,7 +237,7 @@ describe("the Capabilities view", () => {
     expect(laptop).toContain("Claude Code");
     expect(laptop).toContain("Codex");
     expect(laptop).toContain("Git 2.47");
-    expect($("[data-row=nas]")?.textContent).toContain("连上后才能看到");
+    expect($("[data-row=nas]")?.textContent).toContain("连接后显示");
     // only the online computers are asked, once each
     expect(requests.filter((r) => r.includes("/diagnosis?sections=tools")).sort()).toEqual(["GET /api/v1/machines/box/diagnosis?sections=tools", "GET /api/v1/machines/laptop/diagnosis?sections=tools", "GET /api/v1/machines/ok/diagnosis?sections=tools"]);
     expect(localStorage.getItem("persona.machines.view")).toBe("capabilities");

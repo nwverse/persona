@@ -7,14 +7,8 @@
     <string name="settings_pairing_notice_local_denied">未获得本地网络权限。可以去系统设置授权，再回来重试。</string>
     <string name="settings_pairing_notice_camera_denied">相机权限未开启，可以手动输入地址和配对码。</string>
     <string name="settings_pairing_notice_clipboard_empty">剪贴板里没有配对链接。</string>
+    <string name="settings_pairing_help">帮助</string>
     <string name="settings_pairing_welcome_title">欢迎使用 Persona</string>
-    <string name="settings_pairing_welcome_body">把 Hub 接到手机上，随时查看电脑上的 Agent，处理需要你确认的事。</string>
-    <string name="settings_pairing_welcome_agents">查看执行过程，回答提问、审批计划和工具操作。</string>
-    <string name="settings_pairing_welcome_inbox_title">收件箱</string>
-    <string name="settings_pairing_welcome_inbox">集中查看飞书和邮件，让 AI 帮你分拣、草拟回复。</string>
-    <string name="settings_pairing_welcome_assistant_title">Persona 助手</string>
-    <string name="settings_pairing_welcome_assistant">连接你的知识库，手机数据会在需要时单独申请授权。</string>
-    <string name="settings_pairing_welcome_push">没有 Google 服务也能收通知：手机通过常驻连接接收 Hub 的消息。</string>
     <string name="settings_pairing_welcome_guide">还没有 Hub？</string>
     <string name="settings_pairing_failed_title">连接未完成</string>
     <string name="settings_pairing_failed_body">按下面的提示处理后，再试一次。</string>
@@ -42,7 +36,7 @@
     <string name="settings_pairing_next">下一步</string>
     <string name="settings_pairing_paste">粘贴链接</string>
     <string name="settings_pairing_back_to_scan">返回扫码配对</string>
-    <string name="settings_pairing_connect_body">装好 Hub 时屏幕上会出二维码；也可以在已经连上的设备里打开 设置 › 设备 › 连接新设备，扫那里的码。</string>
+    <string name="settings_pairing_connect_body">装好 Hub 时屏幕上会出二维码；也可以在已连接的设备上打开设置中的「设备 › 连接新设备」（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」），扫那里的码。</string>
     <string name="settings_pairing_scan">扫码配对</string>
     <string name="settings_pairing_connect_push">没有 Google 服务也能收通知：通知走手机和 Hub 的常驻连接。</string>
     <string name="settings_pairing_saved_title">配对会保存什么</string>
@@ -215,6 +209,8 @@
     <string name="settings_engine_retry">重试</string>
     <string name="settings_engine_continue">先继续</string>
     <string name="settings_engine_save_failed">保存失败：%1$s</string>
+    <string name="settings_engine_orca_chats">新建 Agent 以 Orca 聊天打开</string>
+    <string name="settings_engine_orca_chats_detail">新建 Agent 时，Claude Code 和 Codex 在 Orca 的聊天视图里打开，而不是终端。你手动选的启动器仍在终端打开，助手启动的 Agent 也一直用终端。</string>
 
     <!-- Candidate addresses (Connection diagnostics) -->
     <string name="settings_endpoint_hint_unchanged">地址没有改动</string>

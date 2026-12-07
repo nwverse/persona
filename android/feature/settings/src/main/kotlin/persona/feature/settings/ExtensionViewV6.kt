@@ -209,14 +209,14 @@ internal fun rowSwipes(actions: List<ExtensionRowAction>, handle: ExtensionViewH
  * slider is drawn under the row ([RowSlider]). A change on its way for more than a second shows a small spinner.
  */
 @Composable
-internal fun RowControlEnd(control: ExtensionRowControl, state: ExtensionViewState, handle: ExtensionViewHandle) {
+internal fun RowControlEnd(control: ExtensionRowControl, state: ExtensionViewState, handle: ExtensionViewHandle, rowHandlesSwitch: Boolean = false) {
     val enabled = control.disabled != true
     Row(verticalAlignment = Alignment.CenterVertically) {
         ControlSpinner(control, state)
         when (control.kind) {
             "switch" -> {
                 val on = ExtensionViewText.controlValue(control, state.controls) == "true"
-                JSwitch(on, { handle.change(control, (!on).toString()) }, enabled = enabled)
+                JSwitch(on, if (rowHandlesSwitch) null else ({ handle.change(control, (!on).toString()) }), enabled = enabled)
             }
             "stepper" -> RowStepper(control, state, handle, enabled)
         }
@@ -283,7 +283,7 @@ internal fun RowSlider(control: ExtensionRowControl, label: String, state: Exten
 internal fun ExtensionTileView(tile: ExtensionTile, state: ExtensionViewState, handle: ExtensionViewHandle, modifier: Modifier = Modifier, compact: Boolean = false) {
     val actions = ExtensionViewText.rowActions(tile.actions)
     var menu by remember(tile.key, tile.title) { mutableStateOf(false) }
-    val action = tile.action?.takeIf { it.id.isNotEmpty() || it.push != null }
+    val action = tile.action?.takeIf { it.hasTarget() }
     val control = tile.control?.takeIf { it.kind == "switch" && it.name.isNotEmpty() }
     val on = stringResource(R.string.settings_ext_tile_on)
     val press: (() -> Unit)? = when {

@@ -26,12 +26,16 @@ type taskNode struct {
 	starts []map[string]any
 	sends  []map[string]any
 	n      int
+	// nextID: when non-empty, the next session.start uses this id before returning to s1, s2…
+	nextID string
 	// failStart: session.start answers this error instead of a session.
 	failStart error
 	// gate: when set, session.start waits for it to close (a start that takes a while).
 	gate chan struct{}
 	// items: what session.items answers (the agent's latest turn).
 	items []proto.Item
+	// prOwnership answers an independent GitHub ownership readback for a test PR.
+	prOwnership json.RawMessage
 }
 
 func (tn *taskNode) calls() (starts, sends []map[string]any) {
@@ -67,11 +71,18 @@ func connectTaskNode(t *testing.T, h *Hub, id string) *taskNode {
 			}
 			tn.n++
 			sid := "s" + string(rune('0'+tn.n))
+			if tn.nextID != "" {
+				sid, tn.nextID = tn.nextID, ""
+			}
 			return map[string]any{"session": proto.Session{SessionID: sid, Cwd: p["cwd"].(string), Agent: "claude"}}, nil
 		case "session.send":
 			tn.sends = append(tn.sends, p)
 		case "session.items":
 			return map[string]any{"items": tn.items}, nil
+		case "git.pr":
+			if p["ownership"] == true && tn.prOwnership != nil {
+				return tn.prOwnership, nil
+			}
 		case "launchers.check":
 			return proto.LauncherCheck{OK: true, Agent: "claude", Answer: "ok"}, nil
 		}
@@ -153,7 +164,7 @@ func taskLine(h *Hub, todo Todo) string {
 func planArgs(readonly bool) json.RawMessage {
 	task := map[string]any{
 		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
-		"readonly": readonly, "why": "这个仓库最近在 box 上", "permission": "bypassPermissions",
+		"role": "worker", "readonly": readonly, "why": "这个仓库最近在 box 上", "permission": "bypassPermissions",
 		// What task_plan requires of a brief (#3822): a read-only task's goal and how long it should take.
 		"goal": "登录页横屏不再崩溃", "expect_minutes": 10,
 	}
@@ -569,15 +580,39 @@ func TestTaskPlanWaitsForTheUser(t *testing.T) {
 	if ts := taskTodos(h); len(ts) != 1 || ts[0].Title != "修 iPad 横屏崩溃" {
 		t.Fatalf("todos = %+v", ts)
 	}
-	if w := start(""); w.Code != http.StatusConflict {
-		t.Fatalf("second start: %d", w.Code)
+	retry := start("")
+	if retry.Code != http.StatusOK {
+		t.Fatalf("second start: %d %s", retry.Code, retry.Body)
+	}
+	var started struct{ Plan *assistant.TaskPlan }
+	if err := json.Unmarshal(retry.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.Plan == nil || started.Plan.ID != id || started.Plan.State != "started" {
+		t.Fatalf("second start must return the started plan: %+v", started.Plan)
+	}
+	if starts, _ := tn.calls(); len(starts) != 1 {
+		t.Fatalf("session.start calls after second start = %d, want 1", len(starts))
+	}
+	if ts := taskTodos(h); len(ts) != 1 {
+		t.Fatalf("todos after second start = %+v, want 1", ts)
 	}
 	r := todoRequest("POST", "/api/v1/task-plans/"+id+"/dismiss", nil)
 	r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
-	if w.Code != http.StatusConflict {
-		t.Fatalf("dismiss after start: %d", w.Code)
+	if w.Code != http.StatusOK {
+		t.Fatalf("dismiss after start: %d %s", w.Code, w.Body)
+	}
+	var dismissed struct{ Plan *assistant.TaskPlan }
+	if err := json.Unmarshal(w.Body.Bytes(), &dismissed); err != nil {
+		t.Fatal(err)
+	}
+	if dismissed.Plan == nil || dismissed.Plan.ID != id || dismissed.Plan.State != "started" {
+		t.Fatalf("dismiss after start must return the started plan: %+v", dismissed.Plan)
+	}
+	if p := loadPlan(h, id); p.State != "started" {
+		t.Fatalf("dismiss changed the started plan: %+v", p)
 	}
 }
 

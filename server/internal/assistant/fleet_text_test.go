@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -45,14 +47,14 @@ func TestLocalizedActivity(t *testing.T) {
 func TestLocalizeSession(t *testing.T) {
 	bg := []proto.BackgroundTask{{ID: "b1", Kind: "shell", Description: "超时转到后台的命令"}}
 	queued := []string{"【来自 另一个会话】look at this", "my own line"}
-	s := proto.Session{Activity: "在跑测试", Background: bg, Queued: queued}
+	s := proto.Session{Activity: "在跑 Say hi", Background: bg, Queued: queued} // its words apart in either language (#24549)
 	zh := s
 	localizeSession(i18n.ZhHans, &zh)
-	if zh.Activity != "在跑测试" || zh.Background[0].Description != "超时转到后台的命令" || zh.Queued[0] != queued[0] {
+	if zh.Activity != "在跑 Say hi" || zh.ActivitySummary() != "在跑命令" || zh.ActivityOriginal() != "Say hi" || zh.Background[0].Description != "超时转到后台的命令" || zh.Queued[0] != queued[0] {
 		t.Fatalf("zh-Hans changed it: %+v", zh)
 	}
 	localizeSession(i18n.En, &s)
-	if s.Activity != "Running tests" || s.Background[0].Description != "Command moved to the background after a timeout" ||
+	if s.Activity != "Running Say hi" || s.ActivitySummary() != "Running a command" || s.ActivityOriginal() != "Say hi" || s.Background[0].Description != "Command moved to the background after a timeout" ||
 		!slices.Equal(s.Queued, []string{"[From Another session] look at this", "my own line"}) {
 		t.Fatalf("%+v", s)
 	}
@@ -179,6 +181,36 @@ func TestClaudeLiveTextInEachLanguage(t *testing.T) {
 	}
 }
 
+func TestCodexHistoryReadOnlyReasonsLocalizeInEachLanguage(t *testing.T) {
+	cases := []struct {
+		key  string
+		args i18n.Args
+	}{
+		{"codex-history.stalled_turn", i18n.Args{"holder": "Codex"}},
+		{"codex-history.stalled_turn", i18n.Args{"holder": "app-server"}},
+		{"codex-history.shared_socket_gone", nil},
+		{"codex-history.shared_endpoint_invalid", nil},
+		{"codex-history.shared_unreachable", nil},
+		{"codex-history.shared_home_mismatch", nil},
+		{"codex-history.shared_not_loaded", nil},
+	}
+	for _, tc := range cases {
+		zh := i18n.T(i18n.ZhHans, tc.key, tc.args)
+		enWant := i18n.T(i18n.En, tc.key, tc.args)
+		jaWant := i18n.T(i18n.Ja, tc.key, tc.args)
+		if zh == "" || enWant == "" || jaWant == "" || zh == enWant || zh == jaWant || enWant == jaWant {
+			t.Fatalf("%s translations not distinct: zh=%q en=%q ja=%q", tc.key, zh, enWant, jaWant)
+		}
+		for lang, want := range map[i18n.Lang]string{i18n.ZhHans: zh, i18n.En: enWant, i18n.Ja: jaWant} {
+			s := proto.Session{ReadOnlyReason: zh}
+			localizeSession(lang, &s)
+			if s.ReadOnlyReason != want {
+				t.Errorf("%s (%s): got %q, want %q", tc.key, lang, s.ReadOnlyReason, want)
+			}
+		}
+	}
+}
+
 // A computer-only dialog also tells the owner how to make it answerable from the phone next time (#5965).
 func TestClaudeComputerAttentionSuggestsTmuxOrPersona(t *testing.T) {
 	for _, c := range []struct {
@@ -211,5 +243,84 @@ func TestClaudeComputerAttentionSuggestsTmuxOrPersona(t *testing.T) {
 		if legacy.AttentionReason != current.AttentionReason {
 			t.Errorf("%s: legacy attention %q, want the localized current guidance %q", lang, legacy.AttentionReason, current.AttentionReason)
 		}
+	}
+}
+
+// An older node still sends the agy terminal sentence used before #22853; a new hub localizes it as the current one. In
+// zh-Hans the node's own sentence is shown as it came, and the older one is right for an older node, which cannot deliver.
+func TestLegacyAgyTerminalReasonIsLocalized(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.Ja} {
+		legacy := proto.Session{ReadOnlyReason: proto.ReadOnlyAgyTerminalBefore22853}
+		current := proto.Session{ReadOnlyReason: proto.ReadOnlyAgyTerminal}
+		localizeSession(lang, &legacy)
+		localizeSession(lang, &current)
+		if legacy.ReadOnlyReason != current.ReadOnlyReason || legacy.ReadOnlyReason == proto.ReadOnlyAgyTerminalBefore22853 {
+			t.Errorf("%s: legacy reason %q, want the localized current one %q", lang, legacy.ReadOnlyReason, current.ReadOnlyReason)
+		}
+	}
+}
+
+// A Claude Desktop session with Persona's permission plugin waiting on a computer-only safety check (e.g. Auto mode
+// personOnly review that bypassed hooks) gets accurate Desktop guidance and never tells the user to start in tmux.
+func TestClaudeDesktopComputerAttentionDoesNotSuggestTmux(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		lang i18n.Lang
+		want []string
+	}{
+		{"en", i18n.En, []string{"claude desktop", "computer"}},
+		{"zh-Hans", i18n.ZhHans, []string{"claude 桌面端", "电脑"}},
+		{"ja", i18n.Ja, []string{"claude デスクトップ", "コンピューター"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := proto.Session{AttentionReason: proto.AttentionClaudeDesktopComputer}
+			localizeSession(c.lang, &s)
+			got := strings.ToLower(s.AttentionReason)
+			if strings.Contains(got, "tmux") {
+				t.Errorf("desktop attention reason %q must not suggest tmux", s.AttentionReason)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("desktop attention reason %q does not mention %q", s.AttentionReason, want)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudePluginPassedOverAttentionExplainsEngineAlternative(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		lang i18n.Lang
+		want []string
+	}{
+		{"en", i18n.En, []string{"managed settings", "computer", "terminal engine"}},
+		{"zh-Hans", i18n.ZhHans, []string{"管理设置", "电脑", "终端引擎"}},
+		{"ja", i18n.Ja, []string{"管理設定", "コンピューター", "ターミナルエンジン"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := proto.Session{AttentionReason: proto.AttentionClaudePluginPassedOver}
+			localizeSession(c.lang, &s)
+			got := strings.ToLower(s.AttentionReason)
+			for _, want := range c.want {
+				if !strings.Contains(got, strings.ToLower(want)) {
+					t.Errorf("plugin pass-over attention %q does not mention %q", s.AttentionReason, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkAgentFirstDialogAttentionLocalized(t *testing.T) {
+	raw := i18n.T(i18n.Default, "hub-transcript_text.work_agent_first_dialog")
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		t.Run(string(lang), func(t *testing.T) {
+			s := proto.Session{AttentionReason: raw}
+			localizeSession(lang, &s)
+			want := i18n.T(lang, "hub-transcript_text.work_agent_first_dialog")
+			if s.AttentionReason != want {
+				t.Fatalf("localizeSession(%s) = %q, want %q", lang, s.AttentionReason, want)
+			}
+		})
 	}
 }

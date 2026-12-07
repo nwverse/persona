@@ -85,7 +85,8 @@ class ProactiveShotsTest {
     private class FakeApi(var table: List<ScheduledTask>, val runs: List<Run>) : ProactiveApi {
         override suspend fun tasks() = table
         override suspend fun saveTask(task: ScheduledTask): ScheduledTask {
-            val saved = task.copy(inbox = task.inbox ?: table.firstOrNull { it.id == task.id }?.inbox)
+            val previous = table.firstOrNull { it.id == task.id }
+            val saved = task.copy(push = task.push ?: previous?.push, inbox = task.inbox ?: previous?.inbox)
             table = table.map { if (it.id == saved.id) saved else it }
             return saved
         }
@@ -190,7 +191,7 @@ class ProactiveShotsTest {
                         val option = rule.onNodeWithText(it, useUnmergedTree = true)
                         assertTrue("$it is clipped outside the page in $s", option.getUnclippedBoundsInRoot().right <= pageBounds.right)
                         val layouts = mutableListOf<TextLayoutResult>()
-                        option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+                        val _ = option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
                         val layout = layouts.single()
                         val fits = layout.multiParagraph.maxIntrinsicWidth <= layout.layoutInput.constraints.maxWidth || layout.lineCount > 1
                         assertTrue("$it is horizontally clipped in $s: lines=${layout.lineCount}, constraints=${layout.layoutInput.constraints}, intrinsic=${layout.multiParagraph.maxIntrinsicWidth}, size=${layout.size}", fits)

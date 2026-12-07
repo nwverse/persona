@@ -87,11 +87,11 @@ func connectMachine(t *testing.T, d *Devices, cfg MachineConfig, n *buildNode) *
 	return m
 }
 
-// hubNodeBinary writes a node for the machine's platform where Redeploy finds it (nodeBinary, deploy.go).
-func hubNodeBinary(t *testing.T, goos, arch string) {
+// hubNodeBinary writes a node of version for the machine's platform where Redeploy finds it (nodeBinary, deploy.go).
+func hubNodeBinary(t *testing.T, goos, arch, version string) {
 	t.Helper()
 	dir := t.TempDir()
-	copyFile(t, updatetest.Program(t, "personad", goos, arch), filepath.Join(dir, "personad-"+goos+"-"+arch))
+	copyFile(t, updatetest.VersionedProgram(t, "personad", goos, arch, version), filepath.Join(dir, "personad-"+goos+"-"+arch))
 	t.Setenv("PERSONA_NODE_BINARIES", dir)
 }
 
@@ -121,12 +121,13 @@ func sshCalls(t *testing.T, calls string) []string {
 // A machine that connects on another build is sent the hub's node, and the outcome is kept so the same build is not
 // sent again on every reconnect.
 func TestMachineBackOnAnotherBuildGetsTheHubsNode(t *testing.T) {
+	hubNodeBinary(t, "linux", "amd64", "hub-build") // before fakeSSH: building it needs the go tool on PATH
 	calls := fakeSSH(t)
-	hubNodeBinary(t, "linux", "amd64")
 	d := newTestDevices(t)
 	d.cfg.HubVersion = "hub-build"
 	d.cfg.AutoUpdateNodes = true
-	n := &buildNode{info: proto.NodeInfo{Hostname: "laptop", OS: "linux", Arch: "amd64", Version: "old-build", NodeUpdate: true}}
+	// a node the hub starts over ssh (`personad node --stdio`): a resident one would get the update protocol instead
+	n := &buildNode{info: proto.NodeInfo{Hostname: "laptop", OS: "linux", Arch: "amd64", Version: "old-build"}}
 	m := connectMachine(t, d, MachineConfig{ID: "laptop", Name: "laptop", Kind: "ssh", SSHHost: "laptop.invalid"}, n)
 	if s := m.snapshot(); !s.NodeMismatch {
 		t.Fatalf("connected on another build, no mismatch shown: %+v", s)
@@ -152,7 +153,7 @@ func TestMachineBackOnAnotherBuildGetsTheHubsNode(t *testing.T) {
 
 // A linked machine (the update protocol, not ssh) is sent the hub's node too, and the record names the build it is for.
 func TestLinkedMachineBackOnAnotherBuildGetsTheHubsNode(t *testing.T) {
-	hubNodeBinary(t, "linux", "amd64")
+	hubNodeBinary(t, "linux", "amd64", "hub-build")
 	d := newTestDevices(t)
 	d.cfg.HubVersion = "hub-build"
 	d.cfg.AutoUpdateNodes = true
@@ -173,7 +174,7 @@ func TestLinkedMachineBackOnAnotherBuildGetsTheHubsNode(t *testing.T) {
 
 // A node this manager cannot drive still uses the update protocol to become compatible (#7774).
 func TestIncompatibleLinkedMachineGetsUpdateOnConnect(t *testing.T) {
-	hubNodeBinary(t, "linux", "amd64")
+	hubNodeBinary(t, "linux", "amd64", "hub-build")
 	d := newTestDevices(t)
 	d.cfg.HubVersion = "hub-build"
 	d.cfg.AutoUpdateNodes = true

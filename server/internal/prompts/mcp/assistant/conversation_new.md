@@ -1,22 +1,38 @@
-Open a Persona conversation with a first message; returns its id. For threads the user asks for. Marked as from this one; named after its first turn and told to report with conversation_send. Failure or no report leaves one notice. A read-only policy may refuse: follow it, do not retry. Add `tags` only if asked.
+Open a requested chat. Returns its ID and preset. It reports via conversation_send; failure or silence leaves one notice. Respect read-only refusals.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "required": ["text"],
+  "required": [
+    "text"
+  ],
   "properties": {
     "text": {
       "type": "string",
-      "description": "everything the new conversation needs; it does not see this one"
+      "description": "Self-contained first message"
+    },
+    "machine_id": {
+      "type": "string",
+      "description": "Target computer"
     },
     "tags": {
       "type": "array",
-      "items": { "type": "string" },
-      "description": "initial tags; trimmed and de-duplicated, at most 10 of 32 characters each"
+      "items": {
+        "type": "string"
+      },
+      "description": "Only if asked; max 10 tags, 32 chars each"
+    },
+    "tier": {
+      "type": "string",
+      "description": "Active preset or old name; unknown/incompatible refused"
+    },
+    "pin": {
+      "type": "boolean",
+      "description": "Ask to pin after first turn"
     },
     "quote": {
       "type": "string",
-      "description": "\"latest\" (this turn), a message id or the user's exact words"
+      "description": "“latest”, a message ID or the owner’s exact words"
     }
   }
 }

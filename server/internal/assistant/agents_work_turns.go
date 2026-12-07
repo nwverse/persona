@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -37,8 +38,8 @@ func (s *Service) retireTodoWork(keys ...[2]string) {
 		if e.InteractionID != "" {
 			delete(s.work.cards, e.InteractionID)
 		}
-		e.WakeAt, e.Work.WakeAt, e.Work.CI, e.InteractionID, e.Work.InteractionID = nil, nil, nil, "", ""
-		e.Work.RetiredAt, e.Work.RetiredTurnAt = &now, nil
+		e.WakeAt, e.Work.WakeAt, e.Work.CI, e.InteractionID, e.Work.InteractionID = nil, time.Time{}, nil, "", ""
+		e.Work.RetiredAt, e.Work.RetiredTurnAt = now, time.Time{}
 		e.UpdatedAt = now
 		saved := *e
 		s.work.mu.Unlock()
@@ -46,6 +47,41 @@ func (s *Service) retireTodoWork(keys ...[2]string) {
 		s.publishSoon()
 		s.bindRetiredTurn(k, now)
 	}
+}
+
+// retireDetachedRetry takes down a model retry or a legacy retry decision. The caller holds the todo write lock,
+// so the last open link cannot be replaced between the ownership check and retirement.
+func (s *Service) retireDetachedRetry(k [2]string, now time.Time) (*db.SessionWork, string) {
+	s.work.mu.Lock()
+	defer s.work.mu.Unlock()
+	s.work.init()
+	retired := db.SessionWork{MachineID: k[0], SessionID: k[1]}
+	var hiddenCard string
+	if current := s.work.entries[k]; current != nil {
+		retired = *current
+		switch {
+		case current.Work.On == proto.WaitTransient,
+			current.Work.On == proto.WaitUser && current.Retries > 0 && current.Work.ResetsAt.IsZero():
+			if _, out := s.work.cards[current.InteractionID]; !out {
+				hiddenCard = current.InteractionID // the snapshot ends visible cards; end a still-hidden card in its history
+			}
+			delete(s.work.cards, current.InteractionID)
+			delete(s.work.gone, current.InteractionID)
+			retired.Work = proto.WorkState{TurnAt: current.TurnAt}
+			retired.WakeAt, retired.InteractionID, retired.Retries = nil, "", 0
+			retired.RateLimitRetries, retired.RateLimitLauncher = 0, ""
+		case current.WakeAt != nil || current.InteractionID != "" || !current.Work.RetiredAt.IsZero():
+			return nil, ""
+		}
+	}
+	if s.work.triaging[k] {
+		s.work.generation[k]++
+	}
+	retired.Work.RetiredAt, retired.Work.RetiredTurnAt = now, time.Time{}
+	retired.UpdatedAt = now
+	saved := retired
+	s.work.entries[k] = &saved
+	return &retired, hiddenCard
 }
 
 // bindRetiredTurn attaches the node's own stopped-turn timestamp to a durable
@@ -59,12 +95,12 @@ func (s *Service) bindRetiredTurn(k [2]string, retiredAt time.Time) {
 	}
 	s.work.mu.Lock()
 	current := s.work.entries[k]
-	if current == nil || current.Work.RetiredAt == nil || !current.Work.RetiredAt.Equal(retiredAt) {
+	if current == nil || current.Work.RetiredAt.IsZero() || !current.Work.RetiredAt.Equal(retiredAt) {
 		s.work.mu.Unlock()
 		return
 	}
 	turn := c.UpdatedAt.UTC()
-	current.Work.RetiredTurnAt = &turn
+	current.Work.RetiredTurnAt = turn
 	current.UpdatedAt = time.Now().UTC()
 	saved := *current
 	s.work.mu.Unlock()
@@ -85,15 +121,13 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 	s.work.init()
 	s.work.started[k] = now
 	delete(s.work.viewed, k)
-	if s.work.triaging[k] {
-		s.work.generation[k]++
-	}
+	s.work.generation[k]++
 	e, ok := s.work.entries[k]
-	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt == nil {
+	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt.IsZero() || !e.Work.RetiredAt.IsZero() && !newTurn {
 		s.work.mu.Unlock()
 		return
 	}
-	e.Work.RetiredAt, e.Work.RetiredTurnAt = nil, nil // a later turn can work on a reopened task
+	e.Work.RetiredAt, e.Work.RetiredTurnAt = time.Time{}, time.Time{} // a confirmed new turn can work again
 	by := "user"
 	if now.Sub(s.work.sent[k]) < workSentWindow {
 		by = "hub"
@@ -109,7 +143,8 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 		delete(s.work.cards, card)
 	}
 	changed := e.WakeAt != nil || card != ""
-	e.WakeAt, e.Work.WakeAt, e.InteractionID, e.Work.InteractionID = nil, nil, "", ""
+	clearWorkWake(e)
+	e.InteractionID, e.Work.InteractionID = "", ""
 	e.UpdatedAt = now.UTC()
 	saved := *e
 	s.work.mu.Unlock()
@@ -117,7 +152,7 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 		s.workEvent(machine, sid, "withdrawn", map[string]any{"by": by})
 	}
 	if prev.Work.Phase != "" {
-		detail := map[string]any{"after": now.Sub(prev.TurnAt).Seconds(), "phase": prev.Work.Phase, "on": prev.Work.On, "by": by}
+		detail := map[string]any{"after": now.Sub(prev.TurnAt).Seconds(), "phase": string(prev.Work.Phase), "on": prev.Work.On, "by": by}
 		if by == "user" && !managed && would != "" && s.startedByHand(ctx, machine, sid) {
 			detail["hand"] = would
 		}
@@ -197,10 +232,10 @@ func (s *Service) workSeen(machine, sid string, at time.Time) {
 		return
 	}
 	first := previousSeen.Before(e.TurnAt) && !at.Before(e.TurnAt)
-	phase, on, turn := e.Work.Phase, e.Work.On, e.TurnAt
+	phase, on, turn := string(e.Work.Phase), e.Work.On, e.TurnAt
 	var cancelled *db.SessionWork
 	if currentView && e.Work.CI != nil && e.WakeAt != nil {
-		e.Work.CI, e.Work.WakeAt, e.WakeAt = nil, nil, nil
+		e.Work.CI, e.Work.WakeAt, e.WakeAt = nil, time.Time{}, nil
 		e.UpdatedAt = time.Now().UTC()
 		saved := *e
 		cancelled = &saved
@@ -238,7 +273,8 @@ func (s *Service) workTurnSettled(ctx context.Context, machine, sid string) {
 
 // triageTurn works out where c stands after its turn and acts on it. Once per turn.
 func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c proto.Session) {
-	if c.HiddenByDirectory() || c.Assistant && !turnErrorTransient(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusWorking || c.Starting {
+	quotaWait := s.protectedQuotaWait(ctx, machine, c)
+	if c.HiddenByDirectory() || c.Status == proto.StatusOffline || c.Status == proto.StatusWorking || c.Starting {
 		return
 	}
 	if s.isReviewer(machine, c.SessionID) {
@@ -251,9 +287,13 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	s.work.mu.Lock()
 	s.work.init()
 	prev, had := s.work.entries[k]
-	if had && prev.Work.RetiredAt != nil && (prev.Work.RetiredTurnAt == nil || sameTurn(c, *prev.Work.RetiredTurnAt) || !c.UpdatedAt.After(*prev.Work.RetiredTurnAt)) {
+	if c.Assistant && !quotaWait && (!had || prev.Work.On != proto.WaitTransient) && !turnErrorTransient(c) {
 		s.work.mu.Unlock()
-		return // the todo ended before this turn settled, or its identity is unknown
+		return
+	}
+	if had && workRetiredForTurn(prev.Work, c.UpdatedAt) {
+		s.work.mu.Unlock()
+		return // this turn was retired, or the retired turn's identity is unknown
 	}
 	if s.work.triaging[k] {
 		s.work.mu.Unlock()
@@ -298,17 +338,37 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if skip {
 		return // the agent asks itself (or its terminal does): the list shows that
 	}
-	if !s.workOn(ctx) && (w == nil || w.On != proto.WaitTransient) {
-		// The triage is off and only transient errors are continued (transient_retry): no model call, nothing else
-		// decided. A turn that ended otherwise ends the run of transient errors: the next one counts from 1 again.
+	if (c.Assistant || !s.workOn(ctx)) && (w == nil || w.On != proto.WaitTransient && !(quotaWait && w.On == proto.WaitExternal)) {
+		// A turn that ended outside mechanical recovery breaks the run of transient failures.
 		if had && last.Retries > 0 {
-			last.Retries = 0
+			if retired, recovered := retiredRetry(c, last); recovered {
+				last = retired
+			} else {
+				last.Retries, last.RateLimitRetries, last.RateLimitLauncher = 0, 0, ""
+			}
 			s.putWork(ctx, last)
 		}
 		return
 	}
-	if c.Assistant && (w == nil || w.On != proto.WaitTransient) {
-		return // Assistant participates only in mechanical model recovery.
+	personWait := false // its closeout says it stopped on a person, background work or not
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return
+	}
+	task, _ := s.openTodoOfAgent(machine, c.SessionID)
+	runtimeWork := false
+	if task.hasTaskRuntime() && (w == nil || backgroundRule(c) && task.WaitState != nil) {
+		w, by, runtimeWork = taskRuntimeWork(task, s.lang(ctx)), "rule", true
+		personWait = w.Phase == proto.WorkBlocked
+	} else if w != nil && backgroundRule(c) {
+		// A closeout that names a person takes precedence over background work and /loop (#14899). Read it with
+		// triage enabled. triageTurnModel reuses the read so the task can settle on the reported wait.
+		_, reply := s.triageRead(ctx, machine, c)
+		if reply == "" {
+			reply = turnReplyText(c.LastText, false) // as triageTurnModel reads it
+		}
+		if co, _, ok := closeout.Parse(reply); ok && closeoutWaitsOnPerson(co) {
+			w, by, personWait = nil, "", true
+		}
 	}
 	if w == nil {
 		mctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -320,7 +380,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": clip(err.Error(), 200)})
 			return
 		}
-		by = "model"
+		by = workByModel
 		if w.By != "" {
 			by = w.By // decided from the agent's closeout, without the model
 		}
@@ -338,20 +398,31 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": "todo state unavailable"})
 		return // leave the turn retryable when its task state is unknown
 	}
-	if !closed {
-		s.actOn(ctx, v, machine, c, &e)
+	var tryBackup bool
+	if !closed && !runtimeWork {
+		tryBackup = s.actOn(ctx, v, machine, c, &e)
 	}
+	if runtimeWork {
+		s.workWould(k, "")
+	}
+	// Validate the stored conclusion even when no action was possible, e.g.
+	// when the only source for a Codex App thread was read-only history.
+	clearUnsupportedUserWait(&e.Work, s.lang(ctx))
 	// The turn after a status question is its answer (agents_closeout_ask.go): never asked again, whatever it says.
 	answersAsk := had && last.Work.CloseoutAsk == closeoutAskSent && !sameTurn(c, last.TurnAt)
 	switch {
 	case answersAsk && continues(e.Work):
 		// Cut off before it answered: the turn that goes on from here is the answer.
 		e.Work.CloseoutAsk, answersAsk = closeoutAskSent, false
-	case !answersAsk && !closed:
+	case !answersAsk && !closed && !task.hasTaskRuntime():
 		s.planCloseoutAsk(ctx, machine, c, &e)
 	}
-	if e.WakeAt != nil && e.Work.On == proto.WaitExternal && e.Work.ResetsAt == nil {
-		if ciWaitIntent(&e.Work) || e.Work.On == proto.WaitTransient {
+	if runtimeWork && !closed && c.ReadOnlyReason == "" && s.triageSwitches(ctx).Wake && e.Wakes < maxWakes(s.triageCfg(ctx)) {
+		now := time.Now()
+		startRuntimeCIWatch(task, &e, now, now.Add(wakeAfter(0, e.Wakes)).UTC())
+	}
+	if e.WakeAt != nil && e.Work.On == proto.WaitExternal && e.Work.ResetsAt.IsZero() {
+		if !task.hasTaskRuntime() && ciWaitIntent(&e.Work) {
 			ask, reply, _ := s.lastTurnOf(ctx, machine, c.SessionID)
 			startCIWatch(c, &e, time.Now(), ask, reply)
 		}
@@ -363,7 +434,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 				return // do not mark this turn triaged; backfill retries after backoff
 			}
 			if closed {
-				e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, nil, nil
+				e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, time.Time{}, nil
 			} else {
 				e.Work.CI.TodoProof = proof
 			}
@@ -373,13 +444,26 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			return // activity during the transcript read invalidated this turn
 		}
 		if latest.Status != proto.StatusDone || latest.PendingInteractions > 0 || len(latest.Queued) > 0 {
-			e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, nil, nil
+			e.WakeAt, e.Work.WakeAt, e.Work.CI = nil, time.Time{}, nil
 		}
 		if !s.putTriageWork(e, generation) {
 			return
 		}
+	} else if tryBackup || stoppedOnTransientRateLimit(c, e.Work) {
+		if !s.putTriageWork(e, generation) {
+			return
+		}
+		if tryBackup {
+			s.tryGatewayFallback(ctx, machine, c)
+		}
+		s.settleRateLimitStop(ctx, c, e)
 	} else {
 		s.putWork(ctx, e)
+	}
+	if personWait && backgroundRunning(c) {
+		// Its turn end was put off for the background work (taskAgentSettled): settle it now that its state says why
+		// it stopped, so its task gets its receipt, judgment and supervision signal.
+		go s.taskTurnSettled(context.WithoutCancel(ctx), machine, c.SessionID)
 	}
 	if e.Work.Phase == proto.WorkDone {
 		s.work.mu.Lock()
@@ -392,10 +476,23 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	}
 	s.logf("triage %s/%s: %s%s (%s %.1fs): %s", machine, short(c.SessionID), e.Work.Phase, orEmpty("/", e.Work.On), by,
 		time.Since(start).Seconds(), e.Work.Line)
-	s.workEvent(machine, c.SessionID, "triaged", map[string]any{"phase": e.Work.Phase, "on": e.Work.On, "by": by,
+	s.workEvent(machine, c.SessionID, "triaged", map[string]any{"phase": string(e.Work.Phase), "on": e.Work.On, "by": by,
 		"line": e.Work.Line, "ms": time.Since(start).Milliseconds()})
 	if answersAsk {
-		s.workEvent(machine, c.SessionID, closeoutAskOutcome(e.Work), map[string]any{"phase": e.Work.Phase})
+		s.workEvent(machine, c.SessionID, closeoutAskOutcome(e.Work), map[string]any{"phase": string(e.Work.Phase)})
+	}
+}
+
+// unsupportedUserWait: the triage model said the turn waits on the user, with no sign-in link to hand on. A reply's
+// prose is no structured ask (workByModel), so it is no wait on the user either: the turn stays unfinished.
+func unsupportedUserWait(w *proto.WorkState) bool {
+	return w.Phase == proto.WorkBlocked && w.On == proto.WaitUser && w.By == workByModel && w.Link == nil
+}
+
+func clearUnsupportedUserWait(w *proto.WorkState, lang i18n.Lang) {
+	if unsupportedUserWait(w) {
+		*w = proto.WorkState{TurnAt: w.TurnAt, At: w.At, By: w.By, Artifacts: w.Artifacts, Closeout: w.Closeout}
+		unfinished(w, lang)
 	}
 }
 
@@ -405,16 +502,22 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 // and this one did no work before the limit refused it again; a turn that did work starts it again. An ordinary wait never takes a usage limit's count, nor the other way.
 func carryCounts(e *db.SessionWork, last db.SessionWork, c proto.Session) {
 	w := &e.Work
-	switch limit := w.ResetsAt != nil; {
+	switch limit := !w.ResetsAt.IsZero(); {
 	case last.Work.Phase != proto.WorkBlocked || w.Phase != proto.WorkBlocked:
-	case limit != (last.Work.ResetsAt != nil):
+	case limit != (!last.Work.ResetsAt.IsZero()):
 	case limit:
 		// The same reset still (a later one is another window: the earlier was read right) and no work since.
-		if !c.TurnErrorAfterWork && !w.ResetsAt.After(*last.Work.ResetsAt) {
+		if !c.TurnErrorAfterWork && !w.ResetsAt.After(last.Work.ResetsAt) {
 			e.Retries = last.Retries
 		}
 	case last.Work.On == w.On:
 		e.Retries, e.Wakes = last.Retries, last.Wakes
+		if !desyncCarries(c, last.Work.Wait) {
+			e.Retries = 0
+		}
+		if w.On == proto.WaitTransient && transientRateLimited(c) && last.RateLimitLauncher == c.Launcher {
+			e.RateLimitRetries, e.RateLimitLauncher = last.RateLimitRetries, last.RateLimitLauncher
+		}
 	}
 }
 
@@ -450,14 +553,15 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 	if c.PendingInteractions > 0 || c.Status == proto.StatusBlocked {
 		return nil, "", true
 	}
-	if e := c.TurnError; e != "" {
+	if e := c.TurnError; e != "" || transientRateLimited(c) {
 		if proto.UnrecoverableTurnErrorCode(e) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
 				Line: workT(l, "conversation_invalid")}, "rule", false
 		}
-		if proto.SilentTurnKind(c.TurnErrorKind) {
-			// The hub's word on a task Agent's turn with no output (silent_turns.go): no model error to ask the user about
-			// and none to continue by itself. Its task's receipt has the "Continue"; a turn Persona's Stop ended stays stopped.
+		if proto.SilentTurnKind(c.TurnErrorKind) || isCleanWorkerProcessExit(c) {
+			// The hub's word on a task Agent's turn with no output (silent_turns.go) or a local worker
+			// process exiting cleanly (0/SIGTERM/SIGKILL, #21106): not a model-service failure that should
+			// pile Needs-You cards on the user.
 			return nil, "", true
 		}
 		if sessionTurnErrorCode(c) == proto.TurnErrorModelFallbackUnavailable {
@@ -470,7 +574,15 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 			return limitWork(c, time.Now(), loc, l), "rule", false
 		}
 		if turnErrorTransient(c) {
-			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: workT(l, "transient_retrying"),
+			line := workT(l, "transient_retrying")
+			if transientRateLimited(c) {
+				line = workT(l, "rate_limit_retrying")
+			} else if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
+				line = clip(oneLine(workT(l, "upstream_unavailable_retrying", i18n.Args{"error": e})), 120)
+			} else if runtimeStepDesync(c) {
+				line = workT(l, "runtime_step_desync_retrying")
+			}
+			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: line,
 				Wait: clip(oneLine(e), 200)}, "rule", false
 		}
 		return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: clip(oneLine(workT(l, "model_error", i18n.Args{"error": e})), 60),
@@ -508,7 +620,7 @@ func limitWork(c proto.Session, now time.Time, loc *time.Location, l i18n.Lang) 
 	}
 	// No Wait: the error is the session's (TurnError), and an external wait without one is one that ends by itself, as
 	// the apps list it (their hubWaits): the CLI goes on, or the manager continues it (wake_at).
-	return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &reset,
+	return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: reset,
 		Line: limitLine(l, reset, c.TurnErrorResumes, now, loc)}
 }
 
@@ -530,6 +642,27 @@ func limitClock(reset, now time.Time, loc *time.Location) string {
 	return r.Format("01-02 15:04")
 }
 
+// isCleanWorkerProcessExit reports whether a session's turn ended because its
+// local Antigravity worker process exited cleanly (0) or was terminated by
+// SIGTERM/SIGKILL (#21106). That is a local process stop, not a model-service error.
+func isCleanWorkerProcessExit(c proto.Session) bool {
+	if c.TurnErrorKind != "" && c.TurnErrorKind != proto.TurnErrorStopped {
+		return false
+	}
+	switch strings.TrimSpace(c.TurnError) {
+	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
+		return true
+	default:
+		return false
+	}
+}
+
+// backgroundRule: triageRules' state for c, when it gave one, is its background work's or its /loop's: no turn error
+// came before those (triageRules).
+func backgroundRule(c proto.Session) bool {
+	return c.TurnError == "" && (runningInBackground(c) > 0 || c.Loop != nil)
+}
+
 func runningInBackground(c proto.Session) int {
 	n := len(c.Background)
 	for _, a := range c.Subagents {
@@ -546,8 +679,12 @@ func turnErrorTransient(c proto.Session) bool {
 	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 		return false
 	}
-	if sessionTurnErrorCode(c) == proto.TurnErrorModelFallbackUnavailable {
+	if code := sessionTurnErrorCode(c); code == proto.TurnErrorModelFallbackUnavailable || code == proto.TurnErrorImagesTooLarge ||
+		code == proto.TurnErrorModelRoute && !modelretry.GatewayOrUpstreamFailure(c.TurnError) {
 		return false
+	}
+	if runtimeStepDesync(c) {
+		return true // the runtime says it cancelled its own steps: CANCELED in the text is no one's cancel (#18239)
 	}
 	switch c.TurnErrorKind {
 	case proto.TurnErrorTransient:
@@ -556,7 +693,7 @@ func turnErrorTransient(c proto.Session) bool {
 	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped:
 		return false
 	}
-	return transientError(c.TurnError)
+	return transientRateLimited(c) || transientError(c.TurnError)
 }
 
 // transientError: a model API error worth a "Continue" (the service failed for a moment), not one the user must fix
@@ -578,23 +715,35 @@ func transientError(text string) bool {
 	return modelretry.Temporary(text)
 }
 
-// rateLimitError: a transient error that is a rate limit (429): its "Continue" waits longer (retryBackoff).
+// transientRateLimited is a request throttle eligible for backoff, outside the
+// subscription reset and account pool recovery policies.
+func transientRateLimited(c proto.Session) bool {
+	switch c.TurnErrorKind {
+	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable:
+		return false
+	}
+	if c.TurnErrorResetsAt != nil || c.TurnErrorResumes || modelretry.AccountExhausted(c.TurnError) ||
+		modelretry.Permanent(c.TurnError) || runtimeStepDesync(c) {
+		return false
+	}
+	return c.TurnErrorCode == proto.TurnErrorRateLimited || rateLimitError(c.TurnError)
+}
+
+// rateLimitError recognizes rate-limit text from runtimes that do not provide a code.
 func rateLimitError(text string) bool {
-	t := strings.ToLower(text)
-	return rateLimitStatus.MatchString(t) || strings.Contains(t, "rate limit") || strings.Contains(t, "rate_limit") ||
-		strings.Contains(t, "too many requests")
+	return modelretry.RateLimited(text)
 }
 
 var (
 	// userErrorStatus: HTTP statuses a "Continue" cannot fix: a bad request (400), sign-in or permission (401, 403),
 	// a request too large (413).
 	userErrorStatus = lazyre.New(`\b(400|401|403|413)\b`)
-	rateLimitStatus = lazyre.New(`\b429\b`)
-	// userErrorWords: the auth words shared with the node's failed-turn check (assistantwire.AuthErrorWords, #4669),
-	// then a request the service refuses as it is, a context too long, an interrupt.
-	userErrorWords = append(slices.Clone(assistantwire.AuthErrorWords),
+	// userErrorWords: the auth and image-limit words shared with the node's failed-turn check
+	// (assistantwire.AuthErrorWords, #4669; assistantwire.ImageLimitErrorWords, #13045), then a request the service
+	// refuses as it is, a context too long, an interrupt.
+	userErrorWords = append(append(slices.Clone(assistantwire.AuthErrorWords), assistantwire.ImageLimitErrorWords...),
 		"invalid_request_error", "invalid request", "prompt is too long", "context length", "context window", "context_length_exceeded",
-		"maximum context", "too many tokens", "request too large", "request_too_large",
+		"maximum context", "too many tokens",
 		"interrupted by user", "request was aborted", "aborted by user", "user aborted")
 )
 

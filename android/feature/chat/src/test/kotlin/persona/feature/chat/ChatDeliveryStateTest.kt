@@ -167,7 +167,7 @@ class ChatDeliveryStateTest {
         val snapshot = ChatSnapshot(loading = false, turnDurationSeconds = 42)
         val message = FakeSender().message
         val expected = mapOf(
-            DeliveryState.Queued to PendingStatus.Waiting,
+            DeliveryState.Queued to PendingStatus.Sending,
             DeliveryState.WaitingForNetwork to PendingStatus.Waiting,
             DeliveryState.Sending to PendingStatus.Sending,
             DeliveryState.Unknown to PendingStatus.Unconfirmed,
@@ -204,6 +204,116 @@ class ChatDeliveryStateTest {
             val text = refusalText(code).resolve(res)
             assertEquals(code, res.getString(expected), text)
             assertFalse(code, text.contains(code))
+        }
+    }
+
+    /**
+     * A code the app has no words for says the hub's own sentence when the hub gave one (an agy open in a terminal,
+     * #16531), as iOS and the web do; the app's words still win for the codes it has, and without a sentence or a code
+     * the generic refusal stays.
+     */
+    @Test fun aRefusalWithoutTheAppsWordsSaysTheHubsSentence() {
+        val words = "This Antigravity conversation is open in agy in a terminal on that computer. Nothing was sent."
+        assertEquals(words, refusalText("agy_in_terminal", words).resolve(res))
+        val agy = OutboxMessage("agy", SessionKey("machine", "agy-session"), "to agy", DeliveryState.Refused,
+            error = "agy_in_terminal", reason = words)
+        assertEquals(words, refusalText(agy.error, agy.reason).resolve(res))
+        val cases = listOf(
+            Triple("agy_in_terminal", null, R.string.chat_delivery_refused),
+            Triple("agy_in_terminal", " ", R.string.chat_delivery_refused),
+            Triple(null, words, R.string.chat_delivery_refused),
+            Triple("input_draft", words, R.string.chat_delivery_input_draft),
+            Triple("node_unreachable", words, persona.core.designsystem.R.string.designsystem_feedback_computer_offline),
+        )
+        for ((code, hubWords, expected) in cases) {
+            assertEquals("$code $hubWords", res.getString(expected), refusalText(code, hubWords).resolve(res))
+        }
+    }
+
+    @Test fun staleComposerDeliveryNeverMasksAuthoritativeRefusedOrRejectedState() {
+        for (authoritative in listOf(DeliveryState.Refused, DeliveryState.Rejected)) {
+            for (stale in listOf(null, DeliveryState.Unknown, DeliveryState.WaitingForNetwork,
+                DeliveryState.Queued, DeliveryState.Verifying, DeliveryState.NeedsConfirmation,
+                DeliveryState.Refused, DeliveryState.Rejected)) {
+                assertEquals("$authoritative with $stale", authoritative, effectiveOutboxState(authoritative, stale))
+            }
+            for (advancing in listOf(DeliveryState.Sending, DeliveryState.Sent, DeliveryState.Held)) {
+                assertEquals("$authoritative with $advancing", advancing, effectiveOutboxState(authoritative, advancing))
+            }
+        }
+        assertEquals(DeliveryState.NeedsConfirmation, effectiveOutboxState(DeliveryState.NeedsConfirmation, DeliveryState.Sending))
+        assertEquals(DeliveryState.WaitingForNetwork, effectiveOutboxState(DeliveryState.WaitingForNetwork, DeliveryState.Unknown))
+    }
+
+    @Test fun assistantChatFooterSuppressesSubmittingWhenBubbleShowsSendingButKeepsFallbackAndUnconfirmed() {
+        val key = SessionKey("machine", "session")
+        val sendingMsg = OutboxMessage("m1", key, "hello", DeliveryState.Sending)
+        val sentMsg = OutboxMessage("m1", key, "hello", DeliveryState.Sent)
+        val queuedMsg = OutboxMessage("m1", key, "hello", DeliveryState.Queued)
+        val waitingMsg = OutboxMessage("m1", key, "hello", DeliveryState.WaitingForNetwork)
+        val refusedMsg = OutboxMessage("m1", key, "hello", DeliveryState.Refused)
+        val sendingReceipt = MessageSendReceipt(key, "m1", "sending", java.time.Instant.parse("2026-11-29T10:00:00Z"))
+        val processingReceipt = MessageSendReceipt(key, "m2", "processing", java.time.Instant.parse("2026-11-29T10:00:01Z"))
+        val unknownReceipt = MessageSendReceipt(key, "m2", "unknown", java.time.Instant.parse("2026-11-29T10:00:02Z"))
+        val submittingOnly = persona.core.designsystem.StatusLineState(submitting = true)
+
+        // Brief/Board show PendingBadge(Sending) immediately and suppress footer Submitting; Glass delays its outer
+        // clock 500ms so footer Submitting remains the single immediate progress home.
+        assertFalse(outboxShowsSendingIndicator(DeliveryState.Queued, null, glass = true))
+        assertFalse(outboxShowsSendingIndicator(DeliveryState.Sending, null, glass = true))
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(queuedMsg), emptyMap(), emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(sendingMsg), emptyMap(), emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        assertTrue(outboxShowsSendingIndicator(DeliveryState.Queued, null, glass = false))
+        assertTrue(outboxShowsSendingIndicator(DeliveryState.Sending, null, glass = false))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(queuedMsg), emptyMap(), emptyList(), emptyList(), glass = false))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(sendingMsg), emptyMap(), emptyList(), emptyList(), glass = false))
+        // Sent + "sending" receipt shows PendingBadge in Brief/Board (suppresses footer), but no mark in Glass (keeps fallback).
+        assertNull(
+            assistantChatFooterStatus(submittingOnly, listOf(sentMsg), emptyMap(), listOf(sendingReceipt), emptyList(), glass = false),
+        )
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(
+                assistantChatFooterStatus(submittingOnly, listOf(sentMsg), emptyMap(), listOf(sendingReceipt), emptyList(), glass = true)!!,
+            )?.kind,
+        )
+        // Refused outbox overlaid with active Sending retry via composerDeliveries suppresses footer in Brief/Board, keeps it on Glass.
+        val retryOverlay = mapOf("m1" to ComposerDelivery(DeliveryState.Sending))
+        assertNull(assistantChatFooterStatus(submittingOnly, listOf(refusedMsg), retryOverlay, emptyList(), emptyList(), glass = false))
+        assertEquals(
+            StatusLineKind.Submitting,
+            resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(refusedMsg), retryOverlay, emptyList(), emptyList(), glass = true)!!)?.kind,
+        )
+        // No visible sending bubble (empty outbox or only WaitingForNetwork) keeps the Submitting fallback.
+        for (glass in listOf(true, false)) {
+            assertFalse("waiting glass=$glass", outboxShowsSendingIndicator(DeliveryState.WaitingForNetwork, null, glass))
+            assertEquals(
+                StatusLineKind.Submitting,
+                resolveStatusLine(assistantChatFooterStatus(submittingOnly, emptyList(), emptyMap(), emptyList(), emptyList(), glass)!!)?.kind,
+            )
+            assertEquals(
+                StatusLineKind.Submitting,
+                resolveStatusLine(assistantChatFooterStatus(submittingOnly, listOf(waitingMsg), emptyMap(), emptyList(), emptyList(), glass)!!)?.kind,
+            )
+        }
+        // Unconfirmed and Processing states are never hidden when Submitting is suppressed by a sending bubble.
+        val submittingAndUnconfirmed = persona.core.designsystem.StatusLineState(submitting = true, unconfirmed = true)
+        val submittingAndProcessing = persona.core.designsystem.StatusLineState(submitting = true, processing = true)
+        for (glass in listOf(true, false)) {
+            val unconfirmedFooter = assistantChatFooterStatus(
+                submittingAndUnconfirmed, listOf(sendingMsg), emptyMap(), listOf(unknownReceipt), emptyList(), glass,
+            )
+            assertEquals(StatusLineKind.Unconfirmed, resolveStatusLine(unconfirmedFooter!!)?.kind)
+            val processingFooter = assistantChatFooterStatus(
+                submittingAndProcessing, listOf(sendingMsg), emptyMap(), listOf(processingReceipt), emptyList(), glass,
+            )
+            assertEquals(StatusLineKind.Processing, resolveStatusLine(processingFooter!!)?.kind)
         }
     }
 

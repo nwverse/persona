@@ -22,9 +22,11 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -50,9 +52,10 @@ type extLink struct {
 	report atomic.Pointer[extwire.Report] // the assistant's
 	// savePending is the latest assistant report not written yet. One save worker runs at a time, with at most one
 	// trailing report coalesced behind its write; the manager bus loop only replaces savePending.
-	saveMu      sync.Mutex
-	savePending *extwire.Report
-	saveRunning bool
+	saveMu          sync.Mutex
+	savePending     *extwire.Report
+	saveRunning     bool
+	saveBeforeBegin func() // tests: runs between popping savePending and calling quiesce.beginOrDefer
 	// reports are the other managers' (manager_state.go).
 	reportsMu sync.Mutex
 	reports   map[string]*extwire.Report
@@ -61,7 +64,8 @@ type extLink struct {
 	// calls are the requests being relayed, by caller, so a revoked device's end (extension_calls.go).
 	calls relayedCalls
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
-	relays relayPools
+	relays               relayPools
+	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
 }
 
 type keptAnswer struct {
@@ -84,18 +88,25 @@ func init() {
 		before := h.extReport()
 		old := h.keepExtReport(from, &r)
 		var oldBots []extwire.BotIdentity
+		var oldModules []extwire.ModuleProvider
 		if old != nil {
 			oldBots = old.BotIdentities
+			oldModules = old.Modules
 		}
 		if !slices.Equal(oldBots, r.BotIdentities) {
 			h.managersChanged()
+		} else if !slices.Equal(oldModules, r.Modules) {
+			h.tellManagers()
 		}
 		after := h.extReport()
 		h.errorReportsChanged() // error_reports came or went (error_reports.go)
 		if old == nil || !slices.Equal(before.Features, after.Features) || !machineExtrasEqual(before.Machines, after.Machines) {
 			h.broadcastMachines()
 		}
-		h.looksReported(before.Looks, after.Looks)               // the extensions' looks (looks.go)
+		h.looksReported(before.Looks, after.Looks) // the extensions' looks (looks.go)
+		if r.PushGradingDeclared {
+			h.reconcilePushGradingLayer(from, r.PushGradingExtensions)
+		}
 		if h.store != nil && from == assistantwire.AssistantID { // kept across a restart: the assistant's
 			h.queueExtReportSave(r)
 		}
@@ -140,11 +151,30 @@ func (h *Hub) saveExtReports() {
 		r := h.ext.savePending
 		h.ext.savePending = nil
 		h.ext.saveMu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), extReportStoreTimeout)
-		err := h.store.PutSetting(ctx, extReportKey, *r)
-		cancel()
-		if err != nil {
-			h.logf("extensions: keep the report: %v", err)
+		if r != nil {
+			if hook := h.ext.saveBeforeBegin; hook != nil {
+				hook()
+			}
+			// A snapshot refuses new writes; publish the deferred report and
+			// clear saveRunning atomically with quiesce.mu so resume cannot
+			// observe saveRunning==true and miss it (quiesce.go).
+			if !h.quiesce.beginOrDefer(func() {
+				h.ext.saveMu.Lock()
+				if h.ext.savePending == nil {
+					h.ext.savePending = r
+				}
+				h.ext.saveRunning = false
+				h.ext.saveMu.Unlock()
+			}) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), extReportStoreTimeout)
+			err := h.store.PutSetting(ctx, extReportKey, *r)
+			cancel()
+			h.quiesce.end()
+			if err != nil {
+				h.logf("extensions: keep the report: %v", err)
+			}
 		}
 		h.ext.saveMu.Lock()
 		if h.ext.savePending == nil {
@@ -154,6 +184,19 @@ func (h *Hub) saveExtReports() {
 		}
 		h.ext.saveMu.Unlock()
 	}
+}
+
+// resumeExtReportSave writes a report left pending by a snapshot's pause.
+func (h *Hub) resumeExtReportSave() {
+	h.ext.saveMu.Lock()
+	if h.ext.savePending == nil || h.ext.saveRunning {
+		h.ext.saveMu.Unlock()
+		return
+	}
+	h.ext.saveRunning = true
+	h.nodeWorkers.Add(1)
+	h.ext.saveMu.Unlock()
+	go h.saveExtReports()
 }
 
 // loadExtReport is the report kept before the hub restarted, until the manager reports again.
@@ -175,20 +218,31 @@ func machineExtrasEqual(a, b map[string]extwire.MachineExtras) bool {
 	for k, x := range a {
 		y, ok := b[k]
 		if !ok || string(x.Computer) != string(y.Computer) || string(x.Browser) != string(y.Browser) || string(x.IPhone) != string(y.IPhone) ||
-			x.ScreenPort != y.ScreenPort {
+			!desktopEqual(x.Desktop, y.Desktop) || x.ScreenPort != y.ScreenPort {
 			return false
 		}
 	}
 	return true
 }
 
+func desktopEqual(a, b *proto.Desktop) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.VNC == b.VNC &&
+		a.Port == b.Port &&
+		a.Version == b.Version &&
+		slices.Equal(a.SecurityTypes, b.SecurityTypes) &&
+		a.Checked.Equal(b.Checked)
+}
+
 // features are the hub's features with those of the extensions serving part of the API.
 func (h *Hub) features() []string {
-	out := append(slices.Clone(proto.Features), featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
-		featureSessionsSearch, featureAgentsPageCounts, featureSessionsHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentsOnly, featureMachineRename, featureDesktopUnregister, nodeproto.MCPWait)
+	out := append(slices.Clone(proto.Features), featureSnapshotPages, featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
+		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentIntroduced, featureSessionsAgentsOnly, featureMachineRename, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages")
 	out = append(out, h.agentSessionArchiveFeatures()...)
 	out = append(out, h.agentAutonameFeatures()...)
-	out = append(out, h.sessionsSideFoldFeatures()...)
+	out = append(out, h.sessionsManagerFeatures()...)
 	out = append(out, h.meetingAttendanceFeatures()...)
 	out = append(out, h.meetingConversationFeatures()...)
 	out = append(out, h.meetingPhotosFeatures()...)
@@ -197,28 +251,137 @@ func (h *Hub) features() []string {
 	out = append(out, h.meetingNotesFeatures()...)
 	out = append(out, h.meetingEchoFeatures()...)
 	out = append(out, h.meetingTranscriptionFeatures()...)
+	out = append(out, h.meetingSpeakersFeatures()...)
 	out = append(out, h.recordingDayFeatures()...)
 	out = append(out, h.assistantSearchFeatures()...)
+	out = append(out, h.conversationTopicsFeatures()...)
+	out = append(out, h.assistantPagesFeatures()...)
+	out = append(out, h.taskContractsFeatures()...)
+	out = h.appendDefaultManagerFeatures(out)
+	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
+		out = append(out, assistantwire.CapabilityHealthTell)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityHealthStrength) {
+		out = append(out, assistantwire.CapabilityHealthStrength)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityHealthItems) {
+		out = append(out, assistantwire.CapabilityHealthItems)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityHealthIntake) {
+		out = append(out, assistantwire.CapabilityHealthIntake)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityAssistantSegments) {
+		out = append(out, assistantwire.CapabilityAssistantSegments)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityAssistantDirectionClear) {
+		out = append(out, assistantwire.CapabilityAssistantDirectionClear)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityExecutionPools) {
+		out = append(out, assistantwire.CapabilityExecutionPools)
+	}
+	if h.defaultManagerNames(assistantwire.CapabilityEntityLinks) {
+		out = append(out, assistantwire.CapabilityEntityLinks)
+	}
 	out = append(out, h.directionSessionsFeatures()...)
+	out = append(out, h.quietExternalMessagesFeatures()...)
+	if h.defaultManagerNames(assistantwire.CapabilityTaskInput) {
+		out = append(out, assistantwire.CapabilityTaskInput)
+	}
 	out = append(out, h.remoteImagesFeatures()...)
 	out = append(out, h.assistantStartServiceTierFeatures()...)
 	out = append(out, h.todoViewFeatures()...)
+	out = append(out, h.todoRevisionFeatures()...)
 	out = append(out, h.todoAsksFeatures()...)
+	out = append(out, h.todoCriterionReviewFeatures()...)
 	out = append(out, h.todoTimelineFeatures()...)
 	out = append(out, h.todoImageFeatures()...)
+	out = append(out, h.previewOriginFeatures()...)
+	out = append(out, h.sandboxOriginFeatures()...)
 	// The assistant's card interfaces, always on (docs/assistant/assistant-views.md, #5509): assistant_views is declarative
 	// actions (expected_version), live cards and transcript cards; assistant_html_bridge is …/html-actions. Neither says
 	// a client may run HTML: that is each platform's own security sign-off, else fallback.
 	out = append(out, "assistant_views", "assistant_html_bridge")
 	for _, f := range h.extReport().Features {
+		if isModuleFeature(f) {
+			continue // only the default manager's hello and its approved providers (reportedModules) publish module presence
+		}
 		switch f {
-		case featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
-			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureRecordingDay,
-			featureAssistantSearch, featureDirectionSessions, featureAssistantStartServiceTier, featureSessionsSideFold, featureRemoteImages, featureTodoView, featureTodoPlaces, featureTodoAsks, featureTodoTimeline:
-			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, direction sessions, start speed, the side-session fold, remote images, the To-dos view, its answers and its history
+		case assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
+			continue // reserved for negotiation with the live managers
+		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
+			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
+			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
+			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, assistantwire.CapabilityCriterionReview, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
+			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
 		if !slices.Contains(out, f) {
 			out = append(out, f)
+		}
+	}
+	return out
+}
+
+const managerModulesMarker = "modules" // moduleswitch.Marker, without linking moduleswitch into the hub
+
+func isModuleFeature(f string) bool {
+	return f == managerModulesMarker || strings.HasPrefix(f, "module.")
+}
+
+// appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
+func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
+	id := h.defaultOwner(context.Background())
+	for _, manager := range h.busRoster() {
+		if manager.ID != id {
+			continue
+		}
+		for _, f := range manager.Features {
+			switch f {
+			case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
+				continue // publish these from negotiated manager capabilities
+			}
+			if !slices.Contains(out, f) {
+				out = append(out, f)
+			}
+		}
+		if slices.Contains(manager.Features, managerModulesMarker) {
+			return h.reportedModules(manager.ID, out)
+		}
+		break
+	}
+	return out
+}
+
+// managerModuleFeatures is the module list of one manager from the live bus roster.
+func (h *Hub) managerModuleFeatures(manager busPresence) []string {
+	if !slices.Contains(manager.Features, managerModulesMarker) {
+		return nil
+	}
+	var out []string
+	for _, f := range manager.Features {
+		if isModuleFeature(f) {
+			out = append(out, f)
+		}
+	}
+	return h.reportedModules(manager.ID, out)
+}
+
+// reportedModules applies approved installed providers from a live manager that announced the modules marker
+// (#16254). An installed provider decides its flag: on adds it, off removes the built-in flag of the same id.
+func (h *Hub) reportedModules(id string, out []string) []string {
+	r := h.extReportOf(id)
+	if r == nil {
+		return out
+	}
+	for _, m := range r.Modules {
+		if !slices.ContainsFunc(modapi.ExtensionModules(), func(x modapi.ExtensionModule) bool { return string(x.ID) == string(m.ID) }) {
+			continue
+		}
+		f := "module." + string(m.ID)
+		switch {
+		case m.On && !slices.Contains(out, f):
+			out = append(out, f)
+		case !m.On:
+			out = slices.DeleteFunc(out, func(g string) bool { return g == f })
 		}
 	}
 	return out
@@ -248,6 +411,20 @@ func decodeExtra[T any](raw json.RawMessage) *T {
 // screenAllowed: the app may open m's screen (cua or ego is on for it).
 func (h *Hub) screenAllowed(m *Machine) bool { return h.extReport().Machines[m.cfg.ID].ScreenPort }
 
+// managerBusCaller binds the manager ID while keeping the hub's bus call policy.
+type managerBusCaller struct {
+	id   string
+	call func(context.Context, string, string, any, any) error
+}
+
+func (c managerBusCaller) Call(ctx context.Context, method string, params, out any) error {
+	return c.call(ctx, c.id, method, params, out)
+}
+
+func (h *Hub) managerCaller(id string) managerBusCaller {
+	return managerBusCaller{id: id, call: h.callBus}
+}
+
 // extCall asks the default manager what the hub's own features need of the extensions (extwire.Hub*).
 func (h *Hub) extCall(ctx context.Context, method string, params, out any) error {
 	return h.extCallTo(ctx, h.defaultOwner(ctx), method, params, out)
@@ -255,15 +432,23 @@ func (h *Hub) extCall(ctx context.Context, method string, params, out any) error
 
 // extCallTo is extCall of manager id's extensions.
 func (h *Hub) extCallTo(ctx context.Context, id, method string, params, out any) error {
+	return callExtensionManager(ctx, h.managerCaller(id), method, params, out)
+}
+
+func callExtensionManager(ctx context.Context, c buswire.Caller, method string, params, out any) error {
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	return h.callBus(ctx, id, extwire.MethodHubCall, extwire.HubCall{Method: method, Params: raw}, out)
+	reply, err := buswire.Call(ctx, c, extwire.HubCallMethod, extwire.HubCall{Method: method, Params: raw})
+	if err != nil || out == nil || len(reply) == 0 {
+		return err
+	}
+	return json.Unmarshal(reply, out)
 }
 
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,
-// agent.needs_you): only the session's manager's, never another's (ownership.go).
+// agent.needs_you, agent.changed): only the session's manager's, never another's (ownership.go).
 func (h *Hub) emitToExtensions(owner, event string, params any) {
 	raw, err := json.Marshal(params)
 	if err != nil {
@@ -272,12 +457,25 @@ func (h *Hub) emitToExtensions(owner, event string, params any) {
 	_ = h.notifyBus(owner, extwire.EventEmit, extwire.Emit{Event: event, Params: raw})
 }
 
+// emitToExtensionsContext is emitToExtensions that gives up once ctx ends, while the event still waits for the
+// connection's writer: nothing of it is written then (notifyBusContext). An event whose write has begun is written.
+func (h *Hub) emitToExtensionsContext(ctx context.Context, owner, event string, params any) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return
+	}
+	_ = h.notifyBusContext(ctx, owner, extwire.EventEmit, extwire.Emit{Event: event, Params: raw})
+}
+
 // ---- the routes ----
 
 // extensionRoutesRelayed relays the apps' requests on the manager's routes.
 func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range extwire.Routes {
 		relay := func(w http.ResponseWriter, r *http.Request) { h.relayToManager(w, r, false) }
+		if op := extwire.WebBundleRoute(pattern); op != "" {
+			relay = func(w http.ResponseWriter, r *http.Request) { h.relayWebBundleOwner(w, r, op) }
+		}
 		if strings.HasPrefix(pattern, "/api/v1/agents/") || strings.Contains(pattern, " /api/v1/agents/") {
 			// Messages to the personal Agents (terminal_controls.go), on both broad and concrete relay patterns.
 			relay = h.withoutTerminalControls(relay)
@@ -296,8 +494,13 @@ func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 
 // adminExtensionRoutes relays the admin UI's extension pages (a signed-in admin session).
 func (h *Hub) adminExtensionRoutes(mux *http.ServeMux) {
+	relay := func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := h.owner(w, r, h.byAdminExtension); ok {
+			h.relayTo(w, r, true, id)
+		}
+	}
 	for _, pattern := range []string{"/api/v1/admin/extensions", "/api/v1/admin/extensions/", "/api/v1/admin/plugins", "/api/v1/admin/plugins/"} {
-		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.relayToManager(w, r, true) })
+		mux.HandleFunc(pattern, relay)
 	}
 }
 
@@ -399,12 +602,14 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		return
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
-	key := r.URL.Path + "?" + r.URL.RawQuery
-	if id != devicesOwner {
-		key = id + " " + key // each manager's own (the carrier's keys as before)
-	}
+	platform := relayedUIPlatform(r)
+	key := keptAnswerKey(r, id, platform)
 	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
+			return
+		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			w.WriteHeader(statusClientClosedRequest)
 			return
 		}
 		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
@@ -420,6 +625,15 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 	}
 	set(extwire.HeaderHub, h.hubID())
+	set(extwire.HeaderUIPlatform, platform)
+	set(extwire.HeaderWebBundleOwnerProof, webBundleOwnerProofOf(r.Context()))
+	if rc := requestClientOf(r.Context()); rc.Platform != "" {
+		v := rc.Platform
+		if rc.Version != "" {
+			v += "/" + rc.Version
+		}
+		set(extwire.HeaderClient, v)
+	}
 	set(extwire.HeaderDevice, p.ID)
 	set(extwire.HeaderDeviceName, p.Name)
 	set(extwire.HeaderRole, p.Role)
@@ -433,9 +647,19 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if h.fromThisMachine(r) {
 		set(extwire.HeaderOwner, "1")
 	}
+	if isExtensionLoopbackAuthStartRequest(r) {
+		if _, fwd := forwardedOf(r); !fwd && h.sourceOf(r) == sourceLoopback && r.TLS == nil {
+			if origin, ok := extwire.LoopbackOriginFromHost(r.Host); ok {
+				set(extwire.HeaderLoopbackOrigin, origin)
+			}
+		}
+	}
 	if admin {
 		set(extwire.HeaderAdmin, "1")
 	}
+	// Capture the caller's original context before trackRelayed swaps in a child context that credential
+	// revocation can cancel: a revoked relay is a server-side failure (502), not a client 499 (ports.go, preview.go).
+	origCtx := r.Context()
 	// Kept under its caller's credential: revoking a device ends its WebSockets and streams (extension_calls.go).
 	r, done := h.trackRelayed(r)
 	defer done()
@@ -472,6 +696,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			}
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			if keep {
+				// Kept replies are replayed to both gzip and identity clients; let Transport negotiate and decode gzip into identity bytes.
+				pr.Out.Header.Del("Accept-Encoding")
+			}
 			if q := pr.Out.URL.Query(); q.Has("token") { // a WebSocket's credential in the query: the hub's too
 				q.Del("token")
 				pr.Out.URL.RawQuery = q.Encode()
@@ -496,6 +724,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			if changes {
 				h.inboxAnswers.changed(id)
 			}
+			if errors.Is(origCtx.Err(), context.Canceled) {
+				w.WriteHeader(statusClientClosedRequest)
+				return
+			}
 			if errors.Is(err, errBusOffline) || h.busConnOf(id) == nil {
 				writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 				return
@@ -504,13 +736,35 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		},
 	}
 	proxy.ServeHTTP(w, r)
-	if rec != nil && rec.status == http.StatusOK && !rec.over {
+	if rec != nil && rec.wroteHeader && rec.status == http.StatusOK && !rec.over && rec.header.Get("Content-Encoding") == "" {
 		h.ext.keptMu.Lock()
 		if h.ext.kept == nil {
 			h.ext.kept = map[string]keptAnswer{}
 		}
-		h.ext.kept[key] = keptAnswer{header: rec.Header().Clone(), body: rec.body}
+		h.ext.kept[key] = keptAnswer{header: rec.header, body: rec.body}
 		h.ext.keptMu.Unlock()
+	}
+}
+
+func keptAnswerKey(r *http.Request, manager, platform string) string {
+	key := r.URL.Path + "?" + r.URL.RawQuery
+	if manager != devicesOwner {
+		key = manager + " " + key
+	}
+	if platform != "" {
+		key = platform + " " + key
+	}
+	return key
+}
+
+// The kept key and the relay must name the same renderer. Older hubs forward
+// the diagnostic client header but cannot keep different answers by platform.
+func relayedUIPlatform(r *http.Request) string {
+	switch r.URL.Path {
+	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets", "/api/v1/plugins/-/ui", "/api/v1/plugins/-/widgets":
+		return requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform"))
+	default:
+		return ""
 	}
 }
 
@@ -530,7 +784,10 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 		return false
 	}
 	for name, v := range k.header {
-		w.Header()[name] = v
+		if http.CanonicalHeaderKey(name) == "X-Request-Id" {
+			continue
+		}
+		w.Header()[name] = slices.Clone(v)
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(k.body)
@@ -540,14 +797,30 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 // keptRecorder copies what it writes, to keep it.
 type keptRecorder struct {
 	http.ResponseWriter
-	status int
-	body   []byte
-	over   bool
+	status      int
+	header      http.Header
+	wroteHeader bool
+	body        []byte
+	over        bool
 }
 
-func (k *keptRecorder) WriteHeader(code int) { k.status = code; k.ResponseWriter.WriteHeader(code) }
+func (k *keptRecorder) captureHeader(code int) {
+	if k.wroteHeader || code < 200 {
+		return
+	}
+	k.wroteHeader = true
+	k.status = code
+	k.header = k.Header().Clone()
+	k.header.Del("X-Request-Id")
+}
+
+func (k *keptRecorder) WriteHeader(code int) {
+	k.captureHeader(code)
+	k.ResponseWriter.WriteHeader(code)
+}
 
 func (k *keptRecorder) Write(p []byte) (int, error) {
+	k.captureHeader(http.StatusOK)
 	if !k.over {
 		if len(k.body)+len(p) > keptMost {
 			k.over, k.body = true, nil
@@ -563,18 +836,21 @@ func (k *keptRecorder) Flush() { _ = http.NewResponseController(k.ResponseWriter
 
 func (k *keptRecorder) Unwrap() http.ResponseWriter { return k.ResponseWriter }
 
-// dialManager opens a relay stream manager id serves HTTP on (extwire.MethodAccept).
+// dialManager opens a relay stream manager id serves HTTP on (extwire.AcceptMethod).
 func (h *Hub) dialManager(ctx context.Context, id string) (net.Conn, error) {
 	if h.busConnOf(id) == nil {
 		return nil, errBusOffline
 	}
-	taken, err := h.handToManagerVia(ctx, id, extwire.MethodAccept, nil)
+	taken, err := h.handToManagerVia(ctx, relayFor{manager: id}, func(ctx context.Context, relayID string) error {
+		_, err := buswire.Call(ctx, h.managerCaller(id), extwire.AcceptMethod, extwire.Accept{ID: extwire.RelayID(relayID)})
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	cctx, cancel := context.WithCancel(context.Background())
 	nc := websocket.NetConn(cctx, taken.conn, websocket.MessageBinary)
-	rc := &relayConn{Conn: nc, done: func() {
+	rc := &relayConn{Conn: nc, ws: taken.conn, done: func() {
 		cancel()
 		close(taken.done)
 	}}
@@ -585,6 +861,7 @@ func (h *Hub) dialManager(ctx context.Context, id string) (net.Conn, error) {
 // relayConn ends its relay when it is closed.
 type relayConn struct {
 	net.Conn
+	ws   *websocket.Conn
 	once sync.Once
 	done func()
 	// uses counts the requests the transport gave it, idleAt is that count when it last went back to the pool idle
@@ -658,28 +935,30 @@ func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Reques
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	// The token is one manager's extension's: each is asked, the default first, until one knows it.
-	var a extwire.Authorized
-	manager := ""
 	sure = true
 	asked := time.Now()
+	query := extwire.Authorize{Hash: hashToken(tok), Pattern: pattern, Method: method, Path: path}
 	for _, id := range h.listManagers(ctx) {
-		a = extwire.Authorized{}
-		err := h.callBus(ctx, id, extwire.MethodAuthorize, extwire.Authorize{Hash: hashToken(tok), Pattern: pattern,
-			Method: method, Path: path}, &a)
-		if err == nil && a.Extension != "" {
-			manager = id
-			break
+		c := h.busConnOf(id)
+		if c == nil { // the default manager, listed first, may be off the bus
+			continue
 		}
-		if err != nil && !errors.Is(err, errBusOffline) { // (the default manager, listed first, may be off the bus)
-			sure = false
+		a, err := buswire.Call(ctx, c, extwire.AuthorizeMethod, query)
+		if err != nil {
+			sure = sure && errors.Is(err, errBusOffline)
+			continue
 		}
+		if a.Extension == "" {
+			continue
+		}
+		p = principal{ID: "extension:" + a.Extension, Name: a.Name, Role: roleExtension, Extension: a.Extension, Scopes: a.Scopes,
+			Manager: id, extHash: query.Hash, extAt: asked}
+		if a.OK {
+			p.extAuthConn, p.extOwner = c, a.Owner
+		}
+		return p, true, a.OK, a.Scope, true
 	}
-	if a.Extension == "" {
-		return principal{}, false, false, "", sure
-	}
-	p = principal{ID: "extension:" + a.Extension, Name: a.Name, Role: roleExtension, Extension: a.Extension, Scopes: a.Scopes,
-		Manager: manager, extHash: hashToken(tok), extAt: asked}
-	return p, true, a.OK, a.Scope, true
+	return principal{}, false, false, "", sure
 }
 
 // tokenHash says whether s is a hash as hashToken makes one.
@@ -733,6 +1012,7 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		Name          string                    `json:"name"`
 		Machine       string                    `json:"machine"`
 		Sender        string                    `json:"sender"`
+		Extension     string                    `json:"extension"`
 		Request       json.RawMessage           `json:"request"`
 		Hash          string                    `json:"hash"`
 	}
@@ -768,6 +1048,12 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		}
 		h.dropRevokedToken(from, a.Hash)
 		out = map[string]any{}
+	case extwire.HubMachinesPairLink:
+		out, err = h.hubMachinesPairLink(ctx, from, a.Extension, a.Request)
+	case extwire.HubMachinesStatus:
+		out, err = h.hubMachinesStatus(from, a.Request)
+	case extwire.HubViewLinkMint:
+		out, err = h.hubViewLinkMint(ctx, p.Params)
 	default:
 		return nil, true, errors.New("hub: no method " + p.Method)
 	}
@@ -776,4 +1062,13 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 	}
 	raw, err := json.Marshal(out)
 	return raw, true, err
+}
+
+func isExtensionLoopbackAuthStartRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	p := r.URL.Path
+	return (strings.HasPrefix(p, "/api/v1/extensions/") || strings.HasPrefix(p, "/api/v1/plugins/")) &&
+		strings.HasSuffix(p, "/-/auth/loopback")
 }

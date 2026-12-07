@@ -14,6 +14,7 @@ import persona.core.contracts.api.MainConversationSender
 import persona.core.designsystem.AppFeedback
 import persona.core.navigation.AppTab
 import persona.core.navigation.AgentsRoute
+import persona.core.navigation.CompareRunsRoute
 import persona.core.navigation.AssistantRoute
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.ConversationKind
@@ -29,9 +30,9 @@ import persona.core.navigation.TodosRoute
 import persona.feature.chat.*
 import persona.feature.assistant.personaConversationTitle
 import persona.feature.inbox.InboxWebSelection
-import persona.feature.knowledge.KnowledgeDetailRoute
-import persona.feature.knowledge.KnowledgeKindRoute
-import persona.feature.knowledge.KnowledgeRoute
+import persona.core.navigation.KnowledgeDetailRoute
+import persona.core.navigation.KnowledgeKindRoute
+import persona.core.navigation.KnowledgeRoute
 import persona.feature.inbox.LocalInboxWebSelection
 import java.util.UUID
 
@@ -213,7 +214,7 @@ internal fun resolveHubPage(page: HubPage, namespace: String?, sessions: List<Se
                 if (it is MachineDetailRoute) it.copy(machineId = machine(it.machineId)) else it
             }
             val tab = when (key) {
-                AgentsRoute, TodosRoute, is TodoDetailRoute -> AppTab.Agents
+                AgentsRoute, TodosRoute, is TodoDetailRoute, is CompareRunsRoute -> AppTab.Agents
                 else -> AppTab.Persona
             }
             route(tab, key)
@@ -223,7 +224,11 @@ internal fun resolveHubPage(page: HubPage, namespace: String?, sessions: List<Se
 
 /** Message and web links keep their existing direct-navigation behavior; cold starts apply the same route to the stacks. */
 private fun openResolvedHubPage(route: ResolvedRoute, navigator: Navigator): Boolean {
-    if (route.focusComposer) persona.feature.assistant.AssistantComposerFocus.request()
+    if (route.focusComposer) {
+        val chat = route.key as? ChatRoute
+        if (chat != null) persona.feature.chat.ChatComposerFocus.request(SessionKey(chat.machineId, chat.sessionId))
+        else persona.feature.assistant.AssistantComposerFocus.request()
+    }
     if (route.key == AssistantRoute) navigator.selectTab(route.tab) else navigator.navigate(route.key)
     return true
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/archiverecovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiverecovery"
+
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector/imessage"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
@@ -65,16 +67,14 @@ func newArchiveRecoveryReplacement(t *testing.T, r *archiveSwitchRig, dir string
 	bh := NewBusHub(BusOptions{Extensions: calls})
 	bh.hello = Hello{KB: &KBSettings{}}
 	bh.helloOnce.Do(func() { close(bh.helloed) })
-	s := New(Options{Hub: bh, Store: r.s.store, Logf: testLogf(t), KB: &KBOptions{Dir: dir}})
+	s := New(Options{Hub: bh, Store: r.s.storeAccessor(), Logf: testLogf(t), KB: &knowledge.Options{Dir: dir}})
 	s.inbox.init()
 	bh.svc = s
 	st, err := kb.NewStore(dir)
 	if err != nil {
 		t.Fatalf("open replacement archive: %v", err)
 	}
-	s.kb.mu.Lock()
-	s.kb.archivedAt = map[string]time.Time{imessage.ID: time.Now()}
-	s.kb.mu.Unlock()
+	s.knowledge.SetArchivedAt(imessagewire.ID, time.Now())
 	return &archiveRecoveryReplacement{s: s, e: &kb.Engine{Store: st}, calls: calls}
 }
 
@@ -111,7 +111,7 @@ func callArchiveRecoveryFence(t *testing.T, r *archiveSwitchRig, method string, 
 func archiveRecoveryPageWork(page assistantwire.ChangesResult) archiverecovery.Work {
 	work := archiverecovery.Work{}
 	for _, batch := range page.Batches {
-		source := imessage.ID
+		source := imessagewire.ID
 		if batch.Source != "" {
 			source = batch.Source
 		}
@@ -122,11 +122,11 @@ func archiveRecoveryPageWork(page assistantwire.ChangesResult) archiverecovery.W
 
 func ingestArchiveRecoveryPage(r *archiveSwitchRig, page assistantwire.ChangesResult) error {
 	for _, batch := range page.Batches {
-		source := imessage.ID
+		source := imessagewire.ID
 		if batch.Source != "" {
 			source = batch.Source
 		}
-		src := kbConnectorSource{id: source, connector: imessage.ID}
+		src := archiveRecoverySource{id: source, connector: imessagewire.ID}
 		if _, err := r.e.Ingest(r.ctx, src, batch.Chat, batch.Messages); err != nil {
 			return err
 		}
@@ -134,13 +134,27 @@ func ingestArchiveRecoveryPage(r *archiveSwitchRig, page assistantwire.ChangesRe
 	return nil
 }
 
+// archiveRecoverySource is a connector's chats as the archive hands them to Ingest (the component's ConnectorSource):
+// named by the archive source id, filed under the connector, without attachments.
+type archiveRecoverySource struct{ id, connector string }
+
+func (s archiveRecoverySource) Name() string                                      { return s.id }
+func (s archiveRecoverySource) ConnectorID() string                               { return s.connector }
+func (archiveRecoverySource) Chats(context.Context, int) ([]kb.SourceChat, error) { return nil, nil }
+func (archiveRecoverySource) Messages(context.Context, kb.SourceChat, string, int) ([]kb.SourceMessage, string, bool, error) {
+	return nil, "", false, nil
+}
+func (archiveRecoverySource) Download(context.Context, string, string) error {
+	return errors.New("no attachments")
+}
+
 func writeArchiveRecoveryCursor(t *testing.T, r *archiveSwitchRig, cursor string) {
 	t.Helper()
-	path := filepath.Join(r.e.Store.Dir, "cursors", imessage.ID+".json")
+	path := filepath.Join(r.e.Store.Dir, "cursors", imessagewire.ID+".json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(connectorCursor{Cursor: cursor})
+	raw, err := json.Marshal(map[string]string{"cursor": cursor}) // the cursor file kb_sources.go keeps
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +165,7 @@ func writeArchiveRecoveryCursor(t *testing.T, r *archiveSwitchRig, cursor string
 
 func makeUnfinishedArchiveRecoveryIngest(t *testing.T, r *archiveSwitchRig, page assistantwire.ChangesResult) {
 	t.Helper()
-	chatID := kb.ChatID(imessage.ID, page.Batches[0].Chat.ID)
+	chatID := kb.ChatID(imessagewire.ID, page.Batches[0].Chat.ID)
 	messages := r.e.Store.Path(kb.KindChat, chatID, "messages")
 	if err := os.MkdirAll(messages, 0o700); err != nil {
 		t.Fatal(err)
@@ -178,9 +192,9 @@ func makeUnfinishedArchiveRecoveryIngest(t *testing.T, r *archiveSwitchRig, page
 
 func assertArchiveRecoveryData(t *testing.T, e *kb.Engine, stage archiverecovery.Stage) {
 	t.Helper()
-	chatID := kb.ChatID(imessage.ID, "0123456789ab")
+	chatID := kb.ChatID(imessagewire.ID, "0123456789ab")
 	chat, exists := e.Store.Chat(chatID)
-	cursor, err := os.ReadFile(filepath.Join(e.Store.Dir, "cursors", imessage.ID+".json"))
+	cursor, err := os.ReadFile(filepath.Join(e.Store.Dir, "cursors", imessagewire.ID+".json"))
 	switch stage {
 	case archiverecovery.Begin:
 		if exists || !errors.Is(err, os.ErrNotExist) {
@@ -213,7 +227,7 @@ func TestIMessageArchiveReservationRecoversAfterAssistantRestart(t *testing.T) {
 			r.node.unblock()
 			page := readArchiveRecoveryPage(t, r)
 			work := archiveRecoveryPageWork(page)
-			req := assistantwire.ArchiveFence{ID: imessage.ID, Generation: page.Generation, Token: tc.token}
+			req := assistantwire.ArchiveFence{ID: imessagewire.ID, Generation: page.Generation, Token: tc.token}
 			if tc.stage != archiverecovery.Begin {
 				if err := archiverecovery.Write(r.e.Store.Dir, archiverecovery.NewRecord(req, archiverecovery.Begin, work)); err != nil {
 					t.Fatal(err)
@@ -244,13 +258,13 @@ func TestIMessageArchiveReservationRecoversAfterAssistantRestart(t *testing.T) {
 			}
 			var unrelated *assistantwire.ArchiveFence
 			if tc.unrelated {
-				other := assistantwire.ArchiveFence{ID: imessage.ID, Generation: page.Generation, Token: strings.Repeat("d", 32)}
+				other := assistantwire.ArchiveFence{ID: imessagewire.ID, Generation: page.Generation, Token: strings.Repeat("d", 32)}
 				callArchiveRecoveryFence(t, r, assistantwire.ConnectorsArchiveBegin, other)
 				unrelated = &other
 			}
 
 			first := newArchiveRecoveryReplacement(t, r, r.e.Store.Dir)
-			first.s.kbConnectors(r.ctx, first.e)
+			first.s.knowledge.Connectors(r.ctx, first.e)
 			recoveryMethod := assistantwire.ConnectorsArchiveEnd
 			if tc.stage == archiverecovery.Begin {
 				recoveryMethod = assistantwire.ConnectorsArchiveAbort
@@ -269,25 +283,23 @@ func TestIMessageArchiveReservationRecoversAfterAssistantRestart(t *testing.T) {
 			// A second replacement must find no work to settle or end again. Its
 			// first ordinary read then proves which cursor survived the crash.
 			second := newArchiveRecoveryReplacement(t, r, r.e.Store.Dir)
-			second.s.kbConnectors(r.ctx, second.e)
+			second.s.knowledge.Connectors(r.ctx, second.e)
 			if second.calls.count(assistantwire.ConnectorsArchiveAbort) != 0 || second.calls.count(assistantwire.ConnectorsArchiveEnd) != 0 ||
 				second.calls.count(assistantwire.ConnectorsArchiveBegin) != 0 || second.calls.count(assistantwire.ConnectorsChanges) != 0 {
 				t.Fatalf("recovery repeated after journal completion: abort=%d end=%d begin=%d changes=%d",
 					second.calls.count(assistantwire.ConnectorsArchiveAbort), second.calls.count(assistantwire.ConnectorsArchiveEnd),
 					second.calls.count(assistantwire.ConnectorsArchiveBegin), second.calls.count(assistantwire.ConnectorsChanges))
 			}
-			second.s.kb.mu.Lock()
-			second.s.kb.archivedAt[imessage.ID] = time.Time{}
-			second.s.kb.mu.Unlock()
-			second.s.kbConnectors(r.ctx, second.e)
+			second.s.knowledge.SetArchivedAt(imessagewire.ID, time.Time{})
+			second.s.knowledge.Connectors(r.ctx, second.e)
 			if second.calls.count(assistantwire.ConnectorsChanges) != 1 || second.calls.count(assistantwire.ConnectorsArchiveBegin) != 1 ||
 				second.calls.count(assistantwire.ConnectorsArchiveEnd) != 1 {
 				t.Fatalf("ordinary archive after recovery did not run once: begin=%d end=%d changes=%d",
 					second.calls.count(assistantwire.ConnectorsArchiveBegin), second.calls.count(assistantwire.ConnectorsArchiveEnd),
 					second.calls.count(assistantwire.ConnectorsChanges))
 			}
-			chat, exists := second.e.Store.Chat(kb.ChatID(imessage.ID, "0123456789ab"))
-			cursor, err := os.ReadFile(filepath.Join(second.e.Store.Dir, "cursors", imessage.ID+".json"))
+			chat, exists := second.e.Store.Chat(kb.ChatID(imessagewire.ID, "0123456789ab"))
+			cursor, err := os.ReadFile(filepath.Join(second.e.Store.Dir, "cursors", imessagewire.ID+".json"))
 			if !exists || chat.Messages != 1 || err != nil || string(cursor) != `{"cursor":"9"}` {
 				t.Fatalf("archive after recovery duplicated or lost work: chat=%+v cursor=%s err=%v", chat, cursor, err)
 			}
@@ -340,7 +352,7 @@ func TestIMessageArchiveRecoveryJournalPrecedesBegin(t *testing.T) {
 			}
 			record := records[0]
 			if record.Stage != archiverecovery.Begin || record.Token != req.Token || record.Generation != req.Generation ||
-				len(record.Chats) != 1 || record.Chats[0].Source != imessage.ID || record.Chats[0].Chat != "0123456789ab" {
+				len(record.Chats) != 1 || record.Chats[0].Source != imessagewire.ID || record.Chats[0].Chat != "0123456789ab" {
 				t.Errorf("wrong pre-Begin journal: %+v request=%+v", record, req)
 			}
 		case assistantwire.ConnectorsArchiveEnd:
@@ -349,16 +361,14 @@ func TestIMessageArchiveRecoveryJournalPrecedesBegin(t *testing.T) {
 			if err != nil || len(records) != 1 || records[0].Stage != archiverecovery.End {
 				t.Errorf("journal before End: records=%+v err=%v", records, err)
 			}
-			cursor, err := os.ReadFile(filepath.Join(r.e.Store.Dir, "cursors", imessage.ID+".json"))
+			cursor, err := os.ReadFile(filepath.Join(r.e.Store.Dir, "cursors", imessagewire.ID+".json"))
 			if err != nil || string(cursor) != `{"cursor":"9"}` {
 				t.Errorf("end journal preceded cursor commitment: %s err=%v", cursor, err)
 			}
 		}
 	}
-	replacement.s.kb.mu.Lock()
-	replacement.s.kb.archivedAt[imessage.ID] = time.Time{}
-	replacement.s.kb.mu.Unlock()
-	replacement.s.kbConnectors(r.ctx, replacement.e)
+	replacement.s.knowledge.SetArchivedAt(imessagewire.ID, time.Time{})
+	replacement.s.knowledge.Connectors(r.ctx, replacement.e)
 	if !beginSeen || !endSeen {
 		t.Fatalf("reservation was not observed: begin=%v end=%v", beginSeen, endSeen)
 	}
@@ -378,7 +388,7 @@ func TestIMessageArchiveRecoveryUnreadableJournalFailsClosed(t *testing.T) {
 	r.node.unblock()
 	page := readArchiveRecoveryPage(t, r)
 	work := archiveRecoveryPageWork(page)
-	req := assistantwire.ArchiveFence{ID: imessage.ID, Generation: page.Generation, Token: strings.Repeat("a", 32)}
+	req := assistantwire.ArchiveFence{ID: imessagewire.ID, Generation: page.Generation, Token: strings.Repeat("a", 32)}
 	if err := archiverecovery.Write(r.e.Store.Dir, archiverecovery.NewRecord(req, archiverecovery.Begin, work)); err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +402,7 @@ func TestIMessageArchiveRecoveryUnreadableJournalFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := newArchiveRecoveryReplacement(t, r, r.e.Store.Dir)
-	replacement.s.kbConnectors(r.ctx, replacement.e)
+	replacement.s.knowledge.Connectors(r.ctx, replacement.e)
 	if replacement.calls.total() != 0 {
 		t.Fatalf("unreadable recovery admitted calls: %v", replacement.calls.called)
 	}
@@ -411,7 +421,7 @@ func TestIMessageArchiveRecoveryUnreadableJournalFailsClosed(t *testing.T) {
 	if err := os.Remove(badPath); err != nil {
 		t.Fatal(err)
 	}
-	replacement.s.kbConnectors(r.ctx, replacement.e)
+	replacement.s.knowledge.Connectors(r.ctx, replacement.e)
 	if replacement.calls.count(assistantwire.ConnectorsArchiveEnd) != 1 || replacement.calls.count(assistantwire.ConnectorsChanges) != 0 {
 		t.Fatalf("readable retry did not recover exactly once: end=%d changes=%d",
 			replacement.calls.count(assistantwire.ConnectorsArchiveEnd), replacement.calls.count(assistantwire.ConnectorsChanges))

@@ -86,11 +86,12 @@ func validWebPushDevice(id string) bool {
 	return !strings.ContainsFunc(id, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) })
 }
 
-// webPushFeatures keeps the capabilities a push may require (notifyWSFrom's required) from what a page says.
+// webPushFeatures keeps the capabilities a push may require (notifyWSFrom's required, and urgentCallRingFeature: the
+// browser rings for urgent calls) from what a page says.
 func webPushFeatures(in []string) []string {
 	var out []string
 	for _, f := range in {
-		if f == "elicitation" && !slices.Contains(out, f) {
+		if (f == "elicitation" || f == urgentCallRingFeature) && !slices.Contains(out, f) {
 			out = append(out, f)
 		}
 	}
@@ -154,6 +155,9 @@ func (h *Hub) webPushRoutes(api *http.ServeMux) {
 			return
 		}
 		switch err := wp.subscribe(s); {
+		case errors.Is(err, errCredentialRevoked):
+			writeErr(w, http.StatusUnauthorized, err)
+			return
 		case errors.Is(err, errWebPushOwned):
 			writeErrCode(w, http.StatusForbidden, "owned", i18n.Err("hub-webpush.err_owned"))
 			return

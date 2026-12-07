@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -162,11 +163,21 @@ func (h *Manager) rememberApps(ctx context.Context, m *Machine, apps []approvedA
 	return h.putApprovedApps(ctx, all)
 }
 
-// approveApps asks on the phone about the apps this call names that m has not always allowed (or every time: those
-// never remembered, a call whose apps are not all known). asked: a card was shown; ok: go ahead. known: as appsOn.
-func (h *Manager) approveApps(ctx context.Context, m *Machine, by asker, tool string, names []string, whole bool, args json.RawMessage, known []protectedapps.App) (asked, ok bool) {
+// approveAppsOutcome asks about the apps this call names that m has not always allowed (or every time:
+// those never remembered, a call whose apps are not all known). asked: a card was shown; ok: go ahead; outcome: how its
+// card ended (proto.Resolution.Outcome; "" when none was shown), a refusal being the user's own decline only when it is
+// proto.OutcomeDeclined. known: as appsOn.
+func (h *Manager) approveAppsOutcome(ctx context.Context, m *Machine, by asker, tool string, names []string, whole bool, args json.RawMessage, known []protectedapps.App) (asked, ok bool, outcome string) {
+	asked, ok, r := h.approveAppsResolution(ctx, m, by, tool, names, whole, args, known)
+	if !asked {
+		return false, ok, ""
+	}
+	return true, ok, r.Outcome()
+}
+
+func (h *Manager) approveAppsResolution(ctx context.Context, m *Machine, by asker, tool string, names []string, whole bool, args json.RawMessage, known []protectedapps.App) (asked, ok bool, r proto.Resolution) {
 	if !h.cua().approval() {
-		return false, true
+		return false, true, proto.Resolution{}
 	}
 	apps := h.appsOn(ctx, m, names, known)
 	all, err := h.approvedApps(ctx)
@@ -174,8 +185,15 @@ func (h *Manager) approveApps(ctx context.Context, m *Machine, by asker, tool st
 		h.logf("[%s] reading the apps always allowed: %v", m.cfg.ID, err) // asked, as if none were
 	}
 	kept := all[m.cfg.ID]
+	bundleIDs := make([]string, 0, len(apps))
+	appNames := make([]string, 0, len(apps))
+	for _, a := range apps {
+		bundleIDs = append(bundleIDs, a.BundleID)
+		appNames = append(appNames, a.Name)
+	}
+	class := devicecontrol.ComputerDecisionClass(tool, bundleIDs, appNames, args)
 	var need []approvedApp
-	remember := whole
+	remember := whole && !class.Valid()
 	for _, a := range apps {
 		switch {
 		case askedEveryTime(a):
@@ -184,8 +202,11 @@ func (h *Manager) approveApps(ctx context.Context, m *Machine, by asker, tool st
 			need = append(need, a)
 		}
 	}
-	if whole && len(need) == 0 {
-		return false, true
+	if whole && len(need) == 0 && !class.Valid() {
+		return false, true, proto.Resolution{}
+	}
+	if len(need) == 0 && class.Valid() {
+		need = apps
 	}
 	l := h.userLang()
 	shown := make([]string, 0, len(need))
@@ -206,21 +227,22 @@ func (h *Manager) approveApps(ctx context.Context, m *Machine, by asker, tool st
 	}
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session, Kind: proto.IxPermission, ToolName: tool, Summary: summary,
-		ToolInput: args, SessionTitle: "Persona", CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
+		ToolInput: args, SessionTitle: "Persona", Cwd: h.askerCwd(by), DecisionClass: class, OutwardWrite: class == proto.DecisionOutward,
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
 	}
 	if remember {
 		ix.AlwaysLabel = i18n.T(l, "hub-computer_apps.always", i18n.Args{"apps": appList})
 	}
-	r, _ := h.waitInteraction(ctx, ix)
+	r, _ = h.waitInteraction(ctx, ix)
 	ok = r.Allow != nil && *r.Allow
-	if ok && r.Always && remember {
+	if ok && r.Always && remember && r.UserAllowed() {
 		if err := h.rememberApps(ctx, m, need); err != nil {
 			h.logf("[%s] keeping the apps allowed: %v", m.cfg.ID, err)
 		} else {
 			h.logf("[%s] %d app(s) always allowed for the assistant", m.cfg.ID, len(need))
 		}
 	}
-	return true, ok
+	return true, ok, r
 }
 
 // computerAppsOwner binds an opt-in request to the manager whose settings the client displayed. The hub routes

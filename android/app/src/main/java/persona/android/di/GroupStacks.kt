@@ -11,7 +11,9 @@ import persona.android.PersonaApp
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
+import persona.core.data.CountsViewRepository
 import persona.core.data.ScopedHubData
+import persona.core.data.SidebarNavigationRepository
 import persona.core.hub.*
 import persona.feature.chat.ChatAppBindings
 import persona.platform.phonetools.AndroidPhoneTools
@@ -34,6 +36,10 @@ class GroupStack internal constructor(
     val bindings: ChatAppBindings,
     /** The same services with the group's plain ids. */
     val plainBindings: ChatAppBindings,
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), cached per hub group. */
+    val sidebarNavigation: SidebarNavigationRepository? = null,
+    /** Hub-relayed canonical counts views (`counts_view`), cached per hub group. */
+    val countsViews: CountsViewRepository? = null,
 ) {
     val id: String get() = group.id
     internal val names = GroupNames(group.namespace)
@@ -45,6 +51,8 @@ class GroupStack internal constructor(
     internal val actions: ChatActions by lazy { HttpChatActions(connection).inGroup(names) }
     /** Successful manager snapshots follow this pairing across refreshed HTTP routes. */
     internal val metricSnapshots = HttpMachineMetricsApi.Cache()
+    /** The single TasksStore shared by shell badges, the To-dos page and chat bindings for this hub group. */
+    val tasks: persona.core.domain.tasks.TasksStore? get() = plainBindings.tasks
     val current: Boolean get() = group.data === data && group.active
 }
 
@@ -101,6 +109,7 @@ class GroupStacks @Inject constructor(application: Application, private val runt
         }
         val names = GroupNames(group.namespace)
         group.adoptSession = { previous, session -> if (current()) repositories.sessions.adoptThread(previous, session) }
+        group.showUndelivered = { session, kept -> if (current()) repositories.sessions.showHeld(session, kept) }
         group.heldActions = { session ->
             HttpHeldAgentActions(session, connection.serverFeatures, receipts, data.coroutineScope, { path, method, body ->
                 if (!current()) throw CancellationException("Pairing changed")
@@ -110,6 +119,9 @@ class GroupStacks @Inject constructor(application: Application, private val runt
         val view = object : HubConnection {
             override val state = group.state
             override val resumed get() = connection.resumed
+            override val lastHello get() = connection.lastHello
+            override val currentHello get() = connection.currentHello
+            override val latestCountsViews get() = connection.latestCountsViews
             override val events = connection.events
             override fun reconnect() = group.reconnect()
             override fun send(message: JsonObject) = connection.send(message)
@@ -119,11 +131,23 @@ class GroupStacks @Inject constructor(application: Application, private val runt
             // delete, so it is not a tool call that would ask the user to confirm again. The current group's phone is the
             // only phone these cards can undo on: a card made on another phone has no event here and says so.
             quickResults = persona.core.contracts.api.PhoneQuickResults { id -> AndroidPhoneTools(app) { true }.removeCalendarEvent(id) })
-        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain)
+        val sidebarNavigation = SidebarNavigationRepository(
+            api = HttpNavigationApi(connection) { current() },
+            connection = view,
+            scope = data.coroutineScope,
+            snapshots = repositories.snapshots,
+        )
+        val countsViews = CountsViewRepository(
+            hubKey = data.scope.path,
+            connection = view,
+            scope = data.coroutineScope,
+            snapshots = repositories.snapshots,
+        )
+        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation, countsViews)
     }
 
     private fun closeStack(stack: GroupStack) {
-        app.scope.launch { runCatching { stack.repositories.close() } }
+        app.scope.launch { val _ = runCatching { stack.repositories.close() } }
         // Its forwarded ports' listeners, or the next pairing cannot bind the same numbers (#3483).
         (stack.plainBindings.ports as? AutoCloseable)?.let { ports -> runCatching { ports.close() } }
     }

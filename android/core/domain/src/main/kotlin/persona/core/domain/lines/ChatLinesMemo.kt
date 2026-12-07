@@ -18,6 +18,10 @@ class ChatLinesMemo {
         var lines: List<ChatLine> = emptyList()
         /** The live turn [lines] were drawn for: any id but one of [turnIds] draws the same. */
         var liveId: String? = null
+        /** The waiting turn [lines] were drawn for (needsYou / statusUnknown / compacting / streaming). */
+        var waitingId: String? = null
+        /** Whether [lines] were drawn with [LineOptions.stale] set. */
+        var stale: Boolean = false
     }
 
     private var parts: List<Part> = emptyList()
@@ -62,12 +66,16 @@ class ChatLinesMemo {
 
         val blocks = parts.flatMap { it.blocks }
         val live = liveTurnId(blocks, options)
-        val builder = LineBuilder(live, options)
+        val waiting = waitingTurnId(blocks, options)
+        val builder = LineBuilder(live, waiting, options)
         for ((k, part) in parts.withIndex()) {
-            val drawn = k < kept && !redraw &&
-                (part.liveId == live || (part.liveId !in part.turnIds && live !in part.turnIds))
+            val sameLive = part.liveId == live || (part.liveId !in part.turnIds && live !in part.turnIds)
+            val sameWaiting = part.waitingId == waiting || (part.waitingId !in part.turnIds && waiting !in part.turnIds)
+            val drawn = k < kept && !redraw && part.stale == options.stale && sameLive && sameWaiting
             if (!drawn) part.lines = part.blocks.flatMap(builder::lines)
             part.liveId = live
+            part.waitingId = waiting
+            part.stale = options.stale
         }
         return chatSnapshot(source, blocks, parts.flatMap { it.lines }, live, options)
     }

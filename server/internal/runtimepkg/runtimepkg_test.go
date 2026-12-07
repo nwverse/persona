@@ -3,10 +3,15 @@ package runtimepkg
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -63,6 +68,7 @@ func TestGenerate(t *testing.T) {
 		"runtime-sdk/index.js": "i", "runtime-sdk/lib/r.js": "r", "dsh/test/t.js": "no",
 		"pi/package.json": "{}", "pi/index.js": "x", "pi/companion.mjs": "c", "pi/lib/pi.js": "p", "pi/e2e/run.mjs": "no",
 		"antigravity/package.json": "{}", "antigravity/companion.mjs": "c", "antigravity/desktop.mjs": "d", "antigravity/mcp-proxy.mjs": "m", "antigravity/media-guard.mjs": "g", "antigravity/lib/runtime.js": "a", "antigravity/install.mjs": "no", "antigravity/test/map.test.js": "no",
+		"opencode/package.json": "{}", "opencode/index.js": "x", "opencode/companion.mjs": "c", "opencode/lib/companion.js": "o", "opencode/install.mjs": "no", "opencode/test/companion.test.js": "no",
 		"paseo/package.json": "{}", "paseo/bridge.mjs": "b", "paseo/lib/bridge.js": "l", "paseo/test/bridge.test.js": "no",
 		"claude-code-plugin/.claude-plugin/plugin.json": "{}", "claude-code-plugin/hooks/hooks.json": "{}",
 		"claude-code-plugin/hooks/register.ts": "r", "claude-code-plugin/hooks/register.test.ts": "no",
@@ -93,9 +99,9 @@ func TestGenerate(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("copied %v, want %v", got, want)
 	}
-	// One part per directory: the four packages that take runtime-sdk share one blob. The stale files are gone.
+	// One part per directory: the five packages that take runtime-sdk share one blob. The stale files are gone.
 	parts, _ := filepath.Glob(filepath.Join(out, "*"+partSuffix))
-	if entries, _ := os.ReadDir(out); len(parts) != 6 || len(entries) != 8 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
+	if entries, _ := os.ReadDir(out); len(parts) != 7 || len(entries) != 9 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
 		t.Fatalf("wrote %d parts, %d entries", len(parts), len(entries))
 	}
 	for _, part := range parts {
@@ -140,6 +146,14 @@ func TestGenerate(t *testing.T) {
 	want = []string{"antigravity/package.json", "antigravity/companion.mjs", "antigravity/desktop.mjs", "antigravity/mcp-proxy.mjs", "antigravity/media-guard.mjs", "antigravity/lib/runtime.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/r.js"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("antigravity copied %v, want %v", got, want)
+	}
+	got = got[:0]
+	for _, f := range files["persona-opencode-runtime"] {
+		got = append(got, f.Path)
+	}
+	want = []string{"opencode/package.json", "opencode/index.js", "opencode/companion.mjs", "opencode/lib/companion.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/r.js"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("opencode copied %v, want %v", got, want)
 	}
 	got = got[:0]
 	for _, f := range files["persona-paseo-runtime"] {
@@ -223,12 +237,146 @@ func TestGeneratedPackages(t *testing.T) {
 		if !reflect.DeepEqual(p.Files, want) || p.Hash != Hash(want) {
 			t.Fatalf("%s: unpacked files or hash differ from integrations/", name)
 		}
+		if name == "persona-antigravity-runtime" {
+			for _, path := range []string{"antigravity/lib/models.js", "antigravity/lib/provider.js"} {
+				if !slices.ContainsFunc(p.Files, func(f File) bool { return f.Path == path }) {
+					t.Errorf("%s: model discovery module %s is missing", name, path)
+				}
+			}
+		}
 		size := 0
 		for _, f := range p.Files {
 			size += len(f.Data)
 		}
 		if size > MaxSize {
 			t.Fatalf("%s: %d files, %d bytes (MaxSize %d)", name, len(p.Files), size, MaxSize)
+		}
+	}
+}
+
+func sha256FileHex(t *testing.T, path string) string {
+	t.Helper()
+	sum := sha256.Sum256(mustRead(t, path))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestAntigravityBuildManifestSync verifies that integrations/antigravity TypeScript sources and their compiled
+// lib/*.js outputs match .build-manifest.json without requiring Node or npm in pure-Go test runs.
+func TestAntigravityBuildManifestSync(t *testing.T) {
+	integrationsDir := filepath.Join("..", "..", "..", "integrations")
+	if _, err := os.Stat(filepath.Join(integrationsDir, "runtime-sdk", "package.json")); err != nil {
+		t.Skipf("no integrations checkout beside server/: %v", err)
+	}
+	pkgRoot := filepath.Join(integrationsDir, "antigravity")
+	manifestData, err := os.ReadFile(filepath.Join(pkgRoot, ".build-manifest.json"))
+	if err != nil {
+		t.Fatalf("read .build-manifest.json: %v", err)
+	}
+	var manifest struct {
+		Version           int               `json:"version"`
+		TSConfigSHA256    string            `json:"tsconfigSha256"`
+		BuildScriptSHA256 string            `json:"buildScriptSha256"`
+		TypeDeclarations  map[string]string `json:"typeDeclarations"`
+		Files             map[string]struct {
+			SrcSHA256 string `json:"srcSha256"`
+			Out       string `json:"out"`
+			OutSHA256 string `json:"outSha256"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		t.Fatalf("parse .build-manifest.json: %v", err)
+	}
+	if manifest.Version != 1 {
+		t.Fatalf("manifest version = %d, want 1", manifest.Version)
+	}
+	if manifest.TypeDeclarations == nil {
+		t.Fatalf("missing typeDeclarations map in .build-manifest.json (run cd integrations/antigravity && npm run build)")
+	}
+	if got := sha256FileHex(t, filepath.Join(pkgRoot, "tsconfig.json")); got != manifest.TSConfigSHA256 {
+		t.Fatalf("tsconfig.json hash mismatch: got %s, manifest %s (run cd integrations/antigravity && npm run build)", got, manifest.TSConfigSHA256)
+	}
+	if got := sha256FileHex(t, filepath.Join(pkgRoot, "scripts", "build.mjs")); got != manifest.BuildScriptSHA256 {
+		t.Fatalf("scripts/build.mjs hash mismatch: got %s, manifest %s (run cd integrations/antigravity && npm run build)", got, manifest.BuildScriptSHA256)
+	}
+
+	srcRoot := filepath.Join(pkgRoot, "src")
+	var sources []string
+	var typeDecls []string
+	err = filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".d.ts") {
+			typeDecls = append(typeDecls, rel)
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".ts") {
+			return nil
+		}
+		if strings.Contains(rel, "/") {
+			t.Errorf("unsupported nested TypeScript file src/%s (expected src/<name>.ts)", rel)
+			return nil
+		}
+		sources = append(sources, d.Name())
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk src/: %v", err)
+	}
+	sort.Strings(sources)
+	sort.Strings(typeDecls)
+
+	seenDecls := make(map[string]bool, len(typeDecls))
+	for _, rel := range typeDecls {
+		declKey := "src/" + rel
+		seenDecls[declKey] = true
+		wantHash, ok := manifest.TypeDeclarations[declKey]
+		if !ok {
+			t.Errorf("%s is missing from .build-manifest.json typeDeclarations (run cd integrations/antigravity && npm run build)", declKey)
+			continue
+		}
+		if got := sha256FileHex(t, filepath.Join(pkgRoot, filepath.FromSlash(declKey))); got != wantHash {
+			t.Errorf("%s hash mismatch: modified after build (run cd integrations/antigravity && npm run build)", declKey)
+		}
+	}
+	for key := range manifest.TypeDeclarations {
+		if !seenDecls[key] {
+			t.Errorf(".build-manifest.json typeDeclarations lists missing declaration %s", key)
+		}
+	}
+
+	seenKeys := make(map[string]bool, len(sources))
+	for _, name := range sources {
+		srcKey := "src/" + name
+		seenKeys[srcKey] = true
+		entry, ok := manifest.Files[srcKey]
+		if !ok {
+			t.Errorf("%s is missing from .build-manifest.json (run cd integrations/antigravity && npm run build)", srcKey)
+			continue
+		}
+		wantOut := "lib/" + strings.TrimSuffix(name, ".ts") + ".js"
+		if entry.Out != wantOut {
+			t.Errorf("%s maps to %q, want %q", srcKey, entry.Out, wantOut)
+			continue
+		}
+		if got := sha256FileHex(t, filepath.Join(pkgRoot, filepath.FromSlash(srcKey))); got != entry.SrcSHA256 {
+			t.Errorf("%s hash mismatch: modified after build (run cd integrations/antigravity && npm run build)", srcKey)
+		}
+		if got := sha256FileHex(t, filepath.Join(pkgRoot, filepath.FromSlash(entry.Out))); got != entry.OutSHA256 {
+			t.Errorf("%s hash mismatch against .build-manifest.json (hand-edited or stale; run cd integrations/antigravity && npm run build)", entry.Out)
+		}
+	}
+	for key := range manifest.Files {
+		if !seenKeys[key] {
+			t.Errorf(".build-manifest.json lists missing source %s", key)
 		}
 	}
 }

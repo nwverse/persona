@@ -20,6 +20,8 @@ type inboxStore interface {
 	PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
 	// InboxItems hands each open item, and each one done since doneSince, to each (raw is valid only during the call).
 	InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	// StoredInboxSources names every source retained, including completed items older than InboxItems holds.
+	StoredInboxSources(ctx context.Context) ([]string, error)
 	DoneInboxItems(ctx context.Context, q db.InboxDoneQuery) ([]db.InboxRow, error)
 	DoneInboxDays(ctx context.Context, zone string, connectors bool) ([]db.InboxDay, error)
 	DoneInboxItemsByID(ctx context.Context, ids []string) ([][]byte, error)
@@ -64,6 +66,21 @@ func (s *Service) inboxReady(ctx context.Context) error {
 	b.loaded.Store(true)
 	s.tellInboxNeedsYou() // the hub was told none while it was unread
 	return nil
+}
+
+// inboxItemIsGroup reports whether the referenced item is from a group chat, including older Lark items.
+func (s *Service) inboxItemIsGroup(ctx context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it := b.items[id]
+	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup), nil
 }
 
 // inboxUp is inboxReady for a route: false when it answered 503 inbox_unavailable.
@@ -196,6 +213,7 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 	b.mu.Lock()
 	b.forgetListed(changed)
 	rows := make([]db.InboxRow, 0, len(changed))
+	events := map[string][]assistantwire.ExternalInboxEvent{}
 	now := time.Now()
 	for i, it := range changed {
 		if current := b.items[it.ID]; current != it {
@@ -213,6 +231,9 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 		if post {
 			row.arrived(now) // the staged post, never the previously committed row
 		}
+		if !it.externalChecking && len(it.externalMoves) != 0 {
+			events[it.ID] = slices.Clone(it.externalMoves)
+		}
 		raw, _ := json.Marshal(row)
 		rows = append(rows, db.InboxRow{ID: row.ID, Data: raw, UpdatedAt: row.UpdatedAt, DoneAt: row.DoneAt})
 		if i < 50 { // a first round's hundreds: the plugin reads the inbox if it wants them all
@@ -226,12 +247,21 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 	}
 	var failed map[string]bool
 	if st := s.inboxDB(); st != nil {
-		failed = s.putInboxRows(ctx, st, rows)
+		failed = s.putInboxRows(ctx, st, rows, events, now)
 	}
-	if finish != nil {
+	if finish != nil || len(events) != 0 {
 		b.mu.Lock()
-		finish(failed)
-		b.forgetListed(changed)
+		if finish != nil {
+			finish(failed)
+			b.forgetListed(changed)
+		}
+		for _, it := range changed {
+			if sent := events[it.ID]; len(sent) > 0 && !failed[it.ID] {
+				it.externalMoves = slices.DeleteFunc(it.externalMoves, func(e assistantwire.ExternalInboxEvent) bool {
+					return slices.ContainsFunc(sent, func(saved assistantwire.ExternalInboxEvent) bool { return e.Key == saved.Key })
+				})
+			}
+		}
 		b.mu.Unlock()
 	}
 	b.saving.Unlock()
@@ -240,13 +270,16 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 		told = slices.DeleteFunc(told, func(i assistantwire.InboxChangedItem) bool { return failed[i.ID] })
 	}
 	s.inboxChanged(ctx, told)
+	if len(events) > 0 {
+		s.wakeExternalInbox()
+	}
 	return failed
 }
 
 // putInboxRows writes rows in one go when the store can (a round's hundreds are one round trip, not hundreds); when
 // that fails, or the store can't, each row is written on its own so one that fails does not keep the others out. It
 // returns the ids that were not written anywhere.
-func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.InboxRow) map[string]bool {
+func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.InboxRow, events map[string][]assistantwire.ExternalInboxEvent, now time.Time) map[string]bool {
 	if source, post := ctx.Value(inboxPostConversation{}).([2]string); post {
 		if guarded, ok := st.(conversationInboxStore); ok {
 			if err := guarded.PutConversationInboxItems(ctx, source[0], source[1], rows); err != nil {
@@ -258,6 +291,27 @@ func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.Inb
 				return failed // never retry a rejected post through the unguarded writer
 			}
 			return nil
+		}
+	}
+	if len(events) != 0 {
+		if routing, ok := st.(externalInboxStore); ok {
+			var all []assistantwire.ExternalInboxEvent
+			for _, row := range rows {
+				all = append(all, events[row.ID]...)
+			}
+			if err := routing.SaveExternalInboxItems(ctx, rows, all, now); err == nil {
+				return nil
+			} else {
+				s.logf("inbox: persist external routing receipts: %v (one by one)", err)
+			}
+			failed := map[string]bool{}
+			for _, row := range rows {
+				if err := routing.SaveExternalInboxItems(ctx, []db.InboxRow{row}, events[row.ID], now); err != nil {
+					s.logf("inbox: save %s with source receipts: %v", row.ID, err)
+					failed[row.ID] = true
+				}
+			}
+			return failed
 		}
 	}
 	if bs, ok := st.(inboxBatchStore); ok && len(rows) > 1 {
@@ -280,6 +334,13 @@ func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.Inb
 	return failed
 }
 
+func (s *Service) wakeExternalInbox() {
+	select {
+	case s.inbox.externalWake <- struct{}{}:
+	default:
+	}
+}
+
 // inboxChanged tells the hub what changed (EventInboxChanged): it tells the extensions and the apps.
 func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxChangedItem) {
 	if items == nil {
@@ -290,8 +351,8 @@ func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxC
 }
 
 // inboxTeller is tellInboxNeedsYou's state, under inboxBook.needsYouMu: a teller runs (telling), and the inbox changed
-// since it last counted (again). A teller reads s.hub only under needsYouMu too, so a test can swap the hub while one
-// runs (setHub); nothing else changes it after New.
+// since it last counted (again). The teller reads s.hub through currentHub() (under s.hubMu), so a test can swap the
+// hub while one runs (setHub); nothing else changes it after New.
 type inboxTeller struct{ telling, again bool }
 
 // tellInboxNeedsYou tells the hub how many open items are in "Needs you" (EventInboxNeedsYou), for the roster's
@@ -313,14 +374,16 @@ func (s *Service) tellInboxNeedsYou() {
 		return
 	}
 	b.needsYou.telling = true
-	hub := s.hub
 	b.needsYouMu.Unlock()
+	hub := s.currentHub()
 	go func() {
 		for {
 			n := 0
 			b.mu.Lock()
+			cutoff := time.Now().Add(-inboxKeepDone)
+			duplicates := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true)
 			for _, it := range b.items {
-				if it.status() == StatusAction {
+				if !duplicates.hidden[it.ID] && it.status() == StatusAction {
 					n++
 				}
 			}
@@ -333,8 +396,8 @@ func (s *Service) tellInboxNeedsYou() {
 				return
 			}
 			b.needsYou.again = false
-			hub = s.hub
 			b.needsYouMu.Unlock()
+			hub = s.currentHub()
 		}
 	}()
 }

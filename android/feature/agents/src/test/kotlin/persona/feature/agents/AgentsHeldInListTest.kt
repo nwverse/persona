@@ -36,6 +36,7 @@ import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.domain.sort.AgentGrouping
+import persona.core.domain.sort.AgentSeenRows
 import persona.core.domain.sort.AgentSession
 import persona.core.domain.sort.machineProjects
 import persona.core.domain.sort.AgentPreferences
@@ -173,6 +174,7 @@ class AgentsHeldInListTest {
         return AgentsPreferences(store, hub).also { runBlocking {
             it.grouping(AgentGrouping.State)
             it.range("", AgentRange.All)
+            it.setSeenRows(AgentSeenRows.Leave)
         } }
     }
 
@@ -185,7 +187,7 @@ class AgentsHeldInListTest {
     private suspend fun awaitIdle(vararg ids: String) {
         val matched = withTimeoutOrNull(10_000) {
             model!!.page.first { page ->
-                val group = page.list.groups.singleOrNull { it.id == "state/idle" }
+                val group = page.list.place("state/idle")
                 group?.visibleRows?.isEmpty() == true && group.rows.map { it.id } == ids.toList()
             }
         }
@@ -198,7 +200,7 @@ class AgentsHeldInListTest {
         val expected = ids.toList()
         val matched = withTimeoutOrNull(10_000) {
             model!!.page.first { page ->
-                page.list.groups.singleOrNull { it.id == section }?.visibleRows?.map { it.id } == expected
+                page.list.place(section)?.visibleRows?.map { it.id } == expected
             }
         }
         assertTrue("$section expected $expected; actual " + model!!.page.value.list.groups.map {

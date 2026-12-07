@@ -1,0 +1,6 @@
+{
+  "quota_left": "剩 {percent}% 额度",
+  "quota_exhausted": "额度已用完",
+  "quota_stale": "非最新",
+  "quota_resets": "{time} 重置"
+}

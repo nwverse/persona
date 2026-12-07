@@ -22,6 +22,7 @@ import persona.core.contracts.Todo
 import persona.core.designsystem.ChatHint
 import persona.core.designsystem.JSheet
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.ReadingContent
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.taskOfInjected
@@ -40,7 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 internal fun sourceLabelIds(lines: List<ChatLine>): Set<String> = buildSet {
     var previous: MessageSource? = null
     lines.forEach { line ->
-        val source = (line as? ChatLine.Row)?.row?.item?.item?.let(::sourceOf)
+        val rowItem = (line as? ChatLine.Row)?.row?.item
+        val source = if (rowItem?.injected?.kind == "extension_event") null else rowItem?.item?.let(::sourceOf)
         if (source != null && !sameMessageSource(previous, source)) add(line.id)
         previous = source
     }
@@ -100,6 +102,7 @@ internal fun sourceTitle(source: MessageSource): String = source.title?.takeIf(S
     "followup" -> R.string.chat_source_followup
     "scheduled_task" -> R.string.chat_source_scheduled_task
     "supervision" -> R.string.chat_source_supervision
+    "extension" -> R.string.chat_source_extension
     "peer" -> R.string.chat_content_other_session
     else -> R.string.chat_source_unknown
 })
@@ -126,7 +129,7 @@ internal fun InjectedLine(id: String, n: Injected, showDetail: Boolean = true) {
     ChatHint(n.line, icon, tint, onClick, Modifier.testTag("injected-${n.kind}"),
         onClickLabel = stringResource(if (todo != null) R.string.chat_injected_open_task else R.string.chat_injected_view_request))
     if (open) JSheet({ open = false }, title = n.title ?: n.line, scrollable = true) {
-        ChatMarkdown(n.detail.orEmpty(), "injected/$id")
+        ReadingContent { ChatMarkdown(n.detail.orEmpty(), "injected/$id") }
     }
 }
 

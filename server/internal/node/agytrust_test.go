@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -16,17 +17,92 @@ const agyTrustScreen = "Accessing workspace:\n\n/work/example-project\n\nDo you 
 	"Antigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n\n" +
 	"  ↑/↓ Navigate · enter Confirm\n                                                   auto · Example model · medium\n"
 
+const (
+	agyTestRule         = "────────────────────────────────────────"
+	agyStatusLineScreen = agyTestRule + "\n>\n" + agyTestRule + "\nExample model │ Ctx 12%\n"
+)
+
 // withAgyTrustWait shortens how long a start watches for agy's trust dialog.
 func withAgyTrustWait(t *testing.T, wait time.Duration) {
 	t.Helper()
-	oldWait, oldPoll := agyTrustWait, agyTrustPoll
-	agyTrustWait, agyTrustPoll = wait, 10*time.Millisecond
-	t.Cleanup(func() { agyTrustWait, agyTrustPoll = oldWait, oldPoll })
+	oldWait, oldInit, oldPoll := agyTrustWait, agyInitWait, agyTrustPoll
+	agyTrustWait, agyInitWait, agyTrustPoll = wait, wait, 10*time.Millisecond
+	t.Cleanup(func() { agyTrustWait, agyInitWait, agyTrustPoll = oldWait, oldInit, oldPoll })
 }
 
 // isEnter: c is a send_keys whose keys include enter.
 func isEnter(c herdrCall) bool {
 	return c.Method == "pane.send_keys" && slices.ContainsFunc(keysOf(c), func(k string) bool { return strings.EqualFold(k, "enter") })
+}
+
+func TestAgyTrustFolderScreenReadiness(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	for _, tc := range []struct {
+		name, frame string
+		wantReads   int
+	}{
+		{"default footer", agyIdleScreen, 1},
+		{"custom status line", agyStatusLineScreen, 1},
+		{"custom status line with placeholder", agyTestRule + "\n> Auto mode (shift+tab to cycle)\n" + agyTestRule + "\nExample status\n", 1},
+		{"empty status line", agyTestRule + "\n  >   \n" + agyTestRule + "  \n\n", 1},
+		{"shell continuation", "~/work/example-project $ agy\n>\n", 2},
+		{"shell command mentions hint", "$ echo '? for shortcuts'\n", 2},
+		{"loading banner with rules", agyTestRule + "\nLoading Antigravity CLI…\n" + agyTestRule + "\n", 2},
+		{"incomplete input box", agyTestRule + "\n>\n", 2},
+		{"old input box above shell", agyStatusLineScreen + "$ agy\nLoading…\n", 2},
+		{"dialog over ready input", agyTestRule + "\n>\n" + agyTestRule + "\nEnter to confirm · Esc to cancel\n", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, home := herdrNode(t)
+			const pane = "w1:p2"
+			f.reply("agent.get", agentWithStatus(agyAgent, proto.StatusIdle)(0, home))
+			// A second read always sees a ready screen, so a missed or premature match changes the read count.
+			f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" }, tc.frame, agyIdleScreen)
+			if err := n.agyTrustFolder(t.Context(), pane); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(f.trace("pane.read")); got != tc.wantReads {
+				t.Errorf("read the pane %d times, want %d", got, tc.wantReads)
+			}
+			if got := f.trace("pane.send_keys"); len(got) != 0 {
+				t.Errorf("unexpected keys: %v", got)
+			}
+		})
+	}
+}
+
+func TestAgyStartupErrorsPreemptReadiness(t *testing.T) {
+	n, f, _ := herdrNode(t)
+	const pane = "w1:p2"
+	const diagnostic = `error: invalid model selection (--model "" --effort "max"): model has no "max" effort`
+	f.setScreen(pane, diagnostic+"\n"+agyIdleScreen)
+	if err := n.agyTrustFolder(t.Context(), pane); err == nil || err.Error() != diagnostic {
+		t.Fatalf("readiness accepted an invalid selection: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil); err == nil || err.Error() != diagnostic {
+		t.Fatalf("process discovery missed an exit before agy was detected: %v", err)
+	}
+}
+
+func TestAgyClearOverlayWaitsForCustomStatusLine(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	n, f, _ := herdrNode(t)
+	const pane = "w1:p2"
+	// After Enter, the dialog can linger and briefly leave a loading screen before the input box appears.
+	f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" },
+		agyTrustScreen, "Loading Antigravity CLI…\n", agyStatusLineScreen, agyIdleScreen)
+	if err := n.agyClearOverlay(t.Context(), pane, agyTrustScreen); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.trace("pane.read")); got != 3 {
+		t.Errorf("read the pane %d times, want one read per frame through the custom status line", got)
+	}
+	calls := f.calls()
+	if len(calls) == 0 || !isKeys("enter")(calls[0]) || len(f.trace("pane.send_keys")) != 1 {
+		t.Fatalf("want one Enter before reading the pane, got:\n%s", strings.Join(f.trace(), "\n"))
+	}
 }
 
 // The trust dialog is answered by trusting the folder the start chose, and only then does the first message go in.
@@ -42,7 +118,7 @@ func TestAgyStartTrustsTheFolderBeforeTheFirstMessage(t *testing.T) {
 		}
 		return agentWithStatus(agyAgent, status)(submissions, home)
 	})
-	x.f.screenSteps("w1:p2", isEnter, agyTrustScreen, agyIdleScreen)
+	x.f.screenSteps("w1:p2", isEnter, agyTrustScreen, agyStatusLineScreen)
 	id := x.start(t, agyAgent)
 
 	calls := x.f.trace("pane.send_keys", "agent.prompt")
@@ -109,6 +185,93 @@ func TestAgyStartTrustDialogThatStaysIsBounded(t *testing.T) {
 	// answered again while the same screen stays up.
 	if enters < 1 {
 		t.Errorf("the dialog was never answered")
+	}
+}
+
+// agyWelcomeScreen is agy's first-run welcome. With no settings.json yet, agy also paints it for a moment while it
+// loads its keyring sign-in, then draws its input box by itself (#19638).
+const agyWelcomeScreen = " Welcome to Antigravity CLI\n\n Choose your color scheme\n > Dark\n   Light\n\n ↑/↓ Navigate · enter Confirm\n"
+
+// withAgyWelcomeGrace sets how long agy's welcome screen may stay up before a start fails on it.
+func withAgyWelcomeGrace(t *testing.T, grace time.Duration) {
+	t.Helper()
+	old := agyWelcomeGrace
+	agyWelcomeGrace = grace
+	t.Cleanup(func() { agyWelcomeGrace = old })
+}
+
+// A welcome screen that gives way to the input box is not first-run setup: the start goes on and types its first
+// message (#19638).
+func TestAgyStartWelcomeScreenThatClearsIsNotFirstRunSetup(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
+		status := proto.StatusIdle
+		if submissions >= 1 {
+			status = proto.StatusWorking
+		}
+		return agentWithStatus(agyAgent, status)(submissions, home)
+	})
+	x.f.setScreen("w1:p2", agyWelcomeScreen)
+	var reads atomic.Int32
+	x.f.after(func(c herdrCall) {
+		if c.Method == "pane.read" && reads.Add(1) == 2 { // agy's sign-in has loaded: the input box replaces the welcome
+			x.f.setScreen("w1:p2", agyIdleScreen)
+		}
+	})
+	x.start(t, agyAgent)
+	if got := x.f.trace("agent.prompt"); len(got) != 1 {
+		t.Errorf("prompted %d times, want 1", len(got))
+	}
+	if got := x.f.trace("pane.send_keys"); len(got) != 0 {
+		t.Errorf("keys sent to the welcome screen: %v", got)
+	}
+}
+
+// Each wait the start goes through lets a welcome screen clear before calling it first-run setup.
+func TestAgyWelcomeScreenThatClearsPassesEachStartWait(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	n, f, home := herdrNode(t)
+	const pane = "w1:p2"
+	f.reply("agent.get", agentWithStatus(agyAgent, proto.StatusIdle)(0, home))
+	f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" }, agyWelcomeScreen, agyIdleScreen)
+	if err := n.agyTrustFolder(t.Context(), pane); err != nil {
+		t.Fatalf("the trust wait failed on a welcome screen that cleared: %v", err)
+	}
+
+	f.setScreen(pane, agyWelcomeScreen)
+	var reads atomic.Int32
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.read" && reads.Add(1) == 1 { // herdr sees the agy process after the welcome clears
+			f.setScreen(pane, agyIdleScreen)
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf(agyAgent, "", proto.StatusIdle, pane, "w1:t2", "w1", home, agyAgent)}, nil))
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil); err != nil {
+		t.Fatalf("process discovery failed on a welcome screen that cleared: %v", err)
+	}
+}
+
+// A welcome screen that stays is first-run setup: once the grace is over, each wait fails the start and says so.
+func TestAgyWelcomeScreenThatStaysIsFirstRunSetup(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	withAgyWelcomeGrace(t, 200*time.Millisecond)
+	n, f, _ := herdrNode(t)
+	const pane = "w1:p2"
+	f.setScreen(pane, agyWelcomeScreen)
+	began := time.Now()
+	err := n.agyTrustFolder(t.Context(), pane)
+	if err == nil || !strings.Contains(err.Error(), "first-run setup") {
+		t.Fatalf("the trust wait accepted a welcome screen that stayed: %v", err)
+	}
+	if took := time.Since(began); took < agyWelcomeGrace || took > 3*time.Second {
+		t.Errorf("failed after %s, want after the %s grace and well before the trust wait's bound", took, agyWelcomeGrace)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil); err == nil || !strings.Contains(err.Error(), "first-run setup") {
+		t.Fatalf("process discovery accepted a welcome screen that stayed: %v", err)
 	}
 }
 
@@ -197,6 +360,85 @@ func TestAgyStartDismissesTheNoticeBeforeTheFirstMessage(t *testing.T) {
 	}
 }
 
+// The input box can appear while herdr still reports agy as unknown. A late notice is dismissed during this window,
+// and the first message waits for agy to settle (#11345).
+func TestAgyStartWaitsForUnknownStatusToSettle(t *testing.T) {
+	for _, tc := range []struct{ name, ready, notice string }{
+		{"default footer", agyIdleScreen, agyNoticeScreen},
+		{"custom status line", agyStatusLineScreen, strings.Replace(agyNoticeScreen, "? for shortcuts", "Example model │ Ctx 12%", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withAgyTrustWait(t, 5*time.Second)
+			var polls atomic.Int32
+			var dismissed, settled, early atomic.Bool
+			x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
+				status := proto.StatusUnknown
+				switch {
+				case submissions >= 1:
+					status = proto.StatusWorking
+				case settled.Load():
+					status = proto.StatusIdle
+				}
+				return agentWithStatus(agyAgent, status)(submissions, home)
+			})
+			const pane = "w1:p2"
+			x.f.setScreen(pane, tc.ready)
+			x.f.after(func(c herdrCall) {
+				switch c.Method {
+				case "agent.get":
+					switch polls.Add(1) {
+					case 2:
+						x.f.setScreen(pane, tc.notice)
+					case 3:
+						// The third reply still says unknown, even if the notice has been dismissed.
+						settled.Store(dismissed.Load())
+					}
+				case "pane.send_keys":
+					if slices.Contains(keysOf(c), "escape") {
+						x.f.setScreen(pane, tc.ready)
+						dismissed.Store(true)
+					}
+				case "agent.prompt":
+					if !settled.Load() || polls.Load() < 4 {
+						early.Store(true)
+					}
+				}
+			})
+			id := x.start(t, agyAgent)
+			if early.Load() {
+				t.Fatal("first message sent before herdr reported agy had settled")
+			}
+			calls := x.f.trace("pane.send_keys", "agent.prompt")
+			if len(calls) != 2 || !strings.Contains(calls[0], `"escape"`) || !strings.Contains(calls[1], "agent.prompt") {
+				t.Fatalf("want Esc for late notice then first message, got:\n%s", strings.Join(calls, "\n"))
+			}
+			if p, ok := x.n.lostFirst.get(id); ok {
+				t.Errorf("listed as lost: %q", p.why)
+			}
+		})
+	}
+}
+
+// Waiting for status unknown to clear is bounded by agyInitWait so a host that never reports idle does not stall starts.
+func TestAgyStartUnknownStatusWaitIsBounded(t *testing.T) {
+	withAgyTrustWait(t, 5*time.Second)
+	agyInitWait = 120 * time.Millisecond
+	x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
+		if submissions >= 1 {
+			return agentWithStatus(agyAgent, proto.StatusWorking)(submissions, home)
+		}
+		return agentWithStatus(agyAgent, proto.StatusUnknown)(submissions, home)
+	})
+	began := time.Now()
+	x.start(t, agyAgent)
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("start waited %s on permanent unknown status; want bounded by agyInitWait", took)
+	}
+	if got := x.f.trace("agent.prompt"); len(got) != 1 {
+		t.Errorf("prompted %d times, want 1", len(got))
+	}
+}
+
 // A message typed into an agy or Cursor pane keeps its row working until herdr shows the turn, for workSentGrace.
 func TestWorkAgentStatusAfterASend(t *testing.T) {
 	n, _, _ := herdrNode(t)
@@ -229,7 +471,7 @@ func TestAgySendReadsWorkingUntilHerdrShowsTheTurn(t *testing.T) {
 	n, f, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
-	f.reply("agent.prompt", map[string]any{})
+	stubAgyNativePrompt(t, n, f, agyTestPane, agyTestID)
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": agyTestRow, "text": "count to 300"}); err != nil {
 		t.Fatal(err)
 	}

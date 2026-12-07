@@ -1,5 +1,6 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.CodexTakeoverInfo
 import persona.core.contracts.CoreText
 import persona.core.contracts.ModelPrice
 import persona.core.contracts.QueueEdit
@@ -21,7 +22,9 @@ sealed interface ChatAction {
          * `launcher_switch`); the session's own launcher drops one that waits. [from] is the launcher the app saw it on.
          */
         val launcher: String? = null,
-        val from: String? = null) : ChatAction
+        val from: String? = null,
+        /** Native speed tier sent in its own standalone `POST …/modes` request (`session.speed`, #14495). */
+        val serviceTier: String? = null) : ChatAction
     data object Close : ChatAction
     /** Join a Codex app-server thread live (POST …/attach); only for a session whose capabilities offer it. */
     data object Attach : ChatAction
@@ -40,6 +43,10 @@ interface ChatActions {
     suspend fun isMuted(session: Session): Boolean
     suspend fun execute(session: Session, action: ChatAction): ChatActionResult
     suspend fun verify(session: Session, action: ChatAction): ChatActionResult
+
+    /** Answer the failed start's terminal question (feature `start_continue`), returning the session the hub kept. */
+    suspend fun continueStart(session: Session, choice: String): Session =
+        throw UnsupportedOperationException("Session start answers unavailable")
 
     /**
      * Pull everything queued while the agent works back out and re-queue the indexes in [keep], in order
@@ -75,11 +82,25 @@ interface ChatActions {
     suspend fun fork(session: Session, atItemId: String): String = throw UnsupportedOperationException("Fork unavailable")
 
     /**
-     * "Rewind to here" (#2436, POST …/rewind): the node drives Claude Code's own /rewind to before [target], restoring
-     * [restore]. Up to a minute and a half (the node walks the TUI). Not idempotent: a failure is reported, never retried.
+     * "Rewind to here" (#2436, #18238, POST …/rewind): truncates conversation context (or code+conversation when allowed)
+     * to before [target]. Up to a minute and a half (the node walks the TUI). Not idempotent: a failure is reported, never retried.
      */
     suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore): RewindResult =
         throw UnsupportedOperationException("Rewind unavailable")
+
+    /**
+     * Send the replacement message for an in-place edit (`POST /api/v1/sessions/{mid}/{sid}/messages`, #18238) after
+     * [rewind] has succeeded. Carries `client_msg_id` / `X-Persona-Op-Id` for idempotency and optional [editGroupId],
+     * [reuseImagesFromItemId], and [clearDraft]. Retrying on failure calls only this method, never [rewind].
+     */
+    suspend fun sendEditedMessage(
+        session: Session,
+        text: String,
+        clientMessageId: String,
+        editGroupId: String? = null,
+        reuseImagesFromItemId: String? = null,
+        clearDraft: String? = null,
+    ): Unit = throw UnsupportedOperationException("In-place edit send unavailable")
 
     /** What the node reads from the session's transcript (GET …/info). */
     suspend fun info(session: Session): SessionInfo = throw UnsupportedOperationException("Session info unavailable")
@@ -119,32 +140,67 @@ interface ChatActions {
      */
     suspend fun catalogPrices(ids: List<String>): Map<String, ModelPrice?> =
         throw UnsupportedOperationException("Catalog unavailable")
+
+    /** Inspect whether a read-only Codex CLI session can be resumed or continued (`GET /api/v1/machines/{mid}/codex/{sid}/takeover`). */
+    suspend fun codexTakeoverInfo(session: Session): CodexTakeoverInfo =
+        throw UnsupportedOperationException("Codex takeover unavailable")
+
+    /** Explicitly take over a read-only Codex CLI session (`POST /api/v1/machines/{mid}/codex/{sid}/takeover`). */
+    suspend fun codexTakeover(session: Session, token: String, confirmStop: Boolean): Session =
+        throw UnsupportedOperationException("Codex takeover unavailable")
+
+    /** Start an independent Codex continuation session carrying the source transcript extract and linked to-do under [operationId]. */
+    suspend fun startCodexContinuation(session: Session, info: CodexTakeoverInfo, operationId: String): AgentStartResult =
+        throw UnsupportedOperationException("Codex continuation unavailable")
+
+    /** Reconcile an unconfirmed Codex continuation start (`GET /api/v1/ops/{operationId}`). */
+    suspend fun codexContinuationOperation(session: Session, operationId: String): AgentStartResult =
+        throw UnsupportedOperationException("Codex continuation receipt unavailable")
 }
 
 /** What "Rewind to here" restores: the conversation alone, or the files changed after the message too. */
 enum class RewindRestore(val wire: String) { Conversation("conversation"), CodeAndConversation("code_and_conversation") }
 
-/**
- * One of your messages as Claude Code lists it in /rewind (docs/protocol/protocol.md): its text as the transcript has it, which
- * of the messages with that text it is counting from the end (1 = the last), and how many of yours came after it.
- */
-data class RewindTarget(val prompt: String, val occurrence: Int, val promptsAfter: Int)
+/** Whether a rewind was triggered directly ("rewind") or as phase 1 of an in-place edit ("edit", #18238). */
+enum class RewindReason(val wire: String) { Rewind("rewind"), Edit("edit") }
 
-/** A rewind that went through: whether files went back ([codeRestored]) and Claude's input box was emptied. */
+/**
+ * One of your messages to rewind before (docs/protocol/protocol.md "Rewinding to a message"): its text, occurrence from the
+ * end (1 = the last), how many user messages came after it, and optional exact [targetItemId], optimistic-lock
+ * [expectedHistory], and [reason] (#18238).
+ */
+data class RewindTarget(
+    val prompt: String,
+    val occurrence: Int,
+    val promptsAfter: Int,
+    val targetItemId: String? = null,
+    val expectedHistory: String? = null,
+    val reason: RewindReason = RewindReason.Rewind,
+)
+
+/** A rewind that went through: whether files went back ([codeRestored]), input box state, and optional saved branch metadata (#18238). */
 @kotlinx.serialization.Serializable
 data class RewindResult(
     val prompt: String = "",
     val restore: String = "",
     @kotlinx.serialization.SerialName("code_restored") val codeRestored: Boolean = false,
     @kotlinx.serialization.SerialName("input_cleared") val inputCleared: Boolean = false,
+    @kotlinx.serialization.SerialName("branch_id") val branchId: String? = null,
+    @kotlinx.serialization.SerialName("branch_group_id") val branchGroupId: String? = null,
+    val history: String? = null,
 )
 
 /**
  * A rewind the hub or node turned down: [reason] says which way, [hubMessage] is the node's own words for a refusal
- * (dialog_open, rewind_mismatch…, already in the user's language). Network failures are thrown as they are.
+ * (dialog_open, rewind_mismatch…, already in the user's language), and [code] is the wire error code when provided.
+ * Network failures are thrown as they are.
  */
-class RewindFailure(val reason: Reason, val hubMessage: String? = null, cause: Throwable? = null) :
-    Exception(hubMessage ?: reason.name, cause) {
+class RewindFailure(
+    val reason: Reason,
+    val hubMessage: String? = null,
+    cause: Throwable? = null,
+    val code: String? = null,
+) : Exception(hubMessage ?: reason.name, cause) {
     enum class Reason {
         /** The hub has no rewind route yet (404 / 405). */
         HubUnsupported,

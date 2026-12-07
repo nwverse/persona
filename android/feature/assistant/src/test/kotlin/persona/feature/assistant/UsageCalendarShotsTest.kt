@@ -71,6 +71,8 @@ class UsageCalendarShotsTest {
         override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) = Unit
         override suspend fun usageDays(days: Int): UsageDays { dayReads++; return history }
         override suspend fun usageHours(days: Int): UsageHours { hourReads++; return hourly }
+        override suspend fun usageProjects(): UsageProjects? = null
+        override suspend fun usageProjectDetail(key: String): UsageProjectDetail = error("not used")
     }
 
     private fun hub(): Hub {
@@ -155,7 +157,7 @@ class UsageCalendarShotsTest {
             waitForText("Token usage")
             capture("$prefix-details-top")
             rule.runOnIdle { detailsState.requestScrollToItem(5 + hub.hourly.machines.size) }
-            rule.onNodeWithContentDescription("Claude Code, 92,000 tokens").assertExists()
+            rule.onNodeWithContentDescription("Claude Code, 92K tokens").assertExists()
             capture("$prefix-details-agents")
             rule.runOnIdle { detailsState.dispatchRawDelta(100_000f) }
             capture("$prefix-details-bottom")
@@ -193,11 +195,11 @@ class UsageCalendarShotsTest {
 
     @Test
     @Config(sdk = [35], qualifiers = "zh-w400dp-h1000dp-xhdpi")
-    fun chineseHomeAndDetails() = languageShots("zh", "今天", "Token 用量", "按 Agent · 最近 7 天", "未区分（更新前）", "9.2万")
+    fun chineseHomeAndDetails() = languageShots("zh", "今天", "Token 用量", "按 Agent · 最近 7 天", "未区分（更新前）", "92K")
 
     @Test
     @Config(sdk = [35], qualifiers = "ja-w400dp-h1000dp-xhdpi")
-    fun japaneseHomeAndDetails() = languageShots("ja", "今日", "トークン使用量", "Agent別 · 過去7日間", "区別なし（更新前）", "9.2万")
+    fun japaneseHomeAndDetails() = languageShots("ja", "今日", "トークン使用量", "Agent別 · 過去7日間", "区別なし（更新前）", "92K")
 
     @Test
     @Config(sdk = [35], qualifiers = "en-w400dp-h1000dp-xhdpi")

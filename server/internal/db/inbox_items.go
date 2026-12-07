@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -33,21 +34,18 @@ func (d *DB) PutInboxItems(ctx context.Context, rows []InboxRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	// A bare pgx.Batch is only a pipeline of autocommit statements, so a connection failure midway can leave some
-	// rows stored; the explicit transaction makes the all-or-nothing contract real.
-	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		return WriteInboxItems(ctx, tx, rows)
+	})
+}
+
+// WriteInboxItems lets the Inbox commit source receipts in the same transaction as its rows.
+func WriteInboxItems(ctx context.Context, tx pgx.Tx, rows []InboxRow) error {
+	var batch pgx.Batch
+	for _, row := range rows {
+		batch.Queue(putInboxItemSQL, row.ID, row.Data, row.UpdatedAt, row.DoneAt)
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	var b pgx.Batch
-	for _, r := range rows {
-		b.Queue(putInboxItemSQL, r.ID, r.Data, r.UpdatedAt, r.DoneAt)
-	}
-	if err := tx.SendBatch(ctx, &b).Close(); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return tx.SendBatch(ctx, &batch).Close()
 }
 
 // PutConversationInboxItems commits an assistant post only while its source
@@ -62,11 +60,7 @@ func (d *DB) PutConversationInboxItems(ctx context.Context, machine, session str
 		if err := conversationAvailableTx(ctx, tx, machine, session); err != nil {
 			return err
 		}
-		var batch pgx.Batch
-		for _, row := range rows {
-			batch.Queue(putInboxItemSQL, row.ID, row.Data, row.UpdatedAt, row.DoneAt)
-		}
-		return tx.SendBatch(ctx, &batch).Close()
+		return WriteInboxItems(ctx, tx, rows)
 	})
 }
 
@@ -95,22 +89,41 @@ func (d *DB) PurgeInboxItems(ctx context.Context, doneBefore time.Time) (int64, 
 // the start read a Sort node over every row.
 const inboxItemsSQL = `SELECT data FROM inbox_items WHERE done_at IS NULL OR done_at >= $1`
 
-// InboxItems hands each open item, and each one done since doneSince, to each, in no particular order; older done
-// items stay stored (as history, DoneInboxItems) until PurgeInboxItems. raw is the row's data in the driver's read
-// buffer, valid only during that call: each copies what it keeps (json.Unmarshal does), so the rows are never all
-// held as bytes at once. An error from each stops the read and is returned.
+// InboxItems reads each open item and each one done since doneSince as owned byte slices,
+// closes the underlying pgx.Rows to return the connection to the pool BEFORE invoking each,
+// and stops on the first error returned by each. Holding zero pool connections during the
+// callback prevents same-pool re-entry deadlocks under MaxConns=1 (#18578).
 func (d *DB) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
 	rows, err := d.pool.Query(ctx, inboxItemsSQL, doneSince)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	var items [][]byte
 	for rows.Next() {
-		if err := each(rows.RawValues()[0]); err != nil {
+		items = append(items, bytes.Clone(rows.RawValues()[0]))
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, raw := range items {
+		if err := each(raw); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
+}
+
+// StoredInboxSources lists the distinct source ids of every retained item, open and completed. The source index lets
+// Postgres answer without decoding item JSON or returning every history row; the assistant turns the ids into its
+// typed source-presence projection.
+func (d *DB) StoredInboxSources(ctx context.Context) ([]string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT source FROM inbox_items WHERE source IS NOT NULL ORDER BY source`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // DoneInboxItemsByID returns the done items stored under ids (the history, whether the manager holds them or not); an

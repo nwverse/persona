@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -7,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -131,7 +132,7 @@ func TestHandStartedAgentUnderALeaderGetsItsSignals(t *testing.T) {
 
 	agentTurn(s, f, proto.StatusDone, "做完了，PR https://github.com/o/r/pull/7 已合并", 0)
 	waitFor(t, "the leader's message", func() bool { return len(f.noticesTo("lead1")) == 1 })
-	if n := f.noticesTo("lead1")[0]; !strings.Contains(n, "📋 督办") || !strings.Contains(n, "signal=review") {
+	if n := f.noticesTo("lead1")[0]; !strings.Contains(n, "📋 督办") || !strings.Contains(n, "你督办自己派出和转交给你的任务") || !strings.Contains(n, "signal=review") {
 		t.Fatalf("the leader's message:\n%s", n)
 	}
 	if got := f.noticesTo("conv1"); len(got) != 0 {
@@ -157,8 +158,7 @@ func TestHandStartedAgentUnderALeaderGetsItsSignals(t *testing.T) {
 	}
 }
 
-// task_plan's supervisor: the main conversation hands the plan to a leader, whose tasks they are; nobody else may, and
-// only to a current leader.
+// Main may explicitly select a direction lead; ordinary side conversations cannot assign another supervisor.
 func TestTaskPlanSupervisor(t *testing.T) {
 	s, f := newQuietService(t)
 	f.known["lead1"] = true
@@ -181,10 +181,10 @@ func TestTaskPlanSupervisor(t *testing.T) {
 	}
 	res, err := plan("conv1", "lead1")
 	if err != nil || !strings.Contains(res, "Leader conversation lead1 supervises them") {
-		t.Fatalf("handed to the leader: %s %v", res, err)
+		t.Fatalf("explicit leader did not supervise the plan: %s %v", res, err)
 	}
 	waitFor(t, "the task", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	if v := onlyTodo(s).Supervision; v == nil || v.Supervisor != "lead1" || len(v.DoneWhen) != 1 {
+	if v := onlyTodo(s).Supervision; v == nil || v.Supervisor != "lead1" || v.SupervisorSource != "plan" || len(v.DoneWhen) != 1 {
 		t.Fatalf("supervision: %+v", v)
 	}
 }
@@ -198,7 +198,8 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 		if err := e.s.ensureTodosLoaded(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders = "conv_main", []string{"conv_lead_a"} })
+		setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main" })
+		e.leaders("conv_lead_a")
 		return e
 	}
 	e := env()
@@ -261,74 +262,6 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 	if again := e2.reports(time.Now(), false); len(again) != 0 {
 		t.Fatalf("told again after a restart: %+v", again)
 	}
-}
-
-// planMemStore is memStore with the task plans and the feed, in memory.
-type planMemStore struct {
-	*memStore
-	pmu   sync.Mutex
-	plans map[string]db.TaskPlanRow
-	feed  []db.FeedRow
-}
-
-func (m *planMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	m.plans[p.ID] = p
-	return nil
-}
-
-func (m *planMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	p, ok := m.plans[id]
-	if !ok {
-		return nil, db.ErrTaskPlanNotFound
-	}
-	return &p, nil
-}
-
-func (m *planMemStore) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, p := range m.plans {
-		if p.Conversation == conversation {
-			out = append(out, p)
-		}
-	}
-	return out, nil
-}
-
-func (m *planMemStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, id := range ids {
-		if p, ok := m.plans[id]; ok {
-			out = append(out, p)
-		}
-	}
-	return out, nil
-}
-
-func (m *planMemStore) AppendFeed(_ context.Context, r db.FeedRow) error {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	m.feed = append(m.feed, r)
-	return nil
-}
-
-func (m *planMemStore) Feed(_ context.Context, conversation string, since time.Time, limit int) ([]db.FeedRow, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	var out []db.FeedRow
-	for _, r := range m.feed {
-		if r.Conversation == conversation && r.At.After(since) && (limit <= 0 || len(out) < limit) {
-			out = append(out, r)
-		}
-	}
-	return out, nil
 }
 
 func TestGoldenRouteAgent(t *testing.T) {

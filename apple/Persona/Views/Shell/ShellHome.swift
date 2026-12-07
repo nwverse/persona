@@ -20,6 +20,7 @@ struct ShellHome: View {
     @Binding var mode: String
     @Binding var effort: String
     var openInbox: (InboxItem) -> Void
+    var onTokenUsage: (() -> Void)? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
     var send: (String, [ImagePayload]) -> Void
@@ -53,7 +54,7 @@ struct ShellHome: View {
             } else {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     // Its errors stay over the composer, where the send was.
-                    AssistantWelcome(send: send, openHelp: { route = .help($0, machine: nil) }, cardRows: 2)
+                    AssistantWelcome(send: send, openHelp: { route = .help($0, machine: nil) }, onTokenUsage: onTokenUsage, cardRows: 2)
                 }
                 .padding(.horizontal, Theme.Space.l)
                 .frame(maxWidth: ChatView.readableWidth)
@@ -72,17 +73,8 @@ struct ShellHome: View {
                 // On the welcome, and under a failed first message (#1368): why it failed, what to do about it.
                 if pending == nil || pending?.failed != nil {
                     if let error = shownError {
-                        Group {
-                            if AppStyle.current.usesBeautifulUI {
-                                ShellErrorNote(text: error).padding(.horizontal, Theme.Space.s)
-                            } else {
-                                Label(error, systemImage: Theme.Icon.error)
-                                    .font(Theme.Font.caption)
-                                    .foregroundStyle(Theme.danger)
-                                    .padding(.horizontal, Theme.Space.l)
-                            }
-                        }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.error = $0 }
+                        StartErrorNote(text: error)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.error = $0 }
                     }
                     VStack(spacing: Theme.Space.m) {
                         PushHealthNotice(group: model.hub?.group ?? "")
@@ -186,6 +178,25 @@ private struct AtMostHeight: Layout {
     }
 }
 
+/// Why a new conversation's first message did not start (#1368), over the composer: Persona's new conversation and a
+/// space's page (`FailedFirstMessage`, #19500) say it the same way, whole in every style. Over a space's composer with
+/// the keyboard up the page is short, and the Liquid Glass line was cut to one line with an ellipsis.
+struct StartErrorNote: View {
+    var text: String
+
+    var body: some View {
+        if AppStyle.current.usesBeautifulUI {
+            ShellErrorNote(text: text).padding(.horizontal, Theme.Space.s)
+        } else {
+            Label(text, systemImage: Theme.Icon.error)
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, Theme.Space.l)
+        }
+    }
+}
+
 /// The BeautifulUI style's start error: the message in its red on a soft red card, whole (a pill would cut it).
 private struct ShellErrorNote: View {
     var text: String
@@ -235,6 +246,9 @@ struct ShellNeedsYou: View {
         #endif
         // The current assistant's, as its Agents and Inbox pages list them.
         let agents = model.scopedInteractions.filter { !model.isMuted($0.sessionKey) }.map(Line.agent)
+        #if os(iOS)
+        if model.hiddenNavigationPages.contains(.inbox) { return agents }
+        #endif
         let inbox = InboxStore.shared.scopedItems
             .filter { !$0.isDone && $0.triage == .action }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
@@ -440,12 +454,24 @@ struct ShellDestinations: ViewModifier {
     /// (#6332), whose one path has the Agents' (`AgentsDestinations`), the split's first pages without a back.
     var agentRoutes = true
     @StateObject private var accounts = InboxAccountState()
+    @State private var pusher = SplitPush()
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
 
     /// The explicit closure from Assistant, or this destination's own path in the unified Sidebar layout.
     private var routeChat: ((InboxChatRoute) -> Void)? {
         if let inboxChat { return inboxChat }
         guard enabled else { return nil }
-        return { path.append($0) }
+        return { route in
+            path.append(route)
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: path.count,
+                                          tree: builtTree, shown: shownTree)
+        }
+    }
+
+    private var splitPush: SplitPush {
+        pusher.set { [path = $path] value in path.wrappedValue.append(value) }
     }
 
     func body(content: Content) -> some View {
@@ -457,12 +483,14 @@ struct ShellDestinations: ViewModifier {
                     // Last: in the shell this must override a split page's `navigationBarBackButtonHidden(false)`.
                     routed(place(route).modifier(FirstPage(on: !agentRoutes)).modifier(ShellPlaceRoot()))
                 }
+                .navigationDestination(for: AssistantProfileRoute.self) { routed($0.destination) }
                 .modifier(InboxDestinations(accounts: accounts.accounts, inboxChat: routeChat, openFeishu: { path.append($0) }))
-                .modifier(AgentRoutes(on: agentRoutes, chat: routeChat, openFeishu: { path.append($0) }))
+                .modifier(AgentRoutes(path: $path, on: agentRoutes, chat: routeChat, openFeishu: { path.append($0) }))
                 .navigationDestination(for: InboxChatRoute.self) { r in routed(ChatView(key: r.key, itemManager: r.manager).id(r.key)) }
                 .environment(\.feishuOpen) { path.append($0) }
                 .environment(\.pushInboxChat, routeChat)
                 .environment(\.shellInboxAccounts, accounts)
+                .environment(\.splitPush, splitPush)
                 #if DEBUG
                 .onAppear { ShellTrace.shared.note("inbox chat closure available=\(routeChat != nil)") }
                 #endif
@@ -473,11 +501,14 @@ struct ShellDestinations: ViewModifier {
 
     /// Injects on each returned destination, not only the stack's root content (the iPad split drops the latter).
     private func routed<Content: View>(_ content: Content) -> some View {
-        content.modifier(InboxDestinationEnvironment(chat: routeChat, openFeishu: { path.append($0) }))
+        content
+            .modifier(InboxDestinationEnvironment(chat: routeChat, openFeishu: { path.append($0) }))
+            .environment(\.splitPush, splitPush)
     }
 
     /// What the Agents list registers as well: here only where it does not (the shell, the iPad's Persona tab).
     private struct AgentRoutes: ViewModifier {
+        @Binding var path: NavigationPath
         var on: Bool
         var chat: ((InboxChatRoute) -> Void)?
         var openFeishu: ((FeishuRoute) -> Void)?
@@ -486,11 +517,19 @@ struct ShellDestinations: ViewModifier {
             if on {
                 content
                     .navigationDestination(for: TodoDetailRoute.self) { r in
-                        TodoDetailView(todoID: r.id)
+                        TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) })
+                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
+                    }
+                    .navigationDestination(for: MachineListRoute.self) { r in
+                        MachinesView(initialSection: r.section)
                             .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
                     }
                     .navigationDestination(for: MachineDetailRoute.self) { r in
                         MachineDetailView(ref: r.ref)
+                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
+                    }
+                    .navigationDestination(for: MachineUsageMapRoute.self) { r in
+                        UsageMapView(route: r)
                             .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
                     }
                     .navigationDestination(for: TerminalsRoute.self) { r in
@@ -520,18 +559,22 @@ struct ShellDestinations: ViewModifier {
     /// A place's page: pushed here, or drawn as the Sidebar layout's root (#8359, `AssistantView.sidebarRootPage`).
     @ViewBuilder static func place(_ route: ShellRoute, path: Binding<NavigationPath>, accounts: InboxAccountState) -> some View {
         switch route {
+        case .overview: OverviewView(onNavigate: { OverviewNavigation.perform($0, path: path) })
         case .inbox: InboxPage(path: path, accountState: accounts, embedded: true)
         case .todos:
             #if os(iOS)
-            TodosPlacePage() // the V1 list where the hub sends the view (#10465), else TodosView
+            TodosPlacePage(openDetail: { (route: TodoDetailRoute) in path.wrappedValue.append(route) }) // V1 (#10465), else TodosView
             #else
-            TodosView()
+            TodosView(openDetail: { (route: TodoDetailRoute) in path.wrappedValue.append(route) })
             #endif
         case .machines: MachinesView()
         case .extensionPage(let r): ExtensionNavPage(route: r)
         case .profile: AssistantProfileView()
         case .routines: AssistantRoutinesView()
         case .knowledge: KnowledgeView()
+        #if os(iOS)
+        case .starred: StarredMessagesPage()
+        #endif
         case .recordings:
             #if os(iOS) || os(visionOS)
             RecordingsPage()

@@ -164,20 +164,20 @@ func (s *Service) transcriptionChoice(v Settings) string {
 // transcriptionReadinessChanged: the extensions' registry changed: the answer is probed again (and stands meanwhile),
 // and a live job of an extension no longer installed as the owner named it is ended.
 func (s *Service) transcriptionReadinessChanged() {
+	s.dictationReadinessChanged()
 	c := &s.transcriptionReady
 	c.mu.Lock()
 	c.stale = true
 	c.wakeLocked()
 	c.mu.Unlock()
-	s.hubTr.wg.Add(1)
-	go func() { // never under the registry's callback
-		defer s.hubTr.wg.Done()
-		s.transcriptionJobsCheck(s.runCtx())
-	}()
+	if s.rec != nil {
+		s.rec.TranscriptionChanged() // never under the registry's callback
+	}
 }
 
 // transcriptionReadinessReset: the transcribers changed (SetExtensions): no answer stands until one is probed.
 func (s *Service) transcriptionReadinessReset() {
+	s.dictationReadinessChanged()
 	c := &s.transcriptionReady
 	c.mu.Lock()
 	c.resetLocked(c.choice)
@@ -197,7 +197,9 @@ func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
 		c.resetLocked(choice)
 	}
 	c.mu.Unlock()
-	s.transcriptionJobsCheck(ctx)
+	if s.rec != nil {
+		s.rec.TranscriptionJobsCheck(ctx)
+	}
 }
 
 // resetLocked drops the answer: none stands for choice until a probe publishes one (an older probe never does).
@@ -308,6 +310,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 	ticker := time.NewTicker(transcriptionReadyInterval)
 	defer ticker.Stop()
 	s.refreshTranscriptionReady(ctx)
+	s.dictationReadyNow(s.settings(ctx))
 	for {
 		select {
 		case <-ctx.Done():
@@ -320,6 +323,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 		case <-wake:
 		}
 		s.refreshTranscriptionReady(ctx)
+		s.dictationReadyNow(s.settings(ctx))
 	}
 }
 
@@ -366,4 +370,69 @@ func (s *Service) setMeetingTranscriptionDefault(ctx context.Context, raw json.R
 			"mode": i18n.T(s.lang(ctx), "assistant-settings_tool.meeting_transcription_"+mode),
 		}), nil
 	}}, nil
+}
+
+// The owner's reminders while a meeting records (#22603, docs/assistant/meeting-minutes.md "Reminders while a meeting
+// records"): hub transcription bills by the second, and a meeting nobody ended (its recorder out of reach, or simply
+// forgotten) billed hours of room noise. The recording module reminds after quiet minutes with no speech and at the
+// limit of recording, and with the auto-end on ends a quiet meeting whose reminder nobody answered. Decided with the
+// owner: reminders on by default, the auto-end off. A calendar-matched meeting is reminded at the limit too: calendar
+// items carry no end yet (a follow-up reminds at its end plus 30 minutes once they do).
+
+// The defaults and bounds, in minutes; 0 turns a reminder off.
+const (
+	defaultMeetingQuietMinutes = 20
+	defaultMeetingLimitMinutes = 180
+	minMeetingQuietMinutes     = 5
+	maxMeetingQuietMinutes     = 240
+	minMeetingLimitMinutes     = 30
+	maxMeetingLimitMinutes     = 720
+)
+
+// codeBadMeetingGuard: a reminder's minutes are out of bounds.
+const codeBadMeetingGuard = "bad_meeting_guard"
+
+func meetingQuietMinutesOf(v Settings) int {
+	if m := v.MeetingQuietMinutes; m != nil && meetingMinutesOK(*m, minMeetingQuietMinutes, maxMeetingQuietMinutes) {
+		return *m
+	}
+	return defaultMeetingQuietMinutes
+}
+
+func meetingLimitMinutesOf(v Settings) int {
+	if m := v.MeetingLimitMinutes; m != nil && meetingMinutesOK(*m, minMeetingLimitMinutes, maxMeetingLimitMinutes) {
+		return *m
+	}
+	return defaultMeetingLimitMinutes
+}
+
+func meetingQuietAutoEndOf(v Settings) bool {
+	return v.MeetingQuietAutoEnd != nil && *v.MeetingQuietAutoEnd
+}
+
+// meetingMinutesOK: m is 0 (off) or within [lo, hi].
+func meetingMinutesOK(m, lo, hi int) bool { return m == 0 || m >= lo && m <= hi }
+
+// checkMeetingGuard refuses a PUT whose reminder minutes are out of bounds.
+func checkMeetingGuard(in Settings) error {
+	if m := in.MeetingQuietMinutes; m != nil && !meetingMinutesOK(*m, minMeetingQuietMinutes, maxMeetingQuietMinutes) {
+		return i18n.Err("assistant-meeting.bad_quiet_minutes", i18n.Args{"min": minMeetingQuietMinutes, "max": maxMeetingQuietMinutes})
+	}
+	if m := in.MeetingLimitMinutes; m != nil && !meetingMinutesOK(*m, minMeetingLimitMinutes, maxMeetingLimitMinutes) {
+		return i18n.Err("assistant-meeting.bad_limit_minutes", i18n.Args{"min": minMeetingLimitMinutes, "max": maxMeetingLimitMinutes})
+	}
+	return nil
+}
+
+// putMeetingGuard writes what the PUT says of the reminders into v.
+func putMeetingGuard(v *Settings, in Settings) {
+	if in.MeetingQuietMinutes != nil {
+		v.MeetingQuietMinutes = in.MeetingQuietMinutes
+	}
+	if in.MeetingLimitMinutes != nil {
+		v.MeetingLimitMinutes = in.MeetingLimitMinutes
+	}
+	if in.MeetingQuietAutoEnd != nil {
+		v.MeetingQuietAutoEnd = in.MeetingQuietAutoEnd
+	}
 }

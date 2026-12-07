@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Starting a Codex from the phone (codex_start.go) against a fake herdr: the launcher runs through codex-start with the
@@ -81,6 +83,9 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 			user, _ := json.Marshal(map[string]any{"timestamp": now, "type": "event_msg", "payload": map[string]any{"type": "item_completed",
 				"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": prompt}}}}})
 			_ = os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), []byte(string(meta)+"\n"+string(user)+"\n"), 0o600)
+			// The start's first look at the home, before this file, is cached for rolloutScanInterval (5 s): as
+			// writeWaitRollout does, let its next look see the rollout instead of waiting the cache out.
+			clearRolloutCache(filepath.Join(home, ".codex"))
 		}()
 	})
 	return n, f, cwd, &cmds
@@ -89,12 +94,16 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 func withCodexLaunchers(t *testing.T, launchers map[string][]string) {
 	t.Helper()
 	launcherCache.Lock()
-	old, oldAt := launcherCache.codex, launcherCache.at
-	launcherCache.codex, launcherCache.at = launchers, time.Now()
+	old, oldAt, oldAliases := launcherCache.codex, launcherCache.at, launcherCache.codexAliases
+	aliases := make(map[string]bool, len(launchers))
+	for name := range launchers {
+		aliases[name] = true
+	}
+	launcherCache.codex, launcherCache.at, launcherCache.codexAliases = launchers, time.Now(), aliases
 	launcherCache.Unlock()
 	t.Cleanup(func() {
 		launcherCache.Lock()
-		launcherCache.codex, launcherCache.at = old, oldAt
+		launcherCache.codex, launcherCache.at, launcherCache.codexAliases = old, oldAt, oldAliases
 		launcherCache.Unlock()
 	})
 }
@@ -145,6 +154,59 @@ func TestCodexStartAnswersWithTheThread(t *testing.T) {
 	}
 }
 
+// herdr numbers its workspaces again after its server restarts, so a start's new tab can get the pane id of a tab an
+// older session ran in, and the hub hands that session's binding back on every connection (#14682). The Codex started
+// there is its own session only: until its thread is known the pane is not listed as the older session, which then is
+// not left behind in the new folder, and the older session's record no longer names the pane.
+func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
+	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
+	n, f, cwd, _ := codexStartHerdr(t, time.Second)
+	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
+	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
+	n.mu.Lock()
+	n.panes["w1:p2"] = older // as the hub's stored bindings come back (fetchState)
+	n.mu.Unlock()
+	typed := make(chan struct{}, 1)
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w1:p2" {
+			select {
+			case typed <- struct{}{}:
+			default:
+			}
+		}
+	})
+	params, _ := json.Marshal(map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hello"})
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.handle(context.Background(), "session.start", params)
+		done <- err
+	}()
+	select {
+	case <-typed:
+	case err := <-done:
+		t.Fatalf("the start ended before it typed anything: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start typed nothing in 10 s")
+	}
+	// Codex runs in the pane and has written no thread yet: herdr names no session for it.
+	for _, s := range listSessions(t, n) {
+		if s.SessionID == older && (s.Agent == "codex" || s.PaneID != "" || s.Cwd == cwd) {
+			t.Errorf("while the start waits for its thread, the older session is listed as the new tab's: %+v", s)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range listSessions(t, n) {
+		if s.SessionID == older && (s.Agent == "codex" || s.PaneID != "" || s.Cwd == cwd) {
+			t.Errorf("after the start, the older session is listed as the new tab's: %+v", s)
+		}
+	}
+	if st, _ := n.state.get(older); st.Pane != "" {
+		t.Errorf("the older session's record still names the pane: %+v", st)
+	}
+}
+
 func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex", "--model=old", "-c", "model_reasoning_effort=low"}})
 	n, _, _, _ := codexStartHerdr(t, 0)
@@ -155,6 +217,37 @@ func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	want := []string{"codex", "-c", "model_reasoning_effort=low", "--model", "purpose-model"}
 	if strings.Join(ran, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("runs %q, want %q", ran, want)
+	}
+}
+
+func TestCodexStartKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const pin = "gpt-6.2-sol"
+	for _, current := range []string{pin, "gpt-6.2-astra"} {
+		t.Run(current, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				model any
+				want  []string
+			}{
+				{"pinned", pin, []string{"codex", "--model", pin}},
+				{"follow with null", nil, []string{"codex", "-m", current}},
+				{"follow with empty ID", "", []string{"codex", "-m", current}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					withCodexLaunchers(t, map[string][]string{"cx": {"codex", "-m", current}})
+					n, _, _, _ := codexStartHerdr(t, 0)
+					_, err := request(t, n, "session.start", map[string]any{
+						"cwd": "~/proj", "launcher": "cx", "prompt": "hello", "model": tc.model,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(ran, tc.want) {
+						t.Fatalf("runs %q, want %q", ran, tc.want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -195,8 +288,8 @@ func TestCodexStartPermissionModes(t *testing.T) {
 		{"managed bypass", "bypassPermissions", nil, []string{"--dangerously-bypass-approvals-and-sandbox"}, true},
 		{"managed existing bypass", "bypassPermissions", []string{"--dangerously-bypass-approvals-and-sandbox"}, nil, true},
 		{"managed existing yolo", "bypassPermissions", []string{"--yolo"}, nil, true},
-		{"plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, false},
-		{"managed plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, true},
+		{"plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), false},
+		{"managed plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), true},
 		{"default", "default", []string{"--model", "sample-model"}, []string{"--model", "sample-model"}, false},
 		{"unspecified", "", nil, nil, false},
 		{"other mode", "acceptEdits", []string{"--full-auto"}, []string{"--full-auto"}, false},
@@ -229,10 +322,38 @@ func TestCodexStartPermissionModes(t *testing.T) {
 }
 
 // Execute the captured start through codex-start and, for managed launchers, the real launch socket path.
+// The rule both paths apply, the node to a start's argv and personad launch to a managed launcher's deferred one: the flag
+// goes before the first "--" unless the options there already bypass, and a value flag's value is not an option. These
+// are the shapes TestCodexStartBypassLauncherArguments starts for real.
+func TestCodexBypassArgsShapes(t *testing.T) {
+	const bypass = "--dangerously-bypass-approvals-and-sandbox"
+	for _, c := range []struct{ args, want []string }{
+		{[]string{"codex"}, []string{"codex", bypass}},
+		{[]string{"codex", "--yolo"}, []string{"codex", "--yolo"}},
+		{[]string{"codex", bypass}, []string{"codex", bypass}},
+		{[]string{"codex", "--"}, []string{"codex", bypass, "--"}},
+		{[]string{"codex", "--", "--yolo"}, []string{"codex", bypass, "--", "--yolo"}},
+		{[]string{"codex", "--", bypass}, []string{"codex", bypass, "--", bypass}},
+		{[]string{"codex", "--yolo", "--", "--yolo"}, []string{"codex", "--yolo", "--", "--yolo"}},
+		{[]string{"codex", "--model", "sample-model", "--", "--", "--yolo"}, []string{"codex", "--model", "sample-model", bypass, "--", "--", "--yolo"}},
+		{[]string{"codex", "--model", "--yolo"}, []string{"codex", "--model", "--yolo", bypass}},
+	} {
+		args := slices.Clone(c.args)
+		if got := codexBypassArgs(args); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
+			t.Errorf("codexBypassArgs(%q) = %q (argv now %q), want %q", c.args, got, args, c.want)
+		}
+	}
+}
+
 func TestCodexStartBypassLauncherArguments(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("requires a POSIX shell")
 	}
+	// Each case runs its start for real: the start file in a fresh process, and for a managed launcher personad launch
+	// in another, both this test binary started again. One case per path the flag takes runs every time (an alias over a
+	// managed launcher, a managed launcher's -- that defers the flag to launch, the default mode); the rest per release.
+	// TestCodexBypassArgsShapes checks the insertion rule on every shape here in-process, every time.
+	everyday := map[string]bool{"alias shadows managed yolo": true, "managed prompt yolo": true, "managed default separator": true}
 	for _, tc := range []struct {
 		name, mode string
 		alias      bool
@@ -256,6 +377,9 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 		{"managed default separator", "default", false, nil, []string{"--", "--yolo"}, []string{"--", "--yolo"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if !everyday[tc.name] {
+				testkit.Slow(t, "starts this test binary once or twice per case; three cases run every time")
+			}
 			withCodexLaunchers(t, map[string][]string{})
 			n, _, _, _ := codexStartHerdr(t, 0)
 			launchKeyHome(t)
@@ -321,15 +445,37 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 	}
 }
 
-func TestCodexStartRefusals(t *testing.T) {
+func TestCodexStartAsyncRequestReturnsTheRealThread(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
-	n, _, _, cmds := codexStartHerdr(t, 0)
-	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi", "async": true})
-	if code, _ := refusalOf(t, err); code != "codex_needs_prompt" {
-		t.Errorf("async: %v", err)
+	n, _, cwd, cmds := codexStartHerdr(t, 100*time.Millisecond)
+	res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi", "async": true})
+	if err != nil {
+		t.Fatalf("Codex async request: %v", err)
 	}
-	if len(*cmds) != 0 {
-		t.Errorf("ran %q", *cmds)
+	s := decodeSessions(t, []any{res["session"]})[0]
+	if s.SessionID != startThread || s.Agent != "codex" || s.Cwd != cwd || s.Starting {
+		t.Fatalf("answered %+v, want the completed Codex thread %s", s, startThread)
+	}
+	if len(*cmds) != 1 || !slices.Equal(ran, []string{"codex"}) {
+		t.Fatalf("Codex commands %q, argv %q", *cmds, ran)
+	}
+}
+
+func TestCodexStartWaitFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 180 * time.Second},
+		{" 4m30s ", 270 * time.Second},
+		{"invalid", 180 * time.Second},
+		{"0s", 180 * time.Second},
+		{"-1s", 180 * time.Second},
+	} {
+		t.Setenv(codexStartWaitEnv, tc.value)
+		if got := codexStartWaitFromEnv(); got != tc.want {
+			t.Errorf("%s=%q: got %s, want %s", codexStartWaitEnv, tc.value, got, tc.want)
+		}
 	}
 }
 
@@ -345,11 +491,12 @@ func TestCodexStartFailures(t *testing.T) {
 		t.Errorf("err %v after %s", err, time.Since(start))
 	}
 	old := codexStartWait
-	codexStartWait = 1500 * time.Millisecond
+	t.Setenv(codexStartWaitEnv, "1500ms")
+	codexStartWait = codexStartWaitFromEnv()
 	t.Cleanup(func() { codexStartWait = old })
 	f.setScreen("w1:p2", "› Ask Codex to do anything\n")
 	_, err = request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "nocodex", "prompt": "hi"})
-	if err == nil || !strings.Contains(err.Error(), "没认出它这次的会话") {
+	if err == nil || !strings.Contains(err.Error(), "1.5 秒内没认出它这次的会话") {
 		t.Errorf("timeout: %v", err)
 	}
 }
@@ -429,9 +576,11 @@ func TestCodexStartFailureShowsATopDialog(t *testing.T) {
 	t.Cleanup(func() { codexStartWait = old })
 	n, f, _, _ := codexStartHerdr(t, time.Hour)
 	tallPane(f, 51)
-	f.setScreen("w1:p2", "  Sign in with ChatGPT\n\n› 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n  3. Sign in another way\n\n  Press enter to continue\n")
+	// A dialog the start does not answer: neither the trust dialog, an update offer nor the sign-in screen, which ends
+	// the start at once (TestCodexStartOnSignInScreenFailsAtOnce).
+	f.setScreen("w1:p2", "  Pick a color theme\n\n› 1. Dark\n  2. Light\n  3. Match the terminal\n\n  Press enter to continue\n")
 	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi"})
-	if err == nil || !strings.Contains(err.Error(), "没认出它这次的会话") || !strings.Contains(err.Error(), "Sign in another way") {
+	if err == nil || !strings.Contains(err.Error(), "没认出它这次的会话") || !strings.Contains(err.Error(), "Match the terminal") {
 		t.Errorf("err %v", err)
 	}
 	if keys := f.trace("pane.send_keys"); len(keys) != 0 {
@@ -487,7 +636,18 @@ func TestCodexStartHelper(t *testing.T) {
 	if os.Getenv("PERSONA_CODEX_START_HELPER") == "1" {
 		var args []string
 		_ = json.Unmarshal([]byte(os.Getenv("PERSONA_CODEX_START_ARGS")), &args)
-		err := CodexStart(args)
+		start := CodexStart
+		if i := slices.Index(os.Args, "--"); i >= 0 {
+			switch os.Args[i+1] {
+			case "codex-start":
+			case "tab-start":
+				start = TabStart
+			default:
+				t.Fatalf("unexpected helper command %q", os.Args[i+1])
+			}
+			args = os.Args[i+2:]
+		}
+		err := start(args)
 		fmt.Println(err)
 		os.Exit(3)
 	}
@@ -946,9 +1106,9 @@ func TestCodexStartReplacesAnInheritedHerdrAgent(t *testing.T) {
 	if err != nil {
 		t.Skip("no env(1)")
 	}
-	for _, tc := range []struct{ name, agent, want string }{
-		{"codex", "codex", "HERDR_AGENT=codex"},
-		{"tab-start", "", "HERDR_AGENT=inherited"},
+	for _, tc := range []struct{ name, agent, want, marker string }{
+		{"codex-start", "codex", "HERDR_AGENT=codex", codexStartMarker},
+		{"tab-start", "", "HERDR_AGENT=inherited", "PERSONA_CODEX_START=inherited"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "start.json")
@@ -956,20 +1116,25 @@ func TestCodexStartReplacesAnInheritedHerdrAgent(t *testing.T) {
 			if err := os.WriteFile(file, b, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			args, _ := json.Marshal([]string{file})
-			cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
-			cmd.Env = append(os.Environ(), "HERDR_AGENT=inherited", "PERSONA_CODEX_START_HELPER=1", "PERSONA_CODEX_START_ARGS="+string(args))
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$", "--", tc.name, file)
+			cmd.Env = append(os.Environ(), "HERDR_AGENT=inherited", "PERSONA_CODEX_START=inherited", "PERSONA_CODEX_START_HELPER=1")
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}
-			var agents []string
+			var agents, markers []string
 			mark := false
 			for _, kv := range strings.Split(string(out), "\n") {
 				if strings.HasPrefix(kv, "HERDR_AGENT=") {
 					agents = append(agents, kv)
 				}
+				if strings.HasPrefix(kv, "PERSONA_CODEX_START=") {
+					markers = append(markers, kv)
+				}
 				mark = mark || kv == "CODEX_MARK=launcher"
+			}
+			if !slices.Equal(markers, []string{tc.marker}) {
+				t.Errorf("start markers %q, want %q", markers, tc.marker)
 			}
 			if !slices.Equal(agents, []string{tc.want}) || !mark {
 				t.Errorf("environment has %q (launcher's variable: %v), want %s", agents, mark, tc.want)
@@ -1012,7 +1177,7 @@ alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
 	}
 	// Plain codex on the PATH is a launcher of its own.
 	list, codex, _, _ = mergeLaunchers(launcherBegin + "\x1d\x1d/usr/local/bin/codex\n" + launcherEnd)
-	if len(list) != 2 || list[1].Name != "codex" || list[1].Agent != "codex" || len(codex["codex"]) != 1 {
+	if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
 		t.Errorf("plain codex: %+v %v", list, codex)
 	}
 }
@@ -1128,5 +1293,61 @@ for arg do printf 'arg=%s\n' "$arg"; done
 				}
 			})
 		}
+	}
+}
+
+func TestStartCodexRejectsInvalidConfigModelWhenUnset(t *testing.T) {
+	t.Run("unset model fails fast before opening tab", func(t *testing.T) {
+		n, f, cwd, _ := codexStartHerdr(t, 0)
+		if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(n.codexHome(), "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, "hello", "w1", "", "")
+		if err == nil || refusalCode(err) != "codex_invalid_config_model" || !strings.Contains(err.Error(), "gpt-6.2-sol") {
+			t.Fatalf("got err=%v (code=%q), want codex_invalid_config_model suggesting gpt-6.2-sol", err, refusalCode(err))
+		}
+		if len(f.trace("tab.create")) != 0 {
+			t.Fatalf("expected fail-fast before tab.create, got %v", f.trace("tab.create"))
+		}
+	})
+
+	t.Run("explicit model bypasses invalid config.toml model", func(t *testing.T) {
+		n, _, cwd, _ := codexStartHerdr(t, 5*time.Millisecond)
+		if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(n.codexHome(), "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "gpt-6.2-sol"}, "hello", "w1", "", "")
+		if err != nil {
+			t.Fatalf("explicit model startCodex failed: %v", err)
+		}
+		if s == nil {
+			t.Fatal("expected session")
+		}
+	})
+}
+
+func TestCodexExecutionDefaultPlaceholder(t *testing.T) {
+	for _, argv := range [][]string{{"codex", "exec"}, {"codex", "--model", "default", "exec"}, {"codex", "--model=default", "exec", "--"}} {
+		for _, model := range []string{"", "default"} {
+			got := codexExecutionArgs(argv, modelExecution{Model: model})
+			for _, arg := range got {
+				if arg == "default" || arg == "--model=default" {
+					t.Fatalf("placeholder reached Codex: %v", got)
+				}
+			}
+		}
+	}
+}
+
+func TestCodexPlaceholderKeepsLauncherDefault(t *testing.T) {
+	got := codexExecutionArgs([]string{"codex", "--model", "configured-model", "exec"}, modelExecution{Model: "default"})
+	if !slices.Contains(got, "configured-model") {
+		t.Fatalf("lost target launcher default: %v", got)
 	}
 }

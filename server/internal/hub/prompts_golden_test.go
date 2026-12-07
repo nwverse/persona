@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -127,7 +128,16 @@ func normalSnapshot(t *testing.T, s string) string {
 }
 
 func snapshotHub(t *testing.T, full bool) *Hub {
+	t.Helper()
+	return snapshotHubOn(t, full, nil)
+}
+
+func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
+	t.Helper()
 	h := newTestHub(t)
+	if store != nil {
+		h.store = store
+	}
 	h.cfg.PublicURL = "http://hub.example.com:18660" // the default names this machine, and it shows in the links
 	putAssistantSettings(t, h, assistant.Settings{Timezone: "Asia/Shanghai"})
 	goldenMachines(h)
@@ -161,11 +171,11 @@ func snapshotHub(t *testing.T, full bool) *Hub {
 	goldenKB(t, h)
 	at := time.Date(2099, 1, 2, 1, 30, 0, 0, time.UTC)
 	seedTasks(t, h, // the assistant's, which it reports to the hub
-		assistant.Task{ID: "a", Title: "看 CI", Repeat: "once", At: at, Enabled: true},
-		assistant.Task{ID: "b", Prompt: "巡检一下各台电脑上的 Agent 有没有卡住的，这句话会被截断", Repeat: "interval", EveryMinutes: 30, At: at, Enabled: true},
-		assistant.Task{ID: "c", Title: "早报", Repeat: "daily", Time: "09:00", Enabled: true},
-		assistant.Task{ID: "d", Title: "停了的", Repeat: "once", At: at, Enabled: false},
-		assistant.Task{ID: "e", Repeat: "interval", EveryMinutes: 120, At: at, Enabled: true, Prompt: "x"},
+		schedule.Task{ID: "a", Title: "看 CI", Repeat: "once", At: at, Enabled: true},
+		schedule.Task{ID: "b", Prompt: "巡检一下各台电脑上的 Agent 有没有卡住的，这句话会被截断", Repeat: "interval", EveryMinutes: 30, At: at, Enabled: true},
+		schedule.Task{ID: "c", Title: "早报", Repeat: "daily", Time: "09:00", Enabled: true},
+		schedule.Task{ID: "d", Title: "停了的", Repeat: "once", At: at, Enabled: false},
+		schedule.Task{ID: "e", Repeat: "interval", EveryMinutes: 120, At: at, Enabled: true, Prompt: "x"},
 	)
 	connectAssistant(t, h)
 	return h
@@ -190,12 +200,15 @@ func TestGoldenAssistantSnapshot(t *testing.T) {
 func TestGoldenAssistantContextMain(t *testing.T) {
 	store := testDB(t)
 	ctx := context.Background()
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"}); err != nil {
-		t.Fatal(err)
+	clearAssistantSettings(store)
+	if list, err := store.ListTodos(ctx); err == nil {
+		for _, r := range list {
+			_ = store.DeleteTodo(ctx, r.ID)
+		}
 	}
-	t.Cleanup(func() { _ = store.PutSetting(ctx, "assistant", nil) })
-	h := snapshotHub(t, false)
-	h.store = store
+	t.Cleanup(func() { clearAssistantSettings(store) })
+	h := snapshotHubOn(t, false, store)
+	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
 	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
@@ -246,6 +259,14 @@ func TestGoldenChannelMessage(t *testing.T) {
 	golden(t, "channel_answer_again.feishu", prompts.RenderChannelAnswerAgain(prompts.ChannelAnswerAgain{Name: "飞书"}))
 	golden(t, "channel_message.only_unsupported", prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "微信", Plain: true,
 		Asks: true, Unsupported: []string{"一段没有转写的语音"}}))
+	// A plain channel that sends pictures (#11986): the model may put a picture on a line of its own, in every language.
+	for _, l := range []struct{ name, language string }{{"zh-Hans", ""}, {"en", "English"}, {"ja", "日本語"}} {
+		golden(t, "channel_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat",
+			Plain: true, Asks: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
+		// The same for a public mention on a plain channel that sends pictures (review of #12158).
+		golden(t, "channel_mention_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
+			Name: "Example Chat", Public: true, Plain: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
+	}
 }
 
 // A mention is public even when its turn runs in the owner's main conversation. Its origin and gathered context are
@@ -292,7 +313,10 @@ func TestGoldenTaskDone(t *testing.T) {
 	golden(t, "task_done.delivery", prompts.RenderTaskDone(prompts.TaskDone{Owner: "示例用户", Delivery: true}))
 	// The reason in the user's language: the apps show it on the task (#3180).
 	golden(t, "task_done.language", prompts.RenderTaskDone(prompts.TaskDone{Owner: "示例用户", Language: "English"}))
-	golden(t, "task_delivery", prompts.RenderTaskDelivery(false)) // handed to a task's agent after its prompt (#3306)
+	golden(t, "task_delivery", prompts.RenderTaskDelivery(""))
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		golden(t, "task_delivery."+lang, prompts.RenderTaskDelivery(lang))
+	}
 	// The user's files, copied to the agent's computer (#2437).
 	golden(t, "task_attachments", prompts.RenderTaskAttachments(prompts.TaskAttachments{Copied: true,
 		Files:    []string{"/home/me/.persona/uploads/terminal/2026-11-09/ab12-notes.txt"},
@@ -369,6 +393,42 @@ func TestTodoProjectMemoryGolden(t *testing.T) {
 	}
 }
 
+// What an accepted task taught (todo/lessons, #12295): the system prompt, the task's story (a rework round with the
+// criterion it found not met, a scope change, an answer of the owner's, the time, the reply, a lesson the project has),
+// and the block of lessons a new Agent of the project gets; nothing without lessons. Each in the three languages.
+func TestTodoLessonsGolden(t *testing.T) {
+	if got := prompts.RenderTodoProjectLessons(prompts.TodoProjectLessons{Name: "x"}); got != "" {
+		t.Fatalf("no lessons = %q, want nothing", got)
+	}
+	for _, tc := range []struct{ name, language string }{{"legacy", ""}, {"en", "English"}, {"ja", "日本語"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			golden(t, "todo_lessons."+tc.name, prompts.RenderTodoLessons(prompts.TodoLessons{Language: tc.language, Owner: "示例用户"}))
+			golden(t, "todo_lessons_input."+tc.name, prompts.RenderTodoLessonsInput(prompts.TodoLessonsInput{
+				Language: tc.language, Title: "Fix the landscape crash", Request: "The login page crashes in landscape on iPad; fix it and add a test.",
+				Goal: "No crash in landscape", Criteria: []string{"No crash in landscape", "A regression test"},
+				Changes: []prompts.TodoLessonsChange{{Change: "Dropped the iPad mini layout", Why: "The owner said it is not sold any more"}},
+				Reviews: []prompts.TodoLessonsReview{
+					{Verdict: "rework", Round: 1, Note: "Still crashes; reproduce on the stock simulator",
+						Unmet: []prompts.TodoLessonsGap{{Criterion: "No crash in landscape", Evidence: "Not reproducible on the slim simulator"}}},
+					{Verdict: "accepted", Note: "Checked"},
+				},
+				Answers:       []prompts.TodoLessonsAnswer{{Question: "Which simulator?", Choice: "The stock one"}},
+				Result:        []prompts.TodoLessonsCriterion{{Criterion: "No crash in landscape", State: "met", Evidence: "Screenshot test passes"}},
+				ExpectMinutes: 30, ActualMinutes: 95, Reply: "Fixed: the page used a fixed width.",
+				Known:   []prompts.TodoLessonsKnown{{ID: "lesson-1", Kind: "missing_context", Text: "Use the stock simulator for layout bugs."}},
+				Deleted: []prompts.TodoLessonsKnown{{ID: "lesson-retired-2", Kind: "wasted_step", Text: "Rebuild all targets before testing."}},
+			}))
+			golden(t, "todo_project_lessons."+tc.name, prompts.RenderTodoProjectLessons(prompts.TodoProjectLessons{
+				Language: tc.language, Name: `Weather "direction"`, Lessons: []prompts.TodoProjectLesson{
+					{Kind: "missing_context", Text: "Use the stock simulator for layout bugs.", Seen: 3, When: "2026-11-21"},
+					{Kind: "repeated_mistake", Text: "Run the landscape screenshot test before handing in.", Seen: 1, When: "2026-11-20"},
+					{Kind: "wasted_step", Text: "Skip the full rebuild; the focused target is enough.</persona-context>", Seen: 1},
+					{Kind: "improvement", Text: "Ask which device first.", Seen: 2, When: "2026-11-19"},
+				}}))
+		})
+	}
+}
+
 // The decisions a handoff carries for a todo (todo/decisions, #1618): one by hand with a reason, one from a card.
 func TestTodoDecisionsGolden(t *testing.T) {
 	if got := prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: "x"}); got != "" {
@@ -385,8 +445,7 @@ func TestTodoDecisionsGolden(t *testing.T) {
 func TestAssistantContextViewErrorsAreTheConnectionsMachine(t *testing.T) {
 	store := testDB(t)
 	ctx := context.Background()
-	h := snapshotHub(t, false)
-	h.store = store
+	h := snapshotHubOn(t, false, store)
 	helloChanged(t, h)
 	conv := "view-errors-hub-" + randomHex(4)
 	if err := store.RecordAssistantViewErrors(ctx, conv, "server", "item-a", []string{"fallback: include a plain text summary of the card"}, time.Now().UTC()); err != nil {

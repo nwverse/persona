@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -135,6 +137,48 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 	return nodeclient.AskReply{Status: nodeclient.AskAnswered, Answer: answer}
 }
 
+// handleDecision carries a local script's non-blocking rich decision to the
+// manager. The connected machine is the caller identity; the pane's session
+// title is only its display source. These requests are deliberately not spooled:
+// a local queued id would not be a manager-durable id the script can poll.
+func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwire.OutsideDecisionReply {
+	if n.peer == nil {
+		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: "this node is not connected to a hub"}
+	}
+	var reply assistantwire.OutsideDecisionReply
+	var err error
+	switch req.Kind {
+	case assistantwire.MethodDecisionRaise:
+		var in nodeclient.DecisionRaiseRequest
+		if err := json.Unmarshal(req.Input, &in); err != nil {
+			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "bad request"}
+		}
+		sid, title := n.scriptSession(req.Pane, in.Cwd)
+		if n.sessionBlocked(sid, in.Cwd) {
+			return assistantwire.OutsideDecisionReply{Code: "forbidden", Error: "this folder is blocked in Persona"}
+		}
+		reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionRaiseMethod, assistantwire.OutsideDecisionRaiseParams{
+			Decision: in.Decision, Cwd: in.Cwd, Source: title,
+		})
+	case assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
+		var in assistantwire.OutsideDecisionIDParams
+		if err := json.Unmarshal(req.Input, &in); err != nil || in.ID == "" {
+			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "a decision id is required"}
+		}
+		if req.Kind == assistantwire.MethodDecisionGet {
+			reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionGetMethod, in)
+		} else {
+			reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionWithdrawMethod, in)
+		}
+	default:
+		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: "this node does not support decisions"}
+	}
+	if err != nil {
+		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: err.Error()}
+	}
+	return reply
+}
+
 // cutRunes cuts s to at most n characters, ending in … when it was cut.
 func cutRunes(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
@@ -160,6 +204,9 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	if err := json.Unmarshal(req.Input, &nr); err != nil {
 		return nodeclient.NotifyReply{Error: "bad request"}, nil
 	}
+	if nr.DeploymentOnly && nr.DeploymentFailure == nil {
+		return nodeclient.NotifyReply{Error: "deployment-only requires a failure report"}, nil
+	}
 	nr.Title, nr.Body = strings.TrimSpace(nr.Title), strings.TrimSpace(nr.Body)
 	if nr.Title == "" && nr.Body == "" {
 		return nodeclient.NotifyReply{Error: "the notification is empty"}, nil
@@ -167,14 +214,26 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	if n.peer == nil {
 		return nodeclient.NotifyReply{Error: "this node is not connected to a hub"}, nil
 	}
+	pushLevel := strings.TrimSpace(nr.PushLevel)
+	switch pushLevel {
+	case "", assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP2:
+	default:
+		return nodeclient.NotifyReply{Error: "push_level must be P0, P1 or P2"}, nil
+	}
 	level := "active"
 	if nr.Error {
 		level = "time-sensitive"
 		nr.Title = "⚠️ " + nr.Title
+		if pushLevel == "" {
+			pushLevel = assistantwire.LevelP0
+		}
 	}
 	params := map[string]any{
 		"title": cutRunes(strings.TrimSpace(nr.Title), notifyTitleMost), "body": cutRunes(nr.Body, notifyBodyMost),
 		"level": level, "silent": nr.Silent,
+	}
+	if pushLevel != "" {
+		params["push_level"] = pushLevel
 	}
 	if sid, _ := n.scriptSession(req.Pane, ""); sid != "" {
 		if n.sessionBlocked(sid, n.sessionCwd(sid)) {
@@ -187,6 +246,20 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 	defer cancel()
+	var wake struct {
+		Status string `json:"status"`
+	}
+	var wakeErr error
+	if nr.DeploymentFailure != nil {
+		wakeErr = n.peer.Call(ctx, assistantwire.MethodDeploymentFailure, nr.DeploymentFailure, &wake)
+	}
+	if nr.DeploymentOnly {
+		reply := nodeclient.NotifyReply{DeploymentWake: wake.Status}
+		if wakeErr != nil {
+			reply.Error = wakeErr.Error()
+		}
+		return reply, wakeErr
+	}
 	var res struct {
 		Sent   bool   `json:"sent"`
 		Reason string `json:"reason"`
@@ -194,5 +267,48 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	if err := n.peer.Call(ctx, "notify", params, &res); err != nil {
 		return nodeclient.NotifyReply{Error: err.Error()}, err
 	}
-	return nodeclient.NotifyReply{Sent: res.Sent, Reason: res.Reason}, nil
+	reply := nodeclient.NotifyReply{Sent: res.Sent, Reason: res.Reason, DeploymentWake: wake.Status}
+	if wakeErr != nil {
+		reply.Error = wakeErr.Error()
+	}
+	return reply, wakeErr
+}
+
+// handleDirectionFile forwards `personad file-session` to the manager once. When machine_id is omitted or blank, the
+// node fills in its own canonical machine_id before forwarding.
+func (n *Node) handleDirectionFile(ctx context.Context, req sockRequest) map[string]any {
+	input := req.Input
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(req.Input, &fields); err != nil || fields == nil {
+		return map[string]any{"status": nodeclient.DirectionInvalid, "error": "invalid direction.file payload"}
+	}
+	var machineID string
+	if raw, ok := fields["machine_id"]; ok {
+		if err := json.Unmarshal(raw, &machineID); err != nil {
+			return map[string]any{"status": nodeclient.DirectionInvalid, "error": "invalid machine_id"}
+		}
+	}
+	if strings.TrimSpace(machineID) == "" {
+		n.mu.Lock()
+		localMachine := n.machineID
+		n.mu.Unlock()
+		if localMachine != "" {
+			encoded, _ := json.Marshal(localMachine)
+			fields["machine_id"] = encoded
+			if patched, err := json.Marshal(fields); err == nil {
+				input = patched
+			}
+		}
+	}
+	if n.peer == nil {
+		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": "this node is not connected to a hub"}
+	}
+	var out map[string]any
+	if err := n.peer.Call(ctx, req.Kind, input, &out); err != nil {
+		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": err.Error()}
+	}
+	if out == nil {
+		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": "unknown kind"}
+	}
+	return out
 }

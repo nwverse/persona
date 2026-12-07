@@ -1,15 +1,9 @@
 import Foundation
 import UserNotifications
-#if os(macOS)
-import AppKit
-#else
 import UIKit
-#endif
 
-/// Registers for APNs and tells the hub where to push (interactions, finished turns). The iPhone and the Mac app the
-/// same way, as kind `iphone` / `mac`: same bundle id, so the same APNs topic, and both through the relay for a hub
-/// without the app's key. While the Mac app is connected the hub leaves the agents' alerts to it (MacAttentionWatcher
-/// posts them); a Mac never gets the phone's wake pushes.
+/// Registers for APNs and tells the hub where to push (interactions, finished turns), as kind `iphone`, through the
+/// relay for a hub without the app's key.
 final class PushRegistrar {
     static let shared = PushRegistrar()
 
@@ -34,7 +28,7 @@ final class PushRegistrar {
     struct System {
         /// Paired with a hub that takes pushes (not the demo, not simulator automation).
         var paired: @MainActor () -> Bool
-        /// Asks for permission, with the system's prompt the first time.
+        /// Asks for permission, with the system's prompt the first time (only from Persona's own ask, #18008).
         var request: @MainActor () async -> Bool
         /// Whether notifications are allowed now, without asking (nil: not asked yet).
         var allowed: @MainActor () async -> Bool?
@@ -44,6 +38,8 @@ final class PushRegistrar {
         var hubs: @MainActor () async -> [Hub]? = { [] }
         /// The relay's grants for the APNs token (hex), in this environment and topic.
         var grants: @MainActor (_ token: String, _ env: String, _ topic: String?) async -> Grants = { _, _, _ in Grants() }
+        /// The relay this build can attempt, from its Info.plist; nil: no relay is configured.
+        var relayURL: @MainActor () -> URL? = { PushRelay.url }
         var now: @MainActor () -> Date = { Date() }
         /// Waits before a retry that is due while the app stays open; false: cancelled.
         var sleep: @MainActor (Duration) async -> Bool = { d in (try? await Task.sleep(for: d)) != nil }
@@ -100,14 +96,27 @@ final class PushRegistrar {
         self.health = health
     }
 
-    /// Asks for permission and registers if it is given: at launch, after pairing and on a sign-out that leaves a hub.
-    /// Registers each time, so a newly paired hub learns this device's token.
+    /// Registers if notifications are already allowed: at launch, after pairing and on a sign-out that leaves a hub.
+    /// Registers each time, so a newly paired hub learns this device's token. Never shows the system's prompt (HIG-069,
+    /// #18008): a permission not asked yet waits for `requestPermission()`, which Persona's own one-sentence ask calls
+    /// when notifications start to matter (`PushPermissionAsk`). Installs that allowed them keep registering silently.
     @discardableResult
     func registerIfPossible() -> Task<Void, Never>? {
         guard system.paired() else { return nil }
         return queue { [self] in
-            // Asked here, not when the first notification is due: a push that comes while the app is closed shows
-            // only if this was allowed before.
+            let allowed = await system.allowed()
+            health.update { $0.notificationsAllowed = allowed }
+            if allowed == true { register() }
+        }
+    }
+
+    /// The user tapped Turn On under Persona's explanation (`PushPermissionAskNotice`): the system's prompt the first
+    /// time (asked here, not when the first notification is due: a push that comes while the app is closed shows only
+    /// if this was allowed before), then registers if it is given.
+    @discardableResult
+    func requestPermission() -> Task<Void, Never>? {
+        guard system.paired() else { return nil }
+        return queue { [self] in
             let granted = await system.request()
             health.update { $0.notificationsAllowed = granted }
             if granted { register() }
@@ -117,7 +126,7 @@ final class PushRegistrar {
     /// The app came back to the front (#1861). Notifications allowed in Settings after a denial take effect now: this
     /// registers, which tells every hub this device's token, as a launch does. Before, nothing registered until the app
     /// was quit and opened again, so the hub had no token for it. Never prompts: a permission not asked yet is left to
-    /// the launch's or the pairing's request.
+    /// Persona's own ask (`requestPermission`).
     ///
     /// Already registered (#9612): a registration that did not reach a hub is tried again once its backoff is over,
     /// and at most once an hour each hub is asked whether it still has a push route for this device's credential
@@ -258,26 +267,24 @@ final class PushRegistrar {
         #else
         let env = "production"
         #endif
-        #if os(macOS)
-        let kind = "mac"
-        let features: [String]? = nil
-        #else
         let kind = "iphone"
         let features: [String]? = Self.features(RequestClientMetadata.current)
-        #endif
         let base = APIClient.DeviceBody(deviceID: Self.deviceID, name: UIDevice.current.name, kind: kind, apnsToken: hex,
                                         apnsEnv: env, topic: Bundle.main.bundleIdentifier, features: features)
         // A hub without the app's APNs key pushes through the relay, sealed to this group's key (docs/operations/push-relay.md);
         // the notification service extension opens it. The hub decides: with its own key it ignores these.
         let grants = await system.grants(hex, env, base.topic)
+        let relay = system.relayURL()
         let relayError = PushHealth(relay: grants.relay).relayError
         health.update { $0.apnsError = nil; $0.relay = grants.relay }
         var done = Set<String>()
         for hub in hubs {
             var body = base
-            if let grant = grants.grant, let relay = PushRelay.url, let key = PushCrypto.ensureKey(group: hub.group) {
-                body.relayGrant = grant
+            if let relay, grants.relay != .notConfigured {
                 body.relayURL = relay.absoluteString
+            }
+            if let grant = grants.grant, relay != nil, let key = PushCrypto.ensureKey(group: hub.group) {
+                body.relayGrant = grant
                 body.pushKey = PushCrypto.publicKey(key)
             } else {
                 body.relayError = relayError
@@ -395,11 +402,7 @@ extension PushRegistrar.System {
         },
         allowed: { await UNUserNotificationCenter.current().notificationSettings().authorizationStatus.allowsNotifications },
         register: {
-            #if os(macOS)
-            NSApplication.shared.registerForRemoteNotifications()
-            #else
             UIApplication.shared.registerForRemoteNotifications()
-            #endif
         },
         hubs: {
             // The keychain read stays off the main thread (docs/apple/performance.md P1).
@@ -410,7 +413,7 @@ extension PushRegistrar.System {
         grants: { token, env, topic in
             var g = PushRegistrar.Grants()
             #if os(iOS)
-            g.voip = UrgentCallPush.shared.token // only while urgent calls are on
+            g.voip = UrgentCallPush.shared.token // only while urgent calls are on or a review meeting is booked
             #endif
             guard let relay = PushRelay.url, let topic else { return g }
             do {

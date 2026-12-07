@@ -33,8 +33,7 @@ const (
 	metricsQueue = 1024
 	// metricsGather: how long the writer waits after a tick's first sample for the other machines' samples of that
 	// tick (the nodes sample on the tick's boundary, node/metrics.go), to store them in one transaction.
-	metricsGather       = 2 * time.Second
-	metricsWriteTimeout = 10 * time.Second
+	metricsGather = 2 * time.Second
 	// metricsStopWrite: how long the samples that came before the manager stopped may take to be stored.
 	metricsStopWrite = 2 * time.Second
 )
@@ -185,7 +184,9 @@ func (d *Devices) onMetrics(machine string, params json.RawMessage) {
 		return
 	}
 	s := db.MachineSample{Machine: machine, Sample: p.Sample}
-	s.Sample.Cores = nil // the latest sample's only, not stored
+	// Per-core and per-GPU readings are available in the latest sample only.
+	s.Sample.Cores = nil
+	s.Sample.GPUs = nil
 	select {
 	case d.metricWrites <- s: // written by writeMetrics, not on the node's read loop
 	default: // Postgres is far behind
@@ -238,12 +239,11 @@ func (d *Devices) writeMetrics(ctx context.Context, st metricsStore) {
 			}
 		}
 		gather.Stop()
-		// Not cut off when the manager stops, only bounded: metricsStopWrite more, as for what is still queued.
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsWriteTimeout)
-		stop := context.AfterFunc(ctx, func() { time.AfterFunc(metricsStopWrite, cancel) })
-		d.saveMetrics(wctx, st, batch)
-		stop()
-		cancel()
+		unsaved := d.saveMetrics(ctx, st, batch)
+		if ctx.Err() != nil {
+			d.saveMetricsAtStop(st, unsaved)
+			return
+		}
 	}
 }
 
@@ -259,25 +259,43 @@ func (d *Devices) saveMetricsAtStop(st metricsStore, batch []db.MachineSample) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), metricsStopWrite)
 	defer cancel()
-	d.saveMetrics(ctx, st, batch)
+	for _, s := range d.saveMetrics(ctx, st, batch) {
+		d.logf("[%s] save metrics: %v", s.Machine, ctx.Err())
+	}
 }
 
 // saveMetrics stores samples, in one transaction when the store can; a sample Postgres rejects is logged and costs
-// only itself.
-func (d *Devices) saveMetrics(ctx context.Context, st metricsStore, samples []db.MachineSample) {
+// only itself. On shutdown it returns the unsaved samples for the bounded drain.
+func (d *Devices) saveMetrics(ctx context.Context, st metricsStore, samples []db.MachineSample) []db.MachineSample {
 	if len(samples) == 0 {
-		return
+		return nil
 	}
+	budget, cancel := context.WithTimeout(ctx, db.BackgroundWriteTimeout)
+	defer cancel()
 	bs, ok := st.(metricsBatchStore)
 	if !ok {
-		for _, s := range samples {
-			if err := st.InsertMetric(ctx, s.Machine, s.Sample); err != nil {
+		for i, s := range samples {
+			err := db.RetryBackgroundWrite(budget, func(attempt context.Context) error {
+				return st.InsertMetric(attempt, s.Machine, s.Sample)
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return samples[i:]
+				}
 				d.logf("[%s] save metrics: %v", s.Machine, err)
 			}
 		}
-		return
+		return nil
 	}
-	rejected, err := bs.InsertMetrics(ctx, samples)
+	var rejected []error
+	err := db.RetryBackgroundWrite(budget, func(attempt context.Context) error {
+		var err error
+		rejected, err = bs.InsertMetrics(attempt, samples)
+		return err
+	})
+	if err != nil && ctx.Err() != nil {
+		return samples
+	}
 	for i, s := range samples {
 		if e := err; e != nil || rejected != nil && rejected[i] != nil {
 			if e == nil {
@@ -286,6 +304,7 @@ func (d *Devices) saveMetrics(ctx context.Context, st metricsStore, samples []db
 			d.logf("[%s] save metrics: %v", s.Machine, e)
 		}
 	}
+	return nil
 }
 
 // metricsLoop loads the machines' systems, then each minute rolls up the raw rows past the hour and drops what is
@@ -461,13 +480,21 @@ type usageKey struct {
 	model    string
 	launcher string
 	agent    string
+	dir      string
+}
+
+// keyOf is a bucket's key in a machine's buckets.
+func keyOf(b proto.UsageBucket) usageKey {
+	return usageKey{b.Minute, b.Model, b.Launcher, b.Agent, b.Dir}
 }
 
 type machineUsage struct {
 	buckets map[usageKey]proto.UsageBucket
-	load    float64
-	cpus    int
-	at      time.Time // last report
+	// dirs: what the node resolved its directories to (usage_projects.go), the latest of each.
+	dirs map[string]proto.UsageDir
+	load float64
+	cpus int
+	at   time.Time // last report
 	// launchers: the node names the launcher of its buckets (an older one does not, usage.go's LaunchersKnown).
 	launchers bool
 }
@@ -486,6 +513,7 @@ func (u *usageBook) apply(machine string, params json.RawMessage, now time.Time)
 		Load      float64             `json:"load"`
 		CPUs      int                 `json:"cpus"`
 		Launchers bool                `json:"launchers"`
+		Dirs      []proto.UsageDir    `json:"dirs"`
 	}
 	if json.Unmarshal(params, &p) != nil || p.Full && p.Add {
 		return false
@@ -518,8 +546,16 @@ func (u *usageBook) apply(machine string, params json.RawMessage, now time.Time)
 			delete(m.buckets, k)
 		}
 	}
+	for _, x := range usableDirs(p.Dirs) {
+		if m.dirs == nil {
+			m.dirs = map[string]proto.UsageDir{}
+		}
+		if old, ok := m.dirs[x.Dir]; !ok || replacesResolution(old, x) {
+			m.dirs[x.Dir] = x
+		}
+	}
 	for _, b := range p.Buckets {
-		k := usageKey{b.Minute, b.Model, b.Launcher, b.Agent}
+		k := keyOf(b)
 		if b.Minute < cutoff && !p.Add {
 			continue
 		}
@@ -565,7 +601,7 @@ func (u *usageBook) summary(now time.Time, loc *time.Location) UsageSummary {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for id, m := range u.machines {
-		mu := MachineUsage{ID: id}
+		mu := MachineUsage{ID: assistantwire.MachineUsageID(id)}
 		if now.Sub(m.at) < 2*time.Minute && m.cpus > 0 {
 			mu.Load = m.load / float64(m.cpus)
 		}

@@ -5,6 +5,7 @@ package persona.core.contracts.api
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
 import persona.core.contracts.Machine
+import persona.core.contracts.MachineLinkSwitch
 import persona.core.contracts.WireSerializer
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerialName
@@ -40,6 +41,12 @@ interface MachineManagement {
     suspend fun reconnect(machineId: String)
 
     /**
+     * `POST /api/v1/machines/{id}/link-switch`: starts the confirmed SSH to Persona Link switch once.
+     * The accepted state and subsequent machine-list snapshots carry authoritative progress.
+     */
+    suspend fun startLinkSwitch(machineId: String): MachineLinkSwitch = throw UnsupportedOperationException("link switch")
+
+    /**
      * `PUT /api/v1/machines/{id}/name {"name"}` (hubs with feature `machine_rename`, docs/protocol/protocol.md "Renaming a
      * computer"): "" is the id again; returns the name the hub calls the computer now. Every client gets it with `machines`.
      */
@@ -61,6 +68,13 @@ interface MachineManagement {
     suspend fun setEngine(machineId: String, engine: String): Machine
 
     /**
+     * `PUT /api/v1/machines/{id}/engine {"hosts", "default"}` (hubs that report `engine_hosts`): keeps a computer's set of
+     * engines and makes [default] its default (#17052), where [setEngine] would leave one engine; returns the updated machine.
+     */
+    suspend fun setEngineHosts(machineId: String, hosts: List<String>, default: String): Machine =
+        throw UnsupportedOperationException("engine hosts")
+
+    /**
      * `GET /api/v1/machines/{id}/botmux`: whether "Also show botmux sessions" is on for the machine (#2575; on unless hub.json's
      * `machines[].botmux` or the switch turned it off). Null when the hub has no such route (an older hub): no switch.
      */
@@ -68,6 +82,12 @@ interface MachineManagement {
 
     /** `PUT /api/v1/machines/{id}/botmux {"on"}`: saved at once, also while offline; returns the setting in force. */
     suspend fun setBotmux(machineId: String, on: Boolean): Boolean = throw UnsupportedOperationException("botmux switch")
+
+    /**
+     * `PUT /api/v1/machines/{id}/orca-chat-starts {"on"}`: "Start new Agents as Orca chats" (#17650), saved at once, also
+     * while offline; returns the switch in force. The machine carries it ([Machine.orcaChatStarts]) where it applies.
+     */
+    suspend fun setOrcaChatStarts(machineId: String, on: Boolean): Boolean = throw UnsupportedOperationException("orca chat starts")
 
     /** `GET /api/v1/machines/{id}/claude-settings`. */
     suspend fun claudeSettings(machineId: String): List<ClaudeSetting>
@@ -186,6 +206,7 @@ data class ClaudeSetting(
     @SerialName("options") val options: List<String>? = null,
     @SerialName("default") val default: JsonElement? = null,
     @SerialName("value") val value: JsonElement? = null,
+    @SerialName("ignored_value") val ignoredValue: String? = null,
 ) {
     /** What is in effect: the set value, else the default. */
     val effective: JsonElement? get() = value?.takeUnless { it is JsonNull } ?: default

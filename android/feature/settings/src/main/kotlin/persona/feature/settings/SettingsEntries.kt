@@ -13,6 +13,7 @@ import dagger.hilt.components.SingletonComponent
 import persona.core.contracts.api.*
 import persona.core.navigation.Navigator
 import persona.core.navigation.SettingsRoute
+import persona.core.designsystem.icons.PhIcon
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
@@ -25,6 +26,14 @@ interface SettingsDependencies {
 }
 
 data class SettingsBinding(val identity: String, val deviceSettings: DeviceSettings?, val hubAddress: String?)
+
+/** One sidebar page shown in Settings › Organize sidebar. */
+data class SidebarOrganizerPage(
+    val key: String,
+    val label: String,
+    val icon: PhIcon,
+    val group: SidebarPageGroup? = null,
+)
 
 data class SettingsServices(
     val pairing: PairingService,
@@ -47,6 +56,8 @@ data class SettingsServices(
     val machines: MachineManagement? = null,
     /** Settings › Model configuration on the paired hub; null in demo mode. */
     val models: ModelConfiguration? = null,
+    /** Settings › Models › Engines & Channels (`/api/v1/execution/...`) on the paired hub; null in demo mode. */
+    val execution: ExecutionConfig? = null,
     /** "New model provider" (from "Model configuration") on the paired hub; null in demo mode. */
     val providers: ProviderSetup? = null,
     /** Settings › Extensions on the paired hub; null in demo mode. */
@@ -76,6 +87,8 @@ data class SettingsServices(
     /** Settings › Session triage on the paired hub (docs/assistant/agent-work.md "Switches"); null in demo mode. */
     val triage: AgentTriage? = null,
     val capsule: FloatingCapsuleSettings? = null,
+    /** Local model choice for Android's Default Digital Assistant floating overlay; null where unavailable. */
+    val digitalAssistantModel: DigitalAssistantModelSettings? = null,
     /** The last pairing attempt (recorded by the pairing page, shown in "Connection diagnostics"); null in demo mode. */
     val pairingAttempts: PairingAttempts? = null,
     /** The main conversation's steps on "Checklist" (docs/assistant/onboarding.md 4.5); null or unavailable: the phone's items only. */
@@ -90,8 +103,26 @@ data class SettingsServices(
     val agentsDisplay: persona.core.domain.sort.AgentListDisplaySettings? = null,
     /** Settings › Standing Authorizations on the paired hub; null in demo mode. */
     val standing: StandingAuthorizationsSource? = null,
+    /** What each extension may read of personal information (#13500), the default manager's; null in demo mode. */
+    val extensionTrust: persona.core.contracts.api.ExtensionTrustSource? = null,
     /** Device-local Developing Persona records; never scoped to or synchronized with a hub. */
     val developing: DevelopingDiagnostics? = null,
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), shared across devices. */
+    val sidebarNavigation: SidebarNavigationStore? = null,
+    /** Sidebar pages available to arrange in Settings › Organize sidebar. */
+    val sidebarOrganizerPages: List<SidebarOrganizerPage> = emptyList(),
+    /** Current assistant snapshot (`GET /api/v1/assistant`), exposing Labs flags; null in demo or older call sites. */
+    val assistant: AssistantRepository? = null,
+    /** Selected hub assistant settings API (`GET`/`PUT /api/v1/assistant`); null in demo or older call sites. */
+    val assistantManagement: AssistantManagement? = null,
+    /** External source bindings and channel default policies; null resolves from Hilt when paired. */
+    val externalSources: ExternalSourcesApi? = null,
+    /** Hub backup explorer & extension download mirrors; null resolves from Hilt when paired. */
+    val hubOps: HubOpsApi? = null,
+    /** Push grading, held pushes, attention mode & task attention prefs; null resolves from Hilt when paired. */
+    val pushGrading: PushGradingApi? = null,
+    /** Settings › Agents › Manual mark as read (#7356): the selected hub's switch, with the pins and mutes; null in demo mode. */
+    val readSettings: persona.core.contracts.api.HubPreferences? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {
@@ -131,6 +162,7 @@ internal fun SettingsServices.forAssistant(assistant: persona.core.contracts.api
     return copy(
         providers = providers?.forManager(id),
         models = models?.forManager(id),
+        execution = execution?.forManager(id),
         triage = triage?.forManager(id),
         knowledgeSelection = knowledgeSelection?.forManager(id),
         connectors = connectors?.forManager(id),
@@ -138,6 +170,8 @@ internal fun SettingsServices.forAssistant(assistant: persona.core.contracts.api
         feishuBot = feishuBot?.forManager(id),
         sent = sent?.forManager(id),
         standing = standing?.forManager(id),
+        assistantManagement = assistantManagement?.forManager(id),
+        externalSources = externalSources?.forManager(id),
         // Its extensions and their source subscriptions (`/api/v1/subscriptions…`, answered by its own extension manager).
         extensions = extensions?.pinned(ManagerPins.of(listOf(listOf("extensions"), listOf("plugins"), listOf("subscriptions")), id)),
     )

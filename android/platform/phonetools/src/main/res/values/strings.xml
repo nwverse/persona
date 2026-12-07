@@ -16,6 +16,8 @@
     <string name="phonetools_source_device_detail">System, battery, storage and network</string>
     <string name="phonetools_source_notifications">Notifications</string>
     <string name="phonetools_source_notifications_detail">Send local notifications and see Persona\'s current ones</string>
+    <string name="phonetools_source_calls">Phone calls</string>
+    <string name="phonetools_source_calls_detail">Open the dialer with your chosen number. Each call needs your OK</string>
     <string name="phonetools_status_unavailable">Unavailable</string>
     <string name="phonetools_status_granted">Allowed</string>
     <string name="phonetools_status_partial">Partly allowed</string>
@@ -45,7 +47,8 @@
     <string name="phonetools_deny">Deny</string>
     <string name="phonetools_confirm_channel">Phone action confirmations</string>
     <string name="phonetools_confirm_notification">Confirm a phone action</string>
-    <string name="phonetools_messages_channel">Notifications from Claude</string>
+    <string name="phonetools_call_start">Call %1$s</string>
+    <string name="phonetools_messages_channel">Notifications from Persona</string>
     <string name="phonetools_calendar_new">New event “%1$s”</string>
     <string name="phonetools_calendar_all_day">%1$s (all day)</string>
     <string name="phonetools_calendar_location">Location: %1$s</string>
@@ -82,8 +85,8 @@
     <string name="phonetools_contact_emails_add">Add email: %1$s</string>
     <string name="phonetools_health_rationale_title">Health data</string>
     <string name="phonetools_health_rationale_how">How Persona uses your health data</string>
-    <string name="phonetools_health_rationale_read">Only when you ask Claude a health question on your computer does Claude read the daily totals once through Persona: steps, distance, active energy, heart rate, resting heart rate, sleep time and weight.</string>
-    <string name="phonetools_health_rationale_store">Persona only reads, never writes, and doesn\'t keep a copy on the phone. The totals go to Claude through your own hub and become part of that chat\'s context.</string>
+    <string name="phonetools_health_rationale_read">Only when you ask a health question on your computer does Persona read the daily totals once: steps, distance, active energy, heart rate, resting heart rate, sleep time and weight.</string>
+    <string name="phonetools_health_rationale_store">Persona only reads, never writes, and doesn\'t keep a copy on the phone. The totals go through your own hub and become part of that chat\'s context.</string>
     <string name="phonetools_health_rationale_off">Turn it off any time</string>
-    <string name="phonetools_health_rationale_off_detail">Turn off Health in Persona › Settings › Connectors › This phone and Claude no longer sees this tool. You can also revoke Persona\'s access in Health Connect.</string>
+    <string name="phonetools_health_rationale_off_detail">Turn off Health in Persona › Settings › Connectors › This phone and Persona no longer sees this tool. You can also revoke Persona\'s access in Health Connect.</string>
 </resources>

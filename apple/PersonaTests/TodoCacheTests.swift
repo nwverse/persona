@@ -223,6 +223,27 @@ struct TodoCacheTests {
         #expect(pushes == 2)
     }
 
+    @Test func rawListCacheWaitsBetweenWritesAndFlushesTheLatestList() async throws {
+        var writes: [[TodoItem]] = []
+        let store = TodoStore(cachedTodos: [], cacheWriter: { writes.append($0) }, hubListChanged: {})
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"one","title":"First","spaces":[]}]}"#)
+        await store.refresh(api: hub.client)
+        store.flushCache()
+        #expect(writes.map { $0.map(\.title) } == [["First"]])
+
+        for title in ["Middle", "Latest", "Latest"] {
+            hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"one","title":"\#(title)","spaces":[]}]}"#)
+            await store.refresh(api: hub.client)
+        }
+        #expect(store.todos.map(\.title) == ["Latest"])
+        try await Task.sleep(for: .milliseconds(2200))
+        #expect(writes.count == 1, "the short debounce must not write between flushes")
+        store.flushCache()
+        store.flushCache()
+        #expect(writes.map { $0.map(\.title) } == [["First"], ["Latest"]])
+    }
+
     @Test func forgetDiscardsAnOldResponseWithoutPersistingIt() async throws {
         var writes: [[TodoItem]] = []
         var pushes = 0
@@ -237,9 +258,7 @@ struct TodoCacheTests {
         #expect(store.todos.isEmpty && store.byID.isEmpty)
         #expect(store.error == nil && store.isSupported && !store.spacesSupported && !store.loading)
         #expect(pushes == 0)
-        // Observe the real debounce through an in-memory writer, never the application cache file.
-        for _ in 0..<150 where writes.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(writes == [[]]) // Only forget's empty snapshot, never the old response.
+        #expect(writes == [[]]) // Forget flushes its empty snapshot, never the late response.
         hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"new","title":"New","spaces":[]}]}"#)
         await store.reload(api: hub.client).value
         #expect(store.byID.keys.sorted() == ["new"])
@@ -656,7 +675,7 @@ struct TodoCacheTests {
     /// Views and counts come with the list, apart from its rows, and a 304 applies the ones read with the tag again.
     @Test func viewsAndCountsSurviveAListThatDidNotChange() async throws {
         let view = TodoSummary(phase: TodoPhase.working, section: TodoListSection.working, reason: TodoReason.agentRunning, rank: 0)
-        let counts = TodoCounts(open: 1, needsYou: 0, inProgress: 1, sections: [TodoListSection.working: 1])
+        let counts = TodoCounts(open: 1, needsYou: 0, inProgress: 1, sections: TodoCountsSections(working: 1))
         var answers = [TodosPage(list: [TodoItem(id: "a", title: "A")], views: ["a": view], counts: counts, etag: "t1"),
                        TodosPage(list: nil, etag: "t1")]
         let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}, read: { _, _ in answers.removeFirst() },
@@ -800,8 +819,9 @@ struct TodoCacheTests {
         try await waitForTodoTest { store.viewsRead }
     }
 
-    /// The places are read with the list while V1 is on and the hub lists them, again only when the list changed. A
-    /// failure keeps the last; a hub without the route (405), or whose hello stopped listing them, has none.
+    /// The places are read with the list while V1 is on and the hub has listed them in this run, again only when the
+    /// list changed. A failure keeps the last; a hub without the route (405), or that never listed them, has none; a
+    /// hello that stops listing them (a manager reconnecting) takes nothing away.
     @Test func placesAreReadWithTheList() async throws {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/todos/places", json: #"{"places":[{"id":"all","kind":"all","title":"","needs_you":2}],"counts":{"needs_you":2}}"#)
@@ -828,15 +848,22 @@ struct TodoCacheTests {
         var v1 = TodoStore.V1.on()
         v1.features = { TodoFeatures(view: true, places: listsPlaces) }
         hub.on("GET", "/api/v1/todos/places", json: #"{"places":[{"id":"all","kind":"all","title":"","needs_you":0}],"counts":{}}"#)
+        var title = "B"
         let unlisted = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
-                                 read: { _, _ in TodosPage(list: [TodoItem(id: "b", title: "B")], etag: nil) }, v1: v1)
+                                 read: { _, _ in TodosPage(list: [TodoItem(id: "b", title: title)], etag: nil) }, v1: v1)
         defer { unlisted.forget() }
         await unlisted.refresh(api: hub.client)
         #expect(unlisted.places != nil && hub.sent("GET", "/api/v1/todos/places").count == 4)
         listsPlaces = false
+        title = "B2"
         await unlisted.refresh(api: hub.client)
-        #expect(unlisted.places == nil && hub.sent("GET", "/api/v1/todos/places").count == 4,
-                "a hub that stops listing todo_places has none, and is not asked")
+        #expect(unlisted.places != nil && hub.sent("GET", "/api/v1/todos/places").count == 5,
+                "listed in this run: a hello without todo_places keeps them, read on")
+        unlisted.forget()
+        title = "B3"
+        await unlisted.refresh(api: hub.client)
+        #expect(unlisted.places == nil && hub.sent("GET", "/api/v1/todos/places").count == 5,
+                "another hub that does not list todo_places has none, and is not asked")
     }
 
     /// One timer to the earliest moment a row changes by time alone reads the list again then, through the app's hub
@@ -891,9 +918,9 @@ struct TodoCacheTests {
     @Test func aRowFiledByTheRulesMovesWithTheClock() async throws {
         let hub = FakeHub()
         var now = Date()
-        // Closed a minute less than Just finished lasts, by the store's clock.
-        let closed = ISO8601DateFormatter().string(from: now.addingTimeInterval(-TodoTriageLogic.justDone + 60))
-        hub.on("GET", "/api/v1/todos", json: TodoViewJSON.list([TodoViewJSON.row("old", extra: #""done_at":"\#(closed)""#)]))
+        // A concern closed a minute less than Just finished lasts, by the store's clock.
+        let closed = ISO8601DateFormatter().string(from: now.addingTimeInterval(-TodoTriageLogic.justDoneAfter + 60))
+        hub.on("GET", "/api/v1/todos", json: TodoViewJSON.list([TodoViewJSON.row("old", extra: #""done_at":"\#(closed)","kind":"concern""#)]))
         hub.on("GET", "/api/v1/todos/places", json: #"{"places":[],"counts":{}}"#)
         var v1 = TodoStore.V1.on()
         v1.now = { now }

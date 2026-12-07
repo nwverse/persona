@@ -8,14 +8,8 @@
     <string name="settings_pairing_notice_local_denied">Local network access wasn\'t granted. Allow it in system settings, then come back and try again.</string>
     <string name="settings_pairing_notice_camera_denied">Camera access is off. You can enter the address and pairing code by hand.</string>
     <string name="settings_pairing_notice_clipboard_empty">There\'s no pairing link on the clipboard.</string>
+    <string name="settings_pairing_help">Help</string>
     <string name="settings_pairing_welcome_title">Welcome to Persona</string>
-    <string name="settings_pairing_welcome_body">Connect your hub to this phone to check on the agents on your computers and handle what needs you.</string>
-    <string name="settings_pairing_welcome_agents">Watch them work, answer questions, approve plans and tool use.</string>
-    <string name="settings_pairing_welcome_inbox_title">Inbox</string>
-    <string name="settings_pairing_welcome_inbox">Lark and mail in one place. AI sorts them and drafts replies.</string>
-    <string name="settings_pairing_welcome_assistant_title">Persona assistant</string>
-    <string name="settings_pairing_welcome_assistant">Works with your knowledge base. Phone data is asked for separately when needed.</string>
-    <string name="settings_pairing_welcome_push">Notifications work without Google services: the phone gets the hub\'s messages over a persistent connection.</string>
     <string name="settings_pairing_welcome_guide">No hub yet?</string>
     <string name="settings_pairing_failed_title">Couldn\'t connect</string>
     <string name="settings_pairing_failed_body">Follow the tip below, then try again.</string>
@@ -44,7 +38,7 @@
     <string name="settings_pairing_next">Next</string>
     <string name="settings_pairing_paste">Paste link</string>
     <string name="settings_pairing_back_to_scan">Back to scanning</string>
-    <string name="settings_pairing_connect_body">When the hub is installed it shows a QR code on screen. You can also open Settings › Devices › Connect a new device on a device that\'s already connected, and scan the code there.</string>
+    <string name="settings_pairing_connect_body">When the hub is installed it shows a QR code on screen. You can also open Settings and go to Devices › Connect a new device on a device that\'s already connected (under Advanced › Devices &amp; Pairing on Apple, or Advanced on Web), and scan the code there.</string>
     <string name="settings_pairing_scan">Scan to pair</string>
     <string name="settings_pairing_connect_push">Notifications work without Google services: they come over a persistent connection to the hub.</string>
     <string name="settings_pairing_saved_title">What pairing saves</string>
@@ -220,6 +214,8 @@
     <string name="settings_engine_retry">Retry</string>
     <string name="settings_engine_continue">Continue for now</string>
     <string name="settings_engine_save_failed">Couldn\'t save: %1$s</string>
+    <string name="settings_engine_orca_chats">Start new Agents as Orca chats</string>
+    <string name="settings_engine_orca_chats_detail">New Agent opens Claude Code and Codex in Orca\'s chat view instead of a terminal. A launcher you pick still opens a terminal, and the assistant\'s Agents always do.</string>
 
     <!-- Candidate addresses (Diagnostics) -->
     <string name="settings_endpoint_hint_unchanged">The address hasn\'t changed</string>

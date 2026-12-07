@@ -83,7 +83,14 @@ func Join(ctx context.Context, o JoinOptions) (string, *assistant.ManagerConfig,
 		if hub := assistant.HubDatabaseURL(); hub != "" && assistant.SameDatabase(o.DatabaseURL, hub) {
 			return "", nil, ConfigError{assistant.ErrHubDatabase}
 		}
-	} else if !hasDatabase(o.Dir) { // joined again into its directory (after a revoke): its database is there
+	}
+	if err := admitJoinDir(ctx, o.Dir, o.DatabaseURL, l); err != nil {
+		return "", nil, err
+	}
+	if err := checkManagerDatabase(ctx, o.Dir, o.DatabaseURL, l); err != nil {
+		return "", nil, err
+	}
+	if o.DatabaseURL == "" && !hasDatabase(o.Dir) { // joined again into its directory (after a revoke): its database is there
 		check := o.CheckDocker
 		if check == nil {
 			checkEnv := newEnv(io.Discard)
@@ -92,11 +99,6 @@ func Join(ctx context.Context, o JoinOptions) (string, *assistant.ManagerConfig,
 		}
 		if err := check(ctx); err != nil {
 			return "", nil, err // before the code is spent: it works once
-		}
-	}
-	if o.Dir != "" { // a manager.json there that is a link to nothing would fail the write after the code is spent
-		if _, err := managerconf.ReadFile(filepath.Join(o.Dir, assistant.ManagerFile)); err != nil {
-			return "", nil, ConfigError{err}
 		}
 	}
 	j, err := redeem(ctx, o, hub, code)
@@ -112,7 +114,13 @@ func Join(ctx context.Context, o JoinOptions) (string, *assistant.ManagerConfig,
 	if old, err := assistant.ReadManagerConfig(dir); err == nil && old.ID != j.ID {
 		// The directory is another manager's: keep both, this one in its own.
 		dir = assistant.DefaultManagerDir(j.ID)
-	} else if err == nil && c.DatabaseURL == "" {
+	}
+	if dir != o.Dir {
+		if err := admitJoinDir(ctx, dir, c.DatabaseURL, l); err != nil {
+			return "", nil, err
+		}
+	}
+	if old, err := assistant.ReadManagerConfig(dir); err == nil && c.DatabaseURL == "" {
 		// Installed again in the same place: the same database.
 		c.DatabaseURL, c.DatabaseContainer = old.DatabaseURL, old.DatabaseContainer
 	} else if err == nil && old.DatabaseContainer != "" && o.Warn != nil {
@@ -161,14 +169,19 @@ func joinAddress(ctx context.Context, o JoinOptions) (hub, code string, err erro
 func redeem(ctx context.Context, o JoinOptions, hub, code string) (joinReply, error) {
 	var j joinReply
 	l := o.language()
-	client := o.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-		if o.Fingerprint != "" {
-			client = link.Pinned(o.Fingerprint)
-			client.Timeout = 30 * time.Second
-		}
+	var client http.Client
+	switch {
+	case o.HTTPClient != nil:
+		client = *o.HTTPClient
+	case o.Fingerprint != "":
+		client = *link.Pinned(o.Fingerprint)
+		client.Timeout = 30 * time.Second
+	default:
+		client = http.Client{Timeout: 30 * time.Second}
 	}
+	// Never follow 3xx redirects when redeeming a one-time install code: net/http would otherwise replay the
+	// POST body containing code on 307/308 to another origin or downgrade https:// to plaintext http://.
+	client.CheckRedirect = noRedirect
 	fields := map[string]any{"code": code}
 	if o.builtin { // only then: a hub that does not know the field may refuse it
 		fields["builtin"] = true
@@ -229,6 +242,11 @@ func redeem(ctx context.Context, o JoinOptions, hub, code string) (joinReply, er
 	return j, nil
 }
 
+// noRedirect stops net/http from following 3xx responses when sending install codes or bearer tokens.
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // JoinBuiltin trades the built-in manager's one-time code (`persona-hub manager-code` on the hub's machine) for its
 // token, and keeps the binding (the hub's address, the token, the fingerprint) in its manager.json in the data
 // directory home, its other keys as they were (docs/assistant/managers.md "The built-in manager as its own service").
@@ -249,6 +267,9 @@ func JoinBuiltin(ctx context.Context, o JoinOptions, home string) (managerconf.B
 		if _, err := managerconf.ParseObject(raw); err != nil {
 			return b, ConfigError{fmt.Errorf("%s: %w", file, err)}
 		}
+	}
+	if err := admitBuiltinBinding(ctx, home, o.language()); err != nil {
+		return b, err
 	}
 	o.builtin = true // the hub trades only the built-in manager's code for this join
 	j, err := redeem(ctx, o, hub, code)

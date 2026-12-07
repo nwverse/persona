@@ -27,7 +27,7 @@ class HubFailure(
     override val status: Int? = null,
     override val code: String? = null,
     val retryable: Boolean = true,
-    val delivered: String? = null,
+    override val delivered: String? = null,
     val retryAfterSeconds: Long? = null,
     cause: Throwable? = null,
     /** The input the hub refused (`field` of its error body) and its reason (`message`), when it names one. */
@@ -38,7 +38,17 @@ class HubFailure(
     /** The node's own words when the hub said [message] in the app's language instead (`detail` of its body, #5514). */
     val original: String? = null,
     val requestId: String? = null,
+    /** Blocking terminal dialog title reported by the node or hub on a `dialog_open` refusal. */
+    val dialog: String? = null,
+    /** Localized plain-language explanation written by the hub naming the computer, cause, and remedy. */
+    val userMessage: String? = null,
+    /** Target computer display name reported by the hub error body, when known. */
+    val machineName: String? = null,
+    override val todoId: String? = null,
+    override val todoTitle: String? = null,
+    override val todoUrl: String? = null,
 ) : IOException(message, cause), persona.core.contracts.api.HubCodedFailure {
+    override val rawBody: String? get() = body
     companion object {
         fun from(error: Throwable): HubFailure {
             if (error is HubFailure) return error
@@ -64,8 +74,16 @@ class HubFailure(
         private fun isPinRejection(error: Throwable) =
             error is SSLPeerUnverifiedException || error is CertificateException
 
-        internal fun from(response: Response): HubFailure {
-            val raw = runCatching { response.peekBody(64 * 1024).string() }.getOrNull()
+        private const val MaxErrorBodyBytes = 64L * 1024
+
+        /** The failure a refused [response] stands for; public for modules' own hub calls (`:module:*`, #13433). */
+        fun from(response: Response, requireReadableBody: Boolean = false): HubFailure {
+            val raw = if (requireReadableBody) {
+                val error = response.peekBody(MaxErrorBodyBytes + 1)
+                if (error.contentLength() > MaxErrorBodyBytes)
+                    throw HubFailure(HubError.Protocol, status = response.code)
+                error.string()
+            } else runCatching { response.peekBody(MaxErrorBodyBytes).string() }.getOrNull()
             val body = raw?.let { runCatching { JsonCodec.decodeFromString<ErrorBody>(it) }.getOrNull() }
             val path = response.request.url.encodedPath
             val knowledge = path == "/api/v1/kb" || path.startsWith("/api/v1/kb/") || path == "/api/v1/kb-search" ||
@@ -93,6 +111,12 @@ class HubFailure(
                 retryAfterSeconds = response.header("Retry-After")?.toLongOrNull()?.coerceAtLeast(0),
                 field = body?.field, detail = body?.message, body = raw, original = body?.detail,
                 requestId = response.header("X-Request-Id"),
+                dialog = body?.dialog?.trim()?.takeIf { it.isNotEmpty() },
+                userMessage = body?.userMessage?.trim()?.takeIf { it.isNotEmpty() },
+                machineName = body?.machineName?.trim()?.takeIf { it.isNotEmpty() },
+                todoId = body?.todoId?.trim()?.takeIf { it.isNotEmpty() },
+                todoTitle = body?.todoTitle?.trim()?.takeIf { it.isNotEmpty() },
+                todoUrl = body?.todoUrl?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }

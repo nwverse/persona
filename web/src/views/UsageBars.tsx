@@ -1,84 +1,245 @@
-// The sidebar's bottom (#2432, docs/server/usage-windows.md): the two fullest subscription accounts as thin bars; a click opens
-// a popover with every window of every account, its reset countdown, when it was sampled and whether use is ahead of or
-// behind an even pace. Hidden entirely while the hub has no data.
-import { type ComponentType, useEffect, useRef, useState } from "react";
+// Sidebar bottom circular quota strip (#2432, #19559, #20073, #21634, docs/server/usage-windows.md).
+// Stays single-row when items fit and wraps cleanly onto aligned rows on narrow sidebars or with many pinned items.
+// Clicking opens a compact sidebar-flush upward popover (`UsagePopover` in the lazy chunk), keeping chat unobstructed.
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import { t as tr } from "../i18n";
-import { fullest, isWarn, liveAccounts, topAccounts, useUsageWindows, sourceNames, type UnconnectedProvider, type UsageAccount } from "../lib/usage-windows";
+import { markId } from "../lib/agent-kind";
+import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
+import { canonicalUsageProvider, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usePinnedUsageAccounts, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
+import { AgentMark } from "../ui/AgentMark";
 import { cx } from "../ui/atoms";
-import { lazyOverlay } from "./LazyOverlay";
+import { useEscapeClose } from "../ui/overlay";
+import { lazyDialog } from "./LazyOverlay";
+import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
 
-const UsagePopover = lazyOverlay<{ accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; onClose: () => void }>(() => import("./UsagePopover").then((m) => m.UsagePopover));
-let LoadedUnconnected: ComponentType<{ accounts: UsageAccount[]; onChange: (next: readonly UnconnectedProvider[]) => void }> | undefined;
+const UsagePopover = lazyDialog<{ open: boolean; accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; anchor?: HTMLElement | null; fitAnchor?: boolean; onClose: () => void }>(
+  () => import("./UsagePopover").then((m) => m.UsagePopover),
+);
 
-const percent = (p: number) => Math.min(100, Math.max(0, p));
+const clamp = (p: number) => Math.min(100, Math.max(0, p));
 const shown = (p: number) => `${Math.round(p)}%`;
-const fill = (p: number) => (isWarn(p) ? "bg-orange" : "bg-accent");
+const RING_MASK = "radial-gradient(farthest-side, transparent calc(100% - 2.3px), #000 calc(100% - 1.9px))";
+export const TONE_BG: Record<RemainingTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red" };
+export const TONE_TEXT: Record<RemainingTone, string> = { green: "text-green", orange: "text-orange", red: "text-red" };
+const ITEM_NAME = "min-w-0 flex-1 truncate text-submeta text-ink-2";
+const ITEM_VALUE = "shrink-0 whitespace-nowrap text-submeta tabular-nums";
 
-/** A bar: the track, the used part (caution colour from 80%) and, with `expected`, a tick where an even pace would be. */
-export function Meter({ used, expected, label, tall }: { used: number; expected?: number; label: string; tall?: boolean }) {
+/** Resolve the brand/model mark shown inside a sidebar ring: model-specific marks distinguish multi-model windows. */
+function stripMarkAgent(provider: string, model?: string): string {
+  const m = model?.trim().toLowerCase();
+  if (m) {
+    if (m.includes("gemini")) return "gemini";
+    if (m.includes("claude")) return "claude";
+    if (m.includes("codex") || m.includes("gpt")) return "codex";
+  }
+  return canonicalUsageProvider(provider);
+}
+
+/** Short distinguishing token when multiple dense-mode items share the same brand icon (e.g. multiple Codex seats). */
+function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
+  if (w?.label) return w.label;
+  const raw = account.name.trim();
+  const at = raw.indexOf("@");
+  if (at > 0) return raw.slice(0, Math.min(at, 4));
+  const prov = canonicalUsageProvider(account.provider);
+  const stripped = raw.replace(new RegExp(`^${prov}\\s*[-·]?\\s*`, "i"), "").trim();
+  return (stripped || raw).slice(0, 4);
+}
+
+/** Inline circular ring with embedded provider/model mark for the single-row sidebar strip (#19559, #20073). */
+function StripRing({
+  remaining,
+  tone,
+  stale,
+  label,
+  agent,
+  markLabel,
+  compact,
+}: {
+  remaining?: number;
+  tone?: RemainingTone;
+  stale?: boolean;
+  label?: string;
+  agent?: string;
+  markLabel?: string;
+  compact?: boolean;
+}) {
+  if (remaining === undefined || !tone) {
+    return <span className="inline-block h-4 w-4 shrink-0 rounded-full border border-dashed border-ink-3" aria-hidden="true" />;
+  }
+  const r = clamp(remaining);
+  const size = compact ? 18 : 22;
+  const track = r === 0 && !stale ? "color-mix(in srgb, var(--red) 35%, transparent)" : "var(--line-strong)";
   return (
-    <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent(used))} className={cx("relative w-full rounded-full bg-inset", tall ? "h-1.5" : "h-1")}>
-      <div className={cx("h-full rounded-full transition-[width] duration-300", fill(used))} style={{ width: `${percent(used)}%` }} />
-      {expected !== undefined && <span aria-hidden data-pace-tick className="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2 rounded-full bg-ink-2" style={{ left: `${percent(expected)}%` }} />}
-    </div>
+    <span
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(r)}
+      data-usage-ring
+      data-tone={tone}
+      className="relative inline-flex shrink-0 items-center justify-center"
+      style={{ width: size, height: size }}
+    >
+      <span
+        aria-hidden="true"
+        className={cx("pointer-events-none absolute inset-0 rounded-full", stale ? "text-ink-3" : TONE_TEXT[tone])}
+        style={{ background: `conic-gradient(currentColor ${r}%, ${track} 0)`, WebkitMaskImage: RING_MASK, maskImage: RING_MASK }}
+      />
+      <AgentMark agent={agent} label={markLabel} size={compact ? 9 : 11} decorative className="text-ink" />
+    </span>
   );
 }
 
 const EMPTY_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
-/** The sidebar's strip. `accounts` as the hub gave them; `unconnected` lists active providers without usage data yet. */
-export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now() }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number }) {
+/** Adaptive bottom usage strip (#19559, #20073, #21634); unconnected items render only when no live, notice, or historical rows exist. */
+export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now(), attentionOnly = false }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean }) {
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  useEscapeClose(open, () => setOpen(false));
+  const pinnedIds = usePinnedUsageAccounts();
   const live = liveAccounts(accounts, now);
-  const top = topAccounts(live);
+  const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
+  const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
 
-  useEffect(() => {
-    if (!open) return;
-    const down = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const key = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    addEventListener("pointerdown", down, true);
-    addEventListener("keydown", key);
-    return () => {
-      removeEventListener("pointerdown", down, true);
-      removeEventListener("keydown", key);
-    };
-  }, [open]);
+  const showHistorical = !items.length && live.some(isHistoricalCodexReading);
+  const showUnconnected = !items.length && !notices.length && !showHistorical && unconnected.length > 0;
+  if (!items.length && !notices.length && !showUnconnected && !showHistorical) return null;
 
-  if (!top.length && !unconnected.length) return null;
+  const totalCount = items.length + notices.length;
+  const dense = totalCount >= 3;
+  const compact = totalCount >= 4;
+
+  // Count resolved mark IDs across items so identical icons in dense mode receive a compact disambiguating tag.
+  const markCounts = new Map<string, number>();
+  const resolvedAgents = items.map((item) => {
+    const agent = stripMarkAgent(item.account.provider, item.kind === "window" ? item.window.model : undefined);
+    const id = markId(agent, item.account.name);
+    markCounts.set(id, (markCounts.get(id) ?? 0) + 1);
+    return { agent, id };
+  });
+
+  const entries: [string, ReactNode][] = items.map((item, idx) => {
+    const { agent, id } = resolvedAgents[idx];
+    if (item.kind === "balance") {
+      const a = item.account;
+      const amount = a.balance ? `${a.balance.currency} ${a.balance.amount}`.trim() : "—";
+      return [
+        item.key,
+        <span
+          data-usage-item="balance"
+          className={cx(
+            "flex max-w-full items-center overflow-hidden",
+            compact ? "gap-0.5" : "gap-1",
+            dense ? "shrink-0" : "min-w-0 flex-1",
+            a.stale && "opacity-60",
+          )}
+          title={`${a.name} · ${amount}`}
+        >
+          <AgentMark agent={agent} label={a.name} size={compact ? 12 : 13} decorative className="text-ink" />
+          <span className={dense ? "sr-only" : ITEM_NAME}>{a.name}</span>
+          <span className={cx(ITEM_VALUE, !a.balance || Number(a.balance.amount) === 0 ? "text-orange" : "text-ink-2")}>{amount}</span>
+        </span>,
+      ];
+    }
+    const a = item.account;
+    const w = item.kind === "window" ? item.window : undefined;
+    const { remaining, reserve } = w ? { remaining: remainingPercent(w.used_percent), reserve: protectReserve(w.protect_percent) ?? 0 } : tightestRemaining(a);
+    const tone = remainingTone(remaining, reserve);
+    const name = w ? sidebarWindowTitle(a, w) : a.name;
+    const fullName = w ? `${name} ${w.label}` : a.name;
+    const from = sourceNames(a);
+    const title = [fullName, tr("usage.left_short", { percent: shown(remaining) }), from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
+    const subtag = dense && !compact && (markCounts.get(id) ?? 0) > 1 ? collisionLabel(a, w) : "";
+    return [
+      item.key,
+      <span
+        data-usage-item="quota"
+        data-usage-window={w ? item.key : undefined}
+        className={cx(
+          "flex max-w-full items-center overflow-hidden",
+          compact ? "gap-0.5" : "gap-1",
+          dense ? "shrink-0" : "min-w-0 flex-1",
+          a.stale && "opacity-60",
+        )}
+        title={title}
+      >
+        <StripRing
+          remaining={remaining}
+          tone={tone}
+          stale={a.stale}
+          label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })}
+          agent={agent}
+          markLabel={a.name}
+          compact={compact}
+        />
+        <span className={dense ? "sr-only" : ITEM_NAME}>{name}</span>
+        {w && <span className={dense ? "sr-only" : "shrink-0 whitespace-nowrap text-submeta text-ink-3"}>{w.label}</span>}
+        {subtag && <span data-usage-subtag className="min-w-0 truncate whitespace-nowrap text-submeta text-ink-3">{subtag}</span>}
+        <span className={cx(ITEM_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{shown(remaining)}</span>
+      </span>,
+    ];
+  });
+
+  for (const a of notices) {
+    const text = a.notice?.trim() || a.headline?.trim() || "";
+    entries.push([
+      `n:${a.id}`,
+      <span
+        data-usage-notice-strip={a.id}
+        className={cx("flex min-w-0 items-center gap-1.5 overflow-hidden", dense ? "basis-full" : "flex-1", a.stale && "opacity-60")}
+        title={`${a.name} · ${text}`}
+      >
+        <span className="h-2 w-2 shrink-0 rounded-full bg-orange" aria-hidden="true" />
+        <span className="min-w-0 truncate text-submeta text-ink-2">{a.name}</span>
+        <span className="min-w-0 flex-1 truncate text-submeta text-ink-3">{text}</span>
+      </span>,
+    ]);
+  }
+
   return (
-    <div ref={ref} className="relative shrink-0 px-2.5 pb-2.5 pt-1" data-usage-bars>
-      {open && <UsagePopover accounts={live} unconnected={unconnected} onClose={() => setOpen(false)} />}
+    <div className="relative shrink-0 px-2.5 pb-2 pt-1" data-usage-bars>
+      <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} fitAnchor onClose={() => setOpen(false)} />
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-haspopup="dialog"
         aria-expanded={open}
         title={tr("usage.title")}
-        className="touch-hit flex w-full flex-col gap-1.5 rounded-control px-2.5 py-2 text-left shadow-hairline transition-colors hover:bg-hover"
+        className={cx(
+          "touch-hit flex w-full items-center rounded-control text-left shadow-hairline transition-colors hover:bg-hover",
+          dense
+            ? cx("flex-wrap gap-x-2 gap-y-1", compact ? "px-1.5 py-1.5" : "px-2 py-1")
+            : "gap-1.5 px-2 py-1",
+          open ? "bg-hover/80 ring-1 ring-accent" : "bg-surface",
+        )}
       >
-        {top.map((a) => {
-          const used = fullest(a);
-          const from = sourceNames(a);
-          const title = [from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
-          return (
-            <span key={a.id} className={cx("flex flex-col gap-1", a.stale && "opacity-60")} title={title || undefined}>
-              <span className="flex items-baseline gap-2">
-                <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-3">{a.name}</span>
-                <span className={cx("shrink-0 text-[11.5px] tabular-nums", isWarn(used) ? "text-orange" : "text-ink-2")}>{shown(used)}</span>
-              </span>
-              <Meter used={used} label={tr("usage.used_label", { name: a.name, percent: shown(used) })} />
-            </span>
-          );
-        })}
-        {unconnected.slice(0, 4 - top.length || 1).map((p) => (
-          <span key={`_${p.id}`} data-usage-unconnected={p.id} className="flex items-baseline gap-2 text-xs text-ink-3">
-            <span className="min-w-0 flex-1 truncate">{p.title}</span>
-            <span className="shrink-0">{tr("usage.not_connected")}</span>
-          </span>
+        {entries.map(([key, node], i) => (
+          <Fragment key={key}>
+            {i > 0 && !dense && <span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />}
+            {node}
+          </Fragment>
         ))}
+        {showHistorical && (
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <StripRing />
+            <span className={ITEM_NAME}>{tr("usage.codex_local_reading")}</span>
+          </span>
+        )}
+        {showUnconnected && (
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-submeta" title={unconnected.map((p) => p.title).join(" · ")}>
+            <StripRing />
+            <span className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-ink-2">
+              <span data-usage-unconnected={unconnected[0].id} className="truncate">{unconnected[0].title}</span>
+              {unconnected[1] && <span data-usage-unconnected={unconnected[1].id} className="sr-only">{unconnected[1].title}</span>}
+              {unconnected.length > 1 && <span className="shrink-0 text-ink-3">+{unconnected.length - 1}</span>}
+            </span>
+            <span className="min-w-0 truncate text-ink-3">{tr("usage.not_connected")}</span>
+          </span>
+        )}
       </button>
     </div>
   );
@@ -86,23 +247,23 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
 
 /** The sidebar mounts. */
 export function SidebarUsage() {
-  return <SidebarUsageInner accounts={useUsageWindows()} />;
+  // Off in Settings (lib/sidebar-usage.ts): nothing mounts, so the usage windows are not even read.
+  const mode = useSidebarUsageMode();
+  return mode === "off" ? null : <SidebarUsageShown always={mode === "always"} />;
 }
 
-function SidebarUsageInner({ accounts }: { accounts: UsageAccount[] }) {
-  const [, setLoaded] = useState(() => Boolean(LoadedUnconnected));
+/** `always`: the card shows the tightest accounts whenever there is a reading, not only once one needs attention. */
+function SidebarUsageShown({ always }: { always: boolean }) {
+  useUsageAlertAt(); // draws again when the alert level changes: it decides the tones and whether the card shows
+  const accounts = useUsageWindows();
+  const pinned = usePinnedUsageAccounts();
   const [unconnected, setUnconnected] = useState(EMPTY_UNCONNECTED);
-  useEffect(() => {
-    if (LoadedUnconnected) return;
-    void import("./UsageUnconnected").then((m) => {
-      LoadedUnconnected = m.UsageUnconnected;
-      setLoaded(true);
-    });
-  }, []);
+  const hasLiveAccounts = liveAccounts(accounts).length > 0;
+  const shown = (always && hasLiveAccounts) || sidebarUsageNeedsAttention(accounts, pinned) || (!hasLiveAccounts && unconnected.length > 0);
   return (
     <>
-      {LoadedUnconnected && <LoadedUnconnected accounts={accounts} onChange={setUnconnected} />}
-      <UsageBars accounts={accounts} unconnected={unconnected} />
+      <UsageUnconnectedLoader accounts={accounts} onChange={setUnconnected} />
+      {shown && <UsageBars accounts={accounts} unconnected={unconnected} attentionOnly={!always} />}
     </>
   );
 }

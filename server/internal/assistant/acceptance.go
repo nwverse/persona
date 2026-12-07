@@ -14,13 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// "Please verify" (#2768, docs/extensions/bots.md "Task progress and review requests"): once a task's work is deployed, the hub keeps an ask for the user to try it —
-// three lines: what changed, where to look (a link straight to the page), how to check. With the bot on (and its task reports
-// on) the ask goes out as a Feishu card with "Pass" on it; without, it is kept all the same (NoCard) and the briefing, the
-// board and the web app show it. "Pass" (the button, a reply saying so, or the web Accept button) marks the task verified; any other reply to the card is written into the todo's
-// decisions and sent to the agent that did the work. One still not accepted is asked again the next morning.
+// Acceptance cards, links and Pass decisions let the owner verify a deployed task; unanswered asks persist for the next morning.
 
-const acceptanceKey = "assistant.acceptance"
+const (
+	acceptanceKey       = "assistant.acceptance"
+	outsideDecisionsKey = "assistant.outside_decisions"
+)
 
 type acceptAsk struct {
 	// prepared is the complete conclusion behind an in-flight claim. Saves keep it instead of the empty claim,
@@ -30,15 +29,16 @@ type acceptAsk struct {
 	Messages  []string `json:"messages,omitempty"` // every card asking it (the first and the reminders)
 	// Earlier are the cards of the task's rounds before this one (#4853): dead, so a press or a reply on one is answered
 	// "already handled" and never accepts this round or reaches the chat.
-	Earlier    []string  `json:"earlier,omitempty"`
-	MachineID  string    `json:"machine_id"`
-	SessionID  string    `json:"session_id"`
-	Changed    string    `json:"changed"`
-	Link       string    `json:"link,omitempty"`
-	How        string    `json:"how"`
-	AskedAt    time.Time `json:"asked_at"`
-	RemindedAt time.Time `json:"reminded_at,omitzero"`
-	AcceptedAt time.Time `json:"accepted_at,omitzero"`
+	Earlier    []string     `json:"earlier,omitempty"`
+	MachineID  string       `json:"machine_id"`
+	SessionID  string       `json:"session_id"`
+	Changed    string       `json:"changed"`
+	Link       string       `json:"link,omitempty"`
+	Links      []visualLink `json:"links,omitempty"`
+	How        string       `json:"how"`
+	AskedAt    time.Time    `json:"asked_at"`
+	RemindedAt time.Time    `json:"reminded_at,omitzero"`
+	AcceptedAt time.Time    `json:"accepted_at,omitzero"`
 	// BySupervisor: passed by the task's supervisor, whose task_review accepted it having checked the evidence, not by
 	// the owner (supervisorVerified, #3240).
 	BySupervisor bool `json:"by_supervisor,omitempty"`
@@ -52,10 +52,14 @@ type acceptAsk struct {
 	// card says the verdict, one sentence of why and one link instead of the three lines. Outcome is the verdict
 	// (outcomeDone, outcomeCannot, outcomeDecide; "" reads as done: a deployed task's ask says that on top of its three
 	// lines), Reason the sentence, Recommend the option a decision recommends, which "OK" takes.
-	Conclusion bool   `json:"conclusion,omitempty"`
-	Outcome    string `json:"outcome,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	Recommend  string `json:"recommend,omitempty"`
+	Conclusion     bool   `json:"conclusion,omitempty"`
+	Outcome        string `json:"outcome,omitempty"`
+	Headline       string `json:"headline,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	EvidenceDetail string `json:"evidence_detail,omitempty"`
+	Recommend      string `json:"recommend,omitempty"`
+	// ResumeTerminal identifies the Agent whose resume was refused before this decision was raised.
+	ResumeTerminal *SessionRef `json:"resume_terminal,omitempty"`
 	// Deadline: a decision's deadline (#3127, decision_deadline.go); zero: none. Past it unanswered, a Reversible one
 	// takes Recommend by default (ByDefault), one that is not is reminded once and keeps waiting; DueAt is when the
 	// deadline was handled either way.
@@ -73,16 +77,27 @@ type acceptAsk struct {
 	// where the task came from and where it stood when the decision was asked. RecheckAt: when it went back to its
 	// supervisor for having waited long; RaisedAt: when one never taken by default was last raised to the owner again;
 	// Response: the fixed answer the owner gave instead of an option (ownerResponses).
-	WhyOwner      string           `json:"why_owner,omitempty"`
-	Options       []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting string           `json:"cost_of_waiting,omitempty"`
-	From          *askFrom         `json:"from,omitempty"`
-	Stands        string           `json:"stands,omitempty"`
-	RecheckAt     time.Time        `json:"recheck_at,omitzero"`
-	RaisedAt      time.Time        `json:"raised_at,omitzero"`
-	Response      string           `json:"response,omitempty"`
-	// Chosen: the option the owner chose when it was not the recommended one.
+	WhyOwner          string                 `json:"why_owner,omitempty"`
+	Options           []DecisionOption       `json:"options,omitempty"`
+	OptionLeadsFull   []string               `json:"option_leads_full,omitempty"`
+	OptionFollowUps   []*compositeBotMessage `json:"option_follow_ups,omitempty"`
+	VisualEvidence    *visualEvidence        `json:"visual_evidence,omitempty"`
+	CostOfWaiting     string                 `json:"cost_of_waiting,omitempty"`
+	CostOfWaitingFull string                 `json:"cost_of_waiting_full,omitempty"`
+	From              *askFrom               `json:"from,omitempty"`
+	Stands            string                 `json:"stands,omitempty"`
+	RecheckAt         time.Time              `json:"recheck_at,omitzero"`
+	RaisedAt          time.Time              `json:"raised_at,omitzero"`
+	Response          string                 `json:"response,omitempty"`
+	// Chosen: the option the owner chose when it was not the recommended one, or their own words (answerDecisionText).
+	// A recurring check's decision answered where its Agent works keeps even the recommended one (decisionTold): its
+	// card then does not say the Agent was not told.
 	Chosen string `json:"chosen,omitempty"`
+	// TextDelivery records Agent delivery or recording for supervisor follow-up, saved with the answered round. Empty: an older
+	// record or another answer path; the text matching an option label is not evidence of its recipient.
+	TextDelivery decisionTextDelivery `json:"text_delivery,omitempty"`
+	// OptionTaken distinguishes an explicit option from older Chosen text that may only spell the same label.
+	OptionTaken bool `json:"option_taken,omitempty"`
 	// Check: the recurring schedule whose progress check raised this decision (schedule_todo.go, #11587). The option
 	// the owner takes is about the supervisor's approach, so it goes to the task's supervisor, not its Agent
 	// (checkDecided).
@@ -96,6 +111,20 @@ type acceptAsk struct {
 	// to hear of it once it is pushed after all: the task's leader conversation, or the background supervisor, whose
 	// tasks' ledgers name the main conversation (heldEscalates, supervise_background.go).
 	RaisedBy string `json:"raised_by,omitempty"`
+	// OutsideID identifies a script or extension's decision. Its durable caller
+	// record lives beside this book (outside_decisions.go), so replacing this
+	// card cannot erase an answer the caller has not polled yet.
+	OutsideID         string         `json:"outside_id,omitempty"`
+	OutsideSource     string         `json:"outside_source,omitempty"`
+	OutsideKind       string         `json:"outside_kind,omitempty"`
+	OutsideBackground string         `json:"outside_background,omitempty"`
+	OutsideAnswer     *outsideAnswer `json:"outside_answer,omitempty"`
+	DefaultAllowed    bool           `json:"default_allowed,omitempty"`
+	WithdrawnAt       time.Time      `json:"withdrawn_at,omitzero"`
+	// Superseded marks a pending needs_user decision that supervision cleared via task_review (for example after new
+	// external information resolved it), with SupersededReason explaining why in natural language (#13112).
+	Superseded       bool   `json:"superseded,omitempty"`
+	SupersededReason string `json:"superseded_reason,omitempty"`
 }
 
 // acceptPostWindow is how long after an ask its card that did not go out (the bot's status could not be read, the send
@@ -124,44 +153,48 @@ func acceptCardDue(a *acceptAsk) bool {
 }
 
 type acceptBook struct {
-	mu     sync.Mutex
-	loaded bool
-	asks   map[string]*acceptAsk // by todo id
+	mu      sync.Mutex
+	writing sync.Mutex // serializes outside raises and their caller refs
+	loaded  bool
+	asks    map[string]*acceptAsk       // by todo id
+	outside map[string]*outsideDecision // by outside decision id
 }
 
-// loadAcceptLocked reads the asks once and reports whether they are in memory; s.accept.mu is held. A failed read
-// leaves them unloaded (the next look tries again): writing the book after it would put an empty or partial map over
-// the stored cards, whose replies, reminders and briefing lines would then be lost.
+// loadAcceptLocked reads persisted asks once; failed reads stay unloaded so a later write cannot replace stored cards.
 func (s *Service) loadAcceptLocked(ctx context.Context) bool {
 	b := &s.accept
 	if b.loaded {
 		return true
 	}
 	asks := map[string]*acceptAsk{}
+	outside := map[string]*outsideDecision{}
 	if st := s.store(); st != nil {
 		if _, err := st.Setting(ctx, acceptanceKey, &asks); err != nil {
 			s.logf("acceptance: load: %v", err)
 			return false
 		}
+		if _, err := st.Setting(ctx, outsideDecisionsKey, &outside); err != nil {
+			s.logf("acceptance: load outside decisions: %v", err)
+			return false
+		}
 		if asks == nil {
 			asks = map[string]*acceptAsk{}
 		}
+		if outside == nil {
+			outside = map[string]*outsideDecision{}
+		}
 	}
-	// What is read was written before this process asked anything. An entry with no time is a claim whose card was
-	// going out when another save wrote the book: nothing will finish it, and left in place it would keep its task from
-	// ever being asked again (a claim is never stale). A null entry is nothing.
 	for id, a := range asks {
 		if a == nil || a.AskedAt.IsZero() {
 			s.logf("acceptance: load: task %s: dropped a claim left in flight", id)
 			delete(asks, id)
 		}
 	}
-	b.asks, b.loaded = asks, true
+	b.asks, b.outside, b.loaded = asks, outside, true
 	return true
 }
 
-// errAcceptStore: the asks could not be read, or an acceptance could not be saved. Nothing was accepted and the ask still
-// waits; the owner is told the service is unavailable (try again), never "already handled" or "verified".
+// errAcceptStore reports an unavailable acceptance read/save; no acceptance is fabricated.
 var errAcceptStore = errors.New("acceptance: the asks could not be read or saved")
 
 // saveAcceptLocked writes the asks, once they were read (see loadAcceptLocked); a failed write is logged.
@@ -176,19 +209,60 @@ func (s *Service) saveAcceptErrLocked(ctx context.Context) error {
 	if !s.accept.loaded {
 		return nil
 	}
-	if st := s.store(); st != nil {
-		asks := make(map[string]*acceptAsk, len(s.accept.asks))
-		for id, a := range s.accept.asks {
-			if a != nil && a.prepared != nil {
-				prepared := *a.prepared
-				prepared.Earlier = a.Earlier // an earlier round's in-flight retry may have added its card meanwhile
-				asks[id] = &prepared
-			} else {
-				asks[id] = a
+	asks := make(map[string]*acceptAsk, len(s.accept.asks))
+	for id, a := range s.accept.asks {
+		if a != nil && a.prepared != nil {
+			prepared := *a.prepared
+			prepared.Earlier = a.Earlier // an earlier round's in-flight retry may have added its card meanwhile
+			asks[id] = &prepared
+		} else {
+			asks[id] = a
+		}
+	}
+	var outsideCopy map[string]*outsideDecision
+	if len(s.accept.outside) > 0 {
+		outsideCopy = cloneOutsideDecisions(s.accept.outside)
+		for id, rec := range outsideCopy {
+			if a := asks[rec.AskTodoID]; a != nil && a.OutsideID == id && a.AskedAt.Equal(rec.Ask.AskedAt) {
+				rec.Ask = copyAcceptAsk(a)
 			}
 		}
+	}
+	st := s.store()
+	if st == nil {
+		if outsideCopy != nil {
+			s.accept.outside = outsideCopy
+		}
+		return nil
+	}
+	if fenced, ok := st.(interface {
+		PutAcceptanceSettings(context.Context, any, any) error
+	}); ok {
+		var outside any
+		if outsideCopy != nil {
+			outside = outsideCopy
+		}
+		if err := fenced.PutAcceptanceSettings(ctx, asks, outside); err != nil {
+			return err
+		}
+		if outsideCopy != nil {
+			s.accept.outside = outsideCopy
+		}
+		return nil
+	}
+	if outsideCopy == nil {
 		return st.PutSetting(ctx, acceptanceKey, asks)
 	}
+	batch, ok := st.(interface {
+		PutSettings(context.Context, map[string]any) error
+	})
+	if !ok {
+		return errors.New("outside decisions need atomic settings storage")
+	}
+	if err := batch.PutSettings(ctx, map[string]any{acceptanceKey: asks, outsideDecisionsKey: outsideCopy}); err != nil {
+		return err
+	}
+	s.accept.outside = outsideCopy
 	return nil
 }
 
@@ -198,15 +272,9 @@ var urlRe = lazyre.New(`https?://[^\s<>()\[\]"'，。；、）]+`)
 const acceptEarlierMost = 20
 
 // lastOf is list's last n.
-func lastOf(list []string, n int) []string {
-	if len(list) > n {
-		return list[len(list)-n:]
-	}
-	return list
-}
+func lastOf(list []string, n int) []string { return list[max(0, len(list)-n):] }
 
-// acceptFor is the todo whose "Please verify" card message id is (or the thread it is in), "" when none; earlier when the card
-// is one of an earlier round of that task (Earlier).
+// acceptFor finds a card's todo and whether the card belongs to an earlier round.
 func (s *Service) acceptFor(ids ...string) (todo string, earlier bool) {
 	b := &s.accept
 	b.mu.Lock()
@@ -231,8 +299,7 @@ func (s *Service) acceptFor(ids ...string) (todo string, earlier bool) {
 	return "", false
 }
 
-// acceptAskLocked returns todo id's stored ask (nil: none), or errAcceptStore when the asks cannot be read; callers only
-// read its immutable AskedAt.
+// acceptAskLocked returns a stored ask's immutable AskedAt, or errAcceptStore if the book is unreadable.
 func (s *Service) acceptAskLocked(id string) (*acceptAsk, error) {
 	b := &s.accept
 	b.mu.Lock()
@@ -252,6 +319,12 @@ func (s *Service) acceptAskLocked(id string) (*acceptAsk, error) {
 // supervisor passed ends once that acceptance no longer stands (the task was cancelled or reopened since): its card,
 // still to go out (acceptCardDue), would tell a result that is not one any more (#9253).
 func acceptAskEnded(a *acceptAsk, t Todo) bool {
+	if a.OutsideID != "" {
+		// An outside request has no supervisor whose review state could end it.
+		// Its own answer or withdrawal marks AcceptedAt; closing its backing row
+		// ends it too.
+		return t.DoneAt != nil
+	}
 	if a.BySupervisor && t.Supervision.state(t) != reviewAccepted {
 		return true
 	}
@@ -274,6 +347,12 @@ func decisionOpen(a *acceptAsk, t Todo) bool {
 // old card. A fresh needs_user review replaces that marker. Non-decision verification asks are unaffected.
 // A ReopenedAt the auto-judge's second close leaves is harmless (the new ask is younger); zero AskedAt is a claim.
 func acceptAskStale(a *acceptAsk, t Todo) bool {
+	// A saved rework review supersedes verification even if its work-round write failed.
+	if !a.AskedAt.IsZero() && !decideAsk(a) && !a.Conclusion {
+		if r := triageLatestReview(t.Supervision); r != nil && r.Verdict != reviewAccepted && r.At.After(a.AskedAt) {
+			return true
+		}
+	}
 	return !a.AskedAt.IsZero() && (t.ReopenedAt != nil && a.AskedAt.Before(*t.ReopenedAt) ||
 		decideAsk(a) && t.Supervision.legacyOwnerPriorityReview() != nil)
 }

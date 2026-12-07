@@ -58,6 +58,30 @@ esac
 
 func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, modelExecution, func(string)) {
 	t.Helper()
+	// Under /tmp with a short name, not the run's TMPDIR: a runner-hosted test's gate socket sits below this root
+	// (<root>/pr4-…/run/runners/<id>.gate), and a unix socket address holds 108 bytes on Linux and 104 on macOS. Under
+	// scripts/test/server_test_env.py's /tmp/pst-…/tmp the path came to 120 bytes or more (#23124).
+	trustRoot, err := os.MkdirTemp("/tmp", "ea-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(trustRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	trustRoot, err = filepath.EvalSymlinks(trustRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(trustRoot) })
+	previousRoot := externalAdapterTrustRoot
+	externalAdapterTrustRoot = trustRoot
+	t.Cleanup(func() { externalAdapterTrustRoot = previousRoot })
+	// The fake home, working directories and adapter runtime files must share this boundary too. TMPDIR places the
+	// node's os.MkdirTemp("", …) directories; t.TempDir() uses GOTMPDIR ahead of TMPDIR when it is set, as
+	// scripts/test/server_test_env.py does (#17172). A test's first t.TempDir() fixes the parent of all its later
+	// ones, so no test calls it before this fixture.
+	t.Setenv("TMPDIR", trustRoot)
+	t.Setenv("GOTMPDIR", trustRoot)
 	f := cliTest(t)
 	t.Setenv(agentSandboxEnv, "off")
 	managedFiles, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs

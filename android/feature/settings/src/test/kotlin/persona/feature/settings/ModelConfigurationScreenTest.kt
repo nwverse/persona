@@ -20,6 +20,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.currentCoroutineContext
 import org.junit.After
@@ -259,5 +260,140 @@ class ModelConfigurationScreenTest {
                 advanced().performClick()
             }
         }
+    }
+
+    @Test fun aPinnedOverviewRowKeepsItsTextReadableBesideALongFollowLabel() {
+        val origin = "Claude Code local config (~/.claude/settings.json)"
+        val pinned = listOf(
+            ModelPurpose("chat.defaults", "Conversation defaults for every new chat and scheduled task", "Everyday uses",
+                effective = ModelBinding(model = "Example chat model")),
+            ModelPurpose("assistant.main", "Main chat", "Everyday uses", parent = "chat.defaults",
+                override = ModelBinding(model = "Example pinned model"),
+                effective = ModelBinding(provider = "launcher.claude", model = "Example pinned model", effort = "high"),
+                fields = listOf("provider", "model", "effort"),
+                effectiveResolved = ResolvedBinding(provider = "launcher.claude", providerName = "Claude Code",
+                    model = "example-pinned-model", modelName = "Example pinned model", effort = "high", originLabel = origin)),
+        )
+        val api = object : ModelConfiguration {
+            override suspend fun catalog() = ModelCatalog(pinned)
+            override suspend fun purpose(id: String) = ModelPurposeDetail(pinned.first { it.id == id })
+            override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft) = ModelPurposeSave.Conflict
+            override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?): ProviderModels? = null
+        }
+        var dark by mutableStateOf(false)
+        rule.setContent {
+            CompositionLocalProvider(LocalManagerRoster provides roster) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true) {
+                    Box(Modifier.testTag("model-shot").width(400.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                        ModelConfigurationPage(api, onBack = {}, onPurpose = { _, _ -> }, providers = providers, onProviders = {})
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        val row = rule.onNodeWithTag("overview-slot-main_chat").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val originText = rule.onNodeWithText(origin).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val reset = rule.onNodeWithTag("overview-reset-assistant.main").assertIsDisplayed().getUnclippedBoundsInRoot()
+        // The text gets the row's width rather than what the never-wrapping reset label leaves over.
+        assertTrue("origin text is ${originText.width} wide in a ${row.width} row", originText.width >= row.width * 0.6f)
+        assertTrue("the reset button sits under the text", reset.top >= originText.bottom)
+        assertTrue("the reset button stays inside the row", reset.right <= row.right)
+        for (night in listOf(false, true)) {
+            dark = night
+            Snapshot.sendApplyNotifications(); rule.waitForIdle()
+            val bitmap = rule.onNodeWithTag("model-shot").captureToImage().asAndroidBitmap()
+            File(out(), "models-overview-pinned-${if (night) "dark" else "light"}.png").outputStream().use {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        }
+    }
+
+    @Test fun purposePageShowsResolvedDefaultsOriginJumpWarningAndFilteredEfforts() {
+        val codexProvider = ModelProvider("launcher.codex", "Codex", kind = "launcher")
+        val resolvedPurpose = ModelPurpose(
+            id = "assistant",
+            name = "Main chat",
+            group = "Everyday uses",
+            kind = "launcher",
+            machineId = "mac",
+            override = ModelBinding(),
+            effective = ModelBinding(provider = "launcher.codex", model = "gpt-6.2-sol", effort = "high"),
+            fields = listOf("provider", "model", "effort"),
+            effectiveResolved = ResolvedBinding(
+                provider = "launcher.codex",
+                providerName = "Codex",
+                model = "gpt-6.2-sol",
+                modelName = "GPT-6.2 Sol",
+                effort = "high",
+                originKind = "local_config",
+                originLabel = "Local Codex config (~/.codex/config.toml)",
+                originFile = "~/.codex/config.toml",
+                jumpTarget = "agent:codex",
+                warning = "Local Codex model \"GPT-6.2 Sol\" is invalid; using default fallback.",
+                warningTarget = "agent:codex",
+                ignoredModel = "GPT-6.2 Sol",
+                suggestedModel = "gpt-6.2-sol",
+                modelEfforts = listOf("medium", "high"),
+            ),
+        )
+        val api = object : ModelConfiguration {
+            override suspend fun catalog() = ModelCatalog(listOf(resolvedPurpose), listOf(codexProvider))
+            override suspend fun purpose(id: String) = ModelPurposeDetail(resolvedPurpose, listOf(codexProvider))
+            override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft) = ModelPurposeSave.Conflict
+            override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?) = ProviderModels(
+                agent = "codex",
+                machine = "mac",
+                models = listOf(
+                    AgentModel("gpt-6.2-sol", "GPT-6.2 Sol", isDefault = true, efforts = listOf("medium", "high"), defaultEffort = "high"),
+                ),
+                localDefault = LocalCLIDefault(
+                    model = "gpt-6.2-sol",
+                    modelName = "GPT-6.2 Sol",
+                    effort = "high",
+                    originFile = "~/.codex/config.toml",
+                    settingsTarget = "agent:codex",
+                    warning = "Local Codex model \"GPT-6.2 Sol\" is invalid; using default fallback.",
+                    ignoredModel = "GPT-6.2 Sol",
+                    suggestedModel = "gpt-6.2-sol",
+                ),
+            )
+        }
+        val openedOrigins = mutableListOf<String>()
+        rule.setContent {
+            CompositionLocalProvider(LocalManagerRoster provides roster) {
+                PersonaTheme(darkTheme = false, reduceMotion = true) {
+                    ModelPurposePage(
+                        models = api,
+                        purposeId = "assistant",
+                        onBack = {},
+                        onOpenOrigin = { openedOrigins += it },
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onAllNodesWithText("GPT-6.2 Sol (gpt-6.2-sol)", substring = true).assertCountEquals(2)
+        rule.onAllNodesWithText("GPT-6.2 Sol (gpt-6.2-sol)", substring = true).onFirst().assertIsDisplayed()
+        rule.onNodeWithTag("model-purpose-origin").assertIsDisplayed().performClick()
+        assertEquals(listOf("agent:codex"), openedOrigins)
+
+        rule.onNodeWithTag("model-purpose-warning").assertIsDisplayed()
+        rule.onNodeWithText(label(R.string.settings_src_model_open_origin)).assertIsDisplayed().performClick()
+        assertEquals(listOf("agent:codex", "agent:codex"), openedOrigins)
+
+        // Form effort row & sheet surface the resolved default label and filter efforts to the model's supported list.
+        val resolvedDefaultLabel = rule.activity.getString(
+            R.string.settings_src_model_follow_default_value,
+            rule.activity.getString(R.string.settings_model_profiles_effort_high),
+        )
+        rule.onNodeWithText(resolvedDefaultLabel).assertIsDisplayed().performClick()
+        rule.waitForIdle()
+
+        rule.onAllNodesWithText(resolvedDefaultLabel).assertCountEquals(2)
+        rule.onNodeWithText(label(R.string.settings_model_profiles_effort_medium)).assertIsDisplayed()
+        rule.onAllNodesWithText(label(R.string.settings_model_profiles_effort_low)).assertCountEquals(0)
+        rule.onAllNodesWithText(label(R.string.settings_model_profiles_effort_max)).assertCountEquals(0)
     }
 }

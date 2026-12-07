@@ -12,15 +12,41 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import persona.core.contracts.generated.ExtensionBindableBoolean
+import persona.core.contracts.generated.ExtensionCellStripComponent
+import persona.core.contracts.generated.ExtensionControlBarComponent
+import persona.core.contracts.generated.ExtensionDiagramComponent
+import persona.core.contracts.generated.ExtensionFormulaComponent
 import persona.core.contracts.generated.ExtensionGauge
 import persona.core.contracts.generated.ExtensionGraphEdge
 import persona.core.contracts.generated.ExtensionGraphNode
+import persona.core.contracts.generated.ExtensionGraphStep
+import persona.core.contracts.generated.ExtensionMapLink
+import persona.core.contracts.generated.ExtensionMapMarker
+import persona.core.contracts.generated.ExtensionMapRoute
+import persona.core.contracts.generated.ExtensionMapViewport
+import persona.core.contracts.generated.ExtensionMatrixGridComponent
+import persona.core.contracts.generated.ExtensionSceneCamera
+import persona.core.contracts.generated.ExtensionSceneLabel
+import persona.core.contracts.generated.ExtensionScenePin
+import persona.core.contracts.generated.ExtensionSceneShape
+import persona.core.contracts.generated.ExtensionTableCellStyle
+import persona.core.contracts.generated.ExtensionUIGroup
 
 /**
  * An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): the extension never runs code in the app; it answers with a
  * View of a few fixed kinds of item that each app draws with its own design system, and its buttons come back to it.
  */
 interface ExtensionUi {
+    companion object {
+        /** Highest declarative UI version supported by the Android renderer. */
+        const val SupportedVersion = 15
+    }
+
     /** Selected authenticated connection scope. A page pins it for its entire navigation lifetime. */
     val nativeStream: kotlinx.coroutines.flow.Flow<ExtensionStreamBinding?> get() = kotlinx.coroutines.flow.flowOf(null)
     /**
@@ -80,6 +106,10 @@ data class ExtensionUiPlace(
      * they ever do.
      */
     val manager: String? = null,
+    /** A `nav_page`s sidebar group, its title in the requests language (#9071). */
+    val group: ExtensionUIGroup? = null,
+    /** A `nav_page`'s named icon color (#10822), drawn only while Colored sidebar icons is enabled. */
+    @SerialName("icon_color") val iconColor: String? = null,
 )
 
 /**
@@ -103,6 +133,8 @@ data class ExtensionUiContext(
      * Sent even when empty (`""`): the key says this app opens Set Up with …. Never set for an extension.
      */
     val assistant: String? = null,
+    /** Components this client cannot draw even when it supports the rest of the UI version. */
+    val unsupported: List<String>? = null,
 )
 
 /**
@@ -128,6 +160,10 @@ data class ExtensionView(
     val layout: String? = null,
     /** UI version 5: the pending review's bar at the page's foot. */
     val review: ExtensionViewReview? = null,
+    /** UI version 14: bounded client-local reactive DataModel. */
+    val model: JsonObject? = null,
+    /** UI version 14: preferred presentation mode (`inline` | `side_panel` | `fullscreen`). */
+    @SerialName("display_mode") val displayMode: String? = null,
 )
 
 /** The pending review (UI version 5): [count] drafts; a summary sent under [name] with the button pressed; [discard]. */
@@ -195,6 +231,8 @@ data class ExtensionViewSection(
     val link: ExtensionViewSectionLink? = null,
     /** 1 to 3: how many rows sit side by side on a wide screen; one on a narrow one and when absent. */
     val columns: Int? = null,
+    /** UI version 15: a boolean or expression evaluated against the view model. */
+    val visible: ExtensionBindableBoolean? = null,
 )
 
 /** A link beside a section's title (UI version 8): its words (1 to 40) and the action pressing it does (a push opens a page). */
@@ -210,9 +248,36 @@ internal object LenientItemsSerializer : KSerializer<List<ExtensionViewItem>> {
         val input = decoder as? JsonDecoder ?: return list.deserialize(decoder)
         val array = input.decodeJsonElement() as? JsonArray ?: throw SerializationException("items: expected an array")
         return array.mapNotNull { element ->
-            try { input.json.decodeFromJsonElement(ExtensionViewItem.serializer(), element) }
-            catch (_: SerializationException) { null }
-            catch (_: IllegalArgumentException) { null }
+            try {
+                val obj = element as? JsonObject
+                when ((obj?.get("type") as? JsonPrimitive)?.contentOrNull) {
+                    "cell_strip" -> {
+                        val c = input.json.decodeFromJsonElement(ExtensionCellStripComponent.serializer(), element)
+                        ExtensionViewItem(type = "cell_strip", key = c.key, title = c.title, caption = c.caption, cellStrip = c, visible = c.visible)
+                    }
+                    "matrix_grid" -> {
+                        val c = input.json.decodeFromJsonElement(ExtensionMatrixGridComponent.serializer(), element)
+                        ExtensionViewItem(type = "matrix_grid", key = c.key, title = c.title, matrixGrid = c, visible = c.visible)
+                    }
+                    "diagram" -> {
+                        val c = input.json.decodeFromJsonElement(ExtensionDiagramComponent.serializer(), element)
+                        ExtensionViewItem(type = "diagram", key = c.key, alt = c.alt, aspect = c.aspect, diagram = c, visible = c.visible)
+                    }
+                    "formula" -> {
+                        val c = input.json.decodeFromJsonElement(ExtensionFormulaComponent.serializer(), element)
+                        ExtensionViewItem(type = "formula", key = c.key, title = c.title, caption = c.caption, formula = c, visible = c.visible)
+                    }
+                    "control_bar" -> {
+                        val c = input.json.decodeFromJsonElement(ExtensionControlBarComponent.serializer(), element)
+                        ExtensionViewItem(type = "control_bar", key = c.key, kind = c.kind, label = c.label, unit = c.unit, controlBar = c, visible = c.visible)
+                    }
+                    else -> input.json.decodeFromJsonElement(ExtensionViewItem.serializer(), element)
+                }
+            } catch (_: SerializationException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
         }
     }
 
@@ -341,6 +406,12 @@ data class ExtensionViewItem(
     val alt: String? = null,
     /** image: `square | landscape | wide | portrait | auto` (landscape when none). */
     val aspect: String? = null,
+    val viewport: ExtensionMapViewport? = null,
+    val markers: List<ExtensionMapMarker>? = null,
+    val routes: List<ExtensionMapRoute>? = null,
+    val links: List<ExtensionMapLink>? = null,
+    val static: Boolean? = null,
+    @SerialName("show_list") val showList: Boolean? = null,
     /** image: `fill` (cropped, the default) or `fit` (all of it). */
     val fit: String? = null,
     /** image: tapping does nothing (else the picture opens full screen). */
@@ -371,6 +442,23 @@ data class ExtensionViewItem(
     val layout: String? = null,
     val direction: String? = null,
     val folded: List<String>? = null,
+    // UI version 11: the only model inputs are bounded declarative shapes and annotations.
+    val shapes: List<ExtensionSceneShape>? = null,
+    val labels: List<ExtensionSceneLabel>? = null,
+    val pins: List<ExtensionScenePin>? = null,
+    val camera: ExtensionSceneCamera? = null,
+    val poster: ExtensionImageSource? = null,
+    // UI version 14: declarative visual primitives and reactive local controls (decoded by type to avoid field collisions).
+    val cellStrip: ExtensionCellStripComponent? = null,
+    val matrixGrid: ExtensionMatrixGridComponent? = null,
+    val diagram: ExtensionDiagramComponent? = null,
+    val formula: ExtensionFormulaComponent? = null,
+    val controlBar: ExtensionControlBarComponent? = null,
+    /** UI version 15: a boolean or expression evaluated against the view model. */
+    val visible: ExtensionBindableBoolean? = null,
+    val steps: List<ExtensionGraphStep>? = null,
+    val sortable: Boolean? = null,
+    @SerialName("cell_styles") val cellStyles: List<ExtensionTableCellStyle>? = null,
 )
 
 /**
@@ -565,6 +653,8 @@ data class ExtensionViewAction(
     val pop: Boolean = false,
     /** UI version 4: values it carries, sent with the fields' and the component's (these win on a name they share). */
     val values: Map<String, String>? = null,
+    /** UI version 14: zero-roundtrip local DataModel mutation map (`set`). */
+    val set: Map<String, JsonElement>? = null,
 )
 
 /**

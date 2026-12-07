@@ -5,11 +5,13 @@
 // back what was pushed for an event that is over.
 import { useSyncExternalStore } from "react";
 import { currentLanguage } from "../i18n";
-import { api, ApiError, CLIENT_FEATURES, enc } from "./api";
+import { api, ApiError, CLIENT_FEATURES, credentialOwner, enc } from "./api";
 import { BASE } from "./base";
 import { deviceId } from "./device-id";
 import type { AgentState } from "./types";
 import { WEB_PUSH_KEY, webPushFlag } from "./web-push-flag";
+
+export { webPushFlag };
 
 /** Why this browser can't, or "ok". */
 export type WebPushSupport =
@@ -146,10 +148,25 @@ export interface WebPushState {
 }
 
 let state: WebPushState = { loaded: false, working: false };
+let mutationVersion = 0;
 const listeners = new Set<() => void>();
 function setState(next: Partial<WebPushState>) {
   state = { ...state, ...next };
   listeners.forEach((l) => l());
+}
+
+export function webPushSnapshot(): WebPushState {
+  return state;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key !== WEB_PUSH_KEY) return;
+    // Another tab's choice is authoritative. An older read or an in-flight renewal must not bring Push back after off.
+    mutationVersion++;
+    if (e.newValue === "1") void loadWebPush();
+    else setState({ loaded: true, status: { subscribed: false }, hubMissing: false, error: undefined });
+  });
 }
 
 export function useWebPush(): WebPushState {
@@ -158,8 +175,8 @@ export function useWebPush(): WebPushState {
       listeners.add(l);
       return () => listeners.delete(l);
     },
-    () => state,
-    () => state,
+    webPushSnapshot,
+    webPushSnapshot,
   );
 }
 
@@ -176,10 +193,12 @@ const statusPath = () => `/push/web/${enc(deviceId().id)}`;
 
 /** Reads this browser's subscription from the hub. */
 export async function loadWebPush(): Promise<WebPushState> {
+  const version = mutationVersion;
   try {
     const status = await api<WebPushStatus>(statusPath());
-    setState({ loaded: true, status, hubMissing: false });
+    if (version === mutationVersion) setState({ loaded: true, status, hubMissing: false, error: undefined });
   } catch (e) {
+    if (version !== mutationVersion) return state;
     if (e instanceof ApiError && e.status === 404) setState({ loaded: true, hubMissing: true, status: undefined });
     else setState({ loaded: true, error: e instanceof Error ? e.message : String(e) });
   }
@@ -242,16 +261,28 @@ async function ensureSubscribed(): Promise<WebPushStatus> {
 
 /** Turns Web Push on for this browser: asks for notifications first when it has not been asked. */
 export async function turnOnWebPush(): Promise<WebPushStatus> {
+  const version = ++mutationVersion;
   setState({ working: true, error: undefined });
   try {
     let p = Notification.permission;
     if (p === "default") p = await Notification.requestPermission();
     if (p !== "granted") throw new WebPushError("denied");
     const status = await ensureSubscribed();
+    if (version !== mutationVersion) {
+      // A newer off owns the choice. Remove anything this stale enable managed to create, and never restore its flag.
+      if (!webPushFlag()) await turnOffWebPush().catch(() => {});
+      return status;
+    }
+    mutationVersion++;
     setFlag(true);
     setState({ status, loaded: true });
     return status;
   } catch (e) {
+    if (version !== mutationVersion) {
+      if (!webPushFlag()) await turnOffWebPush().catch(() => {});
+      throw e;
+    }
+    mutationVersion++;
     setState({ error: e instanceof Error ? e.message : String(e) });
     throw e;
   } finally {
@@ -261,16 +292,24 @@ export async function turnOnWebPush(): Promise<WebPushStatus> {
 
 /** Turns it off: the hub forgets the subscription, and the browser drops it. */
 export async function turnOffWebPush(): Promise<void> {
+  mutationVersion++;
   setState({ working: true, error: undefined });
   try {
     const reg = await navigator.serviceWorker?.getRegistration();
     const sub = await reg?.pushManager.getSubscription();
     const query = sub ? `?endpoint=${enc(sub.endpoint)}` : "";
-    await api(`${statusPath()}${query}`, { method: "DELETE" });
+    try {
+      await api(`${statusPath()}${query}`, { method: "DELETE" });
+    } catch (e) {
+      // An older hub, or one that already forgot this device, has nothing left to remove remotely.
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    }
     await sub?.unsubscribe().catch(() => false);
+    mutationVersion++;
     setFlag(false);
     setState({ status: { subscribed: false } });
   } catch (e) {
+    mutationVersion++;
     setState({ error: e instanceof Error ? e.message : String(e) });
     throw e;
   } finally {
@@ -290,20 +329,51 @@ export async function sendTestPush(): Promise<void> {
 }
 
 let synced: string | undefined;
+let syncing: { key: string; promise: Promise<void> } | undefined;
 
 /**
  * Once a load (per credential): when this browser turned Web Push on and may still show notifications, makes sure its
  * subscription is the one the hub has, made with the hub's key, in this page's language. A failure is kept for
  * Settings to show; nothing is asked of the user.
  */
-export async function syncWebPush(owner = deviceId().id): Promise<void> {
-  if (synced === owner || !webPushFlag() || webPushSupport() !== "ok" || Notification.permission !== "granted") return;
-  synced = owner;
-  try {
-    setState({ status: await ensureSubscribed(), loaded: true, error: undefined });
-  } catch (e) {
-    setState({ error: e instanceof Error ? e.message : String(e) });
+export async function syncWebPush(owner = credentialOwner()): Promise<void> {
+  const key = `${owner}:${deviceId().id}`;
+  if (synced === key || !webPushFlag() || webPushSupport() !== "ok" || Notification.permission !== "granted") return;
+  if (syncing) {
+    if (syncing.key === key) return syncing.promise;
+    // A credential change while registration is under way runs after it, never as a duplicate browser subscription.
+    synced = undefined;
+    await syncing.promise;
+    return syncWebPush(owner);
   }
+  synced = undefined;
+  const version = ++mutationVersion;
+  const promise = (async () => {
+    try {
+      const status = await ensureSubscribed();
+      if (version !== mutationVersion) {
+        // The user turned Push off while this renewal was under way: remove anything the late renewal re-created.
+        if (!webPushFlag()) await turnOffWebPush();
+        return;
+      }
+      synced = key;
+      mutationVersion++;
+      setState({ status, loaded: true, error: undefined });
+    } catch (e) {
+      if (version !== mutationVersion) {
+        // A failed renewal may still have created the browser subscription before a newer off.
+        if (!webPushFlag()) await turnOffWebPush().catch(() => {});
+        return;
+      }
+      synced = undefined;
+      mutationVersion++;
+      setState({ error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      syncing = undefined;
+    }
+  })();
+  syncing = { key, promise };
+  return promise;
 }
 
 // ── taking back what was pushed ──────────────────────────

@@ -65,24 +65,25 @@ func (s *Service) askRouteModel(ctx context.Context, system, input string, out a
 	if ask := s.offers.ask; ask != nil {
 		return ask(ctx, system, input, out)
 	}
-	return s.purposeModel("assistant.route").JSONMax(ctx, system, input, routeMaxTokens, out)
+	return s.models().PurposeModel("assistant.route").JSONMax(ctx, system, input, routeMaxTokens, out)
 }
 
-// routeLeaders are the current leaders with their titles and projects.
+// routeLeaders lists the conversation-backed directions a new Agent can be assigned to.
 func (s *Service) routeLeaders(ctx context.Context) []routeLeader {
 	cfg := s.settings(ctx)
 	titles, _ := s.conversationTitles()
-	views, _ := s.directionViews(ctx)
 	var out []routeLeader
 	for _, id := range cfg.Leaders {
 		if id == "" || id == cfg.Main {
 			continue
 		}
-		ld := routeLeader{ID: id, Title: titles[id].title}
-		if d := views[id]; d != nil {
-			ld.Project = d.Project
+		d, _, loaded := s.directionSnapshot(ctx, id)
+		if !loaded {
+			return nil
 		}
-		out = append(out, ld)
+		if d.Outside == nil {
+			out = append(out, routeLeader{ID: id, Title: titles[id].title, Project: d.Project})
+		}
 	}
 	return out
 }
@@ -154,6 +155,9 @@ var errNoOffer = errors.New("no direction is offered for this conversation: make
 // knowledge-base project), or a new project named newProject, or none; title, when given, names it unless the owner
 // named it already. The record says by "user"; leader.changed follows (directionsSync).
 func (s *Service) makeDirection(ctx context.Context, id, project, newProject, title string) (*leaderView, error) {
+	if err := s.repairDirectionLeaders(ctx); err != nil {
+		return nil, err
+	}
 	cfg := s.settings(ctx)
 	if id == cfg.Main {
 		return nil, errors.New("the main conversation supervises already: a direction is a side conversation")
@@ -161,9 +165,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	if id == cfg.BackgroundSupervisor {
 		return nil, errors.New("the background supervisor is built in: a direction is another side conversation")
 	}
-	c, ok := s.session(ctx, cfg.MachineID, id)
-	if !ok || !c.Assistant {
-		return nil, fmt.Errorf("%s is not a Persona conversation on the assistant's machine", id)
+	c, machine, ok := s.leaderCandidateSession(ctx, cfg, id)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a Persona conversation on any computer of this assistant", id)
 	}
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
@@ -183,12 +187,17 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	// a direction that exists.
 	if !already {
 		if _, err := s.updateSettings(context.WithoutCancel(ctx), func(v *Settings) error {
+			if err := s.checkDirectionsAvailable(ctx, []string{id}); err != nil {
+				return err
+			}
+			before := slices.Clone(v.Leaders)
 			if !slices.Contains(v.Leaders, id) {
 				if len(v.Leaders) >= leadersMost {
 					return fmt.Errorf("at most %d directions: end one first", leadersMost)
 				}
 				v.Leaders = append(slices.Clone(v.Leaders), id)
 			}
+			s.directionRolesChanged(ctx, before, v.Leaders)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -196,7 +205,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		s.settingsChanged(ctx)
 	}
 	if project == "" && newProject != "" {
-		if e, err := s.kbGet(ctx); err == nil && e != nil {
+		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 			slug, err := e.Apply(kb.KindProject, newProject, kb.Update{Name: newProject, Kind: "long"})
 			if err != nil {
 				s.logf("direction %s: project %q: %v (filed under none)", short(id), newProject, err)
@@ -214,10 +223,15 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	}
 	d := b.m[id]
 	if d == nil {
-		d = &direction{MachineID: cfg.MachineID, At: now}
+		d = &direction{MachineID: machine, At: now}
 		b.m[id] = d
-	} else if d.EndedAt != nil { // a direction again: since now, keeping its name, project and last progress
-		d.At = now
+	} else {
+		if d.Outside == nil && d.MachineID == "" && machine != "" {
+			d.MachineID = machine
+		}
+		if d.EndedAt != nil { // a direction again: since now, keeping its name, project and last progress
+			d.At = now
+		}
 	}
 	d.By, d.EndedAt = directionByUser, nil
 	if project != "" {
@@ -230,6 +244,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	view := leaderView{By: d.By, At: d.At}
 	view.ID, view.Project = id, d.Project
 	b.mu.Unlock()
+	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
 			s.titleSet(c.MachineID, id, title, titleByAssistant)
@@ -239,7 +254,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		view.Title = titles[id].title
 	}
 	if d := s.directionOf(id); d != nil {
-		pn, pok := s.projectNames(ctx)
+		pn, pok := s.projectNames(ctx, d.Project)
 		view.Name = nameOf(d, view.Title, pn, pok)
 	}
 	_, _ = s.takeRouteOffer(ctx, id)
@@ -247,8 +262,10 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	return &view, nil
 }
 
-// endDirection takes leader id out of assistant.leaders as the owner chose: its record is ended (directionsSync), its
-// tasks' signals go back to the main conversation, nothing is deleted. One that is no leader is a no-op.
+// endDirection takes leader id out of assistant.leaders as the owner chose (Unpin): its record is ended
+// (directionsSync), its open tasks go to the main conversation's supervision as a transfer moves them
+// (handBackDirectionTasks), nothing is closed or deleted. Pinning it again does not take them back. One that is no
+// leader is a no-op.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
 	cfg := s.settings(ctx)
 	if !slices.Contains(cfg.Leaders, id) {
@@ -258,11 +275,20 @@ func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
 		return false, errors.New("no database on this hub")
 	}
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
+		before := slices.Clone(v.Leaders)
 		v.Leaders = slices.DeleteFunc(slices.Clone(v.Leaders), func(l string) bool { return l == id })
+		s.directionRolesChanged(ctx, before, v.Leaders)
 		return nil
 	}); err != nil {
 		return false, err
 	}
+	s.finishEndedDirection(context.WithoutCancel(ctx), id)
+	s.settingsChanged(ctx)
+	s.directionsSoon()
+	return true, nil
+}
+
+func (s *Service) finishEndedDirection(ctx context.Context, id string) {
 	b := &s.directions
 	b.mu.Lock()
 	if s.directionsLocked(ctx) {
@@ -272,9 +298,67 @@ func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
 		}
 	}
 	b.mu.Unlock()
-	s.settingsChanged(ctx)
-	s.directionsSoon()
-	return true, nil
+	s.handBackDirectionTasks(ctx, id)
+}
+
+// handBackDirectionTasks gives the main conversation the open tasks of id, a direction that just ended (Unpin, or an
+// approved assistant.leaders without it), as the Unpin confirmation tells the owner: its open tasks go back to the main
+// chat's supervision. That one action of the owner's is the explicit transfer, so each task moves as agent_transfer
+// moves one (transferTaskLocked): an explicit assignment kept across restarts, with its supervisor-held cards and
+// queued signals; owner-escalated cards keep their state. Pinning id again does not take them back. It says how many
+// moved.
+//
+// Its open tasks are the ones whose ledger names id (planned by it, transferred to it, or assigned to it by hand) and
+// that are not closed for good: a failed start still waits on the owner (the To-dos SOP keeps it open). The ledger's
+// supervisor rather than effectiveSupervisor: a pre-#5732 plan that named id is main's only while id leads
+// (legacyLeaderPlanSupervision), and once id does not its signals would go back to it. Not moved: closed tasks, other
+// leads' and main's own, the legacy background supervisor's, the owner's own to-dos (Move to leaves them too), and a
+// task leader's workers, whose ledger names their leader Agent: they stay with it, which reviews them, and what it
+// sends up goes to whoever supervises the task leader's own task, main once that moved (supervisorAboveTask).
+//
+// The target, main, is checked as a Move to's is (transferTarget: main passes; it refuses a lead whose runtime
+// cannot take supervision policy), and delivery keeps digestTarget's runtime boundary as after any transfer. A task
+// that cannot be moved (its ledger or the card checkpoint not writable) is logged and keeps its supervisor, and the
+// direction stays ended: the owner's Unpin is saved already, undoing it for one task would leave the others moved
+// under a direction pinned again, and Move to still moves that task.
+func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
+	cfg := s.settings(ctx)
+	main := cfg.Main
+	if id == "" || main == "" || id == main {
+		return 0
+	}
+	if err := s.transferTarget(ctx, cfg, main); err != nil {
+		s.logf("direction %s ended: its open tasks keep it as supervisor: %v", short(id), err)
+		return 0
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("direction %s ended: its open tasks keep it as supervisor, the to-dos could not be read: %v", short(id), err)
+		return 0
+	}
+	open := s.todosWhere(ctx, "*", func(t *Todo) bool {
+		return !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor == id
+	})
+	moved := 0
+	for _, t := range open {
+		func() {
+			s.supervise.routingMu.Lock()
+			defer s.supervise.routingMu.Unlock()
+			cur, ok := s.todoNow(t.ID)
+			if !ok || cur.closedForGood() {
+				return // closed meanwhile
+			}
+			// Only while id still supervises it: one moved meanwhile stays where it went.
+			if _, blockedBy, err := s.transferTaskLocked(ctx, cur, main, id); err != nil {
+				s.logf("direction %s ended: task %s keeps it as supervisor: %v (Move to moves it)", short(id), t.ID, err)
+			} else if blockedBy == "" {
+				moved++
+			}
+		}()
+	}
+	if moved > 0 {
+		s.logf("direction %s ended: %d open tasks are supervised by the main conversation now", short(id), moved)
+	}
+	return moved
 }
 
 // routeRoutes are the owner's taps on a direction (docs/protocol/protocol.md "REST (App → hub)").

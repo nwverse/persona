@@ -2,11 +2,13 @@ package persona.feature.inbox
 
 import persona.core.contracts.api.InboxBulkAction
 import persona.core.contracts.api.InboxDoneTarget
+import persona.core.contracts.api.LarkMember
 import persona.core.contracts.api.ManagerPins
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
+import persona.core.inbox.*
 
 /** This repository with [pins] on every request made through it (an item page's own); null pins: this one. */
 fun InboxRepository.pinned(pins: ManagerPins?): InboxRepository =
@@ -31,6 +33,29 @@ internal class PinnedInboxRepository(val base: InboxRepository, val pins: Manage
     override suspend fun personaContext(itemId: String) = withContext(pins) { base.personaContext(itemId) }
     override suspend fun draftReply(itemId: String, instruction: String) = withContext(pins) { base.draftReply(itemId, instruction) }
     override suspend fun actOnSuggestion(request: SuggestionRequest) = withContext(pins) { base.actOnSuggestion(request) }
+    override fun peekInboxSenders(itemId: String, version: Long?, manager: String?) =
+        base.peekInboxSenders(itemId, version, manager ?: pins.manager(listOf("inbox", InboxItemKey.hubId(itemId), "senders")))
+    override suspend fun inboxSenders(itemId: String, version: Long?, force: Boolean) =
+        withContext(pins) { base.inboxSenders(itemId, version, force) }
+    override fun invalidateInboxSenders(itemId: String) = base.invalidateInboxSenders(itemId)
+    override fun peekMessagingSenders(
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+        manager: String?,
+    ) = base.peekMessagingSenders(
+        source,
+        conversationId,
+        account,
+        replyTo,
+        thread,
+        manager ?: pins.manager(listOf("messaging", source, "conversations", conversationId, "senders")),
+    )
+    override suspend fun messagingSenders(source: String, conversationId: String, account: String?, replyTo: String?, thread: Boolean, force: Boolean) =
+        withContext(pins) { base.messagingSenders(source, conversationId, account, replyTo, thread, force) }
+    override fun invalidateMessagingSenders(source: String, conversationId: String) = base.invalidateMessagingSenders(source, conversationId)
     override suspend fun handOff(request: InboxHandOffRequest) = withContext(pins) { base.handOff(request) }
     override suspend fun replyStatus(target: ReplyTarget, clientId: String) = withContext(pins) { base.replyStatus(target, clientId) }
     override suspend fun verifyReply(target: ReplyTarget, clientId: String) = withContext(pins) { base.verifyReply(target, clientId) }
@@ -55,6 +80,8 @@ internal class PinnedInboxRepository(val base: InboxRepository, val pins: Manage
     override suspend fun react(messageId: String, key: String, remove: Boolean) = withContext(pins) { base.react(messageId, key, remove) }
     override suspend fun cardAction(messageId: String, actionId: String) = withContext(pins) { base.cardAction(messageId, actionId) }
     override suspend fun userProfile(userId: String, feedId: String?) = withContext(pins) { base.userProfile(userId, feedId) }
+    override suspend fun larkMembers(feedId: String, query: String, limit: Int): List<LarkMember> =
+        withContext(pins) { base.larkMembers(feedId, query, limit) }
     override suspend fun quickReactions() = withContext(pins) { base.quickReactions() }
     override suspend fun emojis() = withContext(pins) { base.emojis() }
     override suspend fun inboxMutes(manager: String?) = withContext(pins) { base.inboxMutes(manager) }

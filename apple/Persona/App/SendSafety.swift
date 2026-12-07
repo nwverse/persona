@@ -194,11 +194,19 @@ extension AppModel {
             noteFailure(key, msg.id, away.line)
             return .failed
         }
+        #if canImport(PersonaAgentSwitch)
+        if let intent = AgentSwitchAdapter.decodeIntent(msg.switchIntent) {
+            return await sendSwitchHandoff(key, msg, intent: intent, clearDraft: clearDraft)
+        }
+        #endif
         guard let api = api(key.group) else {
             noteFailure(key, msg.id, String(localized: "Can't reach the hub"))
             return .failed
         }
         let socket = socket(key.group)
+        let receiptKey = SendReceipt.Key(group: key.group, kind: .message, id: msg.id.uuidString)
+        sendReceipts.expect(receiptKey, target: .session(machineID: key.machineID, sessionID: key.sessionID))
+        defer { sendReceipts.forget(receiptKey) }
         do {
             // The message's id is its op id too (docs/protocol/protocol.md「Operation receipts」): however often it arrives, the hub
             // types it once. Through a short drop (a hub restart) it keeps trying with that id instead of going to
@@ -209,10 +217,12 @@ extension AppModel {
             #else
             let holds = false
             #endif
+            let effectiveClearDraft = clearDraft ?? msg.editClearDraft
             let reply = try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
                 try await api.sendReply(key, text: msg.text, images: msg.images, launcher: launcher, model: model,
-                                        clientMsgID: msg.id.uuidString, clearDraft: clearDraft, via: msg.via, opID: msg.id,
-                                        holdsAgentMessages: holds, waitForEffort: session.agent == "claude")
+                                        clientMsgID: msg.id.uuidString, clearDraft: effectiveClearDraft, via: msg.via, opID: msg.id,
+                                        holdsAgentMessages: holds, waitForEffort: session.agent == "claude",
+                                        editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID)
             }
             if reply.kept {
                 // The manager kept it. Its row now carries its status to every device.
@@ -228,7 +238,7 @@ extension AppModel {
             return .sent
         } catch let e as APIError where e.code == "effort_change_pending" {
             // The node refused before typing. The operation receipt keeps the refusal under this ID.
-            markRefused(key, msg.id)
+            markRefused(key, msg.id, code: e.code)
             guard let effort = e.fields["effort"] else {
                 noteFailure(key, msg.id, e.shown ?? e.localizedDescription)
                 return .failed
@@ -237,7 +247,7 @@ extension AppModel {
             return .effortWaiting
         } catch let e as APIError where e.code == "input_draft" {
             Haptics.attention()
-            markRefused(key, msg.id)
+            markRefused(key, msg.id, code: e.code)
             noteFailure(key, msg.id, e.shown ?? e.localizedDescription)
             sendRefusal = SendRefusal(key: key, messageID: msg.id, draft: e.fields["draft"] ?? "", clearable: e.fields["clearable"])
             return .failed
@@ -255,7 +265,7 @@ extension AppModel {
             // A dialog holds the computer's terminal (#3752): nothing was typed. Say which one, and open the terminal
             // from here: answering at the computer is no way out for someone away from it.
             Haptics.attention()
-            markRefused(key, msg.id)
+            markRefused(key, msg.id, code: e.code)
             let head = e.fields["dialog"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let reason = head.isEmpty ? (e.shown ?? e.localizedDescription) : String(localized: "The terminal is waiting on “\(head)”.")
             noteFailure(key, msg.id, reason)
@@ -264,7 +274,7 @@ extension AppModel {
             })
             return .failed
         } catch {
-            if (error as? APIError)?.fields["delivered"] == "none" { markRefused(key, msg.id) } // a dialog open, say
+            if (error as? APIError)?.fields["delivered"] == "none" { markRefused(key, msg.id, code: (error as? APIError)?.code) } // a dialog open, say
             noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
             show(error)
             return .failed
@@ -377,11 +387,15 @@ extension AppModel {
     func noteFailure(_ key: SessionKey, _ id: UUID, _ reason: String?) {
         guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
         chat(key).pending[i].failure = reason
+        if reason == nil { chat(key).pending[i].failureCode = nil }
     }
 
     /// The hub answered this message's id with a refusal it keeps: the next try goes with a new id (`retry`).
-    private func markRefused(_ key: SessionKey, _ id: UUID) {
-        if let i = chat(key).pending.firstIndex(where: { $0.id == id }) { chat(key).pending[i].refused = true }
+    private func markRefused(_ key: SessionKey, _ id: UUID, code: String? = nil) {
+        if let i = chat(key).pending.firstIndex(where: { $0.id == id }) {
+            chat(key).pending[i].refused = true
+            chat(key).pending[i].failureCode = code
+        }
     }
 
     /// The user chose Clear and Send: the node clears that draft (only if the box still shows it) and sends.
@@ -392,15 +406,15 @@ extension AppModel {
 
     private static let draftsName = "drafts"
 
-    static func savedDrafts() -> [SessionKey: String] {
-        let list = StateCache.load(draftsName, as: [SavedDraft].self) ?? []
+    static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
+        let list = StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a })
     }
 
     func saveDrafts() {
         draftWriter.run { [weak self] in
             guard let self else { return }
-            StateCache.save(Self.draftsName, self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) })
+            StateCache.save(Self.draftsName, self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }, in: self.stateFolder)
         }
     }
 }
@@ -408,29 +422,29 @@ extension AppModel {
 extension AppModel {
     private static let contextsName = "composer-contexts"
 
-    static func savedContexts() -> [SessionKey: [ContextRef]] {
-        let list = StateCache.load(contextsName, as: [SavedContexts].self) ?? []
+    static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
+        let list = StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a })
     }
 
     func saveContexts() {
         contextWriter.run { [weak self] in
             guard let self else { return }
-            StateCache.save(Self.contextsName, self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) })
+            StateCache.save(Self.contextsName, self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }, in: self.stateFolder)
         }
     }
 
     private static let commentsName = "composer-comments"
 
-    static func savedComments() -> [SessionKey: [MessageComment]] {
-        let list = StateCache.load(commentsName, as: [SavedComments].self) ?? []
+    static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
+        let list = StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
     }
 
     func saveComments() {
         commentWriter.run { [weak self] in
             guard let self else { return }
-            StateCache.save(Self.commentsName, self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) })
+            StateCache.save(Self.commentsName, self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }, in: self.stateFolder)
         }
     }
 

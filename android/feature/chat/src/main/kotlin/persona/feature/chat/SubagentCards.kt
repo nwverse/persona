@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,7 @@ import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.contracts.Session
+import persona.core.contracts.Item
 import persona.core.contracts.Subagent
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JSpinner
@@ -54,6 +56,7 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.lines.SubagentStatus
 import persona.core.domain.lines.Subagents
+import persona.core.domain.lines.TaskIndex
 import persona.core.domain.lines.ToolCall
 
 /**
@@ -79,6 +82,21 @@ internal val LocalSubagentHarness = staticCompositionLocalOf<String?> { null }
 /** What a task card says ran [session]'s subagents: Claude Code for Claude's, else the agent by its name ([Session.agentLabel]). */
 internal fun subagentHarness(session: Session, res: Resources): String =
     if (session.isClaude) res.getString(R.string.chat_subagent_harness_claude) else session.agentLabel
+
+/** Calls with a visible tool result. Null from the host means unknown, so a work line shows no unsupported count. */
+internal val LocalChatAnsweredCalls = compositionLocalOf<Set<String>?> { null }
+
+internal fun answeredCalls(items: List<Item>): Set<String> = items.mapNotNullTo(mutableSetOf()) { item ->
+    if (item.kind == "tool_result") item.toolUseId ?: item.task?.toolUseId else null
+}
+
+@Composable
+internal fun chatAnsweredCalls(items: List<Item>): Set<String> = remember(items) { answeredCalls(items) }
+
+/** The running foreground calls still unanswered, matching the live work line's `agentsWorking` context on iOS. */
+internal fun agentsWorking(agents: Collection<Subagent>, answered: Set<String>, tasks: TaskIndex): Int = agents.count { agent ->
+    agent.running && !agent.background && agent.toolUseId?.let { it !in answered && it !in tasks.started } == true
+}
 
 /** A task card's words (the web's `taskStatusWord` and `subagentMeta`). */
 internal object SubagentCardText {
@@ -173,7 +191,11 @@ internal fun SubagentCard(call: ToolCall, live: Boolean, assistant: Boolean, mod
             JIcon(PersonaIcons.disclosure, null, Modifier.padding(top = Tokens.Space.xs).rotate(if (open) 90f else 0f),
                 size = Tokens.Space.m, tint = palette.ink3)
         }
-        if (open) Details(call, agent, status, Modifier.unfolding(revealing))
+        if (open) {
+            val targetKey = call.use.item.toolUseId?.let { links?.keys?.get(it) }
+            val openFull = links?.open?.let { opener -> targetKey?.let { key -> { opener(key) } } }
+            Details(call, agent, status, openFull, Modifier.unfolding(revealing))
+        }
     }
 }
 
@@ -218,7 +240,7 @@ private fun MetaLine(meta: SubagentCardText.Meta, runningFor: String?) {
 
 /** The opened card: what it was asked, its latest result, its last tool and its output, on a rail of their own. */
 @Composable
-private fun Details(call: ToolCall, agent: Subagent?, status: SubagentStatus, modifier: Modifier = Modifier) {
+private fun Details(call: ToolCall, agent: Subagent?, status: SubagentStatus, onViewFull: (() -> Unit)? = null, modifier: Modifier = Modifier) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     Row(modifier.fillMaxWidth().padding(top = Tokens.Space.s).height(IntrinsicSize.Min).semantics { testTag = "chat.subagent-details" }) {
@@ -230,6 +252,9 @@ private fun Details(call: ToolCall, agent: Subagent?, status: SubagentStatus, mo
                 Text(stringResource(R.string.chat_subagent_last_tool, it), style = type.micro, color = palette.ink3)
             }
             Subagents.outputFile(call)?.let { Text(stringResource(R.string.chat_subagent_output_file, it), style = type.micro, color = palette.ink3) }
+            if (onViewFull != null) {
+                JTextButton(stringResource(R.string.chat_subagent_view_full), onViewFull)
+            }
         }
     }
 }

@@ -47,6 +47,7 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.domain.inbox.InboxItem
 import persona.core.navigation.AppTab
 import persona.core.navigation.Navigator
+import persona.core.inbox.*
 
 /**
  * One item, one row (the Inbox's first step of "展示"): a chat's items are listed as their own rows like mail's, the
@@ -221,7 +222,9 @@ class InboxOneRowTest {
             assertTrue("A read receipt never files an item", inbox.calls.isEmpty())
             assertTrue(inbox.snapshot.value.records.none { it.item.isDone })
         }
-        rule.onNodeWithText(res.getString(R.string.inbox_conversations_read_skipped)).assertExists()
+        rule.onNodeWithText(res.getString(R.string.inbox_conversations_read_chats_only)).assertExists()
+        rule.onNodeWithText(res.getString(R.string.inbox_conversations_read_skipped)).assertDoesNotExist()
+        rule.onNodeWithText(res.getString(R.string.inbox_conversations_read_all)).assertDoesNotExist()
     }
 
     @Test fun theSectionOrderIsTheHubsOwnAndMixedWorkingNeverShowsTwice() {

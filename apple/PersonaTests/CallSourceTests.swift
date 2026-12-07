@@ -9,22 +9,26 @@ import Testing
 struct CallSourceTests {
     private static let apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
-    /// Every Swift file under `apple/` but the local packages, with `//` comments taken out.
-    /// Paths relative to `apple/`, both sides with symlinks resolved: a checkout under a symlinked folder (`/var` →
-    /// `/private/var`, where scripts/ci/apple.sh puts its snapshot) is walked under the resolved name.
+    /// Every Swift file in the iOS app, its feature modules and their shared sources; standalone packages and the
+    /// separate Mac connector app are not this live-call audio-session audit's code (the connector's `setMode` is a
+    /// connection command, not AVAudioSession). Paths relative to `apple/`, both sides with symlinks resolved: a checkout
+    /// under a symlinked folder (`/var` → `/private/var`, where scripts/ci/apple.sh puts its snapshot) is walked under
+    /// the resolved name.
     private static func sources(tests: Bool) throws -> [(path: String, lines: [String])] {
         let root = apple.resolvingSymlinksInPath()
-        let walker = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
         var out: [(String, [String])] = []
-        for case let url as URL in walker where url.pathExtension == "swift" {
-            let full = url.resolvingSymlinksInPath().path
-            guard full.hasPrefix(root.path + "/") else { continue }
-            let path = String(full.dropFirst(root.path.count + 1))
-            if path.hasPrefix("Packages/") || path.contains("/.build/") || path.contains("DerivedData") { continue }
-            if !tests, path.hasPrefix("PersonaTests/") || path.hasPrefix("PersonaUITests/") { continue }
-            let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
-                .map { l in l.range(of: "//").map { String(l[..<$0.lowerBound]) } ?? l }
-            out.append((path, lines))
+        for directory in ["Persona", "Modules", "Shared"] + (tests ? ["PersonaTests", "PersonaUITests"] : []) {
+            let base = root.appending(path: directory)
+            let walker = try #require(FileManager.default.enumerator(at: base, includingPropertiesForKeys: nil), Comment(rawValue: directory))
+            for case let url as URL in walker where url.pathExtension == "swift" {
+                let full = url.resolvingSymlinksInPath().path
+                guard full.hasPrefix(root.path + "/") else { continue }
+                let path = String(full.dropFirst(root.path.count + 1))
+                if path.contains("/.build/") || path.contains("DerivedData") { continue }
+                let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
+                    .map { l in l.range(of: "//").map { String(l[..<$0.lowerBound]) } ?? l }
+                out.append((path, lines))
+            }
         }
         return out
     }
@@ -107,6 +111,7 @@ struct CallSourceTests {
     /// cannot be (a recording, which is refused during one). A new place fails here until it is given one.
     @Test func everyAudioSessionChangeHasAVerdictForALiveCall() throws {
         let audited: [String: (verdict: String, gate: String?)] = [
+            "Shared/AudioSessionBroker.swift": ("the core audio-session broker: every call site below routes through it with its own live-call verdict", nil),
             "Persona/Calls/CallRoute.swift": ("the call's own Speaker", nil),
             "Persona/Calls/CallSystem.swift": ("the call's own: the watchdog's one activation, the Simulator's stand-in", nil),
             "Persona/Calls/PersonaCalls.swift": ("the call's own category, before its Start or as it rings", nil),
@@ -114,8 +119,9 @@ struct CallSourceTests {
             "Persona/Views/Chat/PromptComposer.swift": ("dictation: refused", "callGate"),
             "Shared/Recording/RecordingCapture.swift": ("a recording: refused, a paused one stays paused", "callGate"),
             "Persona/Recording/MeetingReplay.swift": ("meeting replay: refused, audio-session changes skipped", "LiveCallGate.liveNow"),
-            "Persona/Screen/VNCPiP.swift": ("picture in picture: the session left alone", "LiveCallGate.callIsLive"),
+            "Modules/ScreenShare/VNCPiP.swift": ("picture in picture: the session left alone", "LiveCallGate.callIsLive"),
             "Persona/Recording/MeetingSpeaker.swift": ("a meeting recording's answers: a recording a call paused leaves the call's route alone", "LiveCallGate.callIsLive"),
+            "Persona/Recording/ReplySpeechPlayback.swift": ("a reply read aloud: skipped during a live call", "LiveCallGate.liveNow"),
         ]
         let calls = ["setCategory(", "setActive(", "overrideOutputAudioPort(", "setPreferredInput(", "setMode("]
         var found: Set<String> = []
@@ -139,7 +145,7 @@ struct CallSourceTests {
             #expect(gate.lowerBound < (body.range(of: "configureSession(")?.lowerBound ?? body.endIndex), "\(name)")
             #expect(gate.lowerBound < (body.range(of: "askPermission()")?.lowerBound ?? body.endIndex), "\(name)")
         }
-        let pip = try #require(Self.body(try Self.lines("Persona/Screen/VNCPiP.swift"), "if !LiveCallGate.callIsLive {"))
+        let pip = try #require(Self.body(try Self.lines("Modules/ScreenShare/VNCPiP.swift"), "if !LiveCallGate.callIsLive {"))
         #expect(pip.contains("setCategory(") && pip.contains("setActive("), "picture in picture sets the session only with no call")
         // A replay asks on the main actor before its tape opens, then again on the session queue before every session
         // change: a call that went live while its audio file opened or ended keeps its own session (#10693).
@@ -156,13 +162,26 @@ struct CallSourceTests {
         let offQueue = try #require(deactivate.range(of: "LiveCallGate.sessionQueue.sync"))
         let offLive = try #require(deactivate.range(of: "!LiveCallGate.liveNow", range: offQueue.upperBound..<deactivate.endIndex))
         #expect(offLive.lowerBound < (deactivate.range(of: "setActive(false")?.lowerBound ?? deactivate.startIndex))
+        // A reply read aloud asks on the session queue before it takes the session and before it lets it go: a call
+        // that went live first keeps its own session, and the reply is not read (#18266).
+        let speech = try Self.lines("Persona/Recording/ReplySpeechPlayback.swift")
+        let speak = try #require(Self.body(speech, "func activate()"))
+        let speakQueue = try #require(speak.range(of: "LiveCallGate.sessionQueue.async"))
+        let speakLive = try #require(speak.range(of: "!LiveCallGate.liveNow", range: speakQueue.upperBound..<speak.endIndex))
+        for call in ["setCategory(", "setActive(true)"] {
+            #expect(speakLive.lowerBound < (speak.range(of: call)?.lowerBound ?? speak.startIndex), "\(call) runs before reply speech's call gate")
+        }
+        let quiet = try #require(Self.body(speech, "func deactivate()"))
+        let quietQueue = try #require(quiet.range(of: "LiveCallGate.sessionQueue.async"))
+        let quietLive = try #require(quiet.range(of: "!LiveCallGate.liveNow", range: quietQueue.upperBound..<quiet.endIndex))
+        #expect(quietLive.lowerBound < (quiet.range(of: "setActive(false")?.lowerBound ?? quiet.startIndex))
     }
 
     /// Nothing in the app ends a live call to Persona by itself (#9290 follow-up): every way into a voice chat asks the call
     /// manager first (its own conversation shows the call screen, another asks End Call and Start), CarPlay says the call
     /// is on the phone, a meeting recording is refused before its page opens, and the call keeps the microphone.
     @Test func nothingInTheAppEndsALiveCallByItself() throws {
-        let entry = try Self.lines("Persona/Views/Voice/VoiceEntry.swift")
+        let entry = try Self.lines("Persona/Voice/VoiceEntry.swift")
         let start = try #require(Self.body(entry, "private static func prepare("))
         let own = try #require(start.range(of: "case .showCall:"))
         let ask = try #require(start.range(of: "return .said(.endCallFirst(name, key: key))"))
@@ -170,7 +189,7 @@ struct CallSourceTests {
         #expect(own.lowerBound < ask.lowerBound && ask.lowerBound < begin.lowerBound)
         #expect(start.contains("calls.present()"))
         #expect(begin.upperBound < start.endIndex && start.contains("endingCall: endingCall"))
-        let strip = try #require(Self.body(entry, "struct VoiceEndedStrip"))
+        let strip = try #require(Self.body(try Self.lines("Modules/Voice/VoiceComposer.swift"), "struct VoiceEndedStrip"))
         #expect(strip.contains("refusal = .endCallFirst(name, key: call.key, again: true)"))
         let alert = try #require(Self.body(entry, "func voiceUnavailableAlert("))
         #expect(alert.contains("Button(proceed.label, role: .destructive)") && alert.contains("Button(\"Cancel\", role: .cancel) {}"))
@@ -181,12 +200,13 @@ struct CallSourceTests {
         #expect(call.lowerBound < placed.lowerBound && placed.lowerBound < ask.lowerBound)
         #expect(start.contains("ownCall: calls.isOwnerCallConversation(key)"))
 
-        let car = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift")
-        for name in ["static func start()", "static func resume()"] {
+        let car = try Self.lines("Modules/Voice/CarPlay/CarPlayVoiceSession.swift")
+        for name in ["static func start(", "static func resume("] {
             let body = try #require(Self.body(car, name), "\(name)")
+            #expect(body.contains("onPhoneCall: @MainActor () -> String? = Self.onPhoneCall"), "\(name)")
             #expect(body.contains("if let onPhone = onPhoneCall() { return onPhone }"), "\(name)")
         }
-        let talk = try Self.lines("Persona/Intents/TalkToPersonaIntent.swift").joined(separator: "\n")
+        let talk = try Self.lines("Modules/Voice/CarPlay/CarVoiceState.swift").joined(separator: "\n")
         #expect(talk.contains("CarPlayVoiceSession.onPhoneCall()"))
 
         let voiceCalls = try Self.lines("Persona/Voice/VoiceCalls.swift")
@@ -227,15 +247,17 @@ struct CallSourceTests {
     /// The refusal itself is `VoiceCalls`' (`VoiceCallsTests`, `PersonaCallsTests`); here, that every way in says it:
     /// the page's Voice Chat at once, its Continue, CarPlay's start and Continue, and that `PersonaCalls` answers it.
     @Test func voiceChatIsRefusedDuringAnUrgentCall() throws {
-        let entry = try Self.lines("Persona/Views/Voice/VoiceEntry.swift")
+        let entry = try Self.lines("Persona/Voice/VoiceEntry.swift")
         let start = try #require(Self.body(entry, "private static func prepare("))
         #expect(start.contains("let calls = PersonaCalls.shared") && start.contains("switch choose(urgent: calls.urgentInProgress,")
                 && start.contains("case .urgentCall:\n            return .said(PersonaCalls.urgentNote)"))
-        let strip = try #require(Self.body(entry, "struct VoiceEndedStrip"))
+        let strip = try #require(Self.body(try Self.lines("Modules/Voice/VoiceComposer.swift"), "struct VoiceEndedStrip"))
         #expect(strip.contains("refusal = await VoiceCalls.shared.resume(") && strip.contains(".voiceUnavailableAlert($refusal"))
-        let car = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift").joined(separator: "\n")
-        #expect(car.contains("if let refused = await VoiceCalls.shared.start("))
-        #expect(car.contains("if let refused = await VoiceCalls.shared.resume("))
+        let carLines = try Self.lines("Modules/Voice/CarPlay/CarPlayVoiceSession.swift")
+        let carStart = try #require(Self.body(carLines, "static func start("))
+        #expect(carStart.contains("calls: VoiceCalls = .shared") && carStart.contains("if let refused = await calls.start("))
+        let carResume = try #require(Self.body(carLines, "static func resume("))
+        #expect(carResume.contains("calls: VoiceCalls = .shared") && carResume.contains("if let refused = await calls.resume("))
         let calls = try Self.lines("Persona/Calls/PersonaCalls.swift").joined(separator: "\n")
         #expect(calls.contains("voiceCalls.urgentCallOn = { [weak self] in self?.urgentInProgress ?? false }"))
         // Every way in waits for a call to Persona to let its audio go, in `VoiceCalls` itself (CarPlay too).
@@ -287,7 +309,7 @@ struct CallSourceTests {
         let guards = try Self.lines("Persona/Calls/CallGuards.swift").joined(separator: "\n")
         #expect(guards.contains("LiveCallGate.callLiveChanged(live)"))
 
-        let entry = try Self.lines("Persona/Views/Voice/VoiceEntry.swift")
+        let entry = try Self.lines("Persona/Voice/VoiceEntry.swift")
         let proceed = try #require(Self.body(entry, "static func proceed("))
         #expect(proceed.contains("return await begin(key, model: model, endingCall: true)"), "the yes does not wait for its refusal")
         let begin = try #require(Self.body(entry, "private static func prepare("))

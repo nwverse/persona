@@ -8,10 +8,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// `personad ask` and `personad notify` (internal/scriptcli) reach the phone through the node's socket like the hook
-// does (docs/integrations/script-cli.md): an ask is a "ask" request, a notification a "notify" one (node/scriptcli.go serves both).
+// `personad ask`, `personad notify` and the direction write commands (internal/scriptcli) reach the manager through
+// the node's socket like the hook does (docs/integrations/script-cli.md). Ask and notify use the "ask" and "notify"
+// kinds; direction creation, progress and session filing use "direction.create", "direction.progress" and "direction.file".
 
 // Ask results (AskReply.Status).
 const (
@@ -97,16 +100,20 @@ type AskReply struct {
 
 // NotifyRequest is `personad notify`'s notification.
 type NotifyRequest struct {
-	Title  string `json:"title"`
-	Body   string `json:"body,omitempty"`
-	Silent bool   `json:"silent,omitempty"` // no sound
-	Error  bool   `json:"error,omitempty"`  // time-sensitive, marked ⚠️
+	DeploymentOnly    bool                             `json:"deployment_only,omitempty"`
+	DeploymentFailure *assistantwire.DeploymentFailure `json:"deployment_failure,omitempty"`
+	Title             string                           `json:"title"`
+	Body              string                           `json:"body,omitempty"`
+	Silent            bool                             `json:"silent,omitempty"`     // no sound
+	Error             bool                             `json:"error,omitempty"`      // time-sensitive, marked ⚠️, defaults push_level to P0
+	PushLevel         string                           `json:"push_level,omitempty"` // optional push grading urgency: P0, P1, or P2
 }
 
 // NotifyReply is the node's answer to a notification: Sent is the hub having taken it (not the phone showing it).
 type NotifyReply struct {
-	Sent   bool   `json:"sent"`
-	Reason string `json:"reason,omitempty"` // why not, when the hub did not send it (muted)
+	DeploymentWake string `json:"deployment_wake,omitempty"`
+	Sent           bool   `json:"sent"`
+	Reason         string `json:"reason,omitempty"` // why not, when the hub did not send it (muted)
 	// Queued: the manager is away; the node keeps it and hands it over when the manager is back (standby).
 	Queued bool   `json:"queued,omitempty"`
 	Error  string `json:"error,omitempty"` // why the hub could not be asked
@@ -137,6 +144,115 @@ func NotifyNode(ctx context.Context, dial Dialer, nr NotifyRequest, pane string)
 	var rep NotifyReply
 	if err := json.Unmarshal(line, &rep); err != nil {
 		return NotifyReply{}, fmt.Errorf("bad answer from the Persona node: %w", err)
+	}
+	return rep, nil
+}
+
+// The node.sock kinds and statuses of the direction writes. None of these writes is resumable: a caller that did not
+// get a reply must not send it again automatically.
+const (
+	DirectionCreateKind   = "direction.create"
+	DirectionProgressKind = "direction.progress"
+	DirectionFileKind     = assistantwire.MethodDirectionFile
+
+	DirectionOK          = "ok"
+	DirectionInvalid     = "invalid"
+	DirectionFailed      = "failed"
+	DirectionUnavailable = "unavailable"
+)
+
+// DirectionCreateRequest is `personad create-direction`'s input. MachineID and SessionID explicitly place an existing
+// session under the new direction; the caller never infers them from its directory, pane or transcripts.
+type DirectionCreateRequest struct {
+	Name      string `json:"name"`
+	Project   string `json:"project"`
+	MachineID string `json:"machine_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// DirectionProgressRequest is `personad write-progress`'s input. The three text fields always travel, including as
+// empty strings: each write replaces the whole text summary rather than patching only the flags the caller supplied.
+type DirectionProgressRequest struct {
+	ID       string   `json:"id"`
+	Reached  string   `json:"reached"`
+	Doing    string   `json:"doing"`
+	NeedsYou string   `json:"needs_you"`
+	Links    []string `json:"links,omitempty"`
+}
+
+// DirectionReply is the node's answer to either direction write. Leader stays as JSON so this thin client does not
+// import the manager's leader contract; a successful reply always carries an object.
+type DirectionReply struct {
+	Status string          `json:"status"`
+	Leader json.RawMessage `json:"leader,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// CreateDirectionNode makes one direction.create request. It never retries, including after a transport failure.
+func CreateDirectionNode(ctx context.Context, dial Dialer, req DirectionCreateRequest) (DirectionReply, error) {
+	return directionNode(ctx, dial, DirectionCreateKind, req)
+}
+
+// WriteDirectionProgressNode makes one direction.progress request. It never retries, including after a transport
+// failure, because the manager may already have taken the first write.
+func WriteDirectionProgressNode(ctx context.Context, dial Dialer, req DirectionProgressRequest) (DirectionReply, error) {
+	return directionNode(ctx, dial, DirectionProgressKind, req)
+}
+
+// FileDirectionSessionNode makes one direction.file request. It never retries, including after a transport failure.
+func FileDirectionSessionNode(ctx context.Context, dial Dialer, req assistantwire.DirectionFileRequest) (assistantwire.DirectionFileReply, error) {
+	in, _ := json.Marshal(req)
+	line, err := dial(ctx, Request{Kind: DirectionFileKind, Input: in})
+	if err != nil {
+		return assistantwire.DirectionFileReply{}, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil || fields == nil {
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: %w", errors.New("expected JSON object"))
+	}
+	var rep assistantwire.DirectionFileReply
+	if err := json.Unmarshal(line, &rep); err != nil {
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: %w", err)
+	}
+	if rep.Status == "" && rep.Message != "" {
+		// An old node answers an unknown kind with only {"error":"unknown kind"}.
+		rep.Status = assistantwire.DirectionFileUnavailable
+	}
+	switch rep.Status {
+	case assistantwire.DirectionFileOK:
+		if _, ok := fields["changed"]; !ok {
+			return assistantwire.DirectionFileReply{}, errors.New("bad answer from the Persona node: an ok reply has no changed field")
+		}
+	case assistantwire.DirectionFileInvalid, assistantwire.DirectionFileFailed, assistantwire.DirectionFileUnavailable:
+	default:
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: unknown status %q", rep.Status)
+	}
+	return rep, nil
+}
+
+func directionNode(ctx context.Context, dial Dialer, kind string, input any) (DirectionReply, error) {
+	in, _ := json.Marshal(input)
+	line, err := dial(ctx, Request{Kind: kind, Input: in})
+	if err != nil {
+		return DirectionReply{}, err
+	}
+	var rep DirectionReply
+	if err := json.Unmarshal(line, &rep); err != nil {
+		return DirectionReply{}, fmt.Errorf("bad answer from the Persona node: %w", err)
+	}
+	if rep.Status == "" && rep.Error != "" {
+		// An old node answers an unknown kind with only {"error":"unknown kind"}.
+		rep.Status = DirectionUnavailable
+	}
+	switch rep.Status {
+	case DirectionOK:
+		var leader map[string]json.RawMessage
+		if len(rep.Leader) == 0 || json.Unmarshal(rep.Leader, &leader) != nil || leader == nil {
+			return DirectionReply{}, errors.New("bad answer from the Persona node: an ok reply has no leader object")
+		}
+	case DirectionInvalid, DirectionFailed, DirectionUnavailable:
+	default:
+		return DirectionReply{}, fmt.Errorf("bad answer from the Persona node: unknown status %q", rep.Status)
 	}
 	return rep, nil
 }

@@ -2,7 +2,7 @@
 
 An extension can supply the values of secret **references** such as `op://vault/item/field`, so a secret Persona needs comes from the user's password manager when it is used instead of being pasted into Settings. The first provider is the 1Password extension in the public extensions repository. Design and decisions: #3962.
 
-This page describes what is built so far: the extension point, the manager's calls to the provider, the record of each use, and references in an extension's secrets. Launcher and model provider keys and the phone-approved hand-off of a value to one Agent run follow in their own steps of #3962.
+This page describes the extension point, the manager's calls to the provider, the record of each use, references in extension and model-provider settings, the phone-approved hand-off of a value to one Agent run, and filling a sign-in form in the browser with values the assistant never sees.
 
 ## The contribution
 
@@ -22,8 +22,8 @@ Namespace `secrets.`, types in `schema/extension/protocol.schema.json`. Only the
 
 | Method | Parameters → answer | Notes |
 | --- | --- | --- |
-| `secrets.describe` | `{contribution, reference}` → `{title, detail?}` | Words for people (the item and field, its vault), never a value. The manager keeps each on one line, its words joined by single spaces, and cuts a longer one with "…": the title at 200 characters, the detail at 40 (what fits after the item in a card's line on a phone; `secretDetailMost`), whatever the provider sent. Kept by the manager for 10 minutes per reference, so settings pages and cards do not ask each time. |
-| `secrets.resolve` | `{contribution, reference, purpose}` → `{value}` | `purpose` is `{kind, id, machine?, session?}`: `extension` (an extension's secret; `id` its id), `launcher` (a launcher's or model provider's key; `id` its name, `machine` where it goes) or `agent_run` (handed to one Agent run after the user approved it; `id` the variable, `machine` and `session` the Agent's). The value is 1 byte to 16 KB. |
+| `secrets.describe` | `{contribution, reference}` → `{title, detail?, websites?, kind?}` | Words for people (the item and field, its vault), never a value. `websites` (the item's, scheme, host and path only) and `kind` (`concealed`, `otp` or `text`) are what a browser fill checks ("Filling a page in the browser"); a provider without them cannot fill. The manager keeps each on one line, its words joined by single spaces, and cuts a longer one with "…": the title at 200 characters, the detail at 40 (what fits after the item in a card's line on a phone; `secretDetailMost`), whatever the provider sent. Kept by the manager per reference with no end, in memory and sealed in its database (setting `secrets.described`, `[{provider, at, stale?, words_sealed}]`, the reference and its words sealed together and re-sealed by the key rotation; at most 500, the oldest go), so settings pages, cards and a restart of the manager never ask again (a provider such as 1Password's op on a computer would have the user authorize it each time its authorization lapsed). An error is not kept: the next describe asks again. Dropped when the provider is removed, switched off or no longer claims the scheme; an upgrade, a restart or a new configuration keeps them; a secret the provider stores marks them stale (asked again at the next describe, answered from what was kept while it cannot). |
+| `secrets.resolve` | `{contribution, reference, purpose, quiet?}` → `{value}` | `quiet` (optional, #17636): the manager still holds an earlier value it uses if this fails, so the provider must not ask the user (no authorization prompt) and answers `not_signed_in` at once when it cannot answer without them. `purpose` is `{kind, id, machine?, session?}`: `extension` (an extension's secret; `id` its id), `launcher` (a launcher's or model provider's key; `id` its name, `machine` where it goes) or `agent_run` (handed to one Agent run after the user approved it; `id` the variable, `machine` and `session` the Agent's) or `fill` (filled into a page after the user approved it; `id` the site's host, `machine` the Mac's). The value is 1 byte to 16 KB. |
 | `secrets.used` (event) | `{contribution, reference, purpose, at, approved_by}` | Sent after each successful resolution, so the provider can keep the usage record its own page shows. `approved_by`: `settings` (a reference saved in Settings), `rule` (an Always rule) or the approving device's id. Never a value. |
 
 Errors a provider answers with a code: `not_found`, `not_signed_in`, `rate_limited` (with `data.retry_after` in seconds) and `refused` (its words are shown). Anything else is a failure with its words. An older provider that does not know the method (`unknown_method`, `no_contribution`) is a failure that says so.
@@ -44,19 +44,24 @@ Code: `server/internal/extension/secret_refs.go`, `server/internal/extmgr/secret
 - **Saving**: `PUT /api/v1/extensions/{id}/-/secrets/{name}` with `{"reference": "op://…"}` instead of `{"value": …}` (both at once: 400). Never guessed from a value's prefix: a value that starts with `op://` is a value. Refused (400 `invalid_secret`): text that is not a reference, a scheme no enabled extension supplies, and the extension's own scheme (a provider cannot supply its own secrets).
 - **Stored** in the same sealed `plugin_secrets` row a value would be, behind an internal marker no typed value can carry (a NUL), so no table changes and a secret's history stays one row. The audit's `secret_set` says `reference` (the reference only, as always never a value).
 - **Approval**: saving it is the owner's standing approval to hand this extension that secret's value whenever it starts, with no card per use. It ends when the reference is deleted or replaced, or the provider is switched off or removed.
-- **Resolved** each time the manager hands the extension its secrets: just before `initialize` (or into `PERSONA_EXTENSION_SECRETS` for a program without the protocol), for its programs on computers (the names `node.secrets` sends), and for a settings check, which checks the value the reference stands for. The extension gets the value as if it had been typed in; nothing changes for it. A reference that does not resolve fails the whole hand-over: the program does not start with a secret missing or a reference in its place, and its error says why in the provider's words.
+- **Resolved** the first time the manager hands the extension its secrets, and **kept** from then on like a launcher key (below, the same setting `secrets.launcher_kept` with `extension` in place of `launcher`): a later start (a restart of the manager or of the extension, an upgrade, a new setting) is handed the kept value and asks the provider nothing, so it never has the user authorize it again. It goes when the extension is removed, when its secret no longer is that reference (dropped at its next start), and as a launcher key's does (the provider removed or switched off, `not_found`, `refused`). Resolved just before `initialize` (or into `PERSONA_EXTENSION_SECRETS` for a program without the protocol), for its programs on computers (the names `node.secrets` sends), and for a settings check, which checks the value the reference stands for. The extension gets the value as if it had been typed in; nothing changes for it. A reference that does not resolve fails the whole hand-over: the program does not start with a secret missing or a reference in its place, and its error says why in the provider's words.
 - **Its provider off**: the extension is `needs_setup` ("Secret “Key”: no extension that is on supplies op:// references"). Switching a provider on, off, upgrading or removing it applies again every extension that holds one of its references (not a dependency: the provider can still be switched off without a cascade).
 - **Details**: the secret answers `set: true`, no `hint`, and `reference: {provider, provider_name, reference, title}`, where `title` is what `secrets.describe` says the reference names (waited for at most 2 seconds; the reference itself otherwise). The apps show **From 1Password: op://…** with the title under it. A provider's details answer `secret_users: [{kind: "extension", extension, extension_name, secret, secret_title, reference}]`: every installed extension's secret that holds one of its references, so the user sees what each standing approval covers.
+- **Entry-list secrets** (#9504): a saved entry's reserved `_id` is the flat secret name in these same routes and sealed rows. Value and reference writes follow the same rules, and provider “used by” rows add a nonempty `entry_title`: the live entry's display title, or its localized numbered fallback when every text field is empty. Web includes that title in both the label and a wrapping hint so large text does not hide which standing approval it is. Opted-in details add `list` and `entry_title` to the secret view. Removing the entry, or changing its configured network target, deletes the value or reference and its standing approval atomically with configuration; an orphaned dynamic row is never resolved or delivered. These secrets stay in their entry editor rather than appearing again as fixed secrets, and cannot be named by `node.secrets`.
 
 ## Launcher keys
 
-Code: `server/internal/assistant/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
+Code: `server/internal/assistant/models/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
 
-- **Saving**: a Persona-managed model provider's key (`api_key_reference`) and a computer's own key for it (`machine_key_references: {"<machine id>": "<reference>" or ""}`) on `POST` / `PUT /api/v1/launchers` ([launchers.md](../integrations/launchers.md) "API"). A key and a reference for the same key at once: 400. Refused (400) like an extension secret's: text that is not a reference, and a scheme no enabled extension supplies; the reference must also resolve now, so a typo fails the save with the provider's words. A key given later replaces it.
-- **Stored** sealed in the same field a key would be (`key_sealed`), behind the same marker, so no setting changes shape. Saving it is the owner's standing approval to use the value for that provider; it ends when the key is replaced or the provider is deleted, switched off or removed.
+- **Saving**: a Persona-managed model provider's key (`api_key_reference`) and a computer's own key for it (`machine_key_references: {"<machine id>": "<reference>" or ""}`) on `POST` / `PUT /api/v1/launchers` ([launchers.md](../integrations/launchers.md) "API"). A key and a reference for the same key at once: 400. Refused (400) like an extension secret's: text that is not a reference, and a scheme no enabled extension supplies; a reference new to that key must also resolve now, so a typo fails the save with the provider's words (one the key already is answers from what is kept, below). A key given later replaces it.
+- **Stored** sealed in the same field a key would be (`key_sealed`), behind the same marker, so no setting changes shape. Saving it is the owner's standing approval to use the value for that provider; it ends when the key is replaced or the provider is deleted, or the secret provider extension is switched off or removed.
 - **Resolved** in the manager wherever the key goes out, with purpose `{kind: "launcher", id: <provider name>, machine?}`: a computer's `launchers.pull` (for that computer, its own key when it has one) and the manager's own calls (main chat and other API purposes, quota, the connection test). A pull whose key does not resolve is refused with `launcher_key_unresolved` and the provider's words in the user's language, so the start says why. A node from before the catalog (`launchers.managed`) is not sent such a provider: it would be handed the value at every connection, used or not.
-- **Kept** for 10 minutes in the manager's memory (never on disk), per reference, model provider (its launcher name) and computer, so a busy model provider does not ask the secret provider extension at each pull. The extension that gave the value is noted beside it, only to drop it when that extension goes. Dropped when that model provider is saved or deleted, when the secret provider extension is switched off, upgraded or removed, and when any resolution of the reference fails. A use answered from what was kept is not another audit row.
+- **Kept** once resolved, with no end, per reference, model provider (its launcher name) and computer: in the manager's memory and sealed in its database (setting `secrets.launcher_kept`, `[{launcher, machine?, provider, at, stale?, value_sealed}]`; the reference and the value are sealed together with the manager's `secret.key`, AES-GCM like every sealed key, and the key rotation re-seals it: `db.SealedSettings`). Every later use (a pull, the main chat, the quota, model listing, the connection test, a scope check) is answered from it, so a restart of the manager or a deployment, a secret provider that is locked or not signed in, restarting, offline or rate limited asks nobody and shows no prompt on the desktop. The value is never in a log, an error, an event or an audit row; a use answered from what was kept is not another audit row. Launcher keys and extensions' secrets (above, `extension` in place of `launcher`); an Agent's hand-off resolves after each card and is never kept or written (below).
+- **Revoked** (dropped from memory and the database at once) only by what says the value is no longer the owner's to use: the model provider is deleted, or a key of it is changed to another reference, to a plain key or removed (kept per computer: changing only one computer's key drops only that one's); the secret provider extension is removed or switched off, or its manifest no longer claims the reference's scheme; a resolution of the reference answers `not_found` or `refused` (or no enabled extension claims its scheme: `no_provider`). Not by a failure that may pass: `not_signed_in`, `provider_off`, `rate_limited`, a timeout or another `failed` leave it as it is. Not by an edit of anything else of the model provider (its scope and `scope_machines`, model, proxy, display name, the same reference sent back): that save neither drops it nor asks the provider. Not by an upgrade, a rollback, a new configuration or a restart of the secret provider extension that still claims the scheme, nor by a restart of the manager or the computers. When the extension stores a secret (`secrets.store`), its kept values are marked stale: the next use asks it quietly (`quiet: true`: it must not ask the user), takes the new value, and keeps answering with the old one while it cannot be asked.
+- **Refresh** after a secret is rotated in the provider: `POST /api/v1/launchers/{name}/refresh-key` (full credentials only) asks the provider again for each of the provider's keys that is a reference (its own first, then each computer's own), whatever is kept. All answered: `{launcher, refreshed: [{machine?}]}`, the new values kept (for every computer's use of each reference) and the computers told to pull again; never a value in the answer. The first that is not answers `code: "launcher_key_unresolved"` with the provider's words, `secret_code` (the provider's code), `machine` (for a computer's own key) and `kept`: `409` with `kept: false` for `not_found` / `refused` (what was kept of the reference is dropped), `503` with `kept: true` for a failure that may pass (what was kept still answers). A provider with no key that is a reference: 400; no such provider: 404. Saving a new reference is the other way to replace a value: it is checked against the provider then.
 - **Details**: a provider's view answers `key_reference` and `machine_key_references: {"<machine id>": …}` (`{provider, provider_name, reference, title}`, as for an extension secret) and never the key; `has_key` and `key_machines` stay as they were. A provider extension's `secret_users` lists them as `{kind: "launcher", launcher, launcher_name, machine?, reference}` next to the extensions' secrets (`kind: "extension"`).
+
+- **Channels**: a managed channel's key (`PUT /api/v1/execution/channels/{name}`) takes a reference only in `api_key_reference`, read once while the owner saves (`ChannelSecret`, purpose `{kind: "launcher", id: <channel name>}`, nothing kept in `secrets.launcher_kept`); the channel keeps the value sealed and the computers' pulls, and the manager's own calls, never ask the provider; `POST /api/v1/execution/channels/{name}/rotate-key` is the only later read. A reference in `api_key` is refused ([execution-spec.md](../assistant/execution-spec.md) "Channel credentials").
 
 ## The hand-off to one Agent run
 
@@ -66,12 +71,19 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
 
 - **Checked before the card**: the names (as below) and references; the hub's hello must say `secret_handoff_gate` ("Who may
   approve a hand-off"); the computer must be one this manager connects, whose node announced `secret_env`; the launcher must be
-  Claude Code's (a Claude-type provider Persona manages, or plain `claude`; no runtime); each reference's provider must be
-  installed and on. Any of these failing is the tool's error: no card is shown and nothing starts.
+  Claude Code's: a Claude-type provider Persona manages, plain `claude`, or a Claude launcher the computer lists as a wrapper
+  script on its PATH or a function or alias of its login shell (owner decision 2026-12-02, #20563: any launcher script, and
+  shell functions and aliases), the last three only on a node that announced `secret_env_launchers_v1`; never another agent's
+  launcher or a runtime's (`handoffLauncher`); each reference's provider must be installed and on. Any of these failing is
+  the tool's error: no card is shown and nothing starts.
 - **The card**: under the reserved tool name `secret_handoff`, after the start's computer and launcher are settled (a launcher's
   health detour included). It names each item as its provider describes it (`secrets.describe`; a provider that names nothing
   is shown by its name alone, never the reference), the variable, the Agent (the tab's name), the computer, the directory and
-  the start of the prompt, and says to approve on iPhone or the web; it offers **Always for this launcher on this computer**.
+  the start of the prompt, and what starts (`launcher` and `launcher_kind`: `provider`, `claude`, `script` with the script's
+  path from `~`, `function` or `alias` with its name, or `shell` from a node that did not say which); for a script, a
+  function or an alias its summary ends with a sentence saying so ("It starts the shell function ca."), which every app
+  shows. That is information, not a restriction. It says to approve on iPhone or the web and offers **Always for this
+  launcher on this computer**.
   It waits 10 minutes. Only an explicit allow approves: a no with anything beside it (`{"allow":false,"always":true}`) is a no
   and keeps no rule.
 - **After the approval**: the manager resolves each value from the provider the card named (another that claims the scheme now
@@ -93,21 +105,33 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   with a ticket: the hub's and other managers' calls of either are refused (`handoff_refused`). A computer this manager does
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
-  connection ends while its Agents still run.
+  connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
+  the computer is offline; the hub's connection has not reached its resident node yet (the node announced
+  `resident_pending_v1`: nothing to install, the connection moves to it by itself once it runs, on a Mac after the desktop
+  sign-in, #24268); it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
+  fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first
   fetch uses it up; a start that fails drops it.
-- **Into the process, not the pane**: the node starts Claude Code through `personad launch --ticket <ticket> <provider> …` (or
-  `-- claude …` for plain claude), which fetches the values from node.sock with the machine's launch key and the ticket,
-  checks their names again, then execs claude with them in its environment. They are never typed into a terminal, put on a
-  command line or written to disk by Persona; the start's command holds only the ticket, which is useless without the launch
-  key and once used. A value never replaces the provider's own settings (the start fails instead). An engine's resume after a
-  restart starts without them (its resume command has no ticket). Only a new Claude Code start whose command personad can
-  exec takes one: a Persona-managed Claude provider or plain `claude`, not a launcher defined in the shell's rc file, Codex,
-  other agents or a runtime (`secret_env_agent`). For plain `claude` the wrapper runs the `claude` on the PATH, not a shell
-  alias or function of that name: whoever's `claude` is a shell function should add the provider in Persona. Every program the
-  Agent starts inherits its environment, its MCP servers and hooks included.
+- **Into the process, not the pane**: the node starts Claude Code through `personad launch --ticket <ticket> <provider> …`
+  (`-- claude …` for plain claude, `-- <script path> …` for a launcher script, `--shell -- <name> …` for a function or alias
+  of the login shell), which fetches the values from node.sock with the machine's launch key and the ticket, checks their
+  names again, then execs claude, the script, or for a function or alias the login shell the launchers are listed from
+  (`zsh -lic` / `bash -ic`, as `launchers.list` reads them) running `<name> "$@"`, with them in its environment
+  (`secretLaunchArgv`). They are never typed into a terminal, put on a command line or written to disk by Persona; the
+  start's command holds only the ticket, which is useless without the launch key and once used. A value never replaces the
+  provider's own settings (the start fails instead). An engine's resume after a restart starts without them (its resume
+  command has no ticket). Only a new Claude Code start in a terminal takes one: Codex, other agents, a runtime, a launcher
+  the computer does not list and a resume are refused (`secret_env_agent`). For plain `claude` the wrapper runs the
+  `claude` on the PATH, not a shell alias or function of that name. Every program the Agent starts inherits its
+  environment, its MCP servers and hooks included.
+- **What a launcher of the user's own can see** (accepted with the owner decision above): a wrapper script is the user's own
+  code and gets every value in its environment: it can log one, pass it on or run something other than claude. For a
+  function or alias, the login shell's startup files and everything they load (plugins, prompt themes, hooks such as
+  direnv or precmd/preexec) run with the values in their environment and can read them, and shell tracing (`set -x`) would
+  print them. A script or startup file someone else can write is as trusted as the `claude` binary on the PATH already is.
 - **Names and values**: 1 to 8 variables, environment variable names that are not the computer's, Persona's or the Agent's own
   and that do not change how programs load, run or connect (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `PERSONA_*`, `ANTHROPIC_*`,
   `CLAUDE_*`, `GIT_*`, `XDG_*`, proxies, CA bundles, `EDITOR` and the like); values of 16 bytes to 16 KiB, so they can be told
@@ -128,13 +152,130 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   the node zeroes the copies it holds when they are no longer needed, but other copies may stay in its memory until it is
   reused.
 
+## Filling a page in the browser
+
+The assistant signs in to a site in the browser on a user's Mac (`browser_run`, ego lite) with values from the provider, and
+never holds them (#20352). Code: `server/internal/extmgr/browser_secrets.go` (the manager),
+`server/internal/assistant/secret_fill.go` (the card), `server/internal/node/browser_fill.go` (the node).
+
+```js
+await page.fill("@12", {secret: "op://Personal/Example Login/username"});
+await page.fill("@13", {secret: "op://Personal/Example Login/password"});
+await page.click("@14");
+await page.waitForSelector("input[autocomplete=one-time-code]");
+await page.fill("input[autocomplete=one-time-code]", {secret: "op://Personal/Example Login/one-time password", otp: true});
+await page.click("text=Verify");
+```
+
+- **References** are the script's string literals (no escapes, no `${}`) of a scheme an enabled provider claims, at most 8
+  a call; one built at run time is refused when the script fills it. `otp: true` fills the current one-time code, computed
+  on the node when the fill happens (RFC 6238, from the field's `otpauth://totp/` URI or base32 secret; SHA-1, SHA-256 or
+  SHA-512, 6 to 8 digits); a value that already is a code (`?attribute=otp`) is filled as it is. A field the provider
+  calls `otp` is never filled raw.
+- **Checked before the card**, each failing the tool with nothing read: the hub's `secret_handoff_gate`; the Mac is one this
+  manager connects and its node announces `browser_secret_fill_v1` (a resident node); each provider describes its item anew
+  (never from the kept words) with its `websites` and the field's `kind`; the page `p1` shows when the call starts (a
+  `browser.call` probe) is https and on every item's websites: the website's host or a subdomain of it, "www." left off
+  the website, the same port when the website names one, never under a website that is a public suffix (`com`,
+  `co.uk`) or below an IP address (`fillSiteMatches`). An item with no websites is refused with words saying to add the
+  site in the provider. So the sign-in page is opened in an earlier call.
+- **The card** is the hand-off card (`secret_handoff`, approved only on iPhone or the web, "Who may approve a hand-off"):
+  `variables` are the fields (`name` the field, `title` the item as the provider describes it), `agent` the browser,
+  `machine_name` the Mac, `cwd` the site and `prompt` the script's first line with references taken out. Its summary is
+  "The browser on <Mac> fills N secrets into <site>". **Always** keeps one rule per item (`scheme://vault/item`), site and
+  computer (`kind: "fill"` in the hand-off rules, `Launcher` the site); as for Agents it spares the card only in a turn the
+  user sent themselves, and an Agent's hand-off is never spared by it. A card approved spares ego's own **Confirm on phone**
+  card; one a rule spared does not.
+- **Delivered**: each value resolved (purpose `fill`, recorded on its provider), sealed to a one-time key of the Mac's node
+  and staged there (`secret.stage` with `fill`, its own HPKE info), over this manager's own connection; the call carries
+  only the ticket and the references with their kinds (`browser.call`'s `secrets`). Fill tickets and Agent tickets never
+  stand in for each other.
+- **Outside the script's process**: ego runs the script in Node.js, which can run anything on the Mac, so the value never
+  goes into that process. `page.fill(target, {secret})` focuses the target, marks it and asks the node over a socket of
+  the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same site
+  included, never one of another site) and the top document must both be the approved site exactly, and the field an
+  `<input>` whose type fits the kind (`concealed` a password field only; a code text, tel, number or password; `text`
+  text, email or tel). Refusals name what was wrong, never a value.
+- **Restricted while it runs**: the script's `page`, `task` and `taskSpace` keep navigation, waits, clicks, plain typing,
+  selects and snapshots; `evaluate`, `waitForFunction`, `cdp`, `fetch`, `events`, `screenshot`, drag and drop, file
+  choosers, clipboard paste and key chords with a modifier are refused (`browser_secret_mode`), on every page the task gives.
+- **Emptied at the end**: when the script ends (or fails, or times out) an ego process of the node's empties every field a
+  secret went into, in every page of the task space and their same-site frames, then takes the screenshot the call
+  returns. Fill and submit in one call. A clearing that does not finish is done again before the conversation's next call,
+  which runs restricted until it does.
+- **Hidden in what comes back**: the result, the console output, the page's address and title and any snapshot have the
+  values (and the codes computed) replaced with `***`, also as base64 and URL-encoded, for that call and the
+  conversation's browser results for 30 minutes after. They are never in a log, a tool's answer, an audit detail (which
+  holds the reference) or the card. The node zeroes the copies it holds once the call ends; Go may keep others in memory.
+
+**What it does not stop.** A script that sets out to read a value back can: it can `import("node:child_process")` and
+start its own ego process with the page at hand, read the field, the page's copies of it (hidden fields, the site's own
+state, a heap snapshot) or what the site reflects, and send it anywhere; transforms other than base64 and URL encoding
+(reversed, split, character codes) pass the scrubbing, and a screenshot shows text a site echoes elsewhere. The
+restrictions shut the direct and accidental paths, not a sandbox. A site that matches the item's websites and is itself
+compromised gets the value, as with any password manager; a one-time code goes stale on a slow page or a clock a whole
+period off (retry). Codes split over one box per digit are not filled.
+
+## Filling an app
+
+`computer_run` fills a sign-in form in an app on a user's Mac (Cua Driver's `run_steps`) the same way, and the assistant
+never holds the values either (#20352). Code: `server/internal/extmgr/computer_secrets.go` (the manager),
+`server/internal/assistant/secret_fill.go` (the card), `server/internal/node/computer_fill.go` (the node).
+
+```json
+{"machine": "studio", "app": "Example Sign In", "steps": [
+  {"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}},
+  {"set_value": {"role": "textfield", "name": "Password", "secret": "op://Personal/Example Login/password"}},
+  {"type_text": {"role": "textfield", "name": "Code", "secret": "op://Personal/Example Login/one-time password", "otp": true}},
+  {"click": {"role": "button", "name": "Sign In"}}]}
+```
+
+- **References** are the `secret` of `type_text` and `set_value` steps, at most 8 a call, with `otp` as in the browser. A
+  script cannot take them (refused when it holds one as a string literal).
+- **Checked before the card**, each failing the tool with nothing read: the call gives steps and `app` (not `pid` or
+  `window_id`), on a Mac that runs Cua Driver (not LCU); the app is one Cua Driver lists (its bundle id is what the card
+  and the rules name), not a browser (a page is filled with `browser_run`, which checks the page's site) and not a
+  terminal, a password manager or System Settings (the apps always asked about, `askedEveryTime`); the gate and the node
+  as for the browser, the node announcing `computer_secret_fill_v1`; each provider describes its item anew. An app has no
+  website to match: the card names the app and the user decides.
+- **The card** is the hand-off card with `app` and `app_id` (its name and bundle id; `agent` is the app's name for apps
+  from before): "<Mac> fills N secrets into the app <name>". **Always** keeps one rule per item, app (`app://<bundle id>`)
+  and computer, under the same conditions as a site's. An approved card stands for the app approval the call would
+  otherwise ask.
+- **Delivered** as a browser fill's (`secret.stage` with `fill`, purpose `fill` with the id `app://<bundle id>`), right
+  after the Mac is looked at again (an app that must never be operated in front) and the conversation's Cua Driver session
+  is read once, so a session that lapsed while the card waited starts again before the one-use ticket goes out. The call
+  carries the ticket, the app and the references with their kinds (`computer.call`'s `secrets`).
+- **On the node** the steps are held to the approved app before any value is touched: the batch's `app` is its bundle
+  id; no step, check or the batch names another app, window, process, element token or a point on the screen (a later
+  step inherits an earlier step's window); steps are clicks, `type_text`, `set_value` and `press_key` without modifiers
+  (no hotkeys, drags or pointer moves); `wait_for` and `expect` never check `value` or `value_contains`. Steps that fill
+  name a text field's role (`textfield`). Each value goes into its step only in the input Cua Driver reads on stdin, never
+  an argument or a log.
+- **A password only into a password field**: Cua Driver's role filter does not tell a password field from another text
+  field (it matches `AXSecureTextField` to any `AXTextField`), so the node proves the field first. The steps before a
+  password run, then a probe character is typed into the password step's target and the window read back: a field that
+  shows it, or does not say it holds secure text (`value_description`), has the probe deleted and the call stops, the
+  password never sent. Otherwise the probe is deleted, the password goes into that very element (its token from the
+  read, not looked up again) and the field is read once more; a field that shows the password is emptied and the call
+  stops. Nothing after a stop runs, so a sign-in is not submitted. A code or other text goes into a text field as it is.
+- **Hidden in what comes back**: the result, Cua Driver's errors and the conversation's computer results for 30 minutes
+  after have the values (and the codes) replaced with `***`, in JSON's escaped form too.
+
+**What it does not stop.** Cua Driver acts through macOS accessibility, so the app and anything else that reads the
+accessibility tree can read a text field (a user name); a password field does not show its value. The probe character
+shows for a moment in a field that turns out not to be a password field before it is deleted. A password field that does
+not tell accessibility it holds secure text (custom-drawn, some web views) is refused, never filled. A screenshot shows a
+text field as it is. An app that is not what its name and bundle id say gets the value: the user approves the app on the
+card. Cua Driver's own records of a call (its history and recordings, when turned on) may keep the text it typed.
+
 ## Always rules
 
 **Always for this launcher on this computer** on a hand-off card keeps one rule per variable: reference × launcher × computer, for
 the provider the card named (`server/internal/extmgr/secret_handoff_rules.go`, the manager's setting `secret_handoff_rules`, at
-most 200). A rule holds only while that provider's install lasts: its uninstall removes its rules, one older than its install
+most 200). A browser fill's rules sit in the same list, one per item, site and computer ("Filling a page in the browser"). A rule holds only while that provider's install lasts: its uninstall removes its rules, one older than its install
 covers nothing, and a provider whose id changes takes them along. A provider's details answer
-`handoff_rules: [{id, reference, launcher, machine, by, at}]`, newest first, for a read-only provider too;
+`handoff_rules: [{id, reference, launcher, machine, by, at, kind?}]` (`kind: "fill"` for a browser fill's), newest first, for a read-only provider too;
 `DELETE /api/v1/extensions/{id}/-/handoff-rules/{rule}` (full credentials only) removes one (404 for none).
 
 A rule spares the card only when the user asked for the start themselves (the decision on #3962; `handoffUserTurn`): the
@@ -153,9 +294,9 @@ an existing chat, a page's selection used as context or for an AI edit, another 
 decisions. Only a workspace mention the manager resolves is theirs: at the start of the message, every `kind` it names is
 `workspace` and its computer and folder are known, so the manager writes the block anew and the app's words in it never reach
 the model. What Siri, Shortcuts
-or another App Intent ("Ask Persona", which runs on a locked phone too), the iPhone's share sheet or a card's button (the Today
+or another App Intent ("Ask Persona", which runs on a locked phone too), the iPhone's or Android's share sheet or a card's button (the Today
 card's Prep, with a calendar event's title in it) sends is marked `via` and never counts either; a notification's reply, which
-needs the phone unlocked, does. Android does not mark its share sheet yet, so what it shares counts as typed. A line counts only when it holds those words (the node ties an id to a line by its first words), and the
+needs the phone unlocked, does. A line counts only when it holds those words (the node ties an id to a line by its first words), and the
 transcript's window must open with the turn's prompt. An id counts once: for the first line it is read on, never for another
 line that carries it; a send the hub did not vouch for that carries it, or a second vouched send of it with other words, voids
 it. A `client_msg_id` alone proves nothing (channels, the inbox, extensions and Persona's own sends carry one too, and the hub
@@ -213,7 +354,7 @@ holds every answer to it before it reaches the manager:
 
 ## In the apps
 
-- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/Extensions.tsx`): the hand-off card
+- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/integrations/ExtensionConfiguration.tsx`): the hand-off card
   names each variable with its provider and item, the Agent and its computer, the directory and the start of the prompt, with
   Deny, Always allow (when the card offers it, with what it covers) and Allow; only its own buttons approve it, their request
   carrying `X-Persona-Features: secret_handoff`, while Overview's rows and the browser's notifications open the chat
@@ -222,15 +363,125 @@ holds every answer to it before it reaches the manager:
   settings that hold its references) and **Always for Agents** (its rules, each removed after a confirm).
 - **iPhone** (`apple/Persona/Views/Interactions/SecretHandoffForm.swift`, `apple/Persona/Views/Settings/ExtensionsViews.swift`):
   the same card, extension secrets and provider page, an Always rule removed after a confirm.
-- **Model provider keys**, in both apps (`web/src/views/settings/ProviderFields.tsx` `KeyField`,
-  `apple/Persona/Views/Settings/ProviderKeyField.swift`): where the hub has
+- **Model provider keys**, in every app (`web/src/views/settings/ProviderFields.tsx` `KeyField`,
+  `apple/Persona/Views/Settings/ProviderKeyField.swift`, Android `feature/settings/ProviderKeyField.kt`): where the hub has
   `launcher_secret_references`, a provider's key, a preset's key and each computer's own key offer **Use a reference**; a
   stored reference opens with it on and says **From <provider>** with its item, as the provider's page does. A reference
   is never sent to the connection test or the model list, which would hand its value to the address in the request: while
   one is typed, both wait for the save (a stored one is probed by the provider's name, as a stored key is), and a preset's
   key given as a reference skips its key test and is checked when it is saved.
+- **Android** (`feature/chat/SecretHandoffSummary.kt`, `feature/settings/ExtensionsScreen.kt`): the same full hand-off card
+  in a conversation and the Agents request sheet, with no approval action on its notification or ongoing status. Any
+  unreadable variable invalidates the whole approval instead of being hidden while the remaining variables stay
+  approvable. The two settings gates also require an enabled, compatible extension whose `secret_providers`
+  contribution is enabled, checked for the assistant whose page is open; a stopped provider still counts, while
+  unreadable provider metadata fails closed. A saved reference stays readable when that gate later closes. Editors are
+  locked during the fresh save-time capability check so a newer draft cannot be mistaken for the request that was sent. Provider details list **Used by** and **Always for Agents**, with rule removal behind a confirmation.
+  `ShareQueue` marks new and existing-chat sends `via: "share"`, and the Today-card message uses `via: "card"`; both the
+  first conversation creation and its session-message POST carry the mark through the durable outbox and retries. Ordinary
+  typed messages and notification replies carry none. Android currently has no direct voice-assistant, App Action or
+  shortcut caller that submits text without opening the composer; such a caller must use `via: "intent"`, while merely
+  opening the composer leaves the eventual typed message unmarked.
 
-## What comes next (#3962)
 
-Android's part is #3986, which lists the interfaces it needs; until then an Android phone shows the card as the hub sends
-it and cannot approve it.
+## Phone-approved storage
+
+`personad tool secret_store --from-file <private-manifest.json>` creates an item or updates fields through the configured
+resident 1Password node. The manifest and each field file must be private regular files (0600, no symlinks). A manifest
+can instead be supplied on stdin with `--from-file -`, or as a JSON argument containing **paths only**. Values are UTF-8
+text, 1–16384 bytes per field, up to 16 fields. The caller deletes all source files after the command returns; Persona
+never deletes a user's files automatically.
+
+```json
+{"operation":"create","vault":"Dev","title":"New credential","category":"API_CREDENTIAL",
+ "fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/credential"}]}
+```
+
+For an update, use `operation: "edit"`, the vault and item IDs, and the fields; omit category and title. Field types are
+`STRING`, `CONCEALED` (default in the file manifest) or `OTP` (one-time password: accepts a raw base32 secret, wrapped
+into an `otpauth://totp/...` URI, or an `otpauth://` URI, and stores it as a native 1Password one-time password field).
+On `edit`, a field may also set `"delete": true` (without `type` or `file`) to remove an existing field, or omit `file`
+with an explicit `type` (such as `"OTP"`) to convert an existing field's type in place inside the resident node without
+exporting its value. Creation categories are `LOGIN`, `PASSWORD`, `SECURE_NOTE`, `API_CREDENTIAL`, `SERVER` and
+`DATABASE`. On `LOGIN` items, `username` and `password` write to 1Password's built-in `USERNAME`/`PASSWORD` fields
+instead of creating duplicate custom fields. Sectioned/ambiguous fields and items with passkeys or attachments are
+refused; passkey-free `LOGIN` items may be edited. No automatic retry follows an uncertain write result: inspect
+metadata before asking for a new approval.
+
+The manager-only `secrets.store` protocol has three phases (types `SecretStore*` in the protocol schema):
+
+1. `describe`: canonical vault/item IDs and public labels, no values; edits require a stable item ID.
+2. A manager `secret_handoff` card with `store_operation` names create/edit, vault, item, every field, Agent and source
+   machine. It uses the existing explicit phone/web approval gate, without Always rules. No value or source path is in it.
+3. `prepare`: after the approving device is vouched for, the resident provider node generates a one-use P-256 key,
+   bound to the exact target, fields and source machine/session, valid for at most two minutes. The manager also
+   bounds that exact approval to two minutes. Expired records are rejected immediately and removed on subsequent
+   preparation/commit attempts; memory cleanup is lazy. Neither survives restart; both pending maps are bounded.
+4. The CLI reads field files **after approval**, seals a JSON array of `{name,value}` (value is base64 bytes) with HPKE
+   DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM and info `persona secret store v1\0<key_id>`, then sends `commit`.
+   Only the resident node has the private key. Hub, manager and hub extension carry ciphertext only.
+5. Commit consumes both records, checks actor/target/field equality, decrypts in the resident node, and writes a JSON
+   template to `op item create`/`op item edit` on stdin. No value enters argv or a Persona-created disk file. Existing
+   item JSON stays inside that node. Answers contain only `{references:{field:"op://vault-id/item-id/field-id"}}` (plus
+   `deleted:[...]` when an edit removes fields).
+
+Source calls require a process identity the resident node can verify (currently macOS/Linux); otherwise they fail
+closed. An attempted commit invalidates the provider's cached launcher values, including references spelled by names,
+so a changed credential is asked for again (quietly) at its next use.
+
+Raw provider/op error text is withheld on the write path; only safe structured error codes (`locked`, `not_signed_in`,
+`op_missing`, `offline`, `not_found`, `rate_limited`, `refused`) are mapped to fixed actionable messages. Both
+`describe` and `commit` verify desktop authorization first via non-prompting `op whoami` inside the resident node so a
+locked 1Password app or lapsed authorization fails fast without opening an unattended desktop approval prompt or
+waiting out a timeout. Audit rows (`secret_stored`, `secret_store_failed`) contain only target metadata, requesting
+machine/session and approving device, never ciphertext, plaintext, paths or templates.
+Owned byte buffers are cleared when possible; Go and JSON encoders can retain other memory copies until GC.
+
+Desktop authorization remains subject to 1Password's policy: **10 minutes idle, a hard 12-hour limit, and revocation
+when the App locks** (the App also locks itself after its own idle time). That is why a value, a reference's words and
+an extension's secret are kept sealed by the manager once given (above): an everyday use never runs op, so the user
+authorizes it only for something new (a first reference, a rotated secret, a refresh). The resident node refreshes an active foreground-authorized session with `op whoami` after five
+minutes without use, discards its output, stops after a failed refresh, and stops before its locally observed 12-hour
+window. A lock or a session authorized earlier than the node observed can still require authorization. Keepalive never
+changes lock settings or approves a prompt. See [1Password's authorization model](https://developer.1password.com/docs/cli/app-integration-security/).
+
+## The CLI in the sessions Persona starts
+
+1Password authorizes `op` per process chain: the resident node and the provider extension hold the approval, and a
+process they did not start is another chain. An Agent Persona starts (Claude Code, Codex, Antigravity, pi, Cursor,
+etc.) is such a chain, so an `op` call from its shell, from a helper script (`shutil.which("op")`), or via an absolute
+path (`/opt/homebrew/bin/op`) would ask for a new approval; on a Mac without Touch ID nobody can answer it, and it
+waits until it expires (#17679).
+
+Persona enforces defense in depth across every Agent and Assistant session it starts on macOS and Linux, while keeping
+the `personad` node process itself, `pluginHost` extension processes (`onepassword node`), and user-opened terminals
+completely untouched:
+
+1. **Process environment layer (`server/internal/node/op_guard.go`)**: Persona injects
+   `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `OP_CONFIG_DIR=<nodeDir>/op-guard/config` (a Persona-managed empty
+   directory) into every Persona-started Agent and Assistant session environment (start tabs, `agentCommand`,
+   `codex-start`, `tab-start`, `personad launch`, Codex app-server daemon starts, runtime bridges (Antigravity,
+   opencode, Paseo), and headless/runtime assistants).
+   Even if a script calls `/opt/homebrew/bin/op` by absolute path or a shell rc file reorders `PATH`, inherited process
+   environment variables keep 1Password CLI v2 from contacting the desktop app or opening an approval dialog.
+2. **PATH shim layer (`<nodeDir>/op-guard/bin/op`)**: Prepended to `PATH` in Persona-started sessions (and restored
+   after interactive rc files in `codex-start`). Only non-prompting `--version`, `-v`, `version`, and `whoami` are
+   delegated to the real `op` binary; every other call is refused immediately with bilingual guidance naming the
+   non-prompting channels below.
+3. **Claude Code PreToolUse hook (`server/internal/node/op_gate.go`)**: Retained on macOS as an immediate pre-execution
+   check for Claude Code Bash calls, aligned with the same tool names.
+
+### Non-prompting read-only metadata for Agents
+
+Verified Persona Agent sessions (Claude Code, Codex via `CODEX_THREAD_ID`, and pane-hosted Agents) can query
+read-only 1Password metadata through `personad tool` (or MCP) without triggering desktop approval prompts:
+
+- `personad tool onepassword_vaults`
+- `personad tool onepassword_search '{"query":"..."}'`
+- `personad tool onepassword_item '{"vault":"...","item":"..."}'`
+
+Calls route through the current node → Hub → `onepassword` extension (`agent_tools`), return only vaults, item
+summaries, field names/types/sections, and `op://` references (never secret values, notes, or OTP codes), and always
+run quietly (`op whoami` check first; cached metadata or fast `locked` error when desktop authorization is inactive).
+To hand a secret value to an Agent run, use `agent_start` with `secret_env`; to create or update an item, use
+`personad tool secret_store --from-file -`.

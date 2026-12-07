@@ -7,16 +7,18 @@
 // folder keeps browsing, a file types `@path `, a workspace or a session becomes a context chip (Composer.tsx).
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 import { api, enc } from "../../lib/api";
+import { stampedHeaders } from "../../lib/manager-choice";
 import { PickerMenu, type PickerButton } from "./PickerMenu";
-import { useSkillCatalog, type CatalogMemory } from "./useSkillCatalog";
+import { useSkillCatalog, type CatalogMemory, type SkillCatalogState } from "./useSkillCatalog";
 import { SkillDetail, SkillRow } from "./SkillRow";
 import { SkillCatalogStatus } from "./SkillCatalogStatus";
 import type { FsListing } from "../../lib/files";
-import { browseTarget, byPrefix, displayTitle, nameMatches, otherSessions, relPath, sessionDetail, workspaceDetail, workspaceMatches, workspaceTitle } from "../../lib/mentions";
-import { machineWithHub } from "../../lib/mesh";
+import { displayTitle } from "../../lib/mentions";
+import { browseTarget, byPrefix, nameMatches, otherSessions, pageSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
+import type { RepositoryMentionRow } from "../../lib/mentions-repositories";
 import { modeTitle } from "../../lib/session-actions";
-import type { Machine, Session } from "../../lib/types";
-import type { Workspace, WorkspaceList } from "../../lib/workspace-board";
+import type { Session } from "../../lib/types";
+import type { Workspace } from "../../lib/workspace-board";
 import { useStore } from "../../lib/store";
 import { useCloseOnBack } from "../../lib/back-close";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
@@ -25,15 +27,85 @@ import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
 
+export type { SkillCatalogState };
+
+export interface MentionDirectoryRequest {
+  machineId: string;
+  dir: string;
+  cwd?: string;
+  taskFiles: boolean;
+  fileManager?: string;
+}
+
+export type MentionDirectoryLoader = (
+  request: MentionDirectoryRequest,
+  signal: AbortSignal,
+) => Promise<FsListing | null>;
+
+export interface MentionRowsOptions {
+  /** Explicit session candidates; skips reading `useStore` when supplied via `ComposerPanel`. */
+  sessions?: readonly Session[];
+  /** Static directory listings keyed by folder path; skips fetching for provided paths (and skips default `api` when `loadDirectory` is absent). */
+  directoryListings?: Readonly<Record<string, FsListing | null>>;
+  /** Custom directory listing loader replacing `GET /machines/:mid/fs`. */
+  loadDirectory?: MentionDirectoryLoader;
+}
+
+export interface ComposerPanelProps {
+  /** "plus": opened from the + with its own search box; "at": a typed @, filtered by `query`. */
+  from: "plus" | "at";
+  query?: string;
+  source?: MentionSource;
+  machineId?: string;
+  /** The Add files row: files and images where the session has a computer, images only elsewhere; none when the box is off. */
+  attach?: "files" | "images";
+  /** The Plan mode check row, where the session has modes. */
+  plan?: { on: boolean };
+  onPick: (pick: PanelPick) => void;
+  /** Esc, Backspace in an empty search, a click outside: `refocus` puts the caret back in the message box. */
+  onClose: (refocus: boolean) => void;
+  handle?: Ref<ComposerPanelHandle>;
+  memory?: CatalogMemory;
+  assistant?: AssistantMentions;
+  /** Explicit mention rows; skips `useStore`, `/fs` reads, and default skill-catalog reads when supplied. */
+  rows?: MentionRow[];
+  /** Explicit loading state (used with controlled `rows`, or combined with internal loading). */
+  loading?: boolean;
+  /** Explicit session candidates; skips reading `useStore` when supplied. */
+  sessions?: readonly Session[];
+  /** Static directory listings keyed by folder path; skips `/fs` reads when supplied. */
+  directoryListings?: Readonly<Record<string, FsListing | null>>;
+  /** Custom directory listing loader replacing `GET /machines/:mid/fs` when `rows` is omitted. */
+  loadDirectory?: MentionDirectoryLoader;
+  /** Explicit skill catalog and status; skips `useSkillCatalog` when supplied. */
+  skillCatalog?: SkillCatalogState;
+  /** Controlled search value for `from="plus"`. */
+  search?: string;
+  /** Called when the `from="plus"` search value changes. */
+  onSearchChange?: (search: string) => void;
+  /** Whether a narrow-screen Back gesture closes the `from="plus"` panel; defaults to true. */
+  closeOnBack?: boolean;
+}
+
 export interface MentionSource {
   /** The session's folder: relative paths and the first listing start here. */
   cwd?: string;
   /** This chat's draft key ("mid/sid"), left out of the sessions. */
   self?: string;
+  /** Restrict directory browsing to inputs supported by a scoped file source. */
+  allowsFileQuery?: (query: string) => boolean;
+  /** Scheduled prompts have no live session to quote. */
+  sessions?: boolean;
+  /** Stable file references use the same execution context as the task. */
+  referenceFiles?: { machine: string; cwd: string; launcher: string; runtime: string };
+  /** The manager that resolved the task's file selection scope. */
+  fileManager?: string;
   /** Absolute paths the chat's tools read or wrote, newest first (read when the panel opens). */
   files: () => string[];
   /** Offer the hub's workspaces (GET /workspaces): the Persona assistant, which works on any computer. */
   workspaces?: boolean;
+  /** Offer the assistant's bound repositories (GET /assistant/repositories); string names the manager for X-Persona-Manager. */
+  repositories?: string | boolean;
   /** Execution catalog. Ordinary Agents use session-owned facts; environment changes invalidate visible rows. */
   skills?: SkillSource;
 }
@@ -41,12 +113,13 @@ export interface MentionSource {
 export type MentionRow =
   | { kind: "skill"; id: string; skill: MentionSkill }
   | { kind: "file"; id: string; name: string; detail: string; insert: string; dir: boolean }
-  | { kind: "workspace"; id: string; name: string; detail: string; workspace: Workspace }
-  | { kind: "session"; id: string; name: string; detail: string; session: Session };
+  | { kind: "workspace"; id: string; name: string; detail: string; workspace: Workspace; toContext: () => { title: string; url: string; text: string; attrs: Record<string, string> } }
+  | RepositoryMentionRow
+  | { kind: "session"; id: string; name: string; detail: string; session: Session; toContext: () => { title: string; url: string; text: string } };
 
 /** The panel's own rows: the box's file picker and the session's Plan mode. */
 export type PanelAction = "attach" | "plan";
-export type PanelPick = { kind: "action"; action: PanelAction } | { kind: "row"; row: MentionRow };
+export type PanelPick = { kind: "action"; action: PanelAction } | { kind: "row"; row: MentionRow } | { kind: "browse"; insert: string };
 
 export interface ComposerPanelHandle {
   /** A key pressed in the message box while the panel is open from a typed @ (↑ ↓ move, Enter / Tab pick): true when the
@@ -57,56 +130,108 @@ export interface ComposerPanelHandle {
 type Entry = { kind: "action"; action: PanelAction; label: string; icon: IconName; hint?: string; checked?: boolean } | { kind: "row"; row: MentionRow };
 
 const NO_SESSIONS: Record<string, Session[]> = {};
-const NO_MACHINES: Machine[] = [];
+const NO_ROWS: Session[] = [];
+const EMPTY_CATALOG: SkillCatalogState = {};
 const MAX_ROWS = 40;
 /** An empty query shows this many of each resource (cindy's EMPTY_QUERY_CONTEXT_SECTION_LIMIT); typing finds the rest. */
 const EMPTY_PER_GROUP = 3;
 
-/** The rows for what is typed; the folder listings come from the session's computer (`/fs`), read once per folder while
- *  the panel is open. */
-export function useMentionRows(query: string, source: MentionSource | undefined, machineId: string | undefined, skills?: MentionSkill[]): { rows: MentionRow[]; loading: boolean } {
-  const sessions = useStore((s) => (source ? s.sessions : NO_SESSIONS));
-  const machines = useStore((s) => (source ? s.machines : NO_MACHINES));
-  const workspaces = useWorkspaces(Boolean(source?.workspaces));
+export interface AssistantMentions {
+  rows: (query: string) => MentionRow[];
+  browsingRows?: (query: string) => MentionRow[];
+  loading: boolean;
+}
+
+function useMentionRowsCore(
+  query: string,
+  source: MentionSource | undefined,
+  machineId: string | undefined,
+  candidateSessions: readonly Session[],
+  skills?: MentionSkill[],
+  assistant?: AssistantMentions,
+  options?: Pick<MentionRowsOptions, "directoryListings" | "loadDirectory">,
+): { rows: MentionRow[]; loading: boolean } {
+  // Composer remounts this panel when the execution environment changes.
   const cache = useRef(new Map<string, FsListing | null>());
   const [, setTick] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const requestSeq = useRef(0);
+  const [loadingReq, setLoadingReq] = useState<{ key: string; seq: number } | null>(null);
   const files = useMemo(() => source?.files() ?? [], [source]);
+
+  const directoryListings = options?.directoryListings;
+  const loadDirectory = options?.loadDirectory;
+  const loadDirRef = useRef(loadDirectory);
+  useEffect(() => {
+    loadDirRef.current = loadDirectory;
+  }, [loadDirectory]);
 
   const cwd = source?.cwd;
   const target = source ? browseTarget(query, cwd) : null;
-  const dir = !source || !machineId ? null : target ? target.dir : cwd ?? null;
+  const taskFiles = Boolean(source?.referenceFiles);
+  const fileManager = taskFiles ? source?.fileManager : undefined;
+  const dir = !source || !machineId || source.allowsFileQuery?.(query) === false ? null : target ? target.dir : cwd ?? null;
+  const hasStaticListings = directoryListings !== undefined;
+  const hasStaticDir = Boolean(dir && directoryListings && Object.prototype.hasOwnProperty.call(directoryListings, dir));
+  const staticListing = hasStaticDir && dir ? directoryListings![dir] : undefined;
+  const hasLoadDirectory = Boolean(loadDirectory);
+  const cacheKey = dir
+    ? JSON.stringify([hasLoadDirectory ? "custom" : "default", taskFiles ? fileManager ?? "" : "", machineId ?? "", taskFiles ? cwd ?? "" : "", dir])
+    : null;
+  const skipFetch = !dir || !machineId || !cacheKey || hasStaticDir || (hasStaticListings && !hasLoadDirectory) || cache.current.has(cacheKey);
 
   useEffect(() => {
-    if (!dir || !machineId || cache.current.has(dir)) return;
+    if (skipFetch || !dir || !machineId || !cacheKey) {
+      requestSeq.current += 1;
+      setLoadingReq(null);
+      return;
+    }
+    let live = true;
+    const seq = ++requestSeq.current;
     const ac = new AbortController();
     const timer = setTimeout(() => {
-      setLoading(true);
-      api<FsListing>(`/machines/${enc(machineId)}/fs?path=${enc(dir)}&cwd=${enc(cwd ?? "")}`, { signal: ac.signal })
-        .then((l) => { if (!ac.signal.aborted) cache.current.set(dir, l); })
+      if (!live || ac.signal.aborted || requestSeq.current !== seq) return;
+      setLoadingReq({ key: cacheKey, seq });
+      let request: Promise<FsListing | null>;
+      try {
+        request = loadDirRef.current
+          ? Promise.resolve(loadDirRef.current({ machineId, dir, cwd, taskFiles, fileManager }, ac.signal))
+          : api<FsListing>(
+              `/machines/${enc(machineId)}/fs?path=${enc(dir)}&cwd=${enc(cwd ?? "")}${taskFiles ? "&task_input=1" : ""}`,
+              { signal: ac.signal, headers: stampedHeaders(fileManager) },
+            );
+      } catch {
+        request = Promise.resolve(null);
+      }
+      request
+        .then((l) => {
+          if (!live || ac.signal.aborted || requestSeq.current !== seq) return;
+          cache.current.set(cacheKey, l ?? null);
+        })
         .catch(() => {
-          if (!ac.signal.aborted) cache.current.set(dir, null); // not a folder / unreadable: no rows from it
+          if (!live || ac.signal.aborted || requestSeq.current !== seq) return;
+          cache.current.set(cacheKey, null); // not a folder / unreadable: no rows from it
         })
         .finally(() => {
-          if (ac.signal.aborted) return;
-          setLoading(false);
+          if (!live || ac.signal.aborted || requestSeq.current !== seq) return;
+          setLoadingReq((cur) => (cur?.seq === seq ? null : cur));
           setTick((n) => n + 1);
         });
     }, 120);
     return () => {
+      live = false;
       clearTimeout(timer);
       ac.abort();
-      setLoading(false);
+      setLoadingReq((cur) => (cur?.seq === seq ? null : cur));
     };
-  }, [dir, machineId, cwd]);
+  }, [skipFetch, cacheKey, dir, machineId, cwd, taskFiles, fileManager, hasLoadDirectory]);
 
-  const listing = dir ? cache.current.get(dir) : undefined;
+  const listing = hasStaticDir ? staticListing : cacheKey ? cache.current.get(cacheKey) : undefined;
   const rows = useMemo<MentionRow[]>(() => {
     if (!source) return [];
     if (target) {
       const entries = (listing?.entries ?? []).filter((e) => nameMatches(e.name, target.filter));
       const ordered = [...byPrefix(entries.filter((e) => e.dir), (e) => e.name, target.filter), ...byPrefix(entries.filter((e) => !e.dir), (e) => e.name, target.filter)];
-      return ordered.slice(0, MAX_ROWS).map((e) => ({
+      const fileRows: MentionRow[] = ordered.slice(0, MAX_ROWS).map((e) => ({
         kind: "file",
         id: `fs:${target.typed}${e.name}`,
         name: e.dir ? `${e.name}/` : e.name,
@@ -114,6 +239,8 @@ export function useMentionRows(query: string, source: MentionSource | undefined,
         insert: `@${target.typed}${e.name}${e.dir ? "/" : " "}`,
         dir: e.dir,
       }));
+      const repoRows = assistant?.browsingRows ? assistant.browsingRows(query) : [];
+      return [...fileRows, ...repoRows].slice(0, MAX_ROWS);
     }
     const q = query.toLowerCase();
     const out: MentionRow[] = [];
@@ -129,38 +256,41 @@ export function useMentionRows(query: string, source: MentionSource | undefined,
     for (const e of [...byPrefix(top.filter((x) => x.dir), (x) => x.name, q), ...byPrefix(top.filter((x) => !x.dir), (x) => x.name, q)].slice(0, 12)) {
       out.push({ kind: "file", id: `top:${e.name}`, name: e.dir ? `${e.name}/` : e.name, detail: e.dir ? t("chat-composerpanel.folder") : t("chat-composerpanel.session_dir"), insert: `@${e.name}${e.dir ? "/" : " "}`, dir: e.dir });
     }
-    if (source.workspaces) {
-      const name = (id: string) => machineWithHub(id, machines);
-      for (const w of workspaceMatches(workspaces ?? [], q, name)) {
-        out.push({ kind: "workspace", id: `workspace:${w.id}`, name: workspaceTitle(w), detail: workspaceDetail(w, name), workspace: w });
-      }
+    if (assistant) {
+      out.push(...assistant.rows(query));
     }
-    for (const s of otherSessions(Object.values(sessions).flat(), source.self, q)) {
-      out.push({ kind: "session", id: `session:${s.machine_id}/${s.session_id}`, name: displayTitle(s), detail: sessionDetail(s), session: s });
+    for (const s of source.sessions === false ? [] : otherSessions([...candidateSessions], source.self, q)) {
+      out.push({ kind: "session", id: `session:${s.machine_id}/${s.session_id}`, name: displayTitle(s), detail: sessionDetail(s), session: s, toContext: () => sessionQuote(s) });
     }
     // A large skill inventory must not crowd the existing resource groups out of the empty panel.
     const matches: MentionRow[] = matchingSkills(skills ?? [], q).map(skill => ({ kind: "skill", id: `skill:${skill.id}`, skill }));
     return [...matches, ...(q.trim() ? out : firstOfEach(out)).slice(0, MAX_ROWS)];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, source, listing, sessions, cwd, files, workspaces, machines, skills]);
+  }, [query, source, listing, candidateSessions, cwd, files, assistant, skills]);
 
-  return { rows, loading: Boolean((loading && !listing) || (source?.workspaces && workspaces === null)) };
+  const loading = Boolean(cacheKey && loadingReq?.key === cacheKey && !listing);
+  return { rows, loading: Boolean(loading || assistant?.loading) };
 }
 
-/** The hub's workspaces, read once each time the panel opens (null while reading; empty when the hub can't say). */
-function useWorkspaces(on: boolean): Workspace[] | null {
-  const [list, setList] = useState<Workspace[] | null>(null);
-  useEffect(() => {
-    if (!on) return;
-    const ac = new AbortController();
-    api<WorkspaceList>("/workspaces", { signal: ac.signal })
-      .then((l) => setList(l.workspaces ?? []))
-      .catch(() => {
-        if (!ac.signal.aborted) setList((cur) => cur ?? []); // an old hub (404) or the manager away (503): no workspace rows
-      });
-    return () => ac.abort();
-  }, [on]);
-  return list;
+/** The rows for what is typed; the folder listings come from the session's computer (`/fs`), read once per folder while
+ *  the panel is open. */
+export function useMentionRows(
+  query: string,
+  source: MentionSource | undefined,
+  machineId: string | undefined,
+  skills?: MentionSkill[],
+  assistant?: AssistantMentions,
+  options?: MentionRowsOptions,
+): { rows: MentionRow[]; loading: boolean } {
+  const wantStore = options?.sessions === undefined && Boolean(source && source.sessions !== false);
+  const sessions = useStore((s) => (wantStore ? s.sessions : NO_SESSIONS));
+  // A paging hub keeps unopened Agents in the list's rows.
+  const listed = useStore((s) => (wantStore ? s.sessionSummaries : NO_ROWS));
+  const candidateSessions = useMemo(
+    () => (options?.sessions !== undefined ? options.sessions : wantStore ? pageSessions(sessions, listed) : NO_ROWS),
+    [options?.sessions, wantStore, sessions, listed],
+  );
+  return useMentionRowsCore(query, source, machineId, candidateSessions, skills, assistant, options);
 }
 
 /** With an empty query, a few of each resource: the files used here, the folder's first entries, workspaces, sessions. */
@@ -174,41 +304,136 @@ function firstOfEach(rows: MentionRow[]): MentionRow[] {
   });
 }
 
-export function ComposerPanel({
+export function ComposerPanel(props: ComposerPanelProps) {
+  if (props.rows === undefined && props.skillCatalog === undefined && Boolean(props.source?.skills)) {
+    return <DefaultSkillCatalogBridge {...props} />;
+  }
+  return (
+    <ComposerPanelWithCatalog
+      {...props}
+      resolvedCatalog={props.skillCatalog ?? EMPTY_CATALOG}
+      hasSkillStatus={props.skillCatalog !== undefined}
+    />
+  );
+}
+
+function DefaultSkillCatalogBridge(props: ComposerPanelProps) {
+  const catalog = useSkillCatalog(props.source?.skills, props.machineId, props.source?.cwd, props.memory);
+  return <ComposerPanelWithCatalog {...props} resolvedCatalog={catalog} hasSkillStatus />;
+}
+
+interface ComposerPanelWithCatalogProps extends ComposerPanelProps {
+  resolvedCatalog: SkillCatalogState;
+  hasSkillStatus: boolean;
+}
+
+function ComposerPanelWithCatalog(props: ComposerPanelWithCatalogProps) {
+  const [innerSearch, setInnerSearch] = useState("");
+  const currentSearch = props.search ?? innerSearch;
+  const updateSearch = (next: string) => {
+    if (props.search === undefined) setInnerSearch(next);
+    props.onSearchChange?.(next);
+  };
+  const q = props.from === "plus" ? currentSearch : (props.query ?? "");
+  const skillStatus = props.hasSkillStatus ? props.resolvedCatalog.status : undefined;
+
+  if (props.rows !== undefined) {
+    return (
+      <ComposerPanelView
+        {...props}
+        q={q}
+        currentSearch={currentSearch}
+        updateSearch={updateSearch}
+        resolvedRows={props.rows}
+        resolvedLoading={Boolean(props.loading)}
+        skillStatus={skillStatus}
+      />
+    );
+  }
+  if (props.sessions !== undefined || !props.source || props.source.sessions === false) {
+    return (
+      <ControlledMentionRowsBridge
+        {...props}
+        q={q}
+        currentSearch={currentSearch}
+        updateSearch={updateSearch}
+        candidateSessions={props.sessions ?? NO_ROWS}
+        skillStatus={skillStatus}
+      />
+    );
+  }
+  return (
+    <StoreMentionRowsBridge
+      {...props}
+      q={q}
+      currentSearch={currentSearch}
+      updateSearch={updateSearch}
+      skillStatus={skillStatus}
+    />
+  );
+}
+
+interface MentionRowsBridgeProps extends ComposerPanelWithCatalogProps {
+  q: string;
+  currentSearch: string;
+  updateSearch: (next: string) => void;
+  skillStatus: SkillCatalogState["status"];
+}
+
+function StoreMentionRowsBridge(props: MentionRowsBridgeProps) {
+  const sessions = useStore((s) => s.sessions);
+  const listed = useStore((s) => s.sessionSummaries);
+  const candidateSessions = useMemo(() => pageSessions(sessions, listed), [sessions, listed]);
+  return <ControlledMentionRowsBridge {...props} candidateSessions={candidateSessions} />;
+}
+
+function ControlledMentionRowsBridge({
+  candidateSessions,
+  ...props
+}: MentionRowsBridgeProps & { candidateSessions: readonly Session[] }) {
+  const { rows, loading } = useMentionRowsCore(
+    props.q,
+    props.source,
+    props.machineId,
+    candidateSessions,
+    props.resolvedCatalog.catalog?.skills,
+    props.assistant,
+    { directoryListings: props.directoryListings, loadDirectory: props.loadDirectory },
+  );
+  return (
+    <ComposerPanelView
+      {...props}
+      resolvedRows={rows}
+      resolvedLoading={Boolean(loading || props.loading)}
+    />
+  );
+}
+
+interface ComposerPanelViewProps extends MentionRowsBridgeProps {
+  resolvedRows: MentionRow[];
+  resolvedLoading: boolean;
+}
+
+function ComposerPanelView({
   from,
-  query = "",
   source,
-  machineId,
   attach,
   plan,
   onPick,
   onClose,
   handle,
-  memory,
-}: {
-  /** "plus": opened from the + with its own search box; "at": a typed @, filtered by `query`. */
-  from: "plus" | "at";
-  query?: string;
-  source?: MentionSource;
-  machineId?: string;
-  /** The Add files row: files and images where the session has a computer, images only elsewhere; none when the box is off. */
-  attach?: "files" | "images";
-  /** The Plan mode check row, where the session has modes. */
-  plan?: { on: boolean };
-  onPick: (pick: PanelPick) => void;
-  /** Esc, Backspace in an empty search, a click outside: `refocus` puts the caret back in the message box. */
-  onClose: (refocus: boolean) => void;
-  handle?: Ref<ComposerPanelHandle>;
-  memory?: CatalogMemory;
-}) {
-  const [search, setSearch] = useState("");
-  const q = from === "plus" ? search : query;
-  const searchLabel = t(source?.skills ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
+  closeOnBack = true,
+  hasSkillStatus,
+  q,
+  currentSearch,
+  updateSearch,
+  resolvedRows: rows,
+  resolvedLoading: loading,
+  skillStatus,
+}: ComposerPanelViewProps) {
+  const searchLabel = t(source?.skills || hasSkillStatus ? "chat-composerpanel.search_skills" : "chat-composerpanel.search");
   const browsing = Boolean(source && browseTarget(q, source.cwd));
   const empty = !q.trim();
-  const catalog = useSkillCatalog(source?.skills, machineId, source?.cwd, memory);
-  const skillStatus = source?.skills ? catalog.status : undefined;
-  const { rows, loading } = useMentionRows(q, source, machineId, catalog.catalog?.skills);
 
   const entries = useMemo<Entry[]>(() => {
     const actions: Extract<Entry, { kind: "action" }>[] = [];
@@ -236,10 +461,14 @@ export function ComposerPanel({
   const selected = entries[current];
   const skill = selected?.kind === "row" && selected.row.kind === "skill" ? selected.row.skill : undefined;
 
+  const browse = (insert: string) => {
+    if (from === "plus") updateSearch(insert.slice(1));
+    else onPick({ kind: "browse", insert });
+  };
   const choose = (e: Entry) => {
     if (e.kind === "action") return onPick({ kind: "action", action: e.action });
-    // from the +, a folder opens in the search box; from a typed @ the box's token keeps browsing
-    if (from === "plus" && e.row.kind === "file" && e.row.dir) return setSearch(e.row.insert.slice(1));
+    // Scheduled file inputs accept regular files within the execution folder.
+    if (source?.referenceFiles && e.row.kind === "file" && e.row.dir) return browse(e.row.insert);
     onPick({ kind: "row", row: e.row });
   };
   const key = (k: string): boolean => {
@@ -250,6 +479,11 @@ export function ComposerPanel({
     }
     if (k === "Enter" || k === "Tab") {
       choose(entries[current]);
+      return true;
+    }
+    const folder = selected?.kind === "row" && selected.row.kind === "file" && selected.row.dir ? selected.row : null;
+    if (k === "ArrowRight" && folder) {
+      browse(folder.insert);
       return true;
     }
     return false;
@@ -270,7 +504,8 @@ export function ComposerPanel({
     return () => document.removeEventListener("pointerdown", down);
   }, [from, onClose]);
   // on a narrow screen Back closes it too, staying in the chat
-  useCloseOnBack(from === "plus", () => onClose(false), useMedia(NARROW));
+  const narrow = useMedia(NARROW);
+  useCloseOnBack(from === "plus" && closeOnBack, () => onClose(false), narrow);
 
   // the search box takes the keys at once; not on a touch screen alone, where the focus would raise the keyboard over the rows
   const searchBox = useRef<HTMLInputElement>(null);
@@ -282,7 +517,8 @@ export function ComposerPanel({
   const group = (e: Entry) => {
     if (e.kind === "action") return t("chat-composerpanel.add");
     return t(({ skill: "chat-composerpanel.skills", file: "chat-composerpanel.files",
-      session: "chat-composerpanel.sessions", workspace: "chat-composerpanel.workspaces" } as const)[e.row.kind]);
+      session: "chat-composerpanel.sessions", workspace: "chat-composerpanel.workspaces",
+      repository: "chat-composerpanel.repositories" } as const)[e.row.kind]);
   };
   const row = (e: Entry, common: PickerButton) => {
     if (e.kind === "action") {
@@ -296,11 +532,18 @@ export function ComposerPanel({
     }
     const r = e.row;
     if (r.kind === "skill") return <SkillRow skill={r.skill} common={common} />;
+    const folder = r.kind === "file" && r.dir;
     return (
-      <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11">
-        <Icon name={r.kind === "session" ? "chat" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
-        <span className="min-w-0 truncate">{r.name}</span>
+      <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
+        aria-keyshortcuts={folder ? "ArrowRight" : undefined}
+        onClick={(event) => {
+          if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
+          else common.onClick?.(event);
+        }}>
+        <Icon name={r.kind === "session" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+        <span className="min-w-0 flex-1 truncate">{r.name}</span>
         {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-[12px] text-ink-3">{r.detail}</span>}
+        {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
       </button>
     );
   };
@@ -309,6 +552,7 @@ export function ComposerPanel({
     <PickerMenu root={root} mode={from} label={t("chat-composerpanel.label")}
       items={entries} current={current} itemKey={itemKey} group={group} onHover={setActive} onPick={choose}
       renderRow={row} title={skill?.name} detail={skill && <SkillDetail skill={skill} />}
+      hasDetails={rows.some(row => row.kind === "skill")}
       onBlur={(e) => {
         if (from === "plus" && !root.current?.contains(e.relatedTarget as Node | null)) onClose(false);
       }}
@@ -318,11 +562,11 @@ export function ComposerPanel({
           <input
             ref={searchBox}
             type="text"
-            value={search}
+            value={currentSearch}
             data-composer-panel-search
             aria-label={searchLabel}
             placeholder={searchLabel}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => updateSearch(e.target.value)}
             {...ime.handlers}
             onBlur={ime.onBlur}
             onKeyDown={(e) => {
@@ -331,7 +575,7 @@ export function ComposerPanel({
                 if (e.key === "Escape") e.stopPropagation();
                 return;
               }
-              if (e.key === "Escape" || (e.key === "Backspace" && !search)) {
+              if (e.key === "Escape" || (e.key === "Backspace" && !currentSearch)) {
                 // closing the panel only: kept from ChatView's interrupt on the window
                 e.preventDefault();
                 e.stopPropagation();

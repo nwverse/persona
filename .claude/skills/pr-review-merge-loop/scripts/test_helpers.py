@@ -18,7 +18,157 @@ import pr_watch_repair
 
 
 class HelperTests(unittest.TestCase):
-    def test_reviewer_forwards_prompt_json_and_read_boundary(self):
+    def test_interactive_stalled_prompt_keeps_accepted_work_on_same_pane(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        calls = []
+        def fake_command(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return {"agents": [{"pane_id": "w3:p1", "agent_status": "working"}]}
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=True)}):
+            module["submit_prompt"]("w3:p1", "large prompt", "transcript", "marker", "schema", "unit")
+        self.assertEqual(sum(args[:2] == ("agent", "prompt") for args in calls), 1)
+
+    def test_interactive_stalled_prompt_rejects_unstarted_work(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        def fake_command(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return {"agents": [{"pane_id": "w3:p1", "agent_status": "idle"}]}
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200, "startup_grace_seconds": 1},
+                         "command": fake_command, "scope_running": unittest.mock.Mock(return_value=True),
+                         "transcript_result": unittest.mock.Mock(side_effect=RuntimeError("no final result"))}), \
+                patch.object(module["time"], "monotonic", side_effect=[0, 0, 0, 1]), \
+                patch.object(module["time"], "sleep", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "did not start"):
+                module["submit_prompt"]("w3:p1", "large prompt", "transcript", "marker", "schema", "unit")
+
+    def test_interactive_stalled_idle_prompt_allows_delayed_working_state(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        responses = iter([
+            {"agents": [{"pane_id": "w3:p1", "agent_status": "idle"}]},
+            {"agents": [{"pane_id": "w3:p1", "agent_status": "working"}]},
+        ])
+        calls = []
+        def fake_command(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return next(responses)
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=True),
+                         "transcript_result": unittest.mock.Mock(side_effect=RuntimeError("no final result"))}), \
+                patch.object(module["time"], "monotonic", side_effect=[0, 0, 0, 1]), \
+                patch.object(module["time"], "sleep", return_value=None):
+            self.assertTrue(module["submit_prompt"](
+                "w3:p1", "large prompt", "transcript", "marker", "schema", "unit"))
+        self.assertEqual(sum(args[:2] == ("agent", "prompt") for args in calls), 1)
+
+    def test_interactive_stalled_startup_rejects_scope_exit(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        def fake_command(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            return {"agents": [{"pane_id": "w3:p1", "agent_status": "idle"}]}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=False)}):
+            with self.assertRaisesRegex(RuntimeError, "scope exited during prompt startup"):
+                module["submit_prompt"]("w3:p1", "large prompt", "transcript", "marker", "schema", "unit")
+
+    def test_interactive_stalled_prompt_accepts_completed_work(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        def fake_command(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return {"agents": [{"pane_id": "w3:p1", "agent_status": "done"}]}
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=True),
+                         "transcript_result": unittest.mock.Mock(return_value={"findings": []})}):
+            module["submit_prompt"]("w3:p1", "large prompt", "transcript", "marker", "schema", "unit")
+
+    def test_interactive_stalled_idle_result_is_validated_before_accepting(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        results = []
+        def fake_result(path, marker, schema):
+            results.append((path, marker, schema))
+            return {"findings": []}
+        def fake_command(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return {"agents": [{"pane_id": "w3:p1", "agent_status": "idle"}]}
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=True),
+                         "transcript_result": fake_result}):
+            self.assertTrue(module["submit_prompt"](
+                "w3:p1", "large prompt", "transcript", "marker", "schema", "unit"))
+        self.assertEqual(results, [("transcript", "marker", "schema")])
+
+    def test_interactive_stalled_blocked_prompt_waits_on_same_pane(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        def fake_command(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise RuntimeError("agent prompt produced no observed state change within 5000 ms")
+            if args[:2] == ("agent", "list"):
+                return {"agents": [{"pane_id": "w3:p1", "agent_status": "blocked"}]}
+            return {}
+        with patch.dict(module["submit_prompt"].__globals__,
+                        {"_config": {"lifetime_seconds": 7200}, "command": fake_command,
+                         "scope_running": unittest.mock.Mock(return_value=True)}):
+            self.assertTrue(module["submit_prompt"](
+                "w3:p1", "large prompt", "transcript", "marker", "schema", "unit"))
+        with patch.dict(module["wait_transcript"].__globals__,
+                        {"command": fake_command, "scope_running": unittest.mock.Mock(return_value=True)}), \
+                patch.object(module["time"], "sleep", return_value=None), \
+                patch.object(module["time"], "monotonic", side_effect=[0, 0, 2]):
+            with self.assertRaises(TimeoutError):
+                module["wait_transcript"](Path("/no/result"), "marker", "schema", "w3:p1", "unit", 1,
+                                          accepted_stall=True)
+
+    def test_interactive_stall_blocked_only_tolerates_initial_observation(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        responses = iter([
+            {"agents": [{"pane_id": "w3:p1", "agent_status": "blocked"}]},
+            {"agents": [{"pane_id": "w3:p1", "agent_status": "working"}]},
+            {"agents": [{"pane_id": "w3:p1", "agent_status": "blocked"}]},
+        ])
+        with patch.dict(module["wait_transcript"].__globals__, {
+                "command": unittest.mock.Mock(side_effect=lambda *args, **kwargs: next(responses)),
+                "scope_running": unittest.mock.Mock(return_value=True)}), \
+                patch.object(module["time"], "sleep", return_value=None), \
+                patch.object(module["time"], "monotonic", side_effect=[0, 0, 1, 1.1]):
+            with self.assertRaisesRegex(RuntimeError, "unexpected interaction"):
+                module["wait_transcript"](Path("/no/result"), "marker", "schema", "w3:p1", "unit", 2,
+                                          accepted_stall=True)
+
+    def test_interactive_working_stall_does_not_suppress_later_block(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        with patch.dict(module["wait_transcript"].__globals__, {
+                "command": unittest.mock.Mock(return_value={
+                    "agents": [{"pane_id": "w3:p1", "agent_status": "blocked"}]}),
+                "scope_running": unittest.mock.Mock(return_value=True)}):
+            with self.assertRaisesRegex(RuntimeError, "unexpected interaction"):
+                module["wait_transcript"](Path("/no/result"), "marker", "schema", "w3:p1", "unit", 2,
+                                          accepted_stall=False)
+
+    def test_interactive_reviewer_forwards_prompt_json_and_read_boundary(self):
         module = runpy.run_path(str(HERE / "herdr_review.py"))
         flags = module["forwarded_flags"](
             ["-p", "--output-format", "json", "--json-schema", '{"type":"object"}',
@@ -188,6 +338,66 @@ class HelperTests(unittest.TestCase):
                     module["wait_transcript"](path, marker, schema, "w3:p1",
                                              "pr-review-r09-123-01234567.scope", 0.1)
             self.assertTrue(calls)
+
+    def test_interactive_transcript_rejects_final_malformed_results_without_polling(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        marker = "PR_REVIEW_RESULT_0123456789abcdef01234567"
+        session_id = "12345678-1234-1234-1234-123456789abc"
+        schema = '{"type":"object","properties":{"findings":{"type":"array"}},"required":["findings"]}'
+        cases = [
+            ("Explanation before the marker\n" + marker + '\n{"findings":[]}\n' + marker,
+             "only its marked JSON"),
+            (marker + '\n{"findings":[]}\n' + marker + "\n" + marker, "markers are not unique"),
+            (marker + '\n{"other":[]}\n' + marker, "does not match"),
+            (marker + '\nnot JSON\n' + marker, "invalid marked JSON"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="review-transcript-final-test-") as root:
+            path = Path(root) / (session_id + ".jsonl")
+            for text, error in cases:
+                with self.subTest(error):
+                    record = {"type": "assistant", "sessionId": session_id,
+                              "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
+                    path.write_text(json.dumps(record) + "\n")
+                    command = unittest.mock.Mock()
+                    with patch.dict(module["wait_transcript"].__globals__, {
+                            "command": command, "scope_running": unittest.mock.Mock(return_value=True)}), \
+                            patch.object(module["time"], "sleep") as sleep:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            module["wait_transcript"](path, marker, schema, "w3:p1",
+                                                     "pr-review-r00-123-01234567.scope", 7200)
+                    command.assert_not_called()
+                    sleep.assert_not_called()
+
+            duplicate = {"type": "assistant", "sessionId": session_id,
+                         "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text":
+                             marker + '\n{"findings":[]}\n' + marker}]}}
+            path.write_text(json.dumps(duplicate) + "\n" + json.dumps(duplicate) + "\n")
+            with patch.dict(module["wait_transcript"].__globals__, {"command": unittest.mock.Mock()}), \
+                    patch.object(module["time"], "sleep") as sleep:
+                with self.assertRaisesRegex(RuntimeError, "result is not unique"):
+                    module["wait_transcript"](path, marker, schema, "w3:p1",
+                                             "pr-review-r00-123-01234567.scope", 7200)
+            sleep.assert_not_called()
+
+    def test_interactive_transcript_waits_for_unfinished_tool_use_message(self):
+        module = runpy.run_path(str(HERE / "herdr_review.py"))
+        marker = "PR_REVIEW_RESULT_0123456789abcdef01234567"
+        session_id = "12345678-1234-1234-1234-123456789abc"
+        schema = '{"type":"object","properties":{"findings":{"type":"array"}},"required":["findings"]}'
+        with tempfile.TemporaryDirectory(prefix="review-transcript-progress-test-") as root:
+            path = Path(root) / (session_id + ".jsonl")
+            partial = {"type": "assistant", "sessionId": session_id,
+                       "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": marker}]}}
+            path.write_text(json.dumps(partial) + "\n")
+            command = unittest.mock.Mock(return_value={"agents": [{"pane_id": "w3:p1", "agent_status": "working"}]})
+            with patch.dict(module["wait_transcript"].__globals__, {
+                    "command": command, "scope_running": unittest.mock.Mock(return_value=True)}), \
+                    patch.object(module["time"], "sleep", return_value=None), \
+                    patch.object(module["time"], "monotonic", side_effect=[0, 0, 1, 1.1]):
+                with self.assertRaisesRegex(TimeoutError, "complete marked result"):
+                    module["wait_transcript"](path, marker, schema, "w3:p1",
+                                             "pr-review-r00-123-01234567.scope", 1)
+            command.assert_called()
 
     def test_interactive_slot_waits_for_release_and_refills(self):
         module = runpy.run_path(str(HERE / "herdr_review.py"))

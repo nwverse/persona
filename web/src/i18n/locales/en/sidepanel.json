@@ -1,10 +1,12 @@
 {
   "conversation_tasks": "Conversation tasks",
+  "inbox_chat": "Conversation",
   "conversation_tasks_empty": "No tasks from this conversation yet.",
   "resize_label": "Drag to resize the panel",
   "resize_title": "Drag to resize",
   "files": "Files",
   "link": "Link",
+  "back": "Back",
   "close": "Close panel",
   "preview": "Preview",
   "review": "Review",
@@ -13,5 +15,12 @@
   "background": "Background tasks",
   "task": "Task",
   "agent": "Agent",
-  "sides": "Side sessions"
+  "sides": "Side sessions",
+  "subagent": "Subagent",
+  "usage": "Subscription limits",
+  "screen": "Live screen",
+  "screen_named": "{name}'s screen",
+  "screen_enlarge": "Enlarge",
+  "screen_restore": "Exit full screen",
+  "screen_window": "Open in a new window"
 }

@@ -1,4 +1,4 @@
-Close, send back or hand up one of the worker tasks you handed out with task_plan. You get this tool only as a task leader, and it reaches your own direct workers only (any other task is refused). accepted: the work meets its done_when (you checked the evidence): the task closes. With a nonempty current done_when, accepted requires exactly one check per current criterion, each met=true with nonblank evidence. Missing, duplicate, unknown or unmet checks and blank evidence are refused before any review or completion is written. cancelled and workers without done_when keep their existing behavior. rework: say what is missing (note, or checks that are not met): it goes to the worker as a message, at most two rounds, after which it goes up as a decision. needs_user: only for a decision that is not yours: reason says what to decide and recommend what you would pick; it goes to whoever handed you your task, and nothing is shown to the user from here. cancelled: not to be done: the task closes and its agent is closed. A worker's supervision message tells you when one needs this.
+Review only your direct task_plan workers. accepted closes after evidence checks: exactly one check per done_when, all met=true with nonblank evidence; missing/duplicate/unknown/unmet criteria are refused before writes. cancelled closes task and Agent; no checks required. rework states gaps in note/checks: repeated_error/low_roi_edge/omitted kind cap at 2 stalled rounds; external_input/substantive_new cap at 10 total. Prefer accepting met criteria over low-value churn. needs_user supplies reason/recommend to your supervisor, never directly to the owner. Confirm findings before closing.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -9,13 +9,62 @@ Close, send back or hand up one of the worker tasks you handed out with task_pla
   ],
   "additionalProperties": false,
   "properties": {
+    "links": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "url"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "link": {"type":"string"},
     "todo_id": {
       "type": "string",
       "description": "the worker's task id, as the supervision message and task_plan's answer give it"
     },
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "cancelled"]
+      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]
+    },
+    "findings_review": {
+      "type": "object",
+      "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
+      "required": ["version"],
+      "properties": {
+        "version": {"type":"integer","minimum":1},
+        "dispositions": {
+          "type":"array",
+          "items": {
+            "type":"object",
+            "required":["id"],
+            "properties": {
+              "id":{"type":"string"},
+              "follow_up_todo_id":{"type":"string","description":"Single supervised to-do for the exact next action in done_when (legacy)."},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"Supervised to-dos splitting the next action; bind via part_of, done_when, or explicit next-action reference in title/notes. Exclusive with follow_up_todo_id."},
+              "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user card reason is the exact next action."},
+              "wait_target":{"type":"string","description":"May match one park evidence target."},
+              "done_evidence":{"type":"string","description":"Resolution evidence; the exact next action must be in done_when or a completed bound follow-up. Becomes the supervisor check."},
+              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' decision with reason."}
+            }
+          }
+        }
+      }
+    },
+    "rework_kind": {
+      "type": "string",
+      "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
+      "description": "rework, optional: external_input (external review/conflict/owner input; skips 2-round stalled cap), substantive_new (prior gap fixed, new defect found; resets stalled cap), repeated_error/low_roi_edge (default when omitted; cap 2 stalled, 10 total)"
     },
     "note": {
       "type": "string",

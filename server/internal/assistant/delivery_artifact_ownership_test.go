@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -11,16 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-const researchNoPRCloseout = "<closeout status=\"done\" merged=\"n/a\" deployed=\"n/a\">\n" +
-	"artifact: doc docs/research.md\nartifact: url https://github.com/o/r/issues/4\n" +
-	"verified: Research findings checked against the original criteria.\n</closeout>"
-
-const relatedMemoryFooter = "\n<oai-mem-citation>\n<citation_entries>\n" +
-	"notes.md:1-2|note=[related work https://github.com/o/r/pull/10]\n" +
-	"</citation_entries>\n</oai-mem-citation>"
 
 func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, Todo, string) {
 	t.Helper()
@@ -43,6 +40,7 @@ func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, Todo, string) {
 func TestResearchReferencesAreNotDeliveryPRs(t *testing.T) {
 	for _, text := range []string{
 		"Related work: https://github.com/o/r/pull/9 and https://github.com/o/r/pull/10\n" + researchNoPRCloseout,
+		"Related work: https://github.com/o/r/pull/9\n" + researchMarkdown,
 		"Related PR #9 is background for https://github.com/o/r/issues/4\n" + researchNoPRCloseout,
 		"Background: https://github.com/o/r/pull/9\n" + researchNoPRCloseout,
 		"PR #9 is related work, not this research's delivery.\n" + researchNoPRCloseout,
@@ -73,6 +71,9 @@ func TestAcceptedResearchDropsUnownedPRReferences(t *testing.T) {
 			s.watchDeploy(ctx, todo.ID, deployWatch{PR: wrong, Since: time.Now()})
 			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
 			report := researchNoPRCloseout
+			if current == "9" {
+				report = researchMarkdown
+			}
 			if current == "10" {
 				report += relatedMemoryFooter
 			}
@@ -189,22 +190,29 @@ func TestReportedPRFromActiveAgentsRequiresUnambiguousOwnership(t *testing.T) {
 		{"all agents have no PR", []string{researchNoPRCloseout, researchNoPRCloseout}, "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f, todo := newSupervisedService(t)
+			s, f, todo := newSupervisedServiceOn(t, repositorystore.New(todoTestDB(t)))
 			s.deploy.forge = &fakeForge{}
 			other := todo.Agents[0]
 			other.SessionID = "s2"
-			todo.Agents = append(todo.Agents, other)
-			f.mu.Lock()
-			f.itemReads = 0
-			f.readHooks.before = func(read int) {
-				f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: tc.replies[min(read-1, 1)]})
+			if err := s.linkTodoAgent(t.Context(), todo.ID, other.MachineID, other.SessionID, other.Title, other.Cwd, other.Agent); err != nil {
+				t.Fatal(err)
 			}
-			f.mu.Unlock()
-			defer func() {
-				f.mu.Lock()
-				f.readHooks = receiptHooks{}
-				f.mu.Unlock()
-			}()
+			todo = todoNow(s, todo.ID)
+			f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+				var args struct {
+					SessionID string `json:"session_id"`
+				}
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return nil, err
+				}
+				index := 1
+				if args.SessionID == other.SessionID {
+					index = 0
+				}
+				items := append(artifactCreationItems(todo, "https://github.com/o/r/pull/5", "https://github.com/o/r/pull/6"),
+					proto.Item{Role: "assistant", Kind: proto.KindText, Text: tc.replies[index], TS: artifactTurnAt(todo)})
+				return map[string]any{"items": items}, nil
+			})
 			got, noPR, err := s.reportedTaskPR(context.Background(), todo, "")
 			if got != tc.want || noPR != tc.noPR || (err != nil) != tc.err {
 				t.Fatalf("multi-agent delivery = %q, noPR=%v, %v; want %q, noPR=%v, error=%v",
@@ -239,13 +247,20 @@ func TestUnknownPRHistoryRequiresExplicitDeliveryEvidence(t *testing.T) {
 }
 
 func TestReportedPRRequiresTaskOwnedCloseout(t *testing.T) {
+	testkit.Slow(t, "a database and a supervised service for each of about 13 cases")
 	pr := "https://github.com/o/r/pull/5"
 	explicit := "<closeout status=\"done\" merged=\"no\" deployed=\"no\">\nartifact: pr " + pr + "\n</closeout>"
+	markdown := strings.Replace(researchMarkdown, "doc docs/research.md", "pr "+pr, 1)
 	for _, tc := range []struct {
 		name  string
 		items []proto.Item
 		want  string
 	}{
+		{"indented Markdown example", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "    " + markdown}}, ""},
+		{"own final Markdown", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: markdown + relatedMemoryFooter}}, pr},
+		{"clipped Markdown", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: markdown, FullSize: 10000}}, ""},
+		{"Markdown written by user", []proto.Item{{Role: "user", Kind: proto.KindText, Text: markdown}, {Role: "assistant", Kind: proto.KindText, Text: "That is a prior result."}}, ""},
+		{"Markdown from another turn", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: markdown}, {Role: "user", Kind: proto.KindText, Text: "Review a different note."}, {Role: "assistant", Kind: proto.KindText, Text: "Still checking."}}, ""},
 		{"ordinary related link", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "Related work: " + pr}}, ""},
 		{"document artifact", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "<closeout status=\"done\">\nartifact: doc " + pr + "\n</closeout>"}}, ""},
 		{"URL artifact", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "<closeout status=\"done\">\nartifact: url " + pr + "\n</closeout>"}}, ""},
@@ -290,9 +305,14 @@ func TestReportedPRRequiresTaskOwnedCloseout(t *testing.T) {
 			strings.ReplaceAll(explicit, "/pull/5", "/pull/9") + "\n````\nOur result:\n" + explicit}}, pr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f, todo := newSupervisedService(t)
+			s, f, todo := newSupervisedServiceOn(t, repositorystore.New(todoTestDB(t)))
 			s.deploy.forge = &fakeForge{}
-			f.setItems(tc.items...)
+			for i := range tc.items {
+				if tc.items[i].TS.IsZero() {
+					tc.items[i].TS = artifactTurnAt(todo)
+				}
+			}
+			f.setItems(append(artifactCreationItems(todo, pr), tc.items...)...)
 			got, noPR, err := s.reportedTaskPR(context.Background(), todo, "https://github.com/o/r/pull/4")
 			if got != tc.want || noPR || tc.want != "" && err != nil {
 				t.Fatalf("delivery recovery = %q, %v; want %q", got, err, tc.want)
@@ -302,17 +322,35 @@ func TestReportedPRRequiresTaskOwnedCloseout(t *testing.T) {
 }
 
 func TestExplicitUnmergedDeliveryStillBlocksWithRelatedReferences(t *testing.T) {
-	for _, recorded := range []string{"", "4", "9"} {
-		t.Run("recorded_"+recorded, func(t *testing.T) {
-			s, f, todo := newSupervisedService(t)
+	for _, tc := range []struct {
+		recorded string
+		mirrored bool
+	}{{"", false}, {"4", false}, {"9", false}, {"4", true}, {"9", true}} {
+		name := "recorded_" + tc.recorded
+		if tc.mirrored {
+			name += "_mirrored"
+		}
+		recorded := tc.recorded
+		t.Run(name, func(t *testing.T) {
+			s, f, todo := newSupervisedServiceOn(t, repositorystore.New(todoTestDB(t)))
 			ctx := context.Background()
 			deliveryOn(t, s)
 			if recorded != "" {
-				s.setTaskStage(ctx, todo.ID, "review", "https://github.com/o/r/pull/"+recorded)
+				ref := "https://github.com/o/r/pull/" + recorded
+				if err := s.importTodoRepositoryLinks(ctx, todo.ID, []string{ref}, repositorystore.VerifiedReportSource); err != nil {
+					t.Fatal(err)
+				}
+				s.setTaskStage(ctx, todo.ID, "review", ref)
+				// The legacy stage still points to an incidental reference. The mirrored case keeps the older
+				// report link with its delivery role and unbound provenance.
+				if !tc.mirrored {
+					setTestTodoLinkRole(t, s, todo.ID, ref, repository.LinkRoleReference)
+				}
 			}
-			f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Related merged PR: https://github.com/o/r/pull/9\n" +
-				"<closeout status=\"not_done\" merged=\"no\" deployed=\"no\">\n" +
-				"artifact: pr https://github.com/o/r/pull/5\n</closeout>"})
+			f.setItems(append(artifactCreationItems(todo, "https://github.com/o/r/pull/5"),
+				proto.Item{Role: "assistant", Kind: proto.KindText, TS: artifactTurnAt(todo), Text: "Related merged PR: https://github.com/o/r/pull/9\n" +
+					"<closeout status=\"not_done\" merged=\"no\" deployed=\"no\">\n" +
+					"artifact: pr https://github.com/o/r/pull/5\n</closeout>"})...)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/repos/o/r/issues/4":
@@ -365,26 +403,6 @@ func TestLegacyProgressWithoutAnAuthoritativeCloseout(t *testing.T) {
 			}
 			if _, got := stageOf(text + "Opened https://github.com/o/r/pull/5"); got != "https://github.com/o/r/pull/5" {
 				t.Fatalf("a non-authoritative example suppressed legacy PR URL progress: %q", got)
-			}
-		})
-	}
-}
-
-func TestCurrentNumberedArtifactKeepsOfflineDeploymentProof(t *testing.T) {
-	for _, ref := range []string{"#9", "9", "o/r#9"} {
-		t.Run(ref, func(t *testing.T) {
-			forge := &fakeForge{err: fmt.Errorf("the forge is offline")}
-			s, todo := deliveryReviewService(t, forge, &runningHub{commit: oldHub}, false)
-			writeDeployed(t, s, oldHub, mergeSHA+" fix: the task's delivery (#9)")
-			s.hub.(*fakeHub).setItems(proto.Item{Role: "assistant", Kind: proto.KindText,
-				Text: "<closeout status=\"done\" merged=\"yes\" deployed=\"yes\">\nartifact: pr " + ref + "\n</closeout>"})
-			if _, err := acceptReview(s, todo.ID, nil); err != nil {
-				t.Fatalf("an already-recorded delivery lost its local deployment proof: %v", err)
-			}
-			// Upstream is asked for the merge state (#10799) and fails; the running build's receipt still proves the
-			// deployment, so the review is accepted all the same.
-			if got := todoNow(s, todo.ID); got.DoneAt == nil || forge.calls != 1 {
-				t.Fatalf("local delivery was not accepted while the forge failed: done=%v, calls=%d", got.DoneAt, forge.calls)
 			}
 		})
 	}

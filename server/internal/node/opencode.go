@@ -62,9 +62,24 @@ func (n *Node) mergeOpencodeRow(s *proto.Session) {
 	if r.Title != "" {
 		s.Title, s.TitleManual, s.TitleSource = r.Title, r.TitleManual, r.TitleSource
 	}
-	s.OutputTokens = r.OutputTokens
-	s.LastText, s.Model, s.UpdatedAt, s.Rev = r.LastText, r.Model, r.UpdatedAt, r.Rev
+	s.SetOutputTokens(int(r.OutputTokensValue()))
+	if r.LastText != "" {
+		s.LastText = r.LastText
+	}
+	s.Model, s.UpdatedAt, s.Rev = r.Model, r.UpdatedAt, r.Rev
 	s.ContextTokens, s.ContextWindow = r.ContextTokens, r.ContextWindow
+	if r.PermissionMode != "" {
+		s.PermissionMode = r.PermissionMode
+	}
+	if r.Effort != "" {
+		s.Effort = r.Effort
+	}
+	if len(r.Efforts) > 0 {
+		s.Efforts = r.Efforts
+	}
+	if r.Launcher != "" && s.Launcher == "" {
+		s.Launcher = r.Launcher
+	}
 	if r.Status == proto.StatusBlocked {
 		s.Status = proto.StatusBlocked
 	}

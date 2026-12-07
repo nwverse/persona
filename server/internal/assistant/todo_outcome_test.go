@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -14,46 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// outcomeEnv is an assistant with a knowledge base whose weather App project keeps its code in box:/code/weather, and a
-// task (a todo from conversation conv1) whose agent box/s1 worked there and said reply last.
-func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.setSessions("box", proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/weather/ios"})
-	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: reply})
-	var s *Service
-	if st == nil {
-		s = newKBService(t, f)
-	} else {
-		s = newKBServiceOn(t, f, st)
-	}
-	e := kbEng(t, s)
-	if _, err := e.Apply(kb.KindProject, "天气 App", kb.Update{Dirs: []string{"box:/code/weather"}}); err != nil {
-		t.Fatal(err)
-	}
-	p, _ := e.Store.Project("天气-app")
-	p.OneLine = "天气 App 的 iOS 和安卓版"
-	// Seed an owner-written legacy OneLine. Ordinary PutProject now preserves that field on existing projects.
-	raw, err := json.Marshal(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(e.Store.Path(kb.KindProject, p.Slug, "meta.json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	todo, err := s.createTodo(ctx, "修 · 登录页横屏崩溃", "iPad 横屏时登录页崩溃，修好并补测试", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.linkTodoAgent(ctx, todo.ID, "box", "s1", "修登录", "/code/weather/ios", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	return s, f, todoNow(s, todo.ID)
-}
-
-const outcomeReply = "修好了：登录页在横屏时用了固定宽度。PR https://github.com/o/weather/pull/12 已合并。注意 iPad 模拟器要用原版的，瘦身的复现不了。"
 
 // A finished task's outcome, decisions and pitfalls go in its decisions (source outcome, once per completion) and its
 // project's timeline; the next new agent for the project gets them before its prompt.
@@ -194,6 +156,7 @@ func TestReviewAcceptedRecordsOutcome(t *testing.T) {
 				s, f, todo := outcomeEnv(t, st, outcomeReply)
 				f.outcome = `{"outcome":"修好了","links":[],"decisions":[],"pitfalls":[]}`
 				ctx := context.Background()
+				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 				s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
 				args := map[string]any{"todo_id": todo.ID, "verdict": c.verdict, "note": "看过了"}
 				if c.verdict == reviewAccepted {
@@ -240,10 +203,15 @@ func TestAgentStartCarriesProjectContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.tabReply = "深色模式"
+	f.startReply = func(_ map[string]any, sess *proto.Session) *proto.StartInstead {
+		sess.SpaceKind, sess.SlotID, sess.SlotName = "herdr", "w1:t1", "agent-1"
+		return nil
+	}
 	args, _ := json.Marshal(map[string]string{"machine": "box", "cwd": "/code/weather", "prompt": "加深色模式"})
 	if _, err := s.runTool(context.Background(), "server", "conv9", "agent_start", args); err != nil {
 		t.Fatal(err)
 	}
+	waitAgentTabNaming(t, s)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.starts) != 1 {
@@ -290,7 +258,7 @@ func TestAgentStartCarriesExtensionProjectContext(t *testing.T) {
 
 func TestProjectContextMemoryOrderBoundsAndConflicts(t *testing.T) {
 	s, f, _ := outcomeEnv(t, nil, outcomeReply)
-	f.hello.Locale = "en"
+	f.setLocale("en")
 	e := kbEng(t, s)
 	p, _ := e.Store.Project("天气-app")
 	p.Kind = "long"
@@ -349,7 +317,7 @@ func TestProjectContextMemoryOrderBoundsAndConflicts(t *testing.T) {
 
 func TestProjectContextMemoryFallsBackToOneLineWithoutSummary(t *testing.T) {
 	s, f, _ := outcomeEnv(t, nil, outcomeReply)
-	f.hello.Locale = "en"
+	f.setLocale("en")
 	e := kbEng(t, s)
 	if err := e.AppendProjectMemory("天气-app", kb.ProjectMemoryRecord{ID: "one", Type: kb.ProjectMemoryOutcome, Conclusion: "result"}); err != nil {
 		t.Fatal(err)
@@ -362,7 +330,7 @@ func TestProjectContextMemoryFallsBackToOneLineWithoutSummary(t *testing.T) {
 
 func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 	s, f, _ := outcomeEnv(t, nil, outcomeReply)
-	f.hello.Locale = "en"
+	f.setLocale("en")
 	e := kbEng(t, s)
 	p, _ := e.Store.Project("天气-app")
 	p.Kind = "long"
@@ -389,7 +357,7 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 
 func TestProjectContextWithoutMemoryStaysLegacy(t *testing.T) {
 	s, f, todo := outcomeEnv(t, nil, outcomeReply)
-	f.hello.Locale = "en"
+	f.setLocale("en")
 	e := kbEng(t, s)
 	if err := e.Store.PutSummary(kb.KindProject, "天气-app", "Legacy summary must not replace OneLine"); err != nil {
 		t.Fatal(err)
@@ -434,15 +402,6 @@ func TestOutcomeLogLineKeepsLinks(t *testing.T) {
 	if got := outcomeLogLine(taskOutcome{Outcome: "修好了"}); got != "结论：修好了" {
 		t.Fatalf("no links = %q", got)
 	}
-}
-
-type phaseOutcomeStore struct {
-	*ctxAwareLinkStore
-	decisions []db.TodoDecisionRow
-}
-
-func (s *phaseOutcomeStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
-	return append([]db.TodoDecisionRow(nil), s.decisions...), nil
 }
 
 func TestTodoOutcomeAfterReopening(t *testing.T) {

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -12,8 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/connector"
 )
 
 // ---- mail ----
@@ -68,14 +70,19 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 		return false
 	}
 	text := strings.TrimSpace(m.Text)
+	body := clip(text, 3000)
+	truncated := body != text
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	defer b.settleRound()
 	b.roundWrite(it)
 	it.BodyOf = last
 	if text == "" {
+		// Nothing replaces the context: it stays the mailbox's snippet, and whether that is the whole mail is not known.
+		it.MailBodyTruncated = nil
 		return true
 	}
+	it.MailBodyTruncated = &truncated
 	it.Preview = clip(oneLine(text), 200)
 	var to []string
 	for _, t := range m.To {
@@ -85,8 +92,9 @@ func (s *Service) readMailBody(ctx context.Context, a assistantwire.InboxMailAcc
 	for _, t := range m.Cc {
 		cc = append(cc, t.Email)
 	}
-	it.Context = fmt.Sprintf("邮箱 %s 收到的未读邮件（共 %d 封，下面是最新一封）：\n发件人：%s <%s>\n收件人：%s\n抄送：%s\n时间：%s\n主题：%s\n\n%s",
-		a.Email, len(it.Mail.UIDs), m.From.Name, m.From.Email, strings.Join(to, ", "), strings.Join(cc, ", "), m.Date, m.Subject, clip(text, 3000))
+	context := fmt.Sprintf("邮箱 %s 收到的未读邮件（共 %d 封，下面是最新一封）：\n发件人：%s <%s>\n收件人：%s\n抄送：%s\n时间：%s\n主题：%s\n\n%s",
+		a.Email, len(it.Mail.UIDs), m.From.Name, m.From.Email, strings.Join(to, ", "), strings.Join(cc, ", "), m.Date, m.Subject, body)
+	b.replaceContextKeepingMergedMembers(it, context)
 	return true
 }
 
@@ -127,13 +135,11 @@ func (b *inboxBook) mailAnswered(it *InboxItem, list, unseen []assistantwire.Inb
 	return true
 }
 
-var replyPrefix = lazyre.New(`(?i)^\s*((re|fw|fwd|aw|回复|答复|转发)\s*[:：]\s*|\[[^\]]{1,30}\]\s*)+`)
-
 // mailThread is what keeps replies in one item: the subject without Re: / Fwd: / [list] prefixes. A subject that is
 // empty once they are gone says nothing about which mails go together: those are grouped by who sent them too, so a
 // subject-less mail from one person is not folded under another's (#4852).
 func mailThread(subject string, from ...string) string {
-	s := strings.ToLower(strings.Join(strings.Fields(replyPrefix.ReplaceAllString(subject, "")), " "))
+	s := strings.ToLower(strings.Join(strings.Fields(inboxview.StripMailSubjectPrefix(subject)), " "))
 	if s == "" && len(from) > 0 && strings.TrimSpace(from[0]) != "" {
 		s = "\x00from:" + strings.ToLower(strings.TrimSpace(from[0]))
 	}
@@ -266,7 +272,7 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		}
 		fillMail(it, a, unseen)
 		it.Read = false
-		it.Context = mailContext(a, unseen, false)
+		b.replaceContextKeepingMergedMembers(it, mailContext(a, unseen, false))
 		b.noteReceived(it, prev, mailMessages(unseen, prev.uids))
 		changed = append(changed, it)
 	}
@@ -289,14 +295,8 @@ func (m InboxMail) item(thread string, first uint32) *InboxItem {
 func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantwire.InboxMailSummary) {
 	newest := msgs[len(msgs)-1]
 	it.AccountName = a.Email
-	it.Title = newest.Subject
-	if it.Title == "" {
-		it.Title = "（无主题）"
-	}
-	it.Sender = newest.From.Name
-	if it.Sender == "" {
-		it.Sender = newest.From.Email
-	}
+	it.Title = cmp.Or(newest.Subject, inboxview.SubjectlessMailTitle)
+	it.Sender = cmp.Or(newest.From.Name, newest.From.Email)
 	it.Preview = clip(oneLine(newest.Snippet), 200)
 	it.Count = len(msgs)
 	it.UpdatedAt, _ = time.Parse(time.RFC3339, newest.Date)
@@ -306,6 +306,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 		it.Mail.UIDs = append(it.Mail.UIDs, m.UID)
 	}
 	it.Mail.MessageID, it.Mail.From = newest.MessageID, newest.From
+	setInboxExternalPath(it, "", connector.InboxThing{})
 	it.Mail.Direct = false
 	for _, to := range newest.To {
 		if strings.EqualFold(to.Email, a.Email) {

@@ -7,6 +7,8 @@
 //   <directory>/native.json   the steps the native service returns; native-hold holds its answers, native.jsonl logs them
 //   <directory>/overlaps      an acp process that starts while an earlier one is still running says so here
 // With slowExit in the account it started with, an acp process takes 500 ms to exit once told to.
+// With an id in the account it started with, an acp process replies "OK (<id>)"; with quota "exhausted" it answers every
+// prompt with agy's streamed quota error line instead, as agy acp does for an account out of quota (#17860).
 // `agy models` reads the account each time. An acp process reads it once when it starts, refuses models it did not
 // have then (and the IDs in `rejects`) as unknown, and stays signed out from the first request that finds the CLI so.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -40,6 +42,12 @@ if (command === 'models') {
 
 // The native conversation service: its port goes to the private log, as agy writes it.
 const service = createServer(async (req, res) => {
+  // Agent port discovery probes listeners with GET / (User-Agent persona-ports, docs/lessons/testing.md); it is not a
+  // native call and must not kill the fake.
+  if (req.method !== 'POST') {
+    res.writeHead(404).end('{"message":"Unknown native method"}')
+    return
+  }
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const params = JSON.parse(Buffer.concat(chunks).toString())
@@ -85,24 +93,41 @@ input.on('line', (line) => {
   if (signedOut) return fail(id, 'Please sign in')
   switch (method) {
     case 'session/new':
-    case 'session/resume':
-      return answer(id, { sessionId: params.sessionId || randomUUID(), models: { availableModels: models, currentModelId: models[0]?.modelId } })
+    case 'session/resume': {
+      const holdFile = method === 'session/new' ? 'hold-new' : 'hold-setup'
+      const finish = () => answer(id, { sessionId: params.sessionId || randomUUID(), models: { availableModels: models, currentModelId: models[0]?.modelId } })
+      if (!existsSync(join(directory, holdFile))) return finish()
+      released(holdFile).then(finish)
+      return
+    }
     case 'session/set_model':
       if (!models.some((model) => model.modelId === params.modelId) || started.rejects?.includes(params.modelId)) {
         return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown model ID: ${params.modelId}` } })
       }
       return answer(id, {})
-    case 'session/set_mode':
+    case 'session/set_mode': {
+      if (!existsSync(join(directory, 'hold-setup'))) return answer(id, {})
+      released('hold-setup').then(() => answer(id, {}))
+      return
+    }
     case 'session/set_config_option':
       return answer(id, {})
     case 'session/prompt': {
+      if (existsSync(join(directory, 'transient-401'))) {
+        return fail(id, '401 UNAUTHENTICATED: missing required authentication credentials')
+      }
+      const text = started.quota === 'exhausted'
+        ? '⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.'
+        : started.id ? `OK (${started.id})` : 'OK'
       const end = () => {
-        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } })
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
         answer(id, { stopReason: 'end_turn' })
       }
-      if (!existsSync(join(directory, 'hold'))) return end()
+      const holdFiles = [join(directory, 'hold'), ...(started.id ? [join(directory, `hold-${started.id}`)] : [])]
+      const held = () => holdFiles.some((file) => existsSync(file))
+      if (!held()) return end()
       const wait = setInterval(() => {
-        if (existsSync(join(directory, 'hold'))) return
+        if (held()) return
         clearInterval(wait)
         end()
       }, 20)

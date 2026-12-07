@@ -3,6 +3,7 @@ package persona.feature.chat
 import android.view.DragEvent
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -16,14 +17,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.isShiftPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
@@ -33,18 +26,22 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
+import persona.core.contracts.ImageLimits
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.ComposerDropTargetFrame
 import persona.core.designsystem.ComposerHardwareActions
+import persona.core.designsystem.Haptic
 import persona.core.designsystem.LocalComposerHardware
+import persona.core.designsystem.LocalHubImageLimits
 import persona.core.designsystem.LocalLargeWindowInput
 import persona.core.designsystem.ModelPillWidth
-import persona.core.designsystem.hardwareShortcutTextInput
+import persona.core.designsystem.rememberHaptics
 
 /**
- * The production chat composer with large-window input integrations. Compact windows disable every integration but keep
- * the same neutral composition identity, so resizing cannot cancel an upload or move the composer to another parent.
+ * The production chat composer with hardware-keyboard send/escape actions at every window size and large-window file drop.
+ * Compact windows disable the file drop target but keep the same neutral composition identity, so resizing cannot cancel
+ * an upload or move the composer to another parent.
  */
 @Composable
 fun LargeWindowComposer(
@@ -64,6 +61,7 @@ fun LargeWindowComposer(
     placeholder: String = stringResource(R.string.chat_composer_placeholder),
     leading: (@Composable RowScope.() -> Unit)? = null,
     accessory: (@Composable ColumnScope.() -> Unit)? = null,
+    hintChips: (@Composable FlowRowScope.() -> Unit)? = null,
     modeHint: String? = null,
     onOverlay: (Boolean) -> Unit = {},
     visible: Boolean = true,
@@ -76,6 +74,7 @@ fun LargeWindowComposer(
     onModel: (() -> Unit)? = null,
     // /permissions opens the chat's permission mode picker (#6513); null where the chat has none.
     onPermissions: (() -> Unit)? = null,
+    onWorkflows: (() -> Unit)? = null,
     loop: Boolean = false,
     blockedLabel: String? = null,
     onBlocked: () -> Unit = {},
@@ -84,6 +83,7 @@ fun LargeWindowComposer(
     upload: ComposerAttachmentUpload? = null,
     wrapPlaceholder: Boolean = false,
     covered: Boolean = false,
+    imageLimits: ImageLimits = LocalHubImageLimits.current.forAgent(null),
 ) {
     val largeWindow = LocalLargeWindowInput.current
     val dictate = rememberComposerDictation(session, state, visible && enabled, onNotice)
@@ -93,16 +93,22 @@ fun LargeWindowComposer(
             session = session, state = state, working = working, sending = sending, canClear = canClear,
             service = service, uploadDestination = uploadDestination, upload = upload, onSend = onSend, onCommand = onCommand, onNotice = onNotice,
             extraContent = extraContent, assistantChat = assistantChat, enabled = enabled, placeholder = placeholder, leading = leading,
-            accessory = accessory, modeHint = modeHint, onOverlay = onOverlay, visible = visible, dictate = dictate.takeUnless { covered },
+            accessory = accessory, hintChips = hintChips, modeHint = modeHint, onOverlay = onOverlay, visible = visible, dictate = dictate.takeUnless { covered },
             agentName = agentName, canInterrupt = canInterrupt, mentions = mentions, onMention = onMention,
-            onMentionTask = onMentionTask, onMentionOpen = onMentionOpen, onModel = onModel, onPermissions = onPermissions, loop = loop,
+            onMentionTask = onMentionTask, onMentionOpen = onMentionOpen, onModel = onModel, onPermissions = onPermissions, onWorkflows = onWorkflows, loop = loop,
             blockedLabel = blockedLabel, onBlocked = onBlocked, useShellSurface = useShellSurface, modelPill = modelPill, wrapPlaceholder = wrapPlaceholder,
+            imageLimits = imageLimits,
         )
     }
 
+    val haptics = rememberHaptics()
     val mainClear = LocalMainChatClear.current?.takeIf { enabled }
     val currentSubmit by rememberUpdatedState {
-        if (!covered && dictate?.active != true) dispatchComposerSend(state, extraContent, mainClear, onPermissions, onSend)
+        if (!covered && dictate?.active != true) {
+            // Hardware keyboard send bypasses SendButtonBody's haptics.tapped(onClick), so play the same Tap haptic here.
+            haptics(Haptic.Tap)
+            dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, onSend)
+        }
     }
     val sendAction = remember { { currentSubmit() } }
     val hasContent = state.hasContent || extraContent
@@ -146,9 +152,8 @@ fun LargeWindowComposer(
             scope.launch {
                 try {
                     for (uri in uris) {
-                        val mediaCount = state.attachments.count { it.media }
                         val result = withContext(NonCancellable + Dispatchers.IO) {
-                            importDroppedAttachment(context, uri, mediaCount)
+                            importDroppedAttachment(context, uri, state.attachments, limits = imageLimits, canSpill = service != null)
                         }
                         result.attachment?.let { attachment ->
                             ComposerDropCleanup.track(state, context)
@@ -184,30 +189,7 @@ fun LargeWindowComposer(
         if (state.attachments.any { isDropUri(it.uri, context.packageName) }) ComposerDropCleanup.track(state, context)
     }
 
-    val integrationModifier = if (largeWindow) Modifier.onPreviewKeyEvent { event ->
-        val action = composerKeyAction(ComposerKeyInput(
-            key = when (event.key) {
-                Key.Enter, Key.NumPadEnter -> ComposerKey.Enter
-                Key.Escape -> ComposerKey.Escape
-                else -> ComposerKey.Other
-            },
-            press = if (event.type == KeyEventType.KeyDown) ComposerKeyPress.Down else ComposerKeyPress.Up,
-            repeatCount = event.nativeKeyEvent.repeatCount,
-            ctrlPressed = event.isCtrlPressed,
-            metaPressed = event.isMetaPressed,
-            shiftPressed = event.isShiftPressed,
-            composing = state.value.composition != null,
-            canSend = canSend,
-            hasContent = hasContent,
-            blocked = blockedLabel != null,
-        ))
-        when (action) {
-            ComposerKeyAction.Send -> { sendAction(); true }
-            ComposerKeyAction.Consume -> true
-            ComposerKeyAction.Collapse,
-            ComposerKeyAction.PassThrough -> false
-        }
-    }.then(if (state.value.composition == null) Modifier.hardwareShortcutTextInput() else Modifier).dragAndDropTarget(
+    val integrationModifier = if (largeWindow) Modifier.dragAndDropTarget(
         shouldStartDragAndDrop = { event ->
             currentCanDrop && composerDropAccepts(event.toAndroidDragEvent().clipDescription)
         },
@@ -222,7 +204,7 @@ fun LargeWindowComposer(
         modifier = integrationModifier,
         enabled = largeWindow,
     ) {
-        CompositionLocalProvider(LocalComposerHardware provides (if (largeWindow) hardware else null)) {
+        CompositionLocalProvider(LocalComposerHardware provides hardware) {
             composer()
         }
     }

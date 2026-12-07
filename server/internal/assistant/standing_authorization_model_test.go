@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,11 +44,11 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": reply}}})
 			}))
 			defer srv.Close()
-			key, err := e.s.sealKey("synthetic-test-key")
+			key, err := e.s.models().SealKey("synthetic-test-key")
 			if err != nil {
 				t.Fatal(err)
 			}
-			putLaunchers(t, e.s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "task-judge", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
+			putLaunchers(t, e.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "task-judge", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
 			setModel(t, e.s, "agent.delegate", ModelBinding{Provider: "launcher.task-judge", Model: "configured-task-judge"})
 			ix := proto.Interaction{ID: "configured-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", Plan: "Merge the pull request, then run local tests.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
@@ -75,19 +78,20 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 				t.Fatal("unavailable model automatically answered the card")
 			default:
 			}
-			e.s.askTick(time.Now().Add(2 * askHoldFor))
-			waitFor(t, "manual fallback notification", func() bool { return e.pushesOf(ix.ID) == 1 })
-			facts := e.s.briefFactsAt(t.Context(), time.Now().Add(time.Second), "")
-			if facts.Confirmations.UserNotified != 1 || facts.Confirmations.AutoAuthorized != 0 || len(facts.Confirmations.Sources) != 1 || facts.Confirmations.Sources[0].Kind != proto.IxPlan {
-				t.Fatalf("manual fallback briefing counts: %+v", facts.Confirmations)
+			waitFor(t, "manual fallback push with no supervisor tick (the card must not wait on a supervisor)", func() bool { return e.pushesOf(ix.ID) == 1 })
+			if e.s.briefingOn() {
+				facts := e.s.briefFactsAt(t.Context(), time.Now().Add(time.Second), "")
+				if facts.Confirmations.UserNotified != 1 || facts.Confirmations.AutoAuthorized != 0 || len(facts.Confirmations.Sources) != 1 || facts.Confirmations.Sources[0].Kind != proto.IxPlan {
+					t.Fatalf("manual fallback briefing counts: %+v", facts.Confirmations)
+				}
+				facts.Lang = "en"
+				facts.ConfirmationLines = e.s.confirmationLines(i18n.En, e.s.briefConfirmationsAt(t.Context(), time.Now().Add(time.Second), e.s.location(t.Context())))
+				_, plain, _ := e.s.briefCard(facts, "Morning briefing", "")
+				if !strings.Contains(plain, "1 confirmation cards sent to you") {
+					t.Fatalf("manual fallback absent from briefing: %s", plain)
+				}
+				t.Logf("MODEL_UNAVAILABLE_BRIEFING\n%s", plain)
 			}
-			facts.l = i18n.Lang("en")
-			facts.ConfirmationLines = e.s.confirmationLines(facts.l, facts.Confirmations)
-			_, plain, _ := e.s.briefCard(facts, "Morning briefing", "")
-			if !strings.Contains(plain, "1 confirmation cards sent to you") {
-				t.Fatalf("manual fallback absent from briefing: %s", plain)
-			}
-			t.Logf("MODEL_UNAVAILABLE_BRIEFING\n%s", plain)
 		})
 	}
 }
@@ -149,8 +153,7 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 		t.Fatal("timed-out judge answered the card")
 	default:
 	}
-	e.s.askTick(time.Now().Add(2 * askHoldFor))
-	waitFor(t, "timeout manual fallback notification", func() bool { return e.pushesOf(ix.ID) == 1 })
+	waitFor(t, "timeout manual fallback push with no supervisor tick (the card must not wait on a supervisor)", func() bool { return e.pushesOf(ix.ID) == 1 })
 	counts := e.s.briefConfirmationsAt(t.Context(), time.Now().Add(time.Second), time.UTC)
 	if counts.UserNotified != 1 || counts.AutoAuthorized != 0 {
 		t.Fatalf("timeout confirmation counts: %+v", counts)

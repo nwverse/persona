@@ -6,6 +6,7 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -15,6 +16,7 @@ import dev.chrisbanes.haze.HazePerformanceMode
 import dev.chrisbanes.haze.LocalHazePerformanceMode
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
@@ -68,6 +70,8 @@ data class IosMassSpring(val mass: Float = 1f, val stiffness: Float, val damping
  * these (Brief and Board keep their own tweens only for the style-local state/layout springs in [PersonaMotion]).
  */
 object SharedMotion {
+    /** The immediate change Reduce Motion requests, without a page choosing its own animation spec. */
+    fun <T> instant(): FiniteAnimationSpec<T> = snap()
     /** Theme.Motion.expand (`Theme.swift:769`): smooth 0.4 s. */
     fun <T> expand(): FiniteAnimationSpec<T> =
         IosSpring(Tokens.Motion.Expand.duration, Tokens.Motion.Expand.bounce).spec()
@@ -94,6 +98,27 @@ object SharedMotion {
             stiffness = Tokens.Motion.Keyboard.stiffness,
             damping = Tokens.Motion.Keyboard.damping,
         ).spec()
+
+    /** Composer-to-timeline send-bubble flight spring (`spec/tokens/motion.json`, `motion.sendFlight`). */
+    fun <T> sendFlight(style: AppStyle): FiniteAnimationSpec<T> = if (style == AppStyle.Glass) {
+        IosSpring(Tokens.Motion.SendFlight.duration, Tokens.Motion.SendFlight.bounce).spec()
+    } else {
+        IosSpring(Tokens.Motion.SendFlight.compactDuration, Tokens.Motion.SendFlight.compactBounce).spec()
+    }
+
+    /** Degraded bottom-right spring rise when send flight falls back (`spec/tokens/motion.json`, `motion.sendFlight`). */
+    fun <T> sendFlightFallback(style: AppStyle): FiniteAnimationSpec<T> = if (style == AppStyle.Glass) {
+        IosSpring(Tokens.Motion.SendFlight.placementDuration, Tokens.Motion.SendFlight.bounce).spec()
+    } else {
+        IosSpring(Tokens.Motion.SendFlight.compactDuration, Tokens.Motion.SendFlight.compactBounce).spec()
+    }
+
+    /** Timeline row displacement spring during a user send (`spec/tokens/motion.json`, `motion.sendFlight`). */
+    fun <T> sendFlightPlacement(style: AppStyle): FiniteAnimationSpec<T> = if (style == AppStyle.Glass) {
+        IosSpring(Tokens.Motion.SendFlight.placementDuration, Tokens.Motion.SendFlight.placementBounce).spec()
+    } else {
+        IosSpring(Tokens.Motion.SendFlight.compactDuration, Tokens.Motion.SendFlight.placementBounce).spec()
+    }
 }
 
 /**
@@ -144,6 +169,9 @@ internal object Motions {
     }
 }
 
+/** Android's xxxLarge-equivalent interface font scale; reading content keeps the system's chosen scale. */
+const val InterfaceFontScaleCap = 1.35f
+
 val LocalAppStyle = compositionLocalOf { AppStyle.Default }
 val LocalGlassLevel = compositionLocalOf { GlassLevel.Liquid }
 val LocalReduceMotion = compositionLocalOf { false }
@@ -183,7 +211,11 @@ fun PersonaTheme(
         ?: accent?.let { ThemeColors.palette(Palettes.of(style, darkTheme), it) } ?: Palettes.of(style, darkTheme)
     val type = Types.of(style)
     val shapes = Shapes.of(style)
+    val chosenDensity = LocalDensity.current
+    val readingDensity = LocalReadingDensity.current ?: chosenDensity
     CompositionLocalProvider(
+        LocalReadingDensity provides readingDensity,
+        LocalDensity provides chosenDensity.atInterfaceCap(),
         LocalAppStyle provides style,
         LocalPersonaDarkTheme provides darkTheme,
         LocalReduceMotion provides reduceMotion,

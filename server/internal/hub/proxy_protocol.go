@@ -1,28 +1,28 @@
 package hub
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
 
-// ProxyProtocolConfig is security.proxy_protocol (docs/operations/network.md "PROXY protocol"): the hub sits behind a TCP proxy
-// or port forward that passes each client's address on with the PROXY protocol, so that sourceOf, the admin UI's
-// scope, rate limits and logs see the client rather than the proxy (on the same machine: loopback, trusted with
-// everything). Unset, no header is read anywhere, as before.
+// ProxyProtocolConfig selects trusted upstreams and the listeners that require their PROXY headers.
 type ProxyProtocolConfig struct {
-	// From are the upstreams, addresses or CIDRs, as the hub sees them connect (the same machine: 127.0.0.1/32).
-	// Every connection from them must start with a header; nobody else's header is read.
+	// From lists upstream addresses or CIDRs whose connections must begin with a header.
 	From []string `json:"from,omitempty"`
-	// Listeners are where: "tls" (public.tls_listen; the default) and "http" (listen). "http" is refused with a
-	// loopback upstream: the hub's own tools (hub pair, hub admin, plugins) call that port over loopback, headerless.
+	// Listeners defaults to TLS. HTTP must remain available to headerless loopback tools.
 	Listeners []string `json:"listeners,omitempty"`
+	// Public applies public ingress rules to every relayed client, regardless of its address.
+	Public bool `json:"public,omitempty"`
 }
 
 const (
@@ -34,6 +34,7 @@ const (
 type proxyPolicy struct {
 	from      []netip.Prefix
 	tls, http bool
+	public    bool
 }
 
 func (c *ProxyProtocolConfig) policy() (*proxyPolicy, error) {
@@ -47,7 +48,7 @@ func (c *ProxyProtocolConfig) policy() (*proxyPolicy, error) {
 	if len(from) == 0 {
 		return nil, errors.New("security.proxy_protocol.from is empty: list the addresses the proxy connects to the hub from, e.g. 127.0.0.1/32")
 	}
-	p := &proxyPolicy{from: from}
+	p := &proxyPolicy{from: from, public: c.Public}
 	for _, prefix := range from {
 		if prefix.Bits() == 0 {
 			return nil, fmt.Errorf("security.proxy_protocol.from: %s would let anyone name any address, loopback included: list the proxy's own address", prefix)
@@ -74,12 +75,10 @@ func (c *ProxyProtocolConfig) policy() (*proxyPolicy, error) {
 }
 
 func (p *proxyPolicy) coversLoopback() bool {
-	for _, prefix := range p.from {
-		if prefix.Overlaps(netip.MustParsePrefix("127.0.0.0/8")) || prefix.Contains(netip.IPv6Loopback()) {
-			return true
-		}
-	}
-	return false
+	loopback := netip.MustParsePrefix("127.0.0.0/8")
+	return slices.ContainsFunc(p.from, func(prefix netip.Prefix) bool {
+		return prefix.Overlaps(loopback) || prefix.Contains(netip.IPv6Loopback())
+	})
 }
 
 func (p *proxyPolicy) String() string {
@@ -97,48 +96,60 @@ func (p *proxyPolicy) String() string {
 	return fmt.Sprintf("on %s, from %s", strings.Join(on, " and "), strings.Join(from, ", "))
 }
 
-// proxyListener wraps ln to read PROXY headers when security.proxy_protocol applies to it (on: the policy's tls or
-// http); ln as it is otherwise. The socket systemd passed (listen.go) is wrapped the same way as one the hub opened.
+// proxyListener wraps both inherited and freshly opened listeners according to the configured policy.
 func (h *Hub) proxyListener(ln net.Listener, on func(*proxyPolicy) bool) net.Listener {
 	p := h.public.proxy
 	if p == nil || !on(p) {
 		return ln
 	}
-	return &proxyproto.Listener{Listener: ln, Trusted: p.from, Report: h.proxyReport}
+	return &proxyproto.Listener{Listener: ln, Trusted: p.from, RejectLocal: p.public, Report: h.proxyReport}
 }
 
-// proxyLog keeps the log readable when a proxy keeps sending connections without a header (it was not switched on
-// there, or something bypasses it): the first refusal is logged, then at most one line a minute with a count.
+type publicProxyKey struct{}
+
+// publicProxyConnContext identifies the wrapper without reading a header on the accept loop.
+func publicProxyConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		conn = tlsConn.NetConn()
+	}
+	if _, ok := conn.(*proxyproto.Conn); ok {
+		return context.WithValue(ctx, publicProxyKey{}, true)
+	}
+	return ctx
+}
+
+func fromPublicProxy(r *http.Request) bool {
+	public, _ := r.Context().Value(publicProxyKey{}).(bool)
+	return public
+}
+
+// proxyLog aggregates repeated header failures per minute and reports a loopback origin once.
 type proxyLog struct {
-	mu         sync.Mutex
-	last       time.Time
+	everyMinute
 	suppressed int
 	loopback   bool
 }
-
-const proxyLogEvery = time.Minute
 
 func (h *Hub) proxyReport(peer netip.AddrPort, header proxyproto.Header, err error) {
 	l := &h.public.proxyLog
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err != nil {
-		now := time.Now()
-		if !l.last.IsZero() && now.Sub(l.last) < proxyLogEvery {
+		since := l.next.Add(-time.Minute)
+		if !l.allowLocked(time.Now()) {
 			l.suppressed++
 			return
 		}
 		more := ""
 		if l.suppressed > 0 {
-			more = fmt.Sprintf(" (and %d more since %s)", l.suppressed, l.last.Format(time.TimeOnly))
+			more = fmt.Sprintf(" (and %d more since %s)", l.suppressed, since.Format(time.TimeOnly))
 		}
-		l.last, l.suppressed = now, 0
+		l.suppressed = 0
 		h.logf("proxy protocol: refused a connection from %s: %v; every connection from security.proxy_protocol.from must start with a PROXY header%s", peer.Addr(), err, more)
 		return
 	}
 	if !header.Local && header.Source.Addr().Unmap().IsLoopback() && !l.loopback {
-		// Once: the proxy itself got the connection from loopback, e.g. from a tunnel's client on this machine that
-		// does not pass the address on, which leaves public connections as local as without the header.
+		// A loopback origin can mean an earlier proxy discarded the public address.
 		l.loopback = true
 		h.logf("proxy protocol: %s passed on a connection from loopback (%s); if it came from the internet, a proxy or tunnel before it does not pass the client's address on (docs/operations/network.md「PROXY protocol」)", peer.Addr(), header.Source.Addr())
 	}

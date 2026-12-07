@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,12 +38,15 @@ var bgSlot = make(chan struct{}, 1)
 
 // bgMarkers name the lines that can start or finish a background task; scanBackground looks for them together with
 // transcript's goal, ultracode and plan markers (bgMatch).
-var bgMarkers = [][]byte{[]byte("ScheduleWakeup"), []byte("Next wakeup scheduled"), []byte("CronCreate"), []byte("CronDelete"),
+var bgMarkers = [][]byte{[]byte("ScheduleWakeup"), []byte("Next wakeup scheduled"), []byte("CronCreate"), []byte("CronDelete"), []byte("task_fire"),
 	[]byte("run_in_background"), []byte("in background with ID"), []byte("moved to the background"), []byte("manually ba"), []byte("Async agent launched"),
 	[]byte("task-notification"), []byte(`"name":"Agent"`), []byte(`"name":"Task"`), []byte(`"TaskStop"`), []byte(`"Kill`),
 	[]byte(`"name":"Workflow"`), []byte("Workflow launched in background"), []byte(`"name":"Monitor"`), []byte("Monitor started")}
 
 func (n *Node) backgroundTasks(path string) (tasks []proto.BackgroundTask, loop *proto.LoopInfo, goal *proto.GoalInfo, pending bool) {
+	if strings.HasSuffix(path, ".zst") {
+		return nil, nil, nil, false
+	}
 	n.mu.Lock()
 	sc := n.bgScans[path]
 	if sc == nil {
@@ -86,18 +90,22 @@ func (n *Node) backgroundTasks(path string) (tasks []proto.BackgroundTask, loop 
 			tasks = append(tasks, t)
 		}
 	}
-	if l := sc.meta.Loop; l != nil {
-		// A wakeup loop whose next tick is long overdue died with its claude; cron jobs live until deleted.
-		if l.Kind == "cron" || l.NextAt.IsZero() || time.Since(l.NextAt) < 15*time.Minute {
-			c := *l
-			loop = &c
-		}
-	}
+	loop = activeLoop(sc.meta.Loop, time.Now())
 	if g := sc.meta.Goal; g != nil {
 		c := *g
 		goal = &c
 	}
 	return tasks, loop, goal, false
+}
+
+// activeLoop keeps recurring crons and finite wakes through the existing overdue grace period. The now argument makes
+// cache-hit retention use the same rule as a fresh scan without changing the transcript parser's deterministic clock.
+func activeLoop(l *proto.LoopInfo, now time.Time) *proto.LoopInfo {
+	if l == nil || l.Kind != "cron" && !l.NextAt.IsZero() && now.Sub(l.NextAt) >= 15*time.Minute {
+		return nil
+	}
+	c := *l
+	return &c
 }
 
 // bgWorkflows is the workflow runs the last backgroundTasks scan of path found, and their script files.
@@ -155,8 +163,7 @@ func (n *Node) bgPlan(path string) *proto.PlanInfo {
 	if sc.pending || sc.meta.Plan == nil {
 		return nil
 	}
-	p := *sc.meta.Plan
-	return &p
+	return sc.meta.Plan.Clone()
 }
 
 // bgReaders are scanBackground's 256 KiB buffers: every session list scans each growing transcript, and a fresh
@@ -180,9 +187,10 @@ func scanBackground(f *os.File, off *int64, m *transcript.Meta, size int64) {
 		at += int64(len(line))
 		if err == bufio.ErrBufferFull {
 			// While a fallback is active, a large reply can switch back and a large prompt can end a turn-scoped
-			// fallback. Keep those rows whole; request blobs only repeat history and are still skipped.
+			// fallback. Keep those rows and compaction boundaries whole; request blobs only repeat history.
 			if !long && (m.ModelFallback != nil || bytes.Contains(line, []byte("model_refusal_")) ||
-				bytes.Contains(line, []byte(`"type":"assistant"`))) &&
+				bytes.Contains(line, []byte(`"type":"assistant"`)) || bytes.Contains(line, []byte(`"type":"compacted"`)) ||
+				bytes.Contains(line, []byte(`"compact_boundary"`))) &&
 				!bytes.Contains(line, []byte(`"type":"api-request-blob"`)) {
 				refusalLine = append(refusalLine[:0], line...)
 			} else if refusalLine != nil {
@@ -209,6 +217,7 @@ func scanBackground(f *os.File, off *int64, m *transcript.Meta, size int64) {
 		}
 		if !long {
 			m.ObserveNamingMetadata(line)
+			m.ObserveSpeed(line)
 		} else if refusalLine != nil {
 			m.ObserveNamingMetadata(refusalLine)
 		}

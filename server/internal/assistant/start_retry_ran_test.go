@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,8 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,16 +22,6 @@ func launcherRetryDBHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	_, f := launcherRetryHub(t)
 	return newServiceOn(t, f, todoTestDB(t)), f
-}
-
-// retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
-func retryMoves(s *Service, conversation, todo, from, to string) bool {
-	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
-		var b startRemedyBody
-		_ = json.Unmarshal(it.Body, &b)
-		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
-	})
 }
 
 // A task whose tier or start-defaults policy chose launcher work names no launcher itself. "Use claude instead"
@@ -50,8 +42,9 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 		t.Run(c.name, func(t *testing.T) {
 			s, f := launcherRetryDBHub(t)
 			ctx := context.Background()
-			setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MachineID = "server" })
-			saveTier(t, s, "fast", ModelTier{Launcher: "work"})
+			conv := "retry_" + randomHex(6)
+			setSettings(t, s, func(v *Settings) { v.Main = conv; v.MachineID = "server" })
+			saveTier(t, s, "fast", models.ModelTier{Launcher: "work"})
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {
@@ -65,7 +58,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			f.failStart = c.failure
 			f.mu.Unlock()
 			args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
-			res, err := s.toolTaskPlan(ctx, "conv1", args)
+			res, err := s.toolTaskPlan(ctx, conv, args)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,7 +80,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			}
 			if c.tool {
 				args, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "work's key is refused", "launcher": "claude"})
-				res, err := s.toolTaskRetry(ctx, "conv1", args)
+				res, err := s.toolTaskRetry(ctx, conv, args)
 				if err != nil || !strings.Contains(res, "with launcher claude") {
 					t.Fatalf("task_retry: %q %v", res, err)
 				}
@@ -102,8 +95,8 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			if pt := p.Tasks[i]; pt.Launcher != "claude" || pt.Tier != "" || !strings.Contains(pt.Why, "改用 claude 重新开始：work 在 box 上没开起来") {
 				t.Fatalf("plan task %+v", pt)
 			}
-			if !retryMoves(s, "conv1", todo.ID, "work", "claude") {
-				t.Fatalf("the move from work is not in the task's history: %s", feedKinds(s, "conv1"))
+			if !retryMoves(s, conv, todo.ID, "work", "claude") {
+				t.Fatalf("the move from work is not in the task's history: %s", feedKinds(s, conv))
 			}
 		})
 	}

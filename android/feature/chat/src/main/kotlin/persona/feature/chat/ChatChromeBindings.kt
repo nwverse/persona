@@ -5,6 +5,7 @@ import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.SessionFiles
 import persona.core.domain.sort.SessionRenamer
+import persona.core.navigation.DecisionSource
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -23,6 +24,10 @@ data class ChatChromeBindings(
     /** Worktree status and removal for Close Agent / Delete Chat (#4532), by the group's own machine ids; null: none offered. */
     val worktrees: (() -> persona.core.contracts.api.AgentCreationService?)? = null,
     val onOpenSession: ((SessionKey) -> Unit)? = null,
+    /** Opens a subagent's full detail view without redirecting back to its parent. */
+    val onOpenSubagent: ((SessionKey) -> Unit)? = null,
+    /** Opens Session Overview focused on its Subagents section (e.g. from parent-row rollup tap). */
+    val openSubagents: Boolean = false,
     /**
      * Opens a side session's own chat over this one (#7944, `ChatRoute.side`): from the header's Side sessions, and
      * when a link to a side landed on its parent. Null: sides are not offered.
@@ -36,12 +41,17 @@ data class ChatChromeBindings(
      */
     val waiting: List<WaitingRequest> = emptyList(),
     val onOpenRequest: ((SessionKey, requestId: String) -> Unit)? = null,
+    val decisionSource: DecisionSource? = null,
+    /** A task's source chat opens over the pager and keeps the Assistant's selection. */
+    val onOpenDecisionSource: ((SessionKey, toolUseId: String?) -> Unit)? = null,
     /** Opens an assistant conversation (a branch of the Persona conversation, web `forkAt`); null: assistant branches are not offered. */
     val onOpenAssistant: ((SessionKey) -> Unit)? = null,
     val onConnectionDetails: (() -> Unit)? = null,
     val renamer: SessionRenamer? = null,
     /** Read-only access to the session's machine: the photos sent with messages (`<attached_images>`) load from it. */
     val files: SessionFiles? = null,
+    /** The hub group identity for scoping local machine-file caches across multi-hub sessions. */
+    val hubScope: String = "",
     /** Opens the session's machine's ports on the phone (docs/operations/ports.md); null: port links open as plain pages. */
     val ports: persona.core.contracts.api.PortOpener? = null,
     /**
@@ -49,10 +59,13 @@ data class ChatChromeBindings(
      * it names one; null: paths are not offered.
      */
     val onOpenPath: ((path: String, line: Int?) -> Unit)? = null,
+    /** Opens an absolute file path on a paired computer inside the app (`persona://file/<machine>/<path>`). */
+    val onOpenMachineFile: ((machineId: String, path: String) -> Unit)? = null,
     /** The assistant conversation's tasks (docs/assistant/unified-entry.md); null for an agent's chat. */
     val tasks: persona.core.domain.tasks.TasksStore? = null,
     val onOpenTodo: ((String) -> Unit)? = null,
     val assistantManagement: persona.core.contracts.api.AssistantManagement? = null,
+    val execution: persona.core.contracts.api.ExecutionConfig? = null,
     val inboxTrays: persona.core.contracts.api.AssistantInboxTrays? = null,
     val inboxScope: String? = null,
     val agentShares: (() -> persona.core.contracts.api.AgentShares)? = null,
@@ -72,6 +85,14 @@ data class ChatChromeBindings(
     val leaderConversations: Set<String> = emptySet(),
     /** Parent/child rows resolved for a cold link outside the root page; not list membership. */
     val lookupRows: List<persona.core.contracts.Session> = emptyList(),
+    /** Fork copies into a new session without mutating the source, so a stopped history preview may still provide it. */
+    val forkActions: ChatActions? = actions,
+    /** Explicit Codex takeover / continuation actions, also available when previewing an offline codex_history session. */
+    val takeoverActions: ChatActions? = actions,
+    /** Hub setting `use_herdr_tab_name`: promotes the herdr tab name to main title and uses the unified Rename dialog (#13899). */
+    val preferHerdrTabName: Boolean = false,
+    /** Independent session review and second-opinion API for this hub group; null when read-only or unavailable. */
+    val review: persona.core.contracts.api.ReviewApi? = null,
 )
 
 /** Where a branch made by "Branch to new chat" opens: an assistant's branch is an assistant conversation, an agent's an agent chat. */

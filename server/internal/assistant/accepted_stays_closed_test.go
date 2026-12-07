@@ -120,7 +120,12 @@ func closedUnchanged(t *testing.T, s *Service, was Todo) {
 // doneAndReviewed is a plan-started supervised task whose agent finished, told as waiting for review.
 func doneAndReviewed(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f, todo := newSupervisedService(t)
+	return doneAndReviewedWithOpts(t, Options{})
+}
+
+func doneAndReviewedWithOpts(t *testing.T, opts Options) (*Service, *fakeHub, Todo) {
+	t.Helper()
+	s, f, todo := newSupervisedServiceWithOpts(t, nil, opts)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "Fixed it: PR https://github.com/o/r/pull/77 is merged", 0)
 	waitFor(t, "the review message", func() bool { return supervisionOf(s, f, todo.ID).notices == 1 })
@@ -305,7 +310,7 @@ func TestAcceptedPlanTaskReopensWhenItsConversationSendsMore(t *testing.T) {
 				f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status,
 					State: state, UpdatedAt: time.Now()})
 				if state == proto.StateWorking {
-					s.taskWorking(ctx, "box", sid)
+					s.taskWorking(ctx, "box", sid, startRow{})
 				}
 			}
 			done := time.Now()
@@ -396,7 +401,7 @@ func TestAcceptedPlanTaskReopensForACardMessageAfterItsAgentStopped(t *testing.T
 		f.setSessions("box", stopped, proto.Session{SessionID: body.NewAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 			Status: status, State: state, LastText: text, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", body.NewAgent)
+			s.taskWorking(ctx, "box", body.NewAgent, startRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", body.NewAgent)
 		}

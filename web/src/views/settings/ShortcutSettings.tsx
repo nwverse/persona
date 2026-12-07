@@ -4,7 +4,6 @@
 // this browser (lib/shortcuts.ts). docs/web/web.md "Keyboard shortcuts".
 import { useEffect, useState } from "react";
 import {
-  checkBinding,
   chordParts,
   clearBinding,
   conflictOf,
@@ -13,22 +12,19 @@ import {
   getConfigured,
   holdShortcuts,
   isDefault,
-  LOCAL_SHORTCUTS,
   modName,
   replaceBinding,
   resetAllBindings,
   resetBinding,
-  SCOPE_LABEL,
-  SHORTCUTS,
   setBinding,
   setShortcutEnabled,
   setShortcutsOn,
-  shortcutDef,
   useBindings,
   useShortcutPrefs,
   type ShortcutDef,
   type ShortcutScope,
 } from "../../lib/shortcuts";
+import { checkBinding, LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS, shortcutDef } from "../../lib/shortcut-catalog";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Kbd } from "../../ui/atoms";
 import { Group, Row, RowConfirm, Switch } from "./SettingsParts";

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The channels are the assistant's (internal/assistant, channels*.go and feishu*.go; docs/extensions/channels.md): which
@@ -66,6 +67,10 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 	delete(p, assistantwire.ClarificationProofParam)
 	delete(p, assistantwire.ClarificationInteractionParam)
 	if h.store != nil {
+		if !h.quiesce.begin() {
+			return i18n.Err("hub-selfupdate.err_quiesced")
+		}
+		defer h.quiesce.end()
 		state, err := h.store.ClaimSend(ctx, id, m.cfg.ID, sid)
 		switch {
 		case err != nil:
@@ -73,7 +78,8 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 		case state == sendDelivered:
 			return nil
 		case state == sendSending || state == sendUnknown:
-			return i18n.Err("hub-assistant_channels.send_in_doubt")
+			return &rpc.Error{Code: assistantwire.CodeChannelSendInDoubt, Message: i18n.T(i18n.From(ctx), "hub-assistant_channels.send_in_doubt"),
+				Data: json.RawMessage(`{"delivered":"unknown"}`)}
 		}
 	}
 	if token != "" {

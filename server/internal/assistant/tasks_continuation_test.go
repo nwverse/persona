@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -187,8 +189,17 @@ func TestContinuationUnknownComputerDoesNotPermitReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res, "cannot confirm") || todoCount(e.s) != 1 || len(e.f.starts) != 0 {
-		t.Fatalf("an unconfirmed predecessor permitted a replacement: %q", res)
+	// Continuing from machine "unknown" onto "box" is a cross-machine handoff, so task_plan waits for owner Start.
+	planID := planIDRe.FindString(res)
+	if planID == "" || !strings.Contains(res, "nothing has started") {
+		t.Fatalf("expected cross-machine continuation card before Start, got: %q", res)
+	}
+	started, err := e.s.startPlan(ownerStart(context.Background()), planID, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(started.Tasks) != 1 || !strings.Contains(started.Tasks[0].Error, "cannot confirm") || todoCount(e.s) != 1 || len(e.f.starts) != 0 {
+		t.Fatalf("an unconfirmed predecessor permitted a replacement: %+v", started.Tasks)
 	}
 	if todoNow(e.s, "todo_x").Agents[0].ReleasedAt != nil {
 		t.Fatal("unknown predecessor was released without confirmation")
@@ -478,11 +489,11 @@ func TestContinuationTakeoverHoldPreventsConcurrentReplacement(t *testing.T) {
 	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	task := PlanTask{ReuseTodo: "todo_x", Continues: "todo_x"}
-	if _, err := e.s.takeTodoForTask(ctx, "first-plan", "m1", task); err != nil {
+	if _, err := e.s.takeTodoForTask(ctx, "first-plan", "m1", &task); err != nil {
 		t.Fatal(err)
 	}
 	defer e.s.releaseTakenTodo("todo_x")
-	if _, err := e.s.takeTodoForTask(ctx, "second-plan", "m1", task); err == nil || !strings.Contains(err.Error(), "another plan") {
+	if _, err := e.s.takeTodoForTask(ctx, "second-plan", "m1", &task); err == nil || !strings.Contains(err.Error(), "another plan") {
 		t.Fatalf("concurrent continuation was not refused: %v", err)
 	}
 	if len(e.f.stopped) != 1 || todoCount(e.s) != 1 {

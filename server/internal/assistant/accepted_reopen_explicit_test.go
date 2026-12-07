@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,7 +66,7 @@ func longTurn(s *Service, f *fakeHub, status, text string) {
 	ctx := context.Background()
 	longRow(f, status, text)
 	if status == proto.StatusWorking {
-		s.taskWorking(ctx, "box", longAgent)
+		s.taskWorking(ctx, "box", longAgent, startRow{})
 	} else {
 		s.taskTurnEnded(ctx, "box", longAgent)
 	}
@@ -109,24 +108,25 @@ func acceptedPlanTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	return s, f, accepted
 }
 
-// acceptedByBackground is plannedTask with the background supervisor on (as by default), its agent's work done and
-// accepted by the background supervisor bg for the main conversation (the ledger still names conv1), the clock past
-// the acceptance.
+// acceptedByBackground is plannedTask with a real pre-#5732 notice delivered to an existing legacy background
+// supervisor bg. That supervisor accepts the old task for the main conversation (the ledger still names conv1), and
+// the clock moves past the acceptance. No replacement background conversation is created.
 func acceptedByBackground(t *testing.T) (s *Service, f *fakeHub, accepted Todo, bg string) {
 	t.Helper()
 	s, f, todo := plannedTask(t, nil)
-	s.noBackground = false // on, as by default (newBackgroundService)
-	f.mu.Lock()
-	f.made = 100
-	f.mu.Unlock()
+	s.noBackground = false
+	bg = "bg1"
+	f.known[bg] = true
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: bg, MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = bg, "server" })
 	longTurn(s, f, proto.StatusWorking, "")
 	longTurn(s, f, proto.StatusDone, "Fixed it: PR https://github.com/o/r/pull/77 is merged")
-	bg = backgroundID(t, s)
-	listBackground(t, s, f, bg)
-	waitFor(t, "the background supervisor's review message", func() bool { return len(f.noticesTo(bg)) == 1 })
+	tellLegacyBackground(t, s, f, todo.ID, bg)
 	if _, err := runJSON(t, s, bg, "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewAccepted,
 		"note": "Checked the PR and the screenshots", "checks": completeReviewChecks(todoNow(s, todo.ID))}); err != nil {
-		t.Fatalf("the background supervisor's accept: %v", err)
+		t.Fatalf("the legacy background supervisor's accept: %v", err)
 	}
 	settleService(t, s)
 	accepted = todoNow(s, todo.ID)
@@ -232,9 +232,9 @@ func sessionSends(f *fakeHub) int {
 	return n
 }
 
-// The background supervisor accepts the main conversation's plan-started task (its ledger keeps the main conversation
-// as the supervisor), then sends its agent more: the task opens again, and the work it asked for is judged and waits
-// for its review again. Another conversation's send before it leaves the task closed.
+// The legacy background supervisor accepts the main conversation's old plan-started task (its ledger keeps the main
+// conversation as the supervisor), then sends its agent more: the task opens again, and the work it asked for is
+// judged and waits for main's review under #5732. Another conversation's send before it leaves the task closed.
 func TestBackgroundSupervisorReopensATaskItAccepted(t *testing.T) {
 	for _, tool := range []string{"agent_send", "agent_interrupt"} {
 		t.Run(tool, func(t *testing.T) {
@@ -249,7 +249,7 @@ func TestBackgroundSupervisorReopensATaskItAccepted(t *testing.T) {
 			longTurn(s, f, proto.StatusDone, "The other dashboard looks fine")
 			closedUnchanged(t, s, accepted)
 
-			told := len(f.noticesTo(bg))
+			told := len(f.noticesTo("conv1"))
 			if err := sendTo(t, s, tool, bg, "Add the landscape case to the tests"); err != nil {
 				t.Fatalf("%s from the background supervisor: %v", tool, err)
 			}
@@ -259,7 +259,7 @@ func TestBackgroundSupervisorReopensATaskItAccepted(t *testing.T) {
 			}
 			longTurn(s, f, proto.StatusDone, "Landscape covered: PR https://github.com/o/r/pull/78 is merged")
 			waitFor(t, "the review again", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
-			waitFor(t, "the background supervisor's next review message", func() bool { return len(f.noticesTo(bg)) > told })
+			waitFor(t, "main's next review message", func() bool { return len(f.noticesTo("conv1")) > told })
 		})
 	}
 }
@@ -708,7 +708,7 @@ func TestMoreForAnAcceptedTaskSurvivesARestartBeforeItsAnswer(t *testing.T) {
 // sendsKeepFails is a database whose next read, or next write, of the kept sends (sendsOutKey) fails once when armed;
 // everything else works as the database does.
 type sendsKeepFails struct {
-	*db.DB
+	DB                  *db.DB
 	mu                  sync.Mutex
 	failRead, failWrite bool
 }
@@ -763,7 +763,7 @@ func TestASendOfMoreThatCannotBeKeptIsNotSent(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				database := &sendsKeepFails{DB: taskRecoveryDatabase(t)}
-				s, f, accepted := acceptedPlanTask(t, database)
+				s, f, accepted := acceptedPlanTask(t, overrideDB(database.DB, database))
 				before := sessionSends(f)
 				database.arm(read, !read)
 				err := sendVia(t, s, via, "conv1", accepted.ID, "Please cover the landscape case too")
@@ -826,7 +826,7 @@ func TestARefusedSendIsForgottenWhenItsCleanupWriteFails(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				ctx := context.Background()
 				database := &sendsKeepFails{DB: taskRecoveryDatabase(t)}
-				s, f, accepted := acceptedPlanTask(t, database)
+				s, f, accepted := acceptedPlanTask(t, overrideDB(database.DB, database))
 				failSends(f, nodeRefused)
 				beforeSend(f, func() {
 					if meanwhile {
@@ -874,9 +874,9 @@ func TestARefusedSendIsForgottenWhenItsCleanupWriteFails(t *testing.T) {
 }
 
 // A turn of the agent starts while a send of more for its accepted task is out, and is held for the send's answer;
-// before the turn ends, the agent goes to another task, an open one. The turn's end is that task's (taken and judged:
-// done), not put off for the answer, and nothing stays kept for the accepted task; the answer, unknown, leaves the
-// accepted task closed.
+// before the turn ends, the agent goes to another task, a legacy open one. The turn's end is that task's (taken and
+// judged: delivered, waiting for main's review rather than automatically closed), not put off for the answer, and
+// nothing stays kept for the accepted task; the answer, unknown, leaves the accepted task closed.
 func TestAHeldTurnOfAnAgentThatWentToAnotherTaskIsThatTasks(t *testing.T) {
 	ctx := context.Background()
 	database := taskRecoveryDatabase(t)
@@ -903,8 +903,8 @@ func TestAHeldTurnOfAnAgentThatWentToAnotherTaskIsThatTasks(t *testing.T) {
 	}
 	note.sent(ctx, context.DeadlineExceeded)
 	closedUnchanged(t, s, accepted)
-	if got := todoNow(s, other.ID); got.DoneAt == nil || got.DoneBy != db.DoneByAuto {
-		t.Fatalf("the other task's turn end was not judged: %+v", got)
+	if got := todoNow(s, other.ID); got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != reviewPending || got.Check == nil {
+		t.Fatalf("the other task's turn end was not judged for main review: %+v", got)
 	}
 }
 
@@ -1022,46 +1022,6 @@ func TestAQuitCommandLeavesAnAcceptedTaskClosed(t *testing.T) {
 	}
 }
 
-// A message on an accepted task's card reopens that task only. Its agent is handed to another task of the same
-// conversation, accepted too, while the card's message looks its agents up: the message goes to the agent as before,
-// and neither task opens again, not even on the agent's next turn.
-func TestACardMessageReopensOnlyItsOwnTask(t *testing.T) {
-	ctx := context.Background()
-	s, f, accepted := acceptedPlanTask(t, nil)
-	now := time.Now()
-	putTodo(s, Todo{ID: "todo_b", Title: "Tidy the release notes", Origin: "conv1", CreatedAt: now, UpdatedAt: now,
-		Supervision: &Supervision{Supervisor: "conv1", State: reviewAccepted, Reviews: []TaskReview{{At: now, Verdict: reviewAccepted}}}})
-	var other Todo
-	f.mu.Lock()
-	f.afterList = map[string]func(){"box": func() { // the agents of the card's task were just read
-		if err := s.linkTodoAgent(ctx, "todo_b", "box", longAgent, "", "/code/app", "claude"); err != nil {
-			t.Errorf("hand the agent to the other task: %v", err)
-			return
-		}
-		done := time.Now()
-		s.applyTodoRow(ctx, "todo_b", db.TodoRow{ID: "todo_b", Title: "Tidy the release notes", Origin: "conv1", CreatedAt: now,
-			UpdatedAt: done, DoneAt: &done, DoneBy: db.DoneByReview}, nil)
-		other = todoNow(s, "todo_b")
-	}}
-	f.mu.Unlock()
-	// Only the card message's own look at the agents runs the hook: the token sync the acceptance started may still be
-	// listing box.
-	if _, err := s.routeToTask(listHooked(ctx), "conv1", accepted.ID, "Please cover the landscape case too"); err != nil {
-		t.Fatalf("the card message: %v", err)
-	}
-	if other.ID == "" || other.DoneAt == nil || other.DoneBy != db.DoneByReview || !slices.ContainsFunc(other.Agents, func(a TodoAgent) bool {
-		return a.SessionID == longAgent && a.ReleasedAt == nil
-	}) {
-		t.Fatalf("the other task did not take the agent and close: %+v", other)
-	}
-	closedUnchanged(t, s, other)
-	if got := todoNow(s, accepted.ID); got.DoneAt == nil {
-		t.Fatalf("the card's task opened again without its agent: %+v", got)
-	}
-	longTurn(s, f, proto.StatusWorking, "")
-	closedUnchanged(t, s, other)
-}
-
 // A turn of the agent starts while a send of more for its accepted task is out, and is held for its answer; the answer
 // (taken, or unknown) opens the task and takes the turn up. In between, the task is open, so the agent is no longer its
 // closed task's: a write of the kept sends then (one for the turn's own end that came before the answer, another
@@ -1155,7 +1115,7 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 			var keep *sendsKeepFails
 			if c.restart || c.readFails {
 				keep = &sendsKeepFails{DB: taskRecoveryDatabase(t)}
-				st = keep
+				st = overrideDB(keep.DB, keep)
 			}
 			s, f, accepted := acceptedPlanTask(t, st)
 			note, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
@@ -1170,7 +1130,7 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 			}
 			closedUnchanged(t, s, accepted)
 			if c.readFails {
-				s, f = newQuietServiceOn(t, keep)
+				s, f = newQuietServiceOn(t, overrideDB(keep.DB, keep))
 				f.judge = `{"verdict":"done","reason":"merged"}`
 				keep.arm(true, false)
 				s.recoverSendsOut(ctx) // as Run does when the manager starts: the read fails
@@ -1201,7 +1161,7 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 				if kept := keptSends(t, keep.DB); len(kept) != 0 {
 					t.Fatalf("still kept after the acceptance again: %+v", kept)
 				}
-				s, f = newQuietServiceOn(t, keep)
+				s, f = newQuietServiceOn(t, overrideDB(keep.DB, keep))
 				f.judge = `{"verdict":"done","reason":"merged"}`
 				s.recoverSendsOut(ctx) // as Run does when the manager starts
 				before = supervisionOf(s, f, accepted.ID)

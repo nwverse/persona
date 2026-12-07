@@ -1,12 +1,12 @@
-Send what the user asked for to an Agent. A busy Agent may queue it. A stopped Agent needs resume and resume_why if this work needs its context. Only a recorded idle, task completion or restart stop permits that. For user and unknown stops use the user's Resume. It must be supervised (give task unless on an open task of yours). A nearly full Agent is compacted first. For unrelated work use agent_start. Unsure: ask_user. A branch that never ran starts on its first message. Only /exit or /quit stops a running Agent and keeps the tab. The owner's controls close another conversation's Agent.
+Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
 
 For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
 
-From the main conversation, give task to supervise new work, including done_when in text. More on your existing task keeps its title and updates its criteria. A different title, the user's own to-do or another conversation's task is refused. A failed send creates no task. Omit task for a reply, nudge or decision.
+Give task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.
 
-Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement starts its wait for the receiving Agent's result.
+Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).
 
-`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.
+`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -27,6 +27,10 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
     "text": {
       "type": "string"
     },
+    "inbox_item": {
+      "type": "string",
+      "description": "Inbox ID to link to the task. Omit to skip linking."
+    },
     "resume": {
       "type": "boolean",
       "description": "resume this stopped agent with its context, text as its first message"
@@ -34,6 +38,10 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
     "resume_why": {
       "type": "string",
       "description": "shown to the user"
+    },
+    "todo_id": {
+      "type": "string",
+      "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
     },
     "dismiss_notice": {
       "type": "boolean",
@@ -59,12 +67,12 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
     },
     "task": {
       "type": ["object", "null"],
-      "description": "new work: make it your supervised task first (main conversation only); null for a reply",
+      "description": "new work: make it your supervised task first (main or a lead); null for a reply",
       "additionalProperties": false,
       "properties": {
         "title": {
           "type": "string",
-          "description": "the task in a short line (Chinese, under 20 characters)"
+          "description": "{{if eq .Lang "en"}}the task in a short line (English, under 20 characters){{else if eq .Lang "ja"}}短いタスク名（日本語、20文字未満）{{else}}the task in a short line (Chinese, under 20 characters){{end}}"
         },
         "done_when": {
           "type": "array",

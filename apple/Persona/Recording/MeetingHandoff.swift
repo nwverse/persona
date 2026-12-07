@@ -1,4 +1,3 @@
-#if os(iOS) || os(visionOS)
 import SwiftUI
 
 /// Handing a meeting to an Agent after it (#8852, docs/assistant/meeting-minutes.md "Handing a meeting to an Agent
@@ -90,8 +89,8 @@ nonisolated struct MeetingHandoff: Decodable, Equatable, Sendable {
 #if os(iOS)
 extension MeetingHandoff {
     /// The Agents a meeting can be handed to, latest first: Hand to AI's (taking messages, live, on a computer online
-    /// now), of the hub the meeting is on, that may hear a meeting (`MeetingAttendees.mayAttend`: not Allow All, not a
-    /// work computer, not another manager's), and not a subagent or one cut off by a restart, as the hub refuses those.
+    /// now), of the hub the meeting is on, that may hear a meeting (`MeetingAttendees.mayAttend`: not Allow All, not
+    /// another manager's), and not a subagent or one cut off by a restart, as the hub refuses those.
     @MainActor static func agents(_ model: AppModel) -> [Session] {
         let group = model.hub?.group ?? ""
         return InboxHandOffModel.agents(model.allSessions, limit: .max) { model.machine($0)?.online == true }
@@ -297,5 +296,4 @@ struct MeetingHandoffSheet: View {
         }
     }
 }
-#endif
 #endif

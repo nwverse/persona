@@ -38,6 +38,11 @@ healthConnect = "1.1.0-alpha08"
 turbine = "1.2.1"
 haze = "2.0.1"
 glance = "1.2.0"
+picoSpatialBom = "6.3.4"
+appcompat = "1.7.0"
+annotation = "1.9.1"
+lifecycleSpatial = "2.8.7"
+appfunctions = "1.0.0"
 
 [libraries]
 androidx-material3-adaptive = { module = "androidx.compose.material3.adaptive:adaptive", version.ref = "materialAdaptive" }
@@ -83,6 +88,7 @@ jsch = { module = "com.github.mwiede:jsch", version.ref = "jsch" }
 sshd-core = { module = "org.apache.sshd:sshd-core", version.ref = "sshd" }
 eddsa = { module = "net.i2p.crypto:eddsa", version.ref = "eddsa" }
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
+coil-gif = { module = "io.coil-kt.coil3:coil-gif", version.ref = "coil" }
 coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version.ref = "coil" }
 markdown = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "markdown" }
 androidx-work = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
@@ -95,6 +101,17 @@ haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
 haze-blur = { module = "dev.chrisbanes.haze:haze-blur", version.ref = "haze" }
 haze-glass = { module = "dev.chrisbanes.haze:haze-glass", version.ref = "haze" }
 glance-appwidget = { module = "androidx.glance:glance-appwidget", version.ref = "glance" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
+androidx-annotation = { module = "androidx.annotation:annotation", version.ref = "annotation" }
+androidx-lifecycle-spatial = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycleSpatial" }
+androidx-appfunctions = { module = "androidx.appfunctions:appfunctions", version.ref = "appfunctions" }
+androidx-appfunctions-compiler = { module = "androidx.appfunctions:appfunctions-compiler", version.ref = "appfunctions" }
+pico-spatial-bom = { group = "com.pico.spatial", name = "bom", version.ref = "picoSpatialBom" }
+pico-spatial-core = { group = "com.pico.spatial.core", name = "core" }
+pico-spatial-foundation = { group = "com.pico.spatial.foundation", name = "foundation" }
+pico-spatial-ui-platform = { group = "com.pico.spatial.ui", name = "platform" }
+pico-spatial-ui-foundation = { group = "com.pico.spatial.ui", name = "foundation" }
+pico-spatial-ui-design = { group = "com.pico.spatial.ui", name = "design" }
 
 [plugins]
 hilt = { id = "com.google.dagger.hilt.android", version.ref = "hilt" }

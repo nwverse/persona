@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { envValue, stateDir, prepareStateDir, isAssistantDir } from '../lib/identity.js'
-import { LEGACY_LISTEN_PATH, defaultListenPathMatches, runtimeStorePath, wirePackageName, SNAPSHOT_RE } from '../lib/compat.js'
+import { LEGACY_LISTEN_PATH, defaultListenPathMatches, runtimeStorePath, wirePackageName, SNAPSHOT_RE, stripSnapshotBlocks } from '../lib/compat.js'
 import { PACKAGES, packageHash, readShipped, verifyPackage, selfPackage } from '../lib/package.js'
 import { upgrade } from '../lib/listen.js'
 import { alwaysAllowed, lastHost } from '../../pi/lib/map.js'
@@ -35,6 +35,20 @@ test('compat environment and existing root do not create an empty store', (t) =>
   mkdirSync(join(home, '.persona'))
   assert.throws(() => stateDir(home, {}), /independent state directories/)
   assert.equal(stateDir(home, { PERSONA_HOME: legacy }), legacy)
+})
+
+test('assistant and health workspaces recognize manager IDs only under a state root', () => {
+  const home = '/example'
+  const env = { PERSONA_HOME: '~/profile' }
+  for (const name of ['assistant', 'health', 'assistant-m-01aef', 'health-m-f0']) {
+    for (const root of ['.persona', '.jarvis', 'profile']) {
+      assert.equal(isAssistantDir(join(home, root, name), home, env), true)
+    }
+    assert.equal(isAssistantDir(join(home, 'project', name), home, env), false)
+  }
+  for (const name of ['assistant-bin', 'assistant-hooks', 'assistant-m-', 'health-m-AF', 'assistant-m-0g', 'health-m-a\n']) {
+    assert.equal(isAssistantDir(join(home, '.persona', name), home, env), false)
+  }
 })
 
 test('compat websocket selects only a protocol actually offered and still checks token', () => {
@@ -111,6 +125,8 @@ test('compat context only strips bare live snapshots and MCP aliases keep sessio
     assert.equal(cleanUserText(snapshot+' hello'), 'hello')
     const quoted = `<${scheme}-context source="user">keep</${scheme}-context>`
     assert.equal(quoted.replace(SNAPSHOT_RE,''), quoted)
+    const quotedWithInner = `<${scheme}-context kind="quote" title="Persona">\n正文含 <${scheme}-context> 标签\n</${scheme}-context>\n\n修`
+    assert.equal(stripSnapshotBlocks(snapshot + '\n\n' + quotedWithInner), quotedWithInner)
     // the view feedback after the snapshot is the model's too (#4335)
     assert.equal((snapshot+'<persona-view-errors>\nThe view v1 failed its check.\n</persona-view-errors>\nhello').replace(SNAPSHOT_RE,''), 'hello')
   }
@@ -120,5 +136,13 @@ test('compat context only strips bare live snapshots and MCP aliases keep sessio
   const home = temp(t)
   const bin = join(home,'.jarvis','bin','jarvisd')
   mkdirSync(dirname(bin),{recursive:true}); writeFileSync(bin,'binary')
-  assert.equal(daemonBinary(home,{}),bin)
+  assert.equal(daemonBinary(home,{platform:'linux'}),bin)
+  const stateHome = join(home, 'fixture-state')
+  assert.equal(daemonBinary(home, { personadBin: join(home, 'no-personad'), jarvisdBin: join(home, 'no-personad'), stateHome, platform: 'linux' }), join(stateHome, 'bin', 'personad'))
+  // Windows: personad.exe, which the bare name never found, so the assistant had no Persona tools.
+  const winHome = temp(t)
+  const exe = join(winHome,'.persona','bin','personad.exe')
+  mkdirSync(dirname(exe),{recursive:true}); writeFileSync(exe,'binary')
+  assert.equal(daemonBinary(winHome,{platform:'win32'}),exe)
+  assert.equal(daemonBinary(winHome,{stateHome,platform:'win32'}),join(stateHome,'bin','personad.exe'))
 })

@@ -6,6 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.hoisted(() => { window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia; });
 import { initI18n } from "../../i18n";
 import { credentialOwner, handleUnauthorized, setToken } from "../../lib/api";
+import { onDraftEvent, storeDraft, storedPageDraft } from "../../lib/drafts";
+import { chooseManager, resetManagerChoice, shownManager } from "../../lib/manager-choice";
+import { getState, reset as resetStore } from "../../lib/store";
 import { Toasts } from "../../ui/atoms";
 import { Repositories } from "./Repositories";
 
@@ -14,18 +17,32 @@ type Call = { path: string; init: RequestInit; answered?: boolean; answer: (body
 let root: Root, host: HTMLDivElement, calls: Call[];
 const identity = { provider: "gitlab", instance_url: "https://gitlab.com", path: "team/sub/sample", canonical_url: "https://gitlab.com/team/sub/sample" };
 const binding = { ...identity, id: "repo_sample", name: "Sample", aliases: ["demo"], purpose: "Public-safe sample", verified_at: "2026-11-12T00:00:00Z" };
-// An extension's source on a placeholder host (docs/extensions/repository-providers.md), and one that is switched off.
-const LIST = "/assistant/repositories", PROVIDERS = "/assistant/repositories/providers", PREVIEW = "/assistant/repositories/preview";
+const reference = {
+  provider: "reference", instance_url: "https://code.example.test", path: "Team/App", canonical_url: "https://code.example.test/Team/App",
+  id: "repo_ref", name: "App", verification_status: "unverified",
+};
+// An extension source and a node adapter source on placeholder hosts, plus one switched off.
+const LIST = "/assistant/repositories", CATALOG = LIST + "?include_references=true", PROVIDERS = "/assistant/repositories/providers", PREVIEW = "/assistant/repositories/preview";
 const builtins = [
-  { id: "github", name: "GitHub", builtin: true, hosts: ["github.com"], state: "available" },
-  { id: "gitlab", name: "GitLab", builtin: true, hosts: ["gitlab.com"], state: "available" },
+  { id: "github", name: "GitHub", builtin: true, hosts: ["github.com"], state: "available", source_kind: "builtin" },
+  { id: "gitlab", name: "GitLab", builtin: true, hosts: ["gitlab.com"], state: "available", source_kind: "builtin" },
 ];
-const acme = { id: "ext:acme-code/acme", name: "Acme Code", builtin: false, hosts: ["code.acme.test"], state: "available", link_kinds: [{ kind: "pull_request", label: "MR" }] };
-const offSource = { id: "ext:other-code/other", name: "Other Code", builtin: false, hosts: ["code.other.test"], state: "off" };
+const acme = { id: "ext:acme-code/acme", name: "Acme Code", builtin: false, hosts: ["code.acme.test"], state: "available", source_kind: "extension", link_kinds: [{ kind: "pull_request", label: "MR" }] };
+const offSource = { id: "ext:other-code/other", name: "Other Code", builtin: false, hosts: ["code.other.test"], state: "off", source_kind: "extension" };
+const nodeAcme = {
+  id: "node:acme-code", name: "Acme Node", builtin: false, hosts: ["code.example.com"], state: "available",
+  source_kind: "node_adapter", machines: ["m-work", "m-linux"], link_kinds: [{ kind: "pull_request", label: "MR" }],
+};
 const acmeIdentity = { provider: acme.id, instance_url: "https://code.acme.test", path: "acme-code/acme", canonical_url: "https://code.acme.test/acme-code/acme" };
 const acmeBinding = { ...acmeIdentity, id: "repo_acme", name: "Acme app", provider_name: "Acme Code", verified_at: "2026-11-12T00:00:00Z" };
+const nodeIdentity = { provider: nodeAcme.id, instance_url: "https://code.example.com", path: "team/app", canonical_url: "https://code.example.com/team/app" };
+const nodeBinding = { ...nodeIdentity, id: "repo_node", name: "Team App", provider_name: "Acme Node", verification_status: "verified", verified_at: "2026-12-04T08:00:00Z" };
 const text = () => document.body.textContent ?? "";
-const dialogText = () => document.querySelector('[role="dialog"]')?.textContent ?? "";
+const dialogText = () => document.querySelector('[role="dialog"][aria-modal="true"]')?.textContent ?? "";
+const connect = "Ask assistant to connect";
+const addSource = "Ask assistant to add a source";
+const saveReference = "Save as repository reference";
+const assistantDraft = () => storedPageDraft("persona-new");
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
   (b.textContent?.trim() === label || (["Edit", "Unbind"].includes(label) && b.textContent?.startsWith(`${label} `))) && !b.closest("[data-closing]"))!;
 const click = async (label: string) => act(async () => { expect(button(label), label).toBeTruthy(); button(label).click(); });
@@ -44,9 +61,9 @@ const choose = async (value: string) => act(async () => {
 });
 const render = async (manager = "assistant") => act(async () => root.render(<><Repositories key={manager} manager={manager} owner={credentialOwner()} /><Toasts /></>));
 /** Opens the list; an older manager's 404 for the sources (the default) means GitHub and GitLab only. */
-const open = async (rows: unknown[] = [], providers: { body: unknown; status?: number } = { body: { code: "repository_not_found", error: "not found" }, status: 404 }) => {
+const open = async (rows: unknown[] = [], providers: { body: unknown; status?: number } = { body: { code: "repository_not_found", error: "not found" }, status: 404 }, supportsReferences?: boolean) => {
   await render(); await click("Manage repositories");
-  await answer(pending(LIST), { manager: "assistant", repositories: rows });
+  await answer(pending(CATALOG), { manager: "assistant", catalog_revision: 0, repositories: rows, supports_repository_references: supportsReferences });
   await answer(pending(PROVIDERS), providers.body, providers.status);
 };
 const withSources = (...extra: unknown[]) => ({ body: { manager: "assistant", providers: [...builtins, ...extra] } });
@@ -54,6 +71,8 @@ const writes = () => calls.filter((c) => c.path !== PROVIDERS && (c.init.method 
 
 beforeEach(async () => {
   await initI18n("en"); setToken("synthetic-repository-session"); calls = [];
+  history.replaceState(null, "", "/settings?tab=persona");
+  storeDraft("persona-new", "");
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   vi.stubGlobal("fetch", vi.fn((url: RequestInfo | URL, init: RequestInit = {}) => new Promise<Response>((resolve, reject) => {
     init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
@@ -65,15 +84,114 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   act(() => { document.querySelectorAll<HTMLButtonElement>('[aria-live="polite"] button[aria-label]').forEach((b) => b.click()); });
-  act(() => root.unmount()); host.remove(); document.body.innerHTML = ""; handleUnauthorized(() => {}); vi.useRealTimers(); vi.unstubAllGlobals(); setToken(""); await initI18n("zh-Hans");
+  act(() => root.unmount()); host.remove(); document.body.innerHTML = ""; handleUnauthorized(() => {}); vi.useRealTimers(); vi.unstubAllGlobals(); setToken("");
+  resetManagerChoice(); resetStore(); storeDraft("persona-new", ""); await initI18n("zh-Hans");
+});
+
+it("hands an unsupported repository and its form details to a new assistant draft", async () => {
+  await open(); await click("Bind repository");
+  expect(button(connect)).toBeUndefined();
+  const url = "https://code.example.test/Example/Project";
+  await input("Repository URL", url);
+  expect(button(connect).closest('[role="dialog"]')).toBeTruthy();
+  expect(button("Check existence and save").disabled).toBe(true);
+  await input("Name (optional)", "Example project");
+  await input("Aliases (comma-separated, optional)", "example, project");
+  await input("Purpose (optional)", "Review changes");
+  await act(async () => { document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-expanded]')!.click(); });
+  await act(async () => { document.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1].click(); });
+
+  storeDraft("persona-new", "Previous draft");
+  await click(connect);
+  expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+  expect(location.pathname + location.search).toBe("/persona/new");
+  const draft = assistantDraft();
+  expect(draft).toContain("Node Repository Adapter");
+  expect(draft).toContain("docs/operations/node-repository-adapters.md");
+  expect(draft).toContain("~/.persona/repo-adapters.json");
+  expect(draft).not.toContain("repository_providers");
+  expect(draft).not.toContain("docs/extensions/repository-providers.md");
+  expect(draft).toContain("future repositories on the same host");
+  for (const line of [
+    "Repository URL: " + url, "Host: code.example.test", "Name: Example project",
+    "Aliases: example, project", "Purpose: Review changes", "Task follow-up: shared_branch",
+  ]) expect(draft.split("\n")).toContain(line);
+  expect(draft).not.toContain("Previous draft");
+  expect(writes()).toHaveLength(0);
+});
+
+it("strips userinfo and signed URL parameters before storing the assistant draft", async () => {
+  await open(); await click("Bind repository");
+  await input("Repository URL", "https://sample-login:sample-secret@" + "github.com/example/project?signature=sample-signature#sample-fragment");
+  await click(connect);
+  expect(assistantDraft()).toContain("Repository URL: https://github.com/example/project");
+  expect(assistantDraft()).not.toMatch(/sample-(login|secret|signature|fragment)/);
+  expect(location.pathname).toBe("/persona/new");
+  expect(writes()).toHaveLength(0);
+});
+
+it.each(["unsafe_target", "authentication", "unavailable", "inconclusive", "network"])("offers the handoff after a %s check failure", async (code) => {
+  await open(); await click("Bind repository");
+  await input("Repository URL", identity.canonical_url);
+  expect(button(connect)).toBeUndefined();
+  await click("Check existence and save");
+  expect(button(connect)).toBeUndefined();
+  await answer(pending(LIST, "POST"), { code: `repository_${code}`, error: "The repository check failed." }, 422);
+  expect(button(connect).parentElement?.querySelector('[role="alert"]')?.textContent).toBe("The repository check failed.");
+  await input("Repository URL", "https://gitlab.com/example/other");
+  expect(button(connect)).toBeUndefined();
+});
+
+it("opens a generic onboarding draft from the expanded panel without extension sources", async () => {
+  await render();
+  expect(button(addSource)).toBeUndefined();
+  await click("Manage repositories");
+  await answer(pending(CATALOG), { manager: "assistant", catalog_revision: 0, repositories: [] });
+  await click(addSource);
+  expect(location.pathname).toBe("/persona/new");
+  expect(assistantDraft()).toContain("Node Repository Adapter");
+  expect(assistantDraft()).toContain("docs/operations/node-repository-adapters.md");
+  expect(assistantDraft()).not.toContain("repository_providers");
+  expect(assistantDraft()).toContain("bind repositories");
+  expect(assistantDraft()).not.toContain("Repository URL:");
+  expect(writes()).toHaveLength(0);
+});
+
+it("opens a new draft for the selected manager from the Sources list", async () => {
+  chooseManager("work");
+  await render("work"); await click("Manage repositories");
+  await answer(pending(CATALOG), { manager: "work", catalog_revision: 0, repositories: [] });
+  await answer(pending(PROVIDERS), { manager: "work", providers: [...builtins, acme] });
+  expect(button(addSource).closest("[data-repository-sources]")).toBeTruthy();
+  await click(addSource);
+  expect(location.pathname + location.search).toBe("/persona/new");
+  expect(shownManager()).toBe("work");
+  expect(assistantDraft()).toContain("Node Repository Adapter");
+  expect(assistantDraft()).not.toContain("repository_providers");
+  expect(assistantDraft()).not.toContain("code.acme.test");
+});
+
+it("replaces the open new-chat composer's draft without adding a history entry", async () => {
+  history.replaceState(null, "", "/persona/new");
+  const entries = history.length;
+  const listener = vi.fn();
+  const off = onDraftEvent("persona-new", listener);
+  try {
+    await open(); await click(addSource);
+    expect(location.pathname).toBe("/persona/new");
+    expect(history.length).toBe(entries);
+    expect(listener).toHaveBeenCalledExactlyOnceWith({
+      type: "replace", text: expect.stringContaining("Node Repository Adapter"),
+    });
+  } finally { off(); }
 });
 
 it("loads only on demand and previews locally before existence-check/save", async () => {
   await render(); expect(calls).toHaveLength(0);
   await click("Manage repositories"); expect(text()).toContain("Loading");
   // The list first, its sources beside it.
-  expect(calls.map((c) => c.path)).toEqual([LIST, PROVIDERS]);
-  await answer(pending(LIST), { manager: "assistant", repositories: [] });
+  expect(calls.map((c) => c.path)).toEqual([CATALOG, PROVIDERS]);
+  await answer(pending(CATALOG), { manager: "assistant", catalog_revision: 0, repositories: [] });
   expect(text()).toContain("No repositories bound");
   await answer(pending(PROVIDERS), { manager: "assistant", providers: builtins });
   await click("Bind repository");
@@ -99,7 +217,7 @@ it("immediately replaces local identity and clears invalid input without preview
   await input("Repository URL", "https://token@" + "github.com/example/other");
   expect(button("Check existence and save").disabled).toBe(true);
   expect(document.querySelector('[data-repository-preview]')).toBeNull();
-  expect(calls.map((c) => c.path)).toEqual([LIST, PROVIDERS]);
+  expect(calls.map((c) => c.path)).toEqual([CATALOG, PROVIDERS]);
 });
 
 it("submits the canonical preview and leaves a failed check unsaved with its draft", async () => {
@@ -137,10 +255,10 @@ it("edits descriptive metadata and restores an unbound record with its single-us
 it("fences late reads and 401s when the manager changes", async () => {
   let unauthorized = 0; handleUnauthorized(() => { unauthorized++; });
   await render(); await click("Manage repositories");
-  const [oldList, oldSources] = [pending(LIST), pending(PROVIDERS)];
+  const [oldList, oldSources] = [pending(CATALOG), pending(PROVIDERS)];
   await render("work"); await click("Manage repositories");
-  const list = pending(LIST);
-  await answer(list, { manager: "work", repositories: [] });
+  const list = pending(CATALOG);
+  await answer(list, { manager: "work", catalog_revision: 0, repositories: [] });
   await answer(oldList, {}, 401);
   await answer(oldSources, { manager: "assistant", providers: [...builtins, acme] });
   expect(unauthorized).toBe(0); expect(text()).not.toContain(binding.purpose);
@@ -151,7 +269,7 @@ it("fences late reads and 401s when the manager changes", async () => {
 
 it("rejects an out-of-scope or malformed success instead of showing an empty state", async () => {
   await render(); await click("Manage repositories");
-  await answer(pending(LIST), { manager: "work", repositories: [binding] });
+  await answer(pending(CATALOG), { manager: "work", catalog_revision: 0, repositories: [binding] });
   expect(text()).toContain("Could not load repositories"); expect(text()).not.toContain("No repositories bound");
 });
 
@@ -234,6 +352,7 @@ it("asks an extension's source to read its address, detected by host, and saves 
   await input("Repository URL", "git@" + "code.acme.test:acme-code/acme.git");
   // The reading shows at once; nothing is sent until typing pauses, and Save waits for the identity.
   expect(dialogText()).toContain("Reading the address with Acme Code…");
+  expect(button(connect)).toBeUndefined();
   expect(calls.some((c) => c.path === PREVIEW)).toBe(false);
   expect(button("Check existence and save").disabled).toBe(true);
   await input("Repository URL", "https://code.acme.test/acme-code/acme/reviews/3");
@@ -248,6 +367,7 @@ it("asks an extension's source to read its address, detected by host, and saves 
   expect(preview.textContent).toContain("Acme Code · https://code.acme.test");
   expect(preview.textContent).toContain(acmeIdentity.canonical_url);
   expect(preview.textContent).toContain("Read by Acme Code; existence not yet checked");
+  expect(button(connect)).toBeUndefined();
   expect(preview.textContent).not.toContain("ext:");
   expect(dialogText()).toContain("Acme Code checks that the repository exists, with its own sign-in.");
   await click("Check existence and save");
@@ -270,10 +390,12 @@ it("shows the source's refusal and retires a read for an address that changed", 
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
     await answer(pending(PREVIEW, "POST"), { code: "repository_provider_not_found", error: "Acme Code can't find this repository." }, 422);
     expect(dialogText()).toContain("Acme Code can't find this repository.");
+    expect(button(connect)).toBeTruthy();
     expect(button("Check existence and save").disabled).toBe(true);
     // An address on another host is never sent to the source picked.
     await input("Repository URL", "https://code.elsewhere.test/acme-code/app");
     expect(dialogText()).toContain("Use an address on code.acme.test for Acme Code, without credentials.");
+    expect(button(connect)).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(calls.filter((c) => c.path === PREVIEW)).toHaveLength(2);
   } finally { vi.useRealTimers(); }
@@ -292,6 +414,7 @@ it("edits a saved extension repository's details with no preview, even with its 
   expect(select.selectedOptions[0].disabled).toBe(false);
   expect(select.selectedOptions[0].textContent).toBe("Acme Code (unavailable)");
   expect(document.querySelector("[data-repository-preview]")!.textContent).toContain("Only a changed repository identity is checked again.");
+  expect(button(connect)).toBeTruthy();
   await input("Name (optional)", "Renamed");
   await click("Save changes");
   expect(text()).toContain("Saving repository details");
@@ -314,6 +437,7 @@ it("keeps a repository whose source was uninstalled readable by its saved name, 
   expect(document.querySelector<HTMLSelectElement>('[role="dialog"] select')!.selectedOptions[0].textContent).toBe("Acme Code (unavailable)");
   await input("Repository URL", "https://code.acme.test/acme-code/other");
   expect(dialogText()).toContain("Acme Code is unavailable, so it can't read this address now.");
+  expect(button(connect)).toBeTruthy();
   expect(button("Save changes").disabled).toBe(true);
   expect(calls.some((c) => c.path === PREVIEW)).toBe(false);
 });
@@ -338,6 +462,7 @@ it("claims no state for an extension row while its sources could not be read, an
   expect(JSON.parse(preview.init.body as string)).toEqual({ url: "https://code.acme.test/acme-code/other", provider: acme.id });
   await answer(preview, { code: "repository_provider_off", error: "Acme Code is switched off." }, 409);
   expect(dialogText()).toContain("Acme Code is switched off.");
+  expect(button(connect)).toBeTruthy();
   expect(button("Save changes").disabled).toBe(true);
 });
 
@@ -382,6 +507,7 @@ it("asks a source again after it failed: Try again, or the address typed back", 
     expect(dialogText()).toContain("Extensions are still starting. Try again in a moment.");
     await click("Try again");
     expect(dialogText()).toContain("Reading the address with Acme Code…");
+    expect(button(connect)).toBeUndefined();
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
     await answer(pending(PREVIEW, "POST"), { code: "repository_provider_failed", error: "Acme Code failed: timed out." }, 422);
     expect(dialogText()).toContain("Acme Code failed: timed out.");
@@ -396,4 +522,205 @@ it("asks a source again after it failed: Try again, or the address typed back", 
   await answer(pending(PREVIEW, "POST"), { manager: "assistant", identity: acmeIdentity, provider_name: "Acme Code" });
   expect(document.querySelector("[data-repository-preview]")!.textContent).toContain(acmeIdentity.canonical_url);
   expect(button("Check existence and save").disabled).toBe(false);
+});
+
+it("folds the optional task follow-up preference by default, saves shared_branch, and reverts cleanly", async () => {
+  await open([binding]);
+  // Default (unset) row shows no workflow line.
+  expect(document.querySelector('[data-repository="repo_sample"] [data-repository-workflow]')).toBeNull();
+  await click("Edit");
+  const toggle = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button[aria-expanded]')].find((b) =>
+    b.textContent?.includes("Task follow-up (optional)"))!;
+  expect(toggle()).toBeTruthy();
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  // Folded by default: radio choices are not rendered yet.
+  expect(document.querySelector('[role="dialog"] [role="radiogroup"]')).toBeNull();
+  await act(async () => { toggle().click(); });
+  expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  const radios = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="radio"]')];
+  expect(radios).toHaveLength(2);
+  expect(radios[0].getAttribute("aria-checked")).toBe("true");
+  expect(radios[1].getAttribute("aria-checked")).toBe("false");
+  // Plain language only: no engineering jargon.
+  const copy = dialogText().toLowerCase();
+  expect(copy).not.toContain("worktree");
+  expect(copy).not.toContain("continues");
+  expect(copy).not.toContain("part_of");
+  // Pick shared feature branch and save.
+  await act(async () => { radios[1].click(); });
+  expect(radios[1].getAttribute("aria-checked")).toBe("true");
+  await click("Save changes");
+  const save = pending(`${LIST}/repo_sample`, "PUT");
+  expect(JSON.parse(save.init.body as string)).toMatchObject({ url: identity.canonical_url, task_workflow: "shared_branch" });
+  await answer(save, { manager: "assistant", repository: { ...binding, task_workflow: "shared_branch" } });
+  expect(document.querySelector('[data-repository="repo_sample"] [data-repository-workflow]')!.textContent).toBe("Task follow-up: Shared feature branch");
+  // Re-opening starts folded again, showing the current non-default choice on the header badge, and can revert to default.
+  await click("Edit");
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  expect(toggle().textContent).toContain("Shared feature branch");
+  await act(async () => { toggle().click(); });
+  const editRadios = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="radio"]')];
+  expect(editRadios[1].getAttribute("aria-checked")).toBe("true");
+  await act(async () => { editRadios[0].click(); });
+  await click("Save changes");
+  const revert = pending(`${LIST}/repo_sample`, "PUT");
+  expect(JSON.parse(revert.init.body as string)).not.toHaveProperty("task_workflow");
+  await answer(revert, { manager: "assistant", repository: binding });
+  expect(document.querySelector('[data-repository="repo_sample"] [data-repository-workflow]')).toBeNull();
+});
+
+it.each([
+  ["ssh://git@code.example.test:2222/Team/App.git", "https://code.example.test"],
+  ["git@[2001:db8::4]:Team/App.git", "https://[2001:db8::4]"],
+])("previews a custom repository at %s and only writes after the owner confirms", async (url, instance_url) => {
+  const expected = { ...reference, instance_url, canonical_url: instance_url + "/" + reference.path };
+  await open([], withSources(), true);
+  await click("Bind repository");
+  expect(button(saveReference)).toBeUndefined();
+  await input("Repository URL", url);
+  const prepare = async () => {
+    await click(saveReference);
+    const call = pending(PREVIEW, "POST");
+    expect(JSON.parse(call.init.body as string)).toMatchObject({ url, save_mode: "reference" });
+    await answer(call, { manager: "assistant", identity: expected, name: "App" });
+    expect(dialogText()).toContain(expected.canonical_url);
+    expect(dialogText()).toContain("App");
+  };
+  await prepare();
+  await click("Cancel");
+  expect(pending(LIST, "POST")).toBeUndefined();
+  await prepare();
+  await click(saveReference);
+  const save = pending(LIST, "POST");
+  expect(JSON.parse(save.init.body as string)).toMatchObject({ url, name: "App", save_mode: "reference" });
+  await answer(save, { manager: "assistant", repository: expected });
+  const row = document.querySelector('[data-repository="repo_ref"]')!;
+  expect(row.textContent).toContain("Unverified");
+  expect(row.textContent).not.toContain("Agent checked");
+});
+
+it("offers the reference action for a supported manager only after a checked save fails", async () => {
+  await open([], withSources(), true);
+  await click("Bind repository");
+  await input("Repository URL", identity.canonical_url);
+  expect(button(saveReference)).toBeUndefined();
+  await click("Check existence and save");
+  const save = pending(LIST, "POST");
+  expect(JSON.parse(save.init.body as string)).not.toHaveProperty("save_mode");
+  await answer(save, { code: "repository_unavailable", error: "The repository check failed." }, 422);
+  expect(button(saveReference)).toBeTruthy();
+  await click(saveReference);
+  expect(JSON.parse(pending(PREVIEW, "POST").init.body as string)).toMatchObject({
+    url: identity.canonical_url, save_mode: "reference",
+  });
+  expect(calls.filter((call) => call.path === LIST && call.init.method === "POST")).toHaveLength(1);
+});
+
+it("shows an Agent check link only on the row with evidence and edits the reference offline", async () => {
+  const agentCheck = "https://checks.example.test/runs/7";
+  await open([binding, { ...reference, agent_check_url: agentCheck }], withSources(), true);
+  const saved = document.querySelector('[data-repository="repo_ref"]')!;
+  expect(saved.querySelector("a")?.getAttribute("href")).toBe(agentCheck);
+  expect(saved.querySelector("a")?.textContent).toBe("Agent checked");
+  expect(document.querySelector('[data-repository="repo_sample"]')?.querySelector("a")).toBeNull();
+  await act(async () => saved.querySelector<HTMLButtonElement>("button")!.click());
+  await input("Name (optional)", "Renamed app");
+  await click("Save changes");
+  const save = pending(LIST + "/repo_ref", "PUT");
+  expect(JSON.parse(save.init.body as string)).toMatchObject({ url: reference.canonical_url, name: "Renamed app", save_mode: "reference" });
+  await answer(save, { manager: "assistant", repository: { ...reference, name: "Renamed app", agent_check_url: agentCheck } });
+  expect(text()).toContain("Renamed app");
+  expect(calls.some((call) => call.path === PREVIEW)).toBe(false);
+});
+
+it("lists node adapter sources with online computers, auto-detects and previews on host, and saves verified", async () => {
+  Object.assign(getState(), { machines: [{ id: "m-work", name: "Work Mac", online: true }] });
+  await open([], withSources(nodeAcme));
+  const sources = document.querySelector("[data-repository-sources]")!;
+  expect(sources.textContent).toContain("Your computers can provide sources for other code hosts.");
+  expect(sources.textContent).not.toContain("Extensions can add");
+  const nodeRow = sources.querySelector(`[data-repository-source="${nodeAcme.id}"]`)!;
+  expect(nodeRow.querySelector('[data-repository-mark="node"]')?.getAttribute("aria-hidden")).toBe("true");
+  expect(nodeRow.textContent).toContain("Acme Node");
+  expect(nodeRow.textContent).toContain("code.example.com");
+  expect(nodeRow.querySelector("[data-repository-source-machines]")!.textContent).toBe("Online on Work Mac, m-linux");
+  expect(text()).not.toContain("node:");
+
+  await click("Bind repository");
+  const options = [...document.querySelectorAll<HTMLOptionElement>('[role="dialog"] option')];
+  expect(options.map((o) => o.textContent)).toEqual(["Detect from public host", "GitHub / GitHub Enterprise", "GitLab", "Acme Node"]);
+
+  vi.useFakeTimers();
+  try {
+    await input("Repository URL", "https://code.example.com/team/app/merge_requests/12");
+    expect(dialogText()).toContain("Reading the address with Acme Node…");
+    expect(dialogText()).toContain("from an online computer configured with this source");
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  } finally { vi.useRealTimers(); }
+
+  const previewCall = pending(PREVIEW, "POST");
+  expect(JSON.parse(previewCall.init.body as string)).toEqual({
+    url: "https://code.example.com/team/app/merge_requests/12",
+    provider: nodeAcme.id,
+  });
+  await answer(previewCall, { manager: "assistant", identity: nodeIdentity, provider_name: "Acme Node" });
+
+  const previewEl = document.querySelector("[data-repository-preview]")!;
+  expect(previewEl.textContent).toContain("Acme Node · https://code.example.com · Online on Work Mac, m-linux");
+  expect(previewEl.textContent).toContain(nodeIdentity.canonical_url);
+  expect(previewEl.textContent).not.toContain("node:");
+
+  await click("Check existence and save");
+  const saveCall = pending(LIST, "POST");
+  expect(JSON.parse(saveCall.init.body as string)).toEqual({
+    url: nodeIdentity.canonical_url, provider: nodeAcme.id, name: "", aliases: [], purpose: "",
+  });
+  await answer(saveCall, { manager: "assistant", repository: nodeBinding });
+
+  const savedCard = document.querySelector('[data-repository="repo_node"]')!;
+  expect(savedCard.querySelector('[data-repository-mark="node"]')).toBeTruthy();
+  expect(savedCard.querySelector("[data-repository-source-name]")!.textContent).toContain("Acme Node");
+  expect(savedCard.querySelector("[data-repository-source-machines]")!.textContent).toContain("Online on Work Mac, m-linux");
+  expect(savedCard.textContent).toContain("Existence confirmed at");
+  expect(text()).not.toContain("node:");
+});
+
+it("keeps a saved node adapter repository viewable, editable and unbindable while its computers are offline", async () => {
+  await open([nodeBinding], withSources());
+  const row = document.querySelector('[data-repository="repo_node"]')!;
+  expect(row.querySelector('[data-repository-mark="node"]')).toBeTruthy();
+  expect(row.querySelector("[data-repository-source-name]")!.textContent).toContain("Acme Node");
+  expect(row.querySelector("[data-repository-source-name]")!.textContent).toContain("Unavailable");
+  expect(row.querySelector("[data-repository-note]")!.textContent).toContain("Acme Node is offline. Bring a computer configured with this source online");
+  expect(row.querySelector("[data-repository-note]")!.textContent).not.toMatch(/extension/i);
+
+  // Edit purpose offline without triggering /preview.
+  await click("Edit");
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!;
+  expect(select.value).toBe(nodeAcme.id);
+  expect(select.selectedOptions[0].textContent).toBe("Acme Node (unavailable)");
+  await input("Purpose (optional)", "Core backend service");
+  await click("Save changes");
+  const saveCall = pending(`${LIST}/repo_node`, "PUT");
+  expect(JSON.parse(saveCall.init.body as string)).toMatchObject({
+    url: nodeIdentity.canonical_url, provider: nodeAcme.id, purpose: "Core backend service",
+  });
+  expect(calls.some((c) => c.path === PREVIEW)).toBe(false);
+  await answer(saveCall, { manager: "assistant", repository: { ...nodeBinding, purpose: "Core backend service" } });
+  expect(document.querySelector('[data-repository="repo_node"]')!.textContent).toContain("Core backend service");
+
+  // Changing URL while offline explains bringing a computer online and disables Save.
+  await click("Edit");
+  await input("Repository URL", "https://code.example.com/team/other");
+  expect(dialogText()).toContain("Acme Node is offline, so it can't read this address now. Bring a computer configured with this source online and try again.");
+  expect(button("Save changes").disabled).toBe(true);
+  expect(button(connect)).toBeTruthy();
+  await click("Cancel");
+
+  // Unbind works offline too.
+  await click("Unbind");
+  await click("Unbind repository");
+  const removal = pending(`${LIST}/repo_node`, "DELETE");
+  await answer(removal, { manager: "assistant", receipt: "synthetic-node-undo" });
+  expect(text()).toContain("No repositories bound");
 });

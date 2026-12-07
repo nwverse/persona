@@ -11,6 +11,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
+import androidx.datastore.core.CorruptionException
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -113,6 +114,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     /** The desktop apps (the Mac app) signed in to the selected group's hub now. */
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
+    override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
     @Volatile private var startup: Job? = null
     /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */
@@ -204,11 +206,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
         override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) =
             send(session, text, clientMessageId, clearDraft, null, null)
-        override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?) {
+        override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?) =
+            send(session, text, clientMessageId, clearDraft, launcher, model, null)
+        override suspend fun send(
+            session: SessionKey, text: String, clientMessageId: String, clearDraft: String?, launcher: String?, model: String?, via: String?,
+        ) {
             gate.withLock {
                 val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
                 checkNotNull(group.data) { AppText.get(R.string.app_error_pair_first) }.messages.send(
-                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model)
+                    GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via)
             }
         }
         override suspend fun sendApplyingSwitch(session: SessionKey, text: String, clientMessageId: String) {
@@ -229,6 +235,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }
         override suspend fun retry(clientMessageId: String) = gate.withLock {
             owner(clientMessageId)?.messages?.retry(clientMessageId) ?: false
+        }
+        override suspend fun retryRefused(session: SessionKey, code: String) = gate.withLock {
+            groupOf(session.machineId)?.data?.messages?.retryRefused(GroupKeys.rawKey(session), code) ?: 0
         }
         override suspend fun confirm(clientMessageId: String, delivered: Boolean) = gate.withLock {
             owner(clientMessageId)?.messages?.confirm(clientMessageId, delivered) ?: false
@@ -283,13 +292,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         paired.value = false
         app.showHub(null)
         mutableState.value = ConnectionState.Revoked
-        scope.launch { runCatching { dataStore.publish(null) } }
+        scope.launch { val _ = runCatching { dataStore.publish(null) } }
     }
 
     /** Opens every group the registry lists (the first read migrates a single pairing); false when there is none. */
     private suspend fun restoreLocked(): Boolean {
         val document = dataStore.registry()
         dataStore.sweep()
+        val activeScopes = document.groups.flatMap { group -> group.hubs.map { it.pairing.path } + group.storage.path }.toSet()
+        val _ = runCatching { persona.feature.chat.PersistentContinuationReceiptStore.of(app).retainScopes(activeScopes) }
         applyLocked(document)
         return document.groups.isNotEmpty()
     }
@@ -301,8 +312,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
      * Cloudflare Access service token the pairing was made with.
      */
     suspend fun pair(credentials: HubCredentials, access: HubAccess? = null) = gate.withLock {
-        cleanupLocked()
-        addLocked(credentials, access = access)
+        addLocked(credentials, access = access, replaceAll = true)
         app.pairings.clear()
     }
 
@@ -317,14 +327,37 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         // Old hubs lack an identity; isolate their local-only data without trusting a new pin.
         val hubId = identity.hubId ?: "legacy-" + MessageDigest.getInstance("SHA-256")
             .digest(pairing.url.toByteArray()).joinToString("") { "%02x".format(it) }
-        cleanupLocked()
-        addLocked(HubCredentials(pairing.url, hubId, pairing.fp, pairing.alt, pairing.token), identity.hubName)
+        addLocked(HubCredentials(pairing.url, hubId, pairing.fp, pairing.alt, pairing.token), identity.hubName, replaceAll = true)
         app.pairings.clear()
     }
 
-    private suspend fun addLocked(credentials: HubCredentials, hubName: String? = null, access: HubAccess? = null): String? {
+    private suspend fun addLocked(
+        credentials: HubCredentials, hubName: String? = null, access: HubAccess? = null, replaceAll: Boolean = false,
+    ): String? {
         require(credentials.hubAddress.isNotBlank() && credentials.deviceToken.isNotBlank())
-        val stored = dataStore.storeHub(credentials, access)
+        val saved = try {
+            dataStore.registry()
+        } catch (error: CorruptionException) {
+            if (!replaceAll) throw error
+            GroupsDocument()
+        }
+        val previousScope = saved.groupOfHub(credentials.hubId)?.hubs
+            ?.firstOrNull { it.hubId == credentials.hubId }?.pairing?.scope
+        val previous = previousScope?.let { scope ->
+            try {
+                dataStore.credentials(scope)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Previous routes are optional when re-pairing to recover an unreadable credential.
+                null
+            }
+        }
+        val overrides = previousScope?.let { dataStore.endpoints(it) } ?: EndpointOverrides()
+        val addresses = (pairingEndpoints(credentials) + previous?.let(::pairingEndpoints).orEmpty())
+            .distinctBy { endpointKey(it.url) }.map { it.url }
+        if (replaceAll) cleanupLocked()
+        val stored = dataStore.storeHub(credentials.copy(candidateAddresses = addresses), access, overrides)
         val change = dataStore.change { it.addPairedHub(StoredScope.of(stored), hubName, System.currentTimeMillis()) }
         lastRevoked = false
         applyLocked(change.document, change.erase)
@@ -347,6 +380,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         ways.retain(emptySet())
         pairedTunnels.value = emptyMap()
         dataStore.eraseAll()
+        val _ = runCatching { persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScope(null) }
         registry.value = GroupsDocument()
         dataStore.publish(null)
         app.pairings.clear()
@@ -379,8 +413,25 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
 
     /** Revokes this device's credential on one hub (#5538): the hub then drops its pushes and Live Activities. */
     private suspend fun revokeOnHubLocked(group: GroupRuntime?) {
-        val deviceId = group?.data?.credentials?.deviceId?.takeIf { it.isNotBlank() } ?: return
-        revokeCredential(group.connection, deviceId)
+        val credentials = group?.data?.credentials ?: return
+        val deviceId = credentials.deviceId?.takeIf { it.isNotBlank() } ?: return
+        if (revokeCredential(group.connection, deviceId)) {
+            val _ = runCatching { dataStore.forgetUnrevokedDeviceId(credentials.hubId) }
+        } else {
+            val _ = runCatching { dataStore.rememberUnrevokedDeviceId(credentials.hubId, deviceId) }
+        }
+    }
+
+    /** Previous credential ID this phone held on [hubId] (still paired or remembered after an offline sign-out). */
+    suspend fun previousDeviceId(hubId: String): String? = gate.withLock {
+        mutableGroups.value.firstNotNullOfOrNull { group ->
+            group.data?.credentials?.takeIf { it.hubId == hubId }?.deviceId?.takeIf(String::isNotBlank)
+        } ?: runCatching { dataStore.unrevokedDeviceId(hubId) }.getOrNull()
+    }
+
+    /** Clears the remembered unrevoked credential ID for [hubId] after pairing has given the hub its chance to replace it. */
+    suspend fun forgetUnrevokedDeviceId(hubId: String) {
+        val _ = runCatching { dataStore.forgetUnrevokedDeviceId(hubId) }
     }
 
     /**
@@ -407,6 +458,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }
         if (erase.isNotEmpty()) {
             mutableGroups.value = kept
+            val _ = runCatching {
+                persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(erase.map { it.scope.path })
+            }
             try { dataStore.erase(erase) } catch (_: Exception) { Log.w("ConnectionRuntime", "Erasure deferred until restart") }
         }
         val pairedHubs = document.groups.flatMap { group -> group.hubs.map { it.hubId } }.toSet()
@@ -449,6 +503,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 if (!unsent.isEmpty) target.adopt(unsent)
                 val change = dataStore.change { it.completeMove(move.storage) }
                 registry.value = change.document
+                val _ = runCatching {
+                    persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(change.erase.map { it.scope.path })
+                }
                 dataStore.erase(change.erase)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { Log.w("ConnectionRuntime", "Cannot move a merged group's messages yet; kept for a retry") }
@@ -742,6 +799,10 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     }
 
     override fun send(message: JsonObject): Boolean = selected.value?.connectionOrNull?.send(message) ?: false
+
+    override fun acknowledgeNotify(deliveryId: String): Boolean = acknowledgeGroupNotify(deliveryId) { namespace ->
+        groups.value.firstOrNull { it.namespace == namespace }?.connectionOrNull
+    }
 
     override fun onStart(owner: LifecycleOwner) {
         appForeground = true

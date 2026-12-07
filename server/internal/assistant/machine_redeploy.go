@@ -57,12 +57,14 @@ func (s *Service) toolMachineRedeploy(ctx context.Context, currentMachine string
 	if target.ID == currentMachine {
 		return "", fmt.Errorf("cannot redeploy the machine running this conversation; call this tool from another machine")
 	}
-	d, ok := s.devs.(machineRedeployer)
+	d, ok := s.physicalDevices().(machineRedeployer)
 	if !ok {
 		return "", fmt.Errorf("machine redeployment is unavailable")
 	}
 	if err := d.Redeploy(ctx, target.ID); err != nil {
 		return "", err
 	}
+	// A redeploy can change the node version and capabilities (#22242).
+	s.invalidateDevicesList()
 	return fmt.Sprintf("Redeploy of %s (%s) was successful.", target.Name, target.ID), nil
 }

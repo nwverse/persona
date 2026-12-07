@@ -7,10 +7,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from pr_watch_common import RepairAttemptError, WatchError, SHA, bounded, checked, gh_json, github_time, pr_snapshot, run, test_or_fix, verification_env
+from pr_watch_common import CLAUDE_NON_VERBOSE_SETTINGS, RepairAttemptError, WatchError, SHA, bounded, checked, gh_json, github_time, parse_json_object, pr_snapshot, run, temporary_verification_env, test_or_fix
 from pr_watch_merge import linked_issue
 from pr_watch_review import argv_with_prefix
 from pr_watch_verify import verify
@@ -55,18 +55,6 @@ def failed_test_names(text):
     for match in re.finditer(r"(?m)^--- FAIL: ([A-Za-z0-9_./-]+)", text or ""):
         names.add(match.group(1).split("/")[0])
     return sorted(names)
-
-
-def failed_go_packages(worktree, text):
-    """Map a failed package path to a local Go package for the base comparison."""
-    packages = set()
-    for line in (text or "").splitlines():
-        match = re.match(r"^FAIL\s+(\S+)(?:\s|$)", line)
-        if match and "/server/" in match.group(1):
-            suffix = match.group(1).split("/server/", 1)[1]
-            if Path(worktree, "server", suffix, "go.mod").exists() or list(Path(worktree, "server", suffix).glob("*.go")):
-                packages.add("./" + suffix)
-    return sorted(packages)
 
 
 def failure_signature(text):
@@ -128,7 +116,8 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
                    for argument in command]
         try:
             checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
-            result = run(command, cwd=base_worktree, timeout=timeout, environ=environ if environ is not None else verification_env())
+            with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
+                result = run(command, cwd=base_worktree, timeout=timeout, environ=active_env)
             output = result.stdout + "\n" + result.stderr
             reproduced = (result.returncode != 0
                           and bool(failure_signature(output) & failure_signature(failure)))
@@ -152,17 +141,18 @@ def main_failure_comparison(repo, pr, worktree, failure, timeout=600, git_root=N
     try:
         checked(["git", "worktree", "add", "--detach", str(base_worktree), pr["baseRefOid"]], cwd=git_root or worktree, timeout=180)
         failures = []
-        for package in packages:
-            expected = grouped[package]
-            result = run(["go", "test", "-count=1", "-run", "^(" + "|".join(map(re.escape, expected)) + ")$", "./" + package],
-                         cwd=Path(base_worktree, "server"), timeout=timeout, environ=environ if environ is not None else verification_env())
-            output = result.stdout + "\n" + result.stderr
-            reproduced = {name for name in failed_test_names(output) if name in expected}
-            if result.returncode == 0 or reproduced != set(expected):
-                return {"reproduced": False, "packages": failures,
-                        "reason": "Not every named PR failure reproduces on clean main."}
-            failures.append({"package": package, "tests": sorted(reproduced),
-                             "output": bounded(output, 4000)})
+        with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
+            for package in packages:
+                expected = grouped[package]
+                result = run(["go", "test", "-count=1", "-run", "^(" + "|".join(map(re.escape, expected)) + ")$", "./" + package],
+                             cwd=Path(base_worktree, "server"), timeout=timeout, environ=active_env)
+                output = result.stdout + "\n" + result.stderr
+                reproduced = {name for name in failed_test_names(output) if name in expected}
+                if result.returncode == 0 or reproduced != set(expected):
+                    return {"reproduced": False, "packages": failures,
+                            "reason": "Not every named PR failure reproduces on clean main."}
+                failures.append({"package": package, "tests": sorted(reproduced),
+                                 "output": bounded(output, 4000)})
         return {"reproduced": bool(failures), "packages": failures,
                 "reason": "The same named test(s) fail on clean main." if failures else
                           "The named test(s) pass on clean main; this PR must repair its own failure."}
@@ -360,6 +350,7 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
                                       "--tools", "Read,Edit,Write", "--disallowedTools", "Bash",
                                       "--output-format", "json", "--no-session-persistence",
                                       "--safe-mode", "--setting-sources", "",
+                                      "--settings", CLAUDE_NON_VERBOSE_SETTINGS,
                                       "--strict-mcp-config", "--disable-slash-commands"]), isolated, home=home,
                                   writable_paths=paths, edit_root=edit_root)
         result = run(argv, cwd=isolated, timeout=int(config.get("repair_timeout_seconds", 1800)), input_text=prompt,
@@ -370,10 +361,10 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
         if result.returncode:
             raise WatchError("automatic conflict repair worker failed: " + bounded(result.stderr, 1200))
         try:
-            envelope = json.loads(result.stdout)
-        except json.JSONDecodeError as error:
-            raise WatchError("conflict worker did not return its JSON envelope: %s" % error)
-        if not isinstance(envelope, dict) or envelope.get("is_error") or envelope.get("permission_denials"):
+            envelope = parse_json_object(result.stdout, "conflict worker")
+        except WatchError:
+            raise
+        if envelope.get("is_error") or envelope.get("permission_denials"):
             raise WatchError("conflict worker failed or attempted a tool outside its edit-only boundary")
         if checked(["git", "rev-parse", "HEAD"], cwd=isolated).strip() != pr["headRefOid"]:
             raise WatchError("conflict worker changed the PR commit")
@@ -468,7 +459,9 @@ def repair_merge_conflict(repo, pr, worktree, base, config):
                 raise WatchError("conflict resolution changed the file mode unexpectedly")
         if checked(["git", "write-tree"], cwd=isolated).strip() != checked(["git", "write-tree"], cwd=worktree).strip():
             raise WatchError("the original merge and isolated conflict resolution have different trees")
-        if checked(["git", "diff", "--cached", "--check"], cwd=worktree).strip():
+        # Only the resolved paths are this worker's work: the index also holds everything main brought in, and a blank
+        # line at the end of a file main carries would otherwise fail every conflict repair (#16701).
+        if checked(["git", "diff", "--cached", "--check", "--", *paths], cwd=worktree).strip():
             raise WatchError("conflict resolution has whitespace errors")
         identity = ["-c", "user.name=" + checked(["git", "config", "user.name"], cwd=worktree).strip(),
                     "-c", "user.email=" + checked(["git", "config", "user.email"], cwd=worktree).strip()]
@@ -642,6 +635,7 @@ def repair_with_model(repo, pr, worktree, failure, config):
     with repair_repository_copy(worktree) as isolated, tempfile.TemporaryDirectory(prefix="pr-watch-repair-home-") as home:
         argv = repair_worker_argv(repair_command(config, ["-p", "--output-format", "json", "--no-session-persistence",
                                       "--safe-mode", "--setting-sources", "",
+                                      "--settings", CLAUDE_NON_VERBOSE_SETTINGS,
                                       "--strict-mcp-config", "--disable-slash-commands"]), isolated, home=home)
         result = run(argv, cwd=isolated, timeout=int(config.get("repair_timeout_seconds", 1800)), input_text=prompt,
                      environ={key: value for key, value in os.environ.items()
@@ -735,7 +729,8 @@ def find_continuation(repo, fork):
     return None
 
 
-def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None, allow_merge_only=False, original_pr=None):
+def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None, allow_merge_only=False,
+                           original_pr=None, require_issue_link=True):
     """Run relevant checks and privacy before pushing an ordinary repair commit.
 
     A merge of main into a fork (`allow_merge_only` with `original_pr`) follows main (#7840): main may move on from
@@ -781,8 +776,8 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
         message_path.unlink(missing_ok=True)
     repaired_pr = dict(pr, headRefOid=checked(["git", "rev-parse", "HEAD"], cwd=worktree).strip())
     verified_tree = checked(["git", "rev-parse", "HEAD^{tree}"], cwd=worktree).strip()
-    with repair_repository_copy(worktree) as verification_copy:
-        results = verify(repo, repaired_pr, str(verification_copy), verify_config, verification_env())
+    with repair_repository_copy(worktree) as verification_copy, temporary_verification_env() as env:
+        results = verify(repo, repaired_pr, str(verification_copy), verify_config, env)
     if checked(["git", "rev-parse", "HEAD^{tree}"], cwd=worktree).strip() != verified_tree:
         raise WatchError("the verified tree differs from the tree being published")
     if checked(["git", "status", "--porcelain"], cwd=worktree).strip():
@@ -813,7 +808,7 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
                 raise WatchError("continuation PR has an older or different head; repair it in a fresh branch")
             return existing[0]["number"], None
         issues = linked_issue(pr.get("body", ""), repo)
-        if not issues:
+        if not issues and require_issue_link:
             raise WatchError("cannot open a continuation PR without an issue link")
         result = run(["git", "ls-remote", "origin", "refs/heads/" + branch], cwd=worktree, timeout=60)
         if result.returncode == 0 and not result.stdout.strip():
@@ -834,8 +829,11 @@ def commit_and_push_repair(repo, pr, worktree, base, failure, verify_config=None
             raise WatchError("PR head moved before the repair push; nothing was pushed")
         checked(["git", "push", "origin", "HEAD:refs/heads/" + branch], cwd=worktree, timeout=180)
     if pr.get("isCrossRepository"):
-        body = "Refs #%d\n\nContinuation of #%s with an automated verification repair.\n\nOriginal failure:\n```text\n%s\n```" % (
-            issues[0], pr["number"], bounded(failure, 4000))
+        # The link line is part of this repository's own contribution rules; a repository that requires none opens the
+        # continuation without it, since there is no issue to name.
+        body = "".join("Refs #%d\n\n" % issue for issue in issues[:1])
+        body += "Continuation of #%s with an automated verification repair.\n\nOriginal failure:\n```text\n%s\n```" % (
+            pr["number"], bounded(failure, 4000))
         owner = repo.split("/", 1)[0]
         created = gh_json(["api", "repos/%s/pulls" % repo, "--method", "POST", "--input", "-"],
                           input_text=json.dumps({"title": continuation_title(pr["number"]),

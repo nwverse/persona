@@ -463,16 +463,21 @@ export function typedWithModifiers(m: Modifiers, ch: string): { key?: string; te
 
 export const DEFAULT_SHORTCUTS = ["git status", "git diff --stat", "ls -la", "/compact", "/status"];
 
-/** The saved commands from storage: the defaults until there is a list (an empty list stays empty). */
-export function decodeShortcuts(json: string | null): string[] {
-  if (!json) return [...DEFAULT_SHORTCUTS];
+/** The Terminal page's defaults (`/shell`, a shell of the user's own, no Agent in it): Claude Code's `/compact` and
+ *  `/status` mean nothing to a shell, so a list nobody edited shows a few a shell runs instead. */
+export const SHELL_SHORTCUTS: readonly string[] = ["ls -la", "cd ~", "git status", "git pull", "df -h"];
+
+/** The saved commands from storage: `defaults` until there is a list (an empty list stays empty; one edited anywhere is
+ *  shown as it is, wherever it is opened). */
+export function decodeShortcuts(json: string | null, defaults: readonly string[] = DEFAULT_SHORTCUTS): string[] {
+  if (!json) return [...defaults];
   try {
     const v: unknown = JSON.parse(json);
     if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v;
   } catch {
     // fall through
   }
-  return [...DEFAULT_SHORTCUTS];
+  return [...defaults];
 }
 
 /** A command moved up (-1) or down (+1); out of range leaves the list as it is. */
@@ -482,6 +487,15 @@ export function moveShortcut(list: string[], at: number, by: number): string[] {
   const out = [...list];
   [out[at], out[to]] = [out[to], out[at]];
   return out;
+}
+
+/** How far past its button's right edge (`buttonRight`, px from the window's left) the saved commands' list moves when it
+ *  opens under a header's button: none while its `width` fits left of it, else as far as keeps it `edge` px inside the
+ *  window (`screenW` wide), as a narrow window or a phone without the key bar has it. */
+export function headerShift(buttonRight: number, width: number, screenW: number, edge = 12): number {
+  const left = buttonRight - width;
+  if (left >= edge) return 0;
+  return Math.max(0, Math.min(edge - left, screenW - edge - buttonRight));
 }
 
 // ── history (iOS TerminalFeed.loadOlder) ────────────────
@@ -497,4 +511,34 @@ export function historyAnchor(lines: string[]): { anchor: string[]; loaded: numb
   const all = lines.map((l) => l.replace(/\s+$/, ""));
   while (all.length && !all[all.length - 1]) all.pop();
   return { anchor: all.slice(0, 20), loaded: all.length };
+}
+
+/** Where scrolling up stopped (`POST …/screen/before`'s answer): more above; the start of the output; the start of what the
+ *  computer keeps, older output let go (`dropped`, #17048); herdr's ~1000-line cap (`at_limit` from a node that predates
+ *  `dropped`). */
+export type HistoryEnd = "more" | "start" | "dropped" | "limit";
+
+export function historyEnd(r: { has_more?: boolean; at_limit?: boolean; dropped?: boolean }): HistoryEnd {
+  if (r.has_more) return "more";
+  if (r.dropped) return "dropped";
+  if (r.at_limit) return "limit";
+  return "start";
+}
+
+/** Polling a screen that can't stream: once a second, as before. */
+export const POLL_MS = 1000;
+/** The quickest pace a node may ask for (the panel's loop runs four times a second). */
+export const POLL_MIN_MS = 250;
+/** How long the screen keeps being read at the node's pace after it last changed. */
+export const POLL_FAST_FOR_MS = 3000;
+
+/**
+ * When to read the screen again while polling (#17048): at the pace the node gave (`refresh_ms`, for a computer whose
+ * screen reads are cheap) while the screen changes and for a few seconds after, else once a second. An idle terminal
+ * costs no more than before.
+ */
+export function pollDelay(refreshMs: number | undefined, changedAt: number, now: number): number {
+  if (!refreshMs || !Number.isFinite(refreshMs) || refreshMs >= POLL_MS) return POLL_MS;
+  if (now - changedAt > POLL_FAST_FOR_MS) return POLL_MS;
+  return Math.max(POLL_MIN_MS, refreshMs);
 }

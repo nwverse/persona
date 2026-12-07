@@ -28,6 +28,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation3.runtime.NavKey
+import persona.core.contracts.api.ExternalSourcesApi
 import persona.core.contracts.api.BindPrompt
 import persona.core.contracts.api.ChannelDetail
 import persona.core.contracts.api.ChannelManagement
@@ -118,7 +119,14 @@ private fun ChannelNote(text: String) = SettingsCaption(text, Modifier.padding(h
  * page when Android has one ([onOpen]). Persona's own apps, /agent in Feishu and voice are set up elsewhere: only shown.
  */
 @Composable
-internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null) {
+internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack: () -> Unit, onOpen: ((NavKey) -> Unit)? = null,
+    larkBot: LarkBotEntry = LarkBotEntry.Offered, externalSources: ExternalSourcesApi? = null,
+    onOpenTodo: ((String) -> Unit)? = null) {
+    // The Lark bot's channel on a hub whose Lark module is off (#15995): its switch, linking and test cannot work.
+    if (larkBot.hides(channelId)) {
+        LarkBotOffPage(stringResource(R.string.settings_feishu_bot_title), onBack)
+        return
+    }
     if (channels == null) {
         JListPage(title = stringResource(R.string.settings_src_channels_title), onBack = onBack) { item { JNotice(stringResource(R.string.settings_src_channels_demo)) } }
         return
@@ -150,6 +158,10 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
     }
     val detail = state.detail
     val channel = detail?.channel
+    val externalHost = rememberEmbeddedExternalSourcesHost(
+        api = externalSources.takeIf { channel != null && channel.installed && channel.kind != "app" },
+        connectorId = channelId,
+    )
     JListPage(title = channel?.label ?: stringResource(R.string.settings_src_channels_title), onBack = onBack, largeTitle = false,
         refreshing = state.loading && detail != null, onRefresh = { scope.launch { model.load() } }) {
         header(res, channelId, state, onRetry = { scope.launch { model.load() } })
@@ -185,8 +197,10 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
                     if (!editable) ChannelNote(stringResource(R.string.settings_src_channel_settings_elsewhere))
                 }
             }
+            embeddedExternalSourcesItems(externalHost, scope, onOpenTodo = onOpenTodo)
         }
     }
+    EmbeddedExternalSourcesOverlays(externalHost, onOpenTodo = onOpenTodo)
     if (picking && detail != null) {
         val options = remember(detail, assistant) { targetOptions(detail, assistant) }
         JActionSheet(options.map { option ->
@@ -281,7 +295,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
             StepView.QrCode -> {
                 // The page the code points at, opened directly: on the phone that has the chat app.
                 prompt.link?.takeIf { StepView.isWebLink(it) }?.let { link ->
-                    JButton(prompt.linkText?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_src_open_web), { runCatching { uri.openUri(link) } },
+                    JButton(prompt.linkText?.takeIf { it.isNotBlank() } ?: stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(link) } },
                         Modifier.fillMaxWidth(), icon = PhIcons.ArrowSquareOut)
                 }
                 JQrCode(rows, Modifier.align(Alignment.CenterHorizontally), label = stringResource(R.string.settings_src_channel_qr_label, channel.label))
@@ -307,7 +321,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
                 Waiting(if (prompt.kind == "pair_code") stringResource(R.string.settings_src_channel_waiting_send, channel.label) else stringResource(R.string.settings_src_channel_waiting_authorize))
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     prompt.url?.takeIf { prompt.kind == "device_code" && StepView.isWebLink(it) }?.let { url ->
-                        JButton(stringResource(R.string.settings_src_open_web), { runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
+                        JButton(stringResource(R.string.settings_src_open_web), { val _ = runCatching { uri.openUri(url) } }, Modifier.weight(1f), kind = JButtonKind.Secondary, icon = PhIcons.ArrowSquareOut)
                     }
                     JButton(stringResource(R.string.settings_src_cancel), model::cancelBind, Modifier.weight(1f), kind = JButtonKind.Secondary)
                 }
@@ -317,7 +331,7 @@ private fun BindStep(channel: HubChannel, prompt: BindPrompt, bind: BindState, m
                 Waiting(stringResource(R.string.settings_src_channel_waiting_confirm, channel.label))
                 JButton(stringResource(R.string.settings_src_cancel), model::cancelBind, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary)
             }
-            StepView.Unknown, StepView.Incomplete -> CannotDrawStep(prompt, bind.sending, { pageScope.launch { model.startBind() } }, model::cancelBind)
+            StepView.Unknown, StepView.Incomplete, StepView.LoopbackOAuth -> CannotDrawStep(prompt, bind.sending, { pageScope.launch { model.startBind() } }, model::cancelBind)
             StepView.Fields -> {
                 prompt.fields.forEach { field ->
                     JTextField(bind.values[field.name].orEmpty(), { model.setValue(field.name, it) }, Modifier.fillMaxWidth(),

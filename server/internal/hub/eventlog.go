@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The event log (docs/operations/hub-restart.md "Event resume"): every message broadcastTo sends every app carries event_seq, one
@@ -30,10 +31,11 @@ const (
 )
 
 type loggedEvent struct {
-	Seq         int64     `json:"seq"`
-	At          time.Time `json:"at"`
-	Elicitation bool      `json:"elicitation,omitempty"`
-	Body        []byte    `json:"body"` // as sent, event_seq included
+	Seq            int64     `json:"seq"`
+	At             time.Time `json:"at"`
+	Elicitation    bool      `json:"elicitation,omitempty"`
+	ApprovalMirror bool      `json:"approval_mirror,omitempty"`
+	Body           []byte    `json:"body"` // as sent, event_seq included
 }
 
 // eventLog is guarded by Hub.mu (broadcastTo appends under it).
@@ -119,9 +121,13 @@ func hasEventSeq(b []byte) bool {
 
 // add numbers b, keeps it and returns it as it is to be sent.
 func (l *eventLog) add(b []byte, elicitation bool, now time.Time) []byte {
+	return l.addApprovalMirror(b, elicitation, false, now)
+}
+
+func (l *eventLog) addApprovalMirror(b []byte, elicitation, approvalMirror bool, now time.Time) []byte {
 	l.seq++
 	body := stampEvent(b, l.seq)
-	l.events = append(l.events, loggedEvent{Seq: l.seq, At: now, Elicitation: elicitation, Body: body})
+	l.events = append(l.events, loggedEvent{Seq: l.seq, At: now, Elicitation: elicitation, ApprovalMirror: approvalMirror, Body: body})
 	l.bytes += len(body)
 	l.trim(now)
 	return body
@@ -159,17 +165,15 @@ func (l *eventLog) since(stream string, after int64) (missed []loggedEvent, ok b
 }
 
 // saveEventLog hands the log to the next hub process (a stopping hub, beginStop).
-func (h *Hub) saveEventLog(ctx context.Context) {
+func (h *Hub) saveEventLog(ctx context.Context) error {
 	if h.store == nil {
-		return
+		return nil
 	}
 	h.mu.Lock()
 	l := h.events
 	saved := savedEventLog{Stream: l.stream, Seq: l.seq, Events: append([]loggedEvent(nil), l.events...), SavedAt: time.Now()}
 	h.mu.Unlock()
-	if err := h.store.PutSetting(ctx, eventLogKey, saved); err != nil {
-		h.logf("event log: hand over: %v", err)
-	}
+	return h.store.PutSetting(ctx, eventLogKey, saved)
 }
 
 // loadEventLog continues the stream the last hub handed over, if it did so lately; otherwise a new stream starts.
@@ -183,7 +187,29 @@ func (h *Hub) loadEventLog(ctx context.Context) {
 			h.logf("event log: take over: %v (a new stream: apps refresh)", err)
 		case ok && saved.Stream != "" && time.Since(saved.SavedAt) < eventLogStale:
 			l.stream, l.seq, l.events = saved.Stream, saved.Seq, saved.Events
-			for _, e := range l.events {
+			for i := range l.events {
+				e := &l.events[i]
+				// The typed event's name was an unescaped JSON string even in earlier builds. Other events
+				// can stay byte for byte, including those whose payload happens to name this event.
+				if !bytes.Contains(e.Body, []byte(`"hub_update"`)) {
+					l.bytes += len(e.Body)
+					continue
+				}
+				// Older hubs stored the authorized update view. Project it before admitting it to replay.
+				var envelope updateBroadcastEnvelope
+				err := json.Unmarshal(e.Body, &envelope)
+				if err == nil && envelope.Type == string(proto.HubUpdateEventType) {
+					var redacted []byte
+					redacted, err = envelope.redacted(h.userLang())
+					if err == nil {
+						e.Body = stampEvent(redacted, e.Seq)
+					}
+				}
+				if err != nil {
+					// Preserve the resume invariant: a stream cannot have a hole.
+					l = newEventLog()
+					break
+				}
 				l.bytes += len(e.Body)
 			}
 			l.trim(time.Now())
@@ -206,7 +232,7 @@ func resumeOf(r *http.Request) (stream string, after int64, resuming bool) {
 
 // helloLocked queues the hello, which says where the client's stream stands (event_stream, event_seq) and whether it
 // resumes (resumed: what it missed follows at once, it need not refetch), then those events; h.mu is held.
-func (h *Hub) helloLocked(c *client, hello map[string]any, stream string, after int64, resuming bool) {
+func (h *Hub) helloLocked(c *client, hello wsHello, stream string, after int64, resuming bool) {
 	if h.events == nil {
 		h.events = newEventLog()
 	}
@@ -215,15 +241,23 @@ func (h *Hub) helloLocked(c *client, hello map[string]any, stream string, after 
 	if resuming {
 		missed, ok = h.events.since(stream, after)
 	}
-	hello["event_stream"], hello["event_seq"], hello["resumed"] = h.events.stream, h.events.seq, ok
-	b, err := json.Marshal(hello)
+	b, err := json.Marshal(wsStreamHello{
+		wsHello:     hello,
+		EventStream: h.events.stream,
+		EventSeq:    h.events.seq,
+		Resumed:     ok,
+	})
 	if err != nil {
 		return
 	}
 	c.queue(b)
 	for _, e := range missed {
-		if !e.Elicitation { // only for apps that said they answer forms: it has not said so yet; pending ones follow
-			c.queue(i18n.ExtensionEvent(c.lang(), localizedMachineEvent(c.lang(), e.Body)))
+		if e.Elicitation { // only for apps that said they answer forms: it has not said so yet; pending ones follow
+			continue
 		}
+		if e.ApprovalMirror && !c.wants(featureApprovalMirrors) {
+			continue
+		}
+		c.queue(i18n.ExtensionEvent(c.lang(), localizedMachineEvent(c.lang(), e.Body)))
 	}
 }

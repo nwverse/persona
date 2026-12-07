@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -163,7 +165,7 @@ func TestTodoMarksAcrossEdits(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.must("PUT", "/api/v1/todos/"+failed+"/someday", "")
-		if _, ok, err := e.s.reopenFailedTodo(context.Background(), failed); err != nil || !ok {
+		if _, _, ok, err := e.s.reopenFailedTodo(context.Background(), failed); err != nil || !ok {
 			t.Fatalf("retry: %v %v", ok, err)
 		}
 		if got := e.get(failed); got == nil || got.SomedayUntil != nil || got.DoneAt != nil {

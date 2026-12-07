@@ -8,7 +8,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { UIView } from "../../lib/extension-ui";
 
 const gate = vi.hoisted(() => ({
-  ready: false, features: [] as string[], listeners: new Set<() => void>(), draws: [] as Array<(v: unknown) => void>,
+  ready: false,
+  features: [] as string[],
+  listeners: new Set<() => void>(),
+  hubListeners: new Map<string, Set<(m: Record<string, unknown>) => void>>(),
+  draws: [] as Array<(v: unknown) => void>,
 }));
 vi.mock("../../lib/store", async (original) => {
   const real = await original<typeof import("../../lib/store")>();
@@ -18,6 +22,12 @@ vi.mock("../../lib/store", async (original) => {
     useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T): T => select({ ...real.getState(), features: gate.features } as ReturnType<typeof real.getState>),
     appSocketReady: () => gate.ready,
     onAppSocket: (listener: () => void) => { gate.listeners.add(listener); return () => { gate.listeners.delete(listener); }; },
+    onHubEvent: (type: string, listener: (m: Record<string, unknown>) => void) => {
+      let set = gate.hubListeners.get(type);
+      if (!set) { set = new Set(); gate.hubListeners.set(type, set); }
+      set.add(listener);
+      return () => { set!.delete(listener); };
+    },
   };
 });
 vi.mock("../../lib/extension-ui", async (original) => ({
@@ -27,6 +37,7 @@ vi.mock("../../lib/extension-ui", async (original) => ({
 }));
 
 import { ExtensionUI } from "./ExtensionView";
+import { getToken, setPairedToken } from "../../lib/api";
 import { keepView, readKeptView } from "../../lib/extension-view-cache";
 import { feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
@@ -53,8 +64,8 @@ async function answer(v: UIView) {
   await flush();
 }
 const kept = () => host.querySelector("[data-kept-view]");
-const mount = async (revision?: string) => {
-  await act(async () => root.render(<ExtensionUI extension="example-today" ui="today" bare remember revision={revision} />));
+const mount = async (revision?: string, manager?: string) => {
+  await act(async () => root.render(<ExtensionUI extension="example-today" ui="today" bare remember revision={revision} manager={manager} />));
   await flush();
 };
 
@@ -67,6 +78,7 @@ beforeEach(() => {
   gate.ready = false;
   gate.features = [];
   gate.listeners.clear();
+  gate.hubListeners.clear();
   gate.draws = [];
   resetManagerChoice();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -83,6 +95,7 @@ afterEach(() => {
 describe("an extension page on reload", () => {
   it("draws its last view before the hello, inert and marked as updating, and the extension's drawing replaces it", async () => {
     keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Weekly sync at 14:00"));
+    setRosterDefault("m-1");
     await mount();
     expect(kept()?.textContent).toContain("Weekly sync at 14:00");
     expect(kept()?.querySelector("[role=status]")?.textContent).toBe(t("settings-extensionview.updating"));
@@ -94,7 +107,6 @@ describe("an extension page on reload", () => {
     expect(gate.draws).toHaveLength(1);
     expect(kept()?.textContent).toContain("Weekly sync at 14:00");
 
-    act(() => setRosterDefault("m-1"));
     await answer(view("Release review at 17:30"));
     expect(kept()).toBeNull();
     expect(host.textContent).toContain("Release review at 17:30");
@@ -111,13 +123,56 @@ describe("an extension page on reload", () => {
     expect(host.textContent).not.toContain("of m-2");
   });
 
-  it("withdraws a last view once the roster names another default", async () => {
+  it("waits for the roster before drawing an implicit default's last view", async () => {
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("of m-1"));
     keepView({ ...page, version: UI_VERSION, manager: "m-2" }, view("of m-2"));
     await mount();
-    expect(kept()?.textContent).toContain("of m-2");
+    expect(kept()).toBeNull();
     act(() => setRosterDefault("m-1"));
     await flush();
+    expect(kept()?.textContent).toContain("of m-1");
+  });
+
+  it("does not assign an earlier unscoped drawing to the default the roster later names", async () => {
+    await hello(["extension_ui_slots"]);
+    await mount();
+    await answer(view("Unscoped drawing"));
+    act(() => setRosterDefault("m-1"));
+    expect(host.textContent).toContain("Unscoped drawing");
+    expect(gate.draws).toHaveLength(0);
+    expect(readKeptView(page, [UI_VERSION], "m-1")).toBeNull();
+  });
+
+  it("uses the explicit manager's view before the roster and retires in-flight draws on a switch", async () => {
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Cached A"));
+    keepView({ ...page, version: UI_VERSION, manager: "m-2" }, view("Cached B"));
+    await mount(undefined, "m-1");
+    expect(kept()?.textContent).toContain("Cached A");
+    await mount(undefined, "m-2");
+    expect(kept()?.textContent).toContain("Cached B");
+    expect(host.textContent).not.toContain("Cached A");
+    await answer(view("Late A"));
+    expect(kept()?.textContent).toContain("Cached B");
+    await answer(view("Live B"));
     expect(kept()).toBeNull();
+    expect(host.textContent).toContain("Live B");
+    expect(readKeptView(page, [UI_VERSION], "m-1")?.view).toEqual(view("Cached A"));
+    expect(readKeptView(page, [UI_VERSION], "m-2")?.view).toEqual(view("Live B"));
+  });
+
+  it("retires a kept view and an in-flight draw when the same token is paired again", async () => {
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Previous sign-in"));
+    await hello(["extension_ui_slots"]);
+    await mount(undefined, "m-1");
+    expect(kept()?.textContent).toContain("Previous sign-in");
+    act(() => setPairedToken(getToken()));
+    expect(kept()).toBeNull();
+    await answer(view("Late answer"));
+    expect(host.textContent).not.toContain("Late answer");
+    expect(readKeptView(page, [UI_VERSION], "m-1")).toBeNull();
+    await answer(view("New sign-in"));
+    expect(host.textContent).toContain("New sign-in");
+    expect(readKeptView(page, [UI_VERSION], "m-1")?.view).toEqual(view("New sign-in"));
   });
 
   it("never draws a last view of a UI version the page is not drawn with now", async () => {
@@ -153,12 +208,13 @@ describe("an extension page on reload", () => {
 
   it("draws the header from the kept places and the body from the kept view at first paint", async () => {
     // what the load before kept: the sidebar's list (lib/extension-slots.ts) and the page's view
-    localStorage.setItem(scopedKey(feedCacheScope(), "ext-places")!, JSON.stringify({
-      manager: "m-1", places: [{ extension: "example-today", id: "today", placement: "nav_page", title: "Today", icon: "calendar" }],
-    }));
+    localStorage.setItem(scopedKey(feedCacheScope(), "ext-places:m-1")!, JSON.stringify([
+      { extension: "example-today", id: "today", placement: "nav_page", title: "Today", icon: "calendar" },
+    ]));
     keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Weekly sync at 14:00"));
     vi.resetModules();
     const fresh = await import("../extensions/ExtensionSlots");
+    (await import("../../lib/manager-choice")).setRosterDefault("m-1");
     await (await import("../../lib/lazy-page")).loadPages();
     await act(async () => root.render(<fresh.ExtensionNavPage extension="example-today" ui="today" onToggleSidebar={() => {}} />));
     await flush();
@@ -168,12 +224,168 @@ describe("an extension page on reload", () => {
   });
 
   it("is as wide as the drawing it stands for", async () => {
+    setRosterDefault("m-1");
     keepView({ ...page, version: UI_VERSION, manager: "m-1" }, { ...view("Needs me"), layout: "columns" });
     const onWide = vi.fn();
     await act(async () => root.render(<ExtensionUI extension="example-today" ui="today" bare remember onWide={onWide} />));
     await flush();
     expect(kept()).not.toBeNull();
     expect(onWide).toHaveBeenLastCalledWith(true);
+  });
+
+  it("reports wide mode for cached and live graph and map canvas views", async () => {
+    setRosterDefault("m-1");
+    const graphView: UIView = {
+      title: "Topology",
+      sections: [{ items: [{ type: "graph", key: "topo", nodes: [{ id: "a", title: "Router" }, { id: "b", title: "Switch" }], edges: [{ from: "a", to: "b" }] }] }],
+    };
+    const mapView: UIView = {
+      title: "Route",
+      sections: [{ items: [{ type: "map", key: "route", alt: "Route map", markers: [{ id: "m1", lat: 35.68, lon: 139.76, label: "Start" }] }] }],
+    };
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, graphView);
+    const onWide = vi.fn();
+    await act(async () => root.render(<ExtensionUI extension="example-today" ui="today" bare remember onWide={onWide} />));
+    await flush();
+    expect(kept()).not.toBeNull();
+    expect(onWide).toHaveBeenLastCalledWith(true);
+
+    await answer(mapView);
+    expect(kept()).toBeNull();
+    expect(onWide).toHaveBeenLastCalledWith(true);
+  });
+
+  it("keeps View-level tabs, filter, search, and split layout while refreshing so layout does not jump", async () => {
+    setRosterDefault("m-1");
+    const board = (status: string): UIView => ({
+      title: "Fleet Board",
+      layout: "split",
+      tabs: {
+        name: "view",
+        value: "desk",
+        items: [
+          { value: "board", title: "Board" },
+          { value: "desk", title: "Desk", badge: "4" },
+        ],
+        action: { id: "switch-tab" },
+      },
+      search: { placeholder: "Search fleet", value: "alpha", action: { id: "search" } },
+      filter: {
+        name: "env",
+        title: "Environment",
+        value: "prod",
+        choices: [
+          { value: "all", title: "All envs" },
+          { value: "prod", title: "Production" },
+        ],
+        action: { id: "filter-env" },
+      },
+      sections: [
+        { pane: "side", title: "Clusters", items: [{ type: "row", title: "west-1" }] },
+        { title: "Status", items: [{ type: "text", text: status }] },
+      ],
+    });
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, board("Cached status"));
+    const onWide = vi.fn();
+    await act(async () => root.render(<ExtensionUI extension="example-today" ui="today" bare remember onWide={onWide} />));
+    await flush();
+
+    // Cached view renders tabs, search, filter, split layout, and wide mode immediately while inert.
+    const cached = kept()!;
+    expect(cached).not.toBeNull();
+    expect(onWide).toHaveBeenLastCalledWith(true);
+    const tabs = [...cached.querySelectorAll<HTMLButtonElement>("[role=tab]")];
+    expect(tabs.map((b) => b.textContent)).toEqual(["Board", "Desk4"]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    const search = cached.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(search).not.toBeNull();
+    expect(search.value).toBe("alpha");
+    expect(search.placeholder).toBe("Search fleet");
+    const filter = cached.querySelector<HTMLSelectElement>("select")!;
+    expect(filter).not.toBeNull();
+    expect(filter.value).toBe("prod");
+    expect([...filter.options].map((o) => o.textContent)).toEqual(["All envs", "Production"]);
+    expect(cached.querySelector("aside")).not.toBeNull();
+    expect(cached.textContent).toContain("Cached status");
+
+    // Fresh render replaces the cached view in place with identical View-level controls.
+    await answer(board("Fresh status"));
+    expect(kept()).toBeNull();
+    expect(host.querySelectorAll("[role=tab]")).toHaveLength(2);
+    expect(host.querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe("alpha");
+    expect(host.querySelector<HTMLSelectElement>("select")?.value).toBe("prod");
+    expect(host.querySelector("aside")).not.toBeNull();
+    expect(host.textContent).toContain("Fresh status");
+  });
+
+  it("keeps View-level tabs, filter, and search on a cached native view while waiting for the socket", async () => {
+    setRosterDefault("m-1");
+    const nativeBoard: UIView = {
+      title: "Native Desk",
+      tabs: {
+        name: "tab",
+        value: "open",
+        items: [
+          { value: "open", title: "Open" },
+          { value: "closed", title: "Closed" },
+        ],
+        action: { id: "tab" },
+      },
+      search: { placeholder: "Find", value: "node", action: { id: "q" } },
+      filter: {
+        name: "region",
+        title: "Region",
+        value: "eu",
+        choices: [
+          { value: "us", title: "US" },
+          { value: "eu", title: "EU" },
+        ],
+        action: { id: "region" },
+      },
+      sections: [{ items: [{ type: "text", text: "Native cached item" }] }],
+    };
+    keepView({ ...page, version: 7, manager: "m-1" }, nativeBoard);
+    await mount();
+    const cached = kept()!;
+    expect(cached).not.toBeNull();
+    expect([...cached.querySelectorAll("[role=tab]")].map((el) => el.textContent)).toEqual(["Open", "Closed"]);
+    expect(cached.querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe("node");
+    expect(cached.querySelector<HTMLSelectElement>("select")?.value).toBe("eu");
+  });
+
+  it("starts the HTTP render for a known owner with a cached HTTP nav_page without waiting for hello or prefs", async () => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Cached before refresh"));
+
+    // Neither hello, managers roster, nor device prefs has resolved yet.
+    await mount(undefined, "m-1");
+    expect(gate.draws).toHaveLength(1);
+    expect(kept()?.textContent).toContain("Cached before refresh");
+
+    // Initial non-resumed hello arriving while the first render is already in flight must not duplicate the request.
+    await act(async () => {
+      gate.features = ["extension_ui_slots", "extension_ui_stream_v1"];
+      gate.ready = true;
+      gate.listeners.forEach((fn) => fn());
+      gate.hubListeners.get("hello")?.forEach((fn) => fn({ type: "hello", resumed: false }));
+    });
+    await flush();
+    expect(gate.draws).toHaveLength(1);
+
+    // The owner was explicit, so the drawing can be kept while the roster is still loading.
+    await answer(view("Fresh before managers"));
+    expect(kept()).toBeNull();
+    expect(host.textContent).toContain("Fresh before managers");
+    expect(readKeptView(page, [UI_VERSION], "m-1")?.view.sections[0].items[0]).toMatchObject({ text: "Fresh before managers" });
+  });
+
+  it("starts the HTTP render immediately when revisiting a cached HTTP nav_page on a stream-capable hub", async () => {
+    keepView({ ...page, version: UI_VERSION, manager: "m-1" }, view("Cached on stream hub"));
+    await hello(["extension_ui_slots", "extension_ui_stream_v1"]);
+    await mount(undefined, "m-1");
+    // Immediately dispatches renderUI without mounting NativeExtensionUI.
+    expect(gate.draws).toHaveLength(1);
+    expect(kept()?.textContent).toContain("Cached on stream hub");
   });
 });
 
@@ -185,6 +397,7 @@ describe("an Overview card on reload (#11091)", () => {
   };
 
   it("draws its last view at once, inert, where the drawing's own sections go, and the extension's drawing replaces it", async () => {
+    setRosterDefault("m-1");
     keepView({ ...card, version: UI_VERSION, manager: "m-1" }, view("3 reviews wait"));
     await hello(["extension_ui_slots"]);
     await mountCard();
@@ -200,7 +413,6 @@ describe("an Overview card on reload (#11091)", () => {
     // heard by a screen reader: not inside what is inert
     expect(status?.closest("[inert]")).toBeNull();
 
-    act(() => setRosterDefault("m-1"));
     await answer(view("1 review waits"));
     expect(kept()).toBeNull();
     expect(host.textContent).toContain("1 review waits");

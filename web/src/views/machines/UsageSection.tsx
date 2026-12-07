@@ -25,7 +25,7 @@ import {
 } from "../../lib/tokens";
 import { perMinute, stackLayers } from "../../lib/usage-rate";
 import { Button, cx, Loading } from "../../ui/atoms";
-import { t } from "../../i18n";
+import { formatDate, t } from "../../i18n";
 import { useWidth } from "../../lib/use-width";
 import { namedLauncher, providerIdNote, providerLabel, providerTitle, useProviderNames } from "../../lib/provider-names";
 
@@ -48,7 +48,7 @@ function ticksFor(t0: number, t1: number, range: UsageRange, count: number): num
 }
 
 function dayLabel(tSec: number): string {
-  return new Date(tSec * 1000).toLocaleDateString(undefined, { weekday: "short" });
+  return formatDate(tSec * 1000, { weekday: "short" });
 }
 
 export function UsageSection({ mid, heading }: { mid: string; heading: (right: React.ReactNode) => React.ReactNode }) {
@@ -136,7 +136,7 @@ function UsageReport({ mid, heading }: { mid: string; heading: (right: React.Rea
           aria-checked={range === k}
           onClick={() => (setRange(k), setHover(null))}
           className={cx(
-            "flex h-7 items-center whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition-[background-color,color] duration-150",
+            "flex h-7 items-center whitespace-nowrap rounded-[6px] px-2.5 text-[12px] transition-[background-color,color] duration-150",
             range === k ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
           )}
         >

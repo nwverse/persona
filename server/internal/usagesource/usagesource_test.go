@@ -24,9 +24,11 @@ type fakeGateway struct {
 	calls    []string // "METHOD path"
 	refresh  []bool
 	accounts string // the body of GET /accounts
-	usage    func(ids []string) (int, string)
-	key      string
-	srv      *httptest.Server
+	// listStatus, when set, is the status GET /accounts answers with (no body).
+	listStatus int
+	usage      func(ids []string) (int, string)
+	key        string
+	srv        *httptest.Server
 }
 
 func newGateway(t *testing.T, accounts string, usage func(ids []string) (int, string)) *fakeGateway {
@@ -51,6 +53,10 @@ func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == "GET" && r.URL.Path == "/api/admin/accounts" && r.URL.Query().Get("view") == "compact":
+		if g.listStatus != 0 {
+			w.WriteHeader(g.listStatus)
+			return
+		}
 		_, _ = io.WriteString(w, g.accounts)
 	case r.Method == "POST" && r.URL.Path == "/api/admin/accounts/usage":
 		var in struct {
@@ -212,9 +218,10 @@ func TestRelayErrors(t *testing.T) {
 		code string
 	}{
 		{"wrong key", func(g *fakeGateway) { g.key = "other" }, CodeUnauthorized},
-		{"scoped key without the route", func(g *fakeGateway) {
-			g.usage = func([]string) (int, string) { return 403, `{}` }
-		}, CodeForbidden},
+		{"key may not read the list", func(g *fakeGateway) { g.listStatus = 403 }, CodeForbidden},
+		{"usage call turns the key away", func(g *fakeGateway) {
+			g.usage = func([]string) (int, string) { return 401, `{}` }
+		}, CodeUnauthorized},
 		{"scoped key, foreign id", func(g *fakeGateway) {
 			g.usage = func([]string) (int, string) { return 404, `{"error":{"code":"not_found"}}` }
 		}, CodeNotFound},
@@ -341,6 +348,33 @@ func TestGenericSource(t *testing.T) {
 	}
 }
 
+// The generic reader preserves reset information for the manager's expiry and sibling checks.
+func TestGenericAntigravityResetForms(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"accounts":[
+			{"id":"claude","provider":"antigravity","name":"Antigravity · Claude / GPT","windows":[
+				{"label":"5h","used_percent":0},
+				{"label":"7d","used_percent":24,"resets_at":"2026-11-12T09:00:00.123Z"}]},
+			{"id":"gemini","provider":"antigravity","name":"Antigravity · Gemini","windows":[
+				{"label":"5h","used_percent":0,"resets_at":"1970-01-01T00:00:00Z"}]}]}`)
+	}))
+	defer srv.Close()
+	res, err := Fetch(t.Context(), Config{Type: TypeGeneric, URL: srv.URL, Key: testKey}, now)
+	if err != nil || len(res.Accounts) != 2 {
+		t.Fatalf("generic poll: %+v, %v", res, err)
+	}
+	c, g := res.Accounts[0], res.Accounts[1]
+	if c.Pass || c.Ref != "claude" || c.Name != "Antigravity · Claude / GPT" || len(c.Windows) != 2 || len(g.Windows) != 1 {
+		t.Fatalf("generic seats: %+v", res.Accounts)
+	}
+	idle, timed, epoch := c.Windows[0], c.Windows[1], g.Windows[0]
+	if idle.Model != "" || idle.WindowMinutes != 300 || idle.UsedPercent != 0 || idle.ResetsAt != nil ||
+		timed.WindowMinutes != 10080 || timed.ResetsAt == nil || !timed.ResetsAt.Equal(now.Add(7*24*time.Hour+123*time.Millisecond)) ||
+		epoch.ResetsAt == nil || !epoch.ResetsAt.Equal(time.Unix(0, 0)) {
+		t.Fatalf("generic reset values: %+v, %+v", c.Windows, g.Windows)
+	}
+}
+
 func TestGenericSourceKeepsTheFirstAccountOfARepeatedID(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"accounts":[
@@ -361,6 +395,38 @@ func TestGenericSourceKeepsTheFirstAccountOfARepeatedID(t *testing.T) {
 	}
 	if s := res.Seen; s.Listed != 2 || s.Accounts != 2 || s.Windows != 2 || s.Providers["codex"] != 1 || s.Providers["claude"] != 1 {
 		t.Errorf("seen %+v", s)
+	}
+}
+
+func TestGenericSourceCapsKeptWindowsNotRawEntries(t *testing.T) {
+	var rawWindows []string
+	for i := 0; i < 20; i++ {
+		rawWindows = append(rawWindows, `{"label":"5h"}`)
+	}
+	for i := 0; i < 10; i++ {
+		rawWindows = append(rawWindows, `{"label":"credits","used_percent":0}`)
+	}
+	for i := 0; i < 5; i++ {
+		rawWindows = append(rawWindows, `{"label":"5h","used_percent":20}`)
+	}
+	rawWindows = append(rawWindows, `{"label":"7d","used_percent":55}`)
+	for i := 1; i <= 35; i++ {
+		rawWindows = append(rawWindows, fmt.Sprintf(`{"label":"7d","model":"m%02d","used_percent":10}`, i))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"accounts":[{"id":"acct-1","provider":"codex","name":"seat","windows":[`+strings.Join(rawWindows, ",")+`]}]}`)
+	}))
+	defer srv.Close()
+	res, err := Fetch(context.Background(), Config{Type: TypeGeneric, URL: srv.URL, Key: testKey}, now)
+	if err != nil || len(res.Accounts) != 1 {
+		t.Fatalf("%v %+v", err, res.Accounts)
+	}
+	got := res.Accounts[0].Windows
+	if len(got) != WindowsMost || res.Seen.Windows != WindowsMost {
+		t.Fatalf("windows = %d (seen %d), want %d", len(got), res.Seen.Windows, WindowsMost)
+	}
+	if got[0].Label != "5h" || got[0].UsedPercent != 20 || got[1].Label != "7d" || got[1].Model != "" || got[1].UsedPercent != 55 {
+		t.Fatalf("first windows = %+v", got[:2])
 	}
 }
 
@@ -398,5 +464,98 @@ func TestMapRelayCapsWindowsAndClips(t *testing.T) {
 	}
 	if c := len([]rune(acct.Ref)); c > 128 {
 		t.Errorf("ref has %d runes", c)
+	}
+}
+
+func TestGenericSourceCapsKeptAccountsNotRawEntries(t *testing.T) {
+	var rawAccounts []string
+	for i := 0; i < AccountsMost; i++ {
+		rawAccounts = append(rawAccounts, fmt.Sprintf(`{"id":"empty-%d","provider":"codex","windows":[]}`, i))
+	}
+	for i := 0; i < AccountsMost+5; i++ {
+		rawAccounts = append(rawAccounts, fmt.Sprintf(`{"id":"valid-%d","provider":"codex","name":"seat-%d","windows":[{"label":"5h","used_percent":15}]}`, i, i))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"accounts":[`+strings.Join(rawAccounts, ",")+`]}`)
+	}))
+	defer srv.Close()
+
+	res, err := Fetch(context.Background(), Config{Type: TypeGeneric, URL: srv.URL, Key: testKey}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Accounts) != AccountsMost || res.Seen.Accounts != AccountsMost {
+		t.Fatalf("generic kept accounts = %d (seen %d), want %d", len(res.Accounts), res.Seen.Accounts, AccountsMost)
+	}
+}
+
+func TestRelayIgnoresCaseInsensitiveDisabledAndUnrequestedUsageEntries(t *testing.T) {
+	accounts := `{"accounts":[
+		{"id":"c1","name":"active seat","provider":"codex","status":"active"},
+		{"id":"d1","name":"upper disabled","provider":"codex","status":"Disabled"},
+		{"id":"d2","name":"padded disabled","provider":"codex","status":" disabled "},
+		{"id":"d3","name":"lower disabled","provider":"codex","status":"disabled"}
+	]}`
+	usage := `{"accounts":[
+		{"account_id":" c1 ","plan":"pro","windows":[{"kind":"five_hour","used_ratio":0.3,"checked_at":"2026-11-05T08:50:00Z"}]},
+		{"account_id":"d1","plan":"pro","windows":[{"kind":"five_hour","used_ratio":0.9,"checked_at":"2026-11-05T08:50:00Z"}]},
+		{"account_id":"d3","plan":"pro","windows":[{"kind":"five_hour","used_ratio":0.8,"checked_at":"2026-11-05T08:50:00Z"}]}
+	]}`
+	var asked []string
+	g := newGateway(t, accounts, func(ids []string) (int, string) {
+		asked = append(asked, ids...)
+		return 200, usage
+	})
+	res, err := Fetch(context.Background(), g.cfg(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(asked) != "[c1]" {
+		t.Fatalf("asked = %v, want [c1]", asked)
+	}
+	if len(res.Accounts) != 1 || res.Accounts[0].Ref != "c1" {
+		t.Fatalf("accounts = %+v, want only c1", res.Accounts)
+	}
+	for _, inv := range res.Inventory {
+		if inv.AccountID == "c1" {
+			continue
+		}
+		if inv.Status != "disabled" || !inv.Stale {
+			t.Errorf("disabled inventory %s = %+v, want status=disabled stale=true", inv.AccountID, inv)
+		}
+	}
+}
+
+func TestRelayUsageCapsAccountsMostWhenGatewayReturnsExtraEntries(t *testing.T) {
+	var list, usageEntries []string
+	for i := 0; i < AccountsMost+2; i++ {
+		list = append(list, fmt.Sprintf(`{"id":"id%03d","name":"n","provider":"codex","status":"active"}`, i))
+		usageEntries = append(usageEntries, fmt.Sprintf(`{"account_id":"id%03d","windows":[{"kind":"five_hour","used_ratio":0.1,"checked_at":"2026-11-05T08:50:00Z"}]}`, i))
+	}
+	allUsage := `{"accounts":[` + strings.Join(usageEntries, ",") + `]}`
+	g := newGateway(t, `{"accounts":[`+strings.Join(list, ",")+`]}`, echoUsage(allUsage))
+	res, err := Fetch(context.Background(), g.cfg(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Accounts) != AccountsMost || res.Seen.Accounts != AccountsMost {
+		t.Fatalf("relay kept accounts = %d (seen %d), want %d", len(res.Accounts), res.Seen.Accounts, AccountsMost)
+	}
+}
+
+func TestGenericKeepsExplicitWindowMinutesOverLabel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"accounts":[{"id":"s1","provider":"codex","windows":[
+			{"label":"monthly","window_minutes":44640,"used_percent":15},
+			{"label":"daily_3h","window_minutes":180,"used_percent":20}
+		]}]}`)
+	}))
+	defer srv.Close()
+	res, err := Fetch(context.Background(), Config{Type: TypeGeneric, URL: srv.URL, Key: testKey}, now)
+	if err != nil || len(res.Accounts) != 1 || len(res.Accounts[0].Windows) != 2 {
+		t.Fatalf("%v %+v", err, res)
+	}
+	if got := res.Accounts[0].Windows; got[0].WindowMinutes != 180 || got[1].WindowMinutes != 44640 {
+		t.Fatalf("explicit window_minutes overwritten by label: %+v", got)
 	}
 }

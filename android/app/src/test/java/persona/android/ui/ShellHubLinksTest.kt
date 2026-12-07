@@ -7,9 +7,9 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.navigation.*
-import persona.feature.knowledge.KnowledgeDetailRoute
-import persona.feature.knowledge.KnowledgeKindRoute
-import persona.feature.knowledge.KnowledgeRoute
+import persona.core.navigation.KnowledgeDetailRoute
+import persona.core.navigation.KnowledgeKindRoute
+import persona.core.navigation.KnowledgeRoute
 
 class ShellHubLinksTest {
     private val hub = "https://hub.example.com"
@@ -111,7 +111,7 @@ class ShellHubLinksTest {
     }
 
     @Test fun knowledgeKindOpensTheFilteredListAndColdKnowledgeUsesTheShellResolver() {
-        for (link in listOf("$hub/kb/people", "persona://open/kb/people")) {
+        for (link in listOf("$hub/kb/people", "persona://open/kb/people", "persona://kb/people")) {
             assertOpens(link, KnowledgeKindRoute(KnowledgeKind.People))
         }
         val router = Router(hubLink = { link -> resolveHubRoute(link, listOf(hub), null, emptyList(), assistant) })

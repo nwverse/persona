@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -66,7 +68,7 @@ func TestReadinessPendingComputerSelection(t *testing.T) {
 		{name: "stable order", pending: []string{"z", "a"}, own: []devices.Summary{{ID: "z"}, {ID: "a"}}, want: "a"},
 		{name: "other manager", pending: []string{"foreign"}, own: []devices.Summary{{ID: "own"}}},
 		{name: "deleted", pending: []string{"deleted"}},
-		{name: "work computer", pending: []string{"work"}, own: []devices.Summary{{ID: "work", Trust: "work"}}},
+		{name: "pending computer", pending: []string{"work"}, own: []devices.Summary{{ID: "work"}}, want: "work"},
 		{name: "not pending", own: []devices.Summary{{ID: "own"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,6 +89,7 @@ func TestReadinessPendingComputerSelection(t *testing.T) {
 
 func TestReadinessConfirmedComputerPrecedesPending(t *testing.T) {
 	f, s, _ := readyMachine(t)
+	freezeDeviceListCache(s)
 	s.trustSrc = &trustStore{pending: []string{"pending"}}
 	s.devs = &readinessPendingDevices{list: []devices.Summary{{ID: "server"}, {ID: "pending"}}}
 	f.devices = []Device{{ID: "server", Name: "My server", Online: false, Reachable: false}}
@@ -94,7 +97,7 @@ func TestReadinessConfirmedComputerPrecedesPending(t *testing.T) {
 	if r.Machine == nil || r.Machine.ID != "server" || readinessStep(t, r, StepComputer).Code != codeNodeUnreachable {
 		t.Fatalf("confirmed offline computer = %+v", r)
 	}
-	f.devices[0].Online, f.devices[0].Reachable = true, true
+	f.devices[0].Online, f.devices[0].Reachable = true, true // The hub applies the report before the connection callback.
 	r = getReadiness(t, s, "", "en")
 	if r.Machine == nil || r.Machine.ID != "server" || readinessStep(t, r, StepComputer).State != StepOK {
 		t.Fatalf("confirmed online computer = %+v", r)

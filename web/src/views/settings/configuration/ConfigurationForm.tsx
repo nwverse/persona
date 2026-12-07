@@ -12,10 +12,10 @@
 // option replaces the old one locally (the wire value stays an array), so a replacement never shows two chosen or a
 // too-many error. Drafts stay through any failure or conflict. One write at a time, and a conflict or an uncertain write
 // needs Reload first.
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
 import { ConfigurationController, draftValue, type FieldState, type FormState, type Problem } from "../../../lib/configuration/controller";
-import { ERROR_CODES, fieldValue, sameValue, scalarLength, type ConfigurationField, type ConfigurationSource, type FieldValue, type KnownField } from "../../../lib/configuration/contract";
+import { ERROR_CODES, fieldValue, sameValue, scalarLength, type ConfigurationDocument, type ConfigurationField, type ConfigurationGroup, type ConfigurationSource, type FieldValue, type KnownField } from "../../../lib/configuration/contract";
 import { invalidConditions, type ConfigurationGuidance, type GuidanceNote } from "../../../lib/configuration/guidance";
 import { Button, Dialog, Loading, Spinner } from "../../../ui/atoms";
 import { CheckMark } from "../../../ui/CheckMark";
@@ -32,7 +32,10 @@ export function problemText(p: Problem): string {
 }
 
 /** The form for `source`. A source with another `key` is another resource: the form starts over for it. */
-export function ConfigurationForm({ source, guidance }: { source: ConfigurationSource; guidance?: ConfigurationGuidance }) {
+type FieldBadge = { id: string; content: ReactNode };
+type TocTitleResolver = (doc: ConfigurationDocument, group: ConfigurationGroup) => string | undefined;
+
+export function ConfigurationForm({ source, guidance, fieldBadge, afterFields, tocTitle }: { source: ConfigurationSource; guidance?: ConfigurationGuidance; fieldBadge?: FieldBadge; afterFields?: ReactNode; tocTitle?: TocTitleResolver }) {
   const [ctl, setCtl] = useState<ConfigurationController | null>(null);
   useEffect(() => {
     const c = new ConfigurationController(source, guidance);
@@ -44,7 +47,7 @@ export function ConfigurationForm({ source, guidance }: { source: ConfigurationS
   }, [source.key]);
   useLayoutEffect(() => ctl?.setGuidance(guidance), [ctl, guidance]);
   if (!ctl || ctl.source.key !== source.key) return <FormLoading />;
-  return <Form ctl={ctl} />;
+  return <ConfigurationFormView ctl={ctl} fieldBadge={fieldBadge} afterFields={afterFields} tocTitle={tocTitle} />;
 }
 
 function FormLoading() {
@@ -57,7 +60,26 @@ function FormLoading() {
   );
 }
 
-function Form({ ctl }: { ctl: ConfigurationController }) {
+export function ConfigurationFormView({
+  ctl,
+  fieldBadge,
+  fieldExtra,
+  afterFields,
+  tocTitle,
+  embedded = false,
+  hideDefaultWhenAtDefault = false,
+  onReload = () => ctl.reload(),
+}: {
+  ctl: ConfigurationController;
+  fieldBadge?: FieldBadge;
+  fieldExtra?: (field: ConfigurationField, ctl: ConfigurationController, s: FormState) => ReactNode;
+  afterFields?: ReactNode;
+  tocTitle?: TocTitleResolver;
+  embedded?: boolean;
+  /** Suppress the redundant "Default <value>" footer line while the field already equals its default. */
+  hideDefaultWhenAtDefault?: boolean;
+  onReload?: () => void;
+}) {
   const s = useSyncExternalStore(ctl.subscribe, ctl.snapshot);
   const heading = useRef<HTMLHeadingElement>(null);
   const previouslyConfirming = useRef(false);
@@ -70,14 +92,69 @@ function Form({ ctl }: { ctl: ConfigurationController }) {
     previouslyConfirming.current = !!request;
   }, [request]);
   if (s.phase === "loading" || !s.doc) {
-    if (s.phase !== "failed") return <FormLoading />;
-    return (
-      <Group>
-        <RowFailed text={problemText(s.readError ?? { code: "failed" })} retry={t("settings-configuration.retry")} onRetry={() => ctl.reload()} />
-      </Group>
-    );
+    if (s.phase !== "failed") return embedded ? <div className="px-4 py-3"><Loading /></div> : <FormLoading />;
+    const failed = <RowFailed text={problemText(s.readError ?? { code: "failed" })} retry={t("settings-configuration.retry")} onRetry={onReload} />;
+    return embedded ? failed : <Group>{failed}</Group>;
   }
   const doc = s.doc;
+  const banners = (
+    <>
+      {!s.writable && <Banner tone="caution">{t("settings-configuration.unsupported_version")}</Banner>}
+      {s.blocked && (
+        <Banner tone="alert" action={<Button size="sm" icon="retry" onClick={onReload}>{t("settings-configuration.reload")}</Button>}>
+          {problemText(s.blocked)}
+        </Banner>
+      )}
+      {s.readError && (
+        <Banner tone="alert" action={<Button size="sm" icon="retry" onClick={onReload}>{t("settings-configuration.retry")}</Button>}>
+          {t("settings-configuration.refresh_failed", { error: problemText(s.readError) })}
+        </Banner>
+      )}
+      {s.formError && <Banner tone="alert">{problemText(s.formError)}</Banner>}
+    </>
+  );
+  const confirmDialog = request ? (
+    <Dialog open title={request.copy.title} describedBy={descriptionId} onClose={() => ctl.cancel(request)}
+      footer={<div className="flex min-w-0 max-w-full flex-wrap justify-end gap-2">
+        <Button onClick={() => ctl.cancel(request)}>{t("settings-configuration.cancel")}</Button>
+        <Button tone="primary" className="max-w-full" onClick={() => ctl.confirm(request)}>
+          <span className="truncate">{request.copy.confirmLabel}</span>
+        </Button>
+      </div>}>
+      <p id={descriptionId} className="text-meta leading-relaxed text-ink">{request.copy.body}</p>
+      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-submeta leading-relaxed">
+        <Detail term={t("settings-labs.scope")}>{request.copy.scope}</Detail>
+        <Detail term={t("settings-labs.impact")}>{request.copy.impact}</Detail>
+        <Detail term={t("settings-labs.activation")}>{request.copy.activation}</Detail>
+      </dl>
+    </Dialog>
+  ) : null;
+
+  if (embedded) {
+    return (
+      <div data-configuration={doc.id} className="divide-y divide-line">
+        {banners}
+        {doc.groups.map((g, i) => (
+          <div key={g.id} className="divide-y divide-line">
+            {g.fields.map((f) => (
+              <FieldRow
+                key={f.id}
+                ctl={ctl}
+                s={s}
+                field={f}
+                badge={fieldBadge?.id === f.id ? fieldBadge.content : undefined}
+                extra={fieldExtra?.(f, ctl, s)}
+                hideDefaultWhenAtDefault={hideDefaultWhenAtDefault}
+              />
+            ))}
+            {i === doc.groups.length - 1 ? afterFields : null}
+          </div>
+        ))}
+        {confirmDialog}
+      </div>
+    );
+  }
+
   return (
     <section aria-label={doc.title} data-configuration={doc.id}>
       <div className="mb-1.5 px-1">
@@ -85,41 +162,23 @@ function Form({ ctl }: { ctl: ConfigurationController }) {
         {doc.description && <p className="mt-0.5 text-submeta leading-relaxed text-ink-3">{doc.description}</p>}
         <Notes notes={ctl.guidance?.notes} />
       </div>
-      {!s.writable && <Banner tone="caution">{t("settings-configuration.unsupported_version")}</Banner>}
-      {s.blocked && (
-        <Banner tone="alert" action={<Button size="sm" icon="retry" onClick={() => ctl.reload()}>{t("settings-configuration.reload")}</Button>}>
-          {problemText(s.blocked)}
-        </Banner>
-      )}
-      {s.readError && (
-        <Banner tone="alert" action={<Button size="sm" icon="retry" onClick={() => ctl.reload()}>{t("settings-configuration.retry")}</Button>}>
-          {t("settings-configuration.refresh_failed", { error: problemText(s.readError) })}
-        </Banner>
-      )}
-      {s.formError && <Banner tone="alert">{problemText(s.formError)}</Banner>}
-      {doc.groups.map((g) => (
-        <Group key={g.id} title={g.title || undefined} footer={g.description} anchor={`configuration-${doc.id}-${g.id}`}>
+      {banners}
+      {doc.groups.map((g, i) => (
+        <Group key={g.id} title={g.title || undefined} tocTitle={tocTitle?.(doc, g)} footer={g.description} anchor={`configuration-${doc.id}-${g.id}`}>
           {g.fields.map((f) => (
-            <FieldRow key={f.id} ctl={ctl} s={s} field={f} />
+            <FieldRow
+              key={f.id}
+              ctl={ctl}
+              s={s}
+              field={f}
+              badge={fieldBadge?.id === f.id ? fieldBadge.content : undefined}
+              extra={fieldExtra?.(f, ctl, s)}
+            />
           ))}
+          {i === doc.groups.length - 1 ? afterFields : null}
         </Group>
       ))}
-      {request && (
-        <Dialog open title={request.copy.title} describedBy={descriptionId} onClose={() => ctl.cancel(request)}
-          footer={<div className="flex min-w-0 max-w-full flex-wrap justify-end gap-2">
-            <Button onClick={() => ctl.cancel(request)}>{t("settings-configuration.cancel")}</Button>
-            <Button tone="primary" className="max-w-full" onClick={() => ctl.confirm(request)}>
-              <span className="truncate">{request.copy.confirmLabel}</span>
-            </Button>
-          </div>}>
-          <p id={descriptionId} className="text-meta leading-relaxed text-ink">{request.copy.body}</p>
-          <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-submeta leading-relaxed">
-            <Detail term={t("settings-labs.scope")}>{request.copy.scope}</Detail>
-            <Detail term={t("settings-labs.impact")}>{request.copy.impact}</Detail>
-            <Detail term={t("settings-labs.activation")}>{request.copy.activation}</Detail>
-          </dl>
-        </Dialog>
-      )}
+      {confirmDialog}
     </section>
   );
 }
@@ -152,7 +211,14 @@ function valueText(field: KnownField, v: FieldValue): string {
   }
 }
 
-function FieldRow({ ctl, s, field }: { ctl: ConfigurationController; s: FormState; field: ConfigurationField }) {
+function FieldRow({ ctl, s, field, badge, extra, hideDefaultWhenAtDefault = false }: {
+  ctl: ConfigurationController;
+  s: FormState;
+  field: ConfigurationField;
+  badge?: ReactNode;
+  extra?: ReactNode;
+  hideDefaultWhenAtDefault?: boolean;
+}) {
   const titleId = useId();
   const descId = useId();
   const countId = useId();
@@ -184,7 +250,12 @@ function FieldRow({ ctl, s, field }: { ctl: ConfigurationController; s: FormStat
     <div data-settings-row={`configuration-${doc.id}-${field.id}`} data-configuration-field={field.id} data-kind={field.kind} className="px-4 py-2.5">
       <div className="flex flex-col gap-x-3 gap-y-1.5 sm:flex-row sm:items-start">
         <div className="min-w-0 flex-1">
-          <div id={titleId} className="text-meta text-ink">{field.title}</div>
+          {badge ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-meta text-ink">
+              <span id={titleId}>{field.title}</span>
+              {badge}
+            </div>
+          ) : <div id={titleId} className="text-meta text-ink">{field.title}</div>}
           {field.description && <p id={descId} className="mt-0.5 text-submeta leading-snug text-ink-3">{field.description}</p>}
         </div>
         {known && inline && <div className="shrink-0"><InlineControl ctl={ctl} field={known} shown={shown} can={can} titleId={titleId} descId={described} invalidValue={invalid} /></div>}
@@ -194,6 +265,7 @@ function FieldRow({ ctl, s, field }: { ctl: ConfigurationController; s: FormStat
           <BlockControl ctl={ctl} field={known} shown={shown} fs={fs} can={can} editable={editable} titleId={titleId} descId={described} dirty={typedDirty} />
         </div>
       )}
+      {extra}
       {fs.error && <p role="alert" className="mt-1.5 text-submeta leading-snug text-red">{problemText(fs.error)}</p>}
       <Notes notes={guidance?.notes} />
       {known && invalidConditions(known, guidance?.rules) && <Note tone="caution">{t("settings-configuration.invalid_guidance")}</Note>}
@@ -211,13 +283,26 @@ function FieldRow({ ctl, s, field }: { ctl: ConfigurationController; s: FormStat
           {field.details.map((d, i) => <Detail key={i} term={d.title}>{d.description}</Detail>)}
         </dl>
       ) : null}
-      {known && <FieldFooter ctl={ctl} field={known} can={can} resettable={resettable} dirty={typedDirty || selectionDirty} count={count} countId={countId} busy={s.busy === field.id} saved={fs.saved} />}
+      {known && (
+        <FieldFooter
+          ctl={ctl}
+          field={known}
+          can={can}
+          resettable={resettable}
+          dirty={typedDirty || selectionDirty}
+          count={count}
+          countId={countId}
+          busy={s.busy === field.id}
+          saved={fs.saved}
+          showDefault={!hideDefaultWhenAtDefault || resettable}
+        />
+      )}
     </div>
   );
 }
 
 /** One footer row for a field: its default and count, the save state, and Reset / Cancel / Save. */
-function FieldFooter({ ctl, field, can, resettable, dirty, count, countId, busy, saved }: {
+function FieldFooter({ ctl, field, can, resettable, dirty, count, countId, busy, saved, showDefault = true }: {
   ctl: ConfigurationController;
   field: KnownField;
   can: boolean;
@@ -227,12 +312,16 @@ function FieldFooter({ ctl, field, can, resettable, dirty, count, countId, busy,
   countId: string;
   busy: boolean;
   saved?: FieldState["saved"];
+  showDefault?: boolean;
 }) {
+  if (!showDefault && count === undefined && !busy && !saved && !resettable && !dirty) return null;
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
-      <span className="min-w-0 text-submeta leading-snug text-ink-3">
-        {t("settings-configuration.default")} <span className="text-ink-2">{valueText(field, field.default)}</span>
-      </span>
+      {showDefault && (
+        <span className="min-w-0 text-submeta leading-snug text-ink-3">
+          {t("settings-configuration.default")} <span className="text-ink-2">{valueText(field, field.default)}</span>
+        </span>
+      )}
       {count !== undefined && <span id={countId} className="text-submeta text-ink-3 tabular-nums">{count}</span>}
       {/* Reserve the small buttons' height even when there is only text on this line. */}
       <span className={typeof saved === "string" ? "ml-auto flex min-h-7 max-w-full flex-wrap items-center justify-end gap-1.5" : "ml-auto flex min-h-7 shrink-0 items-center gap-1.5"}>

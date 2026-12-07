@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -70,9 +72,13 @@ const roundBuiltinTools = "Bash,Read,Write,Skill,ToolSearch"
 // roundToolSet names the round's tool set to the manager (PERSONA_TOOL_SET, mcp.tools tool_set).
 const roundToolSet = "supervise"
 
-// spawnRound is how a process starts for a round: resumed at anchor, with tool set toolSet. The zero value is an
-// ordinary start, with every tool: what any message that is no round starting from the first turn needs.
-type spawnRound struct{ anchor, toolSet string }
+// spawnRound is how a process starts for a round or a pending assistant rewind: resumed at anchor, with tool set
+// toolSet. When rewind is true, the process is a normal full-tool conversation resuming at a rewind anchor (fail-closed
+// on anchor rejection, never a supervision round). The zero value is an ordinary start, with every tool.
+type spawnRound struct {
+	anchor, toolSet string
+	rewind          bool
+}
 
 // roundResult is what became of a round asked for by one assistant.send, for its answer.
 type roundResult struct {
@@ -206,6 +212,30 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 // (assistantSend).
 func (p *assistantProc) workingLocked() bool {
 	return p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked)
+}
+
+// workWord says, for a log line, what keeps p working (workingLocked): its turn, its background tasks, a compaction or
+// a message Claude Code holds.
+func (p *assistantProc) workWord() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var parts []string
+	if p.busy {
+		parts = append(parts, "a turn")
+	}
+	if len(p.tasks) > 0 {
+		parts = append(parts, strconv.Itoa(len(p.tasks))+" background task(s)")
+	}
+	if p.compacting || p.manual {
+		parts = append(parts, "a compaction")
+	}
+	if slices.ContainsFunc(p.written, p.holdsLocked) {
+		parts = append(parts, "a held message")
+	}
+	if len(parts) == 0 {
+		return "nothing now"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // holdsLocked: Claude Code may hold message w, written to p (p.mu held): it said it queued it, or says what became of
@@ -446,6 +476,7 @@ func (n *Node) stopAwaited(id string) bool {
 		return false
 	}
 	p.awaitStopped = true
+	p.forgetTaskInventoryLocked()
 	p.stop()
 	return true
 }
@@ -563,4 +594,87 @@ func roundAnchor(path string) (roundTranscript, error) {
 		seen[u] = true
 	}
 	return out, nil
+}
+
+// noteRoundFork records that a background supervision round for baseID produced a forked Claude session id forkID.
+// The forked branch inherits the base session's assistant state so hooks and MCP calls retain assistant identity,
+// and stays hidden from the ordinary Agents list.
+func (n *Node) noteRoundFork(forkID, baseID string) {
+	if forkID == "" || baseID == "" || forkID == baseID || !validID(forkID) {
+		return
+	}
+	n.mu.Lock()
+	if n.roundForks == nil {
+		n.roundForks = map[string]string{}
+	}
+	already := n.roundForks[forkID] == baseID
+	n.roundForks[forkID] = baseID
+	p := n.procs[baseID]
+	n.mu.Unlock()
+	if n.state != nil {
+		cur, hasCur := n.state.get(forkID)
+		if !hasCur || cur.RoundForkOf != baseID {
+			st, _ := n.state.get(baseID)
+			if p != nil && st.Cwd == "" {
+				st.Cwd = p.cwd
+			}
+			if p != nil && st.Launcher == "" {
+				st.Launcher = p.launcher
+			}
+			n.state.put(forkID, sessionState{
+				Launcher:                st.Launcher,
+				Cwd:                     st.Cwd,
+				Model:                   st.Model,
+				ModelFingerprint:        st.ModelFingerprint,
+				ModelEffort:             st.ModelEffort,
+				Origin:                  st.Origin,
+				OriginKnown:             st.OriginKnown,
+				ConfigDir:               st.ConfigDir,
+				SupervisionInstructions: st.SupervisionInstructions,
+				FollowsSetting:          st.FollowsSetting,
+				AppMode:                 st.AppMode,
+				AppModeExplicit:         st.AppModeExplicit,
+				AppEffort:               st.AppEffort,
+				StartedAt:               time.Now().UTC(),
+				RoundForkOf:             baseID,
+			})
+		}
+	}
+	if !already {
+		forgetOfflineScan()
+		n.notifySessionsSoon()
+	}
+}
+
+// roundForkParent returns the base background supervisor session id when id is a forked supervision round branch.
+func (n *Node) roundForkParent(id string) string {
+	if id == "" {
+		return ""
+	}
+	n.mu.Lock()
+	base := n.roundForks[id]
+	n.mu.Unlock()
+	if base != "" {
+		return base
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && st.RoundForkOf != "" {
+			return st.RoundForkOf
+		}
+	}
+	return ""
+}
+
+// isRoundFork reports whether id is a forked background supervision round branch that should stay hidden from the
+// ordinary session/Agents list.
+func (n *Node) isRoundFork(id string) bool {
+	return n.roundForkParent(id) != ""
+}
+
+// canonicalAssistantSession maps a forked background supervision round id back to its base supervisor id.
+func (n *Node) canonicalAssistantSession(id string) string {
+	if base := n.roundForkParent(id); base != "" {
+		return base
+	}
+	return id
 }

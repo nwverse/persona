@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -8,30 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Decisions that can wait (#4930, decision_wait.go). All names, ids and texts are placeholders.
-
-// briefingOn gives s one daily routine with facts on (enabled as given), due within the hour: what a held decision
-// counts on.
-func briefingOn(s *Service, enabled bool) {
-	briefingIn(s, time.Hour, enabled)
-}
-
-// briefingIn is briefingOn with the routine's next run in (to the minute, earlier), and every day at that time.
-func briefingIn(s *Service, in time.Duration, enabled bool) {
-	at := time.Now().Add(in).In(s.location(context.Background()))
-	setTasks(s, Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: repeatDaily, Time: at.Format("15:04"), Enabled: enabled, Facts: true})
-}
-
-// waitingDecision is rolloutDecision marked can_wait.
-func waitingDecision() map[string]any {
-	a := rolloutDecision()
-	a["can_wait"] = true
-	return a
-}
 
 const rolloutReason = "先灰度还是直接全量"
 
@@ -40,10 +25,7 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 	s, f, todo, posts, _ := conclusionService(t, false)
 	briefingOn(s, true)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	res := reviewTask(t, s, todo.ID, waitingDecision())
-	if !strings.Contains(res, "can wait (can_wait)") || strings.Contains(res, "A push with your recommendation") {
-		t.Fatalf("task_review's answer: %s", res)
-	}
+	reviewTask(t, s, todo.ID, waitingDecision())
 	if n := deadlinePushes(f, todo.ID); n != 0 {
 		t.Fatalf("%d pushes, want none", n)
 	}
@@ -67,37 +49,37 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 	}
 }
 
-// can_wait is ignored, and the answer says why, for a decision that is never taken by default, one whose deadline is
-// near, without a daily briefing with facts, and when none is due while the owner would still have 12 hours to
-// answer; without can_wait nothing changes.
+// can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily
+// briefing on is not due while the owner would still have 12 hours to answer (the answer says why:
+// testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is
+// held: TestDecisionThatCanWaitWithoutABriefingIsNeverPushed.)
 func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
+	needsLarkLayer(t)
 	on := func(s *Service) { briefingOn(s, true) }
 	for _, c := range []struct {
 		name     string
 		args     func() map[string]any
 		briefing func(*Service)
-		ignored  string
 	}{
-		{"cannot be undone", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, on, waitNoNeverDefault},
-		{"others will see it", func() map[string]any { a := waitingDecision(); a["why_owner"] = whyVisible; return a }, on, waitNoNeverDefault},
+		{"cannot be undone", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, on},
+		{"others will see it", func() map[string]any { a := waitingDecision(); a["why_owner"] = whyVisible; return a }, on},
 		{"a deadline that is not taken by default", func() map[string]any {
 			a := waitingDecision()
 			a["deadline"], a["reversible"] = "20h", false
 			return a
-		}, on, waitNoNeverDefault},
+		}, on},
 		{"a deadline within 12 hours", func() map[string]any {
 			a := waitingDecision()
 			a["deadline"], a["reversible"] = "11h", true
 			return a
-		}, on, waitNoDeadline},
-		{"the briefing is off", waitingDecision, func(s *Service) { briefingOn(s, false) }, waitNoBriefing},
+		}, on},
 		// The default is taken 24 hours after it is raised: a briefing 14 hours from now leaves the owner 10.
-		{"the briefing comes too late for its default", waitingDecision, func(s *Service) { briefingIn(s, 14*time.Hour, true) }, waitNoBriefingTime},
+		{"the briefing comes too late for its default", waitingDecision, func(s *Service) { briefingIn(s, 14*time.Hour, true) }},
 		{"the briefing comes too late for its own deadline", func() map[string]any {
 			a := waitingDecision()
 			a["deadline"], a["reversible"] = "13h", true
 			return a
-		}, func(s *Service) { briefingIn(s, 3*time.Hour, true) }, waitNoBriefingTime},
+		}, func(s *Service) { briefingIn(s, 3*time.Hour, true) }},
 		{"no briefing within 24 hours", func() map[string]any {
 			a := waitingDecision()
 			a["deadline"], a["reversible"] = "120h", true
@@ -107,18 +89,15 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 			if day == 0 {
 				day = 7
 			}
-			setTasks(s, Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: repeatDaily, Time: "12:00", Weekdays: []int{day}, Enabled: true, Facts: true})
-		}, waitNoBriefingSoon},
-		{"not marked", rolloutDecision, on, ""},
+			setTasks(s, schedule.Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: schedule.RepeatDaily, Time: "12:00", Weekdays: []int{day}, Enabled: true, Facts: true})
+		}},
+		{"not marked", rolloutDecision, on},
 	} {
 		s, f, todo, posts, _ := conclusionService(t, false)
 		c.briefing(s)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
 		args := c.args()
-		res := reviewTask(t, s, todo.ID, args)
-		if c.ignored != "" && !strings.Contains(res, "can_wait was ignored ("+c.ignored+")") || c.ignored == "" && strings.Contains(res, "can_wait") {
-			t.Errorf("%s: task_review's answer: %s", c.name, res)
-		}
+		reviewTask(t, s, todo.ID, args)
 		a := askOf(s, todo.ID)
 		if a == nil || a.ForBriefing || a.NoCard || a.MessageID == "" {
 			t.Errorf("%s: ask %+v", c.name, a)
@@ -142,19 +121,6 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	}
 }
 
-// acceptPutFails is a store that cannot write the asks.
-type acceptPutFails struct {
-	*memStore
-	fail bool
-}
-
-func (m *acceptPutFails) PutSetting(ctx context.Context, key string, v any) error {
-	if key == acceptanceKey && m.fail {
-		return errors.New("the store is away")
-	}
-	return m.memStore.PutSetting(ctx, key, v)
-}
-
 // A decision whose hold could not be written is not held in memory only: it is pushed when it is raised, and the
 // supervisor is not told that it waits for a briefing.
 func TestDecisionThatCannotBeKeptAsHeldIsPushed(t *testing.T) {
@@ -169,12 +135,9 @@ func TestDecisionThatCannotBeKeptAsHeldIsPushed(t *testing.T) {
 	if err := st.memStore.PutSetting(context.Background(), settingsKey, s.settings(context.Background())); err != nil {
 		t.Fatal(err)
 	}
-	s.store = func() Store { return st }
-	res := reviewTask(t, s, todo.ID, waitingDecision())
-	if strings.Contains(res, "can wait (can_wait)") || !strings.Contains(res, "can_wait was ignored ("+waitNotKept+")") ||
-		!strings.Contains(res, "A push with your recommendation") {
-		t.Fatalf("task_review's answer: %s", res)
-	}
+	s.setStore(func() Store { return st })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	reviewTask(t, s, todo.ID, waitingDecision())
 	if a := askOf(s, todo.ID); a == nil || a.ForBriefing || a.NoCard {
 		t.Fatalf("ask %+v", a)
 	}
@@ -187,29 +150,41 @@ func TestDecisionThatCannotBeKeptAsHeldIsPushed(t *testing.T) {
 func TestCanWaitIsForDecisionsOnly(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "做完了。")
-	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "accepted", "can_wait": true}); err == nil ||
-		!strings.Contains(err.Error(), "can_wait applies to needs_user only") {
-		t.Fatalf("accepted with can_wait: %v", err)
+	accept := func() map[string]any {
+		return map[string]any{"verdict": "accepted", "note": "做完了", "checks": completeReviewChecks(todoNow(s, todo.ID))}
+	}
+	withWait := accept()
+	withWait["can_wait"] = true
+	if _, err := reviewErr(s, todo.ID, withWait); err == nil {
+		t.Fatal("accepted with can_wait")
+	}
+	if v := todoNow(s, todo.ID); v.DoneAt != nil || v.Supervision.State != reviewPending || len(v.Supervision.Reviews) != 0 {
+		t.Fatalf("a refused review changed the task: %+v", v.Supervision)
+	}
+	reviewTask(t, s, todo.ID, accept()) // without can_wait the same review goes through
+	if v := todoNow(s, todo.ID); v.DoneAt == nil {
+		t.Fatalf("not accepted without can_wait: %+v", v.Supervision)
 	}
 }
 
 // The briefing lists a held decision with its recommendation; once one reached the owner with it, it is not pushed later.
 func TestBriefingListsADecisionThatWaited(t *testing.T) {
+	needsBriefingModule(t)
 	s, f, todo, _, _ := conclusionService(t, false)
 	briefingOn(s, true)
 	waitsForReview(t, s, f, todo.ID, "两种走法。")
 	reviewTask(t, s, todo.ID, waitingDecision())
 	now := time.Now()
 	facts := s.briefFactsAt(context.Background(), now, "morning")
-	if len(facts.Accept) != 1 || facts.Accept[0].id != todo.ID {
+	if len(facts.Accept) != 1 || facts.Accept[0].ID != todo.ID {
 		t.Fatalf("the briefing's rows: %+v", facts.Accept)
 	}
-	if row := facts.body(s, "morning").Accept[0]; row.Outcome != outcomeDecide || row.Recommend != "先灰度 10%" || row.AskedAt.IsZero() {
+	if row := s.briefBodyOf(facts, "morning").Accept[0]; row.Outcome != outcomeDecide || row.Recommend != "先灰度 10%" || row.AskedAt.IsZero() {
 		t.Fatalf("the brief item's row: %+v", row)
 	}
 	// A run whose facts were made for another round changes nothing.
 	old := *facts
-	old.Accept = []boardRow{{id: todo.ID, asked: now.Add(-time.Hour)}}
+	old.Accept = []modapi.BriefBoardRow{{ID: todo.ID, Asked: now.Add(-time.Hour)}}
 	s.briefListed(&old)
 	if !askOf(s, todo.ID).ForBriefing {
 		t.Fatal("another round's row ended the wait")
@@ -224,15 +199,37 @@ func TestBriefingListsADecisionThatWaited(t *testing.T) {
 	}
 }
 
-// A held decision no briefing will list is pushed after all, once, with its card: the routine was switched off, or
-// none ran within 24 hours.
+// A held decision whose briefing is switched off stays held and is not pushed (11-23): Needs you is where the owner
+// answers it then, as with no briefing from the start.
+func TestHeldDecisionStaysHeldWhenItsBriefingIsSwitchedOff(t *testing.T) {
+	s, f, todo, posts, _ := conclusionService(t, false)
+	briefingOn(s, true)
+	waitsForReview(t, s, f, todo.ID, "两种走法。")
+	reviewTask(t, s, todo.ID, waitingDecision())
+	s.accept.mu.Lock()
+	s.accept.asks[todo.ID].Deadline = time.Time{}
+	s.accept.mu.Unlock()
+	briefingOn(s, false)
+	for _, later := range []time.Duration{time.Minute, 25 * time.Hour} {
+		s.sweepWaitingDecisions(time.Now().Add(later))
+	}
+	if a := askOf(s, todo.ID); a == nil || !a.ForBriefing || deadlinePushes(f, todo.ID) != 0 {
+		t.Fatalf("pushed or no longer held: %+v", a)
+	}
+	if cards := cardsWith(posts(), rolloutReason); len(cards) != 0 {
+		t.Fatalf("a card went out: %q", cards)
+	}
+}
+
+// A held decision the briefing that is on did not list is pushed after all, once, with its card: none ran within 24
+// hours.
 func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
+	needsLarkLayer(t)
 	for _, c := range []struct {
 		name  string
 		off   bool
 		after time.Duration
 	}{
-		{"the routine was switched off", true, time.Minute},
 		{"no briefing ran within 24 hours", false, 24 * time.Hour},
 	} {
 		s, f, todo, posts, _ := conclusionService(t, false)
@@ -281,6 +278,7 @@ func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
 // A card that cannot go out when the held decision is pushed is tried again for acceptPostWindow from the push, not
 // from when the decision was raised a day before.
 func TestHeldDecisionsCardIsRetriedFromThePush(t *testing.T) {
+	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	briefingOn(s, true)
 	waitsForReview(t, s, f, todo.ID, "两种走法。")
@@ -308,17 +306,16 @@ func TestHeldDecisionsCardIsRetriedFromThePush(t *testing.T) {
 	}
 }
 
-// A leader's held decision is not told to the main conversation when it is raised (nothing went to the owner, and the
-// main conversation is not woken for what can wait); it is told once the decision is pushed after all.
-func TestLeadersHeldDecisionEscalatesWhenItIsPushed(t *testing.T) {
+// A lead's decision that can wait stays quiet until its deferred push, then escalates to main once.
+func TestLeaderConversationHeldDecisionEscalatesWhenPushed(t *testing.T) {
 	s, f, todo := newLeaderService(t)
 	briefingOn(s, true)
 	waitsForReview(t, s, f, todo.ID, "两种走法。")
 	args := waitingDecision()
 	args["todo_id"] = todo.ID
 	res, err := runJSON(t, s, "lead1", "task_review", args)
-	if err != nil || !strings.Contains(res, "can wait (can_wait)") {
-		t.Fatalf("the leader's needs_user: %s %v", res, err)
+	if a := askOf(s, todo.ID); err != nil || a == nil || !a.ForBriefing {
+		t.Fatalf("main's needs_user: %s %v, ask %+v", res, err, a)
 	}
 	escalated := func() bool {
 		id := superviseSignal{Todo: todo.ID, Kind: sigEscalated}.id()
@@ -328,16 +325,13 @@ func TestLeadersHeldDecisionEscalatesWhenItIsPushed(t *testing.T) {
 		return waits || s.supervise.sent[id] != ""
 	}
 	if escalated() || len(f.noticesTo("conv1")) != 0 {
-		t.Fatalf("the main conversation is told of a held decision: %q", f.noticesTo("conv1"))
+		t.Fatalf("a held decision added a supervision stream: %q", f.noticesTo("conv1"))
 	}
 	s.sweepWaitingDecisions(time.Now().Add(decisionWaitFor))
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
-	waitFor(t, "the main conversation's message", func() bool { return len(f.noticesTo("conv1")) == 1 })
-	if n := f.noticesTo("conv1")[0]; !strings.Contains(n, "负责它的 leader 对话判断要用户决定") || !strings.Contains(n, "leader 推荐：先灰度 10%") {
-		t.Fatalf("the main conversation's message:\n%s", n)
-	}
+	waitFor(t, "the deferred escalation", func() bool { return escalated() && len(f.noticesTo("conv1")) == 1 })
 }
 
 // A held decision that no briefing brought to the owner is pushed while they still have 11 hours to answer, and its
@@ -361,6 +355,48 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	s.sweepDecisionDeadlines(time.Now())
 	if a := askOf(s, todo.ID); !a.ByDefault || len(sentToAgent(f)) != sent+1 {
 		t.Fatalf("its default was not taken at the deadline: %+v", a)
+	}
+}
+
+// With no daily briefing with facts on, a decision that can wait is never pushed (11-23: the owner chose no
+// briefings, not more pushes): it is in Needs you at once, no card goes out, and no sweep pushes it later, a day on or
+// near its deadline. The answer says it stays in Needs you. One that cannot be undone is pushed as before.
+func TestDecisionThatCanWaitWithoutABriefingIsNeverPushed(t *testing.T) {
+	s, f, todo, posts, _ := conclusionService(t, false)
+	briefingOn(s, false)
+	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
+	reviewTask(t, s, todo.ID, waitingDecision())
+	a := askOf(s, todo.ID)
+	if a == nil || !a.ForBriefing || !a.NoCard || a.MessageID != "" {
+		t.Fatalf("ask %+v", a)
+	}
+	if ask, ok := s.todoAsks(context.Background())[todo.ID]; !ok || !ask.ForBriefing {
+		t.Fatalf("not in Needs you: %+v", ask)
+	}
+	for _, later := range []time.Duration{time.Hour, 25 * time.Hour, a.Deadline.Sub(time.Now()) - time.Hour} {
+		s.sweepWaitingDecisions(time.Now().Add(later))
+	}
+	if n := deadlinePushes(f, todo.ID); n != 0 {
+		t.Fatalf("%d pushes, want none", n)
+	}
+	if cards := cardsWith(posts(), rolloutReason); len(cards) != 0 {
+		t.Fatalf("a card went out: %q", cards)
+	}
+}
+
+// With no briefing on, a decision that cannot be undone is still pushed as before.
+func TestIrreversibleDecisionWithoutABriefingIsPushed(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	briefingOn(s, false)
+	waitsForReview(t, s, f, todo.ID, "两种走法。")
+	a := dropTableDecision()
+	a["can_wait"] = true
+	reviewTask(t, s, todo.ID, a)
+	if ask := askOf(s, todo.ID); ask == nil || ask.ForBriefing {
+		t.Fatalf("held: %+v", ask)
+	}
+	if n := deadlinePushes(f, todo.ID); n != 1 {
+		t.Fatalf("%d pushes, want 1", n)
 	}
 }
 
@@ -392,7 +428,8 @@ func TestWaitOver(t *testing.T) {
 		over    bool
 	}{
 		{"just raised", acceptAsk{AskedAt: now.Add(-time.Hour), Deadline: now.Add(23 * time.Hour)}, true, false},
-		{"the briefing is off", acceptAsk{AskedAt: now.Add(-time.Hour)}, false, true},
+		{"the briefing is off", acceptAsk{AskedAt: now.Add(-time.Hour)}, false, false},
+		{"the briefing is off, a day old and near its deadline", acceptAsk{AskedAt: now.Add(-decisionWaitFor), Deadline: now.Add(time.Hour)}, false, false},
 		{"a day old", acceptAsk{AskedAt: now.Add(-decisionWaitFor)}, true, true},
 		{"12 hours to its deadline", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(12 * time.Hour)}, true, false},
 		{"11 hours to its deadline", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(decisionWaitNotice)}, true, true},
@@ -408,16 +445,15 @@ func TestWaitOver(t *testing.T) {
 // is pushed after all. The run's finished push (with the `brief` item listing every row) ends it, and so does the
 // briefing's Lark card for the rows it shows.
 func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
+	needsBriefingModule(t)
 	start := func(t *testing.T) (*Service, *fakeHub, Todo, *briefRun) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		briefingOn(s, true)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
 		reviewTask(t, s, todo.ID, waitingDecision())
-		run := &briefRun{facts: s.briefFactsAt(context.Background(), time.Now(), "morning"), label: "morning"}
-		s.brief.mu.Lock()
-		s.brief.byTask = map[string]*briefRun{"morning": run}
-		s.brief.mu.Unlock()
-		s.briefSent("morning", "conv-briefing", true)
+		run := &briefRun{Facts: s.briefFactsAt(context.Background(), time.Now(), "morning"), Label: "morning"}
+		s.briefSetTaskRun("morning", run)
+		s.briefSent(schedule.ScheduleRun{RefID: "morning", SessionID: "conv-briefing", Retried: true})
 		if a := askOf(s, todo.ID); !a.ForBriefing {
 			t.Fatalf("sending the run ended the wait: %+v", a)
 		}
@@ -451,12 +487,12 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 	})
 	t.Run("the card", func(t *testing.T) {
 		s, _, todo, run := start(t)
-		s.briefAsked(run.facts, nil) // the card had no room for its row
+		s.briefAsked(run.Facts, nil) // the card had no room for its row
 		if !askOf(s, todo.ID).ForBriefing {
 			t.Fatal("a card that did not show it ended the wait")
 		}
-		_, _, shown := s.briefCard(run.facts, run.label, "早上好")
-		s.briefAsked(run.facts, shown)
+		_, _, shown := s.briefCard(run.Facts, run.Label, "早上好")
+		s.briefAsked(run.Facts, shown)
 		if a := askOf(s, todo.ID); a.ForBriefing || !a.AcceptedAt.IsZero() {
 			t.Fatalf("after the card: shown %q, ask %+v", shown, a)
 		}
@@ -468,29 +504,33 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 func TestBackgroundSupervisorsHeldDecisionEscalatesWhenItIsPushed(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
 	briefingOn(s, true)
+	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+	f.known["bg1"] = true
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "两种走法。", 0)
-	bg := backgroundID(t, s)
-	listBackground(t, s, f, bg)
-	waitFor(t, "the background supervisor's message", func() bool { return len(f.noticesTo(bg)) == 1 })
+	waitFor(t, "main's supervision message", func() bool { return len(f.noticesTo("conv1")) == 1 })
+	bg := "bg1"
+	tellLegacyBackground(t, s, f, todo.ID, bg)
 	args := waitingDecision()
 	args["todo_id"] = todo.ID
 	res, err := runJSON(t, s, bg, "task_review", args)
-	if err != nil || !strings.Contains(res, "can wait (can_wait)") {
+	if err != nil {
 		t.Fatalf("the background supervisor's needs_user: %s %v", res, err)
 	}
 	if a := askOf(s, todo.ID); a == nil || !a.ForBriefing || a.RaisedBy != bg {
 		t.Fatalf("the held decision does not say who raised it: %+v", a)
 	}
-	if n := f.noticesTo("conv1"); len(n) != 0 {
-		t.Fatalf("the main conversation is told of a held decision: %q", n)
+	if n := f.noticesTo("conv1"); len(n) != 1 {
+		t.Fatalf("a held decision added a main message: %q", n)
 	}
 	s.sweepWaitingDecisions(time.Now().Add(decisionWaitFor))
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
-	waitFor(t, "the main conversation's message", func() bool { return len(f.noticesTo("conv1")) == 1 })
-	n := f.noticesTo("conv1")[0]
+	waitFor(t, "main's escalation", func() bool { return len(f.noticesTo("conv1")) == 2 })
+	n := f.noticesTo("conv1")[1]
 	for _, want := range []string{"跟进它的后台督办对话判断要用户决定", "后台督办对话推荐：先灰度 10%"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("the main conversation's message lacks %q:\n%s", want, n)

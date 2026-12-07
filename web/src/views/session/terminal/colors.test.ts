@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { terminalPalette } from "../../../lib/terminal";
-import { scopedThemeCSS } from "../../../ui/extension-theme";
+import { scopedThemeCSS } from "../../../ui/apply-extension-theme";
 import { applyLook } from "../../../ui/look";
 import { findDecorations, terminalColors } from "./colors";
 
@@ -62,8 +62,8 @@ describe("the terminal's colors", () => {
     const light = terminalColors("page");
     pageScheme(true);
     const dark = terminalColors("page");
-    expect(light.background).toBe("#fafafb");
-    expect(dark.background).toBe("#17181a");
+    expect(light.background).toBe("#f7f7f9");
+    expect(dark.background).toBe("#111113");
     expect(dark.black).not.toBe(dark.foreground); // a visible black on dark
   });
 

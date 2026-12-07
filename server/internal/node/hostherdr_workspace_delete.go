@@ -124,14 +124,32 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 	if !in.Preview {
 		composerDeletions.Lock()
 		prior = composerDeletions.previews[in.Token]
-		dispatched := prior != nil && prior.dispatched
-		composerDeletions.Unlock()
 		if prior == nil || prior.node != n || prior.herdr == nil || prior.herdr.workspace.ID != id ||
 			prior.herdr.closeOnly != in.CloseOnly || time.Since(prior.created) > 24*time.Hour {
+			composerDeletions.Unlock()
 			return nil, composerError(ctx, "preview_required")
 		}
+		owned := prior.requester != "" && prior.requester == in.Requester
+		if in.RevokePreview && prior.requester != "" && !owned {
+			composerDeletions.Unlock()
+			return nil, composerError(ctx, "preview_required")
+		}
+		if in.RevokePreview && owned && !prior.dispatched {
+			prior.revoked = true
+		}
+		revoked, dispatched := prior.revoked, prior.dispatched
+		composerDeletions.Unlock()
 		if in.Reconcile {
-			return n.reconcileHerdrDeletion(ctx, prior), nil
+			if revoked && owned {
+				return proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(id), State: proto.WorktreeDeleteResultStatePreviewRevoked, RevokedPreviewToken: in.Token}, nil
+			}
+			observation := n.reconcileHerdrDeletion(ctx, prior)
+			// A later confirmation may win the race. RevokePreview checks again under the dispatch lock.
+			observation.CanRevokePreview = owned && !dispatched && !revoked && observation.State == proto.WorktreeDeleteResultStatePresent
+			return observation, nil
+		}
+		if revoked {
+			return nil, composerError(ctx, "preview_stale")
 		}
 		if dispatched {
 			return nil, composerError(ctx, "delete_dispatched")
@@ -142,12 +160,16 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 		return nil, err
 	}
 	if in.Preview {
+		if !in.CloseOnly {
+			current.requester = in.Requester
+		}
 		token, err := rememberWorkspaceDeletion(current)
 		if err != nil {
 			return nil, err
 		}
-		return proto.WorktreeDeletePreview{WorkspaceID: id, Kind: host.Herdr, HostID: "local", Path: current.herdr.workspace.Cwd,
-			Branch: current.herdr.branch, Dirty: dirty, Folder: in.CloseOnly, CloseOnly: in.CloseOnly, PreviewToken: token}, nil
+		return proto.WorktreeDeletePreview{WorkspaceID: proto.PaneWorkspaceID(id), Kind: proto.WorktreeDeletePreviewKindHerdr, HostID: "local",
+			Path: current.herdr.workspace.Cwd, Branch: current.herdr.branch, Dirty: dirty, Folder: in.CloseOnly, CloseOnly: in.CloseOnly,
+			PreviewToken: token}, nil
 	}
 	if time.Since(prior.created) > 10*time.Minute || !sameHerdrDeletion(prior, current) {
 		return nil, composerError(ctx, "preview_stale")
@@ -156,6 +178,10 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 		return nil, composerError(ctx, "dirty")
 	}
 	composerDeletions.Lock()
+	if prior.revoked {
+		composerDeletions.Unlock()
+		return nil, composerError(ctx, "preview_stale")
+	}
 	if prior.dispatched {
 		composerDeletions.Unlock()
 		return nil, composerError(ctx, "delete_dispatched")
@@ -190,14 +216,14 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 
 func (n *Node) reconcileHerdrDeletion(ctx context.Context, prior *composerDeletion) proto.WorktreeDeleteResult {
 	target := prior.herdr
-	result := proto.WorktreeDeleteResult{WorkspaceID: target.workspace.ID, State: "unknown"}
+	result := proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(target.workspace.ID), State: proto.WorktreeDeleteResultStateUnknown}
 	layout, err := target.host.Snapshot(ctx)
 	if err != nil || layout == nil {
 		return result
 	}
 	for _, space := range layout.Spaces {
 		if space.ID == target.workspace.ID {
-			result.State = "present"
+			result.State = proto.WorktreeDeleteResultStatePresent
 			return result
 		}
 	}
@@ -206,6 +232,6 @@ func (n *Node) reconcileHerdrDeletion(ctx context.Context, prior *composerDeleti
 			return result
 		}
 	}
-	result.Removed, result.State = true, "removed"
+	result.Removed, result.State = true, proto.WorktreeDeleteResultStateRemoved
 	return result
 }

@@ -65,7 +65,7 @@ nonisolated struct AgentSortShadowMismatch: Error, Equatable, Sendable {
         folded = presentation.folded.count
         expandedIdle = presentation.expandedIdle.count
         expandedQuiet = presentation.expandedQuiet.count
-        hasHeld = input.settings.held != nil
+        hasHeld = input.settings.held != nil || !input.settings.heldSeen.isEmpty
     }
 }
 
@@ -229,7 +229,7 @@ nonisolated struct AgentSortComparable: Equatable, Sendable {
         switch settings.grouping {
         case "state":
             for (index, key) in AgentListOrder.stateKeys.enumerated() {
-                let members = live.filter { order.rank($0) == index }
+                let members = live.filter { order.section($0) == index }
                 guard !members.isEmpty else { continue }
                 let id = "state/\(key)"
                 let folded = isFolded(id, input: input, presentation: presentation)
@@ -343,7 +343,9 @@ nonisolated struct ShadowToken: Equatable, Sendable {
 
     func submit(feed: AgentsFeed, settings: AgentListProjection.Settings,
                 presentation: AgentSortPresentation) {
-        guard let worker, let revision = feed.projection.publishedRevision, revision == feed.revision,
+        // The shared core has no Fixed Order (#21953): it would report every row of it as a rank difference.
+        guard let worker, settings.sort != AgentSort.structural.rawValue,
+              let revision = feed.projection.publishedRevision, revision == feed.revision,
               let snapshot = feed.projection.shadowValue else { return }
         let token = ShadowToken(revision: revision, settings: settings, presentation: presentation)
         worker.submit(snapshot.input, projection: snapshot.projection, settings: settings, presentation: presentation,
@@ -437,6 +439,19 @@ nonisolated final class AgentSortShadow: @unchecked Sendable {
             report(.init(rule: "quick-filter-scope", input: input, presentation: presentation))
             return
         }
+        // By Project in a hub's space order (#19150): the core orders spaces by the app's own rule only.
+        guard settings.grouping != "space" || settings.spaceOrders.isEmpty else {
+            report(.init(rule: "space-order-scope", input: input, presentation: presentation))
+            return
+        }
+        // Mixed multi-hub hide_agent_introduced_unread settings cannot be expressed as a single global flag in core.
+        if !settings.revealAgentIntroducedUnread && !settings.hideAgentIntroducedUnreadGroups.isEmpty {
+            let groups = Set(input.sessions.map(\.group))
+            if groups.contains(where: { !settings.hideAgentIntroducedUnreadGroups.contains($0) }) {
+                report(.init(rule: "agent-introduced-scope", input: input, presentation: presentation))
+                return
+            }
+        }
         lock.lock()
         compared += 1
         lock.unlock()
@@ -486,20 +501,26 @@ nonisolated private enum AgentSortCoreInput {
         }
     }
 
+    static func coreHeldSeen(_ settings: AgentListProjection.Settings) -> [String: String] {
+        var map: [String: String] = [:]
+        for (key, place) in settings.heldSeen {
+            map[key.path] = place == .justFinished ? "just_finished" : "unread"
+        }
+        if let held = settings.held {
+            map[held.path] = settings.heldJustFinished ? "just_finished" : "unread"
+        }
+        return map
+    }
+
     static func encode(_ input: AgentListProjection.Input,
                        settings: AgentListProjection.Settings? = nil,
                        presentation: AgentSortPresentation = .init(),
                        now: Date? = nil, projection: AgentListProjection? = nil) throws -> String {
         let settings = settings ?? input.settings
         let nativeProjection = projection ?? AgentListProjection.build(input, now: now)
+        let heldSeen = coreHeldSeen(settings)
         func encoded(_ session: Session) throws -> [String: Any] {
             var object = try JSONSerialization.jsonObject(with: JSON.encoder.encode(session)) as? [String: Any] ?? [:]
-            // The core's held key means Unread. Preserve the other held rank in its presentation input.
-            if settings.heldJustFinished, settings.held == session.key, session.state == .idle {
-                var work = object["work"] as? [String: Any] ?? [:]
-                work["just_finished"] = true
-                object["work"] = work
-            }
             object["state"] = ChildSessions.foldedState(session).rawValue
             object["agent_label"] = session.agentLabel
             if session.listWaiting != nil {
@@ -556,8 +577,11 @@ nonisolated private enum AgentSortCoreInput {
                 "kept": settings.kept.map(\.path).sorted(), "folded": presentation.folded.sorted(),
                 "expanded_idle": presentation.expandedIdle.sorted(), "expanded_quiet": presentation.expandedQuiet.sorted(),
                 "compact": presentation.compact, "presentation_rows": presentation.compact,
+                "hide_agent_introduced_unread": !settings.revealAgentIntroducedUnread && !settings.hideAgentIntroducedUnreadGroups.isEmpty,
                 "inventory": true,
-                "held": (settings.heldJustFinished ? nil : settings.held?.path) as Any, "now": referenceTime.map(AgentSortProjectionAdapter.coreTimestamp) as Any,
+                "held": (settings.heldJustFinished ? nil : settings.held?.path) as Any,
+                "held_seen": heldSeen,
+                "now": referenceTime.map(AgentSortProjectionAdapter.coreTimestamp) as Any,
             ],
         ]
         let data = try JSONSerialization.data(withJSONObject: object)

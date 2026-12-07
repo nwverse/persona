@@ -239,11 +239,17 @@ struct MeetingVoiceRoute {
     var extensionID: String
     /// The model the use `plugin.<id>` picks; nil: the extension's default.
     var model: String?
-    /// The voice picked on this device for that extension (`VoiceTimbre`); nil: the model's default.
+    /// The voice picked on this device for that extension on its manager (`VoiceTimbre`); nil: the model's default.
     var voice: String?
     /// The extension's speech contribution that reads it (#8712), in the voice its settings pick; nil: the voice
-    /// extension's `speak`.
+    /// extension's `speak`. Either way `api` names the extension's manager (none for the default's).
     var speech: String? = nil
+
+    func synthesize(_ text: String, lang: String?) async throws -> VoiceSpeech {
+        guard let api else { throw URLError(.notConnectedToInternet) }
+        if let speech { return try await api.speechSpeak(extensionID, contribution: speech, text: text, lang: lang) }
+        return try await api.voiceSpeak(extensionID, text: text, model: model, voice: voice, lang: lang)
+    }
 }
 
 extension MeetingSpeaker {
@@ -275,16 +281,15 @@ extension MeetingSpeaker {
 }
 
 extension MeetingSpeaker.Deps {
+    private final class LeaseBox {
+        var lease: AudioSessionBroker.Lease?
+    }
+
     /// The app's: the hub's voice extension, the recording, the phone's audio.
     static var live: Self {
-        Self(realtime: { await MeetingVoiceRoutes.shared.route() },
-             synthesize: { route, text, lang in
-                 guard let api = route.api else { throw URLError(.notConnectedToInternet) }
-                 if let speech = route.speech {
-                     return try await api.speechSpeak(route.extensionID, contribution: speech, text: text, lang: lang)
-                 }
-                 return try await api.voiceSpeak(route.extensionID, text: text, model: route.model, voice: route.voice, lang: lang)
-             },
+        let speakerLease = LeaseBox()
+        return Self(realtime: { await MeetingVoiceRoutes.shared.route() },
+             synthesize: { try await $0.synthesize($1, lang: $2) },
              player: { MeetingVoicePlayer() },
              onDevice: MeetingDeviceVoice(),
              maySpeak: { MeetingAsk.shared.deps.maySpeak($0) },
@@ -294,10 +299,13 @@ extension MeetingSpeaker.Deps {
              routeToSpeaker: {
                  // A meeting recording a system call paused: the route is the call's (docs/apple/calls.md).
                  guard !LiveCallGate.callIsLive else { return false }
-                 let session = AVAudioSession.sharedInstance()
-                 guard VoiceRoute.output(PhoneVoiceAudio.snapshot(session)).speaker else { return false }
+                 let broker = AudioSessionBroker.shared
+                 guard VoiceRoute.output(PhoneVoiceAudio.snapshot(broker)).speaker else { return false }
                  do {
-                     try session.overrideOutputAudioPort(.speaker)
+                     try broker.overrideOutputAudioPort(.speaker)
+                     if speakerLease.lease == nil {
+                         speakerLease.lease = broker.acquire(id: "recording.speaker", module: "recording", kind: .playback)
+                     }
                      return true
                  } catch {
                      Logger(subsystem: "persona", category: "meeting-speaker")
@@ -306,8 +314,10 @@ extension MeetingSpeaker.Deps {
                  }
              },
              restoreOutput: {
+                 speakerLease.lease?.release()
+                 speakerLease.lease = nil
                  guard !LiveCallGate.callIsLive else { return }
-                 try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+                 try? AudioSessionBroker.shared.overrideOutputAudioPort(.none)
              })
     }
 }
@@ -328,9 +338,17 @@ extension MeetingSpeaker.Deps {
         let api = hub.api, group = hub.group
         await VoiceSupport.shared.refresh(group: group, api: api)
         guard let probe = VoiceSupport.shared.probes[group] else { return nil }
-        if let speech = await speechRoute(api: api, group: group, extensions: probe.extensions, now: now) { return speech }
+        if let speech = await speechRoute(api: api, group: group, extensions: probe.extensions, defaultID: probe.defaultID, now: now) {
+            return speech
+        }
+        return await realtimeRoute(api: api, group: group, probe: probe, now: now)
+    }
+
+    func realtimeRoute(api: APIClient, group: String, probe: VoiceSupport.Probe, now: Date = .now) async -> MeetingVoiceRoute? {
         guard let voice = VoiceAvailability.pick(probe.extensions), case .info(let info)? = probe.info, Self.speaks(info) else { return nil }
-        let key = group + "\u{0}" + voice.id
+        // The extension's manager: its use, its models and `speak` name it (none for the default's).
+        let api = api.voiceManager(probe.manager)
+        let key = group + "\u{0}" + (probe.manager ?? "") + "\u{0}" + voice.id
         let model: String?
         if let kept = models[key], now.timeIntervalSince(kept.at) < Self.ttl {
             model = kept.model
@@ -343,7 +361,8 @@ extension MeetingSpeaker.Deps {
                 return nil // the use says its model can't be used: a call would refuse to start too
             }
         }
-        return MeetingVoiceRoute(api: api, extensionID: voice.id, model: model, voice: VoiceTimbre.chosen(group: group, extensionID: voice.id))
+        return MeetingVoiceRoute(api: api, extensionID: voice.id, model: model,
+                                 voice: VoiceTimbre.chosen(group: group, extensionID: voice.id, manager: probe.manager))
     }
 
     /// The extension can say an answer: protocol 2, set up, and it lists `speak` (older hubs don't).
@@ -351,10 +370,21 @@ extension MeetingSpeaker.Deps {
         info.protocolVersion >= 2 && info.setup.isEmpty && info.features.contains(VoiceInfo.speakFeature)
     }
 
-    /// The speech contribution that reads an answer now: `speechPick`'s, while its `/info` allows (`reads`).
-    func speechRoute(api: APIClient, group: String, extensions: [HubExtension], now: Date = .now) async -> MeetingVoiceRoute? {
-        guard let (ext, cid) = Self.speechPick(extensions) else { return nil }
-        let key = group + "\u{0}" + ext + "/" + cid
+    /// The speech contribution that reads an answer now: `speechPick`'s, while its `/info` allows (`reads`), asked of the
+    /// manager its extension runs on (`defaultID`: the roster's default, whose names none; nil until it is read).
+    func speechRoute(api: APIClient, group: String, extensions: [HubExtension], defaultID: String? = nil,
+                     now: Date = .now) async -> MeetingVoiceRoute? {
+        guard let (ext, cid) = Self.speechContributor(extensions) else { return nil }
+        let manager = VoiceAvailability.manager(of: ext, defaultID: defaultID)
+        return await speechRoute(api: api, group: group, extensionID: ext.id, contribution: cid, manager: manager, now: now)
+    }
+
+    /// `manager`: the one the extension runs on (`VoiceAvailability.manager(of:defaultID:)`): its `/info` and `speak`
+    /// name it (#21994); nil for the default manager's, which name none, as before.
+    func speechRoute(api: APIClient, group: String, extensionID ext: String, contribution cid: String, manager: String? = nil,
+                     now: Date = .now) async -> MeetingVoiceRoute? {
+        let api = api.voiceManager(manager)
+        let key = group + "\u{0}" + (manager ?? "") + "\u{0}" + ext + "/" + cid
         let info: SpeechInfo?
         if let kept = speechInfos[key], now.timeIntervalSince(kept.at) < Self.ttl {
             info = kept.info
@@ -368,8 +398,13 @@ extension MeetingSpeaker.Deps {
 
     /// The first running extension with a speech contribution, and that contribution (ids that may become a path only).
     nonisolated static func speechPick(_ extensions: [HubExtension]) -> (extensionID: String, contribution: String)? {
+        speechContributor(extensions).map { ($0.ext.id, $0.contribution) }
+    }
+
+    /// `speechPick`'s extension itself, whose `manager` its requests name (the merged list has a built-in once per manager).
+    nonisolated static func speechContributor(_ extensions: [HubExtension]) -> (ext: HubExtension, contribution: String)? {
         for ext in extensions where ext.status == "running" && VoiceAvailability.validID(ext.id) {
-            if let cid = ext.contributes?[SpeechInfo.point]?.first(where: VoiceAvailability.validID) { return (ext.id, cid) }
+            if let cid = ext.contributes?[SpeechInfo.point]?.first(where: VoiceAvailability.validID) { return (ext, cid) }
         }
         return nil
     }
@@ -443,8 +478,13 @@ final class MeetingDeviceVoice: NSObject, MeetingDeviceSpeech {
     }
 
     func speak(_ text: String, voice: AVSpeechSynthesisVoice?, ended: @escaping @MainActor () -> Void) {
+        speak(text, voice: voice, rate: 1, ended: ended)
+    }
+
+    func speak(_ text: String, voice: AVSpeechSynthesisVoice?, rate: Double, ended: @escaping @MainActor () -> Void) {
         let next = AVSpeechUtterance(string: text)
         next.voice = voice
+        next.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * Float(rate)))
         utterance = next
         self.ended = ended
         synthesizer.speak(next)

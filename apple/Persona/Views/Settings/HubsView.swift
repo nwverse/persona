@@ -24,13 +24,6 @@ struct HubsView: View {
                 }
             }
             Section {
-                #if os(macOS)
-                HStack {
-                    Spacer(minLength: 0)
-                    Button("Add Hub…") { showPair = true }.lineLimit(1).formButton().accessibilityIdentifier("hubs.add")
-                        .disabled(model.hubSignOut != nil) // a hub paired now could go with the disconnect
-                }
-                #else
                 Button { showPair = true } label: {
                     SettingsRow(title: String(localized: "Add Hub"), symbol: Theme.Icon.add, tint: Theme.accent)
                 }
@@ -38,11 +31,12 @@ struct HubsView: View {
                 .disabled(model.hubSignOut != nil) // a hub paired now could go with the disconnect
                 .accessibilityIdentifier("hubs.add")
                 .bareListRow()
-                #endif
             } footer: {
                 Text("A hub you add joins an existing group automatically when it's linked with a hub in it; otherwise it forms its own group. Everything shows in one list, labeled with the group it comes from.")
             }
         }
+        // UI tests find the page by this, not by its title (renamed and translated; #22907).
+        .accessibilityIdentifier("hubs.page")
         .themedPage()
         .detailTitle(String(localized: "Hub Connection"))
         .sheet(isPresented: $showPair) { PairView() }
@@ -88,9 +82,10 @@ struct HubsView: View {
     @ViewBuilder private func groupRows(_ g: String) -> some View {
         let members = model.registry.members(g)
         let on = model.socket(g)?.currentConfig
+        let onKey = on.map { HubRoute.key($0.url) }
         ForEach(members) { h in
             // At any of its addresses; the row shows the one in use.
-            let at = model.isLive(g) ? h.configs.first { $0.url == on?.url }?.url : nil
+            let at = model.isLive(g) ? h.configs.first { HubRoute.key($0.url) == onKey }?.url : nil
             hubRow(h, at: at, signingOut: model.hubSignOut == .hub(h.id))
                 .contextMenu {
                     if members.count > 1 {
@@ -101,7 +96,10 @@ struct HubsView: View {
         }
         // The group's other hubs, reached through it (listed in its mesh, not paired here).
         ForEach(meshOnly(g), id: \.hubID) { m in
-            meshRow(m, inUse: model.isLive(g) && on.map { cfg in m.endpoints?.contains { $0.hasPrefix(cfg.url.absoluteString) } == true } == true)
+            meshRow(m, inUse: model.isLive(g) && on.map { cfg in
+                let target = HubRoute.key(cfg.url)
+                return m.endpoints?.contains { URL(string: $0).map(HubRoute.key) == target } == true
+            } == true)
         }
         // Each paired hub's addresses (#4670, docs/operations/network.md "Client-added candidates"), keyed apart like the
         // SSH ones.
@@ -153,30 +151,6 @@ struct HubsView: View {
                 }
                 .accessibilityIdentifier("hubs.tunnel.\(h.id)")
             }
-            #if os(macOS)
-            // Standard buttons side by side at the group's trailing end, as a Mac form has them, not rows the width of
-            // the form (#1221).
-            HStack(spacing: Theme.Space.s) {
-                Spacer(minLength: 0)
-                if model.isMultiHub, model.hub?.group != g {
-                    Button("Make Current Hub") { model.selectHub(g) }.lineLimit(1).formButton()
-                }
-                Button("Rename… [Hubs View 5f6ecf]") { newName = model.registry.groupNames[g] ?? ""; renaming = g }
-                    .lineLimit(1).formButton()
-                    .accessibilityIdentifier("hubs.rename.\(g)")
-                if model.hubSignOut == .group(g) { RowProgress() }
-                if model.socket(g)?.rejected == true {
-                    Button("Pair Again") { showPair = true }
-                        .lineLimit(1).formButton()
-                        .disabled(model.hubSignOut != nil)
-                        .accessibilityIdentifier("hubs.repair.\(g)")
-                }
-                Button(model.groupIDs.count > 1 ? String(localized: "Disconnect This Group…") : String(localized: "Disconnect and Forget Hub…"), role: .destructive) { removingGroup = g }
-                    .lineLimit(1).formButton()
-                    .disabled(model.hubSignOut != nil)
-                    .accessibilityIdentifier("hubs.remove.\(g)")
-            }
-            #else
             if model.isMultiHub, model.hub?.group != g {
                 Button { model.selectHub(g) } label: {
                     SettingsRow(title: String(localized: "Make Current Hub"), symbol: Theme.Icon.successFilled, tint: Theme.positive)
@@ -204,7 +178,6 @@ struct HubsView: View {
             .modifier(SettingsButtonLook())
             .disabled(model.hubSignOut != nil)
             .accessibilityIdentifier("hubs.remove.\(g)")
-            #endif
         }
         .bareListRow()
     }
@@ -314,6 +287,7 @@ struct HubsView: View {
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("hubs.mesh.\(m.hubID)")
     }
 }
 

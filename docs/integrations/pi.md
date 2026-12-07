@@ -42,9 +42,10 @@ both built on `integrations/runtime-sdk/`. pi follows the route of whichever hos
 At session start, the extension records where it runs using `pi.appendEntry("persona-host", {host})` (`herdr`, `terminal`, `pi-web`; only when it changes, excluded from model context;
 not recorded for sessions launched by other programs, such as `pi --mode rpc` or `pi -p`). After a session stops, the companion lists it from disk and uses the last record to decide:
 
-- Previously run in herdr or a terminal: the row carries `resume_argv: ["pi", "--approve", "--session", <file>]` (`--approve`: "Project trust" below). When the phone sends a message, node opens a new tab in the herdr space for that directory,
+- Previously run in herdr or a terminal: the row carries `resume_argv: ["pi", "--approve", "--session", <file>]` (`--approve`: "Project trust" below). When the phone sends a message, node opens a new tab in the herdr space for that directory
+  (with Orca the computer's engine, a new terminal in the Orca worktree holding that directory, which `cd`s there, #17044),
   runs it through `personad tab-start <0600 file>` (commands and paths do not pass through a shell or appear on screen), waits for the new pi extension to list the session, then sends the message.
-  If herdr is unavailable, it rejects the request (`engine_missing`); it does **not** open it in pi-web instead. If node is too old to recognize `resume_argv`, the companion also rejects the request rather than waking pi-web.
+  If the engine is unavailable, it rejects the request (`engine_missing`); it does **not** open it in pi-web instead. If node is too old to recognize `resume_argv`, the companion also rejects the request rather than waking pi-web.
 - Previously run in pi-web, or no record (sessions from before the extension was installed): pi-web wakes it, as before.
 
 ## Installation
@@ -146,6 +147,7 @@ Persona's own health check runs `pi -p … --no-session` in an empty temporary d
 - **seq** is the entry's position in the session file (starting at 1). pi is append-only, so it is stable and increasing.
 - **Branches**: pi sessions are trees (“Edit from here” creates a branch). A page contains only entries on the current branch; `history` = session ID + the entry where the branch leaves file order.
   It stays unchanged for appends, changes when switching branches, and makes the app refetch the whole page rather than stitch two branches together.
+- **Session history (`caps.history`, #24036)**: the host implements `listHistory` over pi's full on-disk `SessionManager.listAll()` catalog (not the live list's 7-day / 80-session window), merged with the current process's live sessions. Windowing, ordering and cursors use the shared `rt.history` helper; each row keeps the session file's real mtime as `updated_at`. The extension host and the pi-web companion both advertise the cap.
 - Sending: while the session waits in `ask_user`, the message is the answer to the question. Otherwise, while the session is running, `pi.sendUserMessage(…, {deliverAs: "steer"})` inserts it into the current turn, read after the step under way, and the send answers `queued` (the manager says "queued", not "sent"); when idle, it starts a new turn.
 - Interrupt: inside pi-web through pi-web's own Stop (`POST /api/agent/<id> {type: "abort"}`: it also cancels the dialogs extensions have open and takes back what was queued for the turn), elsewhere `ctx.abort()`; `ask_user` gives up on the turn's abort signal. The interrupt then waits up to 10 seconds for `agent_settled` and answers `settled`, or fails with `interrupt_timeout` (#8097). Rename uses `pi.setSessionName`.
   A given `client_msg_id` is sent only once.
@@ -179,3 +181,32 @@ usage, cache warming's `usage` entries and the compaction and branch summaries' 
     Unit tests: the last five cases in `integrations/pi/test/pi.test.js` (wait until idle before switching; no switch or message without a command; companion exits after installation; restore and stop retrying when returning to the same version; do not install a mismatched hash).
   - `node integrations/pi/e2e/pi-web.mjs`: real pi-web (isolated configuration directory, this package installed through `packages`, idle reclamation set to 6 seconds) + companion:
     launcher visible before any session exists, creation from the phone, sending, disk listing and pagination after reclamation, waking on another message, extension taking ownership again, and listing sessions created in the web client. 2026-11-01: 11/11.
+
+### Assistant conversations
+
+The pi-web path can start an empty Assistant session and apply session-local tool,
+live-context and supervision hooks before the first prompt. The ordinary terminal
+pi path does not advertise Assistant starts. Assistant custom state stays outside
+user message text; closing the execution session revokes its hooks. Tools verify
+the actual session context on every call.
+
+The pi-web launcher advertises one default model row. Choosing it sends no model
+or effort override: this adapter keeps the model selected inside pi. It refuses
+unsupported explicit model/effort choices and permission modes before releasing
+input; it supports default approvals and bypassPermissions. No permission upgrade
+is inferred during a logical conversation switch. Unit contracts use fake pi
+extension APIs and a fake web backend, without a provider call.
+
+Native shell actions still obey Persona command gates in bypassPermissions. The
+adapter reads current tool rules for the actual session, rejects matching shell
+commands (including nested shell wrappers), and asks the model to use the scoped
+Persona action tool. Failed rule reads block shell execution; ordinary coding
+Agent sessions retain their existing behavior. Gate parsing is shared with the
+OpenCode companion and covered by its existing contracts plus pi-specific fakes.
+
+A Persona message arriving during an active pi Assistant turn returns retryable
+`busy` with `delivered: none`, leaving role, permissions and hidden context intact.
+The normal durable delivery path waits for idle, so the next `before_agent_start`
+can apply the fresh snapshot and policy together. An answer to the current turn's
+own question may resolve that question without changing its role or permissions.
+Ordinary coding Agent steering is unchanged.

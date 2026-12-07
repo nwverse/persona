@@ -113,7 +113,7 @@ internal fun agentWords(md: String): AnnotatedString {
     val type = PersonaTheme.type
     return remember(md, palette, type) {
         val styled = ReceiptMarkdown.parse(md)
-        val link = TextLinkStyles(SpanStyle(color = palette.accent, textDecoration = TextDecoration.Underline))
+        val link = TextLinkStyles(SpanStyle(color = palette.link, fontWeight = type.bodyStrong.fontWeight, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
             append(styled.text)
             for (span in styled.spans) when (span.mark) {
@@ -121,9 +121,9 @@ internal fun agentWords(md: String): AnnotatedString {
                 ReceiptMarkdown.Mark.Emphasis -> addStyle(SpanStyle(fontStyle = FontStyle.Italic), span.start, span.end)
                 ReceiptMarkdown.Mark.Strike -> addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), span.start, span.end)
                 ReceiptMarkdown.Mark.Code -> addStyle(SpanStyle(fontFamily = type.code.fontFamily, background = palette.sunken), span.start, span.end)
-                ReceiptMarkdown.Mark.Link -> addLink(LinkAnnotation.Url(span.url.orEmpty(), link), span.start, span.end)
+                ReceiptMarkdown.Mark.Link -> if (isWebLinkUrl(span.url)) addLink(LinkAnnotation.Url(span.url.orEmpty(), link), span.start, span.end)
             }
-            val linked = styled.spans.filter { it.mark == ReceiptMarkdown.Mark.Link }
+            val linked = styled.spans.filter { it.mark == ReceiptMarkdown.Mark.Link && isWebLinkUrl(it.url) }
             ChatLinks.matches(styled.text).filter { m -> linked.none { m.start < it.end && it.start < m.end } }
                 .forEach { addLink(LinkAnnotation.Url(it.url, link), it.start, it.end) }
         }
@@ -169,7 +169,10 @@ internal fun newAgentKey(item: FeedItem, todo: Todo?): SessionKey? {
     return SessionKey(machine, id)
 }
 
-/** The same New hand-off as the web when messaging a task starts a successor Agent (#5110): one card, opening that Agent. */
+/**
+ * The same New hand-off as the web when messaging a task starts a successor Agent (#5110): one card, opening that Agent.
+ * The row above it (`FeedLine`) leaves `Tokens.Space.s`, iOS's gap between hand-off cards (`Theme.Space.s`).
+ */
 @Composable
 internal fun NewAgentHandoff(item: FeedItem, title: String, todo: Todo?, host: AssistantTaskHost) {
     val key = newAgentKey(item, todo)
@@ -181,7 +184,7 @@ internal fun NewAgentHandoff(item: FeedItem, title: String, todo: Todo?, host: A
         sessionId = key?.sessionId,
         todoId = todo?.id,
     )
-    AgentHandoffCards(listOf(handoff), host, Modifier.padding(top = Tokens.Space.s), cardTag = "new-agent-handoff")
+    AgentHandoffCards(listOf(handoff), host, cardTag = "new-agent-handoff")
 }
 
 /** A task's agent to Persona (`report`, iOS `ReportExchange`): a question, a block, done, or how far it got. */

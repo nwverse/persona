@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -102,9 +103,9 @@ fun PersonaFace(
 ) {
     val store = LocalPersonaStore.current
     if (pack != null && store != null) {
-        // Keyed on the package only: the last state's frames stay up while the next state's load, instead of the built-in.
-        val frames = remember(pack.id, pack.rev) { mutableStateOf<PersonaFrames?>(null) }
-        LaunchedEffect(pack.id, pack.rev, state) { store.frames(pack, state)?.let { frames.value = it } }
+        val pixels = with(LocalDensity.current) { size.roundToPx() }
+        val frames = remember(store, pack.id, pack.rev, state, pixels) { mutableStateOf<PersonaFrames?>(null) }
+        LaunchedEffect(frames) { frames.value = store.frames(pack, state, pixels) }
         frames.value?.let { PackFace(it, modifier.size(size)); return }
     }
     val palette = PersonaTheme.palette
@@ -186,6 +187,13 @@ private fun DrawScope.mochi(state: PersonaState, dark: Boolean, t: Float, moving
     val s = this.size.minDimension
     val offline = state == PersonaState.Offline
     val ink = if (offline) Mochi.sleepInk else Mochi.ink
+    val darkOffline = dark && offline
+    val bodyColors = when {
+        darkOffline -> Mochi.sleepBodyDark
+        offline -> Mochi.sleepBody
+        else -> Mochi.bodyColors
+    }
+    val outline = if (dark) Mochi.outlineDark else ink
     drawCircle(Brush.verticalGradient(if (dark) Mochi.discDark else Mochi.discLight, startY = 0f, endY = s))
     val circle = Path().apply { addOval(androidx.compose.ui.geometry.Rect(0f, 0f, s, s)) }
     clipPath(circle) {
@@ -202,15 +210,19 @@ private fun DrawScope.mochi(state: PersonaState, dark: Boolean, t: Float, moving
                 // The soft shadow under the body.
                 paint.clearShadowLayer()
                 paint.style = Paint.Style.FILL
-                paint.color = Color.Black.copy(alpha = if (dark) 0.45f else 0.14f).toArgb()
+                paint.color = Color.Black.copy(alpha = when {
+                    darkOffline -> Mochi.SLEEP_SHADOW_DARK
+                    dark -> 0.45f
+                    else -> 0.14f
+                }).toArgb()
                 paint.maskFilter = android.graphics.BlurMaskFilter(s * 0.02f, android.graphics.BlurMaskFilter.Blur.NORMAL)
                 val c = Mochi.p(490f, 800f) * s
                 drawIntoCanvas { it.nativeCanvas.drawOval(c.x - 0.3f * s, c.y - 0.022f * s, c.x + 0.3f * s, c.y + 0.022f * s, paint) }
                 paint.maskFilter = null
                 val body = Mochi.body(s)
-                drawPath(body, Brush.linearGradient(if (offline) Mochi.sleepBody else Mochi.bodyColors,
+                drawPath(body, Brush.linearGradient(bodyColors,
                     start = Offset(0.4f * s, 0.3f * s), end = Offset(0.5f * s, 0.82f * s)))
-                drawPath(body, if (offline) Mochi.sleepInk else if (dark) Mochi.outlineDark else Mochi.ink,
+                drawPath(body, outline,
                     style = Stroke(lw, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 val k = if (compact) Mochi.COMPACT_FEATURES else 1f
                 val cheek = Mochi.p(312f, 556f) * s
@@ -275,6 +287,8 @@ internal object Mochi {
     val discDark = listOf(Color(0xFF332A26), Color(0xFF1D1816))
     val bodyColors = listOf(Color.White, Color(0xFFE9E3DE))
     val sleepBody = listOf(Color(0xFFD9D4D0), Color(0xFFBDB6B1))
+    val sleepBodyDark = listOf(Tokens.Mochi.DarkOffline.bodyTop, Tokens.Mochi.DarkOffline.bodyBottom)
+    const val SLEEP_SHADOW_DARK = 0.3f
     val sleepInk = Color(0xFF6E6763)
     val sleepCheek = Color(0xFFA59D98)
 

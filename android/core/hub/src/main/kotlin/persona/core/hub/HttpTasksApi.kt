@@ -1,5 +1,15 @@
 package persona.core.hub
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
@@ -7,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
@@ -24,35 +35,202 @@ import kotlinx.serialization.builtins.ListSerializer
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoDecision
+import persona.core.contracts.TodoDecisionBatchItem
+import persona.core.contracts.TodoDecisionBatchRequest
+import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionResponse
 import persona.core.contracts.TodoDecisionsResponse
+import persona.core.contracts.TodoCausalTraceResponse
 import persona.core.contracts.TodoDue
-import persona.core.contracts.TodosResponse
+import persona.core.contracts.TodoImageUpload
+import persona.core.contracts.TodoImagesNotSavedException
+import java.io.IOException
+import persona.core.contracts.generated.TodoDecisionGroupsResponse
+import persona.core.contracts.TodosPageResponse
+import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantViewAnswer
+import persona.core.contracts.api.SessionChanges
+import persona.core.contracts.api.SessionListExpired
+import persona.core.contracts.api.SessionListPage
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.SessionKey
 import persona.core.contracts.generated.ExtensionAssistantHTMLActionInput
 import persona.core.contracts.generated.ExtensionAssistantHTMLOpenResult
 import persona.core.contracts.generated.ExtensionViewAction
 import persona.core.contracts.generated.ExtensionViewActionInput
 import persona.core.contracts.generated.ExtensionViewChangedError
 
+private const val START_ANSWER_READ_TIMEOUT_SECONDS = 30L
+private const val TODO_REVISION_FEATURE = "todo_revision"
+private const val TODO_REVISION_HEADER = "X-Persona-Todos-Revision"
+private const val TODO_PAGE_LIMIT = 200
+private const val MAX_TODO_PAGES = 256
+private const val MAX_TODO_IMAGE_DOWNLOAD_BYTES = 8L * 1024L * 1024L
+private const val OP_ID_HEADER = "X-Persona-Op-Id"
+
+/** The feature a feed read declares: the app clips the feed itself, so a read without since gets all of it (#23048). */
+internal const val FeedFullFeature = "feed_full"
+
+private val JsonMediaType = "application/json".toMediaType()
+
+internal data class TasksRequestOptions(
+    val headers: Map<String, String> = emptyMap(),
+    val buffered: Boolean = true,
+    val slow: Boolean = false,
+    val allowNotModified: Boolean = false,
+)
+
 /** The unified entry's routes on the active pairing (docs/protocol/protocol.md "Tasks and the chat feed"). */
 class HttpTasksApi internal constructor(
-    private val request: suspend (path: String, method: String, body: JsonElement?) -> Response,
+    private val requestWithOptions: suspend (path: String, method: String, body: JsonElement?, options: TasksRequestOptions) -> Response,
     override val features: kotlinx.coroutines.flow.StateFlow<Set<String>>? = null,
 ) : TasksApi {
+    internal constructor(
+        request: suspend (path: String, method: String, body: JsonElement?) -> Response,
+        features: kotlinx.coroutines.flow.StateFlow<Set<String>>? = null,
+        slowRequest: (suspend (path: String, method: String, body: JsonElement?) -> Response)? = null,
+    ) : this({ path, method, body, options ->
+        (if (options.slow) slowRequest ?: request else request)(path, method, body)
+    }, features)
+
     /** On [connection], whose hello's features say what its cards may do. */
-    constructor(connection: OkHttpHubConnection) : this({ path, method, body ->
-        connection.request(path, method, body?.toString()?.toRequestBody("application/json".toMediaType()))
+    constructor(connection: OkHttpHubConnection) : this({ path, method, body, options ->
+        connection.request(
+            path = path,
+            method = method,
+            body = body?.toString()?.toRequestBody(JsonMediaType),
+            headers = options.headers,
+            buffered = options.buffered,
+            readTimeoutSeconds = if (options.slow) START_ANSWER_READ_TIMEOUT_SECONDS else null,
+            allowNotModified = options.allowNotModified,
+        )
     }, connection.serverFeatures)
 
-    private suspend fun call(path: String, method: String = "GET", body: JsonElement? = null): JsonObject =
-        request(path, method, body).use {
+    private val todosFetchLock = Mutex()
+    private var lastTodoRevision: String? = null
+    private var lastTodoEtag: String? = null
+    private var lastTodos: List<Todo>? = null
+    private var preferUnpaginatedTodos: Boolean = false
+
+    private sealed interface RevisionCheck {
+        data object NotModified : RevisionCheck
+        data class Current(val tag: String) : RevisionCheck
+        data object Unavailable : RevisionCheck
+    }
+
+    private suspend fun call(
+        path: String,
+        method: String = "GET",
+        body: JsonElement? = null,
+        slow: Boolean = false,
+        headers: Map<String, String> = emptyMap(),
+    ): JsonObject =
+        requestWithOptions(path, method, body, TasksRequestOptions(headers = headers, slow = slow)).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
             val text = it.body?.string().orEmpty()
             if (text.isBlank()) JsonObject(emptyMap()) else JsonCodec.parseToJsonElement(text).jsonObject
         }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun <T> decodeStream(response: Response, deserializer: DeserializationStrategy<T>, empty: () -> T): T {
+        val body = response.body ?: return empty()
+        return body.byteStream().buffered().use { input ->
+            while (true) {
+                input.mark(1)
+                val first = input.read()
+                if (first == -1) return@use empty()
+                if (first != 9 && first != 10 && first != 13 && first != 32) {
+                    input.reset()
+                    break
+                }
+            }
+            JsonCodec.decodeFromStream(deserializer, input)
+        }
+    }
+
+    private sealed interface StreamGetResult<out T> {
+        data class NotModified(val revision: String?, val etag: String?) : StreamGetResult<Nothing>
+        data class Ok<T>(val value: T, val revision: String?, val etag: String?) : StreamGetResult<T>
+    }
+
+    /**
+     * Stream a potentially large JSON response on [Dispatchers.IO] without buffering the full body or
+     * materializing a whole-response `JsonObject` DOM, serialized behind the shared decode gate (#1446).
+     * When [ifNoneMatch] is provided, 304 Not Modified short-circuits without decoding a body.
+     */
+    private suspend fun <T> streamGetConditional(
+        path: String,
+        deserializer: DeserializationStrategy<T>,
+        ifNoneMatch: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        empty: () -> T,
+    ): StreamGetResult<T> = withContext(Dispatchers.IO) {
+        HttpInboxAssistantTransport.jsonDecodeGate.withPermit {
+            currentCoroutineContext().ensureActive()
+            val headers = (if (ifNoneMatch != null) mapOf("If-None-Match" to ifNoneMatch) else emptyMap()) + extraHeaders
+            val options = TasksRequestOptions(
+                headers = headers,
+                buffered = false,
+                allowNotModified = ifNoneMatch != null,
+            )
+            requestWithOptions(path, "GET", null, options).use { response ->
+                val revision = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
+                val etag = response.header("ETag")?.takeIf(String::isNotBlank)
+                if (response.code == 304 && ifNoneMatch != null) {
+                    return@withPermit StreamGetResult.NotModified(revision, etag)
+                }
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag)
+            }
+        }
+    }
+
+    private suspend fun <T> streamGet(
+        path: String,
+        deserializer: DeserializationStrategy<T>,
+        extraHeaders: Map<String, String> = emptyMap(),
+        empty: () -> T,
+    ): Pair<T, String?> = when (val result = streamGetConditional(path, deserializer, null, extraHeaders, empty)) {
+        is StreamGetResult.Ok -> result.value to result.revision
+        is StreamGetResult.NotModified -> error("Unexpected 304 without If-None-Match")
+    }
+
+    private suspend fun checkTodoRevision(ifNoneMatch: String?): RevisionCheck = withContext(Dispatchers.IO) {
+        try {
+            val headers = if (ifNoneMatch != null) mapOf("If-None-Match" to ifNoneMatch) else emptyMap()
+            requestWithOptions(
+                path("todos", "revision"),
+                "GET",
+                null,
+                TasksRequestOptions(headers = headers, buffered = false, allowNotModified = true),
+            ).use { response ->
+                when {
+                    response.code == 304 -> RevisionCheck.NotModified
+                    response.isSuccessful -> {
+                        val headerTag = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
+                            ?: response.header("ETag")?.takeIf(String::isNotBlank)
+                        val bodyTag = if (headerTag != null) null else runCatching {
+                            val text = response.body?.string().orEmpty()
+                            if (text.isBlank()) null
+                            else (JsonCodec.parseToJsonElement(text).jsonObject["revision"] as? JsonPrimitive)
+                                ?.content?.takeIf(String::isNotBlank)
+                        }.getOrNull()
+                        val tag = headerTag ?: bodyTag
+                        if (tag != null) RevisionCheck.Current(tag) else RevisionCheck.Unavailable
+                    }
+                    else -> RevisionCheck.Unavailable
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: HubFailure) {
+            if (failure.kind == HubError.PairingExpired) throw failure
+            RevisionCheck.Unavailable
+        } catch (_: Exception) {
+            RevisionCheck.Unavailable
+        }
+    }
 
     private fun path(vararg segments: String, query: Map<String, String> = emptyMap()): String {
         val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1")
@@ -80,12 +258,196 @@ class HttpTasksApi internal constructor(
             .sessions.firstOrNull { it.key == key }
     }
 
+    /**
+     * Summary rows of the unfiltered changes, only their identities kept, directory-hidden rows included as an exact
+     * lookup finds them. No [since]: the counts answer's revision, which leaves no frozen page behind on the hub (a
+     * one-row page of a longer list would).
+     */
+    override suspend fun sessionChanges(since: String?): SessionChanges? {
+        if (features?.value?.contains("sessions_list") != true) return null
+        if (since == null) {
+            val counts = sessionList(mapOf("summary" to "1", "counts" to "1", "include_hidden" to "1"))
+            return (counts["revision"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotEmpty() }
+                ?.let { SessionChanges(it.content, emptySet()) }
+        }
+        val touched = mutableSetOf<SessionKey>()
+        var cursor: String? = null
+        while (true) {
+            val query = mapOf("summary" to "1", "limit" to "200", "include_hidden" to "1", "since" to since) +
+                (cursor?.let { mapOf("cursor" to it) } ?: emptyMap())
+            val page = JsonCodec.decodeFromJsonElement<SessionListPage>(sessionList(query))
+            if (page.revision.isEmpty()) return null
+            page.sessions.mapTo(touched) { it.key }
+            page.remove.forEach { encoded ->
+                runCatching { JsonCodec.decodeFromString<List<String>>(encoded) }.getOrNull()
+                    ?.takeIf { it.size == 2 }?.let { touched += SessionKey(it[0], it[1]) }
+            }
+            if (!page.hasMore) return SessionChanges(page.revision, touched)
+            val next = requireNotNull(page.nextCursor) { "Missing session delta cursor" }
+            require(next != cursor) { "Repeated session delta cursor" }
+            cursor = next
+        }
+    }
+
+    private suspend fun sessionList(query: Map<String, String>): JsonObject = try {
+        call(path("sessions", query = query))
+    } catch (failure: HubFailure) {
+        if (failure.status == 409 && failure.code in setOf("cursor_expired", "revision_expired")) throw SessionListExpired()
+        throw failure
+    }
+
+    private data class TodosFetchResult(
+        val todos: List<Todo>,
+        val headerRevision: String?,
+        val etag: String?,
+        val paginated: Boolean,
+        val notModified: Boolean = false,
+    )
+
+    private suspend fun fetchUnpaginatedTodosStreaming(
+        cachedTodos: List<Todo>?,
+        cachedEtag: String?,
+        ifNoneMatch: String?,
+    ): TodosFetchResult = when (val result = streamGetConditional(
+        path("todos"),
+        TodosPageResponse.serializer(),
+        ifNoneMatch = ifNoneMatch,
+    ) { TodosPageResponse() }) {
+        is StreamGetResult.NotModified -> TodosFetchResult(
+            todos = cachedTodos!!,
+            headerRevision = result.revision,
+            etag = result.etag ?: cachedEtag,
+            paginated = false,
+            notModified = true,
+        )
+        is StreamGetResult.Ok -> TodosFetchResult(
+            todos = result.value.todos,
+            headerRevision = result.revision,
+            etag = result.etag,
+            paginated = false,
+        )
+    }
+
+    private suspend fun fetchTodosStreaming(
+        cachedTodos: List<Todo>?,
+        cachedEtag: String?,
+    ): TodosFetchResult {
+        val ifNoneMatch = if (cachedTodos != null) cachedEtag else null
+        if (preferUnpaginatedTodos) {
+            return fetchUnpaginatedTodosStreaming(cachedTodos, cachedEtag, ifNoneMatch)
+        }
+        val firstResult = try {
+            streamGetConditional(
+                path("todos", query = mapOf("limit" to TODO_PAGE_LIMIT.toString())),
+                TodosPageResponse.serializer(),
+                ifNoneMatch = ifNoneMatch,
+            ) { TodosPageResponse() }
+        } catch (failure: HubFailure) {
+            val fallbackUnpaginated = failure.status == 501 ||
+                (failure.status == 400 && failure.code == "todos_pagination_manager_required")
+            if (!fallbackUnpaginated) throw failure
+            preferUnpaginatedTodos = true
+            return fetchUnpaginatedTodosStreaming(cachedTodos, cachedEtag, ifNoneMatch)
+        }
+
+        val (firstPage, firstHeaderRevision, firstEtag) = when (firstResult) {
+            is StreamGetResult.NotModified -> return TodosFetchResult(
+                todos = cachedTodos!!,
+                headerRevision = firstResult.revision,
+                etag = firstResult.etag ?: cachedEtag,
+                paginated = false,
+                notModified = true,
+            )
+            is StreamGetResult.Ok -> Triple(firstResult.value, firstResult.revision, firstResult.etag)
+        }
+
+        // Older hubs ignore ?limit and omit has_more while answering the complete list in one stream.
+        val firstHasMore = firstPage.hasMore
+        if (firstHasMore == null) {
+            return TodosFetchResult(firstPage.todos, firstHeaderRevision, firstEtag, paginated = false)
+        }
+        if (!firstHasMore || firstPage.nextCursor.isNullOrEmpty()) {
+            return TodosFetchResult(firstPage.todos, firstHeaderRevision, etag = null, paginated = true)
+        }
+
+        val collected = LinkedHashMap<String, Todo>(firstPage.todos.size)
+        firstPage.todos.forEach { collected[it.id] = it }
+        val seenCursors = HashSet<String>()
+        var nextCursor: String? = firstPage.nextCursor
+        var pages = 1
+        while (!nextCursor.isNullOrEmpty()) {
+            check(pages < MAX_TODO_PAGES) { "Todos page limit exceeded" }
+            check(seenCursors.add(nextCursor)) { "Repeated todos cursor" }
+            val (page, _) = streamGet(
+                path("todos", query = mapOf("limit" to TODO_PAGE_LIMIT.toString(), "cursor" to nextCursor)),
+                TodosPageResponse.serializer(),
+            ) { TodosPageResponse() }
+            page.todos.forEach { collected[it.id] = it }
+            pages++
+            nextCursor = if (page.hasMore == true) page.nextCursor?.takeIf(String::isNotEmpty) else null
+        }
+        return TodosFetchResult(collected.values.toList(), headerRevision = null, etag = null, paginated = true)
+    }
+
     // The list is every manager's, each to-do with its `manager` (docs/protocol/protocol.md "Per-manager routing"): noted, so the
     // requests for one name its manager, as an inbox item's do.
-    override suspend fun todos(): List<Todo> =
-        JsonCodec.decodeFromJsonElement<TodosResponse>(call(path("todos"))).todos.onEach {
-            AssistantManagerChoice.noteItem(listOf("todos", it.id), it.manager)
+    override suspend fun todos(): List<Todo> = todosFetchLock.withLock {
+        val supportsRevision = features?.value?.contains(TODO_REVISION_FEATURE) == true
+        var revisionBefore: String? = null
+        if (!supportsRevision) {
+            lastTodoRevision = null
+        } else {
+            val cachedRevision = lastTodoRevision
+            val cachedTodos = lastTodos
+            if (cachedRevision != null && cachedTodos != null) {
+                when (val check = checkTodoRevision(cachedRevision)) {
+                    RevisionCheck.NotModified -> return@withLock cachedTodos
+                    is RevisionCheck.Current -> revisionBefore = check.tag
+                    RevisionCheck.Unavailable -> {
+                        lastTodoRevision = null
+                        revisionBefore = null
+                    }
+                }
+            } else {
+                revisionBefore = (checkTodoRevision(null) as? RevisionCheck.Current)?.tag
+            }
         }
+
+        val fetched = fetchTodosStreaming(cachedTodos = lastTodos, cachedEtag = lastTodoEtag)
+        if (fetched.notModified) {
+            lastTodoEtag = fetched.etag ?: lastTodoEtag
+            lastTodoRevision = if (supportsRevision) {
+                fetched.headerRevision ?: revisionBefore ?: lastTodoRevision
+            } else {
+                null
+            }
+            return@withLock fetched.todos
+        }
+
+        fetched.todos.forEach { AssistantManagerChoice.noteItem(listOf("todos", it.id), it.manager) }
+        lastTodoEtag = fetched.etag
+
+        if (!supportsRevision) {
+            lastTodoRevision = null
+            lastTodos = if (fetched.etag != null) fetched.todos else null
+        } else if (fetched.headerRevision != null) {
+            lastTodoRevision = fetched.headerRevision
+            lastTodos = fetched.todos
+        } else if (fetched.paginated && revisionBefore != null) {
+            // Confirm no write raced the paginated read before caching the lightweight validator.
+            if (checkTodoRevision(revisionBefore) == RevisionCheck.NotModified) {
+                lastTodoRevision = revisionBefore
+                lastTodos = fetched.todos
+            } else {
+                lastTodoRevision = null
+                lastTodos = if (fetched.etag != null) fetched.todos else null
+            }
+        } else {
+            lastTodoRevision = null
+            lastTodos = if (fetched.etag != null) fetched.todos else null
+        }
+        fetched.todos
+    }
 
     // A new to-do is the current assistant's (the client names it on `POST todos`), or the one the caller named for it
     // (a RequestManager: an agent's own assistant when it is linked at once; "" the default's).
@@ -103,6 +465,123 @@ class HttpTasksApi internal constructor(
         })["todo"] ?: error("no todo in the answer"))
         return (if (made.manager == null) made.copy(manager = owner) else made)
             .also { AssistantManagerChoice.noteItem(listOf("todos", it.id), it.manager) }
+    }
+
+    private fun managerHeaders(manager: String?): Map<String, String> {
+        val clean = manager?.trim().orEmpty()
+        return if (clean.isNotEmpty()) mapOf(ManagerHeader to clean) else emptyMap()
+    }
+
+    override suspend fun createTodoWithImages(
+        title: String,
+        notes: String,
+        due: TodoDue?,
+        images: List<TodoImageUpload>,
+        operationId: String?,
+    ): Todo {
+        if (images.isEmpty()) return createTodo(title, notes, due)
+        val named = kotlinx.coroutines.currentCoroutineContext()[persona.core.contracts.api.RequestManager]
+        val owner = if (named != null) named.id.ifEmpty { null } else AssistantManagerChoice.current.value.manager
+        val headers = buildMap {
+            operationId?.trim()?.takeIf(String::isNotEmpty)?.let { put(OP_ID_HEADER, it) }
+        }
+        val response = call(path("todos"), "POST", buildJsonObject {
+            put("title", title)
+            put("notes", notes)
+            when (due) {
+                is TodoDue.At -> put("due_at", due.at.toString())
+                is TodoDue.Day -> put("due_date", due.day.toString())
+                null -> Unit
+            }
+            put("images", JsonCodec.encodeToJsonElement(ListSerializer(TodoImageUpload.serializer()), images))
+        }, headers = headers)
+        val state = (response["state"] as? JsonPrimitive)?.content
+        if (state == "pending" || state == "unknown") {
+            throw IllegalStateException("To-do create is unconfirmed")
+        }
+        val todoElement = response["todo"] ?: throw IllegalStateException("To-do create is unconfirmed")
+        val made: Todo = JsonCodec.decodeFromJsonElement(todoElement)
+        if (made.id.isBlank()) throw IllegalStateException("To-do create is unconfirmed")
+        val persisted = made.images
+        val matches = persisted.size == images.size && images.all { wanted ->
+            persisted.any { saved -> saved.id == wanted.id && saved.mime == wanted.mime }
+        }
+        if (!matches) {
+            val cleanupHeaders = managerHeaders(made.manager ?: owner)
+            try {
+                call(path("todos", made.id), "DELETE", headers = cleanupHeaders)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw TodoImagesNotSavedException(
+                    cleanupFailed = true,
+                    message = "The hub created a to-do without its images and couldn't remove it.",
+                )
+            }
+            throw TodoImagesNotSavedException(
+                cleanupFailed = false,
+                message = "The hub didn't save the images.",
+            )
+        }
+        return (if (made.manager == null) made.copy(manager = owner) else made)
+            .also { AssistantManagerChoice.noteItem(listOf("todos", it.id), it.manager) }
+    }
+
+    override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray =
+        withContext(Dispatchers.IO) {
+            val options = TasksRequestOptions(headers = managerHeaders(manager), buffered = false)
+            requestWithOptions(path("todos", todoId, "images", imageId), "GET", null, options).use { response ->
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                val body = response.body ?: throw IOException("Empty todo image response")
+                if (body.contentLength() > MAX_TODO_IMAGE_DOWNLOAD_BYTES ||
+                    body.source().request(MAX_TODO_IMAGE_DOWNLOAD_BYTES + 1)
+                ) {
+                    throw IOException("Todo image too large")
+                }
+                val bytes = body.source().buffer.readByteArray()
+                if (bytes.isEmpty()) throw IOException("Empty todo image response")
+                bytes
+            }
+        }
+
+    override suspend fun todoCausalTrace(todoId: String, manager: String?): TodoCausalTraceResponse? = try {
+        val decoded = JsonCodec.decodeFromJsonElement<TodoCausalTraceResponse>(
+            call(path("todos", todoId, "trace"), headers = managerHeaders(manager)),
+        )
+        decoded.copy(
+            todoId = decoded.todoId.ifBlank { todoId },
+            count = if (decoded.count > 0 || decoded.events.isEmpty()) decoded.count else decoded.events.size,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: HubFailure) {
+        if (failure.kind == HubError.PairingExpired) throw failure
+        // Older hubs without `/trace` (plain 404) or hubs with `todos_v2` disabled (409) degrade gracefully.
+        if (failure.status == 409 || (failure.status == 404 && failure.code != "todo_not_found")) null else throw failure
+    }
+
+    override suspend fun todoBoard(manager: String?): TodoBoardRead? = try {
+        val headers = managerHeaders(manager)
+        val options = TasksRequestOptions(headers = headers, buffered = false)
+        withContext(Dispatchers.IO) {
+            HttpInboxAssistantTransport.jsonDecodeGate.withPermit {
+                currentCoroutineContext().ensureActive()
+                requestWithOptions(
+                    path("todos", query = mapOf("closed_limit" to "50")),
+                    "GET",
+                    null,
+                    options,
+                ).use { response ->
+                    if (!response.isSuccessful) throw HubFailure.from(response)
+                    decodeStream(response, TodoBoardRead.serializer()) { TodoBoardRead() }
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: HubFailure) {
+        if (failure.kind == HubError.PairingExpired) throw failure
+        if (failure.status == 404 || failure.status == 409 || failure.status == 501) null else throw failure
     }
 
     override suspend fun patchTodo(id: String, title: String?, notes: String?, done: Boolean?): Todo =
@@ -127,6 +606,16 @@ class HttpTasksApi internal constructor(
             }
         })["todo"] ?: error("no todo in the answer")))
 
+    override suspend fun clearTodoDue(id: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", id), "PATCH", buildJsonObject {
+            put("due_at", JsonNull)
+        })["todo"] ?: error("no todo in the answer")))
+
+    override suspend fun setTodoPriority(id: String, priority: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", id), "PATCH", buildJsonObject {
+            put("priority", priority)
+        })["todo"] ?: error("no todo in the answer")))
+
     /** One to-do's answer comes from its manager unstamped: it keeps the manager its list showed it under. */
     private fun stamped(todo: Todo): Todo =
         if (todo.manager != null) todo else todo.copy(manager = AssistantManagerChoice.itemHeader(listOf("todos", todo.id)))
@@ -146,6 +635,23 @@ class HttpTasksApi internal constructor(
             reason.trim().takeIf { it.isNotEmpty() }?.let { put("reason", it) }
             supersedesId.takeIf { it.isNotEmpty() }?.let { put("supersedes_id", it) }
         })).decision
+
+    override suspend fun submitTodoDecisionsBatch(items: List<TodoDecisionBatchItem>): TodoDecisionBatchResponse {
+        val body = JsonCodec.encodeToJsonElement(TodoDecisionBatchRequest.serializer(), TodoDecisionBatchRequest(items))
+        return JsonCodec.decodeFromJsonElement<TodoDecisionBatchResponse>(
+            call(path("todos", "decisions", "batch"), "POST", body),
+        )
+    }
+
+    override suspend fun todoDecisionGroups(): TodoDecisionGroupsResponse? = try {
+        JsonCodec.decodeFromJsonElement<TodoDecisionGroupsResponse>(call(path("todos", "decisions", "groups")))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: HubFailure) {
+        if (failure.kind == HubError.PairingExpired) throw failure
+        // Older hubs (404) or hubs with todos_v2 disabled (409 todos_v2_disabled) fall back cleanly to flat queue.
+        if (failure.status == 404 || failure.status == 409) null else throw failure
+    }
 
     override suspend fun linkTodoAgent(todoId: String, machineId: String, sessionId: String) {
         call(path("todos", todoId, "agents", machineId, sessionId), "PUT", JsonObject(emptyMap()))
@@ -181,19 +687,41 @@ class HttpTasksApi internal constructor(
 
     override fun feedPages(conversation: String): persona.core.contracts.api.FeedPageReader {
         val owner = feedOwner(conversation)
-        return persona.core.contracts.api.FeedPageReader { since, cursor -> readFeed(conversation, since, cursor, owner, paginated = true) }
+        var snapshotLoaded = false
+        return persona.core.contracts.api.FeedPageReader { since, cursor ->
+            val skipSnapshot = cursor != null && snapshotLoaded
+            readFeed(conversation, since, cursor, owner, paginated = true, skipSnapshot = skipSnapshot).also {
+                if (cursor == null) snapshotLoaded = true
+            }
+        }
     }
 
-    private suspend fun readFeed(conversation: String, since: String?, cursor: String?, owner: String, paginated: Boolean): FeedResponse {
+    @OptIn(ExperimentalSerializationApi::class)
+    private suspend fun readFeed(
+        conversation: String,
+        since: String?,
+        cursor: String?,
+        owner: String,
+        paginated: Boolean,
+        skipSnapshot: Boolean = false,
+    ): FeedResponse {
         val query = buildMap {
             if (paginated) put(ManagerQuery, owner)
-            if (cursor != null) put("cursor", cursor)
-            else {
+            if (cursor != null) {
+                put("cursor", cursor)
+                if (skipSnapshot) put("snapshot", "0")
+            } else {
                 if (paginated) put("paginate", "1")
                 since?.let { put("since", it) }
             }
         }
-        val response: FeedResponse = JsonCodec.decodeFromJsonElement(call(path("assistant", "conversations", conversation, "feed", query = query)))
+        // This app clips the feed to its loaded history itself (AssistantLines.lines, earliest), so a read without since
+        // gets all of it; a client that does not declare it gets the last day plus open cards (#23048).
+        val (response, _) = streamGet(
+            path("assistant", "conversations", conversation, "feed", query = query),
+            FeedResponse.streamingSerializer(),
+            mapOf("X-Persona-Features" to FeedFullFeature),
+        ) { FeedResponse() }
         response.items.forEach { feedOwners.putIfAbsent(it.id, owner) }
         conversationOwners.putIfAbsent(conversation, owner)
         return response
@@ -212,6 +740,16 @@ class HttpTasksApi internal constructor(
     override suspend fun retryTask(todoId: String): Todo =
         stamped(JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "retry"), "POST", JsonObject(emptyMap()))["todo"]
             ?: error("no todo in the answer")))
+
+    override suspend fun retryTaskOnLauncher(todoId: String, launcher: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "retry"), "POST", buildJsonObject {
+            put("launcher", launcher)
+        })["todo"] ?: error("no todo in the answer")))
+
+    override suspend fun answerTaskStart(todoId: String, choice: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "start", "answer"), "POST", buildJsonObject {
+            put("choice", choice)
+        }, slow = true)["todo"] ?: error("no todo in the answer")))
 
     override suspend fun acceptTask(todoId: String, askedAt: String) {
         call(path("todos", todoId, "accept"), "POST", buildJsonObject { put("asked_at", askedAt) })

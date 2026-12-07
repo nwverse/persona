@@ -1,11 +1,13 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -75,17 +77,24 @@ func fillSpaceDirectories(spaces []host.Space, panes []host.Agent) {
 	}
 }
 
-// listWorkspaces is the machine's workspace catalog: each terminal host's workspaces, and those of each engine runtime
-// that keeps workspaces of its own (Paseo's, runtimeworkspaces.go), with or without sessions in them.
+// listWorkspaces is the machine's workspace catalog: native desktop projects, each terminal host's workspaces, and
+// those of each engine runtime that keeps workspaces of its own (Paseo's, runtimeworkspaces.go), with or without sessions.
 func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, error) {
 	out := proto.WorkspacesResponse{Workspaces: []proto.Workspace{}}
+	desktop, desktopSources, desktopErrors := n.desktopWorkspaces()
+	out.Workspaces = append(out.Workspaces, desktop...)
+	out.Errors = append(out.Errors, desktopErrors...)
 	hs := n.hosts.All()
 	runtimes, runtimeEngine := n.catalogRuntimes()
-	if len(hs) == 0 && !runtimeEngine {
+	if len(hs) == 0 && !runtimeEngine && desktopSources == 0 && len(desktopErrors) == 0 {
 		return out, fmt.Errorf("unsupported: this node has no workspace host")
 	}
 	var failures []error
-	succeeded := 0
+	for _, failure := range desktopErrors {
+		failures = append(failures, fmt.Errorf("%s workspaces: %s", failure.Source, failure.Error))
+	}
+	succeeded := desktopSources
+	untimed := map[int]bool{} // the rows a host pinned with no pin time (Orca's), by place in out.Workspaces
 	for _, h := range hs {
 		var spaces []host.Space
 		var err error
@@ -124,7 +133,17 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 			if s.ID == "" || seen[s.ID] {
 				continue
 			}
+			if homeSpaceCandidate(h, s) {
+				// The home space (or another workspace labelled as it is, which could take over from it) keeps the
+				// user's own shells, not a folder an Agent works in: no row, so the Agents workspace tree, the board and
+				// the task pickers neither show nor offer it, as the automatic placements leave it out (panes_home.go).
+				// herdr's own "~" workspace is an ordinary one and keeps its row.
+				continue
+			}
 			seen[s.ID] = true
+			if s.Pinned {
+				untimed[len(out.Workspaces)] = true
+			}
 			out.Workspaces = append(out.Workspaces, proto.Workspace{ID: s.ID, Source: h.Kind(), SourceID: s.ID,
 				Title: firstOf(s.DisplayName, s.Label), Cwd: n.catalogDir(s.Cwd), Branch: s.Branch, Online: true, Available: true,
 				ParentSourceID: s.ParentID, Index: s.Number,
@@ -140,7 +159,58 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 		// Every source that runs here failed: an error, not an empty catalog.
 		return proto.WorkspacesResponse{}, errors.Join(failures...)
 	}
+	rankNativePins(out.Workspaces, untimed, n.defaultKind())
 	return out, nil
+}
+
+// rankNativePins numbers the catalog's natively pinned workspaces 1, 2, … (PinOrder) in the order the Agents workspace
+// tree shows them, so that every client reads one order instead of working it out (docs/protocol/protocol.md
+// "Workspace catalog lineage (#1399)"): the pins of the computer's default engine (first) come first, then each other
+// source's, in the order the catalog lists the sources; within a source, a pin with a time (Paseo's pinned_at) newest
+// first, then the pins with none (Orca's: untimed, by place in rows) in the order the host lists them (worktree.ps).
+// Pins are only read here: nothing changes either app's.
+func rankNativePins(rows []proto.Workspace, untimed map[int]bool, first string) {
+	type pin struct {
+		row, source int
+		at          time.Time
+		timed       bool
+	}
+	sources := map[string]int{}
+	var pins []pin
+	for i := range rows {
+		rows[i].PinOrder = 0
+		at, err := time.Parse(time.RFC3339Nano, rows[i].PinnedAt)
+		timed := err == nil && !at.IsZero()
+		if !timed && !untimed[i] {
+			continue
+		}
+		place, ok := sources[rows[i].Source]
+		if !ok {
+			place = len(sources) + 1
+			sources[rows[i].Source] = place
+		}
+		if rows[i].Source == first {
+			place = 0
+		}
+		pins = append(pins, pin{row: i, source: place, at: at, timed: timed})
+	}
+	slices.SortStableFunc(pins, func(a, b pin) int {
+		switch {
+		case a.source != b.source:
+			return cmp.Compare(a.source, b.source)
+		case a.timed != b.timed:
+			if a.timed {
+				return -1
+			}
+			return 1
+		case a.timed:
+			return b.at.Compare(a.at)
+		}
+		return 0 // the host's own order: the catalog's
+	})
+	for i, p := range pins {
+		rows[p.row].PinOrder = i + 1
+	}
 }
 
 // resolveWorkspace validates a directory binding on the machine that owns it.

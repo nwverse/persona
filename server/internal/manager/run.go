@@ -8,13 +8,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/managerupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -85,22 +89,142 @@ func Run(ctx context.Context, build update.Build, dir string, out io.Writer) err
 	return newEnv(out).runManager(ctx, build, dir)
 }
 
+// runManagerWith is the independent manager itself (tests: a stand-in).
+var runManagerWith = assistant.RunManagerWith
+
+// shouldWatchBinary says whether `personad manager run` is running under an external service supervisor
+// (systemd/launchd via PERSONA_ASSISTANT_DEPLOY=service) rather than as a one-shot CLI run, container, hub child,
+// or development trial worker.
+func shouldWatchBinary(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	if strings.TrimSpace(getenv("PERSONA_DEVELOPMENT_MANAGER_WORKER")) != "" {
+		return false
+	}
+	return strings.TrimSpace(getenv("PERSONA_ASSISTANT_DEPLOY")) == assistant.DeployService
+}
+
 func (e *env) runManager(ctx context.Context, build update.Build, dir string) error {
 	osproc.SealInherited() // what a parent left inheritable reaches none of what the manager starts (osproc)
 	osproc.ReapInherited() // after reexec, what the previous image started is this one's child (osproc)
 	out := e.stdout
-	env := os.Environ() // as it started: RunManager points PERSONA_HOME at dir
-	c, err := assistant.ReadManagerConfig(dir)
+	env := os.Environ()      // as it started: RunManager points PERSONA_HOME at dir
+	hostDataDir := dataDir() // host's ~/.persona captured before RunManager redirects PERSONA_HOME to dir
+	dir, err := filepath.Abs(dir)
 	if err != nil {
-		return ConfigError{err} // restarting cannot fix it (the service's unit does not, exit 2)
-	}
-	// Its own Postgres comes up with it (started again after a reboot; made here when install did not).
-	if _, err := e.ownDatabase(ctx, dir, c); err != nil {
 		return err
 	}
+	err = managerupdate.RunDevelopment(ctx, dir, build, out, func(ctx context.Context) error {
+		return e.runBoundManager(ctx, build, dir, hostDataDir, env, out)
+	})
+	worker := managerupdate.IsUpdateWorker(dir, build)
+	if errors.Is(err, managerupdate.ErrReloadLauncher) && !worker {
+		if shouldWatchBinary(e.getenv) {
+			return nil // the supervisor starts the installed launcher again
+		}
+		return reexec(env)
+	}
+	return managerDatabaseStartError(err)
+}
+
+func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, hostDataDir string, env []string, out io.Writer) error {
+	var watch *binaryWatch
+	supervised, worker := shouldWatchBinary(e.getenv), managerupdate.IsUpdateWorker(dir, build)
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && build.Channel != update.Docker &&
+		strings.TrimSpace(e.getenv("PERSONA_DEVELOPMENT_MANAGER_WORKER")) == "" {
+		watch = newBinaryWatchWithGuard(out, filepath.Join(dir, binaryRestartGuardFile))
+	} else if worker {
+		if path, seen := launcherBinary(); seen != nil {
+			watch = &binaryWatch{path: path, seen: seen, out: out}
+		}
+	}
+	if watch != nil {
+		watch.logPrefix = "manager"
+		watch.waitUntilIdle = true
+		watch.hostDataDir = hostDataDir
+	}
 	for {
-		before, _ := assistant.ReadManagerConfig(dir)
-		err := assistant.RunManager(ctx, build, dir)
+		before, err := assistant.ReadManagerConfig(dir)
+		if err != nil {
+			return ConfigError{err} // the service needs a valid binding
+		}
+		run, stop := context.WithCancel(ctx)
+		var idle atomic.Pointer[assistant.Idle]
+		var pendingFn atomic.Pointer[func(bool)]
+		var pendingState atomic.Bool
+		setPending := func(v bool) {
+			pendingState.Store(v)
+			if fn := pendingFn.Load(); fn != nil {
+				(*fn)(v)
+			}
+		}
+		var renew atomic.Bool
+		watched := make(chan struct{})
+		if watch != nil {
+			go func() {
+				defer close(watched)
+				if watch.nextWith(run, func() assistant.Idle {
+					if p := idle.Load(); p != nil {
+						return *p
+					}
+					return nil
+				}, setPending) {
+					renew.Store(true)
+					stop()
+				}
+			}()
+		} else {
+			close(watched)
+		}
+		var acknowledgeStop func() error
+		var stopErr error
+		err = runManagerWith(run, build, dir, assistant.MainHooks{
+			PrepareDatabase: func(ctx context.Context, dir string, c *assistant.ManagerConfig) error {
+				controlled, err := managerupdate.AdmitManagerStartup(ctx, dir, build, c.DatabaseURL)
+				if err != nil {
+					return err
+				}
+				if controlled {
+					return checkManagerDatabase(ctx, dir, c.DatabaseURL, e.l())
+				}
+				_, err = e.prepareDatabase(ctx, dir, c)
+				return err
+			},
+			BeforeDatabaseClose: func(database *db.DB) {
+				acknowledgeStop, stopErr = managerupdate.ObserveManagerShutdown(dir, build, database)
+			},
+			HostDataDir:          hostDataDir,
+			Ready:                func(p assistant.Idle) { idle.Store(&p) },
+			HubVersion:           watch.setHubVersion,
+			PreferManagerPackage: watch.setPreferPackage,
+			PendingRestart: func(fn func(bool)) {
+				pendingFn.Store(&fn)
+				if pendingState.Load() {
+					fn(true)
+				}
+			},
+		})
+		stop()
+		<-watched
+		if stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		if acknowledgeStop != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			return errors.Join(err, acknowledgeStop())
+		}
+		if renew.Load() && ctx.Err() == nil {
+			if worker && watch.prepareExitForNew(ctx) {
+				return managerupdate.ErrReloadLauncher
+			}
+			if supervised && watch.prepareExitForNew(ctx) {
+				return nil // exit cleanly so systemd/launchd starts the new binary
+			}
+			if !supervised {
+				watch.restartOnNew(ctx, env)
+			}
+			continue
+		}
 		if !errors.Is(err, bus.ErrRevoked) {
 			return err
 		}
@@ -129,22 +253,60 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 // starts again in place on a new file where it runs from, one that runs, once it is idle (binaryWatch): nothing else
 // restarts its service after an update.
 func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
-	l := i18n.Terminal()
-	env := os.Environ()
+	return RunBuiltinWithCutover(ctx, build, out, nil, nil)
+}
+
+// RunBuiltinWithCutover exposes the installed service's existing startup and replacement decisions to its launcher.
+func RunBuiltinWithCutover(ctx context.Context, build update.Build, out io.Writer, admit func() error, drain func() bool) error {
 	home := dataDir()
+	dir := managerconf.DefaultDir(home)
 	// One at a time: a second one on the same binding would take turns on the bus with the first, both running the
 	// computers and the extensions.
-	if err := os.MkdirAll(managerconf.DefaultDir(home), 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := lockFile(filepath.Join(managerconf.DefaultDir(home), builtinLock)); err != nil {
-		if errors.Is(err, errLocked) {
-			return ConfigError{errors.New("another persona-manager assistant runs on this data directory as a service already")}
+	if !managerupdate.IsUpdateWorker(dir, build) {
+		if err := lockFile(managerconf.BuiltinServiceLock(home)); err != nil {
+			if errors.Is(err, errLocked) {
+				return ConfigError{errors.New("another persona-manager assistant runs on this data directory as a service already")}
+			}
+			return err
 		}
-		return err
 	}
-	watch := newBinaryWatch(out)
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
+	}
+	err := managerupdate.RunDevelopment(ctx, dir, build, out, func(ctx context.Context) error {
+		return runBuiltinBound(ctx, build, out, home, dir, admit, drain)
+	}, "assistant")
+	if errors.Is(err, managerupdate.ErrReloadLauncher) && !managerupdate.IsUpdateWorker(dir, build) {
+		return nil
+	}
+	return err
+}
+
+func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, home, dir string, admit func() error, drain func() bool) error {
+	l := i18n.Terminal()
+	env := os.Environ()
+	var watch *binaryWatch
+	worker := managerupdate.IsUpdateWorker(dir, build)
+	if !worker {
+		watch = newBinaryWatch(out)
+	} else if path, seen := launcherBinary(); seen != nil {
+		watch = &binaryWatch{path: path, seen: seen, out: out}
+	}
+	if watch != nil {
+		watch.waitUntilIdle = true
+		watch.hostDataDir = home
+	}
 	for {
+		if admit != nil {
+			if err := admit(); err != nil {
+				return err
+			}
+		}
 		before, err := managerconf.ReadBinding(home)
 		if err != nil { // not bound, or a manager.json that does not read: restarting cannot fix it (exit 2)
 			return ConfigError{err}
@@ -153,17 +315,32 @@ func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
 		// the hub's child would with the hub (binaryWatch).
 		run, stop := context.WithCancel(ctx)
 		var idle atomic.Pointer[assistant.Idle]
-		var renew atomic.Bool
+		var pendingFn atomic.Pointer[func(bool)]
+		var pendingState atomic.Bool
+		setPending := func(v bool) {
+			pendingState.Store(v)
+			if fn := pendingFn.Load(); fn != nil {
+				(*fn)(v)
+			}
+		}
+		var renew, drained atomic.Bool
 		watched := make(chan struct{})
 		if watch != nil {
+			if drain != nil {
+				watch.drainForCutover = func() bool {
+					shouldDrain := drain()
+					drained.Store(shouldDrain)
+					return shouldDrain
+				}
+			}
 			go func() {
 				defer close(watched)
-				if watch.next(run, func() assistant.Idle {
+				if watch.nextWith(run, func() assistant.Idle {
 					if p := idle.Load(); p != nil {
 						return *p
 					}
 					return nil
-				}) {
+				}, setPending) {
 					renew.Store(true)
 					stop()
 				}
@@ -171,10 +348,29 @@ func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
 		} else {
 			close(watched)
 		}
-		err = runAssistant(run, build, nil, assistant.MainHooks{Ready: func(p assistant.Idle) { idle.Store(&p) }})
+		err = runAssistant(run, build, nil, assistant.MainHooks{
+			Ready:      func(p assistant.Idle) { idle.Store(&p) },
+			HubVersion: watch.setHubVersion,
+			PendingRestart: func(fn func(bool)) {
+				pendingFn.Store(&fn)
+				if pendingState.Load() {
+					fn(true)
+				}
+			},
+		})
 		stop()
 		<-watched
+		if drained.Load() {
+			// The supervisor must exit too: it holds the service lock until the worker finishes shutting down.
+			return managerupdate.ErrReloadLauncher
+		}
 		if renew.Load() && ctx.Err() == nil {
+			if worker {
+				if watch.prepareExitForNew(ctx) {
+					return managerupdate.ErrReloadLauncher
+				}
+				continue
+			}
 			watch.restartOnNew(ctx, env) // returns when it did not: the manager runs again on this code
 			continue
 		}
@@ -214,9 +410,6 @@ func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
 
 // runAssistant is the built-in manager itself (tests: a stand-in).
 var runAssistant = assistant.MainWith
-
-// builtinLock is the file in the built-in manager's directory its own service holds a lock on while it runs.
-const builtinLock = ".service.lock"
 
 // errLocked: another process holds the lock (lockFile).
 var errLocked = errors.New("locked by another process")

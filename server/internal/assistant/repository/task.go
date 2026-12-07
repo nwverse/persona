@@ -7,8 +7,14 @@ const CatalogKey = repositorywire.CatalogKey
 const MaxTaskRepositories = repositorywire.MaxTaskRepositories
 const MaxRepositoryLinks = repositorywire.MaxRepositoryLinks
 const MaxRevision = repositorywire.MaxRevision
+const LinkRoleDelivery = repositorywire.LinkRoleDelivery
+const LinkRoleReference = repositorywire.LinkRoleReference
+const LinkProvenanceUnbound = repositorywire.LinkProvenanceUnbound
+const LinkProvenanceExplicit = repositorywire.LinkProvenanceExplicit
 const LayoutRoot = repositorywire.LayoutRoot
 const LayoutContainer = repositorywire.LayoutContainer
+const TaskWorkflowIsolated = repositorywire.TaskWorkflowIsolated
+const TaskWorkflowSharedBranch = repositorywire.TaskWorkflowSharedBranch
 
 type Problem = repositorywire.Problem
 type RequestedRef = repositorywire.RequestedRef
@@ -19,7 +25,14 @@ type SourceSnapshot = repositorywire.SourceSnapshot
 type LinkInput = repositorywire.LinkInput
 type ResolvedLink = repositorywire.ResolvedLink
 type TaskLink = repositorywire.TaskLink
+type LinkProvenance = repositorywire.LinkProvenance
 type TaskInput = repositorywire.TaskInput
+
+const RepositoryBindingUnknown = repositorywire.RepositoryBindingUnknown
+const RepositoryBindingExplicit = repositorywire.RepositoryBindingExplicit
+const RepositoryBindingLink = repositorywire.RepositoryBindingLink
+
+type RepositoryBindingOrigin = repositorywire.RepositoryBindingOrigin
 type TaskRepository = repositorywire.TaskRepository
 type TaskSet = repositorywire.TaskSet
 type CreateBindings = repositorywire.CreateBindings
@@ -52,10 +65,16 @@ func Snapshot(manager, todo string, revision int64, rows []TaskRepository, selec
 	return repositorywire.Snapshot(manager, todo, revision, rows, selected)
 }
 func ValidRevision(revision *int64) bool              { return repositorywire.ValidRevision(revision) }
+func NormalizeLinkRole(role string) (string, Problem) { return repositorywire.NormalizeLinkRole(role) }
+func NormalizeTaskWorkflow(workflow string) (string, Problem) {
+	return repositorywire.NormalizeTaskWorkflow(workflow)
+}
 func LinkKey(identity Identity, link TaskLink) string { return repositorywire.LinkKey(identity, link) }
 func DefaultAlias(identity Identity) string           { return repositorywire.DefaultAlias(identity) }
 
-func PreserveLinkTitles(current, next []TaskLink)          { repositorywire.PreserveLinkTitles(current, next) }
+func ReconcileLinkEdits(current, next []TaskLink, input []LinkInput) {
+	repositorywire.ReconcileLinkEdits(current, next, input)
+}
 func ParseTaskLink(raw string) (Identity, TaskLink, error) { return repositorywire.ParseTaskLink(raw) }
 func ParseTaskLinkInput(in LinkInput) (Identity, TaskLink, error) {
 	return repositorywire.ParseTaskLinkInput(in)
@@ -63,8 +82,8 @@ func ParseTaskLinkInput(in LinkInput) (Identity, TaskLink, error) {
 func MergeTaskLinks(current []TaskRepository, urls []string, catalog Catalog) ([]TaskRepository, error) {
 	return repositorywire.MergeTaskLinks(current, urls, catalog)
 }
-func MergeTaskLinkDetails(current []TaskRepository, input []LinkInput, catalog Catalog) ([]TaskRepository, error) {
-	return repositorywire.MergeTaskLinkDetails(current, input, catalog)
+func MergeTaskLinkDetails(current []TaskRepository, input []LinkInput, catalog Catalog, provenance LinkProvenance) ([]TaskRepository, error) {
+	return repositorywire.MergeTaskLinkDetails(current, input, catalog, provenance)
 }
 
 func IsWindowsReservedName(name string) bool { return repositorywire.IsWindowsReservedName(name) }

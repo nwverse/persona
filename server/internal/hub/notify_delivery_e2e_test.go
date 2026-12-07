@@ -76,7 +76,7 @@ func TestNotifyUserSaysWhetherADeviceGotItOverTheBus(t *testing.T) {
 	}
 	notify := func(title string) string {
 		t.Helper()
-		raw, _ := json.Marshal(map[string]string{"title": title, "body": "The report is ready."})
+		raw, _ := json.Marshal(map[string]string{"title": title, "body": "The report is ready.", "push_level": "P0"})
 		params, _ := json.Marshal(map[string]any{"name": "notify_user", "args": json.RawMessage(raw), "session_id": "main-1", "assistant": true})
 		res, err := nodeAsks(ctx, n.m, "mcp.call", params)
 		if err != nil {
@@ -106,6 +106,9 @@ func TestNotifyUserSaysWhetherADeviceGotItOverTheBus(t *testing.T) {
 
 	// An app that takes notify events: it gets it, and the tool says one device did.
 	app := dialTestApp(t, h, srv)
+	app.wait(t, "the client hello acknowledgment", func(m map[string]any) bool {
+		return m["type"] == "client_hello_ack"
+	})
 	got = notify("The app gets this")
 	if want := inAnyLanguage("assistant-notify.sent_notice", i18n.Args{"count": 1}); !slices.Contains(want, got) {
 		t.Fatalf("with an app notify_user said %q, want one of %q", got, want)

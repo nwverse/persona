@@ -13,12 +13,8 @@ struct ExtensionMarketView: View {
             // Laid out as Knowledge's kind chips under its search field: a compact section whose row has no inset of its own,
             // so the chips sit right under the search field and line up with the cards below.
             if page.markets.count > 1 {
-                #if os(macOS)
-                marketChips
-                #else
                 Section { marketChips }
                     .listSectionSpacing(.compact)
-                #endif
             }
             ForEach(page.markets.filter { $0.error?.isEmpty == false }) { m in
                 Section {
@@ -77,18 +73,6 @@ struct ExtensionMarketView: View {
                     Button { Task { await page.load() } } label: { Text("Retry [Components b8784c]").lineLimit(1) }
                 }
             }
-            #if os(macOS)
-            // In the page, as the Mac's settings panes have their buttons (#1223): the window's toolbar put it over the
-            // settings list's column.
-            if !page.markets.isEmpty {
-                Section {
-                    NavigationLink(value: SettingsPage.pluginMarkets) {
-                        Label { Text("Manage Markets").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.pluginMarket) }
-                    }
-                    .accessibilityIdentifier("market-manage")
-                }
-            }
-            #endif
         }
         .themedPage()
         #if os(iOS) || os(visionOS)
@@ -169,11 +153,19 @@ private struct MarketExtensionRow: View {
             if let d = item.description, !d.isEmpty {
                 Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
             }
-            let tags = (showsMarket ? [item.marketName ?? ""] : []) + (item.tags ?? [])
-            if tags.contains(where: { !$0.isEmpty }) {
+            let clientSupport = ExtensionClientSupportPresentation(clients: item.clients)
+            let marketLabel = showsMarket ? item.marketName?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let tagList = (item.tags ?? []).filter { !$0.isEmpty }
+            if marketLabel?.isEmpty == false || clientSupport.badgeText != nil || !tagList.isEmpty {
                 FlowLayoutRow {
-                    ForEach(Array(tags.filter { !$0.isEmpty }.enumerated()), id: \.offset) { i, t in
-                        Chip(text: t, symbol: showsMarket && i == 0 ? Theme.Icon.pluginMarket : nil, look: showsMarket && i == 0 ? .outline : .neutral)
+                    if let marketLabel, !marketLabel.isEmpty {
+                        Chip(text: marketLabel, symbol: Theme.Icon.pluginMarket, look: .outline)
+                    }
+                    if clientSupport.badgeText != nil {
+                        ExtensionClientSupportView(presentation: clientSupport, compact: true)
+                    }
+                    ForEach(Array(tagList.enumerated()), id: \.offset) { _, tag in
+                        Chip(text: tag, look: .neutral)
                     }
                 }
             }
@@ -337,6 +329,10 @@ struct MarketExtensionDetailView: View {
             }
             .padding(.vertical, Theme.Space.xs)
             if let d = p.description, !d.isEmpty { Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary) }
+            let clientSupport = ExtensionClientSupportPresentation(clients: p.clients)
+            if clientSupport.hasContent {
+                ExtensionClientSupportView(presentation: clientSupport)
+            }
             if let tags = p.tags, !tags.isEmpty {
                 FlowLayoutRow { ForEach(tags, id: \.self) { Chip(text: $0) } }
             }
@@ -504,6 +500,10 @@ struct ExtensionInstallSheet: View {
                     LabeledContent(upgrade ? String(localized: "Update [Extension Market Views 94996c]") : String(localized: "Version"),
                                    value: upgrade ? "\(preview.from ?? "") → \(preview.manifest.version ?? "")" : preview.manifest.version ?? "")
                     if let d = preview.manifest.description, !d.isEmpty { Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary) }
+                    let clientSupport = ExtensionClientSupportPresentation(clients: preview.manifest.clients)
+                    if clientSupport.hasContent {
+                        ExtensionClientSupportView(presentation: clientSupport)
+                    }
                 }
                 if let dependencies = preview.depends, !dependencies.isEmpty {
                     Section {
@@ -602,9 +602,6 @@ struct ExtensionInstallSheet: View {
                 }
             }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 }
 
@@ -651,15 +648,6 @@ struct ExtensionMarketsView: View {
             if let e = page.error {
                 Section { LoadProblem(text: e) }
             }
-            #if os(macOS)
-            Section {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button("Add Market…") { adding = true }.lineLimit(1).formButton()
-                        .accessibilityIdentifier("market-add")
-                }
-            }
-            #endif
         }
         .themedPage()
         .overlay { if page.markets.isEmpty && page.loading { ProgressView() } }
@@ -802,9 +790,6 @@ private struct ExtensionRemovalNoticeSheet: View {
         }
         .interactiveDismissDisabled()
         .presentationDetents([.medium, .large])
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 }
 
@@ -883,9 +868,6 @@ private struct MarketTokenSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     private func submit(clearing: Bool) {

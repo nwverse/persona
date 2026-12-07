@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 const reports = vi.hoisted(() => ({ list: [] as { error: unknown; boundary: string; chunk: boolean }[] }));
-vi.mock("../lib/error-reports", () => ({
+vi.mock("../lib/error-hook", () => ({
   reportBoundary: (error: unknown, boundary: string, chunk: boolean) => void reports.list.push({ error, boundary, chunk }),
 }));
 import { isChunkError, PageBoundary, reloadsFor } from "./PageBoundary";
@@ -32,7 +32,7 @@ describe("PageBoundary", () => {
     const b = new PageBoundary({ page: "x", children: null });
     b.state = failed;
     const html = renderToStaticMarkup(<>{b.render()}</>);
-    expect(html).toContain("这一页没能加载");
+    expect(html).toContain("页面加载失败");
     expect(html).toContain("重新加载");
   });
   it("reports a render crash as fatal and draws the same way out", () => {

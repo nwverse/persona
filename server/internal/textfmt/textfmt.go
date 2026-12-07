@@ -1,6 +1,8 @@
 // Package textfmt is the small text formatting the hub and the assistant (internal/assistant, a process of its own)
 // both write with, for people and for models: a clip or a cut, one line, how long ago, a short id, how an agent's
 // session is named and its state. One copy that both import; neither imports the other.
+//
+//persona:layer library
 package textfmt
 
 import (
@@ -19,6 +21,22 @@ func Clip(s string, n int) string {
 		return head + "…"
 	}
 	return s
+}
+
+// ClipBytes is s in at most maxBytes bytes of valid UTF-8: as it is when it fits, else cut at a rune boundary, trimmed
+// and ended with an ellipsis (the ellipsis counted). A budget of 3 bytes or less leaves nothing.
+func ClipBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return ""
+	}
+	n := maxBytes - 3
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return strings.TrimSpace(s[:n]) + "…"
 }
 
 // Cut is s cut to its first n runes, without an ellipsis; a string of at most n runes comes back as it is, without a

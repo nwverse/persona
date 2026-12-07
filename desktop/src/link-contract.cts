@@ -3,6 +3,39 @@ export interface LinkCommand {
   readonly value?: string;
 }
 
+/** Extract a clean `persona://link?...` or `jarvis://link?...` URI from raw input, quoted text, or a CLI command. */
+export function extractLinkPairURI(raw: string): string | undefined {
+  let trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      trimmed = trimmed.slice(1, -1).trim();
+    }
+  }
+  if (!trimmed) return undefined;
+  let candidate: string | undefined;
+  if (/^(?:persona|jarvis):\/\/link(?:[/?#]|$)/i.test(trimmed)) {
+    if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+    candidate = trimmed;
+  } else {
+    candidate = trimmed.match(/(?:persona|jarvis):\/\/link\/?\?[^\s'"<>]+/i)?.[0];
+    if (!candidate || /[\u0000-\u001f\u007f]/.test(candidate)) return undefined;
+  }
+  try {
+    const parsed = new URL(candidate);
+    return (parsed.protocol === "persona:" || parsed.protocol === "jarvis:")
+      && parsed.host === "link"
+      && (!parsed.pathname || parsed.pathname === "/")
+      && !parsed.username && !parsed.password && !parsed.port && !parsed.hash
+      && parsed.search
+      ? parsed.href
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function linkArguments(command: LinkCommand): { args: string[]; stdin?: string } | undefined {
   const value = command.value?.trim() ?? "";
   switch (command.action) {
@@ -13,8 +46,16 @@ export function linkArguments(command: LinkCommand): { args: string[]; stdin?: s
     case "plugin-install": return { args: ["plugin", "install"] };
     case "plugin-uninstall": return { args: ["plugin", "uninstall"] };
     case "rename": return value.length > 0 && value.length <= 40 ? { args: ["name", value] } : undefined;
-    case "pair-active": return value.startsWith("persona://link?") || value.startsWith("jarvis://link?") ? { args: ["pair", "-"], stdin: value } : undefined;
-    case "pair-passive": return !value || /^:\d{1,5}$/.test(value) ? { args: ["pair", "--listen", ...(value ? [value] : [])] } : undefined;
+    case "pair-active": {
+      const linkURI = extractLinkPairURI(value);
+      return linkURI ? { args: ["pair", "-"], stdin: linkURI } : undefined;
+    }
+    case "pair-passive": {
+      if (!value) return { args: ["pair", "--listen"] };
+      const portMatch = /^:([1-9]\d{0,4})$/.exec(value);
+      const port = portMatch ? Number(portMatch[1]) : 0;
+      return port >= 1 && port <= 65535 ? { args: ["pair", "--listen", value] } : undefined;
+    }
   }
 }
 

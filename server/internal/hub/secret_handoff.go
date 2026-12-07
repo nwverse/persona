@@ -40,6 +40,10 @@ import (
 // a header every request carries, nor from a notification, a widget, the Live Activity, the watch or Siri.
 const featureSecretHandoff = "secret_handoff"
 
+// featureSecretRunEnv: an approval of explicit environment delivery comes only from a client that renders its
+// warning. Older specialized secret_run clients suppress Summary when commands exist, so they must not approve it.
+const featureSecretRunEnv = "secret_run_env"
+
 // handoffRecordEvery: a refusal of the same card, credential and reason is recorded once in this long; handoffRecordMost
 // bounds what is remembered.
 const (
@@ -100,12 +104,26 @@ const (
 type handoffApproverKey struct{}
 
 // personSent: ctx's credential is a person's own app, a full device's (never the hub's own token, which names no
-// device, an extension's, a computer link's or an answer-only device's). What it sends is what an Always rule may take
-// as the user's own words: a message (SendParams.Human) and a conversation's first one (HTTPRequest.Human, on POST
-// /api/v1/assistant/conversations only). The same test for both; the card's feature is not part of it.
+// device, a pairing code not yet traded, an extension's, a computer link's or an answer-only device's). What it sends
+// is what an Always rule may take as the user's own words: a message (SendParams.Human) and a conversation's first one
+// (HTTPRequest.Human, on POST /api/v1/assistant/conversations only). The same test for both; the card's feature is not
+// part of it.
 func personSent(ctx context.Context) bool {
 	p := principalOf(ctx)
-	return p.Role == roleFull && p.ID != ""
+	return p.Role == roleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
+}
+
+// originDeviceID returns the hub-authenticated paired user device ID for ctx, or "" when the caller is not a
+// paired user device (master token, extension, pairing code, machine link, peer, or read-only session).
+func originDeviceID(ctx context.Context) string {
+	p := principalOf(ctx)
+	if p.ID == "" || p.PairHash != "" {
+		return ""
+	}
+	if p.Role != roleFull && p.Role != roleAnswer {
+		return ""
+	}
+	return p.ID
 }
 
 // legacyAppOwner checks the direct HTTP request's authenticated owner. principalOf also returns a full role for
@@ -132,31 +150,71 @@ func humanStartOf(ctx context.Context) bool {
 }
 
 // handoffApprover is the device r comes from when it may approve a hand-off card, else why not.
-func (h *Hub) handoffApprover(r *http.Request) (assistantwire.HandoffApprover, string) {
+func (h *Hub) handoffApprover(r *http.Request, features ...string) (assistantwire.HandoffApprover, string) {
 	p := principalOf(r.Context())
 	switch {
 	case p.Role == roleAnswer:
 		return assistantwire.HandoffApprover{}, handoffAnswerOnly
-	case p.Role == roleExtension:
+	case p.Role == roleExtension || p.Extension != "":
 		return assistantwire.HandoffApprover{}, handoffExtension
-	case p.Role != roleFull:
+	case p.Role != roleFull || p.PairHash != "":
 		return assistantwire.HandoffApprover{}, handoffRole
 	case p.ID == "":
 		return assistantwire.HandoffApprover{}, handoffHubToken
-	case !requestDeclares(r, featureSecretHandoff):
-		return assistantwire.HandoffApprover{}, handoffClient
+	case !p.registeredDevice:
+		return assistantwire.HandoffApprover{}, handoffRole
 	}
-	return assistantwire.HandoffApprover{DeviceID: p.ID, DeviceName: p.Name}, ""
+	var a assistantwire.HandoffApprover
+	matched := false
+	for _, feature := range features {
+		if !requestDeclares(r, feature) {
+			continue
+		}
+		switch feature {
+		case featureSecretHandoff:
+			a.SecretHandoff = true
+			matched = true
+		case featureSecretRunEnv:
+			a.SecretRunEnv = true
+			matched = true
+		}
+	}
+	if matched {
+		a.DeviceID = p.ID
+		a.DeviceName = p.Name
+		a.Scoped = true
+		return a, ""
+	}
+	return assistantwire.HandoffApprover{}, handoffClient
 }
 
 // handoffGate checks answer res to card id before it is relayed: r to relay (carrying the approver when the manager
 // needs it), or false when it was refused and answered here. An answer to another card passes untouched.
 func (h *Hub) handoffGate(w http.ResponseWriter, r *http.Request, id string, res proto.Resolution) (*http.Request, bool) {
 	ix, known := h.pendingInteraction(id)
+	if known && proto.SecretRunEnvInteraction(ix) {
+		if proto.SecretHandoffDeclines(res) {
+			return r, true
+		}
+		a, why := h.handoffApprover(r, featureSecretRunEnv)
+		if why == "" {
+			return r.WithContext(context.WithValue(r.Context(), handoffApproverKey{}, a)), true
+		}
+		h.logf("env password card %s: an unfeatured approval refused (%s)", clip(ix.ID, 64), why)
+		writeErrCode(w, http.StatusForbidden, proto.CodeSecretRunEnvElsewhere,
+			errors.New(i18n.T(h.requestLang(r), "assistant-secret_run.env_elsewhere")))
+		return r, false
+	}
 	if known && ix.ToolName != proto.SecretHandoffTool {
 		return r, true
 	}
-	a, why := h.handoffApprover(r)
+	features := []string{featureSecretHandoff}
+	if !known {
+		// The hub cannot tell which special card the manager still owns after a restart. Carry either proof;
+		// the manager checks it against the actual card instead of dropping every env approver.
+		features = append(features, featureSecretRunEnv)
+	}
+	a, why := h.handoffApprover(r, features...)
 	if why == "" {
 		return r.WithContext(context.WithValue(r.Context(), handoffApproverKey{}, a)), true
 	}
@@ -182,14 +240,20 @@ func (h *Hub) refuseHandoff(w http.ResponseWriter, r *http.Request, ix proto.Int
 	p := principalOf(r.Context())
 	actor := "hub token"
 	switch {
-	case p.Role == roleExtension && p.Extension != "":
+	case p.Extension != "":
 		actor = "extension:" + p.Extension
-	case p.ID != "":
+	case p.Role == roleExtension:
+		actor = "extension"
+	case p.PairHash != "":
+		actor = "pairing_code"
+	case p.registeredDevice && p.ID != "":
 		actor = "device:" + p.ID
+	case p.ID != "":
+		actor = "non_device"
 	}
 	detail := map[string]any{"interaction_id": rowText(ix.ID, 128), "machine_id": rowText(ix.MachineID, 128),
 		"session_id": rowText(ix.SessionID, 128), "role": p.Role, "reason": why}
-	if p.Name != "" && p.Role != roleExtension {
+	if p.Name != "" && p.registeredDevice && p.Role != roleExtension && p.Extension == "" && p.PairHash == "" {
 		detail["device_name"] = rowText(p.Name, 128)
 	}
 	defer writeErrCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere,

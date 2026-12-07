@@ -2,7 +2,6 @@ package persona.core.designsystem
 
 import androidx.compose.ui.res.stringResource
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -57,7 +56,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
@@ -173,16 +171,37 @@ internal fun AlwaysDark(content: @Composable () -> Unit) {
 private sealed interface ViewerPicture {
     data object Loading : ViewerPicture
     data object Failed : ViewerPicture
-    class Ready(val bitmap: Bitmap, val bytes: ByteArray) : ViewerPicture
+    class Ready(val picture: DecodedViewerPicture, val bytes: ByteArray) : ViewerPicture
 }
 
-/** Bytes of the last few pictures, so swiping back does not load them again. Touched on the main thread only. */
-private class ViewerBytes(private val limit: Int = 8) {
-    private val entries = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>) = size > limit
+/** Bytes of recently viewed pictures, bounded by decoded-source bytes rather than picture count. Main thread only. */
+internal class ViewerBytes(private val limitBytes: Long = DEFAULT_VIEWER_BYTES_LIMIT) {
+    private val entries = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+    private var bytes = 0L
+
+    init {
+        require(limitBytes > 0)
     }
+
     operator fun get(key: String): ByteArray? = entries[key]
-    operator fun set(key: String, bytes: ByteArray) { entries[key] = bytes }
+
+    operator fun set(key: String, value: ByteArray) {
+        if (value.size > limitBytes) {
+            entries.remove(key)?.let { bytes -= it.size }
+            return
+        }
+        entries.put(key, value)?.let { bytes -= it.size }
+        bytes += value.size
+        while (bytes > limitBytes && entries.isNotEmpty()) {
+            val eldest = entries.entries.iterator().next()
+            bytes -= eldest.value.size
+            entries.remove(eldest.key)
+        }
+    }
+
+    internal companion object {
+        const val DEFAULT_VIEWER_BYTES_LIMIT = 32L * 1024 * 1024
+    }
 }
 
 private val PullToClose = 120.dp
@@ -393,15 +412,16 @@ private fun ViewerPage(
         return
     }
     val load by rememberUpdatedState(image.load)
+    val reduceMotion = PersonaTheme.reduceMotion
     var attempt by remember(image.key) { mutableIntStateOf(0) }
-    val state by produceState<ViewerPicture>(ViewerPicture.Loading, image.key, attempt, maxSide) {
+    val state by produceState<ViewerPicture>(ViewerPicture.Loading, image.key, attempt, maxSide, reduceMotion) {
         value = ViewerPicture.Loading
         value = try {
             val data = cache[image.key] ?: withContext(Dispatchers.IO) { load() }.also {
                 require(it.isNotEmpty()) { "No picture" }
                 cache[image.key] = it
             }
-            ViewerPicture.Ready(withContext(Dispatchers.Default) { decodePicture(data, maxSide) }, data)
+            ViewerPicture.Ready(withContext(Dispatchers.Default) { decodeViewerPicture(data, maxSide, reduceMotion) }, data)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -424,7 +444,7 @@ private fun ViewerPage(
             Text(stringResource(R.string.designsystem_viewer_load_failed), style = PersonaTheme.type.callout, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             JButton(stringResource(R.string.designsystem_retry), { attempt++ }, kind = JButtonKind.Secondary, size = JButtonSize.Medium, icon = PhIcons.ArrowClockwise)
         }
-        is ViewerPicture.Ready -> ZoomablePicture(picture.bitmap, image.description.ifEmpty { stringResource(R.string.designsystem_image) }, pull, onZoomed, onTap, onPull, onPullEnd)
+        is ViewerPicture.Ready -> ZoomablePicture(picture.picture, image.description.ifEmpty { stringResource(R.string.designsystem_image) }, pull, onZoomed, onTap, onPull, onPullEnd)
     }
 }
 
@@ -435,7 +455,7 @@ private fun ViewerPage(
  */
 @Composable
 private fun ZoomablePicture(
-    bitmap: Bitmap,
+    content: DecodedViewerPicture,
     description: String,
     pull: () -> Float,
     onZoomed: (Boolean) -> Unit,
@@ -443,15 +463,15 @@ private fun ZoomablePicture(
     onPull: (Float) -> Unit,
     onPullEnd: () -> Unit,
 ) {
-    val picture = remember(bitmap) { bitmap.asImageBitmap() }
-    val imageSize = remember(bitmap) { Size(bitmap.width.toFloat(), bitmap.height.toFloat()) }
+    val reduce = PersonaTheme.reduceMotion
+    val painter = rememberViewerPainter(content, reduce)
+    val imageSize = remember(content) { Size(content.width.toFloat(), content.height.toFloat()) }
     var box by remember { mutableStateOf(IntSize.Zero) }
-    var scale by remember(bitmap) { mutableFloatStateOf(1f) }
-    var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    var scale by remember(content) { mutableFloatStateOf(1f) }
+    var pan by remember(content) { mutableStateOf(Offset.Zero) }
     var zooming by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val motion = PersonaTheme.motion
-    val reduce = PersonaTheme.reduceMotion
     val slop = LocalViewConfiguration.current.touchSlop
     val zoomed by rememberUpdatedState(onZoomed)
     val tapped by rememberUpdatedState(onTap)
@@ -486,13 +506,13 @@ private fun ZoomablePicture(
     Box(
         Modifier.fillMaxSize()
             .onSizeChanged { box = it }
-            .pointerInput(bitmap) {
+            .pointerInput(content) {
                 detectTapGestures(
                     onDoubleTap = { finger -> zoomTo(if (scale > ZoomedAbove) 1f else DoubleTapScale, finger) },
                     onTap = { tapped() },
                 )
             }
-            .pointerInput(bitmap) {
+            .pointerInput(content) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     zooming?.cancel()
@@ -541,7 +561,7 @@ private fun ZoomablePicture(
             },
     ) {
         Image(
-            picture, description,
+            painter, description,
             Modifier.fillMaxSize().graphicsLayer {
                 scaleX = scale
                 scaleY = scale

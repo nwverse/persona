@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -13,16 +14,21 @@ import (
 // them all back). Meta.Plan counts the latest list. The list is rebuilt from the calls' successful results the way
 // the transcript view folds them (foldTaskSnapshots), so a call that failed changes nothing.
 
+const claudeDesktopPlan = "mcp__ccd_turn__update_plan"
+const claudeDesktopWrapUp = "mcp__ccd_turn__wrap_up"
+
 // planTools are the tools whose results change the plan.
-var planTools = map[string]bool{"TodoWrite": true, "TaskCreate": true, "TaskUpdate": true, "TaskList": true}
+var planTools = map[string]bool{claudeDesktopPlan: true, "TodoWrite": true, "TaskCreate": true, "TaskUpdate": true, "TaskList": true}
 
 // PlanMarkers are the bytes a line calling a plan tool contains, for readers that skip the other lines. A call's
 // result line does not name its tool: such readers also take the lines holding Meta.PlanPending's ids.
+// `update_plan"` matches Claude Desktop's mcp__ccd_turn__update_plan as well as Codex's update_plan and
+// functions.update_plan without expanding the node's Aho-Corasick marker table.
 var PlanMarkers = [][]byte{[]byte(`"name":"TodoWrite"`), []byte(`"name":"TaskCreate"`), []byte(`"name":"TaskUpdate"`),
-	[]byte(`"name":"TaskList"`)}
+	[]byte(`"name":"TaskList"`), []byte(`update_plan"`), []byte(`"plan_update"`)}
 
 // planCurrentLen (runes): the step in progress is one line on a task card and in the snapshot.
-const planCurrentLen = 120
+const planCurrentLen = proto.PlanCurrentMaxRunes
 
 // planItem is one item of the plan; activeForm is what the agent says while it works on it ("Running the tests").
 type planItem struct {
@@ -58,6 +64,16 @@ func (m *Meta) trackPlan(it proto.Item) {
 		if text := strings.TrimSpace(it.Text); use.ToolName == "TaskUpdate" && strings.HasPrefix(text, "Task #") && strings.HasSuffix(text, " not found") {
 			return // Claude Code answers an unknown id with text, not an error: nothing changed
 		}
+		if use.ToolName == claudeDesktopPlan && !it.IsError && strings.HasPrefix(strings.TrimSpace(it.Text), "Plan updated") {
+			if slices.Contains(m.desktopPlanDeltas, it.ToolUseID) {
+				return
+			}
+			if m.applyDesktopPlanDelta(use.ToolInput) {
+				m.desktopPlanDeltas = append(slices.Clone(m.desktopPlanDeltas), it.ToolUseID)
+				m.countPlan(at)
+				return
+			}
+		}
 		var activeForm string
 		if use.ToolName == "TaskCreate" || use.ToolName == "TaskUpdate" {
 			if s := taskObject(use.ToolInput).str("activeForm"); s != nil {
@@ -69,6 +85,64 @@ func (m *Meta) trackPlan(it proto.Item) {
 		}
 		m.countPlan(at)
 	}
+}
+
+// Claude Desktop numbers steps from one. A successful incremental receipt edits the
+// previous checklist; a turn ending does not itself complete any steps.
+func (m *Meta) applyDesktopPlanDelta(raw json.RawMessage) bool {
+	var delta struct {
+		Items   json.RawMessage
+		Advance json.RawMessage
+		Done    []int
+		Start   *int
+	}
+	if json.Unmarshal(raw, &delta) != nil || delta.Items != nil {
+		return false
+	}
+	advance := string(delta.Advance) == "true" || string(delta.Advance) == `"true"`
+	if !advance && len(delta.Done) == 0 && delta.Start == nil {
+		return false
+	}
+	// Other task tools can share the session; the indices apply only to the desktop list.
+	var indices []int
+	for i, step := range m.planItems {
+		if strings.HasPrefix(step.id, "todo:") {
+			indices = append(indices, i)
+		}
+	}
+	for _, n := range delta.Done {
+		if n < 1 || n > len(indices) {
+			return true
+		}
+	}
+	if delta.Start != nil && (*delta.Start < 1 || *delta.Start > len(indices)) {
+		return true
+	}
+	m.planItems = slices.Clone(m.planItems)
+	for _, n := range delta.Done {
+		m.planItems[indices[n-1]].status = "completed"
+	}
+	if delta.Start != nil {
+		m.planItems[indices[*delta.Start-1]].status = "in_progress"
+	}
+	if advance {
+		next := 0
+		for i, idx := range indices {
+			if m.planItems[idx].status == "in_progress" {
+				m.planItems[idx].status = "completed"
+				next = i + 1
+				break
+			}
+		}
+		for i := range indices {
+			idx := indices[(next+i)%len(indices)]
+			if m.planItems[idx].status == "pending" {
+				m.planItems[idx].status = "in_progress"
+				break
+			}
+		}
+	}
+	return true
 }
 
 // PlanPending is the ids of plan tool calls still waiting for their result (nil when none is), for readers that skip
@@ -83,6 +157,9 @@ func (m *Meta) pendingIDs() {
 	for id := range m.planUses {
 		m.planPending = append(m.planPending, []byte(id))
 	}
+	for _, call := range m.codexPlanCalls {
+		m.planPending = append(m.planPending, []byte(call.id))
+	}
 }
 
 // applyPlan applies one result to the list, as the clients rebuild a folded run's tasks: TodoWrite replaces the todo
@@ -91,6 +168,7 @@ func (m *Meta) applyPlan(snap proto.FoldTaskSnapshot, activeForm string) {
 	m.planItems = slices.Clone(m.planItems) // a copy of the Meta may hold the old list
 	switch snap.Replace {
 	case "todo":
+		m.desktopPlanDeltas = nil
 		m.planItems = dropItems(m.planItems, func(p planItem) bool { return strings.HasPrefix(p.id, "todo:") })
 	case "task":
 		keep := map[string]bool{}
@@ -162,6 +240,7 @@ func (m *Meta) countPlan(at time.Time) {
 		return
 	}
 	next := proto.PlanInfo{Total: len(m.planItems)}
+	steps := make([]proto.PlanStep, 0, len(m.planItems))
 	for _, p := range m.planItems {
 		switch p.status {
 		case "completed":
@@ -171,12 +250,40 @@ func (m *Meta) countPlan(at time.Time) {
 				next.Current = planLine(p)
 			}
 		}
+		if text := planStepText(p); text != "" {
+			steps = append(steps, proto.PlanStep{Text: text, Status: planStepStatus(p.status)})
+		}
 	}
-	if was := m.Plan; was != nil && was.Done == next.Done && was.Total == next.Total && was.Current == next.Current {
+	next.Items = proto.SanitizePlanSteps(steps)
+	if was := m.Plan; was != nil && was.Done == next.Done && was.Total == next.Total && was.Current == next.Current && slices.Equal(was.Items, next.Items) {
 		return
 	}
 	next.At = at
 	m.Plan = &next
+}
+
+func planStepStatus(status string) proto.PlanStepStatus {
+	switch status {
+	case "completed", "done":
+		return proto.PlanStepDone
+	case "in_progress":
+		return proto.PlanStepInProgress
+	case "skipped":
+		return proto.PlanStepSkipped
+	case "failed":
+		return proto.PlanStepFailed
+	default:
+		return proto.PlanStepPending
+	}
+}
+
+// planStepText is one checklist item on one line: its subject, else its activeForm.
+func planStepText(p planItem) string {
+	s := strings.TrimSpace(p.subject)
+	if s == "" {
+		s = strings.TrimSpace(p.activeForm)
+	}
+	return proto.ClipPlanLine(s)
 }
 
 // planLine is an item in progress on one line: its activeForm, else its subject.
@@ -185,11 +292,5 @@ func planLine(p planItem) string {
 	if s == "" {
 		s = strings.TrimSpace(p.subject)
 	}
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if r := []rune(s); len(r) > planCurrentLen {
-		return string(r[:planCurrentLen-1]) + "…"
-	}
-	return s
+	return proto.ClipPlanLine(s)
 }

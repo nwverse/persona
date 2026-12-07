@@ -77,28 +77,12 @@ The `scripts/` directory contains portable helpers for maintainers who want visi
 They never contain a real username, host, token, proxy, repository checkout or runtime path. Copy the `*.example.json`
 files into a private runtime directory and replace every placeholder; restrict those copies with `chmod 600`.
 
-- `herdr_review.py CONFIG -- <watcher CLI args>` creates one isolated tab in the configured existing Herdr session
-  and launches an interactive reviewer through `systemd-run --user --scope --collect`. The watcher's print-only
-  request is validated then translated to a visible `cc_k3` session: no `-p`, shell prompt redirection, or JSON output
-  file appears in the tab. The private `socket_path` names the existing session's Herdr socket. Herdr submits the
-  multiline review prompt through its JSON-line socket API, keeping large prompts out of the operating-system argument
-  limit; requests are bounded at 2 MiB and responses at 4 MB. The launcher publishes its fresh session ID through the
-  private per-slot session file. The helper reads that session's final marked assistant message from its Claude Code
-  transcript, rather than relying on terminal soft wraps or alternate-screen scrollback. Only a complete `end_turn`
-  message containing exactly the two invocation markers and the JSON object is accepted; intermediate tool calls,
-  prompt echoes, other sessions, additional prose and duplicate marked results are rejected. The response must still
-  match the watcher's JSON schema and changed-line validation; transcript text is transport, never approval by itself.
-  Each review gets a fresh session ID and is never resumed into another PR. The visible launch ends in
-  `zsh -lic cc_k3`; the trusted launcher and `launcher_environment` keep
-  safe-mode, Read-only tools, the maintainer's interactive permission policy, per-session identity and any
-  cgroup-v1 affinity/rlimit fallback out of the displayed command. Each `pr-review-rNN-PID-TOKEN.scope` has a unique
-  per-invocation name, with its exact scope passed to the trusted launcher for ownership validation; cleanup cannot
-  stop an older scope from a killed helper. The helper clears the per-slot session file before launching and rejects
-  a loaded scope that has already exited, rather than waiting for another startup timeout. Each scope uses the explicit
-  `scope_properties`: memory values use `5G`/`6G`-style units, CPU weight and task count are integers, and `CPUQuota`
-  is a percentage string. A scope property shown by `systemctl` is not proof that a cgroup v1 controller enforces it.
-  The helper never starts or stops Herdr and closes only its own tab and scope. Reviewer tool boundaries and model
-  overrides remain enforced.
+- `herdr_review.py CONFIG -- <watcher CLI args>` runs one read-only reviewer in its own tab of the configured existing
+  Herdr session, inside a uniquely named `systemd-run --user` scope, and returns only the reviewer's final marked result.
+  It never starts or stops Herdr and closes only its own tab and scope. Its transport bounds, result acceptance, startup
+  grace, blocked-state allowance and scope ownership are defined in the script's docstrings and pinned by
+  `scripts/test_helpers.py` (command below); transcript text is transport, never approval by itself.
+  Config keys are those in `herdr-review.example.json`; the script rejects out-of-range values and wrong units.
 - `pr_watch_resources.py CONFIG COMMAND ...` allocates locked CPU groups, preserves the lock across `exec`, and applies
   optional address-space and CPU-time limits. `RLIMIT_AS` is not a cgroup RSS limit. The watcher uses it only when the
   trusted `PR_WATCH_PROCESS_WRAPPER` environment is explicitly configured.
@@ -150,12 +134,30 @@ unit and environment files. Starting, restarting or changing the live service is
 confirm its configuration and current status first. Do not enable stale-PR closure as an incidental part of this skill.
 Inspect logs with `journalctl --user-unit persona-pr-watch.service`.
 
+## Human reviews (opt-in per repository)
+
+A repository configuration may set `"respect_human_reviews": true` (default `false`). When enabled, a **real human
+user's** review on the current exact head (`user.type == "User"`, `commit_id == head`, excluding the watcher's own
+login) replaces the watcher's independent AI semantic review for that head: no reviewer call and no watcher
+review/comment publication. A human approval records human-sourced semantic evidence but still runs every other gate
+(verification and privacy scan, linked issue, mergeability, exact-head/base re-read, the change-request merge block);
+it never merges by itself. A human `CHANGES_REQUESTED` or comment-only head parks without AI review and without
+merging until a new head or a new human state resolves it. Bot/GitHub App reviews never count, and reviews on older
+heads never carry over. Human-sourced evidence is reclassified before a same-head resume or merge retry: a later
+comment or change request parks, while a dismissal restores the normal AI review. A restart before verification is
+recorded still runs verification; valid exact-head verification evidence is reused. See
+`docs/operations/pr-review-automation.md`, "Respect human reviews on the exact head".
+Do not enable the switch in a live configuration without the documented offline `--migrate-config` step; that
+migration preserves existing evidence because the switch is outside the repository-policy fingerprint.
+
 ## Repair and merge rules
 
 1. Preserve successive-head repair rounds, evidence and publication history; do not reset them to obtain more attempts.
    Let the watcher discover and re-review every new head instead of treating an old approval as reusable.
 2. Let the watcher perform every gate. Do not bypass it with `gh pr merge`, force-push, weaken tests, raise a baseline,
-   disable privacy scanning or treat another Agent's approval as the watcher's evidence.
+   disable privacy scanning or treat another Agent's approval as the watcher's evidence. A real human review is an
+   exception only inside an explicitly enabled `respect_human_reviews` repository, per the section above, and only for
+   the semantic-evidence step; it never bypasses verification or a merge gate.
 3. Keep fixes within the PR's purpose and the demonstrated defect. Small supporting refactors are allowed when they
    make the fix correct and testable; do not expand into unrelated rewrites, deployments, releases or direct main
    pushes.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The inbox (docs/assistant/inbox.md) is the manager's: the items and their state (admission, triage, events, mutes, done,
@@ -24,13 +25,16 @@ var InboxRoutes = []string{
 	"GET /api/v1/inbox",
 	"GET /api/v1/inbox/done",
 	"GET /api/v1/inbox/done/days",
+	"GET /api/v1/inbox/scopes",
 	"GET /api/v1/inbox/{id}",
+	"GET /api/v1/inbox/{id}/senders",
 	"POST /api/v1/inbox/{id}/done",
 	"POST /api/v1/inbox/{id}/draft",
 	"POST /api/v1/inbox/{id}/reply",
 	"POST /api/v1/inbox/{id}/retry",
 	"POST /api/v1/inbox/{id}/suggestion",
 	"POST /api/v1/inbox/{id}/handoff",
+	RouteQueueInboxHandoff,
 	"POST /api/v1/inbox/{id}/task-link/recheck",
 	"POST /api/v1/inbox/{id}/doc/status",
 	"PUT /api/v1/inbox/{id}/parent",
@@ -43,6 +47,7 @@ var InboxRoutes = []string{
 	"POST /api/v1/inbox/bulk",
 	"POST /api/v1/inbox/merge",
 	"POST /api/v1/inbox/merge/undo",
+	"GET /api/v1/inbox/groups",
 	"POST /api/v1/inbox/todo",
 	"POST /api/v1/inbox/todo/undo",
 	"GET /api/v1/inbox/mutes",
@@ -64,6 +69,8 @@ const (
 	// round older than one it applied is dropped; while it could not read what it keeps it refuses the round
 	// (CodeInboxUnavailable) and the extension manager hands it again.
 	MethodInboxCollected = "inbox.collected"
+	// MethodInboxTwinChanged: a saved AI twin switch invalidates the configuration cache and wakes the assistant.
+	MethodInboxTwinChanged = "inbox.twin_changed"
 	// MethodInboxItem: {id} → {item, ok}: one item as it is stored (JSON), for an extension's inbox_item slot.
 	MethodInboxItem = "inbox.item"
 	// MethodInboxForget: {source} → {deleted}: the user deleted a source's data; its items go too.
@@ -94,13 +101,31 @@ const (
 
 // The manager asks the extension manager about the inbox's sources (AppInbox).
 const (
-	// InboxCollect: {round} → {}: collect now (a pull to refresh): the extension manager reads the sources and hands
-	// them over (MethodInboxCollected) before it answers.
+	// InboxCollect: InboxCollectRequest → {}: collect now (a pull to refresh), or replay only explicit Lark messages.
+	// The extension manager hands the result over (MethodInboxCollected) before it answers.
 	InboxCollect = "inbox.collect"
 	// InboxKick: {} → {}: a round soon (the triage got through a round with more to sort).
 	InboxKick = "inbox.kick"
 	// InboxConfigMethod: {} → InboxConfig.
 	InboxConfigMethod = "inbox.config"
+	// InboxMessagePolicy: {} → {sender_identity: true}. Preflight before using a
+	// sender override, so an older extension manager cannot silently ignore it.
+	InboxMessagePolicy = "inbox.message_policy"
+	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
+	// of a chat's display name for outbound approval cards.
+	InboxChatTitle = "inbox.chat_title"
+	// InboxMessageChat: InboxMessageChatParams → InboxMessageChatResult: strict read-only lookup
+	// of the owning chat for a replied-to message before allowing a standing-grant bot group reply.
+	InboxMessageChat = "inbox.message_chat"
+	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
+	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
+	InboxThreadPage = "inbox.thread_page"
+	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
+	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
+	InboxOutboundPrepare = "inbox.outbound_prepare"
+	// InboxOutboundSend: InboxOutboundSendParams → InboxOutboundSendResult:
+	// dispatch an approved outbound send to a single explicitly chosen connector and option.
+	InboxOutboundSend = "inbox.outbound_send"
 	// InboxMailBody: InboxMailRef → InboxMailMessage: a mail read in full (peeked: it stays unread).
 	InboxMailBody = "inbox.mail_body"
 	// InboxMailFlags: InboxMailFlagsAsk → InboxMailFlags: which of a mailbox's mails are still there, read or not (a mail
@@ -124,6 +149,28 @@ const (
 	InboxGroupAppend = "inbox.group_append"
 )
 
+// InboxCollectRequest keeps an explicit Lark recovery separate from a full
+// refresh: a malformed or failed replay must never fall back to reading history.
+type InboxCollectRequest struct {
+	Round      string           `json:"round,omitempty"`
+	LarkReplay *InboxLarkReplay `json:"lark_replay,omitempty"`
+}
+
+// InboxReplayChatID identifies the source chat selected for recovery.
+type InboxReplayChatID string
+
+// InboxReplayMessageIDs holds the exact source messages selected for recovery.
+type InboxReplayMessageIDs []string
+
+// InboxLarkReplay selects source records, not client-supplied message bodies.
+// Search is bounded to one chat, one hour and ten exact message IDs.
+type InboxLarkReplay struct {
+	ChatID     InboxReplayChatID     `json:"chat_id"`
+	Start      string                `json:"start"`
+	End        string                `json:"end"`
+	MessageIDs InboxReplayMessageIDs `json:"message_ids"`
+}
+
 // TranslateLanguages are the languages translated into (BCP 47, as the apps' language detection names them; a
 // device's translation targets are among them), with their names for the model.
 var TranslateLanguages = map[string]string{
@@ -135,7 +182,124 @@ var TranslateLanguages = map[string]string{
 // lost, the bus dropping or the manager restarting): nothing was sent again. The extension manager keeps the send ids
 // (sent_messages) for good.
 type InboxSent struct {
-	Already bool `json:"already,omitempty"`
+	Already    bool   `json:"already,omitempty"`
+	MessageRef string `json:"message_ref,omitempty"`
+}
+
+// InboxChatTitleParams requests a connector's read-only display name for Target.
+type InboxChatTitleParams struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// InboxChatTitleResult carries the resolved display name, or empty when unknown.
+type InboxChatTitleResult struct {
+	Title string `json:"title,omitempty"`
+}
+
+// InboxMessageChatParams requests a connector's strict read-only lookup of the
+// chat that owns ReplyTo under Identity.
+type InboxMessageChatParams struct {
+	Source   string                         `json:"source"`
+	Identity connectorwire.OutboundIdentity `json:"identity"`
+	ReplyTo  string                         `json:"reply_to"`
+}
+
+// InboxMessageChatResult reports the owning chat of ReplyTo when positively
+// verified (Found == true and Target != "").
+type InboxMessageChatResult struct {
+	Target string `json:"target,omitempty"`
+	Found  bool   `json:"found,omitempty"`
+}
+
+// InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
+// key them. Limit is at most connectorwire.ThreadMost; 0 asks for that many.
+type InboxThreadPageParams struct {
+	Source string `json:"source"`
+	Thread string `json:"thread"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// InboxOutboundPrepareParams asks the extension manager to prepare outbound
+// sender options across enabled CapOutboundSend connectors before showing an
+// outbound approval card or sender picker.
+type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
+	Channel         string                          `json:"channel"`
+	Target          string                          `json:"target"`
+	Text            string                          `json:"text"`
+	Mentions        []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	DefaultIdentity connectorwire.OutboundIdentity  `json:"default_identity,omitempty"`
+	ReplyTo         string                          `json:"reply_to,omitempty"`
+	ReplyInThread   bool                            `json:"reply_in_thread,omitempty"`
+	SourceAccount   string                          `json:"source_account,omitempty"`
+}
+
+// InboxOutboundOption is one connector-qualified, sanitized sender option
+// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// binding the option to the exact target that prepared it (either the original
+// target or a phase-2 canonical_target) and must never be trusted from clients.
+type InboxOutboundOption struct {
+	Key               proto.SenderKey                 `json:"key"`
+	Connector         string                          `json:"connector"`
+	OptionKey         string                          `json:"option_key"`
+	Label             string                          `json:"label"`
+	Detail            string                          `json:"detail,omitempty"`
+	Identity          connectorwire.OutboundIdentity  `json:"identity"`
+	ChatScope         connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
+	DispatchTarget    string                          `json:"dispatch_target,omitempty"`
+	ResolvedTarget    string                          `json:"resolved_target,omitempty"`
+	ResolvedName      string                          `json:"resolved_name,omitempty"`
+	Disabled          bool                            `json:"disabled,omitempty"`
+	UnavailableReason string                          `json:"unavailable_reason,omitempty"`
+	Hint              string                          `json:"hint,omitempty"`
+}
+
+// InboxOutboundPrepareResult is the deterministically ordered list of sender
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
+type InboxOutboundPrepareResult struct {
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
+}
+
+// InboxSendersResponse is the strongly-typed response for
+// GET /api/v1/inbox/{id}/senders: the sanitized outbound sender choices for an
+// IM inbox item (empty for non-IM or non-replyable items) and the server-chosen
+// default sender key, if any.
+type InboxSendersResponse struct {
+	Options       []proto.SenderOption `json:"options"`
+	DefaultSender proto.SenderKey      `json:"default_sender,omitempty"`
+}
+
+// InboxOutboundSendParams dispatches an owner-approved outbound message to a
+// single connector and sender option.
+type InboxOutboundSendParams struct {
+	Connector      string                          `json:"connector"`
+	OptionKey      string                          `json:"option_key"`
+	RequestKey     string                          `json:"request_key"`
+	Channel        string                          `json:"channel"`
+	Target         string                          `json:"target"`
+	ResolvedTarget string                          `json:"resolved_target,omitempty"`
+	Text           string                          `json:"text"`
+	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	ReplyTo        string                          `json:"reply_to,omitempty"`
+	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
+}
+
+// InboxOutboundSendResult carries the single-channel delivery outcome and
+// recall settlement metadata returned by the chosen connector.
+type InboxOutboundSendResult struct {
+	Outcome      connectorwire.OutboundOutcome `json:"outcome"`
+	MessageRef   string                        `json:"message_ref,omitempty"`
+	RecallAction string                        `json:"recall_action,omitempty"`
+	Target       map[string]string             `json:"target,omitempty"`
+	Reason       string                        `json:"reason,omitempty"`
 }
 
 // Error codes of the inbox on the bus.
@@ -143,6 +307,10 @@ const (
 	// CodeInboxUnavailable: the inbox could not read what it keeps (the database did not answer): it takes nothing
 	// and writes nothing until it can (its routes answer 503 with this code).
 	CodeInboxUnavailable = "inbox_unavailable"
+	// CodeInboxScopeUnavailable: the extension that offers an Inbox scope could not be asked what it covers (off,
+	// restarting, too slow): GET /api/v1/inbox?scope answers 503 with this code and no list, and the apps keep what
+	// they show.
+	CodeInboxScopeUnavailable = "scope_unavailable"
 	// CodeAssistantInDoubt: the hub's link to the manager dropped while a request was with it: it may have been done
 	// (a reply may have gone out). The apps get it with delivered "unknown"; sending the same reply again is safe.
 	CodeAssistantInDoubt = "assistant_in_doubt"
@@ -166,13 +334,25 @@ const (
 	CodeInboxSourceSignedOut = "inbox_source_signed_out"
 	// CodeInboxSendDenied: the source refused the send: a missing permission, or the chat or message is gone or closed
 	// to the sender.
-	CodeInboxSendDenied = "inbox_send_denied"
+	CodeInboxSendDenied   = "inbox_send_denied"
+	CodeInboxBotNotInChat = "inbox_bot_not_in_chat"
 	// CodeInboxSendRateLimited: the source is rate limited; data.retry_after is how many seconds, when it said.
 	CodeInboxSendRateLimited = "inbox_send_rate_limited"
 	// CodeInboxSendFailed: the source answered with another error.
 	CodeInboxSendFailed = "inbox_send_failed"
 	// CodeInboxSendUnrecorded: the once-only send record (sent_messages) could not be written, so nothing was tried.
 	CodeInboxSendUnrecorded = "inbox_send_unrecorded"
+	// CodeInboxReplyPolicyBlocked: inbox.reply_policy vetoed sending this reply suggestion; nothing was sent.
+	CodeInboxReplyPolicyBlocked = "inbox_reply_policy_blocked"
+)
+
+// Reply policy routes (inbox.reply_policy, docs/assistant/inbox.md "Reply policy").
+// The classifier outputs only a category; the server maps that category to one of these routes.
+const (
+	ReplyRouteOwnerDraft = "owner_draft"
+	ReplyRouteBot        = "bot"
+	ReplyRouteOwnerOnly  = "owner_only"
+	ReplyRouteNoReply    = "no_reply"
 )
 
 // Rounds of InboxRound.Round.
@@ -187,6 +367,9 @@ const (
 // comes with the next round that goes, merged in (a thread, an event, a mail as last read; what left a source's window
 // meanwhile stays, within bounds).
 type InboxRound struct {
+	// Replay is an exact-message recovery, not a full source inventory or a
+	// request to sweep unrelated Inbox state and background work.
+	Replay bool `json:"replay,omitempty"`
 	// Epoch names the extension manager's run and Seq orders its rounds in it: one older than a round applied is not
 	// applied.
 	Epoch   string        `json:"epoch,omitempty"`
@@ -195,6 +378,8 @@ type InboxRound struct {
 	Sources []InboxSource `json:"sources"`
 	// Mail is the mail accounts read (nil: mail was not read this round, or the accounts could not be listed).
 	Mail *InboxMailRead `json:"mail,omitempty"`
+	// MailReadError is a failed account inventory, independent of any held pages.
+	MailReadError connectorwire.SyncReadCode `json:"mail_read_error,omitempty"`
 	// Names are the connectors the extension manager has now, by id (a source that is gone keeps no held-back count;
 	// mutes are listed with these names).
 	Names map[string]string `json:"names,omitempty"`
@@ -259,7 +444,17 @@ type InboxMailFailed struct {
 	ID        string `json:"id"`
 	Email     string `json:"email"`
 	ReadError string `json:"read_error"`
+	// Notice is the durable grace-round result. Absent when sent by an older manager.
+	Notice MailReadNotice `json:"notice,omitempty"`
 }
+
+// MailReadNotice is whether a failed account has passed the Inbox read-error grace rounds.
+type MailReadNotice string
+
+const (
+	MailReadPending MailReadNotice = "pending"
+	MailReadVisible MailReadNotice = "visible"
+)
 
 // InboxMailAccount is one mail account and its latest messages.
 type InboxMailAccount struct {
@@ -363,9 +558,11 @@ type InboxConfig struct {
 	// Rules are the user's own triage rules (setting inbox.rules, else manager.json's inbox.rules); AgentRules guide the
 	// judge linking a Needs you item to one of the user's tasks (inbox.agent_rules); what the AI twin takes on is set
 	// by inbox policies (docs/assistant/inbox.md "Policies").
-	Rules      string           `json:"rules,omitempty"`
-	AgentRules string           `json:"agent_rules,omitempty"`
-	Agent      InboxAgentConfig `json:"agent"`
+	Rules       string                  `json:"rules,omitempty"`
+	AgentRules  string                  `json:"agent_rules,omitempty"`
+	Agent       InboxAgentConfig        `json:"agent"`
+	Visibility  *InboxVisibilityConfig  `json:"visibility,omitempty"`
+	ReplyPolicy *InboxReplyPolicyConfig `json:"reply_policy,omitempty"`
 	// LarkAccount is the default Feishu account, the gateway account Feishu items came to unless they say another: the
 	// Feishu extension's default (GET accounts of its messaging source), else hub.json's lark.account (#5098).
 	LarkAccount int `json:"lark_account,omitempty"`
@@ -374,6 +571,37 @@ type InboxConfig struct {
 	// Extensions are the connectors a plugin provides (installed, or hub.json's), whether or not a round read them:
 	// their items have no fallback tier (a model sorts them, or they wait), from the manager's start on.
 	Extensions []string `json:"extensions,omitempty"`
+	// AgentPrefixes are the active trigger prefixes that start an agent when posted as the user in a connected chat
+	// (the Lark extension's agent_prefix, agent_prefix_aliases and agent_prefix_routes when its Agent trigger is on).
+	// Empty falls back to DefaultAgentPrefix ("/agent"); AgentPrefixesUnreadable means extension settings could not
+	// be read and restricted inbox callers must fail closed.
+	AgentPrefixes           []string `json:"agent_prefixes,omitempty"`
+	AgentPrefixesUnreadable bool     `json:"agent_prefixes_unreadable,omitempty"`
+}
+
+// InboxVisibilityConfig quarantines matching stored items from AI handling. Explicit chat ids work for groups and
+// direct chats; DirectChats also excludes every direct chat. Empty controls preserve the legacy behavior.
+type InboxVisibilityConfig struct {
+	Sources     []string `json:"sources,omitempty"`
+	Chats       []string `json:"chats,omitempty"`
+	DirectChats bool     `json:"direct_chats,omitempty"`
+}
+
+// AppliesTo scopes the boundary to its configured sources. The empty source list keeps the two Lark connectors'
+// legacy shorthand; naming sources never implicitly selects any other connector.
+func (c *InboxVisibilityConfig) AppliesTo(source string) bool {
+	if c == nil {
+		return false
+	}
+	if len(c.Sources) == 0 {
+		return source == "lark" || source == "larkcli"
+	}
+	for _, candidate := range c.Sources {
+		if candidate == source {
+			return true
+		}
+	}
+	return false
 }
 
 // InboxAgentConfig is manager.json's inbox.agent: the AI twin (docs/assistant/inbox.md).
@@ -389,10 +617,38 @@ type InboxAgentConfig struct {
 	// MaxAgeHours: items whose newest message is older are not handed over (default 24), so turning this on does
 	// not start an agent for every old item.
 	MaxAgeHours int `json:"max_age_hours,omitempty"`
+	// ReadProfile "source_only" limits model handling to the current item and explicitly allowlisted read-only
+	// connector tools. The empty profile preserves the legacy read-only investigation tools and knowledge-base context.
+	ReadProfile    string   `json:"read_profile,omitempty"`
+	ConnectorTools []string `json:"connector_tools,omitempty"`
 	// Rules is manager.json's inbox.agent.rules: the file default for the settings key `inbox.agent_rules`
 	// (extmgr/self_settings.go inboxAgentRules). The database value wins once set; without either, what the twin takes on
 	// is set by inbox policies. Kept so older hub.json files still parse.
 	Rules string `json:"rules,omitempty"`
+}
+
+// InboxReplyPolicyConfig is manager.json's opt-in inbox.reply_policy configuration.
+// Default is disabled (Enabled: false), preserving existing queue, suggestion, and confirmation behavior.
+type InboxReplyPolicyConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+	// Revision identifies the policy revision. Combined with a canonical digest of the normalized policy so any
+	// policy change invalidates older snapshots.
+	Revision string `json:"revision,omitempty"`
+	// Categories maps classifier-produced category names to server routes (owner_draft, bot, owner_only, no_reply).
+	// When omitted while Enabled is true, the built-in default category table is used.
+	Categories map[string]string `json:"categories,omitempty"`
+	// Rules is optional extra classification guidance; it never grants or overrides server routes.
+	Rules string `json:"rules,omitempty"`
+	// TimeoutSeconds bounds each classification call (default 30 seconds).
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// Sources limits either policy schema to these sources; an empty list applies it to every source.
+	Sources []string `json:"sources,omitempty"`
+	// RequireIndependentReview requires a second classifier to confirm an owner-draft category.
+	RequireIndependentReview bool `json:"require_independent_review,omitempty"`
+	// UnknownMode and Routes retain the original Task 2 schema. Their presence selects legacy routing; Categories,
+	// Rules and TimeoutSeconds belong to the compiled schema and are never interpreted through legacy forced routes.
+	UnknownMode string            `json:"unknown_mode,omitempty"`
+	Routes      map[string]string `json:"routes,omitempty"`
 }
 
 // InboxRepoMutes is MethodInboxRepoMutes's params.
@@ -468,11 +724,4 @@ type InboxReport struct {
 type InboxItemResult struct {
 	Item json.RawMessage `json:"item,omitempty"`
 	OK   bool            `json:"ok"`
-}
-
-// AsksAgent: text posted as the user would come back as their request to start an agent (a plugin's /agent:
-// "/agent", then nothing, a space or a colon; any case).
-func AsksAgent(text string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(text)), "/agent")
-	return ok && (rest == "" || strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, "\n"))
 }

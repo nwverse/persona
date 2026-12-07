@@ -57,9 +57,9 @@ struct MainConversationActionsTests {
     }
 
     @Test func dividerTitle() {
-        #expect(Compaction(trigger: "manual", preTokens: 181_234).dividerTitle == "以上内容已压缩 · 手动 · 压缩前 18.1 万 token")
-        #expect(Compaction(trigger: "auto", preTokens: 150_000).dividerTitle == "以上内容已压缩 · 自动 · 压缩前 15 万 token")
-        #expect(Compaction(trigger: nil, preTokens: 8_500).dividerTitle == "以上内容已压缩 · 压缩前 8,500 token")
+        #expect(Compaction(trigger: "manual", preTokens: 181_234).dividerTitle == "以上内容已压缩 · 手动 · 压缩前 181K token")
+        #expect(Compaction(trigger: "auto", preTokens: 150_000).dividerTitle == "以上内容已压缩 · 自动 · 压缩前 150K token")
+        #expect(Compaction(trigger: nil, preTokens: 8_500).dividerTitle == "以上内容已压缩 · 压缩前 8.5K token")
         #expect(Compaction().dividerTitle == "以上内容已压缩")
     }
 
@@ -105,6 +105,19 @@ struct MainClearTests {
         #expect(!MainClearCommand.isCommand("/clear", attachments: 1))
         #expect(!MainClearCommand.isCommand("clear", attachments: 0))
         #expect(!MainClearCommand.isCommand("", attachments: 0))
+    }
+
+    @Test func aRunningWaitingOrAttachedMainChatNeedsConfirmation() {
+        #expect(!MainClearGuard.needsConfirmation(running: false, pendingCards: 0, attachments: 0))
+        #expect(MainClearGuard.needsConfirmation(running: true, pendingCards: 0, attachments: 0))
+        #expect(MainClearGuard.needsConfirmation(running: false, pendingCards: 1, attachments: 0))
+        #expect(MainClearGuard.needsConfirmation(running: false, pendingCards: 0, attachments: 1))
+    }
+
+    @Test func routedAttachmentsAskInsteadOfFallingBackToPersona() {
+        #expect(!RouteAttachmentGuard.needsChoice(hasRoute: false, attachments: 1))
+        #expect(!RouteAttachmentGuard.needsChoice(hasRoute: true, attachments: 0))
+        #expect(RouteAttachmentGuard.needsChoice(hasRoute: true, attachments: 1))
     }
 
     @Test func theEmptyPageStaysUntilAnotherMainStarts() {

@@ -9,10 +9,12 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.contracts.api.*
+import persona.platform.notify.ExtensionNotificationChannels
 import kotlinx.coroutines.launch
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -68,17 +70,34 @@ internal fun DevicesPage(
             }
             if (state.devices == null && state.busy) item { JLoading(text = stringResource(R.string.settings_devices_loading)) }
             if (state.devices?.devices?.isEmpty() == true) item { JEmptyState(stringResource(R.string.settings_devices_empty), stringResource(R.string.settings_devices_empty_detail)) }
-            items(state.devices?.devices.orEmpty(), key = { it.id }) { device ->
-                val current = device.id == state.devices?.currentId
-                JGroupItem(GroupPosition.Single, Modifier.padding(bottom = Tokens.Space.m)) {
-                    JRow(device.name.ifBlank { stringResource(R.string.settings_devices_unnamed) }, leadingIcon = PhIcons.DeviceMobile,
-                        value = if (current) stringResource(R.string.settings_devices_this) else null,
-                        subtitle = stringResource(R.string.settings_devices_platform_role, device.platformLabel(current),
-                            stringResource(when (device.role) { "full" -> R.string.settings_devices_role_full; "answer" -> R.string.settings_devices_role_answer; else -> R.string.settings_devices_role_unknown })))
-                    SettingsCaption(if (device.lastSeen.isNullOrBlank() && !device.createdAt.isNullOrBlank()) stringResource(R.string.settings_devices_added, lastUsed(device.createdAt))
-                        else stringResource(R.string.settings_devices_last_used, lastUsed(device.lastSeen)), Modifier.padding(horizontal = Tokens.Space.m))
-                    JButton(stringResource(if (current) R.string.settings_devices_revoke_this else R.string.settings_devices_revoke), { pending = device }, Modifier.padding(Tokens.Space.m),
-                        kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = !state.busy && !state.needsCleanup)
+            val onlineIds = state.devices?.onlineIds.orEmpty()
+            val groups = state.devices?.let(::groupPairedDevices).orEmpty()
+            groups.forEach { group ->
+                item("group-${group.kind.name}") {
+                    JSectionHeader(stringResource(group.kind.titleRes()), count = group.devices.size)
+                }
+                items(group.devices, key = { it.id }) { device ->
+                    val current = device.id == state.devices?.currentId
+                    val online = !current && device.id in onlineIds
+                    JGroupItem(GroupPosition.Single, Modifier.padding(bottom = Tokens.Space.m)) {
+                        JRow(device.name.ifBlank { stringResource(R.string.settings_devices_unnamed) }, leadingIcon = device.deviceIcon(),
+                            value = when {
+                                current -> stringResource(R.string.settings_devices_this)
+                                online -> stringResource(R.string.settings_devices_online)
+                                else -> null
+                            },
+                            subtitle = stringResource(R.string.settings_devices_platform_role, device.platformLabel(current),
+                                stringResource(when (device.role) {
+                                    "full" -> R.string.settings_devices_role_full
+                                    "answer" -> R.string.settings_devices_role_answer
+                                    "scoped" -> R.string.settings_devices_role_scoped
+                                    else -> R.string.settings_devices_role_unknown
+                                })))
+                        SettingsCaption(if (device.lastSeen.isNullOrBlank() && !device.createdAt.isNullOrBlank()) stringResource(R.string.settings_devices_added, lastUsed(device.createdAt))
+                            else stringResource(R.string.settings_devices_last_used, lastUsed(device.lastSeen)), Modifier.padding(horizontal = Tokens.Space.m))
+                        JButton(stringResource(if (current) R.string.settings_devices_revoke_this else R.string.settings_devices_revoke), { pending = device }, Modifier.padding(Tokens.Space.m),
+                            kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = !state.busy && !state.needsCleanup)
+                    }
                 }
             }
             item { Action(stringResource(if (state.busy) R.string.settings_devices_working else R.string.settings_devices_refresh), enabled = !state.busy && !state.needsCleanup) { scope.launch { controller.loadDevices() } } }
@@ -87,7 +106,7 @@ internal fun DevicesPage(
             if (revoked.isNotEmpty()) item("revoked-title") { JSectionHeader(stringResource(R.string.settings_devices_revoked), count = revoked.size) }
             itemsIndexed(revoked, key = { _, device -> "revoked-${device.id}" }) { index, device ->
                 JGroupItem(GroupPosition.of(index, revoked.size)) {
-                    JRow(device.name.ifBlank { stringResource(R.string.settings_devices_unnamed) }, leadingIcon = PhIcons.DeviceMobile, enabled = false,
+                    JRow(device.name.ifBlank { stringResource(R.string.settings_devices_unnamed) }, leadingIcon = device.deviceIcon(), enabled = false,
                         subtitle = stringResource(R.string.settings_devices_revoked_at, lastUsed(device.revokedAt)))
                 }
             }
@@ -113,15 +132,50 @@ internal fun NotificationPreferences(
     available: Boolean,
     desktops: List<persona.core.contracts.HubDesktop> = emptyList(),
     onDesktops: (() -> Unit)? = null,
+    pushGrading: PushGradingApi? = null,
+    assistantManagement: AssistantManagement? = null,
+    assistant: CurrentAssistant = currentAssistant(),
+    assistantRepository: AssistantRepository? = null,
+    onNavigate: ((androidx.navigation3.runtime.NavKey) -> Unit)? = null,
+    /** The paired hub's extension API (#13402): the Extension alerts category list and its contribution toggles. */
+    extensions: ExtensionManagement? = null,
 ): LazyListScope.() -> Unit {
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val hubFeatures = LocalHubFeatures.current
+    // Extension alerts (#13402): one owner-wide mute switch per declared category, gated by the hub feature and a
+    // non-empty list. This page loads one selected/paired hub's list, so the hook only upserts that hub's channels
+    // (create/rename/importance, never delete). Deleting absent ext.* channels is reserved for the resident
+    // all-hub union coordinator (ExtensionChannelUnionTracker.deletionUnionIfAuthorized in HubService); calling
+    // sync here with one hub's list could delete another connected hub's channels when Settings opens.
+    val alerts = remember(extensions, resources) {
+        ExtensionAlertsState(
+            extensions = extensions,
+            res = resources,
+            onLoaded = { categories ->
+                ExtensionNotificationChannels.upsert(context.applicationContext, categories)
+            },
+        )
+    }
+    val alertsUi by alerts.state.collectAsState()
+    val pushGradingHost = rememberPushGradingHost(
+        available = available,
+        pushGradingApi = pushGrading,
+        fallbackDeviceSettings = controller.api,
+        assistantManagement = assistantManagement,
+        assistant = assistant,
+        assistantRepository = assistantRepository,
+        onNavigate = onNavigate,
+    )
     LaunchedEffect(controller) {
         if (available) {
             controller.loadPreferences()
-            controller.loadLowDistraction()
         }
+    }
+    LaunchedEffect(alerts, hubFeatures, available) {
+        if (available) alerts.load(hubFeatures)
     }
     // The system's switch for the whole app (iOS: "Notifications are off" first): read again whenever the page comes back.
     var systemOff by remember { mutableStateOf(false) }
@@ -184,21 +238,72 @@ internal fun NotificationPreferences(
             // Older hubs still expose signed-in computers even when phone muting preferences are unavailable.
             DesktopPresenceRow(desktops, muted = false, selected = false, position = GroupPosition.Single, onClick = onDesktops)
         }
-        // The hub's switch, for every device (#8157): after this phone's own rows.
-        val lowDistraction = state.lowDistraction?.takeIf { available }
-        if (lowDistraction != null) item("low-distraction") {
-            Column(Modifier.padding(top = Tokens.Space.m)) {
-                JGroupItem(GroupPosition.Single) {
-                    JSwitchRow(stringResource(R.string.settings_notify_low_distraction), lowDistraction, { scope.launch { controller.saveLowDistraction(it) } },
-                        subtitle = stringResource(R.string.settings_notify_low_distraction_subtitle), enabled = enabled)
-                }
-                SettingsCaption(stringResource(R.string.settings_notify_low_distraction_footer), Modifier.padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.s))
-            }
-        }
+        urgentCallRingItems(pushGradingHost, available)
+        // The hub's push grading switch, held pushes browser, and attention mode: after this phone's own rows.
+        pushGradingItems(pushGradingHost, available)
+        // Extension alerts (#13402): the last section, owner-wide like push grading; renders nothing without the
+        // hub feature or a non-empty category list.
+        extensionAlertsItems(alerts, alertsUi, hubFeatures, enabled, scope)
         if (available && state.preferences == null) item {
             Action(stringResource(if (state.busy) R.string.settings_reading else R.string.settings_retry_read), enabled = !state.busy) { scope.launch { controller.loadPreferences() } }
         }
         if (state.busy && state.preferences != null) item { SettingsCaption(stringResource(R.string.settings_saving)) }
+    }
+}
+
+/**
+ * Settings › Notifications › Extension alerts (#13402, design sections 9 and 14): the final section, after the
+ * hub-wide push grading rows because the mute holds for every device. One [JSwitchRow] per category with the
+ * server-localized title and the extension name beneath; the switch is enabled only when the category allows
+ * disabling and this device has full owner credentials (plus the per-row in-flight guard). When a row is dimmed for
+ * a stable reason — a read-only extension (`can_disable=false`, set by the server when the extension is read-only
+ * from configuration or has an identity problem, never because a category is required), a write in flight
+ * ("Saving…"), or a scoped credential — the secondary line appends the localized plain-language reason so owners can
+ * tell why the switch cannot be used. The section renders nothing when the hub lacks `extension_notify_categories`
+ * or the loaded list is empty. A refused toggle is reverted by [ExtensionAlertsState] and its composed message is
+ * drawn here as a failed inline status above the footer.
+ */
+private fun LazyListScope.extensionAlertsItems(
+    alerts: ExtensionAlertsState,
+    ui: ExtensionAlertsUiState,
+    features: Set<String>,
+    pageEnabled: Boolean,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    if (!alerts.showsSection(features)) return
+    item("extension-alerts-title") {
+        JSectionHeader(stringResource(R.string.settings_extension_alerts_title))
+    }
+    itemsIndexed(ui.categories, key = { _, category ->
+        "extension-alert-${category.extension.raw}-${category.id.raw}"
+    }) { index, category ->
+        JGroupItem(GroupPosition.of(index, ui.categories.size)) {
+            val checked = ui.categories.firstOrNull {
+                it.extension == category.extension && it.id == category.id
+            }?.enabled ?: category.enabled
+            val extensionLabel = category.extensionName.ifBlank { category.extension.raw }
+            // Keep the extension name and append the plain reason for a dimmed row; the reason must never ellipsize.
+            val reason = alerts.disabledReason(category)
+            val subtitle = if (reason == null) extensionLabel
+                else stringResource(R.string.settings_extension_alerts_row_subtitle, extensionLabel, reason)
+            JSwitchRow(
+                title = category.title.ifBlank { category.id.raw },
+                checked = checked,
+                onCheckedChange = { on -> scope.launch { alerts.toggle(category, on, features) } },
+                subtitle = subtitle,
+                subtitleLines = Int.MAX_VALUE,
+                enabled = pageEnabled && alerts.canToggle(category, features),
+            )
+        }
+    }
+    item("extension-alerts-footer") {
+        Column(
+            Modifier.padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.s),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            ui.error?.let { error -> JInlineStatus(error, tone = InlineTone.Failed) }
+            SettingsCaption(stringResource(R.string.settings_extension_alerts_footer))
+        }
     }
 }
 
@@ -258,14 +363,36 @@ internal fun AboutSettingsPage(
     commit: BuildCommit? = rememberBuildCommit(),
     developing: DevelopingDiagnostics? = null,
     onExport: () -> Unit = {},
+    /** A test-only Build-row comparison; null preserves the existing handwritten row. */
+    buildRow: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val info = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
     val count = if (developing == null) 3 else 4
     JGroupItem(GroupPosition.of(0, count)) { JRow(stringResource(R.string.settings_about_version), value = info.versionName ?: stringResource(R.string.settings_not_provided)) }
-    JGroupItem(GroupPosition.of(1, count)) { JRow(stringResource(R.string.settings_about_build), trailing = { Text("${info.longVersionCode}", style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3) }) }
+    JGroupItem(GroupPosition.of(1, count)) {
+        if (buildRow == null) {
+            JRow(stringResource(R.string.settings_about_build), trailing = { Text("${info.longVersionCode}", style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3) })
+        } else {
+            buildRow()
+        }
+    }
     JGroupItem(GroupPosition.of(2, count)) { AboutBuildCommitRow(commit) }
     developing?.let { DevelopingPersonaAbout(it, GroupPosition.of(3, count), onExport) }
+}
+
+private fun DeviceGroupKind.titleRes(): Int = when (this) {
+    DeviceGroupKind.Devices -> R.string.settings_devices_group_devices
+    DeviceGroupKind.Browsers -> R.string.settings_devices_group_browsers
+    DeviceGroupKind.Links -> R.string.settings_devices_group_links
+    DeviceGroupKind.Integrations -> R.string.settings_devices_group_integrations
+}
+
+private fun PairedDevice.deviceIcon() = when (kind) {
+    "phone", "watch" -> PersonaIcons.phone
+    "web" -> PersonaIcons.safari
+    "link" -> PersonaIcons.laptop
+    else -> PersonaIcons.credentials
 }
 
 @Composable
@@ -274,6 +401,8 @@ private fun PairedDevice.platformLabel(current: Boolean): String = when {
     platform == "android" || kind == "android" -> "Android"
     platform == "ios" || platform == "iphone" || kind == "iphone" -> "iPhone"
     platform == "watchos" || kind == "watch" -> stringResource(R.string.settings_devices_watch)
+    kind == "web" -> stringResource(R.string.settings_devices_web)
+    kind == "link" -> stringResource(R.string.settings_devices_link)
     kind == "phone" -> stringResource(R.string.settings_devices_phone_unknown)
     else -> stringResource(R.string.settings_devices_platform_unknown)
 }

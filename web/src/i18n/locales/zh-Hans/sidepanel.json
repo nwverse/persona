@@ -1,10 +1,12 @@
 {
   "conversation_tasks": "会话任务",
+  "inbox_chat": "对话",
   "conversation_tasks_empty": "此会话暂无任务。",
   "resize_label": "拖动调整面板宽度",
   "resize_title": "拖动调整宽度",
   "files": "文件",
   "link": "链接",
+  "back": "返回",
   "close": "关闭面板",
   "preview": "预览",
   "review": "评审",
@@ -13,5 +15,12 @@
   "background": "后台任务",
   "task": "任务",
   "agent": "Agent",
-  "sides": "分支会话"
+  "sides": "分支会话",
+  "subagent": "子 Agent",
+  "usage": "订阅额度",
+  "screen": "实时屏幕",
+  "screen_named": "{name} 的屏幕",
+  "screen_enlarge": "放大",
+  "screen_restore": "退出全屏",
+  "screen_window": "在新窗口打开"
 }

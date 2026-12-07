@@ -19,23 +19,22 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionInfo
 import persona.core.contracts.parseTime
 import persona.core.designsystem.*
+import persona.core.domain.sort.isBotmux
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.answer.Delegated
 import persona.core.domain.lines.tokenCount
 import persona.core.domain.sort.canSend
 import persona.core.domain.sort.listedModes
+import persona.core.domain.sort.displayTitle
+import persona.core.domain.sort.displayTitleDetail
 import persona.core.domain.sort.resumeCommand
 import java.time.Instant
 import java.time.ZoneId
-import java.util.Locale
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CancellationException
 
-/**
- * A token count in the language of [resources], as the compaction divider counts them ([tokenCount]): 950, 48.2K and
- * 1.2M in English, 4.8 万 in Chinese, 4.8万 in Japanese.
- */
+/** Token counts use the same format in every language. */
 internal fun formatTokens(count: Long, resources: Resources): String = tokenCount(count).resolve(resources)
 
 /**
@@ -70,18 +69,7 @@ internal data class ContextUsage(val used: Int, val tokens: Long, val window: Lo
 
         fun of(session: Session): ContextUsage? = of(session.contextTokens, session.contextWindow)
 
-        /**
-         * 172000 → "172K", 1000000 → "1M", 1260000 → "1.3M". A unit ends where its number would round to 1000 (999 600 is
-         * "1M"), and the M figure is rounded to one decimal before asking whether it is whole (1 960 000 is "2M").
-         */
-        fun short(n: Long): String {
-            if (n >= 999_500) {
-                val m = (n / 100_000.0).roundToLong() / 10.0
-                return (if (m == Math.rint(m)) m.toLong().toString() else String.format(Locale.ROOT, "%.1f", m)) + "M"
-            }
-            if (n >= 1000) return (n / 1000.0).roundToLong().toString() + "K"
-            return n.toString()
-        }
+        fun short(n: Long): String = persona.core.contracts.TokenFormat.count(n)
     }
 }
 
@@ -181,6 +169,7 @@ internal fun ChatSessionInfoSheet(
     machine: Machine?,
     state: ChatChromeState,
     onOpenTodo: ((String) -> Unit)? = null,
+    preferHerdrTabName: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val copyText = rememberCopy()
@@ -199,8 +188,12 @@ internal fun ChatSessionInfoSheet(
     }
     JSheet(onDismiss = onDismiss, title = stringResource(R.string.chat_info_title), scrollable = true) {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-            Text(session.displayTitle, style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink, maxLines = 2,
+            Text(session.displayTitle(preferHerdrTabName), style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
+            session.displayTitleDetail(preferHerdrTabName)?.let { cliTitle ->
+                Text(cliTitle, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
             val status = Status.entries.firstOrNull { it.name == session.agentState.name }
             Text(listOfNotNull(status?.localizedLabel, machine?.displayName ?: session.machineId, session.spaceName?.takeIf(String::isNotBlank))
                 .joinToString(" / "), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 1,
@@ -210,9 +203,11 @@ internal fun ChatSessionInfoSheet(
         session.externalLink?.let { url ->
             JGroupItem(GroupPosition.of(0, 1), Modifier.padding(top = Tokens.Space.m)) {
                 JRow(stringResource(R.string.chat_host_open_feishu), leadingIcon = PersonaIcons.openExternal, chevron = false,
-                    onClick = { runCatching { uriHandler.openUri(url) } })
+                    onClick = { val _ = runCatching { uriHandler.openUri(url) } })
             }
         }
+        // A BotMux session reads as in Lark, or as its raw transcript (BotmuxMessages.kt).
+        if (session.isBotmux) BotmuxModeRow(Modifier.padding(top = Tokens.Space.m))
         // The questions the assistant answered for this agent; its own conversations have none.
         if (!session.assistant) DelegatedHistorySection(session, state)
         val loaded = info
@@ -251,7 +246,7 @@ internal fun ChatSessionInfoSheet(
  * caution colour from [ContextUsage.WARN_USED] percent used; read out as one line with the share used and the window.
  */
 @Composable
-private fun ContextUsageRow(label: String, value: String, usage: ContextUsage) {
+internal fun ContextUsageRow(label: String, value: String, usage: ContextUsage) {
     val palette = PersonaTheme.palette
     val spoken = stringResource(R.string.chat_info_context_spoken, value, usage.used, usage.detail)
     Column(Modifier.clearAndSetSemantics { contentDescription = spoken }) {
@@ -270,7 +265,7 @@ private fun ContextUsageRow(label: String, value: String, usage: ContextUsage) {
  * new answer reaches the Agent as a message). Nothing while it loads or when there are none; a failure says so with Retry.
  */
 @Composable
-private fun DelegatedHistorySection(session: Session, state: ChatChromeState) {
+internal fun DelegatedHistorySection(session: Session, state: ChatChromeState) {
     val res = LocalResources.current
     var answers by remember(session.key) { mutableStateOf<List<DelegatedAnswer>?>(null) }
     var failure by remember(session.key) { mutableStateOf<String?>(null) }

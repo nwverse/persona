@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -11,17 +13,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type launcherSyncReply struct {
+	Launchers []models.LauncherView `json:"launchers"`
+	Sync      []models.LauncherSync `json:"sync"`
+}
 
 // 设置 › 模型供应商 with a bash machine, an offline one and one too slow to answer (#2854): the bash machine's
 // launchers come with their rc file, plain claude shows as the built-in launcher by machine, every machine says how
 // its list came in, and the page never waits past the per-machine timeout.
 func TestLauncherListSaysHowEachMachineSynced(t *testing.T) {
 	s, f, _ := modelService(t)
-	old := launcherSyncTimeout
-	launcherSyncTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { launcherSyncTimeout = old })
+	old := models.LauncherSyncTimeout
+	models.LauncherSyncTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { models.LauncherSyncTimeout = old })
 	f.mu.Lock()
 	f.devices = []Device{
 		{ID: "box", Name: "Box", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
@@ -42,14 +50,11 @@ func TestLauncherListSaysHowEachMachineSynced(t *testing.T) {
 	if took := time.Since(started); took > 2*time.Second {
 		t.Errorf("the list waited %v for the slow machine", took)
 	}
-	var res struct {
-		Launchers []LauncherView `json:"launchers"`
-		Sync      []LauncherSync `json:"sync"`
-	}
+	var res launcherSyncReply
 	if code != http.StatusOK || json.Unmarshal([]byte(raw), &res) != nil {
 		t.Fatalf("%d %s", code, raw)
 	}
-	byName := map[string]LauncherView{}
+	byName := map[string]models.LauncherView{}
 	for _, v := range res.Launchers {
 		byName[v.Name] = v
 	}
@@ -59,7 +64,7 @@ func TestLauncherListSaysHowEachMachineSynced(t *testing.T) {
 	if v := byName["claude"]; v.Source != "builtin" || !slices.Equal(v.Machines, []string{"box"}) || v.Versions["box"] != "2.1.0" {
 		t.Errorf("claude: %+v", v)
 	}
-	states := map[string]LauncherSync{}
+	states := map[string]models.LauncherSync{}
 	for _, st := range res.Sync {
 		states[st.Machine] = st
 	}
@@ -101,7 +106,7 @@ func TestLauncherListSaysHowEachMachineSynced(t *testing.T) {
 		t.Errorf("claude not back in the picker: %s", picker())
 	}
 	// 模型配置's 「Claude Code 默认」 says where it is.
-	for _, p := range s.modelProviders(t.Context()) {
+	for _, p := range s.models().ModelProviders(t.Context()) {
 		if p.ID == "launcher.claude" && !slices.Equal(p.Machines, []string{"box"}) {
 			t.Errorf("launcher.claude machines %v", p.Machines)
 		}
@@ -125,12 +130,9 @@ func TestOfflineMachinesLaunchersAreStale(t *testing.T) {
 	var raw string
 	waitFor(t, "the offline launcher refresh", func() bool {
 		_, raw = launcherCall(t, s, "GET", "/api/v1/launchers", "")
-		var res struct {
-			Launchers []LauncherView `json:"launchers"`
-			Sync      []LauncherSync `json:"sync"`
-		}
+		var res launcherSyncReply
 		_ = json.Unmarshal([]byte(raw), &res)
-		i := slices.IndexFunc(res.Launchers, func(v LauncherView) bool { return v.Name == "kcc" })
+		i := slices.IndexFunc(res.Launchers, func(v models.LauncherView) bool { return v.Name == "kcc" })
 		return i >= 0 && slices.Equal(res.Launchers[i].Stale, []string{"away"}) && slices.Equal(res.Launchers[i].RCFiles, []string{"~/.zshrc"}) &&
 			len(res.Sync) == 1 && res.Sync[0].State == "offline" && res.Sync[0].SyncedAt != nil
 	})
@@ -139,28 +141,28 @@ func TestOfflineMachinesLaunchersAreStale(t *testing.T) {
 // A restored snapshot still names an offline machine before its background refresh can answer (#3198).
 func TestRestoredLauncherListKeepsOfflineStale(t *testing.T) {
 	s, f, _ := modelService(t)
+	freezeDeviceListCache(s)
 	f.mu.Lock()
 	f.devices = []Device{{ID: "away", Name: "Away", Online: true, Reachable: true}}
 	f.zshrc = map[string][]proto.Launcher{"away": {{Name: "kcc", BaseURL: "https://gw.example.com", Source: "zshrc"}}}
 	f.sessions["away"] = nil
 	f.mu.Unlock()
-	_ = s.zshrcLaunchers(t.Context(), true)
-	s.models.zshrcMu.Lock()
-	s.models.zshrc, s.models.zshrcSync = nil, nil
-	s.models.zshrcMu.Unlock()
+	_ = s.models().ZshrcLaunchers(t.Context(), true)
+	s.models().ModelsConfigState().ZshrcMu.Lock()
+	s.models().ModelsConfigState().Zshrc, s.models().ModelsConfigState().ZshrcSync = nil, nil
+	s.models().ModelsConfigState().ZshrcMu.Unlock()
+	s.invalidateDevicesList()                 // The detach callback can run before the hub applies the offline report.
+	s.devices(withCachedDevices(t.Context())) // A display read in that window can cache the last online state again.
 	f.mu.Lock()
 	f.devices = []Device{{ID: "away", Name: "Away"}}
 	f.mu.Unlock()
 
 	code, raw := launcherCall(t, s, "GET", "/api/v1/launchers", "")
-	var res struct {
-		Launchers []LauncherView `json:"launchers"`
-		Sync      []LauncherSync `json:"sync"`
-	}
+	var res launcherSyncReply
 	if code != http.StatusOK || json.Unmarshal([]byte(raw), &res) != nil {
 		t.Fatalf("%d %s", code, raw)
 	}
-	i := slices.IndexFunc(res.Launchers, func(v LauncherView) bool { return v.Name == "kcc" })
+	i := slices.IndexFunc(res.Launchers, func(v models.LauncherView) bool { return v.Name == "kcc" })
 	if i < 0 || !slices.Equal(res.Launchers[i].Stale, []string{"away"}) {
 		t.Fatalf("the restored row lost its offline mark: %s", raw)
 	}
@@ -179,10 +181,10 @@ func TestLauncherListAnswersLastSeenWhileRefreshRuns(t *testing.T) {
 		f.sessions[id] = nil
 	}
 	f.mu.Unlock()
-	_ = s.zshrcLaunchers(t.Context(), true) // prime the last-seen snapshot without the route under test
-	s.models.zshrcMu.Lock()
-	s.models.zshrc, s.models.zshrcSync = nil, nil // a restart keeps the persisted snapshot, not the memory
-	s.models.zshrcMu.Unlock()
+	_ = s.models().ZshrcLaunchers(t.Context(), true) // prime the last-seen snapshot without the route under test
+	s.models().ModelsConfigState().ZshrcMu.Lock()
+	s.models().ModelsConfigState().Zshrc, s.models().ModelsConfigState().ZshrcSync = nil, nil // a restart keeps the persisted snapshot, not the memory
+	s.models().ModelsConfigState().ZshrcMu.Unlock()
 
 	gate := make(chan struct{})
 	var releaseOnce sync.Once
@@ -245,7 +247,7 @@ func TestLauncherListAnswersLastSeenWhileRefreshRuns(t *testing.T) {
 
 	release()
 	waitFor(t, "the refreshed launcher snapshot", func() bool {
-		snapshot, _ := s.zshrcLaunchersLastSeen(t.Context())
+		snapshot, _ := s.models().ZshrcLaunchersLastSeen(t.Context())
 		for _, machine := range snapshot {
 			for _, launcher := range machine.Launchers {
 				if launcher.Name == "after" {

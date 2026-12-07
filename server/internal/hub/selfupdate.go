@@ -11,14 +11,18 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updates"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
@@ -63,7 +67,7 @@ type updateRecord struct {
 	ToBuild     int64                     `json:"to_build"`
 	Started     time.Time                 `json:"started"`
 	Ended       time.Time                 `json:"ended"`
-	Result      string                    `json:"result"` // updated | rolled_back | failed | held (newer, not installed by itself: Reason)
+	Result      string                    `json:"result"` // updated | rolled_back | failed | cancelled | held (newer, not installed by itself: Reason)
 	Reason      string                    `json:"reason,omitempty"`
 	Auto        bool                      `json:"auto"`
 	Source      string                    `json:"source,omitempty"`
@@ -73,15 +77,23 @@ type updateRecord struct {
 
 // updateSettings are kept in Postgres (settings hub_update).
 type updateSettings struct {
-	Source            string                    `json:"source,omitempty"`           // empty/release or web-dev
-	DevelopmentAuto   bool                      `json:"development_auto,omitempty"` // opt-in; never inherited from release
-	DevelopmentBad    []string                  `json:"development_bad,omitempty"`
-	DevelopmentBackup *update.DevelopmentBackup `json:"development_backup,omitempty"`
-	AutoUpdateNodes   *bool                     `json:"auto_update_nodes,omitempty"` // nil: use the startup configuration
-	Auto              *bool                     `json:"auto,omitempty"`              // nil: on (the default)
-	AutoNoticeSeen    bool                      `json:"auto_notice_seen"`
-	Bad               []int64                   `json:"bad,omitempty"` // builds that went back: not installed automatically again
-	History           []updateRecord            `json:"history,omitempty"`
+	ConfirmedDevelopment *devicewire.DevelopmentTarget `json:"confirmed_development,omitempty"`
+	Source               string                        `json:"source,omitempty"`           // empty/release or web-dev
+	DevelopmentAuto      bool                          `json:"development_auto,omitempty"` // opt-in; never inherited from release
+	DevelopmentBad       []string                      `json:"development_bad,omitempty"`
+	DevelopmentBackup    *update.DevelopmentBackup     `json:"development_backup,omitempty"`
+	// The snapshot settings chosen in Settings › Hub › Update source › Web
+	// development. Directory is a tri-state: nil keeps hub.json's directory
+	// (else the recommended one), and a persisted path — including the
+	// recommended one, which "Use recommended" stores — is the Web choice and
+	// wins over hub.json. Retain 0 is unset (hub.json's, else three).
+	DevelopmentBackupDirectory *string        `json:"development_backup_directory,omitempty"`
+	DevelopmentBackupRetain    int            `json:"development_backup_retain,omitempty"`
+	AutoUpdateNodes            *bool          `json:"auto_update_nodes,omitempty"` // nil: use the startup configuration
+	Auto                       *bool          `json:"auto,omitempty"`              // nil: on (the default)
+	AutoNoticeSeen             bool           `json:"auto_notice_seen"`
+	Bad                        []int64        `json:"bad,omitempty"` // builds that went back: not installed automatically again
+	History                    []updateRecord `json:"history,omitempty"`
 }
 
 func (s updateSettings) auto() bool { return s.Auto == nil || *s.Auto }
@@ -130,10 +142,22 @@ type updater struct {
 	newestImage string // a Docker hub: the newest release tag of its image
 	lastCheck   time.Time
 	busy        []busyItem
+	attempt     *developmentAttempt // guarded by mu; nil once adoption wins
 	running     bool
 	checking    bool
-	now         bool // the user confirmed "Update now": stop waiting for idle
+	opGen       uint64 // bumped whenever an update or check starts, preventing busy-check ABA races
+	now         bool   // the user confirmed "Update now": stop waiting for idle
+	nowBy       upgradeRequester
 	confirmed   bool // no update to confirm, or this process confirmed it
+
+	developmentProgress *update.DevelopmentProgress // protected by mu, like the phase
+	developmentStarted  time.Time
+	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
+	upgradeFor          *update.Published       // the selection the checks belong to
+	upgradeProblem      string                  // localized key for a declared check that could not run
+	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	cutoverShutdown     atomic.Pointer[update.Pending]
+	requestCutoverStop  context.CancelFunc
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -144,9 +168,12 @@ type updater struct {
 
 	// androidNote is what syncAndroid last logged: the same failure is not logged again every hour.
 	androidNote string
-	devRun      func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any) error
+	devRun      func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error
 	// behindNote is the update source and release noteBehind last logged as behind: once per pair, not every hour.
 	behindNote string
+	// testAfterBackupRecoveryCheck runs in tests right after UnrecoveredSnapshot
+	// and before re-acquiring u.mu in PUT /api/v1/hub/update/settings.
+	testAfterBackupRecoveryCheck func()
 }
 
 func newUpdater(h *Hub) *updater {
@@ -276,43 +303,92 @@ func startWatchdog(prev, pendingPath string) error {
 // claimed and then died with (update.Unclaim) counts as the marker. It says whether this process has an update of its
 // own to confirm. Recovery failures stop startup before config/database work.
 func (u *updater) boot() (bool, error) {
+	store := installState(u.dir)
+	status, err := store.Inspect()
+	if err != nil {
+		return false, err
+	}
+	phase := status.Phase()
+	if phase == installupgrade.Committed() {
+		if p, ok := committedHubCandidate(u.dir, status); ok && p.ToBuild == u.h.build.Number {
+			u.confirmed = false
+			return true, nil // the committed candidate resumes at confirmation
+		}
+		return false, installupgrade.ErrInstallState
+	}
+	adoption, adopting := loadAdoption(u.dir)
+	if adopting && adoption.InstallComplete && adoption.ToBuild == u.h.build.Number {
+		id, _ := installupgrade.ParseAttemptID(adoption.ControlledAttempt)
+		switch {
+		case status.Resolved(id), adoption.ControlledAttempt == "" && phase == installupgrade.NoAttempt():
+			return false, nil
+		default:
+			return false, installupgrade.ErrInstallState
+		}
+	}
+	switch phase {
+	case installupgrade.NoAttempt(), installupgrade.Prepared(), installupgrade.Quiesced(), installupgrade.RollingBack():
+	default:
+		return false, installupgrade.ErrInstallState
+	}
 	if err := update.Unclaim(update.PendingPath(u.dir)); err != nil {
 		u.h.logf("update: put back the watchdog's claim on the pending marker: %v", err)
 	}
 	var p update.Pending
 	ok, err := update.Load(update.PendingPath(u.dir), &p)
+	if !status.Intent().Cutover().Empty() {
+		if err != nil || !ok || !matchesCutoverCandidate(status, p) {
+			return false, installupgrade.ErrInstallState
+		}
+		if u.h.build.Number == p.FromBuild {
+			return false, u.finishPreCutoverRollback(p)
+		}
+		if u.h.build.Number != p.ToBuild {
+			return false, installupgrade.ErrInstallState
+		}
+		if phase == installupgrade.RollingBack() || !p.ControlledReady {
+			return true, u.rollback(p, su(u.h.userLang(), "reason_went_back"))
+		}
+		u.controlledBoot = &p
+	} else if phase == installupgrade.NoAttempt() && p.RecoveryReady && !p.ControlledReady && p.ControlledAttempt != "" && p.FromBuild == u.h.build.Number && err == nil {
+		// The installer reserved pending.json but stopped before publishing the intent. No program was replaced.
+		_ = os.Remove(update.PendingPath(u.dir))
+		update.ClearDevelopmentAdoption(u.dir, p)
+		return false, nil
+	}
+	if phase != installupgrade.NoAttempt() || p.ControlledAttempt != "" {
+		if err != nil || !ok || !matchesAttempt(status, p) || p.ToBuild != u.h.build.Number {
+			return false, installupgrade.ErrInstallState
+		}
+		if phase == installupgrade.RollingBack() {
+			return true, u.rollback(p, su(u.h.userLang(), "reason_went_back"))
+		}
+	}
 	if err != nil {
 		return false, nil
 	}
 	if !ok {
 		// The adoption journal is durable before the first replacement. A
 		// crash before pending.json must restore the whole transaction too.
-		ok, err = update.Load(update.DevelopmentAdoptionPath(u.dir), &p)
-		if err == nil && ok && p.RecoveryReady && p.Development != nil &&
-			(u.h.build.Number == p.FromBuild || u.h.build.Number == p.ToBuild) {
-			if u.h.build.Number == p.ToBuild {
-				if err := u.rollback(p, su(u.h.userLang(), "reason_went_back")); err != nil {
-					return false, err
-				}
-				return true, nil // exec normally does not return
+		if adopting && adoption.RecoveryReady && !adoption.InstallComplete &&
+			(u.h.build.Number == adoption.FromBuild || u.h.build.Number == adoption.ToBuild) {
+			if adoption.ControlledAttempt != "" && phase == installupgrade.NoAttempt() && u.h.build.Number == adoption.FromBuild {
+				// An unpublished intent or a completed pre-commit rollback left only its adoption record.
+				update.ClearDevelopmentAdoption(u.dir, adoption)
+				return false, nil
 			}
-			if err := update.RestoreAll(p); err != nil {
-				u.h.logf("update: interrupted adoption recovery retained: %v", err)
-				return false, err
-			} else {
-				u.markRolledBack(p, su(u.h.userLang(), "reason_went_back"))
-				update.ClearDevelopmentAdoption(u.dir, p)
-				if !u.adoptionUnresolved() {
-					u.removeDownloads(u.stagedDir(p.ToBuild))
-				}
-			}
+			return u.recoverInterruptedInstall(adoption)
 		}
 		return false, nil
 	}
+	if p.Development == nil && p.ControlledAttempt == "" && p.RecoveryReady && !p.InstallComplete &&
+		(u.h.build.Number == p.FromBuild || u.h.build.Number == p.ToBuild) {
+		return u.recoverInterruptedInstall(p)
+	}
 	if p.ToBuild != u.h.build.Number {
 		if u.h.build.Number == p.FromBuild {
-			if p.Development != nil {
-				if err := update.RestoreAll(p); err != nil {
+			if p.RecoveryReady || p.Development != nil {
+				if err := u.restorePrograms(p); err != nil {
 					u.h.logf("update: restore failed, recovery retained: %v", err)
 					return false, err
 				}
@@ -325,6 +401,8 @@ func (u *updater) boot() (bool, error) {
 		return false, nil
 	}
 	u.confirmed = false
+	// A fully installed marker written by an older Hub also gains the confirmation receipt upon claiming it.
+	p.InstallComplete = true
 	p.Starts++
 	if err := update.Save(update.PendingPath(u.dir), p); err != nil {
 		// Without the count on disk every restart reads the same Starts, so a build that keeps crashing would never
@@ -343,21 +421,49 @@ func (u *updater) boot() (bool, error) {
 	return true, nil
 }
 
+func (u *updater) recoverInterruptedInstall(p update.Pending) (bool, error) {
+	reason := su(u.h.userLang(), "reason_went_back")
+	if u.h.build.Number == p.ToBuild {
+		if err := u.rollback(p, reason); err != nil {
+			return false, err
+		}
+		return true, nil // exec normally does not return
+	}
+	if err := u.restorePrograms(p); err != nil {
+		u.h.logf("update: interrupted installation recovery retained: %v", err)
+		return false, err
+	}
+	u.markRolledBack(p, reason)
+	update.ClearDevelopmentAdoption(u.dir, p)
+	if !u.adoptionUnresolved() {
+		u.removeDownloads(u.stagedDir(p.ToBuild))
+	}
+	return false, nil
+}
+
 // start loads the settings, records an update that went back, confirms one under way, removes the downloads nothing
 // reads any more, and checks for releases.
 func (u *updater) start(ctx context.Context) {
 	u.load(ctx)
 	u.recordRolledBack(ctx)
-	var p update.Pending
-	ok, _ := update.Load(update.PendingPath(u.dir), &p)
-	confirming := ok && p.ToBuild == u.h.build.Number
-	keep := int64(0) // the update this process confirms: its node binaries are put in place once it is confirmed
-	if confirming {
-		keep = p.ToBuild
+	p, ok := loadAdoption(u.dir)
+	finish := u.finishConfirmation
+	if status, err := installState(u.dir).Inspect(); err == nil && status.Phase() == installupgrade.Committed() {
+		p, ok = committedHubCandidate(u.dir, status)
+		finish = u.confirm
+		if ok && p.ToBuild == u.h.build.Number && u.controlledBoot == nil {
+			u.controlledProgress(status.CandidateID(), status.AttemptID(), proto.HubUpgradePhaseConfirming, nil)
+		}
+	} else if !ok || !p.InstallComplete {
+		p = update.Pending{}
+		ok, _ = update.Load(update.PendingPath(u.dir), &p)
+		finish = u.confirm
 	}
-	u.pruneDownloads(keep)
-	if confirming {
-		go u.confirm(ctx, p)
+	if ok && p.ToBuild == u.h.build.Number {
+		u.pruneDownloads(p.ToBuild)
+		go finish(ctx, p)
+	} else {
+		u.pruneDownloads(0)
 	}
 	go u.loop(ctx)
 }
@@ -406,10 +512,33 @@ func (u *updater) saveLocked(ctx context.Context) error {
 func (u *updater) record(ctx context.Context, r updateRecord) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	return u.recordLocked(ctx, r)
+}
+
+func (u *updater) recordLocked(ctx context.Context, r updateRecord) error {
 	if err := u.loadLocked(ctx); err != nil {
 		return err
 	}
-	u.settings.History = append(u.settings.History, r)
+	index := -1
+	if r.Result == "updated" && r.Source == "web-dev" {
+		index = slices.IndexFunc(u.settings.History, func(prior updateRecord) bool {
+			return prior.Result == r.Result && prior.Source == r.Source && prior.ToBuild == r.ToBuild &&
+				prior.Commit == r.Commit && prior.Started.Equal(r.Started)
+		})
+	}
+	if index >= 0 {
+		r.Ended = u.settings.History[index].Ended
+		u.settings.History[index] = r
+	} else {
+		u.settings.History = append(u.settings.History, r)
+	}
+	if r.Result == "updated" {
+		u.settings.ConfirmedDevelopment = nil
+		target := devicewire.DevelopmentBuild(r.Commit, r.ToVersion, r.ToBuild)
+		if r.Source == "web-dev" && r.Reason == "" && target.Valid() {
+			u.settings.ConfirmedDevelopment = &target
+		}
+	}
 	if r.Result == "rolled_back" && !slices.Contains(u.settings.Bad, r.ToBuild) {
 		u.settings.Bad = append(u.settings.Bad, r.ToBuild)
 	}
@@ -450,31 +579,43 @@ func (u *updater) recordRolledBack(ctx context.Context) {
 	u.h.logf("update: %s went back to %s: %s", rb.ToVersion, u.h.version, rb.Reason)
 }
 
-// confirm decides whether the update this process is the result of worked: the database answers and every machine
-// connected before the restart is back within confirmIn. Then the nodes follow; otherwise back to the old binary.
+// confirm checks that the database answers. Ordinary updates also wait for the previously connected Nodes.
+// A controlled cutover starts confirmation once the local Hub listens and waits for its own Manager to be ready.
 func (u *updater) confirm(ctx context.Context, p update.Pending) {
 	u.set("confirming", "", "")
+	controlled := p.ControlledAttempt != ""
 	deadline := time.Now().Add(u.confirmIn)
-	missing := p.Online
-	for {
-		missing = u.offline(p.Online)
+	for ctx.Err() == nil {
+		var missing []string
+		var ready bool
+		if controlled {
+			ready = u.h.builtinManagerReady(p.ToVersion)
+		} else {
+			missing = u.offline(p.Online)
+			ready = len(missing) == 0
+		}
 		dbOK := u.h.store == nil
 		if !dbOK {
 			var x updateSettings
 			_, err := u.h.store.Setting(ctx, updateSettingsKey, &x)
 			dbOK = err == nil
 		}
-		if dbOK && len(missing) == 0 {
+		if dbOK && ready {
 			break
 		}
-		if !time.Now().Before(deadline) {
-			l := u.h.userLang()
-			why := su(l, "reason_no_database")
-			if dbOK {
-				why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			if controlled {
+				u.h.logf("update: still waiting to confirm committed build %d (database ready: %t, built-in manager ready: %t)", p.ToBuild, dbOK, ready)
+				deadline = time.Time{}
+			} else {
+				l := u.h.userLang()
+				why := su(l, "reason_no_database")
+				if dbOK {
+					why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+				}
+				u.rollback(p, why)
+				return
 			}
-			u.rollback(p, why)
-			return
 		}
 		select {
 		case <-ctx.Done():
@@ -482,35 +623,96 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	if err := os.Remove(update.PendingPath(u.dir)); errors.Is(err, os.ErrNotExist) {
+	if ctx.Err() != nil {
+		return
+	}
+	if controlled {
+		if missing := u.offline(p.Online); len(missing) > 0 {
+			u.h.logf("update: %d previously connected Nodes still offline during controlled confirmation", len(missing))
+		}
+	}
+	resolve, err := u.confirmControlled(p)
+	if err != nil {
+		_ = u.admitUpdate()
+		u.h.logf("update: controlled confirmation requires local recovery: %v", err)
+		return
+	}
+	if controlled || p.Development != nil {
+		receipt, claimed := loadAdoption(u.dir)
+		if !claimed || !receipt.InstallComplete || receipt.ToBuild != p.ToBuild || receipt.ControlledAttempt != p.ControlledAttempt {
+			err = update.ClaimConfirmation(u.dir)
+		}
+	} else {
+		err = os.Remove(update.PendingPath(u.dir))
+	}
+	if err != nil {
 		// The watchdog claimed the marker at its deadline and is putting the old version back (update.Watch):
 		// recording this update as done would contradict the rollback the old version records.
-		u.h.logf("update: %s -> %s: the watchdog is already going back", p.FromVersion, p.ToVersion)
+		u.h.logf("update: %s -> %s: cannot claim confirmation: %v", p.FromVersion, p.ToVersion, err)
+		if resolve != nil {
+			u.clearControlledProgress()
+			_ = u.admitUpdate()
+		}
 		return
+	}
+	if resolve != nil {
+		if err := resolve(); err != nil {
+			_ = u.admitUpdate()
+			u.h.logf("update: finish controlled confirmation: %v", err)
+			return
+		}
+		u.clearControlledProgress()
+	}
+	u.finishConfirmation(ctx, p)
+}
+
+// finishConfirmation can run again after boot. The adoption receipt stays until publication,
+// history and Web cleanup have finished.
+func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
+	if u.edgeConfirmed != nil {
+		u.edgeConfirmed()
+	}
+	nodeErr := u.updateNodes(p)
+	// A co-located resident can have an old executable inode even when its
+	// relay returned during confirmation. It drains on a main-process HUP.
+	// This call stays one signal. If the ack is dropped, the hub slot asks again.
+	if nodeErr == nil && u.nodesEnabled() {
+		if err := syncLocalNode(ctx, identity.HomeDir(), u.services, &update.Manifest{Version: p.ToVersion, Build: p.ToBuild}); err != nil {
+			u.h.logf("update: local node reload: %v", err)
+		}
+	}
+	if p.Development != nil {
+		nodeErr = errors.Join(nodeErr, u.publishDevelopmentPackages(p))
 	}
 	u.mu.Lock()
 	u.confirmed = true
 	u.mu.Unlock()
-	if u.edgeConfirmed != nil {
-		u.edgeConfirmed()
-	}
-	nodeErr := u.updateNodes(ctx, p.Nodes, p.FromVersion, p.Development)
 	why := ""
 	if nodeErr != nil {
 		why = su(u.h.userLang(), "err_computer_packages")
 		u.h.logf("update: Hub confirmed, computer packages retained for recovery: %v", nodeErr)
 	}
-	u.record(ctx, updateRecord{FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild, Started: p.Started,
+	err := u.record(ctx, updateRecord{FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild, Started: p.Started,
 		Ended: time.Now(), Result: "updated", Reason: why, Auto: p.Auto, Source: pendingSource(p), Commit: pendingCommit(p), Backup: p.Backup})
+	if err != nil && (p.Development != nil || p.ControlledAttempt != "") {
+		u.h.logf("update: confirmation cleanup retained: %v", err)
+		return
+	}
+	if p.WebPrev != "" && filepath.Dir(p.WebPrev) == filepath.Join(u.dir, "development") && strings.HasPrefix(filepath.Base(p.WebPrev), "web-previous-") {
+		if err := os.RemoveAll(p.WebPrev); err != nil {
+			u.h.logf("update: confirmation Web cleanup: %v", err)
+			return
+		}
+	}
+	update.ClearAdoption(u.dir, p)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
 	if p.Auto { // one the user started is watched in the app
 		l := u.h.userLang()
 		u.notify(su(l, "push_updated_title", i18n.Args{"version": p.ToVersion}), su(l, "push_updated_body"))
 	}
-	update.ClearDevelopmentAdoption(u.dir, p)
-	if p.WebPrev != "" && filepath.Dir(p.WebPrev) == filepath.Join(u.dir, "development") && strings.HasPrefix(filepath.Base(p.WebPrev), "web-previous-") {
-		_ = os.RemoveAll(p.WebPrev)
+	if p.Development != nil || u.nodesEnabled() || u.publishedBuild() != nil {
+		u.h.queueDevicesConfig(nodeErr == nil && u.nodesEnabled())
 	}
 	if nodeErr == nil {
 		u.removeDownloads(u.stagedDir(p.ToBuild))
@@ -539,7 +741,7 @@ func (u *updater) offline(ids []string) []string {
 // deleting recovery material. It returns only when restoring or exec fails.
 func (u *updater) rollback(p update.Pending, reason string) error {
 	u.h.logf("update: going back to %s: %s", p.FromVersion, reason)
-	if err := update.RestoreAll(p); err != nil {
+	if err := u.restorePrograms(p); err != nil {
 		u.h.logf("update: restore %s: %v", p.Prev, err)
 		return err
 	}
@@ -549,7 +751,7 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	if p.Development == nil && !u.adoptionUnresolved() {
 		u.removeDownloads(u.stagedDir(p.ToBuild))
 	}
-	// The old build reads only the hub.push_sent setting, and an exec skips the stop that writes it (lnmode.go).
+	// The old build reads only the hub.push_sent setting, and an exec skips the stop that writes it (push_grading.go).
 	if err := u.h.push.mirrorSent(context.Background()); err != nil {
 		u.h.logf("update: delivered pushes for %s: %v", p.FromVersion, err)
 	}
@@ -564,10 +766,11 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	return nil
 }
 
-// updateNodes puts the release's node binaries where "Redeploy" takes them (the manager's, internal/devices deploy.go)
-// and has the manager redeploy each connected machine whose node is not this build, one at a time. With node updates
-// off, the hub moved on from version from alone: the builds of that version it leaves in bin/nodes go aside.
-func (u *updater) updateNodes(ctx context.Context, staged, from string, development ...*update.DevelopmentCandidate) error {
+// updateNodes publishes the confirmed build's packages where Redeploy and standalone Managers can find them. The builds of
+// version from that carry no version file go aside first, whether node updates are on or off: only the release's own
+// builds may pass for the hub's version (#1825; a platform the release does not carry, #12958).
+func (u *updater) updateNodes(p update.Pending) error {
+	staged, from := p.Nodes, p.FromVersion
 	dir := identity.NodeBinaryDir()
 	info, err := os.Lstat(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -577,7 +780,7 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 	// A release publisher owns this pointer and both immutable release trees.
 	// Only it may activate packages after the hub is confirmed healthy.
 	managed := info != nil && info.Mode()&os.ModeSymlink != 0
-	dev := len(development) > 0 && development[0] != nil
+	dev := p.Development != nil
 	if dev && managed {
 		return errors.New("development package directory changed to a managed pointer")
 	}
@@ -590,60 +793,28 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 		}
 		return nil
 	}
-	if dev && from != "" && from != u.h.version {
-		if development[0].BackupID != "" {
-			// A saved version may cover fewer platforms. Keep other usable
-			// packages, explicitly labelled with their pre-rollback version.
-			if err := labelUnstagedNodes(dir, staged, from); err != nil {
-				return err
-			}
-		} else if _, err := setAsideOldNodes(dir); err != nil {
+	if dev && from != "" && from != u.h.version && p.Development.BackupID != "" {
+		// A saved version may cover fewer platforms. Keep other usable
+		// packages, explicitly labelled with their pre-rollback version.
+		if err := labelUnstagedNodes(dir, staged, from); err != nil {
 			return err
 		}
 	}
-	var first error
 	if staged != "" && !managed {
-		files, _ := filepath.Glob(filepath.Join(staged, "personad-*"))
-		legacy, _ := filepath.Glob(filepath.Join(staged, compat.DaemonBinary+"-*"))
-		files = append(files, legacy...)
-		for _, f := range files {
-			if strings.HasSuffix(f, ".gz") || strings.HasSuffix(f, ".part") {
-				continue
-			}
-			if err := os.MkdirAll(identity.NodeBinaryDir(), 0o755); err == nil {
-				_, err = update.Swap(filepath.Join(identity.NodeBinaryDir(), filepath.Base(f)), f)
-				if err != nil && errors.Is(err, os.ErrNotExist) {
-					err = copyInto(f, filepath.Join(identity.NodeBinaryDir(), filepath.Base(f)))
-				}
-				if err != nil {
-					if first == nil {
-						first = err
-					}
-					u.h.logf("update: node binary %s: %v", filepath.Base(f), err)
-				} else {
-					// It is this build now: a version file put beside an older one (docs/operations/docker.md "Node builds") goes.
-					_ = os.Remove(filepath.Join(identity.NodeBinaryDir(), filepath.Base(f)+".version"))
-				}
-			} else if first == nil {
-				first = err
-			}
+		build := u.h.build
+		build.Version = u.h.version
+		if err := update.PublishPackages(staged, dir, build, p.HubPreflight); err != nil {
+			return err
 		}
 	}
-	if first != nil {
-		return first
+	if !managed && from != "" && from != u.h.version && (!dev || p.Development.BackupID == "") {
+		// Canonical replacements are already labelled. Set aside unlabelled
+		// packages for platforms this build did not supply.
+		if _, err := setAsideOldNodes(dir); err != nil {
+			return err
+		}
 	}
-	if u.nodesEnabled() {
-		u.h.updateNodes(ctx)
-	} // each computer retains the existing policy/guardian
 	return nil
-}
-
-func copyInto(from, to string) error {
-	b, err := os.ReadFile(from)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(to, b, 0o755)
 }
 
 // whyNot is why this hub cannot update itself (begin's error); whyNotReason is the reason alone (the view's why_not).
@@ -664,6 +835,9 @@ func (u *updater) whyNotKey() (string, i18n.Args) {
 	case update.Release:
 		if err := u.h.updateSource().urlErr; err != nil {
 			return "bad_source", i18n.Args{"error": err.Error()}
+		}
+		if u.h.cfg != nil && u.h.cfg.Security.PrivateNetworkOnly {
+			return "private_no_source", nil
 		}
 		return "no_source", nil
 	}
@@ -686,16 +860,28 @@ func (u *updater) isConfirmed() bool {
 // set changes the state the apps see and tells them.
 func (u *updater) set(state, progress, errText string) {
 	u.mu.Lock()
+	u.setLocked(state, progress, errText)
+	u.mu.Unlock()
+	u.broadcastStatus()
+}
+
+func (u *updater) broadcastStatus() {
+	u.h.broadcast(newHubUpdateEvent(u.view()))
+}
+
+func (u *updater) setLocked(state, progress, errText string) {
 	u.state, u.progress = state, progress
+	u.developmentProgress, u.developmentStarted = nil, time.Time{}
 	if errText != "" || state != "rolled_back" {
 		u.errText = errText
 	}
-	u.mu.Unlock()
-	u.h.broadcast(map[string]any{"type": "hub_update", "update": u.view()})
 }
 
 // updateView is GET /api/v1/hub/update.
 type updateView struct {
+	CanCancel       bool                      `json:"can_cancel"`
+	Cancelling      bool                      `json:"cancelling"`
+	SupportsPreview bool                      `json:"supports_preview"`
 	Source          string                    `json:"source"`
 	Development     *developmentView          `json:"development,omitempty"`
 	Backup          *update.DevelopmentBackup `json:"backup,omitempty"`
@@ -715,9 +901,12 @@ type updateView struct {
 	LastCheck       *time.Time                `json:"last_check,omitempty"`
 	Confirmed       bool                      `json:"confirmed"`
 	Image           *imageView                `json:"image,omitempty"` // a Docker hub's image
-	// UpdateURL is where the hub looks for releases now (selfupdate_source.go), UpdateFrom whether hub.json's
-	// update.url or the build said so; UpdateProxy the proxy its checks and downloads go through (update.proxy), with
-	// no user or password. All three are left out when there is none.
+
+	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
+	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+
+	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
+	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
 	UpdateURL   string `json:"update_url,omitempty"`
 	UpdateFrom  string `json:"update_url_from,omitempty"`
 	UpdateProxy string `json:"update_proxy,omitempty"`
@@ -725,6 +914,9 @@ type updateView struct {
 	// code contains (Build.Behind, #8108): the source looks stopped, and nothing newer will come from it until update.url
 	// names another. Left out otherwise.
 	SourceBehind bool `json:"source_behind,omitempty"`
+	// Process is this hub process: when it started and its errors of the last hours (process_status.go). Absent
+	// from an older hub.
+	Process processView `json:"process"`
 }
 
 type latestView struct {
@@ -750,13 +942,32 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	selfUpdates, source := u.h.selfUpdates(), u.h.updateSource()
-	v := updateView{Version: u.h.version, Build: u.h.build.Number, Channel: u.h.build.Channel, CanUpdate: selfUpdates,
+	v := updateView{SupportsPreview: true, Version: u.h.version, Build: u.h.build.Number, Channel: u.h.build.Channel, CanUpdate: selfUpdates,
+		CanCancel: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		State: u.state, Progress: u.progress, Busy: u.busy, Error: u.errText, Auto: u.settings.auto() && selfUpdates,
 		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, Confirmed: u.confirmed,
-		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy)}
+		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy),
+		Process: u.h.process(time.Now())}
+	if p := u.developmentProgress; p != nil && p.Phase == u.state {
+		progress := *p
+		progress.ElapsedSeconds = max(progress.ElapsedSeconds, int64(time.Since(u.developmentStarted)/time.Second))
+		v.DevelopmentProgress = &progress
+	}
 	v.Source = "release"
 	v.Backup = u.settings.DevelopmentBackup
-	v.Development = &developmentView{Configured: u.developmentConfig() != nil, Branch: "main", CurrentCommit: u.h.build.Commit, CurrentUpdatedAt: u.currentUpdatedAtLocked()}
+	dv := &developmentView{Configured: u.developmentAvailable(), Branch: "main", CurrentCommit: u.h.build.Commit,
+		CurrentUpdatedAt: u.currentUpdatedAtLocked()}
+	if !dv.Configured {
+		dv.Why = u.developmentUnavailableWhy(l)
+	}
+	backupConfig := u.developmentBackupConfigLocked()
+	dv.BackupDirectory, dv.BackupRetain = backupConfig.Directory, backupConfig.Retain
+	dv.BuiltinQuiesce = backupConfig.Builtin && u.developmentQuiesceError(backupConfig) == nil
+	if u.h.cfg != nil {
+		dv.BackupDefaultDirectory = backup.RecommendedDevelopmentBackupDir(u.h.cfg.dir)
+		dv.BackupDirectoryIsDefault = backup.SamePath(backupConfig.Directory, dv.BackupDefaultDirectory)
+	}
+	v.Development = dv
 	if u.developmentLocked() {
 		v.Source, v.CanUpdate, v.Auto, v.AutoNotice = "web-dev", u.developmentAvailable(), u.settings.DevelopmentAuto, false
 	} else {
@@ -774,7 +985,10 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.Busy = []busyItem{}
 	}
 	if !v.CanUpdate && u.developmentLocked() {
-		v.Why = su(l, "err_development_config")
+		v.Why = u.developmentUnavailableWhy(l)
+		if v.Why == "" {
+			v.Why = su(l, "err_development_config")
+		}
 	} else if !v.CanUpdate {
 		v.Why = u.whyNotReason(l)
 	}
@@ -783,11 +997,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.LastCheck = &t
 	}
 	if r := u.release; r != nil {
-		released := r.Manifest.Released
-		v.Latest = &latestView{Version: r.Manifest.Version, Build: r.Manifest.Build, Released: &released, Notes: r.Manifest.Notes,
+		v.Latest = &latestView{Version: r.Manifest.Version, Build: r.Manifest.Build, Notes: r.Manifest.Notes,
 			Newer: u.h.build.Newer(r.Manifest.Build), Bad: slices.Contains(u.settings.Bad, r.Manifest.Build)}
 		if r.Development != nil {
-			v.Latest.Released = nil // checked Git candidates have no publication date
 			v.Latest.Commit, v.Latest.Branch = r.Development.Commit, r.Development.Branch
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
 			v.Latest.BackupID = r.Development.BackupID
@@ -796,6 +1008,8 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 			if r.Manifest.Ancestors != "" {
 				v.Latest.Held = u.developmentHold(r.Manifest)
 			}
+		} else if released := r.Manifest.Released; !released.IsZero() {
+			v.Latest.Released = &released
 		}
 		// A deliberately selected saved program version is not evidence that
 		// the development Git source stopped publishing releases.
@@ -814,6 +1028,19 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		if u.newestImage != "" {
 			v.Latest = &latestView{Version: u.newestImage, Newer: update.NewerVersion(u.newestImage, u.h.version)}
 		}
+	}
+	v.Upgrade = u.upgradeStatus
+	v.State = controlledUpdateState(v.State, v.Upgrade)
+	if u.candidateBlockedLocked(u.release) {
+		v.CanUpdate = false
+		v.Error = su(l, "upgrade_checks_blocked")
+		if u.upgradeProblem != "" {
+			v.Error = su(l, u.upgradeProblem)
+		}
+	}
+	if v.Upgrade != nil && v.Upgrade.Attempt != nil && v.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked {
+		v.Error = su(l, "broadcast_recovery")
+		v.CanUpdate = false
 	}
 	return v
 }

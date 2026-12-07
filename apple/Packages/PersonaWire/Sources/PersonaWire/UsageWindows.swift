@@ -1,5 +1,4 @@
 import Foundation
-import PersonaWire
 
 // Subscription rate-limit windows (#2432, #2595, docs/server/usage-windows.md): GET /api/v1/usage/windows lists the accounts the
 // machines' agents are signed in to, and those an account-pool gateway keeps, with how much of each window (5h, 7d …)
@@ -13,13 +12,18 @@ public nonisolated struct UsageWindow: Decodable, Hashable, Sendable {
     public var resetsAt: Date?
     /// An allowance a provider keeps for one model next to the plan's own (#2595); nil for the plan's window.
     public var model: String?
+    /// The protection line of this window (0...100, #13173): once use reaches it the account is no longer given work.
+    /// Per account and per window; nil when the hub does not say (an older hub).
+    public var protectPercent: Double?
 
     public enum CodingKeys: String, CodingKey {
         case label, model
         case windowMinutes = "window_minutes", usedPercent = "used_percent", resetsAt = "resets_at"
+        case protectPercent = "protect_percent"
     }
 
-    public init(label: String, windowMinutes: Int, usedPercent: Double, resetsAt: Date?, model: String? = nil) {
+    public init(label: String, windowMinutes: Int, usedPercent: Double, resetsAt: Date?, model: String? = nil, protectPercent: Double? = nil) {
+        self.protectPercent = protectPercent
         self.label = label
         self.windowMinutes = windowMinutes
         self.usedPercent = usedPercent
@@ -35,6 +39,7 @@ public nonisolated struct UsageWindow: Decodable, Hashable, Sendable {
         resetsAt = (try? c.decodeIfPresent(String.self, forKey: .resetsAt)).flatMap { $0.flatMap(JSON.parseDate) }
         let m = try c.decodeIfPresent(String.self, forKey: .model)?.trimmingCharacters(in: .whitespaces)
         model = m?.isEmpty == false ? m : nil
+        protectPercent = (try? c.decodeIfPresent(Double.self, forKey: .protectPercent)).flatMap { $0 }.flatMap { (0...100).contains($0) ? $0 : nil }
     }
 
     /// Unique within an account (the same length may come twice: the plan's and one model's).
@@ -105,6 +110,11 @@ public nonisolated enum UsageWindows {
     public static let sampleMaxAge: TimeInterval = 3 * 24 * 3600
     /// From this used percentage a bar turns to the caution colour.
     public static let warnPercent: Double = 80
+    /// The remaining headroom from which a bar is merely calm, as the web's `REMAINING_OK_HEADROOM`: below it the quota
+    /// is close enough to the limit (or its protection line) to earn the sidebar's room.
+    public static let remainingOKHeadroom: Double = 20
+    /// Below this protection-relative headroom the account reads as danger, matching the web's red band.
+    public static let remainingWarnHeadroom: Double = 5
     /// The pace is not judged in the first part of a window: a few minutes in, any use is "ahead".
     public static let paceQuietFraction: Double = 0.05
     /// How far (percentage points) the actual use may be from the expected before it is over / under.
@@ -145,6 +155,12 @@ public nonisolated enum UsageWindows {
         let expected = elapsed / total * 100
         let diff = w.usedPercent - expected
         return Pace(expected: expected, state: diff > paceTolerance ? .over : diff < -paceTolerance ? .under : .on)
+    }
+
+    /// The pace of one of an account's windows, as the cards show it. An out-of-date reading says nothing about how fast it
+    /// is being used now, so a stale account has none (#12411): its numbers and reset stay, faded and dated.
+    public static func pace(_ w: UsageWindow, stale: Bool, now: Date = .now) -> Pace? {
+        stale ? nil : pace(w, now: now)
     }
 
     public static func paceLabel(_ s: PaceState) -> String {
@@ -213,6 +229,116 @@ public nonisolated enum UsageWindows {
         return (plan.isEmpty ? a.windows : plan).map(\.usedPercent).max() ?? 0
     }
 
+    /// The room above protection for this window, on the used-percentage scale: `protect - used`, or `100 - used` when
+    /// the hub reports no protection line. The web computes the same value as remaining minus reserve (#13173).
+    public static func headroom(_ w: UsageWindow) -> Double {
+        (w.protectPercent ?? 100) - w.usedPercent
+    }
+
+    public static func headroom(_ a: UsageAccount) -> Double {
+        tightestWindow(a).map { headroom($0) } ?? 100
+    }
+
+    private struct WindowTightness {
+        let headroom: Double
+        let remaining: Double
+        let paused: Bool
+
+        init(_ window: UsageWindow) {
+            let remaining = Self.roundPct(UsageWindows.remainingPercent(window.usedPercent))
+            let reserve: Double? = if let protect = window.protectPercent, protect.isFinite, (0...100).contains(protect) {
+                Self.roundPct(100 - protect)
+            } else {
+                nil
+            }
+            let headroom = Self.roundPct(remaining - (reserve ?? 0))
+            self.headroom = headroom
+            self.remaining = remaining
+            self.paused = reserve != nil && headroom <= 0
+        }
+
+        private static func roundPct(_ value: Double) -> Double {
+            (value * 1_000_000).rounded() / 1_000_000
+        }
+
+        /// Mirrors `tightestOf` in `web/src/lib/usage-windows.ts`: smaller headroom, then smaller remaining, then paused.
+        func isTighter(than other: Self) -> Bool {
+            if headroom != other.headroom { return headroom < other.headroom }
+            if remaining != other.remaining { return remaining < other.remaining }
+            return paused && !other.paused
+        }
+
+        /// Mirrors the cross-pool selection in `tightestRemaining`: larger headroom, then larger remaining, then unpaused.
+        func isLooser(than other: Self) -> Bool {
+            if headroom != other.headroom { return headroom > other.headroom }
+            if remaining != other.remaining { return remaining > other.remaining }
+            return !paused && other.paused
+        }
+    }
+
+    /// Plan windows take precedence. Within a pool, ties on equal headroom select the smaller remaining percentage and
+    /// then paused over unpaused; across per-model pools the least-constrained pool wins by the reverse tie-break
+    /// (matching `tightestRemaining` in `web/src/lib/usage-windows.ts`).
+    public static func tightestWindow(_ a: UsageAccount) -> UsageWindow? {
+        var pools: [String: (index: Int, tightness: WindowTightness)] = [:]
+        for (index, window) in a.windows.enumerated() {
+            let pool = (window.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let candidate = WindowTightness(window)
+            if let current = pools[pool], !candidate.isTighter(than: current.tightness) { continue }
+            pools[pool] = (index, candidate)
+        }
+        if let plan = pools[""] { return a.windows[plan.index] }
+        let best = pools.values.max { left, right in
+            if right.tightness.isLooser(than: left.tightness) { return true }
+            if left.tightness.isLooser(than: right.tightness) { return false }
+            return left.index > right.index
+        }
+        return best.map { a.windows[$0.index] }
+    }
+
+    /// Whether the sidebar should surface this account: one of its plan windows (or only a model's when there is no
+    /// plan window) has less than the existing calm band left, or its source is degraded. Problem precedence matches the
+    /// web: an unreadable or unreachable source is worth surfacing even while the last saved numbers look calm.
+    public static func needsAttention(_ a: UsageAccount) -> Bool {
+        if let problem = a.problem?.trimmingCharacters(in: .whitespacesAndNewlines), !problem.isEmpty { return true }
+        return headroom(a) < remainingOKHeadroom
+    }
+
+    public enum Tone: Equatable, Sendable { case calm, caution, danger }
+
+    /// How the account's compact meter reads: protection-relative headroom first, with the existing 80%-used warning
+    /// retained when no protection line makes the account tighter.
+    public static func tone(_ a: UsageAccount) -> Tone {
+        let room = headroom(a)
+        if room < remainingWarnHeadroom { return .danger }
+        if room < remainingOKHeadroom || isWarn(fullest(a)) { return .caution }
+        return .calm
+    }
+
+    /// Remaining percentage of a window, clamped to 0...100 (matching the web's `remainingPercent`).
+    public static func remainingPercent(_ usedPercent: Double) -> Double {
+        guard usedPercent.isFinite else { return 100 }
+        return min(100, max(0, 100 - usedPercent))
+    }
+
+    /// How one window's remaining bar reads on the Resources overview card (matching the web's `remainingTone`).
+    public static func windowTone(_ w: UsageWindow) -> Tone {
+        let room = headroom(w)
+        if room < remainingWarnHeadroom { return .danger }
+        if room < remainingOKHeadroom || isWarn(w.usedPercent) { return .caution }
+        return .calm
+    }
+
+    /// Accounts ordered with the tightest remaining headroom first, preserving original order on ties.
+    public static func sortedByTightest(_ accounts: [UsageAccount]) -> [UsageAccount] {
+        accounts.enumerated()
+            .sorted { l, r in
+                let (hl, hr) = (headroom(l.element), headroom(r.element))
+                return hl != hr ? hl < hr : l.offset < r.offset
+            }
+            .map(\.element)
+    }
+
     /// Where an account was seen, for people: the computers that read it by name (an older hub only says "a computer"),
     /// then the gateways'. Never "this device": the numbers were read on a node, not on the device in hand (#1907).
     public static func sourceNames(_ a: UsageAccount) -> [String] {
@@ -239,13 +365,14 @@ public nonisolated enum UsageWindows {
         }
     }
 
-    /// The accounts the bars are drawn for: the `n` with the fullest window, stale ones last. Stable for equal ones.
+    /// The accounts the bars are drawn for: the `n` with the least protection-relative headroom, stale ones last. Stable
+    /// for equal ones.
     public static func top(_ accounts: [UsageAccount], n: Int = 2) -> [UsageAccount] {
         accounts.enumerated()
             .sorted { l, r in
                 if l.element.stale != r.element.stale { return !l.element.stale }
-                let (fl, fr) = (fullest(l.element), fullest(r.element))
-                return fl != fr ? fl > fr : l.offset < r.offset
+                let (hl, hr) = (headroom(l.element), headroom(r.element))
+                return hl != hr ? hl < hr : l.offset < r.offset
             }
             .prefix(n)
             .map(\.element)

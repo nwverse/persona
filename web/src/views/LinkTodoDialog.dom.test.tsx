@@ -111,7 +111,7 @@ describe("Link to to-do", () => {
     expect(rows().map((r) => r.querySelector("span span")?.textContent)).toEqual(["博客迁移到 Astro"]);
     type(search, "没有这个");
     expect(rows()).toHaveLength(0);
-    expect(dialog()!.textContent).toContain("没有符合的待办");
+    expect(dialog()!.textContent).toContain("没有匹配的未完成待办");
   });
 
   it("Escape in the search empties it and keeps the dialog; with nothing typed, Escape closes the dialog", async () => {
@@ -128,6 +128,21 @@ describe("Link to to-do", () => {
 
     escape(search);
     expect(closed).toBe(1);
+  });
+
+  it("finds a to-do by text beyond the projected description", async () => {
+    const projected = todo("report", "Check the release", { notes_preview: "Read the build output" });
+    const full = { ...projected, notes: "Read the build output\n\nRemember the installer regression." };
+    const url = "/api/v1/todos?closed_limit=50";
+    const fetch = vi.fn(async (path: string) => json(path === url ? { todos: [full] } : {}));
+    vi.stubGlobal("fetch", fetch);
+    await open([projected, ...Array.from({ length: LINK_SEARCH_FROM - 1 }, (_, i) => todo(`t${i}`, `待办 ${i}`))]);
+    expect(fetch.mock.calls.filter(([path]) => path === url)).toHaveLength(0);
+    const search = dialog()!.querySelector<HTMLInputElement>('input[placeholder="搜索未完成的待办"]')!;
+    type(search, "installer regression");
+    await act(async () => {});
+    expect(fetch.mock.calls.filter(([path]) => path === url)).toHaveLength(1);
+    expect(rows().map((row) => row.querySelector("span span")?.textContent)).toEqual([projected.title]);
   });
 });
 

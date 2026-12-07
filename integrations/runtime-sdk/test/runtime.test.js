@@ -273,6 +273,44 @@ test('a wake batch reaches a watcher before the first live text of the new excha
   assert.deepEqual(events[0].params.items.map(item => item.id), ['reply#0', 'reply#-1'])
 })
 
+test('live text waits for held catch-up wake batches and flushes pending items before sending delta', async (t) => {
+  const n = await startFakeNode(t)
+  let releaseCatchup
+  let inCatchup = false
+  const catchup = new Promise((resolve) => { releaseCatchup = resolve })
+  const rt = createRuntime(minimal({
+    items: async () => {
+      inCatchup = true
+      await catchup
+      return { items: [{ id: 'reply#0', seq: 1, kind: 'text' }], history: 'h', to_seq: 1 }
+    },
+  }), { runtime: 'toy', socketPath: n.path })
+  t.after(() => { releaseCatchup?.(); rt.stop() })
+  rt.start()
+  await n.ready
+  const watching = n.peer.call('session.watch', { session_id: 's1', since_seq: 0 })
+  await until('driver is catching up', () => inCatchup)
+  rt.append('s1', { items: [{ id: 'reply#-1', seq: 2, kind: 'notice', wake: true }], fromSeq: 1, toSeq: 2, history: 'h' })
+  rt.stream('s1', 'Resumed progress.')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(n.all('session.delta').length, 0, 'delta must not overtake held wake items during catch-up')
+  releaseCatchup()
+  await watching
+  await until('resumed progress streams after wake', () => n.last('session.delta')?.text === 'Resumed progress.')
+  const events = n.events.filter((entry) => entry.event === 'session.items' || entry.event === 'session.delta')
+  assert.deepEqual(events.map((entry) => entry.event), ['session.items', 'session.delta'])
+  assert.equal(events[0].params.items.some((item) => item.wake === true), true)
+
+  // A buffered non-wake batch must also flush before a following live delta.
+  const before = n.events.length
+  rt.append('s1', { items: [{ id: 'step#0', seq: 3, kind: 'thinking', text: 'Working' }], fromSeq: 2, toSeq: 3, history: 'h' })
+  rt.stream('s1', 'Next line.')
+  await until('next delta arrives after buffered item', () => n.last('session.delta')?.text === 'Next line.')
+  const tail = n.events.slice(before).filter((entry) => entry.event === 'session.items' || entry.event === 'session.delta')
+  assert.deepEqual(tail.map((entry) => entry.event), ['session.items', 'session.delta'])
+  assert.deepEqual(tail[0].params.items.map((item) => item.id), ['step#0'])
+})
+
 test('in-place item updates under the same history go out without advancing seq and coalesce by id', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal({ items: async () => ({ items: [], history: 'h1', to_seq: 5 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
@@ -812,9 +850,29 @@ test('page: from the end by turns or limit, back from a seq, forward with a cut,
   assert.deepEqual([fwd.from_seq, fwd.to_seq, fwd.more_after, fwd.items.length], [4, 9, false, 2])
   const span = page(all, { from_seq: 2, through_seq: 3 }, at)
   assert.deepEqual(span.items.map((i) => i.seq), [2, 3])
+  assert.deepEqual([span.history, span.from_seq, span.to_seq, span.more], ['h', 1, 3, false])
   const many = Array.from({ length: 600 }, (_, i) => it(i + 1, 'assistant'))
   const cut = page(many, { after_seq: 0 }, { history: 'h', toSeq: 600 })
   assert.deepEqual([cut.items.length, cut.more_after, cut.to_seq], [500, true, 500])
+})
+
+test('fold range pages keep sequence groups intact and cover gaps up to the transcript tip', async () => {
+  const { page } = await import('../index.js')
+  const all = Array.from({ length: 1000 }, (_, i) => ({ seq: i + 1 }))
+  all.push({ seq: 1000 }, { seq: 1002 })
+  const state = { history: 'h', toSeq: 1005 }
+
+  const first = page(all, { through_seq: 1007 }, state)
+  assert.deepEqual([first.history, first.from_seq, first.to_seq, first.more], ['h', 0, 1000, true])
+  assert.deepEqual(first.items, all.slice(0, 1001))
+  const rest = page(all, { from_seq: first.to_seq + 1, through_seq: 1007 }, state)
+  assert.deepEqual(rest, { items: [{ seq: 1002 }], more: false, history: 'h', from_seq: 1000, to_seq: 1005 })
+
+  const wholeGroup = page(all, { through_seq: 1001 }, state)
+  assert.deepEqual([wholeGroup.history, wholeGroup.from_seq, wholeGroup.to_seq, wholeGroup.more], ['h', 0, 1001, false])
+  assert.deepEqual(wholeGroup.items, first.items)
+  const pastTip = page(all, { from_seq: 1008, through_seq: 1010 }, state)
+  assert.deepEqual(pastTip, { items: [], more: false, history: 'h', from_seq: 1005, to_seq: 1005 })
 })
 
 test('a runtime that requires a node feature stays off an older node until a new one replaces the socket', async (t) => {
@@ -858,6 +916,131 @@ test('a send is made once per client_msg_id: a retry gets the first answer, a fa
   assert.equal(calls, 3)
   assert.equal(rt.touched('s1'), true)
   assert.equal(rt.touched('s2'), false)
+})
+
+test('an in-doubt send stays cached, while an explicit non-delivery may go again', async (t) => {
+  const n = await startFakeNode(t)
+  const calls = new Map()
+  const rt = createRuntime({ ...minimal(), send: async ({ client_msg_id: id }) => {
+    calls.set(id, (calls.get(id) ?? 0) + 1)
+    throw new RpcError(`send ${id}`, 'send_failed', { delivered: id })
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const send = async (id) => {
+    const err = await n.peer.call('session.send', { session_id: 's1', text: 'x', client_msg_id: id }).then(() => undefined, (err) => err)
+    assert.ok(err, 'the send must fail')
+    assert.equal(err.code, 'send_failed')
+    assert.equal(err.message, `send ${id}`)
+    assert.deepEqual(err.data, { delivered: id })
+    return err
+  }
+  const first = await send('unknown')
+  const retry = await send('unknown')
+  assert.deepEqual({ message: retry.message, code: retry.code, data: retry.data },
+    { message: first.message, code: first.code, data: first.data })
+  assert.equal(calls.get('unknown'), 1, 'an in-doubt retry returns the original outcome without calling the driver')
+  await send('none')
+  await send('none')
+  assert.equal(calls.get('none'), 2, 'an explicit non-delivery may be retried')
+})
+
+test('an in-doubt send stays cached across a node-only restart', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync('/tmp/jrt-')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'runtime.sock')
+  const first = await startFakeNode(t, { path })
+  let calls = 0
+  const rt = createRuntime({ ...minimal(), send: async () => {
+    calls++
+    throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+  } }, { runtime: 'toy', socketPath: path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await first.ready
+  const params = { session_id: 's1', text: 'x', client_msg_id: 'm-unknown' }
+  const send = (node) => assert.rejects(node.peer.call('session.send', params),
+    (err) => err.code === 'send_failed' && err.data?.delivered === 'unknown')
+  await send(first)
+  first.peer.close(new Error('node restarts'))
+  await until('node disconnected', () => !rt.connected)
+  first.close()
+  rmSync(path, { force: true })
+  const second = await startFakeNode(t, { path })
+  await second.ready
+  await send(second)
+  assert.equal(calls, 1, 'the live companion answers the retry from its cache')
+})
+
+test('session.send_unseen supersedes only a completed in-doubt send', async (t) => {
+  const n = await startFakeNode(t)
+  let calls = 0
+  const rt = createRuntime({ ...minimal(), send: async () => {
+    calls++
+    if (calls === 1) throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+  const params = { session_id: 's1', text: 'x', client_msg_id: 'm-superseded' }
+  await assert.rejects(n.peer.call('session.send', params), (err) => err.data?.delivered === 'unknown')
+  await assert.rejects(n.peer.call('session.send', params), (err) => err.data?.delivered === 'unknown')
+  assert.equal(calls, 1)
+  assert.deepEqual(await n.peer.call('session.send_unseen', params), { ok: true })
+  assert.equal(calls, 2, 'the checked owner-forced retry calls the driver')
+  await n.peer.call('session.send', params)
+  await n.peer.call('session.send_unseen', params)
+  assert.equal(calls, 2, 'neither retry supersedes the acknowledged attempt')
+})
+
+test('session.send_unseen does not supersede a pending send', async (t) => {
+  const n = await startFakeNode(t)
+  let calls = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const rt = createRuntime({ ...minimal(), send: async () => {
+    calls++
+    await gate
+    throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+  const params = { session_id: 's1', text: 'x', client_msg_id: 'm-pending' }
+  const first = n.peer.call('session.send', params)
+  await until('the original driver call', () => calls === 1)
+  const superseding = n.peer.call('session.send_unseen', params)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  release()
+  await Promise.all([
+    assert.rejects(first, (err) => err.data?.delivered === 'unknown'),
+    assert.rejects(superseding, (err) => err.data?.delivered === 'unknown'),
+  ])
+  assert.equal(calls, 1, 'the checked retry waits for the pending attempt instead of replacing it')
+})
+
+test('an in-doubt send expires after ten minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const n = await startFakeNode(t)
+  let calls = 0
+  const rt = createRuntime({ ...minimal(), send: async () => {
+    calls++
+    if (calls === 1) throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+  const params = { session_id: 's1', text: 'x', client_msg_id: 'm-expiry' }
+  await assert.rejects(n.peer.call('session.send', params), (err) => err.data?.delivered === 'unknown')
+  t.mock.timers.tick(10 * 60 * 1000)
+  await assert.rejects(n.peer.call('session.send', params), (err) => err.data?.delivered === 'unknown')
+  assert.equal(calls, 1, 'the outcome remains cached through the TTL boundary')
+  t.mock.timers.tick(1)
+  assert.deepEqual(await n.peer.call('session.send', params), { ok: true })
+  assert.equal(calls, 2, 'an expired in-doubt outcome no longer blocks a resend')
 })
 
 test('recent: pinned and phone-touched sessions always, the rest by age up to the limit, newest first', async (t) => {
@@ -970,6 +1153,18 @@ test('a runtime running several agents: launchers in hello and when they change,
   rt.launchersChanged([{ name: 'paseo-codex', agent: 'paseo' }])
   await until('runtime.launchers', () => n.last('runtime.launchers'))
   assert.deepEqual(n.last('runtime.launchers').launchers, [{ name: 'paseo-codex', agent: 'paseo' }])
+})
+
+test('session.modes forwards optional settled permission_mode returned by the driver (#17239)', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({
+    modes: async (p) => (p.permission_mode === 'auto' ? { permission_mode: 'bypassPermissions' } : undefined),
+  }), { runtime: 'agy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', permission_mode: 'auto' }), { ok: true, permission_mode: 'bypassPermissions' })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', permission_mode: 'plan' }), { ok: true })
 })
 
 test('archive: caps.archive only with both ways, calls reach the driver, one way alone is not offered', async (t) => {
@@ -1289,17 +1484,18 @@ test('send_and_interrupt_say_queued_and_settled_as_the_driver_does', async (t) =
   assert.deepEqual(await n.peer.call('session.interrupt', { session_id: 's1' }), { ok: true, settled: true })
 })
 
-test('supervision_policy is advertised only when both assistant and supervisionPolicy are enabled (#11173)', async (t) => {
+test('supervision_policy and assistant_environment are explicit assistant-only capabilities', async (t) => {
   const full = await startFakeNode(t)
   const capable = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true },
+    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
   )
   t.after(() => capable.stop())
   capable.start()
   await full.ready
   assert.equal(full.hello.caps.assistant, true)
   assert.equal(full.hello.caps.supervision_policy, true)
+  assert.equal(full.hello.caps.assistant_environment, true)
 
   const legacy = await startFakeNode(t)
   const plainAsst = createRuntime(
@@ -1311,26 +1507,604 @@ test('supervision_policy is advertised only when both assistant and supervisionP
   await legacy.ready
   assert.equal(legacy.hello.caps.assistant, true)
   assert.equal(legacy.hello.caps.supervision_policy, undefined, 'absent unless explicitly opted in')
+  assert.equal(legacy.hello.caps.assistant_environment, undefined, 'environment is absent unless explicitly opted in')
 
   const noAsst = await startFakeNode(t)
   const nonAsst = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true },
+    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true, assistantEnvironment: true },
   )
   t.after(() => nonAsst.stop())
   nonAsst.start()
   await noAsst.ready
   assert.equal(noAsst.hello.caps.assistant, false)
   assert.equal(noAsst.hello.caps.supervision_policy, undefined, 'never advertised without assistant')
+  assert.equal(noAsst.hello.caps.assistant_environment, undefined)
 
   const noSend = await startFakeNode(t)
   const incomplete = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }) }),
-    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true },
+    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
   )
   t.after(() => incomplete.stop())
   incomplete.start()
   await noSend.ready
   assert.equal(noSend.hello.caps.assistant, false)
   assert.equal(noSend.hello.caps.supervision_policy, undefined, 'never advertised when start/send are incomplete')
+  assert.equal(noSend.hello.caps.assistant_environment, undefined)
+})
+
+test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {
+  const remote = await startFakeNode(t)
+  const rt = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'remote-like', socketPath: remote.path, retryMs: 20, assistant: true, remoteAgent: true },
+  )
+  t.after(() => rt.stop())
+  rt.start()
+  await remote.ready
+  assert.equal(remote.hello.caps.assistant, true)
+  assert.equal(remote.hello.caps.remote_agent, true)
+  assert.equal(remote.hello.caps.assistant_environment, undefined)
+
+  const plain = await startFakeNode(t)
+  const local = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'local-like', socketPath: plain.path, retryMs: 20, assistant: true },
+  )
+  t.after(() => local.stop())
+  local.start()
+  await plain.ready
+  assert.equal(plain.hello.caps.remote_agent, undefined, 'absent unless explicitly opted in')
+
+  const noAsst = await startFakeNode(t)
+  const nonAsst = createRuntime(minimal(), { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, remoteAgent: true })
+  t.after(() => nonAsst.stop())
+  nonAsst.start()
+  await noAsst.ready
+  assert.equal(noAsst.hello.caps.remote_agent, undefined, 'never advertised without assistant')
+
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, assistantEnvironment: true }),
+    /remoteAgent and assistantEnvironment cannot be combined/)
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, listen: { token: 't' } }),
+    /listening runtime cannot be a remote agent/)
+})
+
+test('hello carries codex_claims only when codexClaims names an app-server instance (#12571)', async (t) => {
+  const plain = await startFakeNode(t)
+  const unclaimed = createRuntime(minimal(), { runtime: 'plain', socketPath: plain.path, retryMs: 20 })
+  t.after(() => unclaimed.stop())
+  unclaimed.start()
+  await plain.ready
+  assert.equal(plain.hello.codex_claims, undefined, 'absent without the option')
+
+  const n = await startFakeNode(t, { features: ['prefer_running', 'codex_claims'] })
+  let asked = 0
+  const rt = createRuntime(minimal(), {
+    runtime: 'codexd',
+    socketPath: n.path,
+    retryMs: 20,
+    codexClaims: () => {
+      asked++
+      return [{ home: '/srv/codex', endpoint: 'unix:///srv/codex/app.sock' }, { endpoint: 'ws://127.0.0.1:4500', note: 'x' }, { home: 7 }, null, {}]
+    },
+  })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(n.hello.codex_claims, [{ home: '/srv/codex', endpoint: 'unix:///srv/codex/app.sock' }, { endpoint: 'ws://127.0.0.1:4500' }],
+    'only the entries that name a home or an endpoint, with nothing else')
+  assert.equal(asked, 1, 'a function is asked once per hello')
+  await until('the node took the claims', () => rt.nodeHas('codex_claims'))
+
+  const old = await startFakeNode(t)
+  const listed = createRuntime(minimal(), { runtime: 'listed', socketPath: old.path, retryMs: 20, codexClaims: [{ home: '/srv/codex' }] })
+  t.after(() => listed.stop())
+  listed.start()
+  await old.ready
+  assert.deepEqual(old.hello.codex_claims, [{ home: '/srv/codex' }], 'a list is sent as it is')
+  assert.equal(listed.nodeHas('codex_claims'), false, 'a node without the feature ignores the claims')
+
+  for (const codexClaims of [[], [{}], () => { throw new Error('not yet') }]) {
+    const none = await startFakeNode(t)
+    const logged = []
+    const quiet = createRuntime(minimal(), { runtime: 'none', socketPath: none.path, retryMs: 20, codexClaims, log: (line) => logged.push(line) })
+    t.after(() => quiet.stop())
+    quiet.start()
+    await none.ready
+    assert.equal(none.hello.codex_claims, undefined, 'nothing to claim sends no codex_claims')
+    if (typeof codexClaims === 'function') assert.ok(logged.some((line) => line.includes('codexClaims: not yet')), 'a failing function is logged')
+  }
+})
+
+test('compactionSettled notifies the node with session_id and optional error', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  assert.equal(rt.compactionSettled('s1'), false)
+  assert.equal(rt.compactionSettled(''), false)
+  assert.equal(rt.compactionSettled(null), false)
+  await rt.start()
+  await n.ready
+  assert.equal(rt.compactionSettled('s1'), true)
+  assert.equal(rt.compactionSettled('s1', 'boom'), true)
+  await until('both compaction settlement events received', () => n.all('session.compaction.settled').length === 2)
+  assert.deepEqual(n.all('session.compaction.settled'), [
+    { session_id: 's1' },
+    { session_id: 's1', error: 'boom' },
+  ])
+})
+
+test('hello advertises inbox_policy only with assistant and attestOrigin calls session.attest_origin', async (t) => {
+  const n = await startFakeNode(t, { features: ['inbox_policy'] })
+  const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }), {
+    runtime: 'agy', assistant: true, inboxPolicy: true, socketPath: n.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  await assert.rejects(rt.attestOrigin({ session_id: 's1', origin: 'inbox', origin_token: 'tok-1', worker_pid: 42 }), /not connected/)
+  await rt.start()
+  await n.ready
+  assert.equal(n.hello.caps.assistant, true)
+  assert.equal(n.hello.caps.inbox_policy, true)
+  await until('runtime received hello features', () => rt.nodeHas('inbox_policy'))
+
+  const res = await rt.attestOrigin({ session_id: 's1', origin: 'inbox', origin_token: 'tok-1', worker_pid: 42 })
+  assert.deepEqual(res, { ok: true })
+  assert.deepEqual(n.attestations, [{ session_id: 's1', origin: 'inbox', origin_token: 'tok-1', worker_pid: 42 }])
+
+  // Non-true ok reply MUST reject fail-closed (JS-MINOR-5).
+  for (const badReply of [{ ok: false }, {}, null]) {
+    n.attestOrigin = () => badReply
+    await assert.rejects(
+      rt.attestOrigin({ session_id: 's1', origin: 'inbox', origin_token: 'tok-bad-reply', worker_pid: 42 }),
+      (err) => err.code === 'origin_attestation_rejected',
+    )
+  }
+  n.attestOrigin = () => ({ ok: true })
+
+  for (const bad of [
+    null,
+    { session_id: '', origin: 'inbox', origin_token: 'tok-1', worker_pid: 42 },
+    { session_id: 's1', origin: '', origin_token: 'tok-1', worker_pid: 42 },
+    { session_id: 's1', origin: 'inbox', origin_token: '', worker_pid: 42 },
+    { session_id: 's1', origin: 'inbox', origin_token: 'tok-1', worker_pid: 0 },
+  ]) {
+    await assert.rejects(rt.attestOrigin(bad), TypeError)
+  }
+
+  // session.start with origin: 'inbox' arriving during runtime.hello waits for handshake completion (JS-MINOR-5).
+  let startSawReady = null
+  const holdNode = await startFakeNode(t, { features: ['inbox_policy'] })
+  const handshake = Promise.withResolvers()
+  const holdRt = createRuntime(minimal({
+    start: async () => {
+      startSawReady = holdRt.nodeHas('inbox_policy')
+      return { session: { session_id: 's-inbox-race', status: 'idle' } }
+    },
+    send: async () => {},
+  }), {
+    runtime: 'agy-race', assistant: true, inboxPolicy: true, socketPath: holdNode.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => holdRt.stop())
+  await holdRt.start()
+  await holdNode.ready
+  holdNode.holdHello = handshake.promise
+  holdNode.peer.close()
+  await until('second hello pending', () => holdNode.hellos === 2)
+  const connecting = [...holdNode.peers].find((p) => !p.closed)
+  const startCall = connecting.call('session.start', { session_id: 's-inbox-race', origin: 'inbox', origin_token: 'tok-race' })
+  await connecting.call('session.unwatch', { session_id: 's-inbox-race' })
+  assert.equal(startSawReady, null, 'inbox session.start must wait until runtime.hello completes')
+  handshake.resolve()
+  await startCall
+  assert.equal(startSawReady, true, 'driver.start must observe negotiated nodeFeatures after hello')
+
+  const noAsstNode = await startFakeNode(t)
+  const noAsst = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), {
+    runtime: 'toy', assistant: false, inboxPolicy: true, socketPath: noAsstNode.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => noAsst.stop())
+  await noAsst.start()
+  await noAsstNode.ready
+  assert.equal(noAsstNode.hello.caps.inbox_policy, undefined)
+})
+
+test('session.send dedup refreshes origin_token on an in-flight call when a retry arrives with a newer token', async (t) => {
+  const n = await startFakeNode(t, { features: ['inbox_policy'] })
+  let gate = Promise.withResolvers()
+  let entered = Promise.withResolvers()
+  let calls = 0
+  let lastParams = null
+  const rt = createRuntime(minimal({
+    start: async () => ({ session: { session_id: 's-dedup', status: 'idle' } }),
+    send: async (params) => {
+      calls++
+      lastParams = params
+      entered.resolve()
+      await gate.promise
+      return { ok: true }
+    },
+  }), {
+    runtime: 'agy-dedup', assistant: true, inboxPolicy: true, socketPath: n.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+
+  // 1. In-flight inbox send with unconsumed origin_token accepts refresh from matching inbox retry,
+  //    rejects mismatched session_id/origin, and releases entry.params after completion.
+  const first = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-stale-1',
+    inbox_policy: { deny_read_paths: ['/old'] },
+  })
+  await entered.promise
+
+  const mismatchSession = n.peer.call('session.send', {
+    session_id: 's-other',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-wrong-session',
+  })
+  const mismatchOrigin = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'user',
+    origin_token: 'tok-wrong-origin',
+    inbox_policy: { deny_read_paths: ['/bad'] },
+  })
+
+  const retry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-fresh-2',
+    inbox_policy: { deny_read_paths: ['/fresh'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  gate.resolve()
+  await Promise.all([first, mismatchSession, mismatchOrigin, retry])
+  assert.equal(calls, 1)
+  assert.equal(lastParams.origin_token, 'tok-fresh-2')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // After settlement, a subsequent cached retry MUST NOT mutate the completed call's params (entry.params released).
+  const settledParamsRef = lastParams
+  await n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-1',
+    text: 'hello',
+    origin: 'inbox',
+    origin_token: 'tok-after-done',
+    inbox_policy: { deny_read_paths: ['/after'] },
+  })
+  assert.equal(settledParamsRef.origin_token, 'tok-fresh-2')
+  assert.deepEqual(settledParamsRef.inbox_policy, { deny_read_paths: ['/fresh'] })
+
+  // 2. Once driver.send consumes/clears origin_token (post-attestation), an in-flight retry MUST NOT backfill it.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const consumedCall = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-once-consumed',
+    inbox_policy: { deny_read_paths: ['/orig'] },
+  })
+  await entered.promise
+  lastParams.origin_token = ''
+  const lateRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-retry-2',
+    text: 'consumed',
+    origin: 'inbox',
+    origin_token: 'tok-late-backfill',
+    inbox_policy: { deny_read_paths: ['/backfill'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, '', 'consumed origin_token must not be backfilled')
+  assert.deepEqual(lastParams.inbox_policy, { deny_read_paths: ['/orig'] }, 'inbox_policy must not be overwritten after token consumption')
+  gate.resolve()
+  await Promise.all([consumedCall, lateRetry])
+
+  // 3. Non-inbox sends MUST NEVER store/mutate inbox_policy even if a retry carries origin_token.
+  gate = Promise.withResolvers()
+  entered = Promise.withResolvers()
+  const nonInbox = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-1',
+  })
+  await entered.promise
+  const nonInboxRetry = n.peer.call('session.send', {
+    session_id: 's-dedup',
+    client_msg_id: 'cm-non-inbox',
+    text: 'ordinary',
+    origin: 'user',
+    origin_token: 'tok-non-inbox-2',
+    inbox_policy: { deny_read_paths: ['/injected'] },
+  })
+  await n.peer.call('session.unwatch', { session_id: 's-dedup' })
+  assert.equal(lastParams.origin_token, 'tok-non-inbox-1', 'non-inbox send must not refresh origin_token')
+  assert.equal(lastParams.inbox_policy, undefined, 'non-inbox send must never receive inbox_policy')
+  gate.resolve()
+  await Promise.all([nonInbox, nonInboxRetry])
+})
+
+test('hello advertises guest_isolation only with assistant and attestGuest calls session.attest_guest', async (t) => {
+  const n = await startFakeNode(t, { features: ['guest_isolation'] })
+  const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }), {
+    runtime: 'agy', assistant: true, guestIsolation: true, socketPath: n.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => rt.stop())
+  await assert.rejects(
+    rt.attestGuest({ session_id: 's1', kind: 'meeting_room', tools: ['meeting_say'], guest_token: 'gtok-1', worker_pid: 42 }),
+    /not connected/,
+  )
+  await rt.start()
+  await n.ready
+  assert.equal(n.hello.caps.assistant, true)
+  assert.equal(n.hello.caps.guest_isolation, true)
+  await until('runtime received hello features', () => rt.nodeHas('guest_isolation'))
+
+  const res = await rt.attestGuest({ session_id: 's1', kind: 'meeting_room', tools: ['meeting_say', 'meeting_skip'], guest_token: 'gtok-1', worker_pid: 42 })
+  assert.deepEqual(res, { ok: true })
+  assert.deepEqual(n.guestAttestations, [{ session_id: 's1', kind: 'meeting_room', tools: ['meeting_say', 'meeting_skip'], guest_token: 'gtok-1', worker_pid: 42 }])
+
+  for (const badReply of [{ ok: false }, {}, null]) {
+    n.attestGuest = () => badReply
+    await assert.rejects(
+      rt.attestGuest({ session_id: 's1', kind: 'meeting_room', tools: ['meeting_say'], guest_token: 'gtok-bad', worker_pid: 42 }),
+      (err) => err.code === 'guest_attestation_rejected',
+    )
+  }
+  n.attestGuest = () => ({ ok: true })
+
+  for (const bad of [
+    null,
+    { session_id: '', kind: 'meeting_room', tools: ['meeting_say'], guest_token: 'gtok-1', worker_pid: 42 },
+    { session_id: 's1', kind: '', tools: ['meeting_say'], guest_token: 'gtok-1', worker_pid: 42 },
+    { session_id: 's1', kind: 'meeting_room', tools: [], guest_token: 'gtok-1', worker_pid: 42 },
+    { session_id: 's1', kind: 'meeting_room', tools: [''], guest_token: 'gtok-1', worker_pid: 42 },
+    { session_id: 's1', kind: 'meeting_room', tools: ['meeting_say'], guest_token: '', worker_pid: 42 },
+    { session_id: 's1', kind: 'meeting_room', tools: ['meeting_say'], guest_token: 'gtok-1', worker_pid: 0 },
+  ]) {
+    await assert.rejects(rt.attestGuest(bad), TypeError)
+  }
+
+  let startSawReady = null
+  const holdNode = await startFakeNode(t, { features: ['guest_isolation'] })
+  const handshake = Promise.withResolvers()
+  const holdRt = createRuntime(minimal({
+    start: async () => {
+      startSawReady = holdRt.nodeHas('guest_isolation')
+      return { session: { session_id: 's-guest-race', status: 'idle' } }
+    },
+    send: async () => {},
+  }), {
+    runtime: 'agy-guest-race', assistant: true, guestIsolation: true, socketPath: holdNode.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => holdRt.stop())
+  await holdRt.start()
+  await holdNode.ready
+  holdNode.holdHello = handshake.promise
+  holdNode.peer.close()
+  await until('second hello pending', () => holdNode.hellos === 2)
+  const connecting = [...holdNode.peers].find((p) => !p.closed)
+  const startCall = connecting.call('session.start', { session_id: 's-guest-race', guest_policy: { kind: 'meeting_room', tools: ['meeting_say'] }, guest_token: 'gtok-race' })
+  await connecting.call('session.unwatch', { session_id: 's-guest-race' })
+  assert.equal(startSawReady, null, 'guest session.start must wait until runtime.hello completes')
+  handshake.resolve()
+  await startCall
+  assert.equal(startSawReady, true, 'driver.start must observe negotiated nodeFeatures after hello')
+
+  const noAsstNode = await startFakeNode(t)
+  const noAsst = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), {
+    runtime: 'toy', assistant: false, guestIsolation: true, socketPath: noAsstNode.path, retryMs: 20, refreshMs: 0,
+  })
+  t.after(() => noAsst.stop())
+  await noAsst.start()
+  await noAsstNode.ready
+  assert.equal(noAsstNode.hello.caps.guest_isolation, undefined)
+})
+
+test('append reports whether items were accepted and unwatched append does not postpone urgent session pushes', async (t) => {
+  const n = await startFakeNode(t)
+  let releaseCatchup
+  let inCatchup = false
+  const catchup = new Promise((resolve) => { releaseCatchup = resolve })
+  const rt = createRuntime(minimal({
+    cursor: async () => {
+      inCatchup = true
+      await catchup
+      return { seq: 5, history: 'h1' }
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 50, refreshMs: 0 })
+  t.after(() => { releaseCatchup?.(); rt.stop() })
+  rt.start()
+  await n.ready
+
+  // Unwatched session -> returns false.
+  assert.equal(rt.append('s1', { items: [{ id: 'i1', seq: 1 }], fromSeq: 0, toSeq: 1, history: 'h1' }), false)
+
+  // Unwatched append must not postpone an already-scheduled urgent sessionsChanged(0) push.
+  const beforeLists = n.all('runtime.sessions').length
+  rt.sessionsChanged(0)
+  assert.equal(rt.append('s1', { items: [{ id: 'i1', seq: 1 }], fromSeq: 0, toSeq: 1, history: 'h1' }), false)
+  await until('urgent sessions push arrives promptly', () => n.all('runtime.sessions').length > beforeLists, 500)
+
+  // Transcript-only watch -> returns false.
+  await n.peer.call('session.watch', { session_id: 's1', transcript: true })
+  assert.equal(rt.append('s1', { items: [{ id: 'i2', seq: 2 }], fromSeq: 1, toSeq: 2, history: 'h1' }), false)
+
+  // Live watch while catching up -> held in w.held and returns true.
+  const watching = n.peer.call('session.watch', { session_id: 's1', since_seq: 0 })
+  await until('driver is catching up', () => inCatchup)
+  assert.equal(rt.append('s1', { items: [{ id: 'i6', seq: 6 }], fromSeq: 5, toSeq: 6, history: 'h1' }), true)
+  releaseCatchup()
+  await watching
+  await until('held item flushed after catch-up', () => n.all('session.items').length === 1)
+
+  // Already-covered seq without update: true -> ignored, returns false.
+  assert.equal(rt.append('s1', { items: [{ id: 'i6', seq: 6 }], fromSeq: 5, toSeq: 6, history: 'h1' }), false)
+
+  // Same-seq in-place update with update: true -> accepted, returns true.
+  assert.equal(rt.append('s1', { items: [{ id: 'i6', seq: 6, text: 'final' }], fromSeq: 6, toSeq: 6, history: 'h1', update: true }), true)
+  await until('in-place update delivered', () => n.all('session.items').length === 2)
+
+  // After unwatch -> returns false again.
+  await n.peer.call('session.unwatch', { session_id: 's1' })
+  assert.equal(rt.append('s1', { items: [{ id: 'i7', seq: 7 }], fromSeq: 6, toSeq: 7, history: 'h1' }), false)
+})
+
+test('append with reset: true emits a lightweight history-reset span without leaking reset on the wire', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({
+    cursor: async () => ({ seq: 20, history: 'h2' }),
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+
+  await n.peer.call('session.watch', { session_id: 's1', since_seq: 0 })
+  assert.equal(rt.append('s1', { items: [], fromSeq: 20, toSeq: 20, history: 'h2', reset: true }), true)
+  await until('lightweight history reset delivered', () => n.all('session.items').length === 1)
+  assert.deepEqual(n.all('session.items')[0], {
+    session_id: 's1',
+    items: [],
+    from_seq: 20,
+    to_seq: 20,
+    history: 'h2',
+  })
+})
+
+test('session.start receives rpc.cancel signal and runtime.binary_update is advertised when implemented', async (t) => {
+  const n = await startFakeNode(t, { cancels: ['session.start'] })
+  let startAborted = false
+  let updatedPath = ''
+  const rt = createRuntime(minimal({
+    start: async (_params, _onEarlyId, { signal }) => {
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          startAborted = true
+          reject(signal.reason)
+        }, { once: true })
+      })
+    },
+    updateBinary: async ({ path }) => {
+      updatedPath = path
+      return { ok: true, binary_gen: 1 }
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+
+  assert.equal(n.hello.caps.binary_update, true)
+  const updated = await n.peer.call('runtime.binary_update', { path: '/opt/new/agy' })
+  assert.deepEqual(updated, { ok: true, binary_gen: 1 })
+  assert.equal(updatedPath, '/opt/new/agy')
+
+  await assert.rejects(n.peer.call('session.start', { cwd: '/tmp' }, { timeoutMs: 40 }), (err) => err.code === 'timeout')
+  await until('driver.start signal aborted by rpc.cancel', () => startAborted)
+})
+
+test('session.start strips timeout_ms, clamps huge values, and fires deadline AbortSignal', async (t) => {
+  const n = await startFakeNode(t, { cancels: ['session.start'] })
+  const calls = []
+  const rt = createRuntime(minimal({
+    start: async (params, _onEarlyId, ctx) => {
+      const entry = { params, timeoutMs: ctx?.timeoutMs, remaining: ctx?.remainingMs?.(), aborted: false, reason: null }
+      calls.push(entry)
+      await new Promise((resolve) => {
+        ctx.signal.addEventListener('abort', () => {
+          entry.aborted = true
+          entry.reason = ctx.signal.reason
+          resolve()
+        }, { once: true })
+      })
+      throw ctx.signal.reason
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+
+  // 1. timeout_ms is stripped from driver params and aborts startCtx.signal with code 'timeout'.
+  await assert.rejects(
+    n.peer.call('session.start', { cwd: '/w/a', timeout_ms: 50 }, { timeoutMs: 5000 }),
+    (err) => err?.code === 'timeout',
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(Object.hasOwn(calls[0].params, 'timeout_ms'), false)
+  assert.equal(calls[0].timeoutMs, 50)
+  assert.ok(calls[0].remaining > 0 && calls[0].remaining <= 50)
+  assert.equal(calls[0].aborted, true)
+  assert.equal(calls[0].reason?.code, 'timeout')
+
+  // 2. Huge timeout_ms (> 2^31 - 1) is clamped to 2147483647 without overflowing to immediate 1ms abort.
+  const warnings = []
+  const onWarning = (w) => warnings.push(w)
+  process.on('warning', onWarning)
+  try {
+    const ac = new AbortController()
+    const p = n.peer.call('session.start', { cwd: '/w/b', timeout_ms: 1e12 }, { timeoutMs: 5000, signal: ac.signal })
+    await until('second start reached driver', () => calls.length === 2)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(calls[1].timeoutMs, 2147483647)
+    assert.equal(calls[1].aborted, false)
+    assert.equal(warnings.filter((w) => w.name === 'TimeoutOverflowWarning').length, 0)
+    ac.abort(new Error('cancel-huge'))
+    await assert.rejects(p, /cancel-huge/)
+    await until('second start cancelled by rpc.cancel', () => calls[1].aborted)
+  } finally {
+    process.off('warning', onWarning)
+  }
+})
+
+test('poolsChanged reports worker pools to a node that takes them, again after every connect, and never to one that does not', async (t) => {
+  const n = await startFakeNode(t, { features: ['runtime_pools'] })
+  const rt = createRuntime(minimal(), { runtime: 'pooled', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  const full = [{ name: 'shared', limit: 2, busy: 2, waiting: 1 }]
+  rt.poolsChanged(full) // before any node: said once one is there
+  rt.start()
+  await n.ready
+  await until('the pools after hello', () => n.last('runtime.pools'))
+  assert.deepEqual(n.last('runtime.pools'), { pools: full })
+  rt.poolsChanged([{ name: 'shared', limit: 2, busy: 1, waiting: 0 }])
+  await until('the freed slot', () => n.last('runtime.pools')?.pools[0].busy === 1)
+
+  const old = await startFakeNode(t) // a node without runtime_pools hears nothing of them
+  const rt2 = createRuntime(minimal(), { runtime: 'pooled-old', socketPath: old.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt2.stop())
+  rt2.poolsChanged(full)
+  rt2.start()
+  await old.ready
+  rt2.poolsChanged(full)
+  await rt2.sessionsChanged(0)
+  await until('a sessions push', () => old.last('runtime.sessions'))
+  assert.equal(old.last('runtime.pools'), undefined)
+})
+
+test('append and recent accept null arrays without throwing', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(rt.recent(null), [])
+  await n.peer.call('session.watch', { session_id: 's1' })
+  assert.equal(rt.append('s1', { items: null, toSeq: 1, history: 'h' }), true)
+  await until('session.items pushed', () => n.last('session.items')?.to_seq === 1)
+  assert.deepEqual(n.last('session.items').items, [])
 })

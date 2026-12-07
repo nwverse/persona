@@ -1,22 +1,33 @@
 // The session overview's scrollable contents, loaded when the user turns it on.
 import "./SessionOverview.css";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { formatTokens } from "../../lib/tokens";
 import { contextLabel, contextTier, contextTooltip, contextUsage } from "../../lib/context-usage";
-import { sessionTitle, shortPath, stateOf } from "../../lib/format";
-import { credentialOwner } from "../../lib/api";
+import { ago, shortPath } from "../../lib/format";
+import { api, credentialOwner, sessionPath } from "../../lib/api";
 import { openPanel } from "../../lib/panel";
-import { followChildSession, followSubagentLink } from "../../lib/subagent-link";
 import { getSession, useStore } from "../../lib/store";
-import { subagentTitle, taskLabel, taskPill, type TaskIndex } from "../../lib/tasks";
+import { stateName } from "../../lib/state-labels";
+import { taskLabel, taskPill, type TaskIndex } from "../../lib/tasks";
 import { finishedBackgroundTasks, type FinishedTask } from "../../lib/finished-tasks";
-import type { Item, Session, Subagent } from "../../lib/types";
-import { cx } from "../../ui/atoms";
+import { tsMs, workDuration } from "../../lib/work-groups";
+import type { Item, Session } from "../../lib/types";
+import { AgentMark } from "../../ui/AgentMark";
+import { cx, useNow } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon, type IconName } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
+import { usePanelMotion } from "../../ui/use-panel-motion";
 import { BackgroundList } from "./BackgroundPanel";
 import { SessionInfoDialog } from "./SessionDialogs";
+export { SubagentPanel } from "./SubagentPanel";
+import {
+  collectOverviewSubagents,
+  groupOverviewSubagents,
+  type OverviewSubagentItem,
+  type OverviewSubagentRow,
+} from "./overview-subagents";
 
 interface OverviewProps {
   session: Session;
@@ -26,60 +37,84 @@ interface OverviewProps {
   id: string;
   children: readonly Session[];
   onJumpToCall?: (call: string) => void;
+  focusSubagents?: number;
   hidden?: boolean;
 }
 
-export function SessionOverview({ id, session, machineName, items, tasks, children, onJumpToCall, hidden }: OverviewProps) {
+/** Over the chat while it opens or closes (SessionOverview.css, a wide session only): the chat keeps its layout. */
+const floatOverview = (el: HTMLElement, over: boolean) => el.toggleAttribute("data-floating", over);
+/** Beside the chat, not stacked over it (a narrow chat: SessionOverview.css): only then does it slide in. */
+const besideChat = (el: HTMLElement) => Boolean(el.parentElement) && getComputedStyle(el.parentElement!).flexDirection !== "column";
+/** The chat beside it, whose parts slide along. */
+const chatBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > [data-chat-pane]") ?? null;
+
+/** The overview beside the chat (ui/use-panel-motion.ts): it opens and closes with the side panels' motion, so ChatView
+ *  keeps it mounted from its first opening on and says whether it is `open`. */
+export function SessionOverview({ open = true, ...props }: OverviewProps & { open?: boolean }) {
+  const presence = usePanelMotion(open ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview, when: besideChat });
+  if (!presence.shown) return null;
+  return <OverviewBody {...props} panelRef={presence.ref} floating={presence.floating} leaving={presence.leaving} />;
+}
+
+function OverviewBody({ id, session, machineName, items, tasks, children, onJumpToCall, focusSubagents, hidden, panelRef, floating, leaving }: OverviewProps & { panelRef: (el: HTMLElement | null) => void; floating: boolean; leaving: boolean }) {
   const [infoOpen, setInfoOpen] = useState(false);
+  const subagentsSection = useRef<HTMLElement>(null);
   const finished = useMemo(() => finishedBackgroundTasks(items, tasks), [items, tasks]);
-  // Codex child threads are standalone sessions. Use the known rows from this machine and manager.
-  const listed = useStore((s) => (s.sessions[session.machine_id] ?? []).filter((row) =>
-    row.session_id !== session.session_id && row.manager === session.manager && (
-      row.parent_session_id === session.session_id || row.root_session_id === session.session_id ||
-      (!row.parent_session_id && session.source_thread_id && row.parent_thread_id === session.source_thread_id)
-    ),
-  ));
-  const agents = useMemo(() => {
-    const embedded = session.subagents ?? [];
-    const ids = new Set(embedded.map((a) => a.session_id));
-    const rows = new Map(listed.map((child) => [child.session_id, child]));
-    for (const child of children) {
-      if (!child.folded_as && (child.is_subagent || child.parent_session_id || child.parent_thread_id)) rows.set(child.session_id, child);
-    }
-    const threads = [...rows.values()].filter((child) => !ids.has(child.session_id)).map((child): Subagent => ({
-      id: child.session_id,
-      session_id: child.session_id,
-      parent_id: child.parent_session_id,
-      description: sessionTitle(child),
-      running: stateOf(child) === "working" || stateOf(child) === "needs_you" || Boolean(child.background_working),
-      started_at: child.started_at ?? child.updated_at,
-    }));
-    return [...embedded, ...threads];
-  }, [children, listed, session.subagents]);
-  const running = agents.filter((a) => a.running).length;
+  const allSessions = useStore((s) => Object.values(s.sessions).flat());
+  const interactions = useStore((s) => s.interactions);
+  const machines = useStore((s) => s.machines);
+
+  const subagents = useMemo(
+    () => collectOverviewSubagents({ session, children, allSessions, interactions, items, tasks, machines }),
+    [session, children, allSessions, interactions, items, tasks, machines],
+  );
+  const grouped = useMemo(() => groupOverviewSubagents(subagents), [subagents]);
+
+  const handledFocus = useRef(0);
+  useEffect(() => {
+    if (!focusSubagents || handledFocus.current === focusSubagents || hidden) return;
+    const el = subagentsSection.current;
+    if (!el) return;
+    handledFocus.current = focusSubagents;
+    el.scrollIntoView?.({ block: "nearest" });
+    el.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+  }, [focusSubagents, hidden, subagents.length]);
+
   const mid = session.machine_id;
   const sid = session.session_id;
   const owner = credentialOwner();
   const current = () => {
     const live = getSession(mid, sid);
-    return owner === credentialOwner() && live && live.manager === session.manager;
+    return owner === credentialOwner() && (!live || live.manager === session.manager);
   };
 
   return (
-    <aside id={id} data-session-overview aria-labelledby={`${id}-title`} hidden={hidden}
+    <aside ref={panelRef} id={id} data-session-overview data-floating={floating || undefined} inert={leaving || undefined} aria-labelledby={`${id}-title`} hidden={hidden}
       className="session-overview flex min-h-0 shrink-0 flex-col bg-surface">
       <h2 id={`${id}-title`} className="shrink-0 border-b border-line px-3 py-2.5 text-sm font-semibold text-ink">{t("chat-chatview.session_overview")}</h2>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3">
         <Environment session={session} machineName={machineName} onInfo={() => setInfoOpen(true)} />
         <OverviewContext session={session} />
-        {agents.length > 0 && <Subagents agents={agents} running={running} open={(agent) => {
-          if (!current()) return;
-          if (session.subagents?.some((entry) => entry.session_id === agent.session_id)) {
-            followSubagentLink(mid, `${sid}@${agent.id}`);
-          } else {
-            followChildSession(mid, agent.session_id, sid);
-          }
-        }} />}
+        {!hidden && session.agent === "agy" && <SwarmRoster key={`${mid}/${sid}`} mid={mid} sid={sid} />}
+        {subagents.length > 0 && (
+          <SubagentsSection
+            sectionRef={subagentsSection}
+            running={grouped.running}
+            ended={grouped.ended}
+            onOpen={(item) => {
+              if (!current()) return;
+              openPanel({
+                kind: "subagent",
+                mid: item.mid,
+                sid: item.sid,
+                parentMid: mid,
+                parentSid: sid,
+                call: item.call,
+                from: "overview",
+              });
+            }}
+          />
+        )}
         <div className="border-t border-line">
           <BackgroundList session={session} mid={mid} sid={sid} inOverview
             onOpenRun={(task) => { if (current()) openPanel({ kind: "background", mid, sid, run: task, from: "overview" }); }}
@@ -93,6 +128,50 @@ export function SessionOverview({ id, session, machineName, items, tasks, childr
       </div>
       <SessionInfoDialog session={session} machineName={machineName} open={infoOpen} onClose={() => setInfoOpen(false)} />
     </aside>
+  );
+}
+
+type SwarmWorker = { name: string; state: "working" | "waiting" | "stopped" | "unknown" };
+
+function SwarmRoster({ mid, sid }: { mid: string; sid: string }) {
+  const [workers, setWorkers] = useState<SwarmWorker[]>([]);
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const info = await api<{ swarm_workers?: SwarmWorker[] }>(`${sessionPath(mid, sid)}/info`, { signal: abort.signal });
+        if (!abort.signal.aborted) setWorkers(info.swarm_workers ?? []);
+      } catch {
+        // Keep the displayed roster across a transient read failure.
+      } finally {
+        if (!abort.signal.aborted) timer = setTimeout(refresh, 3000);
+      }
+    };
+    void refresh();
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [mid, sid]);
+  if (!workers.length) return null;
+  const labels = {
+    working: stateName("working"), // one name for Working everywhere (lib/state-labels.ts, #3415)
+    waiting: t("chat-sessionoverview.swarm_waiting"),
+    stopped: t("chat-sessionoverview.swarm_stopped"),
+    unknown: t("chat-sessionoverview.swarm_unknown"),
+  };
+  return (
+    <DisclosureSection data-swarm-roster className="border-t border-line py-2" chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+      headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control px-1 text-xs hover:bg-hover" header={<>
+        <Icon name="agent" size={15} className="shrink-0 text-ink-3" />
+        <span className="flex-1 font-semibold text-ink-2">{t("chat-sessionoverview.swarm")}</span>
+        <span className="shrink-0 text-ink-3 tabular-nums">{t("chat-sessionoverview.swarm_workers", { count: workers.length })}</span>
+      </>}>
+      <ul className="mt-1 flex flex-col gap-0.5">
+        {workers.map(({ name, state }) => <li key={name} className="flex min-h-9 items-center gap-2 px-2 py-1.5 text-xs">
+          <span className="min-w-0 flex-1 truncate text-ink" title={name}>{name}</span>
+          <span className={cx("shrink-0", state === "working" ? "text-accent-ink" : "text-ink-3")}>{labels[state] ?? labels.unknown}</span>
+        </li>)}
+      </ul>
+    </DisclosureSection>
   );
 }
 
@@ -111,17 +190,17 @@ function Environment({ session, machineName, onInfo }: Pick<OverviewProps, "sess
     <section className="py-3">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold text-ink-2">{t("chat-sessionoverview.environment")}</h3>
-        <button type="button" onClick={onInfo} className="text-xs text-accent-ink hover:underline">{t("chat-sessioninfo.info_title")}</button>
+        <button type="button" onClick={onInfo} className="whitespace-nowrap text-xs text-accent-ink hover:underline">{t("chat-sessioninfo.info_title")}</button>
       </div>
       <dl className="mt-2 flex flex-col gap-1.5">
         {rows.filter((row) => row.value).map(({ label, icon, value, badge }) => (
           <div key={label} className="flex items-start gap-2 text-xs">
-            <dt className="flex shrink-0 items-center gap-1.5 text-ink-3">
+            <dt className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-ink-3">
               <Icon name={icon} size={14} />
               {label}
             </dt>
             <dd className="min-w-0 flex-1 text-ink [overflow-wrap:anywhere]">{value}</dd>
-            {badge && <dd className="shrink-0 text-ink-3">{badge}</dd>}
+            {badge && <dd className="shrink-0 whitespace-nowrap text-ink-3">{badge}</dd>}
           </div>
         ))}
       </dl>
@@ -149,41 +228,155 @@ function OverviewContext({ session }: { session: Session }) {
   );
 }
 
-function Subagents({ agents, running, open }: { agents: Subagent[]; running: number; open: (agent: Subagent) => void }) {
-  const [expanded, setExpanded] = useState(false);
-  const ended = agents.length - running;
+/** Elapsed time while a subagent runs, ticking each second in its own leaf component. */
+function LiveElapsed({ since }: { since: number }) {
+  const now = useNow(1000);
+  return <span className="tabular-nums text-ink-3">{workDuration(Math.max(0, now - since))}</span>;
+}
+
+function SubagentAvatar({ agent, label, className }: { agent: string; label?: string; className?: string }) {
   return (
-    <section className="border-t border-line py-2">
-      <h3>
-        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
-          className="flex min-h-9 w-full items-center gap-2 rounded-control px-1 text-left text-xs hover:bg-hover">
-          <Icon name="agent" size={15} className="shrink-0 text-ink-3" />
-          <span className="flex-1 font-semibold text-ink-2">{t("chat-sessionoverview.subagents")}</span>
-          {running > 0 && <span className="whitespace-nowrap text-accent-ink tabular-nums">{t("chat-sessionoverview.running_count", { count: running })}</span>}
-          {ended > 0 && <span className="whitespace-nowrap text-ink-3 tabular-nums">{t("chat-sessionoverview.ended_count", { count: ended })}</span>}
-          <Icon name="chevron" size={13} className={cx("shrink-0 text-ink-3", expanded && "rotate-180")} />
-        </button>
-      </h3>
-      {expanded && (
-        <ul className="mt-1 flex flex-col gap-0.5">
-          {subagentTree(agents).map(({ agent, depth }) => {
-            const doing = agent.running ? agent.last_tool?.summary || agent.last_tool?.name : undefined;
-            return (
-              <li key={agent.id} style={{ paddingInlineStart: `calc(var(--spacing) * ${Math.min(depth, 4) * 3})` }}>
-                <button type="button" onClick={() => open(agent)}
-                  className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 py-1.5 text-left text-xs hover:bg-hover">
-                  {agent.running ? <StatusMark state="working" size="sm" /> : <Icon name="check" size={12} className="shrink-0 text-ink-3" />}
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate text-ink" title={subagentTitle(agent)}>{subagentTitle(agent)}</span>
-                    {doing && <span className="truncate text-ink-3">{doing}</span>}
-                  </span>
-                  <span className="shrink-0 whitespace-nowrap text-ink-3">{agent.running ? t("chat-subagentcard.status_running") : t("chat-sessionoverview.ended")}</span>
-                  <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" />
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+    <span className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-field text-ink-2", className)}>
+      <AgentMark agent={agent} label={label} size={13} decorative />
+    </span>
+  );
+}
+
+function SubagentListRow({
+  row,
+  now,
+  onOpen,
+}: {
+  row: OverviewSubagentRow;
+  now: number;
+  onOpen: (item: OverviewSubagentItem) => void;
+}) {
+  const { item, depth } = row;
+  const startMs = tsMs(item.startedAt) ?? undefined;
+  const endedLabel = item.status === "ended" ? ago(item.updatedAt ?? item.startedAt, now, "narrow") : "";
+  return (
+    <li style={depth > 0 ? { paddingInlineStart: `calc(var(--spacing) * ${Math.min(depth, 2) * 3})` } : undefined} data-subagent-depth={depth}>
+      <button
+        type="button"
+        data-subagent-row={item.sid}
+        data-subagent-status={item.status}
+        onClick={() => onOpen(item)}
+        className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 py-1.5 text-left text-xs hover:bg-hover"
+      >
+        <SubagentAvatar agent={item.agent.agent} label={item.agent.label} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-ink" title={item.title}>{item.title}</span>
+            {item.provenance && (
+              <span
+                data-subagent-provenance
+                title={item.provenance}
+                className="inline-flex max-w-32 shrink-0 items-center truncate rounded-full bg-field px-1.5 py-0.5 text-submeta whitespace-nowrap text-ink-3"
+              >
+                {item.provenance}
+              </span>
+            )}
+          </span>
+          {item.doing && (
+            <span data-subagent-doing className="truncate text-submeta text-ink-3" title={item.doing}>
+              {item.doing}
+            </span>
+          )}
+        </span>
+        <span className="flex shrink-0 items-center gap-1 whitespace-nowrap tabular-nums">
+          {item.status === "needs_you" ? (
+            <>
+              <StatusMark state="needs_you" size="sm" label={false} />
+              <span className="font-medium text-status-needs-ink">{t("chat-sessionoverview.status_needs_you")}</span>
+            </>
+          ) : item.status === "running" ? (
+            <>
+              <StatusMark state="working" size="sm" label={false} />
+              {startMs !== undefined && <LiveElapsed since={startMs} />}
+            </>
+          ) : item.status === "failed" ? (
+            <span className="font-medium text-red">{t("chat-sessionoverview.status_failed")}</span>
+          ) : (
+            endedLabel && <span className="text-ink-3">{endedLabel}</span>
+          )}
+        </span>
+        <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" />
+      </button>
+    </li>
+  );
+}
+
+function SubagentsSection({
+  sectionRef,
+  running,
+  ended,
+  onOpen,
+}: {
+  sectionRef: React.RefObject<HTMLElement | null>;
+  running: readonly OverviewSubagentRow[];
+  ended: readonly OverviewSubagentRow[];
+  onOpen: (item: OverviewSubagentItem) => void;
+}) {
+  const [endedOpen, setEndedOpen] = useState(false);
+  const now = useNow(60_000, ended.length > 0 && endedOpen);
+  const hasNeedsYou = running.some((r) => r.item.status === "needs_you");
+  const avatars = ended.slice(0, 4);
+
+  return (
+    <section ref={sectionRef} data-overview-subagents className="border-t border-line py-3">
+      <div className="flex items-center gap-2 px-1 text-xs">
+        <Icon name="agent" size={15} className="shrink-0 text-ink-3" />
+        <h3 className="min-w-0 flex-1 truncate font-semibold text-ink-2">{t("chat-sessionoverview.subagents")}</h3>
+        {running.length > 0 && (
+          <span className={cx("shrink-0 whitespace-nowrap tabular-nums", hasNeedsYou ? "font-medium text-status-needs-ink" : "text-accent-ink")}>
+            {t("chat-sessionoverview.running_count", { count: running.length })}
+          </span>
+        )}
+        {ended.length > 0 && (
+          <span className="shrink-0 whitespace-nowrap tabular-nums text-ink-3">
+            {t("chat-sessionoverview.ended_count", { count: ended.length })}
+          </span>
+        )}
+      </div>
+
+      {running.length > 0 && (
+        <div data-subagents-group="running" className="mt-2">
+          <div className="px-2 pb-1 text-submeta font-medium whitespace-nowrap tabular-nums text-ink-3">
+            {t("chat-sessionoverview.group_running", { count: running.length })}
+          </div>
+          <ul className="flex flex-col gap-0.5">
+            {running.map((row) => (
+              <SubagentListRow key={row.item.key} row={row} now={now} onOpen={onOpen} />
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {ended.length > 0 && (
+        <div data-subagents-group="ended" className={running.length > 0 ? "mt-2" : "mt-1.5"}>
+          <DisclosureHeader open={endedOpen} onToggle={() => setEndedOpen((v) => !v)} chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+            testId="subagents-ended-toggle" className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-xs hover:bg-hover">
+            {!endedOpen && (
+              <span data-subagents-ended-avatars className="subagent-avatar-stack flex shrink-0 items-center" aria-hidden>
+                {avatars.map(({ item }) => (
+                  <SubagentAvatar key={item.key} agent={item.agent.agent} label={item.agent.label} className="ring-1 ring-surface" />
+                ))}
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate whitespace-nowrap tabular-nums text-ink-2">
+              {endedOpen
+                ? t("chat-sessionoverview.group_ended", { count: ended.length })
+                : t("chat-sessionoverview.ended_count", { count: ended.length })}
+            </span>
+          </DisclosureHeader>
+          <DisclosureBody open={endedOpen} lazy>
+            <ul className="mt-0.5 flex flex-col gap-0.5">
+              {ended.map((row) => (
+                <SubagentListRow key={row.item.key} row={row} now={now} onOpen={onOpen} />
+              ))}
+            </ul>
+          </DisclosureBody>
+        </div>
       )}
     </section>
   );
@@ -203,12 +396,11 @@ function FinishedTasks({ finished, session, onOpenOutput, onJumpToCall }: Pick<O
   if (!ended.length) return null;
   return (
     <section className="pb-3">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-        className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-left text-xs text-ink-2 hover:bg-hover">
+      <DisclosureHeader open={open} onToggle={() => setOpen(!open)} chevron="end" chevronSize={13} chevronClassName="text-ink-3"
+        className="flex min-h-9 w-full items-center gap-2 rounded-control px-2 text-xs text-ink-2 hover:bg-hover">
         <Icon name="check" size={14} className="text-green" />
-        <span className="flex-1">{t("chat-sessionoverview.finished_count", { count: ended.length })}</span>
-        <Icon name="chevron" size={13} className={cx("text-ink-3", open && "rotate-180")} />
-      </button>
+        <span className="flex-1 truncate whitespace-nowrap">{t("chat-sessionoverview.finished_count", { count: ended.length })}</span>
+      </DisclosureHeader>
       {open && (
         <ul ref={list} className="divide-y divide-line rounded-control border border-line">
           {ended.map(({ id, task, title, call, at, startedAt }) => {
@@ -221,8 +413,8 @@ function FinishedTasks({ finished, session, onOpenOutput, onJumpToCall }: Pick<O
                 </div>
                 {(task.output_file || (onJumpToCall && call)) && (
                   <div className="flex flex-wrap gap-2 text-accent-ink">
-                    {task.output_file && <button type="button" onClick={() => onOpenOutput(task.output_file!)} className="hover:underline">{t("chat-activity.open_output_file")}</button>}
-                    {onJumpToCall && call && <button type="button" onClick={() => onJumpToCall(call)} className="hover:underline">{t("chat-sessionoverview.show_in_chat")}</button>}
+                    {task.output_file && <button type="button" onClick={() => onOpenOutput(task.output_file!)} className="whitespace-nowrap hover:underline">{t("chat-activity.open_output_file")}</button>}
+                    {onJumpToCall && call && <button type="button" onClick={() => onJumpToCall(call)} className="whitespace-nowrap hover:underline">{t("chat-sessionoverview.show_in_chat")}</button>}
                   </div>
                 )}
               </li>
@@ -232,37 +424,4 @@ function FinishedTasks({ finished, session, onOpenOutput, onJumpToCall }: Pick<O
       )}
     </section>
   );
-}
-
-interface SubagentRow {
-  agent: Subagent;
-  /** 0: the session launched it (or its launcher is not listed); 1: a subagent did; … */
-  depth: number;
-}
-
-/** Every subagent by who launched whom (`parent_id`), flattened for a list: each right under its launcher, one level
- *  deeper; one whose launcher is not listed (it ended before the node's one-day cutoff) at the top level. Within a
- *  level running ones first, then the newest first (as the node lists them). */
-function subagentTree(all: Subagent[] | undefined): SubagentRow[] {
-  const list = all ?? [];
-  const listed = new Set(list.map((a) => a.id));
-  const newest = (a: Subagent) => Date.parse(a.started_at ?? "") || 0;
-  const order = (a: Subagent, b: Subagent) => Number(Boolean(b.running)) - Number(Boolean(a.running)) || newest(b) - newest(a);
-  const kids = new Map<string, Subagent[]>();
-  for (const a of [...list].sort(order)) {
-    const p = a.parent_id && a.parent_id !== a.id && listed.has(a.parent_id) ? a.parent_id : "";
-    kids.set(p, [...(kids.get(p) ?? []), a]);
-  }
-  const out: SubagentRow[] = [];
-  const placed = new Set<string>();
-  const place = (a: Subagent, depth: number) => {
-    if (placed.has(a.id)) return;
-    placed.add(a.id);
-    out.push({ agent: a, depth });
-    for (const k of kids.get(a.id) ?? []) place(k, depth + 1);
-  };
-  for (const a of kids.get("") ?? []) place(a, 0);
-  // launchers naming each other (only a runtime could write that) are reached from nowhere: list them at the top
-  for (const a of [...list].sort(order)) place(a, 0);
-  return out;
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // agents_switch (#6008): the assistant moves many Claude Code agents to another launcher in one call, when the
@@ -109,10 +110,11 @@ func (s *Service) toolAgentsSwitch(ctx context.Context, machine, self string, ar
 	}
 	// One confirmation for the whole batch (in the health space: one card), never one per agent.
 	summary := fmt.Sprintf("→ %s\n\n%s", t.Launcher, strings.Join(lines, "\n"))
-	if ok, err := s.confirmOutbound(ctx, machine, self, "agents_switch", summary, args); err != nil {
+	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agents_switch", "", summary, args); err != nil {
 		return "", err
 	} else if !ok {
-		return "The user declined on the phone: no agent was moved and nothing was sent.", nil
+		return outboundNotDone(outcome, "The user declined on the phone: no agent was moved and nothing was sent.",
+			"no agent was moved and nothing was sent"), nil
 	}
 	sem := make(chan struct{}, switchParallel)
 	var wg sync.WaitGroup
@@ -171,7 +173,7 @@ func (s *Service) switchItems(ctx context.Context, a agentsSwitchArgs, t switchT
 				continue
 			}
 			own := cmp.Or(c.Launcher, "claude")
-			if own == t.Launcher || from != "" && own != from {
+			if own == t.Launcher && !c.OffLauncher || from != "" && own != from { // off it: a switch back (#11792)
 				continue
 			}
 			out = append(out, s.switchPlan(ctx, m, c, t))
@@ -187,6 +189,12 @@ func (s *Service) switchPlan(ctx context.Context, m Device, c proto.Session, t s
 	refuse := func(err error) switchItem {
 		it.plan, it.why = switchRefused, err.Error()
 		return it
+	}
+	if refused, why := sessionSafetyRefusal(c); refused {
+		return refuse(fmt.Errorf("blocked by a provider safety refusal (%s): a safety refusal remains a recorded blocker and cannot trigger a provider switch or replay", why))
+	}
+	if s.switchAwaitsOwner(c) {
+		return refuse(fmt.Errorf("has an unresolved approval or question: resolve it directly with the owner first; switching never grants or dismisses approvals"))
 	}
 	stopped := switchStopped(c)
 	if stopped && !c.Assistant && c.SourceKind == "" && (c.Agent == "" || c.Agent == "claude") {
@@ -209,7 +217,7 @@ func (s *Service) switchPlan(ctx context.Context, m Device, c proto.Session, t s
 		return refuse(err)
 	}
 	switch {
-	case limitStopped(c):
+	case s.stoppedOnLimit(c):
 		it.plan = switchContinued
 	case switchWaits(c):
 		it.plan = switchQueued
@@ -227,6 +235,36 @@ func switchStopped(c proto.Session) bool {
 // limitStopped: c's last turn ended on a subscription's usage limit and nothing runs it now.
 func limitStopped(c proto.Session) bool {
 	return c.TurnErrorKind == proto.TurnErrorUsageLimit && c.TurnError != "" && c.Status != proto.StatusWorking && !c.Starting
+}
+
+// stoppedOnLimit: c's last turn ended on its usage limit, as limitStopped, or Claude Code asks what to do about the
+// limit and that question is all c waits on (limitQuestionOnly): its switch goes now, with the continuation.
+func (s *Service) stoppedOnLimit(c proto.Session) bool {
+	return limitStopped(c) || s.limitQuestionOnly(c)
+}
+
+// switchAwaitsOwner is sessionUnresolvedApproval for a launcher switch (agent_switch, agents_switch and its queue):
+// the same, except for an agent whose only pending card is Claude Code's usage-limit question with stop and wait
+// selected. Its switch goes on to the node, which answers the question with that choice (#6242): the switch is what
+// moves the agent off its limit, and it grants or dismisses nothing the owner was asked (#21797).
+func (s *Service) switchAwaitsOwner(c proto.Session) bool {
+	return s.sessionUnresolvedApproval(c) && !s.limitQuestionOnly(c)
+}
+
+// limitQuestionOnly: blocked agent c waits on Claude Code's usage-limit question with "Stop and wait for limit to
+// reset" selected (its screen card, read as the node reads it) and on nothing else. Another choice selected, any
+// other dialog, or another card beside it: false.
+func (s *Service) limitQuestionOnly(c proto.Session) bool {
+	if c.MachineID == "" || c.SessionID == "" || c.Status != proto.StatusBlocked || c.PendingInteractions > 1 {
+		return false
+	}
+	var cards []proto.Interaction
+	for _, ix := range s.pendingInteractions() {
+		if ix.MachineID == c.MachineID && ix.SessionID == c.SessionID {
+			cards = append(cards, ix)
+		}
+	}
+	return len(cards) == 1 && cards[0].Kind == proto.IxScreen && screen.LimitQuestionStopSelected(cards[0].Screen)
 }
 
 // switchWaits: c is busy as the node would refuse a switch now (working, waiting for the user, starting, background
@@ -249,13 +287,15 @@ func (s *Service) switchNowOrQueue(ctx context.Context, it *switchItem, t switch
 		return
 	}
 	text := ""
+	var source *proto.MessageSource
 	if it.plan == switchContinued {
 		text = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale))
+		source = autoContinueSource()
 		if _, theirs, err := s.supervisedElsewhere(ctx, self, it.m, it.c); err == nil && theirs {
 			text = prompts.RenderSideConversation(text)
 		}
 	}
-	err := s.moveAgent(ctx, it.m, it.c, t, text)
+	err := s.moveAgent(ctx, it.m, it.c, t, text, source)
 	switch {
 	case err == nil:
 		it.outcome = it.plan
@@ -331,12 +371,15 @@ type queuedSwitch struct {
 	From     string    `json:"from"` // the launcher it ran on when queued: one moved meanwhile is left alone
 	At       time.Time `json:"at"`
 	By       string    `json:"by,omitempty"` // the conversation that asked
+	seq      uint64    // monotonic local generation to distinguish replacement entries even within the same tick
 }
 
 // switchQueue is the manager's queued switches by machine/session, read from the store once.
 type switchQueue struct {
 	mu      sync.Mutex
+	saveMu  sync.Mutex // serializes snapshot+PutSetting in saveSwitchQueue (lock order: saveMu -> mu)
 	loaded  bool
+	seq     uint64
 	items   map[string]queuedSwitch
 	running map[string]bool      // being carried out now
 	retry   map[string]time.Time // not tried again before (the node found it busy)
@@ -369,7 +412,13 @@ func (s *Service) loadSwitchQueue(ctx context.Context) {
 		items = map[string]queuedSwitch{}
 	}
 	maps.Copy(items, q.items) // queued while it was read
-	q.items, q.running, q.retry, q.loaded = items, map[string]bool{}, map[string]time.Time{}, true
+	if q.running == nil {
+		q.running = map[string]bool{}
+	}
+	if q.retry == nil {
+		q.retry = map[string]time.Time{}
+	}
+	q.items, q.loaded = items, true
 }
 
 // saveSwitchQueue writes the queue as it is now.
@@ -379,6 +428,8 @@ func (s *Service) saveSwitchQueue(ctx context.Context) {
 		return
 	}
 	q := &s.switchQ
+	q.saveMu.Lock()
+	defer q.saveMu.Unlock()
 	q.mu.Lock()
 	items := maps.Clone(q.items)
 	q.mu.Unlock()
@@ -391,12 +442,15 @@ func (s *Service) saveSwitchQueue(ctx context.Context) {
 func (s *Service) queueSwitch(ctx context.Context, it *switchItem, t switchTarget, self string) string {
 	s.loadSwitchQueue(ctx)
 	q := &s.switchQ
+	k := switchKey(it.m.ID, it.c.SessionID)
 	q.mu.Lock()
 	if q.items == nil {
 		q.items = map[string]queuedSwitch{}
 	}
-	q.items[switchKey(it.m.ID, it.c.SessionID)] = queuedSwitch{Machine: it.m.ID, Session: it.c.SessionID, Launcher: t.Launcher,
-		Model: t.Model, Effort: t.Effort, From: cmp.Or(it.c.Launcher, "claude"), At: time.Now().UTC(), By: self}
+	q.seq++
+	q.items[k] = queuedSwitch{Machine: it.m.ID, Session: it.c.SessionID, Launcher: t.Launcher,
+		Model: t.Model, Effort: t.Effort, From: cmp.Or(it.c.Launcher, "claude"), At: time.Now().UTC(), By: self, seq: q.seq}
+	delete(q.retry, k)
 	q.mu.Unlock()
 	s.saveSwitchQueue(ctx)
 	s.logf("agents_switch %s on %s: queued → %s for the end of its turn", short(it.c.SessionID), it.m.ID, t.Launcher)
@@ -446,28 +500,31 @@ func (s *Service) runSwitchQueue(ctx context.Context, machine string) {
 	changed := false
 	for _, w := range mine {
 		c, ok := s.decoratedSession(machine, w.Session) // outside the lock: it may read the archives
+		onLimit := ok && s.stoppedOnLimit(c)
 		drop := ""
 		switch {
 		case now.Sub(w.At) > switchQueueMaxAge:
 			drop = "queued over a day ago"
 		case !ok || switchStopped(c) && !c.StartedByPersona:
 			drop = "it stopped or is gone"
-		case cmp.Or(c.Launcher, "claude") == w.Launcher:
+		case cmp.Or(c.Launcher, "claude") == w.Launcher && !c.OffLauncher: // off it: the switch back (#11792)
 			drop = "it runs there already"
 		case cmp.Or(c.Launcher, "claude") != w.From:
 			drop = "it moved to another launcher meanwhile"
+		case func() bool { r, _ := sessionSafetyRefusal(c); return r }():
+			drop = "blocked by a provider safety refusal"
+		case s.switchAwaitsOwner(c):
+			drop = "has an unresolved approval or question"
 		case switchStopped(c): // stopped meanwhile: its Resume is pointed there instead
-		case !limitStopped(c) && switchWaits(c):
+		case !onLimit && switchWaits(c):
 			continue
 		}
 		k := switchKey(w.Machine, w.Session)
 		q.mu.Lock()
-		later := now.Before(q.retry[k])
-		q.mu.Unlock()
-		if drop == "" && later { // the node found it busy a moment ago
+		if drop == "" && now.Before(q.retry[k]) { // the node found it busy a moment ago
+			q.mu.Unlock()
 			continue
 		}
-		q.mu.Lock()
 		cur, still := q.items[k]
 		if !still || cur != w || q.running[k] { // changed meanwhile: the next look takes it
 			q.mu.Unlock()
@@ -475,8 +532,12 @@ func (s *Service) runSwitchQueue(ctx context.Context, machine string) {
 		}
 		if drop != "" {
 			delete(q.items, k)
+			delete(q.retry, k)
 			changed = true
 		} else {
+			if q.running == nil {
+				q.running = map[string]bool{}
+			}
 			q.running[k] = true
 			run = append(run, due{w, c})
 		}
@@ -504,33 +565,49 @@ func (s *Service) runQueuedSwitch(ctx context.Context, w queuedSwitch, c proto.S
 	}
 	t := switchTarget{Launcher: w.Launcher, Model: w.Model, Effort: w.Effort}
 	text := ""
+	var source *proto.MessageSource
 	var err error
 	if switchStopped(c) {
 		err = s.retargetStopped(ctx, m, c, t)
 	} else {
-		if limitStopped(c) {
+		if s.stoppedOnLimit(c) {
 			text = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale))
+			source = autoContinueSource()
 		}
-		err = s.moveAgent(ctx, m, c, t, text)
+		err = s.moveAgent(ctx, m, c, t, text, source)
 	}
 	q.mu.Lock()
 	delete(q.running, k)
+	cur, still := q.items[k]
+	same := still && cur == w
 	keep := switchBusy(err)
-	if keep {
+	removed := false
+	if same && keep {
+		if q.retry == nil {
+			q.retry = map[string]time.Time{}
+		}
 		q.retry[k] = time.Now().Add(switchRetryAfter)
-	} else {
+	} else if same {
 		delete(q.items, k)
+		delete(q.retry, k)
+		removed = true
+	} else if !still {
 		delete(q.retry, k)
 	}
 	q.mu.Unlock()
 	switch {
-	case keep:
+	case keep && same:
 		s.logf("agents_switch %s on %s: queued switch to %s waits: busy again", short(w.Session), w.Machine, w.Launcher)
+		return
+	case keep:
+		s.logf("agents_switch %s on %s: queued switch to %s was superseded while busy", short(w.Session), w.Machine, w.Launcher)
 		return
 	case err != nil:
 		s.logf("agents_switch %s on %s: queued switch to %s refused, dropped: %v", short(w.Session), w.Machine, w.Launcher, err)
 	default:
 		s.logf("agents_switch %s on %s: queued switch %s → %s carried out (continued: %v)", short(w.Session), w.Machine, w.From, w.Launcher, text != "")
 	}
-	s.saveSwitchQueue(ctx)
+	if removed {
+		s.saveSwitchQueue(ctx)
+	}
 }

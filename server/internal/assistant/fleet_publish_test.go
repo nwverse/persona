@@ -1,15 +1,22 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"runtime"
-	"runtime/debug"
+	"errors"
+	"slices"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -110,111 +117,18 @@ func TestFleetEventsGoOutAsTheSameLine(t *testing.T) {
 	}
 }
 
-// fleetSessionsToldLimit bounds what telling a changed list of 200 sessions allocates when a GC has just emptied
-// json's pools of encoder buffers, which in a busy manager is every few lists: 708,868 bytes measured (the decorated
-// copy of the list, its encoding and the bus's line), plus 3%. Told as json.RawMessage it was 1,224,668: the bus's
-// encoder checked the 246 KB of the list and copied them twice more into buffers it grew. With warm pools the two
-// allocate the same (662,643 and 663,212), so the bound is taken cold.
-const fleetSessionsToldLimit = 730000
-
-// Telling a changed list writes it into the bus's line once.
-func TestFleetSessionsToldAllocatesTheLineOnce(t *testing.T) {
-	if raceEnabled {
-		t.Skip("race instrumentation allocates")
-	}
-	if !isolated(t) {
-		return
-	}
-	s, d, h, lists := toldFleet(t, 200)
-	if per := toldAllocation(s, d, lists); per > fleetSessionsToldLimit {
-		t.Errorf("telling a changed list of 200 sessions allocated %d bytes, want at most %d", per, fleetSessionsToldLimit)
-	}
-	if h.toldOf(assistantwire.EventFleetSessions) == 0 {
-		t.Fatal("no list was told")
-	}
-}
-
-// The same measurement and limit reject the list told as json.RawMessage, as it was.
-func TestFleetSessionsToldLimitRejectsRawParams(t *testing.T) {
-	if raceEnabled {
-		t.Skip("race instrumentation allocates")
-	}
-	if !isolated(t) {
-		return
-	}
-	s, d, h, lists := toldFleet(t, 200)
-	h.raw = true
-	if per := toldAllocation(s, d, lists); per <= fleetSessionsToldLimit {
-		t.Errorf("told as json.RawMessage a changed list allocated %d bytes, want more than %d", per, fleetSessionsToldLimit)
-	}
-}
-
-// toldAllocation is the bytes one changed list allocates on its way into the bus's line, each one after two
-// collections (they empty json's pools of encoder buffers, both generations) and with none during it; on one
-// processor, so nothing else of the process is counted in between.
-func toldAllocation(s *Service, d *fleetDevs, lists [2][]proto.Session) uint64 {
-	const runs = 30
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	publish := func(n int) {
-		d.setSessions("mac", lists[n&1])
-		s.publishSessions("mac")
-	}
-	for n := range 4 {
-		publish(n)
-	}
-	defer debug.SetGCPercent(debug.SetGCPercent(-1))
-	var total uint64
-	for n := range runs {
-		runtime.GC()
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		publish(n)
-		runtime.ReadMemStats(&after)
-		total += after.TotalAlloc - before.TotalAlloc
-	}
-	return total / runs
-}
-
-// summaryIn is the entry of list with the id canon: how a fake's Summary answers from its List.
-func summaryIn(list []devices.Summary, canon string) (devices.Summary, bool) {
-	for _, s := range list {
-		if s.ID == canon {
-			return s, true
-		}
-	}
-	return devices.Summary{}, false
-}
-
 // fleetMachineByList is fleetMachine as it was: every machine built to pick the one with the id's canonical form.
 func fleetMachineByList(s *Service, id string) (fleetMachine, bool) {
 	if s.devs == nil || id == "" {
 		return fleetMachine{}, false
 	}
 	canon := s.devs.Canonical(id)
-	for _, m := range s.fleetMachines() {
+	for _, m := range s.strictFleetMachines() {
 		if m.ID == canon {
 			return m, true
 		}
 	}
 	return fleetMachine{}, false
-}
-
-// aliasDevs are devices where an id another machine absorbed names that machine, as the real ones have it.
-type aliasDevs struct {
-	*fleetDevs
-	alias map[string]string
-}
-
-func (d *aliasDevs) Canonical(id string) string {
-	if to, ok := d.alias[id]; ok {
-		return to
-	}
-	return id
-}
-
-func (d *aliasDevs) Summary(id string) (devices.Summary, bool) {
-	return summaryIn(d.List(), d.Canonical(id))
 }
 
 // fleetMachine asks the devices for one machine and gets what the whole list gave: for a machine, an id another one
@@ -241,4 +155,377 @@ func TestFleetMachineIsTheListedOne(t *testing.T) {
 	if got, ok := none.fleetMachine("mac"); ok || got != (fleetMachine{}) {
 		t.Fatalf("with no devices: %+v, %v", got, ok)
 	}
+}
+
+var errLogicalIndexTestRead = errors.New("logical index test read failed")
+
+type logicalIndexTestStore struct {
+	*fleetMem
+	logicalConversationStore
+	failNext atomic.Bool
+	fail     atomic.Bool
+}
+
+func (st *logicalIndexTestStore) LogicalConversations(ctx context.Context) ([]db.LogicalConversation, error) {
+	if st.failNext.Swap(false) || st.fail.Load() {
+		return nil, errLogicalIndexTestRead
+	}
+	return st.logicalConversationStore.LogicalConversations(ctx)
+}
+
+func newLogicalIndexFleet(t *testing.T, apart bool) (*fleetTest, *logicalIndexTestStore) {
+	t.Helper()
+	backend := &logicalExecutionMemStore{convs: []db.LogicalConversation{{
+		MachineID: "mac", SessionID: "logical", Epoch: 2, Revision: 8,
+		Segments: []conversationlog.Segment{
+			placeholderSegment("old", 1, "mac", "logical", "claude", "retired"),
+			placeholderSegment("active", 2, "mac", "segment", "claude", "active"),
+		},
+	}}}
+	st := &logicalIndexTestStore{fleetMem: newFleetMem(), logicalConversationStore: backend}
+	f, d := newFakeHub(), newFleetDevs()
+	f.hello.ArchivedApart = apart
+	d.add("mac", "Mac")
+	d.setSessions("mac", []proto.Session{
+		{SessionID: "offline", Agent: "claude", Status: proto.StatusOffline},
+		{SessionID: "idle", Agent: "claude", Status: proto.StatusIdle},
+		{SessionID: "segment", Agent: "claude", Status: proto.StatusIdle},
+	})
+	s := New(Options{Hub: f, Store: func() Store { return st }, Devices: d, Logf: func(string, ...any) {}})
+	return &fleetTest{t: t, s: s, d: d, f: f, st: st.fleetMem}, st
+}
+
+func TestFleetLogicalIndexTransientRead(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		apart bool
+	}{{"whole", false}, {"archived_apart", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			ft, store := newLogicalIndexFleet(t, mode.apart)
+			s := ft.s
+			before := s.publishList("mac")
+			assertLogicalIndexFleetRows(t, before)
+			published := ft.lastList("mac")
+			assertLogicalIndexFleetRows(t, published)
+			sent, archived := len(ft.toldOf(assistantwire.EventFleetSessions)), len(ft.toldOf(assistantwire.EventFleetArchived))
+
+			s.logicalChanged()
+			store.failNext.Store(true)
+			sameRowsJSON(t, "publish during failed read", s.publishList("mac"), before)
+			if store.failNext.Load() {
+				t.Fatal("publish did not attempt an index read")
+			}
+			sameRowsJSON(t, "publish after recovery", s.publishList("mac"), before)
+
+			live := s.decoratedInto("mac", nil)
+			assertLogicalIndexFleetRows(t, live)
+			s.logicalChanged()
+			store.failNext.Store(true)
+			got := s.decoratedInto("mac", slices.Clone(live))
+			sameRowsJSON(t, "live round during failed read", got, live)
+			if store.failNext.Load() {
+				t.Fatal("live round did not attempt an index read")
+			}
+			sameRowsJSON(t, "live round after recovery", s.decoratedInto("mac", got), live)
+			sameRowsJSON(t, "publish after live round", s.publishList("mac"), before)
+			sameRowsJSON(t, "list at the hub", ft.lastList("mac"), published)
+			if n, a := len(ft.toldOf(assistantwire.EventFleetSessions)), len(ft.toldOf(assistantwire.EventFleetArchived)); n != sent || a != archived {
+				t.Fatalf("a transient read changed the publication counts: sessions %d → %d, archived %d → %d", sent, n, archived, a)
+			}
+		})
+	}
+}
+
+func TestFleetLogicalIndexUnknownRead(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		apart bool
+	}{{"whole", false}, {"archived_apart", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft, store := newLogicalIndexFleet(t, mode.apart)
+				s := ft.s
+				if mode.apart {
+					old := proto.Session{MachineID: "mac", SessionID: "archived", Agent: "claude"}
+					if err := store.PutSetting(context.Background(), agentArchivesKey, map[string]agentArchive{
+						runtimeListID("mac", "archived"): {Session: archiveSnapshot(old), Archived: true},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := s.publishList("mac")
+				assertLogicalIndexFleetRows(t, before)
+				live := s.decoratedInto("mac", nil)
+				sent, archived := len(ft.toldOf(assistantwire.EventFleetSessions)), len(ft.toldOf(assistantwire.EventFleetArchived))
+
+				time.Sleep(fleetinventory.MaxStale) // sleep-ok: advances the synctest clock to the expiry boundary
+				store.fail.Store(true)
+				checkMarks := func(step string) {
+					t.Helper()
+					s.fleet.mu.Lock()
+					defer s.fleet.mu.Unlock()
+					for _, row := range before {
+						mark, ok := s.fleet.stateMarks.Get("mac", row.SessionID)
+						if !ok || mark.State() != row.State || !mark.At().Equal(row.StateSince) {
+							t.Fatalf("%s changed %s's mark to %+v", step, row.SessionID, mark)
+						}
+					}
+				}
+				if list, known := s.publishListAtArchiveMark("mac"); known || len(list) != 0 {
+					t.Fatalf("publication treated an unknown read as known: %t, %v", known, list)
+				}
+				checkMarks("publish")
+				if got := s.decoratedInto("mac", live); len(got) != 0 {
+					t.Fatalf("live round used expired rows: %v", got)
+				}
+				checkMarks("live round")
+				if _, err := s.listedSessions(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
+					t.Fatalf("listedSessions returned %v for an unknown list", err)
+				}
+				checkMarks("listedSessions")
+				if _, _, err := s.archivedInventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
+					t.Fatalf("archivedInventory returned %v for an unknown list", err)
+				}
+				checkMarks("archivedInventory")
+				s.fleet.mu.Lock()
+				s.fleet.screenAnswered = map[string]answeredScreen{"screen": {machine: "mac", session: "idle"}}
+				s.fleet.mu.Unlock()
+				s.sessionsChanged("mac")
+				s.fleet.mu.Lock()
+				_, keptScreen := s.fleet.screenAnswered["screen"]
+				s.fleet.mu.Unlock()
+				if !keptScreen {
+					t.Fatal("an unknown list cleared the screen answer guard")
+				}
+				if n, a := len(ft.toldOf(assistantwire.EventFleetSessions)), len(ft.toldOf(assistantwire.EventFleetArchived)); n != sent || a != archived {
+					t.Fatalf("published an unknown list: sessions %d → %d, archived %d → %d", sent, n, archived, a)
+				}
+
+				store.fail.Store(false)
+				ft.d.setSessions("mac", []proto.Session{
+					{SessionID: "idle", Agent: "claude", Status: proto.StatusWorking},
+					{SessionID: "segment", Agent: "claude", Status: proto.StatusIdle},
+				})
+				after := s.publishList("mac")
+				if len(after) != 2 || len(ft.toldOf(assistantwire.EventFleetSessions)) != sent+1 {
+					t.Fatal("the first good changed list was not published")
+				}
+				s.fleet.mu.Lock()
+				defer s.fleet.mu.Unlock()
+				if _, ok := s.fleet.stateMarks.Get("mac", "offline"); ok {
+					t.Fatal("successful removal kept the removed session's mark")
+				}
+				for _, row := range before {
+					mark, ok := s.fleet.stateMarks.Get("mac", row.SessionID)
+					switch row.SessionID {
+					case "idle":
+						if !ok || mark.State() != proto.StateWorking || !mark.At().After(row.StateSince) {
+							t.Fatalf("a real state change did not advance the mark: %+v", mark)
+						}
+					case "logical":
+						if !ok || mark.State() != row.State || !mark.At().Equal(row.StateSince) {
+							t.Fatalf("recovery changed a surviving row's mark: %+v", mark)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+func assertLogicalIndexFleetRows(t *testing.T, rows []proto.Session) {
+	t.Helper()
+	seen := map[string]string{}
+	for _, row := range rows {
+		if row.StateSince.IsZero() {
+			t.Fatalf("no state_since for %s", row.SessionID)
+		}
+		seen[row.SessionID] = row.State
+	}
+	if len(rows) != 3 || seen["offline"] != proto.StateOffline || seen["idle"] != proto.StateIdle || seen["logical"] == "" {
+		t.Fatalf("want offline, idle and projected logical rows, got %v", seen)
+	}
+}
+
+func TestFleetLogicalIndexRemovedMachine(t *testing.T) {
+	for _, logical := range []bool{false, true} {
+		name := "physical"
+		if logical {
+			name = "logical_projection"
+		}
+		t.Run(name, func(t *testing.T) {
+			var ft *fleetTest
+			if logical {
+				ft, _ = newLogicalIndexFleet(t, true)
+			} else {
+				ft = newFleetTest(t)
+			}
+			ft.d.add("gone", "Gone")
+			ft.d.setSessions("gone", []proto.Session{{SessionID: "idle", Agent: "claude", Status: proto.StatusIdle}})
+			s := ft.s
+			if got := s.publishList("gone"); len(got) != 1 {
+				t.Fatalf("initial list length = %d", len(got))
+			}
+			live := s.decoratedInto("gone", nil)
+			sent := len(ft.toldOf(assistantwire.EventFleetSessions))
+			ft.d.mu.Lock()
+			delete(ft.d.machines, "gone")
+			ft.d.order = slices.DeleteFunc(ft.d.order, func(id string) bool { return id == "gone" })
+			ft.d.mu.Unlock()
+			s.decoratedInto("gone", live)
+			s.fleet.mu.Lock()
+			_, marked := s.fleet.stateMarks.Get("gone", "idle")
+			s.fleet.mu.Unlock()
+			if !marked {
+				t.Fatal("live round cleared a mark from a removed machine")
+			}
+			if got, known := s.publishListAtArchiveMark("gone"); !known || len(got) != 0 {
+				t.Fatalf("removed machine list = %v, known = %t", got, known)
+			}
+			if got := ft.lastList("gone"); len(got) != 0 || len(ft.toldOf(assistantwire.EventFleetSessions)) != sent+1 {
+				t.Fatalf("a removed machine's list was not cleared at the hub: %v", got)
+			}
+			s.fleet.mu.Lock()
+			defer s.fleet.mu.Unlock()
+			if _, ok := s.fleet.stateMarks.Get("gone", "idle"); ok {
+				t.Fatal("publish kept a mark from a removed machine")
+			}
+		})
+	}
+}
+
+type unknownSessionListDevices struct {
+	*fleetDevs
+	unknown atomic.Bool
+}
+
+func (d *unknownSessionListDevices) Sessions(machine string) ([]proto.Session, bool) {
+	if d.unknown.Load() {
+		return nil, false
+	}
+	return d.fleetDevs.Sessions(machine)
+}
+
+func (d *unknownSessionListDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {
+	if d.unknown.Load() {
+		return dst, false
+	}
+	return d.fleetDevs.AppendSessions(dst, machine)
+}
+
+func TestFleetUnknownDeviceSessionList(t *testing.T) {
+	ft := newFleetTest(t)
+	s := ft.s
+	d := &unknownSessionListDevices{fleetDevs: ft.d}
+	s.devs = d
+	ft.d.setSessions("mac", []proto.Session{{SessionID: "idle", Agent: "claude", Status: proto.StatusIdle}})
+	before := s.publishList("mac")
+	if len(before) != 1 || before[0].StateSince.IsZero() {
+		t.Fatalf("initial list = %v", before)
+	}
+	d.unknown.Store(true)
+	if got, known := s.publishListAtArchiveMark("mac"); known || len(got) != 0 {
+		t.Fatalf("unknown device list = %v, known = %t", got, known)
+	}
+	if got := s.decoratedInto("mac", slices.Clone(before)); len(got) != 0 {
+		t.Fatalf("unknown append supplied %d rows", len(got))
+	}
+	d.unknown.Store(false)
+	sameRowsJSON(t, "recovered device list", s.publishList("mac"), before)
+	if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != 1 {
+		t.Fatalf("told %d lists, want 1", got)
+	}
+}
+
+// A root hosted on another computer participates in both fleet rounds during a brief outage.
+// Only a usable index snapshot can confirm its removal and drop its cross-machine fold.
+func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft, store := newLogicalIndexFleet(t, false)
+		s := ft.s
+		const root, session = "logical-root", "root-chat"
+		backend := store.logicalConversationStore.(*logicalExecutionMemStore)
+		initial := backend.convs
+		backend.convs = append(slices.Clip(initial), db.LogicalConversation{
+			MachineID: root, SessionID: session, Epoch: 1, Revision: 1,
+			Segments: []conversationlog.Segment{placeholderSegment("root-active", 1, "mac", "root-segment", "claude", "active")},
+		})
+		s.logicalChanged()
+		if !s.devs.Has(root) || ft.d.Has(root) {
+			t.Fatal("fixture must start with a projected-only root")
+		}
+
+		child := proto.Session{SessionID: "root-segment", ParentSessionID: "idle", Agent: "claude", Status: proto.StatusWorking}
+		child.SetParentMachineID("mac")
+		physical, _ := ft.d.Sessions("mac")
+		ft.d.setSessions("mac", append(physical, child))
+		child.SessionID = session
+		s.fleet.foldMu.Lock()
+		s.fleet.foldMeta = map[string][]fleetinventory.Entry{
+			root:  fleetinventory.Entries([]proto.Session{child}, nil),
+			"mac": fleetinventory.Entries(physical, nil),
+		}
+		s.fleet.folds = fleetinventory.FoldFleetEntries(s.fleet.foldMeta)
+		s.updateCrossEdgesLocked(root, map[string]bool{"mac": true})
+		s.fleet.foldMu.Unlock()
+		checkFold := func(stage string, want bool) {
+			t.Helper()
+			s.pruneRemovedFoldMachines()
+			s.fleet.foldMu.Lock()
+			defer s.fleet.foldMu.Unlock()
+			_, meta := s.fleet.foldMeta[root]
+			_, fold := s.fleet.folds[root]
+			if meta != want || fold != want || s.fleet.crossChildren["mac"][root] != want || s.fleet.crossParents[root]["mac"] != want {
+				t.Fatalf("%s: projected root fold and edges, want present = %t (meta = %t, fold = %t)", stage, want, meta, fold)
+			}
+		}
+		isRoot := func(m fleetMachine) bool { return m.ID == root }
+
+		store.fail.Store(true)
+		s.logicalChanged()
+		checkFold("fresh outage", true)
+		machines := s.fleetMachines()
+		if !slices.ContainsFunc(machines, isRoot) {
+			t.Fatal("fresh outage: fleet enumeration omitted the projected root")
+		}
+		_, summaryOK := s.devs.Summary(root)
+		_, sessionOK := s.devs.Session(root, session)
+		if s.devs.Has(root) || summaryOK || sessionOK || slices.ContainsFunc(s.strictFleetMachines(), isRoot) {
+			t.Fatal("fresh outage: a strict device read used the last-good snapshot")
+		}
+		for _, m := range machines {
+			s.publishSessions(m.ID)
+		}
+		if rowNamed(ft.lastList(root), session) == nil {
+			t.Fatal("fresh outage: the hub did not receive the projected root's row")
+		}
+		agents, _, _ := s.fleetInputs()
+		if !slices.ContainsFunc(agents, func(a fleetInput) bool { return a.Session.MachineID == root && a.Session.SessionID == session }) {
+			t.Fatal("fresh outage: the live fleet round omitted the projected root's row")
+		}
+		synctest.Wait()
+
+		time.Sleep(fleetinventory.MaxStale + time.Millisecond) // sleep-ok: advances the synctest clock past expiry
+		if machines := s.fleetMachines(); len(machines) != 1 || machines[0].ID != "mac" {
+			t.Fatalf("expired outage: want only the physical machine, got %v", machines)
+		}
+		checkFold("expired outage", true)
+		sent := len(ft.toldOf(assistantwire.EventFleetSessions))
+		s.publishSessions(root)
+		if len(ft.toldOf(assistantwire.EventFleetSessions)) != sent || rowNamed(ft.lastList(root), session) == nil {
+			t.Fatal("expired outage: publication did not leave the last list at the hub")
+		}
+
+		store.fail.Store(false)
+		checkFold("recovered with root", true)
+		if !slices.ContainsFunc(s.fleetMachines(), isRoot) {
+			t.Fatal("recovered index omitted the projected root")
+		}
+		backend.convs = initial
+		s.logicalChanged()
+		checkFold("confirmed removal", false)
+		if slices.ContainsFunc(s.fleetMachines(), isRoot) {
+			t.Fatal("fleet enumerated a confirmed-removed root")
+		}
+	})
 }

@@ -1,19 +1,5 @@
 import SwiftUI
-#if os(iOS) || os(visionOS)
 import UIKit
-#endif
-
-extension View {
-    /// A hidden field for a credential the app hands to something else (a token, an API key, a plugin's secret), not
-    /// the user's password for this app: typed as is (no capitalization, no autocorrect), and marked a one-time code
-    /// so AutoFill does not fill a saved password into it. On iOS that alone does not keep the system from offering to
-    /// save it ("Save Password?"): use `SecretField` there (#1512).
-    func secretEntry() -> some View {
-        textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .textContentType(.oneTimeCode)
-    }
-}
 
 /// A hidden field for a token, an API key, a plugin's secret: never offered to the system's password manager.
 ///
@@ -30,9 +16,6 @@ struct SecretField: View {
     var identifier: String?
     var onSubmitAction: (() -> Void)?
     var onFocusAction: ((Bool) -> Void)?
-    #if os(macOS)
-    @FocusState private var focused: Bool
-    #endif
 
     init(_ placeholder: String, filled: String = String(localized: "Filled in"), text: Binding<String>, identifier: String? = nil) {
         self.placeholder = placeholder
@@ -56,22 +39,11 @@ struct SecretField: View {
     }
 
     var body: some View {
-        #if os(iOS) || os(visionOS)
         SecretTextField(placeholder: placeholder, filled: filled, identifier: identifier, text: $text,
                         onSubmit: onSubmitAction, onFocus: onFocusAction)
-        #else
-        // The standard field on a Mac.
-        SecureField(placeholder, text: $text)
-            .secretEntry()
-            .accessibilityIdentifier(identifier ?? "")
-            .onSubmit { onSubmitAction?() }
-            .focused($focused)
-            .onChange(of: focused) { _, now in onFocusAction?(now) }
-        #endif
     }
 }
 
-#if os(iOS) || os(visionOS)
 private struct SecretTextField: UIViewRepresentable {
     var placeholder: String
     var filled: String
@@ -194,4 +166,3 @@ private final class EmptyingSecureTextField: UITextField {
         revealButton?.accessibilityLabel = hidden ? String(localized: "Show contents") : String(localized: "Hide contents")
     }
 }
-#endif

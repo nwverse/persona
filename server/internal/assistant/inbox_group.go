@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Inbox events (#1680, docs/assistant/inbox.md "Event grouping"). A connector that declares group hands a conversation's new messages
@@ -53,11 +53,7 @@ var (
 	groupRetryWait   = time.Second      // before an append is tried again (doubling)
 )
 
-// InboxGroup is an event's place: the connector that writes it and the conversation (thread) it is in.
-type InboxGroup struct {
-	Connector string `json:"connector"`
-	Thread    string `json:"thread"`
-}
+type InboxGroup = assistantwire.InboxGroup
 
 // inboxGrouping is the batches being related: one conversation at a time (two batches of one conversation would
 // write the same event's meta over each other), a batch handed again meanwhile is left alone.
@@ -163,11 +159,28 @@ type plannedEvent struct {
 
 // relateBatch relates one batch: by the model, else by the connector's fallback; then has each event written.
 func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing) {
-	events := s.groupEvents(c.ID, t.Thread, "")
-	plan, why := s.askGroup(ctx, c, t, events)
+	fullCfg, allowed := s.inboxVisibilityBatchAllowed(ctx, c.ID, t)
+	if !allowed {
+		s.noteGroupWhy(c.ID, "chat visibility or its configuration withheld this batch before any model or connector read")
+		return
+	}
+	events := s.groupEventsWithVisibility(c.ID, t.Thread, "", fullCfg.Visibility)
+	var plan *groupPlan
+	var why string
+	scoped := s.externalGroupingConfigured(ctx, c, t)
+	if scoped {
+		why = "scoped external routing uses structural grouping"
+	} else {
+		plan, why = s.askGroup(ctx, c, t, events)
+	}
 	if plan == nil {
 		var err error
-		if plan, err = s.fallbackGroup(ctx, c, t, events); err != nil {
+		plan, err = s.fallbackGroup(ctx, c, t, events)
+		if scoped && errors.Is(err, errNoFallback) {
+			plan = &groupPlan{events: []plannedEvent{{messages: t.Group.New, title: t.Title}}}
+			err = nil
+		}
+		if err != nil {
 			if errors.Is(err, errNoFallback) { // the batch waits for the model, as an inbox item without a fallback does
 				s.noteGroupWhy(c.ID, why+"; no fallback: waiting for the model")
 				return
@@ -184,16 +197,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 var errNoFallback = errors.New("no group.fallback")
 
 // unsupported says whether a connector answered that it has no such method.
-func unsupported(err error) bool {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		switch re.Code {
-		case "unknown_method", "unsupported", "no_capability":
-			return true
-		}
-	}
-	return false
-}
+func unsupported(err error) bool { return callerror.Unsupported(err) }
 
 // noteGroupWhy logs when a connector's batches start going by rules (or why changes), and when the model is back.
 func (s *Service) noteGroupWhy(id, why string) {
@@ -219,6 +223,12 @@ func (s *Service) noteGroupWhy(id, why string) {
 // own quota; query keeps those whose title, summary or meta has it before either cap. Hidden members of merged rows are
 // never candidates.
 func (s *Service) groupEvents(connectorID, thread, query string) []groupEvent {
+	return s.groupEventsWithVisibility(connectorID, thread, query, nil)
+}
+
+// groupEventsWithVisibility keeps persistently quarantined rows out of every caller, and also applies the fresh
+// configuration snapshot used to authorize a pre-admission batch. The old wrapper retains the legacy signature.
+func (s *Service) groupEventsWithVisibility(connectorID, thread, query string, visibility *assistantwire.InboxVisibilityConfig) []groupEvent {
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -226,7 +236,8 @@ func (s *Service) groupEvents(connectorID, thread, query string) []groupEvent {
 	q := strings.ToLower(strings.TrimSpace(query))
 	var open, done []*InboxItem
 	for _, it := range b.items {
-		if it.Group == nil || it.Group.Connector != connectorID || !sameConversation(it.Group.Thread, thread) || it.MergedInto != "" {
+		if it.Group == nil || it.Group.Connector != connectorID || !sameConversation(it.Group.Thread, thread) || it.MergedInto != "" ||
+			inboxVisibilityWithMembersExcludedLocked(b, it, visibility) {
 			continue
 		}
 		isOpen := it.DoneAt == nil // merged members, the other way open() is false, are skipped above
@@ -316,7 +327,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		in.Kind = s.inbox.kindWords(c.ID, t.Kind)
 	}
 	budget := groupOutputBudget(len(t.Group.New), len(events))
-	model := s.purposeModelFor(purposeTriage, "inbox_group")
+	model := s.models().PurposeModelFor(purposeTriage, "inbox_group")
 	retried := false
 	for {
 		in.Left = groupCalls - len(in.Calls)
@@ -385,18 +396,25 @@ func groupJSONProblem(err error) bool {
 // groupTool runs one tool for the model: events here, the conversation's through the connector (at the hub). A
 // failure is the tool's answer ({"error": …}), the call counted.
 func (s *Service) groupTool(ctx context.Context, connectorID, thread, name string, args json.RawMessage, seen map[string]groupEvent) string {
+	fullCfg, configErr := s.inboxConfigFresh(ctx)
+	if configErr != nil {
+		return jsonText(map[string]string{"error": "Inbox visibility configuration is unavailable; no conversation read was performed"})
+	}
 	switch name {
 	case "events":
 		var a struct {
 			Query string `json:"query"`
 		}
 		_ = json.Unmarshal(args, &a)
-		events := s.groupEvents(connectorID, thread, a.Query)
+		events := s.groupEventsWithVisibility(connectorID, thread, a.Query, fullCfg.Visibility)
 		for _, e := range events {
 			seen[e.ID] = e
 		}
 		return jsonText(events)
 	case connector.GroupMessagesBefore, connector.GroupMessagesAround, connector.GroupSearch:
+		if inboxVisibilityExcluded(inboxVisibilityThingItem(connectorID, connector.InboxThing{Thread: thread}), fullCfg.Visibility) {
+			return jsonText(map[string]string{"error": "This chat is excluded from AI conversation reads"})
+		}
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage(`{}`)
 		}
@@ -626,6 +644,7 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 	b.mu.Lock()
 	saved = b.followMerged(saved, time.Now())
 	b.mu.Unlock()
+	s.prepareExternalInbox(ctx, saved)
 	for id := range s.saveInbox(ctx, saved) {
 		s.logf("inbox: %s: event %s could not be saved; it stays in memory until its next save", c.ID, id)
 	}
@@ -740,6 +759,10 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 		thing.Tier = connector.Tier(eventRuleTier(thing)) // the rule tier, not a decision: set below
 		fillConnectorItem(it, thing)
 	}
+	// The event id belongs to the grouping. The original thread names its source.
+	sourceThing := thing
+	sourceThing.Thread = thread
+	b.setConnectorExternalPath(it, sourceThing)
 	// The hub assigns the messages, so it keeps the count (the connector's meta may hold only the newest ones): the
 	// event had count, it takes these. Its start is set once, when it is made.
 	it.Count, it.StartedAt = count+len(e.messages), started
@@ -750,7 +773,9 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	if !keepDone {
 		it.Read = false
 	}
-	b.noteReceived(it, prev, nil)
+	// A composed event can share its batch cursor with another event. Use
+	// its own most recent message as the receipt's source identity.
+	b.noteReceived(it, prev, nil, e.messages[max(0, len(e.messages)-1):]...)
 	if reopened {
 		it.DoneAt, it.DoneBy = nil, ""
 		b.chainAdd(it, InboxChainEntry{Kind: ChainReopened, Via: it.Source,

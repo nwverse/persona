@@ -3,8 +3,9 @@ import Testing
 @testable import Persona
 import PersonaWire
 
-/// Mark All as Read over a socket that is gone (#1588): a mark waits until a list from the hub shows it recorded, the
-/// session stays seen meanwhile, and the mark goes again over HTTP or the next socket.
+/// Mark All as Read over a socket that is gone (#1588): a mark waits until a list from the hub shows it recorded and goes
+/// again over HTTP or the next socket. Meanwhile the row stays as the hub sent it: an optimistic update never invents a
+/// state (docs/plans/plan-typed-core.md 2.4, #15397 P5b); only the list's held places keep it where it was.
 @MainActor struct SeenOutboxTests {
     private let machine = MachineRef(group: "", id: "m")
     private var key: SessionKey { SessionKey(machineID: "m", sessionID: "s1") }
@@ -33,22 +34,57 @@ import PersonaWire
         lists[machine]?.first { $0.sessionID == id }?.state
     }
 
-    @Test func aMarkTheHubHasNotTakenStaysSeen() {
+    @Test func aMarkTheHubHasNotTakenWaitsAndTheRowStaysAsSent() {
         var o = marked()
         // The hub never got it: its next list still says unread, from the same turn.
         let out = o.land([machine: [session(state: "unread"), session("s2", state: "unread")]], at: t0 + 1)
-        #expect(state(out) == .idle)
+        #expect(state(out) == .unread)
         #expect(state(out, "s2") == .unread) // not marked here
         #expect(o.marks[key] != nil)
         // The machine touching the transcript within the same turn is not a new one.
-        #expect(state(o.land([machine: [session(state: "unread", updated: 101)]], at: t0 + 2)) == .idle)
+        #expect(state(o.land([machine: [session(state: "unread", updated: 101)]], at: t0 + 2)) == .unread)
+        #expect(o.marks[key] != nil)
     }
 
-    @Test func theHubRecordingItLetsItGo() {
+    @Test func aRecordedMarkSettlesForFifteenSecondsFromItsFirstConfirmation() {
         var o = marked()
-        let out = o.land([machine: [session(state: "idle", seen: 500)]], at: t0 + 1)
-        #expect(state(out) == .idle)
+        let recorded = session(state: "idle", seen: 500)
+        _ = o.land([machine: [recorded]], at: t0 + 1)
+        #expect(o.marks[key] != nil)
+        // Another list can still carry the pre-open row. It stays as sent, and the recorded mark is never sent again.
+        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 2)) == .unread)
+        #expect(o.due(at: t0 + SeenOutbox.confirmWithin + 1).isEmpty)
+        #expect(o.nextDue(at: t0 + SeenOutbox.confirmWithin + 1) == nil)
+        #expect(o.unanswered(group: "", at: t0 + SeenOutbox.confirmWithin + 1).isEmpty)
+        // A repeated confirmation does not move the first confirmation's deadline.
+        _ = o.land([machine: [recorded]], at: t0 + 5)
+        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 15.999)) == .unread)
+        #expect(o.marks[key] != nil)
+        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 16.001)) == .unread)
         #expect(o.marks.isEmpty)
+    }
+
+    @Test func aSettlingMarkHoldsOnlyOldSeenAtAndEndsOnNewActivity() {
+        var o = marked()
+        let recorded = session(state: "idle", seen: 500)
+        _ = o.land([machine: [recorded]], at: t0 + 1)
+        #expect(state(o.land([machine: [session(state: "unread", seen: 0)]], at: t0 + 2)) == .unread)
+        // A list that already carries the authoritative seen_at is not overwritten by the settling hold.
+        #expect(state(o.land([machine: [session(state: "unread", seen: 500)]], at: t0 + 2)) == .unread)
+        #expect(o.marks[key] != nil)
+
+        let activities = [
+            (session(state: "unread", updated: 150), AgentState.unread),
+            (session(state: "working"), AgentState.working),
+            (session(state: "needs_you"), AgentState.needsYou),
+        ]
+        for (activity, expected) in activities {
+            var outbox = marked()
+            _ = outbox.land([machine: [recorded]], at: t0 + 1)
+            #expect(state(outbox.land([machine: [session(state: "unread")]], at: t0 + 2)) == .unread)
+            #expect(state(outbox.land([machine: [activity]], at: t0 + 3)) == expected)
+            #expect(outbox.marks.isEmpty)
+        }
     }
 
     @Test func aTurnFinishedAfterTheMarkIsUnread() {
@@ -77,13 +113,14 @@ import PersonaWire
         #expect(o.marks[key] != nil)
     }
 
-    @Test func aStaleJustFinishedFrameStaysSeenUntilAcknowledgedOrANewTurn() throws {
+    @Test func aStaleJustFinishedFrameKeepsItsMarkThroughSettlingOrUntilANewTurn() throws {
         var row = session(state: "idle")
         row.work = try JSON.decoder.decode(WorkState.self, from: Data(#"{"phase":"done","line":"Merged","just_finished":true}"#.utf8))
         var outbox = SeenOutbox()
         outbox.mark(key, row, at: t0)
         let stale = try #require(outbox.land([machine: [row]], at: t0 + 1)[machine]?.first)
-        #expect(stale.state == .idle && !stale.needsSeen() && stale.work?.line == "Merged")
+        #expect(stale.state == .idle && stale.needsSeen() && stale.work?.line == "Merged", "as the hub sent it")
+        #expect(outbox.marks[key] != nil)
         #expect(outbox.due(at: t0 + SeenOutbox.confirmWithin) == [key])
         var newTurn = row
         newTurn.updatedAt = row.updatedAt?.addingTimeInterval(10)
@@ -91,12 +128,13 @@ import PersonaWire
         #expect(later.needsSeen() && outbox.marks.isEmpty)
         outbox.mark(key, row, at: t0)
         row.seenAt = row.seenAt?.addingTimeInterval(10)
-        row.markLocallySeen()
+        row.seenByTheHub()
         _ = outbox.land([machine: [row]], at: t0 + 1)
-        #expect(outbox.marks.isEmpty)
+        #expect(outbox.marks[key] != nil)
+        #expect(outbox.due(at: t0 + SeenOutbox.confirmWithin + 1).isEmpty)
     }
 
-    @Test func openingAndMarkingAllClearJustFinishedBeforeTheHubAnswers() throws {
+    @Test func openingAndMarkingAllHoldTheirPlaceUntilTheHubAnswers() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = AppModel(stateFolder: folder)
@@ -107,11 +145,11 @@ import PersonaWire
         model.applySessions([machine: [first, second, unread]])
         model.visibleSession = key
         model.markSeen(key)
-        #expect(model.session(key)?.needsSeen() == false)
+        #expect(model.session(key)?.needsSeen() == true, "the row is the hub's until its next list")
         #expect(model.heldInList == key && model.heldJustFinished)
         model.markSeen([second.key, unread.key])
         model.applySessions([machine: [first, second, unread]])
-        #expect([first.key, second.key, unread.key].allSatisfy { model.session($0)?.needsSeen() == false })
+        #expect([first.key, second.key, unread.key].allSatisfy { model.seenMark($0) != nil }, "each mark waits for the hub")
         #expect(model.heldInList == key && model.heldJustFinished)
         model.visibleSession = nil
         #expect(model.heldInList == nil && !model.heldJustFinished)
@@ -130,12 +168,11 @@ import PersonaWire
         model.applySessions(snapshot)
         model.markSeen([forgotten.key, kept.key])
         model.applySessions(snapshot)
-        #expect(model.session(forgotten.key)?.needsSeen() == false)
-        #expect(model.session(kept.key)?.needsSeen() == false)
+        #expect(model.seenMark(forgotten.key) != nil && model.seenMark(kept.key) != nil)
         model.forgetGroups([forgotten.group])
         model.applySessions(snapshot)
-        #expect(model.session(forgotten.key)?.needsSeen() == true)
-        #expect(model.session(kept.key)?.needsSeen() == false)
+        #expect(model.seenMark(forgotten.key) == nil)
+        #expect(model.seenMark(kept.key) != nil)
     }
 
     @Test func aLateAnswerBelongsOnlyToTheMarkThatSentIt() throws {
@@ -154,6 +191,31 @@ import PersonaWire
         #expect(outbox.unanswered(group: "", at: t0) == [key])
         outbox.answered(key, markID: current)
         #expect(outbox.unanswered(group: "", at: t0).isEmpty)
+    }
+
+    @Test func returningToASettlingChatDoesNotSendAgain() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let hub = FakeHub(), model = AppModel(stateFolder: folder), socket = SyncSocket()
+        var sent: [String] = []
+        socket.onReceive = { frame in
+            if frame["type"] as? String == "seen", let id = frame["session_id"] as? String { sent.append(id) }
+        }
+        model.linkHooksForTests = (try #require(hub.client.transport), { socket })
+        model.connectOnly(.demo)
+        socket.deliver?(Data(#"{"type":"hello","features":[]}"#.utf8))
+        model.applySessions([machine: [session(state: "unread")]])
+        model.visibleSession = key
+        model.markSeen(key)
+        #expect(sent == [key.sessionID])
+
+        model.applySessions([machine: [session(state: "idle", seen: 500)]])
+        sent = []
+        model.markSeen(key) // returning to the chat while the recorded mark settles
+        #expect(sent.isEmpty)
+        model.forgetSeen()
+        model.markSeen(key) // an already-seen chat without a settling mark keeps the old direct send
+        #expect(sent == [key.sessionID])
     }
 
     @Test func aReturningPairingRetriesAndAFreshPairingGetsNoOldMarks() async throws {
@@ -240,7 +302,9 @@ import PersonaWire
         #expect(o.unanswered(group: "", at: t0 + 60) == [key]) // the request failed: the next socket sends it
         o.answered(key, markID: markID)
         #expect(o.unanswered(group: "", at: t0 + 60).isEmpty)
-        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 61)) == .idle) // its list is not here yet
+        // Its list is not here yet: the row stays the hub's (no optimistic state), and the mark waits for that list.
+        #expect(state(o.land([machine: [session(state: "unread")]], at: t0 + 61)) == .unread)
+        #expect(o.marks[key] != nil)
     }
 
     @Test func eachGroupSendsItsOwn() {
@@ -256,5 +320,24 @@ import PersonaWire
         #expect(o.unanswered(group: "", at: late).isEmpty)
         #expect(state(o.land([machine: [session(state: "unread")]], at: late)) == .unread)
         #expect(o.marks.isEmpty)
+    }
+
+    @Test func partialLandingKeepsPendingSideMarksAndLandRowsAppliesThem() {
+        var o = SeenOutbox()
+        let sideKey = SessionKey(machineID: "m", sessionID: "side1")
+        let side = session("side1", state: "unread", updated: 100)
+        o.mark(sideKey, side, at: t0)
+        #expect(o.marks[sideKey]?.wasUnread == true)
+
+        // A paged root landing (dropMissing: false) does not contain folded sides and must not drop their marks.
+        _ = o.land([machine: [session("parent", state: "idle")]], at: t0 + 1, dropMissing: false)
+        #expect(o.marks[sideKey] != nil)
+
+        // Landing fetched child/side rows applies the pending seen mark without dropping unrelated marks.
+        let otherKey = SessionKey(machineID: "m", sessionID: "other")
+        o.mark(otherKey, session("other", state: "unread", updated: 100), at: t0)
+        let landed = o.landRows([side], at: t0 + 2)
+        #expect(landed.first?.state == .unread, "as the hub sent it")
+        #expect(o.marks[sideKey] != nil && o.marks[otherKey] != nil)
     }
 }

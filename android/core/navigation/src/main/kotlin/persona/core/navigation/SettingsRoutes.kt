@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 
 /**
  * One model use of Settings › Model configuration (docs/assistant/model-config.md), by the hub's purpose id: `agent.new`, `task.<id>`,
- * `plugin.<id>` (a voice extension's model, which the voice page also opens).
+ * `plugin.<id>` (an extension's model, which a module's page may also open).
  */
 @Serializable @SerialName("persona.core.navigation.ModelPurposeRoute") data class ModelPurposeRoute(val purposeId: String, val manager: String? = null) : NavKey
 
@@ -55,6 +55,9 @@ data class LauncherRoute(val machineId: String, val name: String) : NavKey
 
 /** Settings › AI › Assistant (iOS `SettingsPage.assistant`): the assistant's settings, which the Persona tab also opens in place. */
 @Serializable @SerialName("persona.core.navigation.AssistantSettingsRoute") data object AssistantSettingsRoute : NavKey
+
+/** Settings › Saved Prompts (web `?tab=prompts`): the current assistant's reusable `/` prompts. */
+@Serializable @SerialName("persona.core.navigation.SavedPromptsRoute") data object SavedPromptsRoute : NavKey
 
 /** One provider of Settings › AI › Model providers (iOS `ModelLauncherDetailView`), by its launcher name. */
 @Serializable @SerialName("persona.core.navigation.ModelProviderRoute") data class ModelProviderRoute(val name: String) : NavKey

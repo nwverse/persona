@@ -19,6 +19,8 @@ const launch = vi.hoisted(() => vi.fn());
 vi.mock("../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../ui/atoms")>()), toast }));
 vi.mock("../lib/new-agent", async (orig) => ({ ...(await orig<typeof import("../lib/new-agent")>()), launchAgent: (input: unknown) => { launch(input); return "local-image-todo"; } }));
 const { TodosView } = await import("./Todos");
+const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await HandoverDialog.preload();
 await import("./chat/ImageViewer");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -56,7 +58,7 @@ beforeEach(async () => {
   Object.assign(getState(), { todos: [serverTodo], todosLoaded: true, todosError: null, todosSupported: true, machines: [{ id: "m1", name: "Remote box", online: true }], sessions: { m1: [agent] }, interactions: [], answered: {} });
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const path = String(input).replace("/api/v1", "");
+    const path = new URL(String(input), "http://hub").pathname.replace("/api/v1", "");
     if (path === imageURL.replace("/api/v1", "")) {
       imageReads.push(init);
       return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200, headers: { "Content-Type": "image/png", "Cache-Control": "private, no-store" } });
@@ -105,10 +107,13 @@ describe("persisted to-do images", () => {
     const opener = thumbnail()!.closest("button");
     expect(opener, "enlarge control").toBeTruthy();
     await click(opener!);
-    const viewer = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1);
-    expect(viewer, "large image viewer").toBeTruthy();
-    expect(viewer!.querySelector('img[src="blob:persisted-todo-image"]')).toBeTruthy();
-    expect(button(t("chat-imageviewer.download"), viewer!), "viewer download action").toBeTruthy();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await vi.waitFor(() => {
+      const viewer = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1);
+      expect(viewer, "large image viewer").toBeTruthy();
+      expect(viewer!.querySelector('img[src="blob:persisted-todo-image"]')).toBeTruthy();
+      expect(button(t("chat-imageviewer.download"), viewer!), "viewer download action").toBeTruthy();
+    });
   });
 });
 

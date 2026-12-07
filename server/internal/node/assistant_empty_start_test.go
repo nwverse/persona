@@ -134,10 +134,7 @@ func TestAssistantImageOnlyStartStillSends(t *testing.T) {
 
 func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	f := cliTest(t)
-	cwd := filepath.Join(f.n.home, ".persona", "assistant")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cwd := ownAssistantDir(t, f.n)
 	raw, err := nodeCall(t, f.n, "assistant.send", map[string]any{
 		"cwd": cwd, "launcher": "claude", "text": "", "permission_mode": "default", "model_fingerprint": "fp",
 	})
@@ -172,7 +169,8 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 		t.Fatal("the first node's empty process did not stop")
 	}
 	next := codexTestNode(t)
-	next.home, next.dir = f.n.home, t.TempDir()
+	// The restarted node is the same computer's: the same home and state directory, so it still owns the assistant's.
+	next.home, next.dir = f.n.home, f.n.dir
 	withFakeHub(t, next)
 	next.state.merge(map[string]sessionState{id: restored})
 	t.Cleanup(func() {
@@ -269,6 +267,18 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			host := dialRuntime(t, n, assistantRuntimeHello())
 			const id = "session-empty-start"
 			cwd := filepath.Join(n.home, ".persona", "assistant")
+			const remainder = "The generic runtime must retain this split instruction section.\n"
+			// The remainder in both loaders' rule files, as assistant.prepare writes it: a non-Claude runtime such as dsh
+			// reads the .agents copy (#24135).
+			for runtimeDir, header := range map[string]string{".claude": "", ".agents": antigravityInstructionHeader} {
+				rules := filepath.Join(cwd, runtimeDir, "rules")
+				if err := os.MkdirAll(rules, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(2)), []byte(header+testInstructionRuleMarker+remainder), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			host.mu.Lock()
 			host.answer = func(method string, _ json.RawMessage) (any, error) {
 				if method == "session.start" {
@@ -306,7 +316,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 				next, nextHub := runtimeNode(t)
-				next.home = n.home
+				next.home, next.dir = n.home, n.dir // the same computer: the same home and data directory
 				next.state.merge(map[string]sessionState{id: restored})
 				assistantHub(nextHub)
 				n, host = next, dialRuntime(t, next, assistantRuntimeHello())
@@ -339,7 +349,8 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			if err := json.Unmarshal(sends[1], &sent); err != nil {
 				t.Fatal(err)
 			}
-			if sent.Text != message["text"] || !strings.Contains(sent.Context, "MEMORY.md") || !strings.Contains(sent.Context, "<persona-context>") {
+			if sent.Text != message["text"] || !strings.Contains(sent.Context, "MEMORY.md") || !strings.Contains(sent.Context, "<persona-context>") ||
+				!strings.Contains(sent.Context, remainder) {
 				t.Fatalf("first runtime message lost instructions or words: %+v", sent)
 			}
 			if st, _ := n.state.get(id); st.AwaitingFirstMessage {
@@ -350,8 +361,15 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 				t.Fatal(err)
 			}
 			sends = host.got("session.send")
-			if len(sends) != 3 || strings.Contains(string(sends[2]), "MEMORY.md") {
-				t.Fatal("runtime initialization instructions were repeated after delivery")
+			if len(sends) != 3 {
+				t.Fatalf("runtime send count = %d, want 3", len(sends))
+			}
+			var next struct{ Context string }
+			if err := json.Unmarshal(sends[2], &next); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(sends[2]), "MEMORY.md") || !strings.Contains(next.Context, remainder) {
+				t.Fatal("runtime initialization instructions were repeated, or a later turn lost split instructions")
 			}
 		})
 	}

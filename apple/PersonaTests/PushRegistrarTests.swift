@@ -12,6 +12,8 @@ private final class FakeSystem {
     private(set) var registrations = 0
     /// The groups' first hubs; nil: the pairings can't be read (before the first unlock).
     var hubs: [PushRegistrar.Hub]? = []
+    var grants = PushRegistrar.Grants()
+    var relayURL: URL?
     var now = Date(timeIntervalSince1970: 1_000_000)
     /// Waits for a retry due while the app stays open: none by default (the test moves the clock and comes back).
     var sleep: @MainActor (Duration) async -> Bool = { _ in false }
@@ -30,6 +32,8 @@ private final class FakeSystem {
             allowed: { self.allowed },
             register: { self.registrations += 1 },
             hubs: { self.hubs },
+            grants: { _, _, _ in self.grants },
+            relayURL: { self.relayURL },
             now: { self.now },
             sleep: { await self.sleep($0) })
     }
@@ -84,12 +88,12 @@ struct PushRegistrarTests {
         #expect(fake.registrations == 1)
     }
 
-    /// The prompt's answer makes the app active again before the launch's request has its answer: the check waits for
+    /// The prompt's answer makes the app active again before the ask's request has its answer: the check waits for
     /// that request, so one answer registers once.
     @Test func anOpenPromptIsNotAnsweredTwice() async throws {
         let fake = FakeSystem()
         let (r, health) = registrar(fake)
-        let launch = r.registerIfPossible()
+        let ask = r.requestPermission()
         for _ in 0..<100 where fake.prompt == nil { await Task.yield() }
         try #require(fake.prompt != nil)
 
@@ -97,13 +101,54 @@ struct PushRegistrarTests {
         let back = r.foreground()
         for _ in 0..<20 { await Task.yield() }
         fake.closePrompt()
-        await launch?.value
+        await ask?.value
         await back?.value
         #expect(fake.registrations == 1)
         #expect(health.health.notificationsAllowed == true)
     }
 
-    /// Coming back never shows the prompt: a permission not asked yet is the launch's or the pairing's to ask.
+    /// A clean install never sees the system's prompt at launch or after pairing (HIG-069, #18008): nothing is asked,
+    /// nothing registers, and "not asked yet" is kept for Persona's own ask. Turn On there shows the prompt and an
+    /// allowed answer registers.
+    @Test func launchAndPairingNeverPrompt() async throws {
+        let fake = FakeSystem()
+        let (r, health) = registrar(fake)
+        await r.registerIfPossible()?.value // launch
+        await r.registerIfPossible()?.value // pairing
+        #expect(fake.requests == 0 && fake.prompt == nil)
+        #expect(fake.registrations == 0 && !r.registered)
+        #expect(health.health.notificationsAllowed == nil)
+
+        let ask = r.requestPermission()
+        for _ in 0..<100 where fake.prompt == nil { await Task.yield() }
+        try #require(fake.prompt != nil)
+        fake.answer(true)
+        fake.closePrompt()
+        await ask?.value
+        #expect(fake.requests == 1 && fake.registrations == 1 && r.registered)
+        #expect(health.health.notificationsAllowed == true)
+    }
+
+    /// Already allowed (every install from before #18008): launch registers silently, without asking again.
+    @Test func allowedInstallsRegisterSilently() async {
+        let fake = FakeSystem()
+        fake.allowed = true
+        let (r, health) = registrar(fake)
+        await r.registerIfPossible()?.value
+        #expect(fake.requests == 0 && fake.registrations == 1)
+        #expect(health.health.notificationsAllowed == true)
+    }
+
+    /// Turn On after a denial shows no prompt (the system asks once) and registers nothing.
+    @Test func askingAfterADenialRegistersNothing() async {
+        let fake = FakeSystem()
+        fake.allowed = false
+        let (r, health) = registrar(fake)
+        await r.requestPermission()?.value
+        #expect(fake.registrations == 0 && health.health.notificationsAllowed == false)
+    }
+
+    /// Coming back never shows the prompt: a permission not asked yet is Persona's own ask's to ask.
     @Test func returningNeverPrompts() async {
         let fake = FakeSystem()
         let (r, health) = registrar(fake)
@@ -122,6 +167,7 @@ struct PushRegistrarTests {
         fake.allowed = true
         let (r, _) = registrar(fake)
         #expect(r.registerIfPossible() == nil)
+        #expect(r.requestPermission() == nil)
         #expect(r.foreground() == nil)
         #expect(fake.requests == 0 && fake.registrations == 0)
     }
@@ -232,6 +278,62 @@ struct PushRegistrarTests {
         await r.registerIfPossible()?.value
         await r.didRegister(token: token)?.value
         return (r, health)
+    }
+
+    private struct DevicePost: Decodable {
+        var pushKey: String?
+        var relayURL: String?
+        var relayGrant: String?
+        var relayError: String?
+        enum CodingKeys: String, CodingKey {
+            case pushKey = "push_key", relayURL = "relay_url", relayGrant = "relay_grant", relayError = "relay_error"
+        }
+    }
+
+    private func devicePost(_ hub: Hub) throws -> DevicePost {
+        let post = try #require(hub.fake.sent("POST", "/api/v1/devices").first)
+        let body = try #require(post.body)
+        return try JSONDecoder().decode(DevicePost.self, from: body)
+    }
+
+    /// A refusal names the relay that gave it, so the hub can identify which relay needs fixing (#12988).
+    @Test func aRefusedRelayRegistrationSendsTheAttemptedURLAndError() async throws {
+        let fake = FakeSystem(), hub = Hub()
+        fake.relayURL = URL(string: "https://relay.example.com/relay")
+        fake.grants.relay = .refused(status: 403, message: "topic not served")
+        _ = await registered(fake, hub)
+
+        let body = try devicePost(hub)
+        let relay = try #require(fake.relayURL)
+        #expect(body.relayError == "403 topic not served")
+        #expect(body.relayGrant == nil)
+        #expect(body.relayURL == relay.absoluteString)
+    }
+
+    @Test func aSuccessfulRelayRegistrationSendsTheURLGrantAndPushKey() async throws {
+        let fake = FakeSystem(), hub = Hub()
+        let key = try #require(PushCrypto.ensureKey())
+        fake.relayURL = URL(string: "https://relay.example.com/relay")
+        fake.grants.relay = .registered
+        fake.grants.grant = "test-grant"
+        _ = await registered(fake, hub)
+
+        let body = try devicePost(hub)
+        let relay = try #require(fake.relayURL)
+        #expect(body.relayURL == relay.absoluteString)
+        #expect(body.relayGrant == "test-grant")
+        #expect(body.pushKey == PushCrypto.publicKey(key))
+        #expect(body.relayError == nil)
+    }
+
+    @Test func aBuildWithoutARelaySendsNoRelayFields() async throws {
+        let fake = FakeSystem(), hub = Hub()
+        _ = await registered(fake, hub)
+
+        let body = try devicePost(hub)
+        #expect(body.relayURL == nil)
+        #expect(body.relayGrant == nil)
+        #expect(body.relayError == nil)
     }
 
     /// 409 `push_registration_required` on a settings write: exactly one registration, then the write again.

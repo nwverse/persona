@@ -51,7 +51,9 @@ internal fun FileMarkdown(
     header: LazyListScope.() -> Unit = {},
 ) {
     val parsed by produceState<State?>(null, text) {
-        value = withContext(Dispatchers.Default) { parseMarkdown(FileMarkdownText.prepare(MathMarkdown.rewrite(text))) }
+        value = withContext(Dispatchers.Default) {
+            parseMarkdown(FileMarkdownText.prepare(MathMarkdown.rewrite(text)), flavour = PersonaGfmFlavourDescriptor())
+        }
     }
     val state = parsed
     if (state == null) {
@@ -84,7 +86,7 @@ internal fun FileMarkdown(
                         val section = index > 0 && node.type in sectionHeadings
                         // A column: the element puts its block spacer above itself, a Box would stack the two.
                         Column(Modifier.padding(horizontal = side).then(if (section) Modifier.padding(top = Tokens.Space.s) else Modifier)) {
-                            MarkdownElement(node, components, success.content, includeSpacer = index > 0)
+                            ReadingContent { MarkdownElement(node, components, success.content, includeSpacer = index > 0) }
                         }
                     }
                 }
@@ -107,7 +109,9 @@ internal fun MarkdownText(
     attachments: Map<String, String> = emptyMap(),
 ) {
     val parsed by produceState<State?>(null, text) {
-        value = withContext(Dispatchers.Default) { parseMarkdown(FileMarkdownText.prepare(MathMarkdown.rewrite(text))) }
+        value = withContext(Dispatchers.Default) {
+            parseMarkdown(FileMarkdownText.prepare(MathMarkdown.rewrite(text)), flavour = PersonaGfmFlavourDescriptor())
+        }
     }
     val state = parsed ?: return
     val parent = LocalUriHandler.current

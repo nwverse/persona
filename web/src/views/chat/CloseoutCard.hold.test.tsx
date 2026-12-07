@@ -3,8 +3,9 @@
 // or the transcript's exchange, keeps its did, Verified and evidence rows back until both are in (HOLD_MS at most), so
 // the card grows once; after a failed load they draw without the row. Each test imports the card afresh: the chunk's
 // state belongs to the module.
-import { act } from "react";
+import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { Segment } from "../../lib/turns";
@@ -81,17 +82,54 @@ afterEach(() => {
 });
 
 describe("CloseoutCard and its evidence chunk", () => {
+  it("does not statically import the loader that imports the card", () => {
+    // Vite may recover a cycle by evaluating the card before its imports finish. The shared evidence loader is a
+    // separate module so its store preload cannot expose this partially initialized component (#10408).
+    const source = readFileSync("src/views/chat/CloseoutCard.tsx", "utf8");
+    expect(source).not.toMatch(/^import[^;]*from\s+["']\.\/closeout-chunks["']/m);
+  });
+
+  it("loads the report reader with the card and keeps surrounding replies visible", async () => {
+    let calls = 0;
+    let release!: () => void;
+    const latch = new Promise<void>((resolve) => { release = resolve; });
+    vi.doMock("./CloseoutCard", async (original) => {
+      calls++;
+      await latch;
+      return original();
+    });
+    try {
+      const { useCloseoutReader, LazyCloseoutCard } = await import("./closeout-chunks");
+      const report = "The sample passed.\n\n### Persona work report\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n---";
+      function Reply({ covered }: { covered: boolean }) {
+        const strip = useCloseoutReader(covered);
+        return <p>{strip ? strip(report) : "Earlier reply."}</p>;
+      }
+      await act(async () => root.render(<Reply covered={false} />));
+      expect(calls).toBe(0);
+      await act(async () => root.render(<><Reply covered={false} /><Suspense fallback={null}><Reply covered /></Suspense></>));
+      await vi.waitFor(() => expect(calls).toBe(1));
+      expect(host.textContent).toBe("Earlier reply.");
+      const card = LazyCloseoutCard.preload();
+      await act(async () => { release(); await card; });
+      await turns(() => host.textContent === "Earlier reply.The sample passed.");
+      expect(host.textContent).toBe("Earlier reply.The sample passed.");
+      expect(calls).toBe(1);
+    } finally {
+      vi.doUnmock("./CloseoutCard");
+    }
+  });
   it("keeps did, Verified and the evidence row back until the chunk is in, then draws them together", async () => {
     await card(read);
     await asked(1); // the card's own load: nothing started it before
-    expect(shows("chat-chatview.closeout_missing")).toBe(true);
-    expect(shows("chat-chatview.closeout_did")).toBe(false);
-    expect(shows("chat-chatview.closeout_verified")).toBe(false);
+    expect(shows("chat-closeout.closeout_missing")).toBe(true);
+    expect(shows("chat-closeout.closeout_did")).toBe(false);
+    expect(shows("chat-closeout.closeout_verified")).toBe(false);
     expect(evidence()).toBe(false);
     chunk.open();
     await turns(evidence);
-    expect(shows("chat-chatview.closeout_did")).toBe(true);
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    expect(shows("chat-closeout.closeout_did")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(true);
   });
 
@@ -100,30 +138,30 @@ describe("CloseoutCard and its evidence chunk", () => {
     await asked(1);
     chunk.open();
     await chunkIn();
-    expect(shows("chat-chatview.closeout_verified")).toBe(false); // the chunk is in, the exchange is not
+    expect(shows("chat-closeout.closeout_verified")).toBe(false); // the chunk is in, the exchange is not
     await card(read);
-    expect(shows("chat-chatview.closeout_did")).toBe(true);
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    expect(shows("chat-closeout.closeout_did")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(true);
     await card(read, null); // a transcript read again
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(true);
   });
 
   it("holds nothing for a card drawn from a session list, which has no Verified line", async () => {
     await card(row);
     expect(chunk.calls).toBe(0);
-    expect(shows("chat-chatview.closeout_missing")).toBe(true);
+    expect(shows("chat-closeout.closeout_missing")).toBe(true);
   });
 
   it("draws did and Verified without the row once HOLD_MS has passed, and the row when the chunk comes in", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await card(read);
     await asked(1);
-    expect(shows("chat-chatview.closeout_verified")).toBe(false);
+    expect(shows("chat-closeout.closeout_verified")).toBe(false);
     await act(async () => vi.advanceTimersByTime(1000));
-    expect(shows("chat-chatview.closeout_did")).toBe(true);
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    expect(shows("chat-closeout.closeout_did")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(false);
     chunk.open();
     await turns(evidence);
@@ -134,9 +172,9 @@ describe("CloseoutCard and its evidence chunk", () => {
     await card(read);
     await asked(1);
     chunk.fail();
-    await turns(() => shows("chat-chatview.closeout_verified"));
-    expect(shows("chat-chatview.closeout_did")).toBe(true);
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    await turns(() => shows("chat-closeout.closeout_verified"));
+    expect(shows("chat-closeout.closeout_did")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(false);
   });
 
@@ -153,7 +191,7 @@ describe("CloseoutCard and its evidence chunk", () => {
     await chunkIn(); // the chunk comes in, before any card
     await card(read); // the card draws at once, with every row
     expect(chunk.calls).toBe(1);
-    expect(shows("chat-chatview.closeout_verified")).toBe(true);
+    expect(shows("chat-closeout.closeout_verified")).toBe(true);
     expect(evidence()).toBe(true);
     saver();
     stop();

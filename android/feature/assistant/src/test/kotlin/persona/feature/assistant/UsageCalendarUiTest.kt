@@ -49,6 +49,8 @@ import persona.core.contracts.api.UsageDays
 import persona.core.contracts.api.UsageHistoryApi
 import persona.core.contracts.api.UsageHours
 import persona.core.contracts.api.UsageMachineShare
+import persona.core.contracts.api.UsageProjectDetail
+import persona.core.contracts.api.UsageProjects
 import persona.core.contracts.api.UsageTokens
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.AppStyleStore
@@ -98,6 +100,8 @@ class UsageCalendarUiTest {
             failure?.let { throw it }
             return this.hours
         }
+        override suspend fun usageProjects(): UsageProjects? = null
+        override suspend fun usageProjectDetail(key: String): UsageProjectDetail = error("not used")
     }
 
     @Test fun aDayCanBeSelectedAndTheCardOpensDetails() {
@@ -210,7 +214,7 @@ class UsageCalendarUiTest {
         rule.setContent { PersonaTheme(reduceMotion = true) { UsageCalendarPage(hub, onBack = {}) } }
         val list = rule.onNode(hasScrollToIndexAction())
         list.performScrollToNode(hasText("By Agent · Last 7 Days"))
-        listOf("Claude Code, 12,000 tokens", "Not split (before the update), 500 tokens", "Custom-CLI, 250 tokens").forEach {
+        listOf("Claude Code, 12K tokens", "Not split (before the update), 500 tokens", "Custom-CLI, 250 tokens").forEach {
             list.performScrollToNode(hasContentDescription(it))
             rule.onNodeWithContentDescription(it).assertExists()
         }
@@ -443,7 +447,7 @@ class UsageCalendarUiTest {
     private fun textLayoutTag(tag: String): TextLayoutResult = textLayout(rule.onNodeWithTag(tag, useUnmergedTree = true))
     private fun textLayout(node: SemanticsNodeInteraction): TextLayoutResult {
         val layouts = mutableListOf<TextLayoutResult>()
-        node.fetchSemanticsNode().config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
+        val _ = node.fetchSemanticsNode().config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
         return layouts.single()
     }
 

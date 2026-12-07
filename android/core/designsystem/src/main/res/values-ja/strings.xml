@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">不明</string>
     <string name="designsystem_status_waiting">待機中</string>
     <string name="designsystem_status_muted">ミュート中</string>
+    <string name="designsystem_status_error">エラー</string>
     <string name="designsystem_density_standard">標準</string>
     <string name="designsystem_density_compact">コンパクト</string>
     <string name="designsystem_style_glass">ガラス</string>
@@ -274,6 +275,8 @@
     <string name="designsystem_model_none_detail">別の名前またはIDで試してください。</string>
     <string name="designsystem_model_use">「%1$s」を使用</string>
     <string name="designsystem_model_use_detail">一覧にないため、このIDで保存します</string>
+    <string name="designsystem_model_invalid_id">モデル ID を入力してください（空白や記号は使えません）。</string>
+    <string name="designsystem_model_suggestion_detail">このモデル ID を使いますか？</string>
     <string name="designsystem_selected">選択済み</string>
     <string name="designsystem_greeting_summary">%1$s。%2$s</string>
     <string name="designsystem_greeting_morning">おはようございます</string>
@@ -395,4 +398,6 @@
     <string name="designsystem_shortcuts_terminal">ターミナルが優先するキー</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、矢印キー</string>
     <string name="designsystem_load_image">画像を読み込む</string>
+    <string name="designsystem_show_full_text">全文を表示</string>
+    <string name="designsystem_show_less">折りたたむ</string>
 </resources>

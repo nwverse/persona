@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -13,20 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-// runToolOn is runTool for conversation self on machine: the copies' marks and the mirrors are keyed by both.
-func runToolOn(s *Service, machine, self, name string, args any) (string, error) {
-	raw, _ := json.Marshal(args)
-	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: machine, SessionID: self})
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-	}
-	if r.IsError {
-		return "", errors.New(b.String())
-	}
-	return b.String(), nil
-}
 
 // notifyCopyService is a scheduled task's conversation s1 with the Feishu bot's pushes on and two extension channels
 // with pushes on, and a hub that answers notify.request with res.
@@ -41,7 +28,8 @@ func notifyCopyService(t *testing.T, res NotifyResult) (*Service, *fakeHub) {
 // A notice the hub's low-distraction mode held for the briefing (a P1 one, or a repeat of a related key within 12
 // hours) gets no copy on the Feishu bot or the channels either, and marks none of them pushed: the scheduled task's
 // turn-end mirror then goes as it would without the notice (#8268).
-func TestNotifyUserHeldByLowDistractionSendsNoChannelCopy(t *testing.T) {
+func TestNotifyUserHeldByPushGradingSendsNoChannelCopy(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	for _, reason := range []string{"ln_p1_held", "ln_dedup_12h"} {
 		t.Run(reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -85,6 +73,7 @@ func TestNotifyUserHeldByLowDistractionSendsNoChannelCopy(t *testing.T) {
 // copied as before; the answer says where the copies went, and with no device taking the push it no longer says the
 // user was not alerted. The copies mark their channels pushed, so the turn-end mirrors stand aside.
 func TestNotifyUserLetThroughIsCopiedAndSaysSo(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	synctest.Test(t, func(t *testing.T) {
 		zero := 0
 		s, f := notifyCopyService(t, NotifyResult{OK: true, Devices: &zero, Reason: "no_device"})
@@ -121,6 +110,7 @@ func TestNotifyUserLetThroughIsCopiedAndSaysSo(t *testing.T) {
 // The Feishu copy's first card has not landed when notify_user's wait is over: the answer says the copy was sent and
 // its delivery is not confirmed; the card still lands afterwards and marks the bot pushed.
 func TestNotifyUserCopyNotConfirmedInTime(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	synctest.Test(t, func(t *testing.T) {
 		s, entered, release := feishuPushHub(t, nil)
 		landed := sync.OnceFunc(func() { close(release) })
@@ -153,6 +143,7 @@ func TestNotifyUserCopyNotConfirmedInTime(t *testing.T) {
 // A Feishu copy that fails, with no device taking the push either: the answer says both, and that the user was not
 // alerted.
 func TestNotifyUserCopyFailedSaysTheUserWasNotAlerted(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	synctest.Test(t, func(t *testing.T) {
 		s, _, release := feishuPushHub(t, errors.New("feishu down"))
 		close(release)
@@ -204,7 +195,7 @@ func TestNotifyUserWithoutCopiesAnswersAsBefore(t *testing.T) {
 // What the answer says for each devices outcome once copies went out, in English and Chinese.
 func TestNotifyUserAnswerWithCopies(t *testing.T) {
 	devices := func(n int) *int { return &n }
-	feishu := func(state string) pushCopy { return pushCopy{channel: channel.Feishu, state: state} }
+	feishu := func(state copyState) pushCopy { return pushCopy{channel: channel.Feishu, state: state} }
 	cases := []struct {
 		lang   i18n.Lang
 		res    NotifyResult
@@ -216,10 +207,10 @@ func TestNotifyUserAnswerWithCopies(t *testing.T) {
 		{"en", NotifyResult{OK: true, Devices: devices(0), Reason: "no_device"}, []pushCopy{feishu(copySent)},
 			"No phone, computer or browser took the push (0 devices). Copied to Feishu: delivered."},
 		{"en", NotifyResult{OK: true, Devices: devices(2)}, []pushCopy{feishu(copySent), {channel: "examplechat", name: "Example Chat", state: copyFailed}},
-			"Notification sent to 2 devices. Copied to Feishu: delivered. The copy to Example Chat failed to send."},
+			"Notification dispatched to 2 devices (delivery not yet confirmed). Copied to Feishu: delivered. The copy to Example Chat failed to send."},
 		{"en", NotifyResult{OK: true, Devices: devices(0), Reason: "filtered"}, []pushCopy{feishu(copyFailed)},
 			"No device took the push (0 devices): every device that could has these notifications turned off. The copy to Feishu failed to send. The user was not alerted. Do not say the user was notified."},
-		{"en", NotifyResult{OK: true}, []pushCopy{feishu(copySent)}, "Notification sent. Copied to Feishu: delivered."},
+		{"en", NotifyResult{OK: true}, []pushCopy{feishu(copySent)}, "Notification dispatched (delivery not yet confirmed). Copied to Feishu: delivered."},
 		{"en", NotifyResult{OK: true, Queued: true}, []pushCopy{feishu(copySent)},
 			"The hub is unreachable now: the push to the devices is kept and goes out once it is back. Copied to Feishu: delivered."},
 		{"zh-Hans", NotifyResult{OK: true, Devices: devices(0), Reason: "no_device"}, []pushCopy{feishu(copyPending)},

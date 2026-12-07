@@ -7,8 +7,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +24,34 @@ PR_FIELDS = (
 )
 STALE_LABEL = "stale"
 STALE_SECONDS = 7 * 86400
+
+# `--settings` override that forces Claude Code's verbose output off. A user's global
+# ~/.claude.json can carry "verbose": true; with it on, `claude -p --output-format json`
+# prints one JSON array of every event instead of the single result object (#24079).
+# `--setting-sources ""` excludes settings.json but not ~/.claude.json, so the explicit
+# --settings (which wins over the global config) is required by every -p json worker (#24374).
+CLAUDE_NON_VERBOSE_SETTINGS = '{"verbose":false}'
+
+
+def parse_json_object(text, what):
+    """Parse a worker's JSON stdout into the result envelope dict.
+
+    With Claude Code's verbose mode the stdout is a JSON array of events whose last element is
+    the result envelope; accept that form and take the final object. Anything else (bad JSON,
+    an empty/non-object payload) raises WatchError naming the worker, never a raw traceback.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise WatchError("%s did not return its JSON envelope: %s" % (what, exc))
+    if isinstance(payload, list):
+        for element in reversed(payload):
+            if isinstance(element, dict):
+                return element
+        raise WatchError("%s returned a JSON event array without a result object" % what)
+    if not isinstance(payload, dict):
+        raise WatchError("%s did not return a JSON result object" % what)
+    return payload
 
 
 def github_time(value):
@@ -122,20 +153,42 @@ def _run_process(argv, cwd, timeout, environ, input_text, pass_fds):
     return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
-def stop_process(proc):
-    if proc.poll() is not None:
-        return
+def _close_process_pipes(proc):
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _kill_process_group(pid, sig):
     try:
-        os.killpg(proc.pid, 15)
-        proc.wait(timeout=10)
-    except ProcessLookupError:
-        return
-    except subprocess.TimeoutExpired:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # Nothing left to signal; macOS raises EPERM when every group member is already a zombie.
+        pass
+
+
+def stop_process(proc):
+    try:
+        if proc.returncode is not None:
+            return
+        _kill_process_group(proc.pid, signal.SIGTERM)
         try:
-            os.killpg(proc.pid, 9)
-        except ProcessLookupError:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
             pass
-        proc.wait(timeout=10)
+        # Always signal the process group with SIGKILL even if the session leader
+        # exited on SIGTERM, so detached descendants cannot linger holding pipes or locks.
+        _kill_process_group(proc.pid, signal.SIGKILL)
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        _close_process_pipes(proc)
 
 
 def checked(argv, cwd=None, timeout=120, environ=None, input_text=None):
@@ -249,6 +302,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       number title body state isDraft headRefOid headRefName baseRefName
+      author { login }
       baseRef { target { oid } }
       isCrossRepository mergeable mergeStateStatus reviewDecision url createdAt updatedAt
     }
@@ -281,6 +335,9 @@ query($owner: String!, $name: String!, $number: Int!) {
     github_time(data["updatedAt"])
     if not isinstance(data.get("isDraft"), bool) or not isinstance(data.get("isCrossRepository"), bool):
         raise WatchError("PR snapshot has invalid flags")
+    author = data.get("author")
+    if author is not None and (not isinstance(author, dict) or not isinstance(author.get("login"), str)):
+        raise WatchError("PR snapshot has invalid author")
     return data
 
 
@@ -314,51 +371,89 @@ def test_or_fix(pr, names):
     return bool(names) and all(test_file(name) for name in names)
 
 
-def verification_env():
+def _cleanup_verification_home(home):
+    path = Path(home)
+    try:
+        shutil.rmtree(path)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    for root, _, files in os.walk(path, topdown=True, followlinks=False):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        for name in files:
+            target = os.path.join(root, name)
+            if not os.path.islink(target):
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def verification_env(home=None):
     """Allow only non-secret process/toolchain inputs into PR-controlled builds."""
-    import shutil
-    import tempfile
     original_home = Path(os.environ.get("HOME", str(Path.home())))
+    created_home = Path(tempfile.mkdtemp(prefix="pr-watch-verification-home-")) if home is None else None
+    resolved_home = created_home if created_home is not None else Path(home)
+    try:
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(resolved_home),
+            "XDG_CONFIG_HOME": str(resolved_home / ".config"),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GH_PROMPT_DISABLED": "1",
+            "CI": "1",
+        }
+        # Explicitly non-secret locale, display, toolchain and proxy routing inputs.
+        for key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "TERM", "DISPLAY",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                    "NODE_ENV", "NPM_CONFIG_REGISTRY", "GOPROXY", "GOSUMDB", "GOFLAGS",
+                    "GRADLE_USER_HOME", "GOCACHE", "GOMODCACHE", "GOPATH", "GOENV",
+                    "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
+        # The host's Go build caches may be shared read/write by the trusted Go tool;
+        # no GitHub config or credentials are carried with them.
+        for key, relative in (("GOCACHE", ".cache/go-build"), ("GOMODCACHE", "go/pkg/mod"),
+                              ("GOPATH", "go"), ("GRADLE_USER_HOME", ".gradle")):
+            if key not in env and (original_home / relative).exists():
+                env[key] = str(original_home / relative)
+        go = shutil.which("go")
+        if go:
+            result = run([go, "env", "-json", "GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"], timeout=30)
+            if result.returncode == 0:
+                values = json.loads(result.stdout)
+                for key in ("GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"):
+                    if values.get(key):
+                        env[key] = values[key]
+        # PR build/test checks do not need debug metadata, but keep compiler
+        # optimizations and every test/vet assertion. go vet is analysis, not a link
+        # step, so it explicitly clears the linker flag. Explicit GOFLAGS wins.
+        if "GOFLAGS" not in env:
+            env["GOFLAGS"] = "-gcflags=all=-dwarf=false -ldflags=-w"
+        env["GOFLAGS"] = with_trimpath(env["GOFLAGS"])
+        return env
+    except BaseException:
+        if created_home is not None:
+            _cleanup_verification_home(created_home)
+        raise
+
+
+@contextmanager
+def temporary_verification_env():
+    """Yield a verification environment and remove its ephemeral HOME on exit."""
     home = Path(tempfile.mkdtemp(prefix="pr-watch-verification-home-"))
-    env = {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "GIT_TERMINAL_PROMPT": "0",
-        "GH_PROMPT_DISABLED": "1",
-        "CI": "1",
-    }
-    # Explicitly non-secret locale, display, toolchain and proxy routing inputs.
-    for key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "TERM", "DISPLAY",
-                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-                "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-                "NODE_ENV", "NPM_CONFIG_REGISTRY", "GOPROXY", "GOSUMDB", "GOFLAGS",
-                "GRADLE_USER_HOME", "GOCACHE", "GOMODCACHE", "GOPATH", "GOENV",
-                "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
-        value = os.environ.get(key)
-        if value:
-            env[key] = value
-    # The host's Go build caches may be shared read/write by the trusted Go tool;
-    # no GitHub config or credentials are carried with them.
-    for key, relative in (("GOCACHE", ".cache/go-build"), ("GOMODCACHE", "go/pkg/mod"),
-                          ("GOPATH", "go"), ("GRADLE_USER_HOME", ".gradle")):
-        if key not in env and (original_home / relative).exists():
-            env[key] = str(original_home / relative)
-    go = shutil.which("go")
-    if go:
-        result = run([go, "env", "-json", "GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"], timeout=30)
-        if result.returncode == 0:
-            values = json.loads(result.stdout)
-            for key in ("GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"):
-                if values.get(key):
-                    env[key] = values[key]
-    # PR build/test checks do not need debug metadata, but keep compiler
-    # optimizations and every test/vet assertion. go vet is analysis, not a link
-    # step, so it explicitly clears the linker flag. Explicit GOFLAGS wins.
-    if "GOFLAGS" not in env:
-        env["GOFLAGS"] = "-gcflags=all=-dwarf=false -ldflags=-w"
-    env["GOFLAGS"] = with_trimpath(env["GOFLAGS"])
-    return env
+    try:
+        yield verification_env(home=home)
+    finally:
+        _cleanup_verification_home(home)
 
 
 def with_trimpath(goflags):

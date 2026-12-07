@@ -2,9 +2,14 @@ import SwiftUI
 import PersonaWire
 
 /// New Agent's model: the launcher's list (`LauncherModels`) and what is picked from it. Picking nothing ("") is the
-/// default — what the launcher runs, or Model Settings › New Agent's model when that applies — and sends no model. An ID
-/// the list doesn't have can be typed (#1644, Claude Code and Codex take any `--model`): it stays picked and goes as it is.
+/// default — what the launcher runs, or Model Settings › New Agent's model when that applies — and sends no model.
+/// A concrete model marked `default` by the launcher stays selectable so the user can pin it explicitly without
+/// drifting when the launcher's default changes (#18912). An ID the list doesn't have can be typed (#1644, Claude Code
+/// and Codex take any `--model`): it stays picked and goes as it is.
 nonisolated struct LauncherModelChoice: Equatable {
+    /// The synthetic catalog entry that stands for following the launcher's own default (e.g. Claude Code's `default`).
+    static let defaultModelID = "default"
+
     var list: LauncherModels
     /// The picked model's id; "": the default.
     var picked = ""
@@ -12,30 +17,72 @@ nonisolated struct LauncherModelChoice: Equatable {
     var configured = ""
     /// How Default's line names [configured]: Model Settings (New Agent), Inherited (Model Settings itself, where empty inherits).
     var configuredLabel = String(localized: "Model Settings [Launcher Model Picker 8cbcf7]")
-    /// An Agent preset explicitly chose the list's default model: send its id instead of following Model Settings.
+    /// An Agent preset explicitly chose the synthetic `default` alias: send it instead of collapsing to nil.
     var presetDefault = false
+    /// The launcher New Agent will actually start. A shared settings picker leaves this nil.
+    var startLauncher: Launcher? = nil
+    var startsInOmpModelHost = false
 
-    /// A pick can reach the agent: the launcher does not pass its own --model, and there is a list to pick from or an ID
-    /// can be typed (Claude Code, Codex: their list may be empty).
-    var canPick: Bool { list.locked == nil && (!list.models.isEmpty || takesTyped) }
+    private var supportsTyping: Bool {
+        if let launcher = startLauncher, launcher.startsOmp || launcher.runtimeAgent == "omp" { return launcher.startsOmp }
+        return LauncherModels.takesTypedModel(agent: list.agent)
+    }
+    /// Only the native launcher in herdr or Orca can apply an omp start model, even when a different host's catalog has rows.
+    var startAllowsModel: Bool {
+        guard startLauncher?.startsOmp == true else { return true } // other runtimes keep their advertised lists
+        return startsInOmpModelHost && list.supportsStartModel == true && list.locked == nil
+    }
+    private var offersModels: Bool { startAllowsModel && (!list.models.isEmpty || supportsTyping) }
+    /// A pick can reach the agent even when the list is empty if the launcher accepts a typed ID.
+    var canPick: Bool { list.locked == nil && offersModels }
     /// An ID the list doesn't have can be typed in: "Other Model…" (#1644).
-    var takesTyped: Bool { list.takesTypedModel }
+    var takesTyped: Bool { canPick && supportsTyping }
+    var typedStartNote: String {
+        startLauncher?.startsOmp == true ? String(localized: "Not in the list; this start uses the ID as typed")
+            : String(localized: "Used for this start only. Once it runs, it's listed under Typed Before.")
+    }
     /// New Agent shows the locked row: the launcher passes its own --model where a model could otherwise be picked
-    /// or typed (an empty Claude Code / Codex list too; `takesTyped` is off once it is locked).
-    var showsLocked: Bool { list.locked != nil && (!list.models.isEmpty || LauncherModels.takesTypedModel(agent: list.agent)) }
-    /// The model the agent runs when it is given none.
-    var defaultModel: AgentModel? { list.models.first(where: \.isDefault) }
-    /// What can be picked besides the default: the agent's own models, then the IDs typed before.
-    var choices: [AgentModel] { list.models.filter { !$0.isDefault } }
+    /// or typed, even when the list is empty.
+    var showsLocked: Bool {
+        guard list.locked != nil else { return false }
+        return startLauncher?.startsOmp == true ? startsInOmpModelHost : offersModels
+    }
+    /// The model the agent runs when it is given none: prefers a concrete default model when the synthetic `default`
+    /// placeholder has no resolved model, otherwise the first entry marked `default`.
+    var defaultModel: AgentModel? {
+        list.models.first { $0.isDefault && ($0.id != Self.defaultModelID || $0.resolved != nil) }
+            ?? list.models.first(where: \.isDefault)
+    }
+    /// Concrete models that can be pinned: the agent's own models (including its current default when it has a concrete
+    /// ID rather than the synthetic `default` placeholder), then the IDs typed before.
+    var choices: [AgentModel] { list.models.filter { $0.id != Self.defaultModelID } }
+    /// Whether the catalog lists any concrete non-custom model (beyond the synthetic `default` placeholder).
+    var hasCatalogModels: Bool { choices.contains { !$0.custom } }
+    /// Whether a listed concrete model is the launcher's current default (shown with a badge in the picker).
+    func isCurrentDefault(_ model: AgentModel) -> Bool {
+        model.isDefault && model.id != Self.defaultModelID && !model.custom
+    }
     /// The IDs typed before that ran here, most recent first (`custom`, remembered by the hub).
     var remembered: [AgentModel] { list.models.filter(\.custom) }
-    var selected: AgentModel? { picked.isEmpty ? nil : list.models.first { $0.id == picked } }
+    /// The listed row for a saved ID: exact row IDs win, then the hub's folded aliases (both case-sensitive, as on the
+    /// web). A saved alias keeps its original value until the user deliberately picks the canonical row.
+    func listed(_ id: String) -> AgentModel? {
+        list.models.first { $0.id == id } ?? list.models.first { ($0.aliases ?? []).contains(id) }
+    }
+    var selected: AgentModel? { picked.isEmpty ? nil : listed(picked) }
 
-    /// The `model` a start sends: nil for the default; a typed ID the list lacks goes as it is when the agent takes one.
-    /// `presetDefault` keeps a preset's explicit choice of the default entry explicit too.
+    /// The `model` a start sends: nil for follow-default (`picked == ""`); any explicitly picked concrete model (including
+    /// the launcher's current default) sends its concrete ID; a typed ID the list lacks goes as it is when the agent takes
+    /// one. Claude Code's synthetic `default` placeholder collapses to nil unless overriding Model Settings or chosen by a
+    /// preset (`presetDefault`).
     var sent: String? {
-        guard list.locked == nil, !picked.isEmpty else { return nil }
-        if let m = selected { return m.isDefault && !presetDefault ? nil : picked }
+        guard canPick, !picked.isEmpty else { return nil }
+        if let m = selected {
+            if m.id == Self.defaultModelID {
+                return presetDefault || (!configured.isEmpty && configured != picked) ? picked : nil
+            }
+            return picked
+        }
         return takesTyped && ModelID.isValid(picked) ? picked : nil
     }
 
@@ -55,16 +102,16 @@ nonisolated struct LauncherModelChoice: Equatable {
     /// What runs with no pick: Model Settings' model, or the one the agent defaults to.
     var defaultDetail: String? {
         if !configured.isEmpty { return String(localized: "\(configuredLabel): \(SessionModes.gptModelName(configured) ?? configured)") }
-        return defaultModel.map { model in
+        return defaultModel.flatMap { model in
             if let resolved = model.resolved { return SessionModes.gptModelName(resolved) ?? resolved }
-            return model.displayName
+            return model.id == Self.defaultModelID ? nil : model.displayName
         }
     }
 
     /// The thinking efforts the model that will run takes; nil: not known (every level stays offered): a typed ID's.
     var efforts: [String]? {
         if unlisted != nil { return nil }
-        let running = selected ?? (configured.isEmpty ? defaultModel : list.models.first { $0.id == configured })
+        let running = selected ?? (configured.isEmpty ? defaultModel : listed(configured))
         guard let running, !running.custom else { return nil }
         return running.efforts ?? []
     }
@@ -72,15 +119,21 @@ nonisolated struct LauncherModelChoice: Equatable {
     /// What is typed, as an id to use when no model has exactly that id and the hub would take it (`ModelID`); nil: none.
     func customModelID(_ query: String) -> String? {
         let id = ModelID.cleaned(query)
-        guard ModelID.isValid(id), !list.models.contains(where: { $0.id == id }) else { return nil }
+        guard ModelID.isValid(id), listed(id) == nil else { return nil }
         return id
     }
 
     /// Why what is typed can't be used as a model ID; nil: it can, it is listed, or nothing is typed.
     func customProblem(_ query: String) -> String? {
         let id = ModelID.cleaned(query)
-        guard !id.isEmpty, !list.models.contains(where: { $0.id == id }) else { return nil }
+        guard !id.isEmpty, listed(id) == nil else { return nil }
         return ModelID.problem(id)?.text
+    }
+
+    /// Suggests a valid model slug when `query` looks like a display name or has outer whitespace.
+    func suggestedCustomID(_ query: String) -> String? {
+        guard customProblem(query) != nil else { return nil }
+        return ModelID.suggestedSlug(for: query, candidates: list.models.map { ($0.id, $0.displayName) })
     }
 
     /// The picked id when the list does not have it (Model Settings' from before, or one typed in); nil: none.
@@ -91,7 +144,7 @@ nonisolated struct LauncherModelChoice: Equatable {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return choices }
         return choices.filter { m in
-            [m.displayName, m.name, m.id, m.resolved ?? "", m.description ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
+            ([m.displayName, m.name, m.id, m.resolved ?? "", m.description ?? ""] + (m.aliases ?? [])).contains { $0.localizedCaseInsensitiveContains(q) }
         }
     }
 }
@@ -166,7 +219,8 @@ struct LauncherModelPicker: View {
             }
             Section {
                 ForEach(own) { m in
-                    row(title: m.displayName, detail: m.detail, description: m.description, id: m.id)
+                    row(title: m.displayName, detail: m.detail, description: m.description, id: m.id,
+                        badge: choice.isCurrentDefault(m) ? String(localized: "Current Default") : nil)
                 }
             } header: {
                 if !own.isEmpty { Text("\(own.count) models") }
@@ -196,6 +250,17 @@ struct LauncherModelPicker: View {
                     Label(problem, systemImage: Theme.Icon.error)
                         .font(Theme.Font.secondary).foregroundStyle(Theme.cautionText)
                         .accessibilityIdentifier("newChat.model.problem")
+                    if let suggestion = choice.suggestedCustomID(query) {
+                        Button {
+                            picked = suggestion
+                            Haptics.tap()
+                            dismiss()
+                        } label: {
+                            Label(String(localized: "Use “\(suggestion)”"), systemImage: Theme.Icon.done)
+                                .lineLimit(1)
+                        }
+                        .accessibilityIdentifier("newChat.model.suggestion")
+                    }
                 }
             } else if shown.isEmpty && !query.isEmpty {
                 ContentUnavailableView.search(text: query)
@@ -203,7 +268,7 @@ struct LauncherModelPicker: View {
             if typingOffered, query.isEmpty {
                 Section {
                     Button { typing = true } label: {
-                        Label { Text(choice.list.models.contains { !$0.isDefault && !$0.custom } ? String(localized: "Other Model…") : String(localized: "Enter Model ID…")).lineLimit(1) }
+                        Label { Text(choice.hasCatalogModels ? String(localized: "Other Model…") : String(localized: "Enter Model ID…")).lineLimit(1) }
                             icon: { ThemedIcon(Theme.Icon.keyboard) }
                     }
                     .accessibilityIdentifier("newChat.model.other")
@@ -225,15 +290,16 @@ struct LauncherModelPicker: View {
             picked = id
             dismiss()
         }) {
-            TypedModelSheet(initial: choice.unlisted ?? "", note: String(localized: "Used for this start only. Once it runs, it's listed under Typed Before.")) { id in
+            TypedModelSheet(initial: choice.unlisted ?? "", note: choice.typedStartNote) { id in
                 typedPick = id
             }
         }
     }
 
     /// `mono`: a model ID typed by hand, drawn as the field and the other lists draw one.
-    private func row(title: String, detail: String?, description: String?, id: String, mono: Bool = false) -> some View {
+    private func row(title: String, detail: String?, description: String?, id: String, badge: String? = nil, mono: Bool = false) -> some View {
         let second = launcherModelRowDetail(owner: owner, detail: detail)
+        let isSelected = id == picked || (!id.isEmpty && id == choice.selected?.id)
         return Button {
             picked = id
             Haptics.tap()
@@ -241,8 +307,13 @@ struct LauncherModelPicker: View {
         } label: {
             HStack(spacing: Theme.Space.m) {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    Text(title).font(mono ? Theme.Font.heading.monospaced() : Theme.Font.heading).foregroundStyle(Color.primary)
-                        .lineLimit(1).truncationMode(mono ? .middle : .tail)
+                    HStack(spacing: Theme.Space.xs) {
+                        Text(title).font(mono ? Theme.Font.heading.monospaced() : Theme.Font.heading).foregroundStyle(Color.primary)
+                            .lineLimit(1).truncationMode(mono ? .middle : .tail)
+                        if let badge {
+                            Chip(text: badge, look: isSelected ? .tint(Theme.accent) : .neutral, compact: true)
+                        }
+                    }
                     if let second {
                         Text(second).font(Theme.Font.label.monospaced()).foregroundStyle(Color.secondary)
                             .lineLimit(1).truncationMode(.middle)
@@ -252,7 +323,7 @@ struct LauncherModelPicker: View {
                     }
                 }
                 Spacer(minLength: Theme.Space.s)
-                if id == picked {
+                if isSelected {
                     ThemedIcon(Theme.Icon.done).foregroundStyle(Theme.accent).fontWeight(.semibold)
                 }
             }
@@ -331,6 +402,19 @@ struct TypedModelSheet: View {
                             .accessibilityIdentifier("typedModel.rule")
                     }
                 }
+                if problem != nil,
+                   let suggestion = ModelID.suggestedSlug(for: text, candidates: (models.list?.models ?? []).map { ($0.id, $0.displayName) }) {
+                    Section {
+                        Button {
+                            text = suggestion
+                            Haptics.tap()
+                        } label: {
+                            Label(String(localized: "Use “\(suggestion)”"), systemImage: Theme.Icon.done)
+                                .lineLimit(1)
+                        }
+                        .accessibilityIdentifier("typedModel.suggestion")
+                    }
+                }
                 if let locked = models.list?.locked {
                     Section {
                         Label(locked, systemImage: Theme.Icon.locked).foregroundStyle(.secondary)
@@ -389,9 +473,6 @@ struct TypedModelSheet: View {
                 }
             }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
         .presentationDetents([.medium, .large])
         .onAppear {
             if text.isEmpty { text = initial }

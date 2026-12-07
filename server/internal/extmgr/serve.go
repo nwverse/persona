@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,10 +20,15 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
+	"github.com/nwverse/persona/server/internal/extmgr/mailport"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,9 +40,11 @@ import (
 // Run starts the extensions, connectors and bots and runs their loops until ctx ends; then it stops the programs.
 func (h *Manager) Run(ctx context.Context) error {
 	h.ctx = ctx
-	if ms, ok := h.store.(mailStore); ok && NewMail != nil {
+	if ms, ok := h.store.(mailStore); ok && mailport.Factory(h.modules()) != nil {
 		var err error
-		if h.mail, err = NewMail(h.cfg.dir, h.secretKeyPath(), ms, h.cfg.Google, h.cfg.Microsoft); err != nil {
+		if h.mail, err = mailport.Factory(h.modules())(mailwire.Config{DataDir: h.cfg.dir, SecretKey: h.secretKeyPath(), Store: ms,
+			GoogleClientID: h.cfg.Google.ClientID, GoogleProxy: h.cfg.Google.Proxy,
+			MicrosoftClientID: h.cfg.Microsoft.ClientID, MicrosoftRedirect: h.cfg.Microsoft.RedirectURI}); err != nil {
 			h.logf("mail disabled: %v", err)
 			h.mail = nil
 		}
@@ -46,32 +54,64 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.migrateWeChatState(ctx) // into the channels' state before the assistant and the WeChat program read it
 	h.startBots(ctx)
 	go h.agentsLoop(ctx)
+	go h.orcaBotsLoop(ctx) // the computers' Orca bots as Agents → Bots sources (orcabots.go)
 	go h.inboxLoop(ctx)
 	go h.noLockLoop(ctx)
 	go h.extensionLeaseLoop(ctx)
-	h.extensions = newExtensions(h.cfg.dir, h.cfg.extensionConfigs(h.logf), h.logf)
+	h.extensions = newExtensionsWith(h.cfg.dir, h.cfg.extensionConfigs(h.logf), h.logf, h.modules())
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
 	h.startExtensions(ctx)
-	h.startSubscriptions(ctx) // after the connectors it pulls from
+	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
+	h.startSubscriptions(ctx)   // after the connectors it pulls from
 	go h.extensionUpgradeLoop(ctx)
 	go h.extensionMetricsLoop(ctx)
+	// The schedule loop is tracked with its dispatches so shutdown joins their fenced finishes
+	// before Run returns and the outer manager releases its store/lease (#13402 review).
+	if h.schedules != nil {
+		h.schedules.runWG.Add(1)
+		go func() {
+			defer h.schedules.runWG.Done()
+			h.scheduleLoop(ctx) // arm/pause extension jobs with the registry (#13402); waits for h.started itself
+		}()
+	} else {
+		go h.scheduleLoop(ctx)
+	}
 	go h.pageLoop(ctx)
 	go h.sentLedgerLoop(ctx)
+	go h.larkSyncLoop(ctx) // the Lark user sync's daily runs (larksync_host.go)
 	h.apiMux = http.NewServeMux()
 	h.registerRoutes(h.apiMux)
 	close(h.started)
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	// Stop the scheduler admitting new claims at once; the canceled ctx also ends in-flight
+	// schedule.run calls. The loop and every dispatch are joined below after the programs are
+	// stopped, so each run's fenced finish (which releases the lease and writes the record on a
+	// detached budget) completes before Run returns and the outer manager closes the store.
+	if h.schedules != nil {
+		h.schedules.beginShutdown()
+	}
+	h.stopIMessageProviderForShutdown() // the approved package's Messages bridge loop stops and clears with the manager
+	h.stopIPhoneFollowups()
+	if h.extensions != nil {
+		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
+	}
 	h.pageDropExtension("")
+	h.webBundleUses.cancel("")
 	h.stopExtensions()
+	if h.schedules != nil {
+		h.schedules.waitRuns() // join the schedule loop and all dispatched runs through their fenced finishes
+	}
 	h.pageStopDelivery()
 	return nil
 }
 
-// stopExtensions stops every program (the manager is going: its children go with it).
+// stopExtensions stops every program (the manager is going: its children go with it). Each stopped run's token is
+// revoked as it stops (startToken.release, #18405); the record's writes are flushed before this returns, so a manager
+// that stops records them as stopped rather than leaving them to its next start (revokeLastRun, manager_restart).
 func (h *Manager) stopExtensions() {
 	ps := h.extensions
 	if ps == nil {
@@ -85,18 +125,10 @@ func (h *Manager) stopExtensions() {
 	ps.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, hp := range procs {
-		if hp.proc == nil {
-			hp.closeIdle()
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			hp.proc.Stop()
-			hp.closeIdle()
-		}()
+		wg.Go(hp.stop)
 	}
 	wg.Wait()
+	h.extTokens.flush()
 }
 
 // Started is closed once Run has started everything.
@@ -118,10 +150,17 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.agentRoutes(api)
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)
+	h.webBundleRoutes(api)
+	h.notificationCategoryRoutes(api)
+	h.speechSetupRoutes(api)
+	h.textLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
+	h.inboxTwinSettingsRoutes(api)
 	h.avatarRoutes(api)
+	h.mapTileRoutes(api)
+	h.larkDocsRoutes(api) // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	// The assistant's WebSocket routes, relayed like the extensions' (a relay stream), are the assistant's to answer.
 	for _, pattern := range assistantwire.SocketRoutes {
@@ -137,6 +176,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 			fn(w, r, m)
 		}
 	}
+	api.HandleFunc("GET /api/v1/machines/{mid}/desktop", withMachine(h.getDesktop)) // a Linux desktop's VNC (desktop.go)
 	api.HandleFunc("GET /api/v1/machines/{mid}/computer", withMachine(h.getComputer))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/computer", withMachine(h.putComputer))
 	api.HandleFunc("POST /api/v1/machines/{mid}/computer/{action}", withMachine(h.postComputerJob))
@@ -155,6 +195,8 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
+	h.cloudMachineRoutes(api)
+	h.codeIntelRoutes(api)
 	api.HandleFunc("GET /api/v1/iphone", h.getIPhoneList)
 	api.HandleFunc("PUT /api/v1/iphone/consent", h.putIPhoneConsent)
 	api.HandleFunc("POST /api/v1/iphone/try", h.postIPhoneTry)
@@ -235,7 +277,14 @@ func (w *localeWriter) Lang() i18n.Lang { return w.lang }
 // Unwrap preserves streaming and WebSocket access to the underlying writer.
 func (w *localeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// Accept is extwire.MethodAccept: the hub holds a request for the manager; it dials the relay with the id and serves
+// relayIdleTimeout is longer than the hub's relayIdleFor (90 s) so the hub retires idle relay streams first.
+const relayIdleTimeout = 2 * time.Minute
+
+func (h *Manager) relayServer() *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: relayIdleTimeout}
+}
+
+// Accept serves extwire.AcceptMethod: the hub holds a request for the manager; it dials the relay with the id and serves
 // the request (and any after it on the same connection) there.
 func (h *Manager) Accept(ctx context.Context, id string) error {
 	if h.opts.DialRelay == nil {
@@ -263,7 +312,7 @@ func (h *Manager) Accept(ctx context.Context, id string) error {
 			// there, losing the answer's tail.
 			cancel()
 		}()
-		srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
+		srv := h.relayServer()
 		_ = srv.Serve(&oneConn{c: mine, done: make(chan struct{})})
 	}()
 	return nil
@@ -329,10 +378,18 @@ func (h *Manager) Hello(res json.RawMessage) {
 		return
 	}
 	was := h.isMember()
+	var before []string
+	if old := h.hello.Load(); old != nil {
+		before = old.Assistant.Machines
+	}
 	h.hello.Store(&hl)
+	if !slices.Equal(before, hl.Assistant.Machines) && h.extensions != nil {
+		// A computer just confirmed gets the skills for its Agents (agent_skills.go); the others' sets did not change.
+		go h.syncAgentSkillsEverywhere(h.extensions.runtimeContext(nil))
+	}
 	h.isMemberNow.Store(hl.Assistant.Standby)
 	if was != hl.Assistant.Standby && h.extensions != nil {
-		go h.extensions.roleChanged(context.Background()) // a member's center runs what runs once (mesh_group.go)
+		go h.extensions.roleChanged(h.extensions.runtimeContext(nil)) // a member's center runs what runs once (mesh_group.go)
 		go func() {
 			h.restartBot() // the center's Feishu bot answers for the group
 			h.sendReport()
@@ -346,6 +403,7 @@ func (h *Manager) Hello(res json.RawMessage) {
 // extension's live update only once it knows the extension, internal/assistant outbox.go).
 func (h *Manager) BusUp() {
 	h.pageBusReset()
+	h.webBundleUses.cancel("")
 	select {
 	case <-h.started:
 	case <-time.After(time.Minute):
@@ -358,72 +416,118 @@ func (h *Manager) BusUp() {
 }
 
 // Request takes the hub's extensions.* calls (handled false: not one).
+// The central dispatch guard reads the string constants. Each case binds the
+// descriptor built from that constant to its typed handler.
 func (h *Manager) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
 	case extwire.MethodUIStream:
-		var call extwire.UIStreamCall
-		if len(params) > 128<<10 || json.Unmarshal(params, &call) != nil {
+		if len(params) > 128<<10 {
 			return nil, true, pageError("invalid")
 		}
-		if !h.ready(ctx) {
-			return nil, true, errAssistantOffline
-		}
-		frame, err := h.uiStream(ctx, call)
-		if err != nil {
-			requestID := ""
-			if env, decodeErr := uistream.DecodeClientEnvelope(call.Envelope); decodeErr == nil && env.Request != nil {
-				requestID = env.Request.RequestID
-			}
-			frame = streamFrame("error", requestID, &wire.UIStreamFailure{Code: pageFailureCode(err), Message: i18n.Localize(err, i18n.Resolve(call.Who.Lang))})
-		}
-		var envelope struct {
-			Kind string `json:"kind"`
-		}
-		_ = json.Unmarshal(frame, &envelope)
-		// Snapshots are enqueued by the manager while it still owns publication order.
-		if envelope.Kind != "snapshot" {
-			h.pageEmit(call.Who, frame)
-		}
-		return map[string]any{}, true, nil
+		return handleExtensionRequest(extwire.UIStreamMethod, params, pageError("invalid"), func(call extwire.UIStreamCall) (buswire.None, error) {
+			return h.requestUIStream(ctx, call)
+		})
 	case extwire.MethodAccept:
-		var a struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(params, &a); err != nil || a.ID == "" {
-			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: "extensions.accept needs an id"}
-		}
-		return map[string]any{}, true, h.Accept(ctx, a.ID)
+		invalid := invalidExtensionParams(method + " needs an id")
+		return handleExtensionRequest(extwire.AcceptMethod, params, invalid, func(a extwire.Accept) (buswire.None, error) {
+			if a.ID == "" {
+				return buswire.None{}, invalid
+			}
+			return buswire.None{}, h.Accept(ctx, string(a.ID))
+		})
 	case extwire.MethodAuthorize:
-		var a extwire.Authorize
-		if err := json.Unmarshal(params, &a); err != nil {
-			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
-		}
-		if !h.ready(ctx) {
-			return nil, true, errAssistantOffline
-		}
-		return h.authorize(a), true, nil
+		return handleExtensionRequest(extwire.AuthorizeMethod, params, nil, func(a extwire.Authorize) (extwire.Authorized, error) {
+			if !h.ready(ctx) {
+				return extwire.Authorized{}, errAssistantOffline
+			}
+			return h.authorize(a), nil
+		})
 	case extwire.MethodHubCall:
-		var c extwire.HubCall
-		if err := json.Unmarshal(params, &c); err != nil {
-			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
-		}
-		if !h.ready(ctx) {
-			return nil, true, errAssistantOffline
-		}
-		out, err := h.hubCall(ctx, c.Method, c.Params)
-		return out, true, err
-	case extwire.MethodSourceExport, extwire.MethodSourceImport, extwire.MethodSourceRelease:
-		if !h.ready(ctx) {
-			return nil, true, errAssistantOffline
-		}
-		out, err := h.sourceCall(method, params)
-		return out, true, err
+		return handleExtensionRequest(extwire.HubCallMethod, params, nil, func(c extwire.HubCall) (extwire.HubCallResult, error) {
+			return h.requestHubCall(ctx, c)
+		})
+	case extwire.MethodSourceExport:
+		return handleSourceRequest(ctx, h, extwire.SourceExportMethod, params, invalidSourceRef(method), h.exportSource)
+	case extwire.MethodSourceImport:
+		// The decoder's error can quote the bundle.
+		invalid := invalidExtensionParams(method + " needs a source bundle")
+		return handleSourceRequest(ctx, h, extwire.SourceImportMethod, params, invalid, h.importSource)
+	case extwire.MethodSourceRelease:
+		return handleSourceRequest(ctx, h, extwire.SourceReleaseMethod, params, invalidSourceRef(method), h.releaseSource)
 	}
 	return nil, false, nil
 }
 
+// handleExtensionRequest checks the handler's types against its descriptor and
+// decodes its params once. Unknown fields remain valid during rolling upgrades.
+func handleExtensionRequest[P, R any](_ buswire.Method[P, R], params json.RawMessage, invalid error, run func(P) (R, error)) (any, bool, error) {
+	var p P
+	if err := json.Unmarshal(params, &p); err != nil {
+		if invalid == nil {
+			invalid = invalidExtensionParams(err.Error())
+		}
+		return nil, true, invalid
+	}
+	out, err := run(p)
+	if err != nil {
+		return nil, true, err
+	}
+	return out, true, nil
+}
+
+func invalidExtensionParams(message string) error {
+	return &rpc.Error{Code: bus.CodeInvalidParams, Message: message}
+}
+
+func (h *Manager) requestUIStream(ctx context.Context, call extwire.UIStreamCall) (buswire.None, error) {
+	if !h.ready(ctx) {
+		return buswire.None{}, errAssistantOffline
+	}
+	frame, err := h.uiStream(ctx, call)
+	if err != nil {
+		requestID := ""
+		if env, decodeErr := uistream.DecodeClientEnvelope(call.Envelope); decodeErr == nil && env.Request != nil {
+			requestID = env.Request.RequestID
+		}
+		frame = streamFrame("error", requestID, &wire.UIStreamFailure{Code: pageFailureCode(err), Message: i18n.Localize(err, i18n.Resolve(call.Who.Lang))})
+	}
+	var envelope struct {
+		Kind string `json:"kind"`
+	}
+	_ = json.Unmarshal(frame, &envelope)
+	// Snapshots are enqueued by the manager while it still owns publication order.
+	if envelope.Kind != "snapshot" {
+		h.pageEmit(call.Who, frame)
+	}
+	return buswire.None{}, nil
+}
+
+func (h *Manager) requestHubCall(ctx context.Context, c extwire.HubCall) (extwire.HubCallResult, error) {
+	if !h.ready(ctx) {
+		return nil, errAssistantOffline
+	}
+	out, err := h.hubCall(ctx, c.Method, c.Params)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // Match the RPC peer's encoding of the nested reply.
+	if err := enc.Encode(out); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // Event takes the hub's extensions.* events (handled false: not one).
 func (h *Manager) Event(name string, params json.RawMessage) bool {
+	if name == string(extwire.EventWebBundleGrantRevoked) {
+		var grant extwire.WebBundleGrantID
+		if json.Unmarshal(params, &grant) == nil && grant != "" {
+			h.webBundleUses.cancel(grant)
+		}
+		return true
+	}
 	if name == extwire.EventUIConnectionGone {
 		var who extwire.UIPrincipal
 		if json.Unmarshal(params, &who) == nil {
@@ -469,6 +573,11 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 		}
 	}
 	out.OK, out.Scope = e.opens(pattern, a.Path)
+	// Ledger grants are checked live, even for a credential issued before revocation.
+	if out.Scope == extwire.ScopeAssistantEntriesRead {
+		allowed, _ := h.EntriesReadAccess(e.extension)
+		out.OK = out.OK && allowed
+	}
 	return out
 }
 
@@ -497,6 +606,8 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		TZ        string          `json:"tz"`
 		Sender    string          `json:"sender"`
 		Proof     string          `json:"proof"`
+		Extension string          `json:"extension"`
+		ID        string          `json:"id"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -507,8 +618,14 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 	case extwire.HubGitHubLogin:
 		login, known := h.githubLogin(ctx)
 		return map[string]any{"login": login, "known": known}, nil
+	case extwire.HubExtensionAuthLoopbackCallback:
+		var cb extwire.LoopbackAuthCallbackParams
+		if err := json.Unmarshal(params, &cb); err != nil {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
+		}
+		return h.completeLoopbackAuthCallback(ctx, cb)
 	case extwire.HubSettingsList:
-		return map[string]any{"settings": h.settingsList()}, nil
+		return map[string]any{"settings": h.settingsList(ctx)}, nil
 	case extwire.HubSettingsTool:
 		text, err := h.toolPersonaSettings(ctx, a.MachineID, a.SessionID, a.Arguments)
 		return map[string]any{"text": text}, err
@@ -535,6 +652,12 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		}
 		h.audit(ctx, au.Extension, au.Action, actor, au.Detail)
 		return map[string]any{}, nil
+	case extwire.HubWebShellBundle:
+		bundle, ok := h.extensionWebShellBundle(a.Extension, a.ID)
+		if !ok {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "extensions: web shell not found"}
+		}
+		return bundle, nil
 	}
 	return nil, fmt.Errorf("extensions: no hub call %q", method)
 }
@@ -609,15 +732,25 @@ func (h *Manager) sendReport() {
 // report is what the hub shows of the extensions now.
 func (h *Manager) report() extwire.Report {
 	r := extwire.Report{Features: h.features(), Machines: map[string]extwire.MachineExtras{}, BotIdentities: h.botIdentities(),
-		EventsDeclared: true}
+		EventsDeclared: true, InboxAgentPrefixesDeclared: true}
+	r.InboxAgentPrefixes, r.InboxAgentPrefixesUnreadable = h.inboxAgentPrefixes()
 	if h.extensions != nil {
 		r.ScreenKeepAwake = h.cua().awake()
 		r.Looks = h.extensionLooks()
+		r.WebShells = h.extensionWebShells()
 	}
 	if ps := h.extensions; ps != nil {
+		r.PushGradingDeclared = true
+		// The alert categories with their switches go to the hub in the default language; the per-request route
+		// answers the same rows localized for the caller (#13402).
+		r.NotifyCategoriesDeclared = true
+		r.NotifyCategories = h.alertCategories(context.Background(), i18n.Default)
 		for _, p := range ps.reg.List() {
 			if !p.Record.Enabled || p.Problem != "" {
 				continue
+			}
+			if ps.reg.HubScopeAllowed(p.Record.ID, extension.ScopePushGrading) {
+				r.PushGradingExtensions = append(r.PushGradingExtensions, p.Record.ID)
 			}
 			hp := ps.get(p.Record.ID)
 			if hp == nil || hp.proc == nil || hp.proxy == nil {
@@ -627,6 +760,8 @@ func (h *Manager) report() extwire.Report {
 				r.APIs = append(r.APIs, extwire.APIPrefix{Prefix: a.Prefix, Receipts: a.Receipts, Events: a.Events})
 			}
 		}
+		slices.Sort(r.PushGradingExtensions)
+		r.Modules = h.reportModules() // the modules approved installed extensions supply (module_providers.go)
 	}
 	for _, m := range h.machinesNow() {
 		var x extwire.MachineExtras
@@ -641,7 +776,11 @@ func (h *Manager) report() extwire.Report {
 		if p := h.iphoneOf(m); p != nil {
 			x.IPhone, _ = json.Marshal(p)
 		}
-		if x.Computer != nil || x.Browser != nil || x.IPhone != nil {
+		if d := h.desktopOf(m); d != nil {
+			x.Desktop = d
+			x.ScreenPort = x.ScreenPort || opensScreen(d) // a Linux desktop's VNC (#18142, desktop.go)
+		}
+		if x.Computer != nil || x.Browser != nil || x.IPhone != nil || x.Desktop != nil {
 			r.Machines[m.cfg.ID] = x
 		}
 	}
@@ -677,6 +816,7 @@ func (h *Manager) NodeConnected(machine string) {
 		return
 	}
 	h.connectors.MachineOnline(machine)
+	h.imessageProviderMachineOnline(machine) // the approved package's reader bridge pokes its status loop too
 	bg := context.Background()
 	h.reconcileNodePrograms(bg, m) // cua, ego and the extensions' programs on this computer (builtin_programs.go)
 }
@@ -687,18 +827,44 @@ var errNoAppMethod = errors.New("no such method")
 // ---- the nodes' MCP tools and gated commands that are the extensions' (the assistant's fleet_tools.go asks) ----
 
 // AgentTools are the tools of the connectors that are ok for every agent, and for the assistant's conversations
-// also Cua's, ego's and the connectors' only it gets (in the order the agents always got them).
+// also Cua's, ego's and the connectors' only it gets (in the order the agents always got them). Enabled extensions'
+// switched-on read mcp_tools are appended here too: the agents list gets the tools marked agents from an
+// official/dev package, the assistant-only list every other offered read tool (assistant_tools.go).
 func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assistantOnly []proto.Tool) {
 	if !h.ready(ctx) {
 		return nil, nil
 	}
+	var extAgentTools, extAssistantTools []proto.Tool
+	for _, t := range h.offeredTools(ctx) {
+		def := h.toolDef(ctx, t)
+		if t.agents {
+			extAgentTools = append(extAgentTools, def)
+		} else {
+			extAssistantTools = append(extAssistantTools, def)
+		}
+	}
 	agents = h.connectors.ToolsFor(ctx, true)
+	agents = append(agents, extAgentTools...)
 	if assistant {
 		assistantOnly = append(assistantOnly, h.computerTools()...)
 		assistantOnly = append(assistantOnly, h.browserTools()...)
+		assistantOnly = append(assistantOnly, h.cloudTools()...)
 		assistantOnly = append(assistantOnly, h.iphoneTools()...)
 		assistantOnly = append(assistantOnly, h.subscriptionTools()...)
+		assistantOnly = append(assistantOnly, h.orcaBotTools()...)
+		if hp, _ := h.larkImageSource(); hp != nil && connector.StatusOf(ctx, h.connectors.Get(connector.Lark)).State == connector.StateOK {
+			assistantOnly = append(assistantOnly, mcpTool(larkImageTool))
+		}
 		assistantOnly = append(assistantOnly, h.connectors.ToolsFor(ctx, false)...)
+		assistantOnly = append(assistantOnly, extAssistantTools...)
+		// A memory extension's read tools reach the assistant's conversations around the hub's filter (memory_sources.go).
+		agents, assistantOnly = h.withoutMemoryReads(agents), h.withoutMemoryReads(assistantOnly)
+	}
+	for _, list := range [][]proto.Tool{agents, assistantOnly} {
+		for i, t := range list {
+			localized := prompts.LocalizeTool(prompts.MCPTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, string(i18n.From(ctx)))
+			list[i].Description, list[i].InputSchema = localized.Description, localized.InputSchema
+		}
 	}
 	return agents, assistantOnly
 }
@@ -709,17 +875,52 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	if !h.ready(ctx) {
 		return proto.ToolResult{}, false
 	}
-	switch {
-	case h.connectors.Offers(name) && (assistant || h.connectors.ForAgents(name)):
+	if assistant && h.memoryWithheld(name) { // memory_sources.go
+		return memoryWithheldResult(name), true
+	}
+	if h.connectors.Offers(name) && (assistant || h.connectors.ForAgents(name)) {
+		if !assistant {
+			ctx = connector.WithoutOwnerCaller(ctx)
+			if cc, ok := connector.CallContextOf(ctx); ok && cc.ConversationID != "" {
+				cc.ConversationID = ""
+				ctx = connector.WithCallContext(ctx, cc)
+			}
+		}
 		return h.callConnector(ctx, asker{machine, session}, name, args), true
+	}
+	// Resolve the extension offer once and dispatch that exact value. A live registry/switch change between two
+	// lookups must not make the second lookup return the zero offeredTool (its ext is nil), which callMCPTool would
+	// dereference; if the single lookup misses, fall through to the built-in tools and finally handled=false. The
+	// caller-space/guest policy attached by the assistant is enforced against this same resolved offer, so a
+	// contribution flipping unoffered→offered after the assistant's discovery check cannot execute an extension tool
+	// from a health/domain space or a guest (the authorization is part of this atomic dispatch decision).
+	if t, ok := h.offered(ctx, name, assistant); ok {
+		if !h.extensionCallAllowed(ctx, assistant) {
+			return proto.TextResult(name+" is not offered in this conversation", true), true
+		}
+		by := asker{machine, session}
+		if t.item.Access == wire.MCPToolAccessWrite {
+			// A write tool always goes through describe → the owner's card → one-shot do (assistant main space only;
+			// offered never resolves a write for an Agent caller).
+			return h.callMCPWrite(ctx, by, t, args), true
+		}
+		return h.callMCPTool(ctx, by, t, args, assistant), true
+	}
+	switch {
+	case assistant && name == larkImageTool:
+		return h.callLarkImage(ctx, args), true
 	case assistant && isComputerTool(name):
-		return h.callComputerTool(ctx, session, name, args), true
+		return h.callComputerToolFrom(ctx, machine, session, name, args), true
 	case assistant && isBrowserTool(name):
-		return h.callBrowserTool(ctx, session, name, args), true
+		return h.callBrowserTool(ctx, machine, session, name, args), true
+	case assistant && isCloudTool(name):
+		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
-		return h.callIPhoneTool(ctx, session, name, args), true
+		return h.callIPhoneToolFrom(ctx, machine, session, name, args), true
 	case assistant && isSubscriptionTool(name):
 		return h.callSubscriptionTool(ctx, asker{machine, session}, name, args), true
+	case assistant && isOrcaBotTool(name):
+		return h.callOrcaBotTool(ctx, name, args), true
 	}
 	return proto.ToolResult{}, false
 }
@@ -729,6 +930,25 @@ func (h *Manager) ConnectorTool(name string) bool {
 	return h.connectors != nil && h.connectors.Offers(name)
 }
 
+// InboxVisibilityPreflight reports the provider's explicit visibility-enforcement declaration without running the tool.
+// The assistant uses it for both the provider preflight and the independent post-result filtering boundary.
+func (h *Manager) InboxVisibilityPreflight(name string) bool {
+	return h.connectors != nil && h.connectors.InboxVisibilityPreflight(name)
+}
+
+// InboxVisibilitySource resolves any registered connector tool to its source id. The assistant uses this positive
+// registry lookup rather than recognizing one vendor's tool names: an older arbitrary source must fail closed too.
+func (h *Manager) InboxVisibilitySource(name string) (string, bool) {
+	if h.connectors == nil || !h.connectors.Offers(name) {
+		return "", false
+	}
+	c := h.connectors.Owner(name)
+	if c == nil {
+		return "", false
+	}
+	return c.ID(), true
+}
+
 // ToolAccess classifies every tool CallTool can dispatch, without running it. Connector reads are declared by the
 // connector; its Actions are writes. Subscription dry runs only read, while save/run can change or notify. Computer,
 // browser and iPhone control are actions for this policy even when an individual invocation only observes.
@@ -736,12 +956,22 @@ func (h *Manager) ToolAccess(name string) (known, readOnly bool) {
 	if h.connectors != nil && h.connectors.Offers(name) {
 		return true, h.connectors.ReadOnly(name)
 	}
+	if t, ok := h.offered(context.Background(), name, true); ok {
+		return true, t.item.Access == wire.MCPToolAccessRead
+	}
 	switch {
+	case name == larkImageTool:
+		hp, _ := h.larkImageSource()
+		return hp != nil, hp != nil
 	case isComputerTool(name), isBrowserTool(name), isIPhoneTool(name):
 		return true, false
+	case isCloudTool(name): // the hosts are read; an action is a write even when it only reads
+		return true, name == toolCloudHosts
 	case isSubscriptionTool(name):
 		return true, name == "subscription_list" || name == "subscription_get" ||
 			name == "subscription_sources" || name == "subscription_dry_run"
+	case isOrcaBotTool(name):
+		return true, name != orcaBotSendTool
 	}
 	return false, false
 }
@@ -794,6 +1024,63 @@ func (h *Manager) extensionLooks() []extwire.LookPackage {
 		}
 	})
 	return out
+}
+
+// extensionWebShells are lightweight validated Web/Desktop shell descriptors of enabled extensions, for the hub.
+func (h *Manager) extensionWebShells() []extwire.WebShellRef {
+	var out []extwire.WebShellRef
+	h.extensions.declared(func(p *extension.Extension) {
+		if p.Dir == "" {
+			return
+		}
+		for _, ws := range p.Manifest.WebShells() {
+			files, err := extension.ReadWebShellFiles(ws, p.Dir)
+			if err != nil {
+				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
+				continue
+			}
+			out = append(out, extwire.WebShellRef{
+				Extension:     p.Record.ID,
+				ExtensionName: p.Full.Name,
+				Version:       p.Record.Version,
+				Item:          ws,
+				Digest:        extension.WebShellDigest(files),
+			})
+		}
+	})
+	return out
+}
+
+// extensionWebShellBundle reads one enabled extension's validated static Web Shell bundle on demand for the hub.
+func (h *Manager) extensionWebShellBundle(extID, shellID string) (extwire.WebShellBundle, bool) {
+	var found extwire.WebShellBundle
+	var ok bool
+	h.extensions.declared(func(p *extension.Extension) {
+		if ok || p.Dir == "" || p.Record.ID != extID {
+			return
+		}
+		for _, ws := range p.Manifest.WebShells() {
+			if string(ws.ID) != shellID {
+				continue
+			}
+			files, err := extension.ReadWebShellFiles(ws, p.Dir)
+			if err != nil {
+				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
+				return
+			}
+			found = extwire.WebShellBundle{
+				Extension:     p.Record.ID,
+				ExtensionName: p.Full.Name,
+				Version:       p.Record.Version,
+				Item:          ws,
+				Digest:        extension.WebShellDigest(files),
+				Files:         files,
+			}
+			ok = true
+			return
+		}
+	})
+	return found, ok
 }
 
 // secretProviderID is the current id of installed extension id (an old alias's too) when it contributes a secret

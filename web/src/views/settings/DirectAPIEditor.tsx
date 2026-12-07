@@ -7,6 +7,7 @@ import { supportsField } from "../../lib/model-config-execution";
 import { EFFORT_LEVELS, type ProviderModel, type TestResult } from "../../lib/providers";
 import { effortTitle } from "../../lib/session-actions";
 import { Button } from "../../ui/atoms";
+import { ApiModelSelect } from "./ApiModelSelect";
 
 const inputClass = "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 type ProbeResult = TestResult & { effort?: string };
@@ -19,9 +20,18 @@ function directCapabilityModel(provider: ModelProvider, model: string) {
   return mapped ?? model;
 }
 
+function knownDirectEfforts(provider: ModelProvider, model: string) {
+  return provider.model_efforts && Object.hasOwn(provider.model_efforts, model) ? provider.model_efforts[model] : undefined;
+}
+
 export function directEffortState(provider: ModelProvider, discovered: ProviderModel[], model: string) {
   const chat = provider.api === "chat";
   const capabilityModel = directCapabilityModel(provider, model);
+  const known = knownDirectEfforts(provider, capabilityModel);
+  if (known?.length) {
+    const efforts = known.flatMap((value) => value === "none" ? ["off"] : EFFORT_LEVELS.includes(value) ? [value] : []);
+    return { efforts, unsupported: false, unavailable: !efforts.length, reported: true, noEffort: false, known: true };
+  }
   const selected = discovered.find((item) => item.id === capabilityModel);
   const stored = provider.models?.find((item) => item.id === capabilityModel);
   // Chat requests and named probes apply stored capabilities. Discovery is the fallback when no entry is stored.
@@ -42,7 +52,7 @@ export function directEffortState(provider: ModelProvider, discovered: ProviderM
   return {
     efforts: unsupported || unavailable ? [] : reported?.length ? reportedOptions ?? [] : fallback,
     unsupported, unavailable, reported: !!reported?.length,
-    noEffort: chat && capability?.no_effort === true,
+    noEffort: chat && capability?.no_effort === true, known: false,
   };
 }
 
@@ -51,6 +61,12 @@ export function directEffortState(provider: ModelProvider, discovered: ProviderM
 export function expectedDirectProbeEffort(provider: ModelProvider, model: string, requested: string): string | undefined {
   const effort = requested || (provider.api === "chat" ? provider.effort?.trim() ?? "" : "");
   if (!effort) return undefined;
+  const known = knownDirectEfforts(provider, directCapabilityModel(provider, model));
+  if (known?.length) {
+    const normalized = effort.trim().toLowerCase();
+    const choice = ["off", "disabled"].includes(normalized) ? "none" : normalized;
+    return known.includes(choice) ? normalized : "";
+  }
   if (provider.api !== "chat") return effort;
   const capabilityModel = directCapabilityModel(provider, model);
   const stored = provider.models?.find((item) => item.id === capabilityModel);
@@ -64,7 +80,7 @@ export function expectedDirectProbeEffort(provider: ModelProvider, model: string
     if (!exact) return effort;
     wanted = "none";
   }
-  // Keep in sync with chatEffortForModel in server/internal/assistant/models_resolve.go.
+  // Keep in sync with chatEffortForModel in server/internal/assistant/models/models_resolve.go.
   return levels.includes(wanted) ? effort : "";
 }
 
@@ -76,11 +92,13 @@ export function DirectEffortSelect({ state, value, inherited, disabled, onChange
   onChange: (value: string) => void;
 }) {
   const effortLabel = (effort: string) => effort === "off" || effort === "none" ? t("settings-modelconfiguration.api_effort_off") : effortTitle(effort);
+  const inheritedChoice = inherited === "none" ? "off" : inherited;
+  const showInherited = inherited && (!state.known || state.efforts.includes(inheritedChoice ?? ""));
   return <label className="block">
     <span className="mb-1 block text-label font-medium text-ink-2">{t("settings-modelconfiguration.effort")}</span>
     <select className={inputClass} value={value} disabled={disabled || (state.unsupported || state.unavailable) && !value} onChange={(event) => onChange(event.target.value)}>
-      <option value="">{inherited ? t("settings-modelconfiguration.api_effort_inherit", { effort: effortLabel(inherited) }) : t("settings-modelconfiguration.follow_default")}</option>
-      {value && !state.efforts.includes(value) && <option value={value}>{t("settings-modelconfiguration.model_current", { id: effortLabel(value) })}</option>}
+      <option value="">{showInherited ? t("settings-modelconfiguration.api_effort_inherit", { effort: effortLabel(inherited) }) : t("settings-modelconfiguration.follow_default")}</option>
+      {value && !state.efforts.includes(value) && <option value={value} disabled={state.known}>{t("settings-modelconfiguration.model_current", { id: effortLabel(value) })}</option>}
       {state.efforts.filter((effort) => value !== "none" || effort !== "off").map((effort) => <option key={effort} value={effort}>{effortLabel(effort)}</option>)}
     </select>
     <span className="mt-1 block text-submeta text-ink-3">{state.unsupported ? t("settings-modelconfiguration.api_effort_unsupported")
@@ -205,27 +223,19 @@ export function DirectAPIEditor({ manager, purpose, provider, draft, disabled, e
   };
 
   return <>
-    {supportsField(purpose, "model") && <div className="flex flex-col gap-2">
-      <label className="block">
-        <span className="mb-1 block text-label font-medium text-ink-2">{t("settings-modelconfiguration.api_models")}</span>
-        <select className={inputClass} value={draft.model} disabled={disabled} onChange={(event) => change({ model: event.target.value })}>
-          <option value="">{t("settings-modelconfiguration.follow_default")}</option>
-          {draft.model && !models.some((item) => item.id === draft.model) && <option value={draft.model}>{t("settings-modelconfiguration.model_current", { id: draft.model })}</option>}
-          {models.map((item) => <option key={item.id} value={item.id}>{item.name && item.name !== item.id ? `${item.name} (${item.id})` : item.id}</option>)}
-        </select>
-      </label>
-      <label className="block">
-        <span className="mb-1 block text-label font-medium text-ink-2">{t("settings-modelconfiguration.api_model_id")}</span>
-        <input className={`${inputClass} font-mono`} value={draft.model} disabled={disabled} placeholder={model || t("settings-modelconfiguration.follow_default")}
-          spellCheck={false} autoComplete="off" onChange={(event) => change({ model: event.target.value })} />
-      </label>
-      <p className="text-submeta text-ink-3">{t("settings-modelconfiguration.api_model_hint")}</p>
-      {listing && <p role="status" className="text-submeta text-ink-3">{t("settings-modelconfiguration.api_models_loading")}</p>}
-      {listError && <div role="alert" className="flex items-start gap-2 text-submeta text-ink-3">
-        <span className="min-w-0 break-words">{t("settings-modelconfiguration.list_error", { error: listError })}</span>
-        <button type="button" disabled={disabled || listing} onClick={() => setReload((value) => value + 1)} className="shrink-0 whitespace-nowrap font-medium text-accent-ink hover:underline">{t("settings-modelconfiguration.retry")}</button>
-      </div>}
-    </div>}
+    {supportsField(purpose, "model") && (
+      <ApiModelSelect
+        models={models}
+        listing={listing}
+        error={listError}
+        onReload={() => setReload((value) => value + 1)}
+        value={draft.model}
+        placeholder={model || t("settings-modelconfiguration.follow_default")}
+        disabled={disabled}
+        hint={t("settings-modelconfiguration.api_model_hint")}
+        onChange={(nextModel) => change({ model: nextModel })}
+      />
+    )}
     {effortAllowed && <DirectEffortSelect state={capabilities} value={draft.effort} inherited={inheritedEffort} disabled={disabled} onChange={(value) => change({ effort: value })} />}
     <div className="flex flex-col items-start gap-2">
       <div className="flex flex-wrap items-center gap-2">

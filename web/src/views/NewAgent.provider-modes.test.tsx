@@ -23,6 +23,7 @@ const launched = vi.hoisted(() => [] as Record<string, unknown>[]);
 vi.mock("../lib/new-agent", async (original) => ({ ...(await original<typeof import("../lib/new-agent")>()), launchAgent: (input: Record<string, unknown>) => { launched.push(input); return "local-1"; } }));
 
 import { NewAgent } from "./NewAgent";
+import { t } from "../i18n";
 import { resetModelListsForTests } from "../lib/session-models";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,6 +31,7 @@ import { resetModelListsForTests } from "../lib/session-models";
 const both = ["default", "bypassPermissions"];
 const LAUNCHERS: Launcher[] = [
   { name: "claude", agent: "claude" },
+  { name: "agy", agent: "agy", source: "agy", display_name: "Antigravity", permission_modes: ["default", "acceptEdits", "plan", "bypassPermissions"] },
   { name: "grok", agent: "paseo", source: "paseo", display_name: "Grok", permission_modes: both },
   { name: "kimi", agent: "paseo", source: "paseo", display_name: "Kimi", permission_modes: ["default"] },
 ];
@@ -41,10 +43,17 @@ const button = (text: string) => [...document.body.querySelectorAll("button")].f
 const providerField = () => document.body.querySelector<HTMLElement>("[data-testid=new-agent-provider-modes]");
 const choices = (el: HTMLElement | null) => [...(el?.querySelectorAll<HTMLButtonElement>("[role=radio]") ?? [])].map((b) => [b.textContent?.trim(), b.getAttribute("aria-checked")]);
 
+/** Advanced options are a fold whose fields mount when it opens: open() opens it, as these tests work in its fields. */
+async function openAdvanced() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]');
+  if (header?.getAttribute("aria-expanded") === "false") await act(async () => header.click());
+}
+
 async function open(launcher: string, key: string) {
   localStorage.setItem("new.launcher.mac", launcher);
   act(() => root.render(<NewAgent key={key} open onClose={() => {}} />));
   await flush();
+  await openAdvanced();
 }
 
 beforeEach(() => {
@@ -59,7 +68,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
-    if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: url.includes("/claude/") ? "claude" : "paseo", models: [] });
+    if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: url.includes("/claude/") ? "claude" : url.includes("/agy/") ? "agy" : "paseo", models: [] });
     if (url.includes("/launchers")) return json({ launchers: LAUNCHERS });
     return json({ path: "/code", entries: [] });
   }));
@@ -89,7 +98,10 @@ describe("New agent on a launcher that lists its permission modes", () => {
     await open("grok", "b");
     act(() => button("完全访问").click());
     expect(choices(providerField())).toEqual([["跟随启动器", "false"], ["完全访问", "true"]]);
-    expect(providerField()!.parentElement!.textContent).toContain("完全访问：改文件、跑命令都不问你");
+    expect(providerField()!.parentElement!.textContent).toContain("完全访问：编辑文件和执行命令均不会向你确认");
+    const summary = document.querySelector('[data-testid="new-agent-advanced"] > button[aria-expanded]')!;
+    expect(summary.textContent).toContain("完全访问");
+    expect(summary.textContent).not.toContain("计划模式");
     act(() => button("启动").click());
     expect(launched[0]).toMatchObject({ launcher: "grok", permissionMode: "bypassPermissions" });
     expect(localStorage.getItem("new.mode.mac")).toBe("plan");
@@ -110,5 +122,20 @@ describe("New agent on a launcher that lists its permission modes", () => {
     expect(button("计划模式")).toBeDefined();
     act(() => button("启动").click());
     expect(launched[0]).toMatchObject({ launcher: "claude", permissionMode: "plan" });
+  });
+
+  it("Antigravity with restricted permission_modes hides Auto, keeps Ask first, and ignores a stale remembered auto (#17239)", async () => {
+    localStorage.setItem("new.mode.mac", "auto");
+    await open("agy", "e");
+    expect(providerField()).toBeNull();
+    expect(button(t("lib-session-actions.mode_default"))).toBeDefined();
+    expect(button(t("lib-session-actions.mode_accept_edits"))).toBeDefined();
+    expect(button(t("lib-session-actions.mode_plan"))).toBeDefined();
+    expect(button(t("lib-session-actions.mode_bypass_permissions"))).toBeDefined();
+    expect(button(t("lib-session-actions.mode_auto"))).toBeUndefined();
+    act(() => button("启动").click());
+    expect(launched[0]).toMatchObject({ launcher: "agy" });
+    expect(launched[0].permissionMode).toBeUndefined();
+    expect(localStorage.getItem("new.mode.mac")).toBe("auto");
   });
 });

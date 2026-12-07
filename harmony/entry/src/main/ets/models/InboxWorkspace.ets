@@ -4,6 +4,143 @@ import { HubRepository, segment } from './HubRepository';
 import { MutationRecord } from './MutationStore';
 import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
+import type { ThreadChat, ThreadMessage } from '../core/ConnectorThread';
+import {
+  buildConnectorThreadPath,
+  buildConnectorThreadReplyBody,
+  buildConnectorThreadReplyPath,
+  CONNECTOR_THREAD_DEFAULT_LIMIT,
+  formatGitHubQuoteReply,
+  isGitHubThreadKind,
+  mergeOlderThreadMessages,
+  mergeRefreshedThreadMessages,
+  parseThreadPage
+} from '../core/ConnectorThread';
+import type {
+  InboxBulkActionKind,
+  InboxBulkFilter,
+  InboxBulkReply,
+  InboxDocChange,
+  InboxDraftResult,
+  InboxDueKind,
+  InboxItemTarget,
+  InboxMergeReply,
+  InboxMute,
+  InboxParentRef,
+  InboxParentUpdateResult,
+  InboxPolicy,
+  InboxPolicyTier,
+  InboxPolicyTwin,
+  InboxTodoMadeRef,
+  InboxTodoReply,
+  InboxTreeData,
+  InboxTriageStatus
+} from '../core/InboxActions';
+import {
+  buildCreateInboxMuteBody,
+  buildCreateInboxPolicyBody,
+  buildInboxBulkBody,
+  buildInboxDoneBatchBody,
+  buildInboxMergeBody,
+  buildInboxMergeUndoBody,
+  buildInboxParentBody,
+  buildInboxTodoBody,
+  buildInboxTodoUndoBody,
+  buildReplyDocChangesPayload,
+  buildUpdateInboxPolicyBody,
+  canMergeCount,
+  inboxBulkPath,
+  inboxDoneBatchPath,
+  inboxDraftPath,
+  inboxMergePath,
+  inboxMergeUndoPath,
+  inboxMutePath,
+  inboxMutesPath,
+  inboxParentPath,
+  inboxPoliciesPath,
+  inboxPolicyPath,
+  inboxTodoPath,
+  inboxTodoUndoPath,
+  inboxTreePath,
+  isAgentSessionKeyAvailable,
+  isParentCycleError,
+  parseAgentDocChanges,
+  parseInboxBulkReply,
+  parseInboxMergeReply,
+  parseInboxMute,
+  parseInboxMutesList,
+  parseInboxPoliciesList,
+  parseInboxPolicy,
+  parseInboxTodoReply,
+  parseInboxTreeData,
+  parseInboxTriageStatus
+} from '../core/InboxActions';
+import type {
+  InboxFiledItemLike,
+  InboxFolderCountSummary,
+  InboxFolderEntry,
+  InboxFolderMoveMode,
+  InboxFolderTreeNode
+} from '../core/InboxFolders';
+import {
+  buildInboxFoldersConfigPayload,
+  buildInboxFolderTree,
+  countUnfiledInboxItems,
+  flattenInboxFolderTree,
+  inboxFoldersPath,
+  inboxItemFolderPath,
+  itemFolderPath,
+  knownInboxFolderPaths,
+  matchesInboxFolderFilter,
+  normalizeInboxFolderPath,
+  parseInboxFoldersState
+} from '../core/InboxFolders';
+import type {
+  OutboundMention,
+  OutboundSendersSnapshot,
+  OutboundSenderState,
+  RawMentionInput
+} from '../core/OutboundSenders';
+import {
+  buildInboxSendersPath,
+  buildMessagingOutboundBody,
+  buildMessagingOutboundPath,
+  buildMessagingSendersPath,
+  EMPTY_SENDERS_SNAPSHOT,
+  extractDeliveredState,
+  isAlternateMessagingSender,
+  isDeliveredUnknown,
+  isEligibleInboxSenderDetail,
+  isEligibleSenderSource,
+  outboundSenderErrorKey,
+  OutboundSendersCache,
+  parseOutboundMentions,
+  pickAvailableSenderKey,
+  resolveOutboundSenderState,
+  sanitizeOutboundMentions,
+  shouldInvalidateInboxSenders,
+  shouldInvalidateMessagingSenders
+} from '../core/OutboundSenders';
+
+interface ActiveSenderTarget {
+  readonly kind: 'inbox' | 'messaging';
+  readonly key: string;
+  readonly path: string;
+  readonly prefix: string;
+}
+
+function wireMentionsPayload(mentions: readonly OutboundMention[]): Record<string, Object>[] {
+  const out: Record<string, Object>[] = [];
+  for (let i = 0; i < mentions.length; i++) {
+    const entry: Record<string, Object> = {};
+    entry['ref'] = mentions[i].ref;
+    entry['name'] = mentions[i].name;
+    out.push(entry);
+  }
+  return out;
+}
+
+function inboxJsonNull(): Object { return Wire.parse('{"value":null}')['value']; }
 
 const MAX_MESSAGE_PAGE: number = 50;
 const MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;
@@ -183,7 +320,7 @@ function genericConversation(detail: Record<string, Object>, row: ResourceRow): 
 
 function itemSource(row: ResourceRow, detail: Record<string, Object> = row.data()): string {
   const source = Wire.text(detail, 'source', Wire.text(row.data(), 'source'));
-  if (source) return source;
+  if (source) return source==='feishu' ? 'lark' : source;
   if (Object.keys(Wire.object(detail, 'mail')).length) return 'mail';
   if (Object.keys(Wire.object(detail, 'lark')).length) return 'lark';
   return Object.keys(Wire.object(detail, 'connector')).length ? 'connector' : '';
@@ -212,14 +349,122 @@ function handoffConversation(session: Record<string, Object>, managerId: string)
   return row;
 }
 
+const INBOX_OPEN_TIERS:string[] = ['action','working','fyi','noise'];
+const INBOX_TIERS: string[] = INBOX_OPEN_TIERS.concat(['done']);
+
+export function inboxTier(data:Record<string,Object>):string {
+  if (Wire.text(data,'done_at')) return 'done';
+  const status = Wire.text(data,'status'), tier = Wire.text(data,'tier');
+  if (INBOX_OPEN_TIERS.includes(status)) return status;
+  return ['action','fyi','noise'].includes(tier) ? tier : 'action';
+}
+
+export function inboxTierLabel(key:string):string {
+  if (key === 'action') return 'needs_you';
+  if (key === 'working') return 'flow_inbox_progress';
+  if (key === 'fyi') return 'flow_inbox_fyi';
+  if (key === 'done') return 'phone_inbox_done';
+  return key === 'noise' ? 'flow_inbox_collapsed' : key;
+}
+
+export function inboxLineKey(row:ResourceRow):string {
+  return row.kind === 'session' ? JSON.stringify([row.key(),Wire.text(row.data(),'inbox_interaction')]) : row.key();
+}
+
+function inboxQuestionPreview(request:Record<string,Object>):string {
+  const summary=Wire.text(request,'summary').trim(), tool=Wire.text(request,'tool_name');
+  switch (Wire.text(request,'kind')) {
+    case 'question': return Wire.text(Wire.rows(request,'questions')[0] || {},'question') || summary;
+    case 'plan': return Wire.text(request,'plan').split('\n').map((line:string) => line.trim().replace(/^[#* ]+|[#* ]+$/g,''))
+      .find((line:string) => !!line) || summary;
+    case 'permission': {
+      if (summary || tool==='secret_run' || tool==='secret_handoff') return summary;
+      const input=Wire.object(request,'tool_input');
+      for (const key of ['command','file_path','notebook_path','description','path','url','query','prompt']) {
+        const target=Wire.text(input,key).trim(); if (target) return target;
+      }
+      return tool;
+    }
+    case 'screen': return Wire.text(Wire.object(request,'dialog'),'question') || summary;
+    case 'elicitation': return Wire.text(Wire.object(request,'elicitation'),'message') || summary;
+    default: return summary;
+  }
+}
+
+function inboxSourceGroup(row:ResourceRow):string {
+  if (row.kind==='session') return 'agents';
+  const data=row.data(), source=itemSource(row,data), account=Wire.text(data,'account');
+  if (Object.keys(Wire.object(data,'connector')).length) return 'c:'+account;
+  return source==='mail' ? 'mail:'+account : source || 'inbox';
+}
+
+// Calendar days keep local midnight boundaries across daylight-saving changes.
+function inboxTimeGroup(row: ResourceRow, now: Date): string {
+  if (row.kind === 'session') return 'agents';
+  const data = row.data();
+  const date = new Date(Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at'));
+  if (!Number.isFinite(date.getTime())) return 'time:month';
+  const localDay = (value: Date): number => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / 86400000;
+  const days = localDay(now) - localDay(date);
+  if (days <= 0) return 'time:today';
+  if (days === 1) return 'time:yesterday';
+  if (days < 7) return 'time:d:' + date.getFullYear() + '-' + String(date.getMonth()+1).padStart(2,'0') + '-' + String(date.getDate()).padStart(2,'0');
+  return days < 30 ? 'time:week' : 'time:month';
+}
+
+function inboxTimeOrder(key: string): number {
+  if (key === 'agents') return 0;
+  if (key === 'time:today') return 1;
+  if (key === 'time:yesterday') return 2;
+  if (key.startsWith('time:d:')) return 3;
+  return key === 'time:week' ? 4 : 5;
+}
+
+export class InboxListSection {
+  key:string;
+  rows:ResourceRow[] = [];
+  groups:InboxListSection[] = [];
+  constructor(key:string) { this.key=key; }
+}
+
+export class InboxQuickFilter {
+  key:string;
+  count:number;
+  constructor(key:string,count:number) { this.key=key; this.count=count; }
+}
+
+export class InboxListView {
+  choices:InboxQuickFilter[] = [];
+  sections:InboxListSection[] = [];
+}
+
 @ObservedV2
 export class InboxWorkspace {
   @Trace items: ResourceRow[] = [];
   @Trace selected: ResourceRow = new ResourceRow();
   @Trace detail: Record<string, Object> = {};
+  @Trace kbChat: Record<string, Object> = {};
   @Trace sourceFilter: string = 'all';
   @Trace accountFilter: string = 'all';
-  @Trace statusFilter: string = 'open';
+  @Trace kindFilter:string = '';
+  @Trace folderFilter: string = '';
+  @Trace foldersEnabled: boolean = false;
+  @Trace folderRules: string = '';
+  @Trace folders: InboxFolderEntry[] = [];
+  @Trace foldersSupported: boolean = false;
+  @Trace foldersBusy: boolean = false;
+  @Trace foldersError: string = '';
+  @Trace filterAddresses:Record<string,string> = {};
+  @Trace statusFilter: string = 'action';
+  private beforeSearch: string = '';
+  @Trace doneItems: ResourceRow[] = [];
+  @Trace waitingAgents:ResourceRow[] = [];
+  @Trace haveDoneDays: boolean = false;
+  @Trace historyBusy: boolean = false;
+  @Trace historyEnded: boolean = false;
+  private historyBefore: string = '';
+  private historyBeforeID: string = '';
+  private historyRevision: number = 0;
   @Trace search: string = '';
   @Trace loading: boolean = false;
   @Trace detailLoading: boolean = false;
@@ -264,9 +509,54 @@ export class InboxWorkspace {
   @Trace attachmentBusy: boolean = false;
   @Trace handoffDraft: string = '';
   @Trace handoffBusy: boolean = false;
+  @Trace retryBusy: boolean = false;
+  @Trace retryError: string = '';
+  @Trace retryNotice: string = '';
   @Trace referenceMode: boolean = false;
   @Trace referenceThreadId: string = '';
   @Trace referenceThreadTitle: string = '';
+  @Trace connectorThreadChat: ThreadChat | undefined = undefined;
+  @Trace connectorThreadMessages: ThreadMessage[] = [];
+  @Trace connectorThreadBefore: string = '';
+  @Trace connectorThreadLoaded: boolean = false;
+  @Trace connectorThreadLoading: boolean = false;
+  @Trace connectorThreadLoadingOlder: boolean = false;
+  @Trace connectorThreadSending: boolean = false;
+  @Trace connectorThreadError: string = '';
+  @Trace connectorThreadUnavailable: boolean = false;
+  @Trace triageStatus: InboxTriageStatus | null = null;
+  @Trace selecting: boolean = false;
+  @Trace selectedIds: string[] = [];
+  @Trace actionBusy: boolean = false;
+  @Trace policies: InboxPolicy[] = [];
+  @Trace policiesLoading: boolean = false;
+  @Trace policiesError: string = '';
+  @Trace mutes: InboxMute[] = [];
+  @Trace mutesLoading: boolean = false;
+  @Trace mutesError: string = '';
+  @Trace itemTree: InboxTreeData | null = null;
+  @Trace itemTreeLoading: boolean = false;
+  @Trace itemTreeError: string = '';
+  @Trace draftReplyLoading: boolean = false;
+  @Trace draftReplyError: string = '';
+  @Trace draftReplyAgent: Record<string, Object> = {};
+  @Trace draftReplyChanges: InboxDocChange[] = [];
+  @Trace pendingReplyChanges: InboxDocChange[] = [];
+  @Trace listAsOf: string = '';
+  @Trace lastBulkUndoIds: string[] = [];
+  @Trace lastMergeUndoId: string = '';
+  @Trace lastTodoUndoItems: InboxTodoMadeRef[] = [];
+  @Trace outboundSenders: OutboundSendersSnapshot = EMPTY_SENDERS_SNAPSHOT;
+  @Trace outboundSendersLoading: boolean = false;
+  @Trace outboundSendersFailed: boolean = false;
+  @Trace outboundSendersResolved: boolean = false;
+  @Trace outboundSendersKey: string = '';
+  @Trace outboundSenderChoice: string = '';
+  @Trace replyMentions: OutboundMention[] = [];
+  @Trace connectorThreadWriteState: string = '';
+  @Trace connectorThreadReplyTo: string = '';
+  @Trace connectorThreadOpen: boolean = false;
+  @Trace private uncertainRevision: number = 0;
 
   private client: ClientModel | undefined;
   private boundRepo: HubRepository | undefined;
@@ -296,16 +586,170 @@ export class InboxWorkspace {
   private currentThreadRootMessage: string = '';
   private currentThreadCanReply: boolean = false;
   private referenceThreadLoaded: boolean = false;
+  private connectorThreadSeq: number = 0;
+  private connectorThreadSendSeq: number = 0;
+  private connectorThreadActiveKey: string = '';
+  private sendersCache: OutboundSendersCache;
+  private sendersSeq: number = 0;
+  private sendersCacheScope: string = '';
+  private uncertainClientIds: Map<string, string> = new Map();
 
-  get filteredItems(): ResourceRow[] {
-    return this.items.filter((row: ResourceRow) => {
-      const data = row.data(), source = itemSource(row), account = Wire.text(data, 'account'), handled = done(row);
-      const text = (row.title + ' ' + row.detail + ' ' + Wire.text(data, 'sender')).toLowerCase();
-      return (this.sourceFilter === 'all' || source === this.sourceFilter || (this.sourceFilter === 'connector' && !!Object.keys(Wire.object(data, 'connector')).length)) &&
-        (this.accountFilter === 'all' || account === this.accountFilter) &&
-        (this.statusFilter === 'all' || this.statusFilter === 'open' && !handled || this.statusFilter === 'done' && handled) &&
-        (!this.search || text.includes(this.search.toLowerCase()));
-    });
+  constructor(now: () => number = (): number => Date.now()) {
+    this.sendersCache = new OutboundSendersCache(now);
+  }
+
+  setSearch(value:string):void {
+    const previous = !!this.search.trim(), next = !!value.trim();
+    if (!previous && next) { this.beforeSearch = this.statusFilter; this.statusFilter = 'all'; }
+    if (previous && !next) { this.statusFilter = this.beforeSearch || 'action'; this.beforeSearch = ''; }
+    this.search = value;
+  }
+
+  private kindMatches(data:Record<string,Object>,mentionLabel:string):boolean {
+    if (!this.kindFilter) return true;
+    const kind=Wire.text(data,'kind');
+    if (this.kindFilter==='agent') return false;
+    if (kind===this.kindFilter) return true;
+    if (this.kindFilter==='group') return kind==='bot';
+    return this.kindFilter==='mention' && (kind==='doc' || kind==='moment' &&
+      (Wire.bool(data,'mentioned') || !!mentionLabel && Wire.text(data,'kind_label')===mentionLabel));
+  }
+
+  listView(mentionLabel:string='', requestLabel:(row:ResourceRow)=>string=() => '', byTime:boolean=false, now:Date=new Date()):InboxListView {
+    const buckets = new Map<string,InboxListSection>(), seen = new Set<string>(), query = this.search.trim().toLocaleLowerCase();
+    for (const key of INBOX_TIERS) buckets.set(key,new InboxListSection(key));
+    if (this.sourceFilter === 'all' && this.accountFilter === 'all' && !this.folderFilter && (!this.kindFilter || this.kindFilter==='agent')) {
+      for (const session of this.waitingAgents) {
+        if (!query || [session.title,session.detail,requestLabel(session)].join(' ').toLocaleLowerCase().includes(query)) buckets.get('action')!.rows.push(session);
+      }
+    }
+    for (const row of this.items.concat(this.doneItems)) {
+      const identity = row.key();
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      const data = row.data(), source = itemSource(row,data), account = Wire.text(data,'account');
+      if (!this.kindMatches(data,mentionLabel)) continue;
+      if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) continue;
+      if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
+        !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data,'connector')).length > 0)) continue;
+      if (this.accountFilter !== 'all' && account !== this.accountFilter) continue;
+      if (query && ![row.title,row.detail,Wire.text(data,'sender'),Wire.text(data,'where'),Wire.text(data,'preview'),Wire.text(data,'account_name')].join(' ').toLocaleLowerCase().includes(query)) continue;
+      buckets.get(inboxTier(data))!.rows.push(row);
+    }
+    const result = new InboxListView();
+    const chosen = this.statusFilter;
+    for (const key of INBOX_TIERS) {
+      const section = buckets.get(key)!;
+      if (key === 'action' || section.rows.length || chosen === key ||
+        key === 'done' && this.haveDoneDays && !query && !this.kindFilter && this.sourceFilter === 'all' && this.accountFilter === 'all') {
+        result.choices.push(new InboxQuickFilter(key,section.rows.length));
+      }
+      if (chosen === 'all' || chosen === key || chosen === 'open' && key !== 'done') {
+        if (key === 'done') section.rows.sort((a:ResourceRow,b:ResourceRow) => Wire.text(b.data(),'done_at').localeCompare(Wire.text(a.data(),'done_at')));
+        if (section.rows.length) {
+          if (key!=='working' && key!=='done') {
+            const groups = new Map<string,InboxListSection>();
+            for (const row of section.rows) {
+              const groupKey = byTime ? inboxTimeGroup(row, now) : inboxSourceGroup(row);
+              let group = groups.get(groupKey);
+              if (!group) { group = new InboxListSection(groupKey); groups.set(groupKey, group); }
+              group.rows.push(row);
+            }
+            if (groups.size > 1) section.groups = Array.from(groups.values()).sort((a:InboxListSection,b:InboxListSection) =>
+              byTime ? inboxTimeOrder(a.key) - inboxTimeOrder(b.key) || b.key.localeCompare(a.key) :
+                this.sourceGroupOrder(a.key) - this.sourceGroupOrder(b.key));
+          }
+          result.sections.push(section);
+        }
+      }
+    }
+    result.choices.push(new InboxQuickFilter('all',0));
+    return result;
+  }
+  private sourceGroupOrder(key:string):number {
+    if (key==='agents') return 0;
+    if (key==='lark' || key==='feishu') return 1;
+    if (key.startsWith('mail:')) return 2;
+    return 3;
+  }
+  get filteredItems():ResourceRow[] {
+    // Legacy callers may explicitly request every open row in the Hub's list order.
+    if (this.statusFilter === 'open') {
+      const keys = new Set<string>(this.listView().sections.flatMap((s:InboxListSection) => s.rows.map((r:ResourceRow) => r.key())));
+      return this.items.filter((r:ResourceRow) => keys.has(r.key()));
+    }
+    return this.listView().sections.flatMap((section:InboxListSection) => section.rows);
+  }
+
+  private historyRow(data:Record<string,Object>,owner:OwnerSnapshot):ResourceRow | undefined {
+    const id = Wire.text(data,'id');
+    if (!id || !Wire.text(data,'done_at')) return undefined;
+    const row=ResourceRow.from(data,'inbox'); if (!row.manager) row.manager = owner.managerId; return row;
+  }
+  async loadOlderDone():Promise<void> {
+    if (this.historyBusy || this.historyEnded || this.referenceMode) return;
+    let owner:OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (_) { return; }
+    const rev = this.historyRevision;
+    const admit = ():boolean => this.owns(owner,false) && this.historyRevision === rev;
+    const query = Wire.payload(['sources','limit'],['all','100']);
+    if (this.historyBefore && this.historyBeforeID) { query['before']=this.historyBefore; query['before_id']=this.historyBeforeID; }
+    this.historyBusy = true;
+    try {
+      const result = await owner.repo.call('/api/v1/inbox/done' + managerQuery(owner.managerId,query));
+      if (!admit()) return;
+      const next = this.doneItems.slice(), known = new Set<string>(next.map((r:ResourceRow) => r.key()));
+      for (const item of Wire.rows(result,'items')) {
+        const row = this.historyRow(item,owner);
+        if (row && !known.has(row.key())) { known.add(row.key()); next.push(row); }
+      }
+      const cursor = Wire.object(result,'next'), before = Wire.text(cursor,'before'), id=Wire.text(cursor,'before_id');
+      this.historyEnded = !before || !id || before === this.historyBefore && id === this.historyBeforeID;
+      this.historyBefore=before; this.historyBeforeID=id; this.doneItems=next;
+    } catch (error) {
+      if (admit()) {
+        if (error instanceof HttpFailure && [404,501].includes(error.status)) this.historyEnded=true;
+        else this.error=this.errorCode(error as Error);
+      }
+    } finally { if (admit()) this.historyBusy=false; }
+  }
+  private async readWaitingAgents(owner:OwnerSnapshot,current:() => boolean):Promise<void> {
+    if (!owner.client.sessions?.length) { if (current()) this.waitingAgents=[]; return; }
+    try {
+      const requests=await owner.repo.decisions();
+      if (!current()) return;
+      const found:ResourceRow[] = [], ids=new Set<string>();
+      for (const item of requests) {
+        const nested=Wire.object(item,'interaction'), id=Wire.text(item,'id') || Wire.text(nested,'id');
+        const machine=Wire.text(item,'machine_id') || Wire.text(nested,'machine_id'), session=Wire.text(item,'session_id') || Wire.text(nested,'session_id');
+        const manager=Wire.text(item,'manager') || Wire.text(item,'manager_id') || Wire.text(nested,'manager') || owner.managerId;
+        const identity=JSON.stringify([manager,machine,session,id]);
+        if (!id || !session || !machine || ids.has(identity) || manager !== owner.managerId || Wire.bool(item,'muted') || Wire.bool(nested,'muted')) continue;
+        const origin=owner.client.sessions.find((row:ResourceRow) => row.machine === machine && (row.session || row.id) === session &&
+          (!row.group || row.group === owner.groupId) && (!row.manager || row.manager === manager));
+        if (!origin || Wire.bool(origin.data(),'muted')) continue;
+        ids.add(identity);
+        const request=Object.keys(nested).length ? nested : item, body=origin.data();
+        body['inbox_interaction']=id;
+        body['inbox_request_kind']=Wire.text(request,'kind');
+        body['inbox_request_tool']=Wire.text(request,'tool_name');
+        body['inbox_asked_at']=Wire.text(request,'created_at') || Wire.text(item,'created_at');
+        const target=ResourceRow.from(body,'session'); target.group=owner.groupId; target.manager=manager;
+        target.title=Wire.text(request,'session_title') || Wire.text(item,'session_title') || origin.title;
+        target.detail=inboxQuestionPreview(request);
+        found.push(target);
+      }
+      this.waitingAgents=found.sort((a:ResourceRow,b:ResourceRow) =>
+        (Date.parse(Wire.text(a.data(),'inbox_asked_at')) || 0)-(Date.parse(Wire.text(b.data(),'inbox_asked_at')) || 0));
+    } catch (_) { if (current()) this.waitingAgents=[]; }
+  }
+  private async readDoneDays(owner:OwnerSnapshot,current:() => boolean):Promise<void> {
+    try {
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const result = await owner.repo.call('/api/v1/inbox/done/days' + managerQuery(owner.managerId,Wire.payload(['sources','tz'],['all',zone])));
+      if (current()) this.haveDoneDays=Wire.rows(result,'days').some((day:Record<string,Object>) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(Wire.text(day,'day')) && Wire.number(day,'count')>0);
+    } catch (_) { /* Older Hubs still list recent completed items in the main response. */ }
   }
 
   get sourceOptions(): string[] {
@@ -316,6 +760,39 @@ export class InboxWorkspace {
     const values = this.items.map((row: ResourceRow) => Wire.text(row.data(), 'account')).filter((value: string, index: number, all: string[]) => value && all.indexOf(value) === index);
     return ['all'].concat(values);
   }
+  get sourceAccounts():string[] {
+    return this.accountOptions.filter((key:string) => key!=='all' && this.items.some((row:ResourceRow) => {
+      const data=row.data();
+      return Wire.text(data,'account')===key && (itemSource(row,data)==='mail' || Object.keys(Wire.object(data,'connector')).length>0);
+    }));
+  }
+  get channelOptions():string[] {
+    return this.sourceOptions.filter((key:string) => key==='all' || key==='lark' || this.items.some((row:ResourceRow) => {
+      const data=row.data();
+      return itemSource(row,data)===key && (!Wire.text(data,'account') || key!=='mail' && !Object.keys(Wire.object(data,'connector')).length);
+    }));
+  }
+  filterAccountName(key:string):string { return this.filterAddresses[key] || this.accountName(key); }
+  private mailAllowed(client: ClientModel | undefined = this.client): boolean {
+    return !client || typeof client.mailModuleAllowed !== 'function' || client.mailModuleAllowed();
+  }
+  private async readFilterAccounts(owner:OwnerSnapshot,current:() => boolean):Promise<void> {
+    if (!this.mailAllowed(owner.client)) {
+      if (current()) this.filterAddresses = {};
+      return;
+    }
+    try {
+      const result=await owner.repo.call('/api/v1/mail/accounts'+managerQuery(owner.managerId));
+      if (!current()) return;
+      const names:Record<string,string>={};
+      for (const value of Wire.rows(result,'accounts')) {
+        const key=Wire.text(value,'id'), address=Wire.text(value,'email');
+        if (key) names[key]=address || Wire.text(value,'name') || key;
+      }
+      this.filterAddresses=names;
+    } catch (_) { if (current()) this.filterAddresses={}; }
+  }
+  canComposeMail():boolean { return this.mailAllowed() && this.active && !!this.client?.connected && Object.keys(this.filterAddresses).length>0 && this.canWrite(); }
   sourceName(value: string): string {
     if (value === 'all') return 'all';
     if (value === 'mail') return 'mail';
@@ -341,17 +818,296 @@ export class InboxWorkspace {
   capability(name: string): boolean { return this.sourceCapabilities.includes(name); }
   hasConversation(): boolean { return !!this.currentConversation && !!this.currentSource && (!this.isThreadReference() || this.referenceThreadLoaded); }
   canWrite(): boolean {
-    return !this.handoffBusy && !this.attachmentBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
+    if (this.hasUncertainGenericSend() || this.hasUncertainInboxReply()) return false;
+    return !this.handoffBusy && !this.attachmentBusy && !this.retryBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
   }
-  canSendGeneric(): boolean {
+  canRetryHandling(): boolean {
+    if (this.referenceMode || !this.selectedKey || !this.selected.id || done(this.selected)) return false;
+    if (Object.keys(Wire.object(this.detail, 'suggestion')).length > 0) return false;
+    const handling = Wire.object(this.detail, 'handling');
+    return Wire.text(this.detail, 'now') === 'failed' || Wire.text(handling, 'state') === 'failed';
+  }
+  private sendersScopeKey(client: ClientModel): string {
+    return client.scope() + '#' + String(client.connectionGeneration());
+  }
+
+  private currentGenericOpKey(): string {
+    if (!this.client || !this.currentIsGeneric || !this.currentSource || !this.currentConversation) return '';
+    const manager = this.selected.manager || this.client.profile.manager;
+    return JSON.stringify(['msg', this.client.scope(), manager, this.currentSource, this.currentConversation, this.currentAccount]);
+  }
+
+  private currentInboxOpKey(row: ResourceRow = this.selected): string {
+    if (!this.client || this.referenceMode || !row.id) return '';
+    const manager = row.manager || this.client.profile.manager;
+    return JSON.stringify(['inbox', this.client.scope(), manager, row.id]);
+  }
+
+  private currentConnectorOpKey(): string {
+    if (!this.client || !this.hasConnectorThread()) return '';
+    const manager = this.selected.manager || this.client.profile.manager;
+    return JSON.stringify(['connector', this.client.scope(), manager, this.connectorSourceId(), this.connectorThreadId()]);
+  }
+
+  hasUncertainGenericSend(): boolean {
+    const _rev = this.uncertainRevision;
+    void _rev;
+    const key = this.currentGenericOpKey();
+    return !!key && this.uncertainClientIds.has(key);
+  }
+
+  hasUncertainInboxReply(row: ResourceRow = this.selected): boolean {
+    const _rev = this.uncertainRevision;
+    void _rev;
+    const key = this.currentInboxOpKey(row);
+    return !!key && this.uncertainClientIds.has(key);
+  }
+
+  hasUncertainConnectorReply(): boolean {
+    const _rev = this.uncertainRevision;
+    void _rev;
+    const key = this.currentConnectorOpKey();
+    return !!key && this.uncertainClientIds.has(key);
+  }
+
+  private setUncertainClientId(opKey: string, clientId: string): void {
+    this.uncertainClientIds.set(opKey, clientId);
+    this.uncertainRevision++;
+  }
+
+  private clearUncertainClientId(opKey: string): void {
+    if (this.uncertainClientIds.delete(opKey)) this.uncertainRevision++;
+  }
+
+  private clearAllUncertainClientIds(): void {
+    if (this.uncertainClientIds.size > 0) {
+      this.uncertainClientIds.clear();
+      this.uncertainRevision++;
+    }
+  }
+
+  setConnectorThreadOpen(open: boolean): void {
+    const next = !!open;
+    if (this.connectorThreadOpen === next) return;
+    this.connectorThreadOpen = next;
+    if (!next) {
+      this.connectorThreadReplyTo = '';
+    }
+    if (this.active && this.client && this.selectedKey) {
+      void this.syncOutboundSenders();
+    }
+  }
+
+  setConnectorThreadReplyTo(messageId: string): void {
+    const next = (messageId || '').trim();
+    if (this.connectorThreadReplyTo === next) return;
+    this.connectorThreadReplyTo = next;
+    if (this.connectorThreadOpen && this.hasConnectorThread() && isEligibleSenderSource(this.connectorSourceId())) {
+      void this.syncOutboundSenders();
+    }
+  }
+
+  private activeSenderTarget(): ActiveSenderTarget | undefined {
+    if (!this.active || !this.client || !this.selectedKey) return undefined;
+    const scope = this.sendersScopeKey(this.client);
+    const manager = this.selected.manager || this.client.profile.manager;
+    if (this.connectorThreadOpen && this.hasConnectorThread()) {
+      const source = this.connectorSourceId();
+      if (!isEligibleSenderSource(source)) return undefined;
+      if (this.connectorThreadChat && !this.connectorThreadChat.reply) return undefined;
+      const threadId = this.connectorThreadId();
+      const account = this.connectorAccountId();
+      const cleanReplyTo = this.connectorThreadReplyTo.trim();
+      return {
+        kind: 'messaging',
+        key: OutboundSendersCache.messagingKey(scope, manager, source, threadId, account, cleanReplyTo, false),
+        path: buildMessagingSendersPath(source, threadId, manager, account, cleanReplyTo, false),
+        prefix: OutboundSendersCache.messagingPrefix(scope, manager, source, threadId)
+      };
+    }
+    if (this.currentIsGeneric && this.currentSource && this.currentConversation) {
+      if (!isEligibleSenderSource(this.currentSource)) return undefined;
+      const cleanReplyTo = this.threadReplyTo.trim();
+      const effectiveThread = !!cleanReplyTo && this.threadReply;
+      return {
+        kind: 'messaging',
+        key: OutboundSendersCache.messagingKey(scope, manager, this.currentSource, this.currentConversation, this.currentAccount, cleanReplyTo, effectiveThread),
+        path: buildMessagingSendersPath(this.currentSource, this.currentConversation, manager, this.currentAccount, cleanReplyTo, effectiveThread),
+        prefix: OutboundSendersCache.messagingPrefix(scope, manager, this.currentSource, this.currentConversation)
+      };
+    }
+    if (!this.referenceMode && this.selected.id && isEligibleInboxSenderDetail(this.detail, this.isHandled())) {
+      const rawVer = this.detail['version'];
+      let version: number | undefined = undefined;
+      if (typeof rawVer === 'number' && Number.isInteger(rawVer) && rawVer >= 0) version = rawVer as number;
+      else if (typeof rawVer === 'string' && /^\d+$/.test(rawVer as string)) version = Number(rawVer as string);
+      return {
+        kind: 'inbox',
+        key: OutboundSendersCache.inboxKey(scope, manager, this.selected.id, version),
+        path: buildInboxSendersPath(this.selected.id, manager, version),
+        prefix: OutboundSendersCache.inboxPrefix(scope, manager, this.selected.id)
+      };
+    }
+    return undefined;
+  }
+
+  /**
+   * Synchronous frame-1 sender state:
+   * - Returns fresh cached options immediately when available (including 404/405 fail-open snapshots).
+   * - Reports `loading: true` (`canSend: false`) on an uncached eligible target before `/senders` returns.
+   * - Reports `loadFailed: true` (`canSend: false`, `loading: false`) when a cold `/senders` request fails
+   *   with 5xx/network so users can retry without blind-sending or spinning forever.
+   * - Retains a prior non-empty snapshot across transient 5xx refreshes.
+   */
+  outboundSenderState(): OutboundSenderState {
+    const target = this.activeSenderTarget();
+    if (!target) return resolveOutboundSenderState([], '', '', false, '', false);
+    const cached = this.sendersCache.peek(target.key);
+    if (cached !== null) {
+      const reloading = this.outboundSendersLoading && this.outboundSendersKey === target.key;
+      const explicit = this.outboundSendersKey === target.key ? this.outboundSenderChoice : '';
+      return resolveOutboundSenderState(cached.options, cached.defaultSender, explicit, reloading, target.key, false);
+    }
+    if (this.outboundSendersKey === target.key) {
+      if (this.outboundSendersLoading) {
+        return resolveOutboundSenderState(
+          this.outboundSenders.options,
+          this.outboundSenders.defaultSender,
+          this.outboundSenderChoice,
+          true,
+          target.key,
+          false
+        );
+      }
+      if (this.outboundSendersFailed) {
+        return resolveOutboundSenderState([], '', '', false, target.key, true);
+      }
+      if (this.outboundSendersResolved) {
+        return resolveOutboundSenderState(
+          this.outboundSenders.options,
+          this.outboundSenders.defaultSender,
+          this.outboundSenderChoice,
+          false,
+          target.key,
+          false
+        );
+      }
+    }
+    return resolveOutboundSenderState([], '', '', true, target.key, false);
+  }
+
+  selectOutboundSender(key: string): void {
+    const state = this.outboundSenderState();
+    const picked = pickAvailableSenderKey(state.options, key);
+    if (!picked) return;
+    if (state.scopeKey) this.outboundSendersKey = state.scopeKey;
+    this.outboundSenderChoice = picked;
+  }
+
+  setReplyMentions(mentions: readonly RawMentionInput[]): void {
+    this.replyMentions = sanitizeOutboundMentions(mentions);
+  }
+
+  clearReplyMentions(): void {
+    this.replyMentions = [];
+  }
+
+  async syncOutboundSenders(force: boolean = false): Promise<OutboundSenderState> {
+    const target = this.activeSenderTarget();
+    if (!target) {
+      this.sendersSeq++;
+      this.outboundSendersKey = '';
+      this.outboundSenders = EMPTY_SENDERS_SNAPSHOT;
+      this.outboundSendersLoading = false;
+      this.outboundSendersFailed = false;
+      this.outboundSendersResolved = false;
+      this.outboundSenderChoice = '';
+      return this.outboundSenderState();
+    }
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (_) { return this.outboundSenderState(); }
+    const ownerScopeKey = this.sendersScopeKey(owner.client);
+    if (this.sendersCacheScope !== ownerScopeKey) {
+      this.sendersCache.clear();
+      this.sendersCacheScope = ownerScopeKey;
+    }
+    if (!force) {
+      const hit = this.sendersCache.peek(target.key);
+      if (hit !== null) {
+        if (this.outboundSendersKey !== target.key) {
+          this.outboundSenderChoice = '';
+        }
+        this.outboundSendersKey = target.key;
+        this.outboundSenders = hit;
+        this.outboundSendersLoading = false;
+        this.outboundSendersFailed = false;
+        this.outboundSendersResolved = true;
+        return this.outboundSenderState();
+      }
+    }
+    const sameKey = this.outboundSendersKey === target.key;
+    if (!sameKey) {
+      this.outboundSenders = EMPTY_SENDERS_SNAPSHOT;
+      this.outboundSenderChoice = '';
+      this.outboundSendersResolved = false;
+    }
+    this.outboundSendersKey = target.key;
+    this.outboundSendersLoading = true;
+    this.outboundSendersFailed = false;
+    const seq = ++this.sendersSeq;
+    const isUnsupported = (error: Object): boolean =>
+      error instanceof HttpFailure && (error.status === 404 || error.status === 405);
+    try {
+      const loaded = await this.sendersCache.load(
+        target.key,
+        (): Promise<Record<string, Object>> => owner.repo.call(target.path),
+        isUnsupported,
+        force
+      );
+      if (seq !== this.sendersSeq || !this.owns(owner)) return this.outboundSenderState();
+      const latestTarget = this.activeSenderTarget();
+      if (!latestTarget || latestTarget.key !== target.key) return this.outboundSenderState();
+      if (loaded === null) {
+        this.outboundSenders = EMPTY_SENDERS_SNAPSHOT;
+        this.outboundSenderChoice = '';
+      } else {
+        this.outboundSenders = loaded;
+        this.outboundSenderChoice = pickAvailableSenderKey(loaded.options, this.outboundSenderChoice);
+      }
+      this.outboundSendersResolved = true;
+      this.outboundSendersFailed = false;
+      this.outboundSendersLoading = false;
+    } catch (_) {
+      // Transient 5xx/network failure retains any prior resolved snapshot for the same target;
+      // on a cold load with no snapshot, surface loadFailed to block blind sends and allow retry.
+      if (seq === this.sendersSeq && this.owns(owner)) {
+        this.outboundSendersLoading = false;
+        this.outboundSendersFailed = !this.outboundSendersResolved;
+      }
+    }
+    return this.outboundSenderState();
+  }
+
+  private genericChannelReady(): boolean {
     const threadTargetReady = !this.isThreadReference() || this.referenceThreadLoaded && !!this.currentThreadRootMessage &&
       this.currentThreadCanReply && this.threadReply && this.threadReplyTo === this.currentThreadRootMessage;
     return this.canWrite() && !!this.client?.connected && !!this.boundRepo && threadTargetReady && (!this.referenceMode || !this.replyTargetChanged) &&
       this.currentIsGeneric && !!Wire.text(this.sourceMe, 'user_id') && Wire.bool(this.sourceStatus, 'configured') &&
       Wire.bool(this.sourceStatus, 'connected') && Wire.bool(this.sourceStatus, 'signed_in');
   }
+  canSendGeneric(): boolean {
+    const senderState = this.outboundSenderState();
+    if (!senderState.canSend) return false;
+    if (isAlternateMessagingSender(senderState, this.currentSource)) {
+      const threadTargetReady = !this.isThreadReference() || this.referenceThreadLoaded && !!this.currentThreadRootMessage &&
+        this.currentThreadCanReply && this.threadReply && this.threadReplyTo === this.currentThreadRootMessage;
+      return this.canWrite() && !!this.client?.connected && !!this.boundRepo && threadTargetReady &&
+        (!this.referenceMode || !this.replyTargetChanged) && this.currentIsGeneric;
+    }
+    return this.genericChannelReady();
+  }
   canReplyToMessage(message: InboxMessage): boolean {
-    return this.currentIsGeneric && this.canSendGeneric() && Wire.bool(message.data(), 'can_reply', true);
+    return this.genericChannelReady() && Wire.bool(message.data(), 'can_reply', true);
   }
   canReact(message: InboxMessage): boolean { return this.currentIsGeneric ? this.capability('reactions') && Wire.bool(message.data(), 'can_react', true) : this.isLark() && Wire.bool(message.data(), 'can_react', true); }
   mailRecipient(): string {
@@ -377,16 +1133,28 @@ export class InboxWorkspace {
     const replyTo = Wire.identifier(lark, 'reply_to');
     return replyTo ? destination + ' · ' + replyTo : destination;
   }
+  setPendingReplyChanges(changes: InboxDocChange[]): void {
+    this.pendingReplyChanges = changes.slice();
+  }
   replyConfirmationSnapshot(text: string): string {
     const client = this.client;
-    return JSON.stringify([client ? client.scope() : '', this.selected.manager, itemSource(this.selected, this.detail), this.replyAccountLabel(),
-      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text]);
+    const base: Object[] = [client ? client.scope() : '', this.selected.manager, itemSource(this.selected, this.detail), this.replyAccountLabel(),
+      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text];
+    const senderState = this.outboundSenderState();
+    if (senderState.hasOptions) {
+      base.push(senderState.effectiveKey);
+    }
+    if (this.pendingReplyChanges.length > 0) {
+      base.push(this.pendingReplyChanges.map((c: InboxDocChange) => [c.ref, c.field, c.value]));
+    }
+    return JSON.stringify(base);
   }
   replyTargetSnapshot(): string { return targetRevision(this.selected, this.detail); }
   canReplyToItem(): boolean {
     if (this.referenceMode) return false;
     const source = itemSource(this.selected, this.detail), connector = Wire.object(this.detail, 'connector');
     if (source === 'mail') {
+      if (!this.mailAllowed()) return false;
       const target = Wire.object(this.detail, 'reply_target');
       return !!this.selected.id && !done(this.selected) && Wire.number(target, 'uid') > 0 && !!Wire.text(target, 'version');
     }
@@ -412,9 +1180,13 @@ export class InboxWorkspace {
 
   async open(client: ClientModel, row?: ResourceRow): Promise<void> {
     this.revision++; this.active = true; this.client = client; this.boundRepo = undefined;
+    this.sendersCache.clear(); this.sendersCacheScope = ''; this.clearAllUncertainClientIds();
     this.pendingRow = row ? this.cloneRow(row) : undefined;
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
-    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.statusFilter = 'open'; this.search = '';
+    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
+    this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
+    this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
+    this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
     this.clearDetailState();
     try { this.boundRepo = client.repo(); } catch (_) { this.error = client.demo ? 'demo_unavailable' : 'offline'; return; }
     if (row) await this.openRow(row); else await this.refresh();
@@ -429,6 +1201,7 @@ export class InboxWorkspace {
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     this.client = undefined; this.boundRepo = undefined; this.pendingRow = undefined; this.selected = new ResourceRow(); this.selectedKey = '';
     this.detail = {}; this.feedMessages = []; this.mailMessages = []; this.attachment = undefined;
+    this.sendersCache.clear(); this.sendersCacheScope = ''; this.clearAllUncertainClientIds();
     this.clearDetailState();
   }
 
@@ -452,6 +1225,8 @@ export class InboxWorkspace {
   onDisconnected(): void {
     this.interruptWrite();
     this.revision++; this.boundRepo = undefined; this.error = 'offline'; this.loading = false; this.detailLoading = false; this.feedLoading = false; this.draftLoading = true; this.attachmentBusy = false; this.handoffBusy = false;
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
+    this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false; this.connectorThreadSending = false;
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
   }
@@ -468,6 +1243,8 @@ export class InboxWorkspace {
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     this.loading = false; this.detailLoading = false; this.feedLoading = false; this.attachmentBusy = false; this.handoffBusy = false;
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
+    this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false; this.connectorThreadSending = false;
     this.error = '';
     if (!this.selectedKey && this.pendingRow) {
       const next = this.pendingRow; this.pendingRow = undefined;
@@ -503,6 +1280,8 @@ export class InboxWorkspace {
       }
       if (!draftWasReady) await this.restoreDraft(owner, rowSnapshot);
       if (!this.owns(owner)) return;
+      await this.syncOutboundSenders();
+      if (!this.owns(owner)) return;
       const currentTarget = targetRevision(this.selected, this.detail);
       if (draftWasReady) this.replyDraft = draft;
       const expectedTarget = this.detailTargetRevision || previousDraftTarget || (draftWasReady ? previousTarget : '');
@@ -528,8 +1307,25 @@ export class InboxWorkspace {
     this.sourceStatus = {}; this.sourceMe = {}; this.quickReactions = []; this.mailTranslation = {}; this.translationError = '';
     this.translatedMailUid = 0; this.translationBusy = false; this.showOriginal = true; this.writeState = ''; this.writeOutbound = false; this.attachment = undefined; this.attachmentBusy = false;
     this.threadReplyTo = ''; this.threadReply = false; this.handoffDraft = ''; this.handoffBusy = false;
+    this.retryBusy = false; this.retryError = ''; this.retryNotice = '';
     this.referenceMode = false; this.referenceThreadId = ''; this.referenceThreadTitle = '';
     this.currentThreadRootMessage = ''; this.currentThreadCanReply = false; this.referenceThreadLoaded = false;
+    this.kbChat = {};
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
+    this.connectorThreadChat = undefined; this.connectorThreadMessages = []; this.connectorThreadBefore = '';
+    this.connectorThreadLoaded = false; this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false;
+    this.connectorThreadSending = false; this.connectorThreadError = ''; this.connectorThreadUnavailable = false;
+    this.itemTree = null; this.itemTreeLoading = false; this.itemTreeError = '';
+    this.draftReplyLoading = false; this.draftReplyError = ''; this.draftReplyAgent = {}; this.draftReplyChanges = [];
+    this.pendingReplyChanges = [];
+    this.sendersSeq++;
+    this.outboundSenders = EMPTY_SENDERS_SNAPSHOT; this.outboundSendersLoading = false;
+    this.outboundSendersFailed = false; this.outboundSendersResolved = false;
+    this.outboundSendersKey = ''; this.outboundSenderChoice = '';
+    this.replyMentions = [];
+    this.connectorThreadWriteState = '';
+    this.connectorThreadReplyTo = '';
+    this.connectorThreadOpen = false;
   }
 
   private capture(row: ResourceRow | undefined = this.selected): OwnerSnapshot {
@@ -546,6 +1342,11 @@ export class InboxWorkspace {
     if (!this.active || !client || client !== owner.client) return false;
     if (client.profile.id !== owner.groupId || client.connectionGeneration() !== owner.generation || client.scope() !== owner.scope) return false;
     try { return client.repo() === owner.repo && this.boundRepo === owner.repo; } catch (_) { return false; }
+  }
+
+  private ownsConnector(owner: OwnerSnapshot, expectedConnector: string, expectedThread: string): boolean {
+    return this.owns(owner) && owner.client.owns(owner.generation, owner.scope) &&
+      this.connectorSourceId() === expectedConnector && this.connectorThreadId() === expectedThread;
   }
 
   private owns(owner: OwnerSnapshot, rowRequired: boolean = true): boolean {
@@ -567,6 +1368,8 @@ export class InboxWorkspace {
     try {
       const result = await owner.repo.call('/api/v1/inbox' + managerQuery(owner.managerId, Wire.payload(['sources'], ['all'])));
       if (!current()) return;
+      this.listAsOf = Wire.text(result, 'as_of') || new Date().toISOString();
+      this.triageStatus = parseInboxTriageStatus(result);
       const rows = Wire.rows(result, 'items').map((item: Record<string, Object>) => {
         const row = ResourceRow.from(item, 'inbox');
         if (!row.manager) row.manager = owner.managerId;
@@ -574,6 +1377,13 @@ export class InboxWorkspace {
       });
       // List reads rebuild membership; detail acknowledgements patch their existing row.
       this.items = rows;
+      const recentIds=new Set<string>(rows.map((row:ResourceRow) => row.key()));
+      this.doneItems=this.doneItems.filter((row:ResourceRow) => !recentIds.has(row.key()));
+      if (!this.selectedKey) {
+        this.readDoneDays(owner,current); this.readWaitingAgents(owner,current);
+        this.readFilterAccounts(owner,current);
+        this.readFolders(owner,current);
+      }
       try {
         const sources = await owner.repo.call('/api/v1/messaging' + managerQuery(owner.managerId));
         if (!current()) return;
@@ -609,7 +1419,17 @@ export class InboxWorkspace {
     }
     await this.restoreDraft(owner, next);
     if (!this.owns(owner)) return;
-    if (!this.referenceMode) await this.loadDetail(owner, next);
+    if (this.referenceMode) {
+      await this.syncOutboundSenders();
+      if (!this.owns(owner)) return;
+    }
+    if (!this.referenceMode) {
+      await this.loadDetail(owner, next);
+      if (!this.owns(owner)) return;
+    }
+    if (this.hasUncertainGenericSend() || this.hasUncertainInboxReply()) {
+      this.writeState = 'unknown';
+    }
   }
 
   private draftStorageKey(owner: OwnerSnapshot, row: ResourceRow): string {
@@ -632,6 +1452,7 @@ export class InboxWorkspace {
       if (saved) {
         const record = Wire.parse(saved);
         this.replyDraft = Wire.text(record, 'text');
+        this.replyMentions = parseOutboundMentions(record['mentions']);
         this.detailTargetRevision = Wire.text(record, 'target_revision');
         this.replyTargetChanged = !!this.detailTargetRevision && this.detailTargetRevision !== targetRevision(this.selected, this.detail);
         const savedReplyTo = Wire.text(record, 'reply_to'), savedThread = Wire.bool(record, 'thread');
@@ -730,6 +1551,7 @@ export class InboxWorkspace {
         } else {
           await this.openThread(new InboxMessage(Wire.payload(['id'], [rootMessageId])));
         }
+        if (this.owns(owner)) await this.syncOutboundSenders();
         return;
       }
 
@@ -744,6 +1566,7 @@ export class InboxWorkspace {
       }
       if (this.currentIsGeneric) await this.loadGenericMessages(owner, conversationId, this.currentAccount, start, false);
       else await this.loadLegacyLarkMessages(owner, conversationId, this.currentAccount, start, false);
+      if (this.owns(owner)) await this.syncOutboundSenders();
     } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
     finally { if (this.owns(owner)) this.detailLoading = false; }
   }
@@ -775,9 +1598,12 @@ export class InboxWorkspace {
     try { owner = this.capture(); } catch (_) { return; }
     const text = value, target = targetRevision(this.selected, this.detail), replyTo = this.threadReplyTo, thread = this.threadReply;
     const threadRoot = this.referenceMode ? this.threadRoot : '', key = this.draftStorageKey(owner, this.selected);
+    const mentions = this.replyMentions.slice();
     this.draftWrite = this.draftWrite.catch(() => {}).then(async () => {
       if (!this.ownsScope(owner)) return;
-      await owner.client.saveView(key, JSON.stringify(Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, replyTo, thread, threadRoot])));
+      const payload = Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, replyTo, thread, threadRoot]);
+      if (mentions.length > 0) payload['mentions'] = wireMentionsPayload(mentions);
+      await owner.client.saveView(key, JSON.stringify(payload));
       if (this.owns(owner)) this.detailTargetRevision = target;
     }).catch(() => { if (this.owns(owner)) this.error = 'draft_save_failed'; });
   }
@@ -785,7 +1611,9 @@ export class InboxWorkspace {
   private async persistDraft(owner: OwnerSnapshot, row: ResourceRow, text: string): Promise<void> {
     if (!this.owns(owner)) return;
     const key = this.draftStorageKey(owner, row), target = targetRevision(row, this.detail), threadRoot = this.referenceMode ? this.threadRoot : '';
-    await owner.client.saveView(key, JSON.stringify(Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, this.threadReplyTo, this.threadReply, threadRoot])));
+    const payload = Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, this.threadReplyTo, this.threadReply, threadRoot]);
+    if (text && this.replyMentions.length > 0) payload['mentions'] = wireMentionsPayload(this.replyMentions);
+    await owner.client.saveView(key, JSON.stringify(payload));
     if (!this.owns(owner)) return;
     this.detailTargetRevision = target;
   }
@@ -799,14 +1627,25 @@ export class InboxWorkspace {
       const updated = this.detailRow(data, row);
       if (updated.id && updated.id !== row.id) { this.error = 'identity_changed'; return; }
       updated.id = row.id; this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
+      const topKbChat = Wire.object(result, 'kb_chat');
+      this.kbChat = Object.keys(topKbChat).length ? topKbChat : Wire.object(data, 'kb_chat');
       const nextTargetRevision = targetRevision(updated, data);
       if (this.detailTargetRevision) this.replyTargetChanged = this.detailTargetRevision !== nextTargetRevision;
       this.detailTargetRevision = nextTargetRevision;
       this.items = updateResourceList(this.items, updated);
+      this.draftReplyAgent = Wire.object(data, 'agent');
+      this.draftReplyChanges = parseAgentDocChanges(data);
       this.error = '';
+      if (!this.itemTree || this.itemTree.node.id !== row.id || this.itemTree.node.kind !== 'inbox') {
+        void this.loadTree('inbox', row.id);
+      }
       const source = itemSource(updated, data);
-      if (source === 'mail') await this.loadMail(owner, updated, data);
+      if (source === 'mail') {
+        if (this.mailAllowed(owner.client)) await this.loadMail(owner, updated, data);
+        else this.mailMessages = [];
+      }
       else if (Object.keys(genericConversation(data, updated)).length || Object.keys(Wire.object(data, 'lark')).length) await this.loadConversation(owner, updated, data);
+      if (this.owns(owner)) await this.syncOutboundSenders();
     } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
     finally { if (this.owns(owner)) this.detailLoading = false; }
   }
@@ -838,7 +1677,7 @@ export class InboxWorkspace {
   }
 
   async markMailVisible(uid: number): Promise<void> {
-    if (!this.isMail() || this.mailReadUids.includes(uid) || !Number.isSafeInteger(uid) || uid <= 0) return;
+    if (!this.isMail() || !this.mailAllowed() || this.mailReadUids.includes(uid) || !Number.isSafeInteger(uid) || uid <= 0) return;
     let owner: OwnerSnapshot;
     try { owner = this.capture(); } catch (_) { return; }
     const mail = Wire.object(this.detail, 'mail'), mailbox = Wire.text(mail, 'mailbox', 'INBOX'), account = Wire.text(mail, 'account_id');
@@ -1039,6 +1878,7 @@ export class InboxWorkspace {
       this.threadReply = !!this.threadReplyTo;
       this.feedHasOlder = Wire.bool(result, 'has_older'); this.feedBefore = Wire.text(result, 'older_cursor');
       if (this.isThreadReference()) this.referenceThreadLoaded = true;
+      await this.syncOutboundSenders();
     } catch (error) {
       if (this.owns(owner)) {
         this.error = this.errorCode(error as Error);
@@ -1056,6 +1896,7 @@ export class InboxWorkspace {
     if (this.currentIsGeneric) await this.loadGenericMessages(owner, conversation, account, start, false);
     else await this.loadLegacyLarkMessages(owner, conversation, account, start, false);
     if (!this.owns(owner)) return;
+    await this.syncOutboundSenders();
   }
 
   async markMessageVisible(message: InboxMessage): Promise<void> {
@@ -1141,36 +1982,91 @@ export class InboxWorkspace {
     }
     this.threadReplyTo = replyTo; this.threadReply = !!replyTo && thread;
     if (this.draftReady) this.setReplyDraft(this.replyDraft);
+    void this.syncOutboundSenders();
   }
 
-  async sendConversation(text: string, replyTo: string = this.threadReplyTo, thread: boolean = this.threadReply): Promise<boolean> {
+  async sendConversation(
+    text: string,
+    replyTo: string = this.threadReplyTo,
+    thread: boolean = this.threadReply,
+    mentionsOverride?: readonly RawMentionInput[]
+  ): Promise<boolean> {
     const value = text.trim();
-    if (this.isThreadReference() && (replyTo !== this.currentThreadRootMessage || !thread)) { this.error = 'write_unsupported'; return false; }
+    const cleanReplyTo = (replyTo || '').trim();
+    const effectiveThread = !!cleanReplyTo && thread;
+    if (this.hasUncertainGenericSend() || this.writeState === 'unknown') {
+      this.writeState = 'unknown';
+      this.error = 'result_unknown';
+      return false;
+    }
+    if (this.isThreadReference() && (cleanReplyTo !== this.currentThreadRootMessage || !effectiveThread)) { this.error = 'write_unsupported'; return false; }
+    const senderState = this.outboundSenderState();
+    if (senderState.loading || !senderState.canSend) {
+      this.error = senderState.loading ? 'outbound_sender_loading' : senderState.loadFailed ? 'outbound_sender_load_failed' : 'invalid_sender_selection';
+      return false;
+    }
     if (!value || !this.canSendGeneric() || !this.currentConversation) { this.error = 'write_unsupported'; return false; }
     const owner = this.capture(), source = this.currentSource, conversation = this.currentConversation, account = this.currentAccount;
-    const clientId = util.generateRandomUUID();
+    const opKey = JSON.stringify(['msg', owner.scope, owner.managerId, source, conversation, account]);
+    const clientId = this.uncertainClientIds.get(opKey) || util.generateRandomUUID();
+    const cleanMentions = mentionsOverride !== undefined ? sanitizeOutboundMentions(mentionsOverride) : this.replyMentions.slice();
+    const useOutbound = isAlternateMessagingSender(senderState, source);
+    const senderTarget = this.activeSenderTarget();
     this.writeOutbound = false; this.writeState = 'sending'; this.error = '';
-    let me: Record<string, Object>;
-    try { me = await this.readCurrentMe(owner); }
-    catch (error) { if (this.owns(owner)) { this.error = this.errorCode(error as Error); this.writeState = 'failed'; } return false; }
-    if (!this.owns(owner)) return false;
-    const body: Record<string, Object> = Wire.payload(['client_id', 'text', 'expect_user'], [clientId, value, Wire.text(me, 'user_id')]);
-    if (replyTo) body['reply_to'] = replyTo;
-    if (thread) body['thread'] = true;
-    const path = '/api/v1/messaging/' + segment(source) + '/conversations/' + segment(conversation) + '/messages' + managerQuery(owner.managerId, Wire.payload(['account'], [account]));
+    let path = '';
+    let body: Record<string, Object> = {};
+    if (useOutbound) {
+      path = buildMessagingOutboundPath(source, conversation, owner.managerId);
+      body = buildMessagingOutboundBody(clientId, value, senderState.effectiveKey, cleanReplyTo, effectiveThread, cleanMentions, account);
+    } else {
+      let me: Record<string, Object>;
+      try { me = await this.readCurrentMe(owner); }
+      catch (error) { if (this.owns(owner)) { this.error = this.errorCode(error as Error); this.writeState = 'failed'; } return false; }
+      if (!this.owns(owner)) return false;
+      body = Wire.payload(['client_id', 'text', 'expect_user'], [clientId, value, Wire.text(me, 'user_id')]);
+      if (cleanReplyTo) {
+        body['reply_to'] = cleanReplyTo;
+        if (effectiveThread) body['thread'] = true;
+      }
+      if (cleanMentions.length > 0) body['mentions'] = wireMentionsPayload(cleanMentions);
+      path = '/api/v1/messaging/' + segment(source) + '/conversations/' + segment(conversation) + '/messages' + managerQuery(owner.managerId, Wire.payload(['account'], [account]));
+    }
     this.writeState = 'sending'; this.error = '';
     let acknowledged = false;
     try {
       await owner.repo.call(path, 'POST', body, clientId, () => this.admitWrite(owner));
       if (!this.owns(owner)) return false;
       acknowledged = true;
-      this.replyDraft = ''; this.threadReplyTo = ''; this.threadReply = false; this.writeState = 'sent';
+      this.clearUncertainClientId(opKey);
+      this.replyDraft = ''; this.replyMentions = []; this.threadReplyTo = ''; this.threadReply = false; this.writeState = 'sent';
       if (this.draftReady) await this.persistDraft(owner, this.selected, '');
       if (!this.owns(owner)) return false;
-      await this.refreshConversation(); return this.owns(owner);
+      await this.refreshConversation();
+      if (this.owns(owner)) await this.syncOutboundSenders();
+      return this.owns(owner);
     } catch (error) {
       if (acknowledged) { if (this.owns(owner)) this.error = this.errorCode(error as Error); return this.owns(owner); }
-      if (this.owns(owner)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); }
+      if (this.owns(owner)) {
+        const failure = error as Error;
+        const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
+        const delivered = extractDeliveredState(rawBody);
+        const ambiguous = isDeliveredUnknown(rawBody, failure instanceof HttpFailure && failure.resultUnknown);
+        if (ambiguous) {
+          this.setUncertainClientId(opKey, clientId);
+          this.writeState = 'unknown';
+          this.error = 'result_unknown';
+        } else {
+          this.writeState = this.writeFailureState(failure);
+          this.error = this.errorCode(failure);
+          const status = failure instanceof HttpFailure ? failure.status : 0;
+          const code = failure instanceof HttpFailure ? failure.code : '';
+          if (senderTarget && shouldInvalidateMessagingSenders(code, delivered, status, !!senderState.effectiveKey)) {
+            this.sendersCache.invalidatePrefix(senderTarget.prefix);
+            this.outboundSendersResolved = false;
+            void this.syncOutboundSenders(true);
+          }
+        }
+      }
       return false;
     }
   }
@@ -1215,13 +2111,38 @@ export class InboxWorkspace {
     };
   }
 
-  async replyInbox(text: string, confirmation: string): Promise<boolean> {
+  async replyInbox(
+    text: string,
+    confirmation: string,
+    changesOverride?: InboxDocChange[],
+    mentionsOverride?: readonly RawMentionInput[]
+  ): Promise<boolean> {
+    if (this.hasUncertainInboxReply() || this.writeState === 'unknown') {
+      this.writeState = 'unknown';
+      this.error = 'result_unknown';
+      return false;
+    }
     if (!this.canWrite()) return false;
     if (this.referenceMode) return false;
-    const value = text.trim(); if (!value || !this.canReplyToItem()) { this.error = 'reply_unsupported'; return false; }
+    const senderState = this.outboundSenderState();
+    if (senderState.loading || !senderState.canSend) {
+      this.error = senderState.loading ? 'outbound_sender_loading' : senderState.loadFailed ? 'outbound_sender_load_failed' : 'invalid_sender_selection';
+      return false;
+    }
+    const value = text.trim();
+    const changesToSend = changesOverride !== undefined ? changesOverride : this.pendingReplyChanges;
+    const wireChanges = buildReplyDocChangesPayload(changesToSend);
+    const cleanMentions = mentionsOverride !== undefined ? sanitizeOutboundMentions(mentionsOverride) : this.replyMentions.slice();
+    if ((!value && !wireChanges.length) || !this.canReplyToItem()) { this.error = 'reply_unsupported'; return false; }
     if (!confirmation || confirmation !== this.replyConfirmationSnapshot(value)) { this.error = 'confirmation_required'; return false; }
-    const row = this.selected, detail = this.detail, owner = this.capture(row), clientId = util.generateRandomUUID();
+    const row = this.selected, detail = this.detail, owner = this.capture(row);
+    const opKey = JSON.stringify(['inbox', owner.scope, owner.managerId, row.id]);
+    const clientId = this.uncertainClientIds.get(opKey) || util.generateRandomUUID();
+    const senderTarget = this.activeSenderTarget();
     const body: Record<string, Object> = Wire.payload(['text', 'client_id'], [value, clientId]);
+    if (senderState.effectiveKey) body['selected_sender'] = senderState.effectiveKey;
+    if (wireChanges.length > 0) body['changes'] = wireChanges as Object;
+    if (cleanMentions.length > 0) body['mentions'] = wireMentionsPayload(cleanMentions);
     const source = itemSource(row, detail), target = Wire.object(detail, 'reply_target');
     if (source === 'mail') {
       const uid = Wire.number(target, 'uid'), version = Wire.text(target, 'version');
@@ -1235,18 +2156,37 @@ export class InboxWorkspace {
       const result = await owner.repo.call(path, 'POST', body, clientId, () => this.admitWrite(owner), false,
         this.acknowledgeEntry(row));
       if (!this.owns(owner)) return false;
+      this.clearUncertainClientId(opKey);
       const data = this.receiptEntry(result);
       const updated = this.detailRow(data, row); this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
       this.items = updateResourceList(this.items, updated);
-      this.replyDraft = ''; this.writeState = 'sent'; acknowledged = true;
+      this.replyDraft = ''; this.replyMentions = []; this.pendingReplyChanges = []; this.writeState = 'sent'; acknowledged = true;
       if (this.draftReady) await this.persistDraft(owner, row, '');
       if (!this.owns(owner)) return false;
-      return true;
+      await this.syncOutboundSenders();
+      return this.owns(owner);
     } catch (error) {
       if (acknowledged) { if (this.owns(owner)) this.error = this.errorCode(error as Error); return this.owns(owner); }
       if (!this.owns(owner)) return false;
-      this.writeState = this.writeFailureState(error as Error);
-      this.error = this.errorCode(error as Error);
+      const failure = error as Error;
+      const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
+      const delivered = extractDeliveredState(rawBody);
+      const ambiguous = isDeliveredUnknown(rawBody, failure instanceof HttpFailure && failure.resultUnknown);
+      if (ambiguous) {
+        this.setUncertainClientId(opKey, clientId);
+        this.writeState = 'unknown';
+        this.error = 'result_unknown';
+        return false;
+      }
+      this.writeState = this.writeFailureState(failure);
+      this.error = this.errorCode(failure);
+      const status = failure instanceof HttpFailure ? failure.status : 0;
+      const code = failure instanceof HttpFailure ? failure.code : '';
+      if (senderTarget && shouldInvalidateInboxSenders(code, delivered, status, !!senderState.effectiveKey)) {
+        this.sendersCache.invalidatePrefix(senderTarget.prefix);
+        this.outboundSendersResolved = false;
+        void this.syncOutboundSenders(true);
+      }
       if (error instanceof HttpFailure && error.code === 'mail_reply_target_changed') {
         // A stale target is reread, but the retained text never gets submitted again without a new confirmation.
         await this.refreshDetail();
@@ -1254,6 +2194,26 @@ export class InboxWorkspace {
       }
       return false;
     }
+  }
+
+  async processInboxRow(row: ResourceRow): Promise<boolean> {
+    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id || !this.client?.connected) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(row); }
+    catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return false; }
+    const nextDone = !done(row), path = this.targetActionPath(row, 'done');
+    this.writeOutbound = false; this.writeState = 'saving'; this.error = '';
+    try {
+      const result = await owner.repo.call(path, 'POST', Wire.payload(['done'], [nextDone]), '', () => this.owns(owner, false), false, this.acknowledgeEntry(row));
+      if (!this.owns(owner, false)) return false;
+      const data = this.receiptEntry(result), updated = this.detailRow(data, row);
+      if (this.selected.key() === row.key()) { this.selected = updated; this.selectedKey = updated.key(); this.detail = data; }
+      this.items = updateResourceList(this.items, updated);
+      this.doneItems = done(updated) ? updateResourceList(this.doneItems, updated) : this.doneItems.filter((item: ResourceRow) => item.key() !== updated.key());
+      this.writeState = '';
+      if (this.selected.key() === row.key()) await this.syncOutboundSenders();
+      return true;
+    } catch (error) { if (this.owns(owner, false)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return false; }
   }
 
   async processInbox(): Promise<boolean> {
@@ -1267,7 +2227,10 @@ export class InboxWorkspace {
       if (!this.owns(owner)) return false;
       const data = this.receiptEntry(result), updated = this.detailRow(data, row);
       this.selected = updated; this.selectedKey = updated.key(); this.detail = data; this.items = updateResourceList(this.items, updated);
-      this.writeState = ''; return true;
+      this.doneItems = done(updated) ? updateResourceList(this.doneItems,updated) : this.doneItems.filter((row:ResourceRow) => row.key() !== updated.key());
+      this.writeState = '';
+      await this.syncOutboundSenders();
+      return true;
     } catch (error) { if (this.owns(owner)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return false; }
   }
 
@@ -1317,7 +2280,72 @@ export class InboxWorkspace {
     finally { if (this.owns(owner)) this.handoffBusy = false; }
   }
 
+  async retryInboxItem(): Promise<boolean> {
+    if (!this.canRetryHandling() || !this.canWrite() || this.retryBusy) return false;
+    const row = this.selected;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(row); } catch (error) {
+      this.retryError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    const path = this.targetActionPath(row, 'retry');
+    this.retryBusy = true;
+    this.retryError = '';
+    this.retryNotice = '';
+    try {
+      const result = await owner.repo.call(path, 'POST', {}, '', () => this.owns(owner));
+      if (!this.owns(owner)) return false;
+      const data = this.receiptEntry(result);
+      const updated = this.detailRow(data, row);
+      this.selected = updated;
+      this.selectedKey = updated.key();
+      this.detail = data;
+      this.items = updateResourceList(this.items, updated);
+      return true;
+    } catch (error) {
+      if (!this.owns(owner)) return false;
+      if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
+        try {
+          const suggestPath = this.targetActionPath(row, 'suggestion');
+          const clientId = util.generateRandomUUID();
+          const fallback = await owner.repo.call(
+            suggestPath,
+            'POST',
+            Wire.payload(['action', 'text', 'client_id'], ['instruct', 'Please try again.', clientId]),
+            clientId,
+            () => this.owns(owner)
+          );
+          if (!this.owns(owner)) return false;
+          const data = this.receiptEntry(fallback);
+          const updated = this.detailRow(data, row);
+          this.selected = updated;
+          this.selectedKey = updated.key();
+          this.detail = data;
+          this.items = updateResourceList(this.items, updated);
+          return true;
+        } catch (fallbackError) {
+          if (this.owns(owner)) this.retryError = this.errorCode(fallbackError as Error);
+          return false;
+        }
+      }
+      if (error instanceof HttpFailure && error.status === 409) {
+        if (error.code === 'inbox_retry_stale' || !error.code || error.code === 'request_failed') {
+          this.retryNotice = error.userMessage || 'inbox_retry_stale';
+        } else {
+          this.retryError = error.userMessage || this.errorCode(error as Error);
+        }
+        this.refreshDetail().catch(() => {});
+        return false;
+      }
+      this.retryError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.owns(owner)) this.retryBusy = false;
+    }
+  }
+
   async openMailCompose(): Promise<void> {
+    if (!this.mailAllowed()) return;
     let owner: OwnerSnapshot; try { owner = this.capture(undefined); } catch (error) { this.error = this.errorCode(error as Error); return; }
     this.mailComposeError = ''; this.mailComposeOpen = true; this.mailComposeBusy = true; this.mailComposeReady = false;
     this.mailComposeBlocked = false; this.mailComposeState = 'draft'; this.mailComposeAccount = '';
@@ -1463,7 +2491,13 @@ export class InboxWorkspace {
     this.attachment = value; this.error = '';
   }
   removeAttachment(): void { if (this.canWrite()) this.attachment = undefined; }
-  canSendAttachment(): boolean { return !!this.attachment && this.canSendGeneric() && this.capability('attachments') && this.hasConversation(); }
+  canAttachInConversation(): boolean {
+    if (isAlternateMessagingSender(this.outboundSenderState(), this.currentSource)) return false;
+    return this.canSendGeneric() && this.capability('attachments') && this.hasConversation();
+  }
+  canSendAttachment(): boolean {
+    return !!this.attachment && this.canAttachInConversation();
+  }
 
   async sendAttachment(): Promise<boolean> {
     const attachment = this.attachment, row = this.selected;
@@ -1519,13 +2553,813 @@ export class InboxWorkspace {
   private errorCode(error: Error): string {
     if (error instanceof HttpFailure) {
       if (error.resultPending) return 'pending';
-      if (error.resultUnknown) return 'result_unknown';
+      if (error.resultUnknown || isDeliveredUnknown(error.rawBody, false)) return 'result_unknown';
+      const senderKey = outboundSenderErrorKey(error.status, error.code, error.rawBody, error.message);
+      if (senderKey) return senderKey;
       if (error.code === 'mail_reply_target_changed') return 'mail_reply_target_changed';
       if (error.code === 'account_changed') return 'account_changed';
       if (error.status === 404 || error.status === 405) return 'unsupported';
       if (error.status === 401 || error.status === 403) return 'permission_denied';
     }
     return error.message || 'failed';
+  }
+
+  connectorThreadId(): string {
+    const connector = Wire.object(this.detail, 'connector');
+    return Wire.text(connector, 'thread');
+  }
+
+  connectorSourceId(): string {
+    return Wire.text(this.detail, 'source', Wire.text(this.selected.data(), 'source'));
+  }
+
+  connectorAccountId(): string {
+    return this.currentAccount || Wire.text(this.detail, 'account', Wire.text(this.selected.data(), 'account'));
+  }
+
+  hasConnectorThread(): boolean {
+    return !!this.connectorThreadId() && !!this.connectorSourceId();
+  }
+
+  async loadConnectorThread(): Promise<void> {
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
+    if (!expectedConnector || !expectedThread) return;
+    this.connectorThreadOpen = true;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (error) {
+      this.connectorThreadError = error instanceof Error ? error.message : 'offline';
+      this.connectorThreadLoaded = true;
+      return;
+    }
+    const activeKey = `${owner.managerId}:${expectedConnector}:${expectedThread}`;
+    if (this.connectorThreadLoading && this.connectorThreadActiveKey === activeKey) return;
+    const seq = ++this.connectorThreadSeq;
+    this.connectorThreadActiveKey = activeKey;
+    this.connectorThreadLoading = true;
+    this.connectorThreadLoadingOlder = false;
+    this.connectorThreadError = '';
+    try {
+      const path = buildConnectorThreadPath(expectedConnector, expectedThread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const raw = await owner.repo.call(path);
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return;
+      const page = parseThreadPage(raw);
+      this.connectorThreadChat = page.chat;
+      this.connectorThreadMessages = page.messages;
+      this.connectorThreadBefore = page.before;
+      this.connectorThreadUnavailable = false;
+      if (this.hasUncertainConnectorReply()) {
+        this.connectorThreadWriteState = 'unknown';
+      }
+      if (isEligibleSenderSource(expectedConnector)) {
+        await this.syncOutboundSenders();
+      }
+    } catch (error) {
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return;
+      const httpError = error as HttpFailure;
+      const noConv = httpError instanceof HttpFailure && (httpError.status === 404 || (httpError.status === 409 && httpError.code !== 'unavailable'));
+      this.connectorThreadError = noConv ? '' : this.errorCode(error as Error);
+      this.connectorThreadUnavailable = this.connectorThreadMessages.length === 0;
+    } finally {
+      if (seq === this.connectorThreadSeq) {
+        this.connectorThreadLoading = false;
+        this.connectorThreadActiveKey = '';
+        if (this.ownsConnector(owner, expectedConnector, expectedThread)) {
+          this.connectorThreadLoaded = true;
+        }
+      }
+    }
+  }
+
+  async loadOlderConnectorThread(): Promise<boolean> {
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
+    const before = this.connectorThreadBefore;
+    if (!expectedConnector || !expectedThread || !before || this.connectorThreadLoading || this.connectorThreadLoadingOlder) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (_) { return false; }
+    const seq = this.connectorThreadSeq;
+    this.connectorThreadLoadingOlder = true;
+    try {
+      const path = buildConnectorThreadPath(expectedConnector, expectedThread, before, CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const raw = await owner.repo.call(path);
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
+      const page = parseThreadPage(raw);
+      this.connectorThreadMessages = mergeOlderThreadMessages(this.connectorThreadMessages, page.messages);
+      this.connectorThreadBefore = page.before;
+      this.connectorThreadError = '';
+      return true;
+    } catch (error) {
+      if (seq === this.connectorThreadSeq && this.ownsConnector(owner, expectedConnector, expectedThread)) {
+        this.connectorThreadError = this.errorCode(error as Error);
+      }
+      return false;
+    } finally {
+      if (seq === this.connectorThreadSeq) this.connectorThreadLoadingOlder = false;
+    }
+  }
+
+  async replyConnectorThread(text: string, quote?: ThreadMessage, mentionsOverride?: readonly RawMentionInput[]): Promise<boolean> {
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
+    const action = this.connectorThreadChat?.reply || '';
+    const trimmed = text.trim();
+    if (this.connectorThreadWriteState === 'unknown' || this.hasUncertainConnectorReply()) {
+      this.connectorThreadWriteState = 'unknown';
+      this.connectorThreadError = 'result_unknown';
+      return false;
+    }
+    if (!expectedConnector || !expectedThread || !action || !trimmed || this.connectorThreadSending) return false;
+    const eligibleSender = isEligibleSenderSource(expectedConnector);
+    const senderState = eligibleSender ? this.outboundSenderState() : resolveOutboundSenderState([], '', '', false, '', false);
+    if (eligibleSender && (senderState.loading || !senderState.canSend)) {
+      this.connectorThreadError = senderState.loading ? 'outbound_sender_loading' : senderState.loadFailed ? 'outbound_sender_load_failed' : 'invalid_sender_selection';
+      return false;
+    }
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (error) {
+      this.connectorThreadError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    const opKey = JSON.stringify(['connector', owner.scope, owner.managerId, expectedConnector, expectedThread]);
+    const clientId = this.uncertainClientIds.get(opKey) || util.generateRandomUUID();
+    const senderTarget = eligibleSender ? this.activeSenderTarget() : undefined;
+    const sendSeq = ++this.connectorThreadSendSeq;
+    const loadSeq = this.connectorThreadSeq;
+    const isGitHub = this.connectorThreadChat ? isGitHubThreadKind(this.connectorThreadChat.kind) : false;
+    const outboundText = isGitHub ? formatGitHubQuoteReply(quote, trimmed) : trimmed;
+    const replyToId = isGitHub ? '' : (quote?.id || '').trim();
+    const cleanMentions = mentionsOverride !== undefined ? sanitizeOutboundMentions(mentionsOverride) : this.replyMentions.slice();
+    const useOutbound = eligibleSender && senderState.hasOptions && !!senderState.effectiveKey;
+    this.connectorThreadSending = true;
+    this.connectorThreadError = '';
+    try {
+      if (useOutbound) {
+        const outboundPath = buildMessagingOutboundPath(expectedConnector, expectedThread, owner.managerId);
+        const body = buildMessagingOutboundBody(
+          clientId,
+          outboundText,
+          senderState.effectiveKey,
+          replyToId,
+          false,
+          cleanMentions,
+          this.connectorAccountId()
+        );
+        await owner.repo.call(outboundPath, 'POST', body, clientId);
+      } else {
+        const replyPath = buildConnectorThreadReplyPath(expectedConnector, owner.managerId);
+        const body = buildConnectorThreadReplyBody(expectedThread, action, outboundText, replyToId);
+        await owner.repo.call(replyPath, 'POST', body, clientId);
+      }
+      if (sendSeq !== this.connectorThreadSendSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
+      this.clearUncertainClientId(opKey);
+      this.connectorThreadWriteState = 'sent';
+      this.replyMentions = [];
+      this.connectorThreadReplyTo = '';
+    } catch (error) {
+      if (sendSeq === this.connectorThreadSendSeq && this.ownsConnector(owner, expectedConnector, expectedThread)) {
+        const failure = error as Error;
+        const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
+        const delivered = extractDeliveredState(rawBody);
+        const ambiguous = isDeliveredUnknown(rawBody, failure instanceof HttpFailure && failure.resultUnknown);
+        if (ambiguous) {
+          this.setUncertainClientId(opKey, clientId);
+          this.connectorThreadWriteState = 'unknown';
+          this.connectorThreadError = 'result_unknown';
+        } else {
+          this.connectorThreadError = this.errorCode(failure);
+          const status = failure instanceof HttpFailure ? failure.status : 0;
+          const code = failure instanceof HttpFailure ? failure.code : '';
+          const shouldInvalidate = senderTarget
+            ? (senderTarget.kind === 'inbox'
+              ? shouldInvalidateInboxSenders(code, delivered, status, !!senderState.effectiveKey)
+              : shouldInvalidateMessagingSenders(code, delivered, status, !!senderState.effectiveKey))
+            : false;
+          if (senderTarget && shouldInvalidate) {
+            this.sendersCache.invalidatePrefix(senderTarget.prefix);
+            this.outboundSendersResolved = false;
+            void this.syncOutboundSenders(true);
+          }
+        }
+      }
+      return false;
+    } finally {
+      if (sendSeq === this.connectorThreadSendSeq) this.connectorThreadSending = false;
+    }
+    try {
+      const refreshPath = buildConnectorThreadPath(expectedConnector, expectedThread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const refreshedRaw = await owner.repo.call(refreshPath);
+      if (sendSeq !== this.connectorThreadSendSeq || loadSeq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
+      const refreshed = parseThreadPage(refreshedRaw);
+      this.connectorThreadMessages = mergeRefreshedThreadMessages(this.connectorThreadMessages, refreshed.messages);
+      this.connectorThreadChat = refreshed.chat;
+      this.connectorThreadBefore = refreshed.before || this.connectorThreadBefore;
+    } catch (_) { /* Keep reply success even if follow-up refresh fails. */ }
+    if (this.ownsConnector(owner, expectedConnector, expectedThread)) {
+      await this.syncOutboundSenders();
+    }
+    return true;
+  }
+
+  toggleSelecting(): void {
+    this.selecting = !this.selecting;
+    if (!this.selecting) this.selectedIds = [];
+  }
+
+  exitSelecting(): void {
+    this.selecting = false;
+    this.selectedIds = [];
+  }
+
+  toggleSelectedId(id: string): void {
+    if (!id) return;
+    if (this.selectedIds.includes(id)) {
+      this.selectedIds = this.selectedIds.filter((item: string) => item !== id);
+    } else {
+      this.selectedIds = this.selectedIds.concat([id]);
+    }
+  }
+
+  selectAllIds(ids: string[]): void {
+    const clean = ids.filter((id: string) => !!id);
+    this.selectedIds = Array.from(new Set<string>(clean));
+  }
+
+  itemTargetFor(row: ResourceRow): InboxItemTarget {
+    const data = row.data();
+    return {
+      id: row.id,
+      version: Wire.text(data, 'version') || undefined,
+      title: row.title || Wire.text(data, 'title') || undefined
+    };
+  }
+
+  selectedItemTargets(): InboxItemTarget[] {
+    const selected = new Set<string>(this.selectedIds);
+    const out: InboxItemTarget[] = [];
+    for (const row of this.items) {
+      if (row.kind === 'inbox' && selected.has(row.id)) out.push(this.itemTargetFor(row));
+    }
+    return out;
+  }
+
+  private applyUpdatedInboxRecords(changed: Record<string, Object>[]): void {
+    let nextItems = this.items.slice();
+    let nextDone = this.doneItems.slice();
+    let doneChanged = false;
+    for (const raw of changed) {
+      const id = Wire.text(raw, 'id');
+      if (!id) continue;
+      const row = ResourceRow.from(raw, 'inbox');
+      row.id = id;
+      if (!row.manager && this.client) row.manager = this.client.profile.manager;
+      nextItems = updateResourceList(nextItems, row);
+      if (nextDone.some((item: ResourceRow) => item.key() === row.key())) {
+        nextDone = updateResourceList(nextDone, row);
+        doneChanged = true;
+      }
+      if (this.selected.kind === 'inbox' && this.selected.id === id) {
+        const detail = this.detailRow(raw, this.selected);
+        this.selected = detail;
+        this.selectedKey = detail.key();
+        this.detail = raw;
+      }
+    }
+    this.items = nextItems;
+    if (doneChanged) this.doneItems = nextDone;
+  }
+
+  async mergeItems(targets: InboxItemTarget[]): Promise<InboxMergeReply | null> {
+    if (!canMergeCount(targets.length) || this.actionBusy) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const path = inboxMergePath(owner.managerId);
+      const raw = await owner.repo.call(path, 'POST', buildInboxMergeBody(targets), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const reply = parseInboxMergeReply(raw);
+      this.lastMergeUndoId = reply.undoId;
+      await this.refresh();
+      return reply;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async undoMerge(undoId: string = this.lastMergeUndoId): Promise<boolean> {
+    if (!undoId.trim() || this.actionBusy) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const raw = await owner.repo.call(inboxMergeUndoPath(owner.managerId), 'POST', buildInboxMergeUndoBody(undoId), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return false;
+      this.applyUpdatedInboxRecords(Wire.rows(raw, 'changed'));
+      this.lastMergeUndoId = '';
+      await this.refresh();
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async addTodos(targets: InboxItemTarget[], dueKind: InboxDueKind, pickedAt?: Date): Promise<InboxTodoReply | null> {
+    if (!targets.length || this.actionBusy) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const body = buildInboxTodoBody(targets, dueKind, pickedAt);
+      const raw = await owner.repo.call(inboxTodoPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const reply = parseInboxTodoReply(raw);
+      this.applyUpdatedInboxRecords(reply.changed);
+      this.lastTodoUndoItems = reply.undoItems;
+      return reply;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async undoTodos(items: InboxTodoMadeRef[] = this.lastTodoUndoItems): Promise<boolean> {
+    if (!items.length || this.actionBusy) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const raw = await owner.repo.call(inboxTodoUndoPath(owner.managerId), 'POST', buildInboxTodoUndoBody(items), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return false;
+      this.applyUpdatedInboxRecords(Wire.rows(raw, 'changed'));
+      this.lastTodoUndoItems = [];
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async bulkAction(
+    action: InboxBulkActionKind,
+    targets?: InboxItemTarget[],
+    ids?: string[],
+    filter?: InboxBulkFilter,
+    asOf?: string
+  ): Promise<InboxBulkReply | null> {
+    if (this.actionBusy) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const effectiveAsOf = asOf || (filter ? (this.listAsOf || new Date().toISOString()) : undefined);
+      const body = buildInboxBulkBody(action, targets, ids, filter, effectiveAsOf);
+      const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const reply = parseInboxBulkReply(raw);
+      this.applyUpdatedInboxRecords(reply.changed);
+      this.lastBulkUndoIds = reply.undoIds.length ? reply.undoIds : reply.ids;
+      if (reply.ids.length || reply.changed.length) void this.refresh();
+      return reply;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async doneBatch(doneFlag: boolean, targets: InboxItemTarget[]): Promise<InboxBulkReply | null> {
+    if (!targets.length || this.actionBusy) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const raw = await owner.repo.call(inboxDoneBatchPath(owner.managerId), 'POST', buildInboxDoneBatchBody(doneFlag, targets), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const reply = parseInboxBulkReply(raw);
+      this.applyUpdatedInboxRecords(reply.changed);
+      void this.refresh();
+      return reply;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async loadTree(kind: string, id: string): Promise<InboxTreeData | null> {
+    if (!kind || !id) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (_) { return null; }
+    this.itemTreeLoading = true; this.itemTreeError = '';
+    try {
+      const raw = await owner.repo.call(inboxTreePath(kind, id, owner.managerId));
+      if (!this.ownsScope(owner)) return null;
+      const tree = parseInboxTreeData(raw);
+      this.itemTree = tree;
+      return tree;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.itemTreeError = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.itemTreeLoading = false;
+    }
+  }
+
+  async setParent(itemId: string, parent: InboxParentRef | null): Promise<InboxParentUpdateResult> {
+    if (!itemId) return { ok: false, conflict: false, error: 'invalid_item' };
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      const msg = error instanceof Error ? error.message : 'offline';
+      return { ok: false, conflict: false, error: msg };
+    }
+    this.actionBusy = true; this.error = '';
+    try {
+      const raw = await owner.repo.call(inboxParentPath(itemId, owner.managerId), 'PUT', buildInboxParentBody(parent), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return { ok: false, conflict: false, error: 'request_updated' };
+      const itemObj = Object.keys(Wire.object(raw, 'item')).length ? Wire.object(raw, 'item') : raw;
+      if (Wire.text(itemObj, 'id')) this.applyUpdatedInboxRecords([itemObj]);
+      await this.loadTree('inbox', this.selected.id || itemId);
+      return { ok: true, conflict: false, error: '' };
+    } catch (error) {
+      const status = error instanceof HttpFailure ? error.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+      const code = error instanceof HttpFailure ? error.code : this.errorCode(error as Error);
+      const conflict = isParentCycleError(status, code);
+      const message = conflict ? 'inbox_parent_cycle' : this.errorCode(error as Error);
+      if (this.ownsScope(owner)) this.error = message;
+      return { ok: false, conflict, error: message };
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async loadPolicies(): Promise<InboxPolicy[]> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.policiesError = error instanceof Error ? error.message : 'offline';
+      return [];
+    }
+    this.policiesLoading = true; this.policiesError = '';
+    try {
+      const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId));
+      if (!this.ownsScope(owner)) return [];
+      const list = parseInboxPoliciesList(raw);
+      this.policies = list;
+      return list;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
+      return [];
+    } finally {
+      if (this.ownsScope(owner)) this.policiesLoading = false;
+    }
+  }
+
+  async createPolicy(itemId: string, tag: string, tier: InboxPolicyTier, twin: InboxPolicyTwin): Promise<InboxPolicy | null> {
+    if (!itemId || !tag) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.policiesError = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.policiesError = '';
+    try {
+      const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId), 'POST', buildCreateInboxPolicyBody(itemId, tag, tier, twin), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const created = parseInboxPolicy(Wire.object(raw, 'policy'));
+      await this.loadPolicies();
+      await this.refresh();
+      return created;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async patchPolicy(policyId: string, tier: InboxPolicyTier, twin: InboxPolicyTwin): Promise<boolean> {
+    if (!policyId) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.policiesError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    this.actionBusy = true; this.policiesError = '';
+    try {
+      await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'PATCH', buildUpdateInboxPolicyBody(tier, twin), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return false;
+      await this.loadPolicies();
+      await this.refresh();
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async deletePolicy(policyId: string): Promise<boolean> {
+    if (!policyId) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.policiesError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    this.actionBusy = true; this.policiesError = '';
+    try {
+      await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return false;
+      this.policies = this.policies.filter((p: InboxPolicy) => p.id !== policyId);
+      await this.refresh();
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async loadMutes(): Promise<InboxMute[]> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.mutesError = error instanceof Error ? error.message : 'offline';
+      return [];
+    }
+    this.mutesLoading = true; this.mutesError = '';
+    try {
+      const raw = await owner.repo.call(inboxMutesPath(owner.managerId));
+      if (!this.ownsScope(owner)) return [];
+      const list = parseInboxMutesList(raw);
+      this.mutes = list;
+      return list;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
+      return [];
+    } finally {
+      if (this.ownsScope(owner)) this.mutesLoading = false;
+    }
+  }
+
+  async muteItem(itemId: string, tag: string): Promise<InboxMute | null> {
+    if (!itemId || !tag) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.mutesError = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.actionBusy = true; this.mutesError = '';
+    try {
+      const raw = await owner.repo.call(inboxMutesPath(owner.managerId), 'POST', buildCreateInboxMuteBody(itemId, tag), util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const mute = parseInboxMute(Wire.object(raw, 'mute'));
+      await this.loadMutes();
+      await this.refresh();
+      return mute;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async deleteMute(muteId: string): Promise<boolean> {
+    if (!muteId) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.mutesError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    this.actionBusy = true; this.mutesError = '';
+    try {
+      await owner.repo.call(inboxMutePath(muteId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return false;
+      this.mutes = this.mutes.filter((m: InboxMute) => m.id !== muteId);
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.actionBusy = false;
+    }
+  }
+
+  async fetchDraftReply(itemId: string, instruction: string = ''): Promise<InboxDraftResult | null> {
+    if (!itemId) return null;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.draftReplyError = error instanceof Error ? error.message : 'offline';
+      return null;
+    }
+    this.draftReplyLoading = true; this.draftReplyError = '';
+    try {
+      const body: Record<string, Object> = instruction.trim() ? Wire.payload(['instruction'], [instruction.trim()]) : {};
+      const raw = await owner.repo.call(inboxDraftPath(itemId, owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
+      if (!this.ownsScope(owner)) return null;
+      const itemObj = Wire.object(raw, 'item');
+      const data = Object.keys(itemObj).length ? itemObj : raw;
+      const rawAgent = Wire.object(data, 'agent');
+      const existingAgent = Wire.object(this.detail, 'agent');
+      const agent = Object.keys(rawAgent).length ? rawAgent : existingAgent;
+      const draft = Wire.text(raw, 'text', Wire.text(raw, 'draft', Wire.text(agent, 'draft')));
+      if (Wire.text(data, 'id')) {
+        this.applyUpdatedInboxRecords([data]);
+      } else {
+        this.draftReplyAgent = agent;
+      }
+      const nextDetail = Wire.parse(JSON.stringify(this.detail));
+      if (Object.keys(agent).length) nextDetail['agent'] = agent;
+      const changes = parseAgentDocChanges(nextDetail);
+      this.draftReplyChanges = changes;
+      this.draftReplyAgent = agent;
+      const draftMentions = parseOutboundMentions(raw['mentions'] || agent['mentions'] || data['mentions']);
+      if (draftMentions.length > 0) this.replyMentions = draftMentions;
+      if (draft && !this.replyDraft.trim()) this.setReplyDraft(draft);
+      return {
+        draft,
+        rawAgent: agent,
+        changes,
+        sessionKey: isAgentSessionKeyAvailable(nextDetail)
+      };
+    } catch (error) {
+      if (this.ownsScope(owner)) this.draftReplyError = this.errorCode(error as Error);
+      return null;
+    } finally {
+      if (this.ownsScope(owner)) this.draftReplyLoading = false;
+    }
+  }
+
+  private async readFolders(owner: OwnerSnapshot, current: () => boolean): Promise<void> {
+    try {
+      const raw = await owner.repo.call(inboxFoldersPath(true, owner.managerId));
+      if (!current()) return;
+      const state = parseInboxFoldersState(raw);
+      this.foldersSupported = true;
+      this.foldersEnabled = state.enabled;
+      this.folderRules = state.rules;
+      this.folders = state.folders;
+      this.foldersError = '';
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof HttpFailure && [404, 405, 501].includes(error.status)) {
+        this.foldersSupported = false;
+        this.foldersEnabled = false;
+        this.folders = [];
+      }
+    }
+  }
+
+  async loadFolders(): Promise<void> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (_) { return; }
+    const current = (): boolean => this.ownsScope(owner);
+    await this.readFolders(owner, current);
+  }
+
+  setFolderFilter(folderPath: string): void {
+    this.folderFilter = folderPath;
+  }
+
+  private itemFolderPaths(): string[] {
+    const out: string[] = [];
+    for (const row of this.items.concat(this.doneItems)) {
+      const p = itemFolderPath(row.data());
+      if (p) out.push(p);
+    }
+    return out;
+  }
+
+  folderTreeNodes(): InboxFolderTreeNode[] {
+    return flattenInboxFolderTree(buildInboxFolderTree(this.folders, this.itemFolderPaths()));
+  }
+
+  knownFolderPaths(): string[] {
+    return knownInboxFolderPaths(this.folders, this.itemFolderPaths());
+  }
+
+  unfiledCounts(): InboxFolderCountSummary {
+    const list: InboxFiledItemLike[] = [];
+    const seen = new Set<string>();
+    for (const row of this.items.concat(this.doneItems)) {
+      const key = row.key();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const data = row.data();
+      list.push({ folder: itemFolderPath(data), done: !!Wire.text(data, 'done_at') || row.isDone() });
+    }
+    return countUnfiledInboxItems(list);
+  }
+
+  async saveFolderSettings(enabled?: boolean, rules?: string): Promise<boolean> {
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.foldersError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    if (this.foldersBusy) return false;
+    this.foldersBusy = true;
+    this.foldersError = '';
+    try {
+      const body = buildInboxFoldersConfigPayload(enabled, rules);
+      const raw = await owner.repo.call(
+        inboxFoldersPath(true, owner.managerId),
+        'PUT',
+        body,
+        util.generateRandomUUID(),
+        () => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      const state = parseInboxFoldersState(raw);
+      this.foldersSupported = true;
+      this.foldersEnabled = state.enabled;
+      this.folderRules = state.rules;
+      this.folders = state.folders;
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.foldersError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.foldersBusy = false;
+    }
+  }
+
+  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = ''): Promise<boolean> {
+    if (!itemId) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(undefined); } catch (error) {
+      this.foldersError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    if (this.foldersBusy) return false;
+    const body: Record<string, Object> = {};
+    if (mode === 'auto') {
+      body['folder'] = inboxJsonNull();
+    } else if (mode === 'unfile') {
+      body['folder'] = '';
+    } else {
+      const clean = normalizeInboxFolderPath(folderPath);
+      if (!clean) {
+        this.foldersError = 'inbox_folder_invalid_empty';
+        return false;
+      }
+      body['folder'] = clean;
+    }
+    this.foldersBusy = true;
+    this.foldersError = '';
+    try {
+      const raw = await owner.repo.call(
+        inboxItemFolderPath(itemId, owner.managerId),
+        'PUT',
+        body,
+        util.generateRandomUUID(),
+        () => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      const itemObj = Wire.object(raw, 'item');
+      const updated = Object.keys(itemObj).length ? itemObj : raw;
+      if (Wire.text(updated, 'id')) {
+        this.applyUpdatedInboxRecords([updated]);
+      }
+      await this.readFolders(owner, () => this.ownsScope(owner));
+      return true;
+    } catch (error) {
+      if (this.ownsScope(owner)) this.foldersError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.ownsScope(owner)) this.foldersBusy = false;
+    }
   }
 }
 

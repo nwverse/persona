@@ -8,7 +8,7 @@ import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { changeId, LineCache } from "../../lib/code-review";
 import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { addQuote, sendDraft } from "../../lib/drafts";
-import type { UIAction, UIActionResult, UIView } from "../../lib/extension-ui";
+import type { UIAction, UIActionResult, UIItem, UIView } from "../../lib/extension-ui";
 import type { FileContent, GitCommit } from "../../lib/files";
 import { splitLines } from "../../lib/files";
 import { shortPath } from "../../lib/format";
@@ -20,25 +20,58 @@ import {
   type GitReview, type GitReviewFile, type ReviewScope, type ReviewTarget,
 } from "../../lib/session-review";
 import { useFsLive } from "../../lib/use-fs-live";
+import { useStore } from "../../lib/store";
 import { Button, cx, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
+import { askConfirm } from "../../ui/confirm";
 import { Icon } from "../../ui/icons";
 import type { MenuItem } from "../../ui/menu-model";
 import { t } from "../../i18n";
-import { DiffView, KeysHelp, ReviewBar, ReviewKeys, ReviewProvider, ReviewToolbar } from "../extensions/DiffReview";
+import { DiffView, KeysHelp, ReviewBar, ReviewKeys, ReviewProvider, ReviewToolbar, currentDiff } from "../extensions/DiffReview";
+import { useReview } from "../extensions/review-context";
+import type { NativeLocal } from "../extensions/native-state";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { Empty, Segmented } from "./files/parts";
 import { fileURL } from "./files/FileView";
+import { ReviewFileTree } from "./ReviewFileTree";
+import {
+  filterReviewFiles,
+  REVIEW_SINGLE_FILE_KEY,
+  REVIEW_TREE_OPEN_KEY,
+  REVIEW_TREE_WIDTH_KEY,
+  reviewFileKeyStep,
+} from "./review-file-tree";
+import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
+import { useMedia } from "../../ui/media-query";
 
 /** The panel sits beside the chat (it covers it below this width). */
 const besideChat = () => typeof matchMedia === "undefined" || matchMedia("(min-width: 1024px)").matches;
 
 const targetKey = (session: string) => `persona.review.target:${session}`;
 
-function storedTarget(session: string, scope?: ReviewScope): ReviewTarget {
-  if (scope) return { scope };
+function storedFlag(key: string, fallback: boolean): boolean {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+function storeFlag(key: string, value: boolean) {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // private mode: keep the choice for this page only
+  }
+}
+
+function storedTarget(session: string, scope?: ReviewScope, base?: string, target?: string, live?: boolean): ReviewTarget {
+  if (scope) return { scope, ...(base ? { base } : {}), ...(target ? { target } : {}), ...(live ? { live } : {}) };
   try {
     const v = JSON.parse(localStorage.getItem(targetKey(session)) ?? "null") as ReviewTarget | null;
-    if (v && (v.scope === "uncommitted" || v.scope === "branch" || (v.scope === "commit" && v.base))) return v;
+    if (v && (v.scope === "uncommitted" || v.scope === "branch" || v.scope === "turn" || v.scope === "session" || (v.scope === "commit" && v.base))) {
+      return v.scope === "turn" || v.scope === "session" ? { scope: v.scope } : v;
+    }
   } catch {
     // another build's value
   }
@@ -50,15 +83,18 @@ type LoadRequest = { owner: GitReview; generation: number };
 
 /** `opened`: the panel as last opened (lib/panel.ts): an opening while the panel is already up (a changed-files card's
  *  Review or file) brings its `scope` and `at` with it. */
-export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid: string; sid: string; cwd: string; scope?: ReviewScope; at?: ReviewSpot; opened?: object; onClose: () => void }) {
+export function ReviewPanel({ mid, sid, cwd, scope, base, target: targetHash, live, at, opened, onClose }: { mid: string; sid: string; cwd: string; scope?: ReviewScope; base?: string; target?: string; live?: boolean; at?: ReviewSpot; opened?: object; onClose: () => void }) {
   const session = `${mid}/${sid}`;
-  const [target, setTargetState] = useState<ReviewTarget>(() => storedTarget(session, scope));
+  const [target, setTargetState] = useState<ReviewTarget>(() => storedTarget(session, scope, base, targetHash, live));
   const lastOpened = useRef(opened);
   useEffect(() => {
     if (opened === lastOpened.current) return;
     lastOpened.current = opened;
-    if (scope && scope !== "commit") setTargetState((t) => (t.scope === scope ? t : { scope }));
-  }, [opened, scope]);
+    if (scope) {
+      const next: ReviewTarget = { scope, ...(base ? { base } : {}), ...(targetHash ? { target: targetHash } : {}), ...(live ? { live } : {}) };
+      setTargetState((t) => (t.scope === next.scope && t.base === next.base && t.target === next.target && t.live === next.live ? t : next));
+    }
+  }, [opened, scope, base, targetHash, live]);
   const setTarget = (t: ReviewTarget) => {
     setTargetState(t);
     try {
@@ -79,6 +115,18 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
   const [busy, setBusy] = useState("");
   const [help, setHelp] = useState(false);
   const [inside, setInside] = useState(false);
+  const wide = useMedia("(min-width: 1024px)");
+  const [treeOpen, setTreeOpen] = useState(() => storedFlag(REVIEW_TREE_OPEN_KEY, true));
+  const [singleFile, setSingleFile] = useState(() => storedFlag(REVIEW_SINGLE_FILE_KEY, false));
+  const [fileQuery, setFileQuery] = useState("");
+  const [activePath, setActivePath] = useState<string | undefined>();
+  const columnsRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const treePane = useResizableTreeWidth({ storageKey: REVIEW_TREE_WIDTH_KEY, containerRef: columnsRef, observeKey: treeOpen });
+  const liveTurn = useStore((state) => {
+    const status = (state.sessions[mid] ?? []).find((row) => row.session_id === sid)?.status;
+    return status === "working" || status === "blocked";
+  });
   const caches = useRef(new Map<string, LineCache>());
   const files = useRef(new Map<string, string[] | null>());
   const fileReads = useRef(new Map<string, Promise<string[] | null>>());
@@ -100,7 +148,11 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
     if (target.scope === "commit" && !target.base) return;
     const ac = new AbortController();
     setLoading(true);
-    loadReview(mid, cwd, target, ac.signal)
+    const request =
+      target.scope === "turn" || target.scope === "session"
+        ? { ...target, session: sid, ...((target.live || liveTurn) && !target.target ? { live: true } : {}) }
+        : target;
+    loadReview(mid, cwd, request, ac.signal)
       .then((r) => {
         if (ac.signal.aborted || generation !== reviewGeneration.current) return;
         currentReview.current = r;
@@ -133,14 +185,48 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
     };
     // `res` is the temporary owner still displayed during this transition, not a reason to start another summary.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mid, cwd, target.scope, target.base, reloads]);
+  }, [mid, sid, cwd, target.scope, target.base, target.target, target.session, target.live, liveTurn, reloads]);
 
   // the agent goes on working: say the files moved, read them again when asked (not under the reader's eyes)
   useFsLive(mid, cwd, [], true, (c) => c.git && setStale(true));
 
   const reload = () => setReloads((n) => n + 1);
+  const toggleTree = () => setTreeOpen((open) => {
+    const next = !open;
+    storeFlag(REVIEW_TREE_OPEN_KEY, next);
+    return next;
+  });
+  const toggleSingleFile = () => setSingleFile((on) => {
+    const next = !on;
+    storeFlag(REVIEW_SINGLE_FILE_KEY, next);
+    return next;
+  });
   const items = useMemo(() => (res ? reviewItems(res, loaded, key ? pending.comments : [], you) : []), [res, loaded, pending.comments, key, you]);
   const itemByPath = useMemo(() => new Map(items.map((it) => [it.path ?? "", it])), [items]);
+  const effectiveQuery = wide ? fileQuery : "";
+  const visibleFiles = useMemo(() => filterReviewFiles(res?.files ?? [], effectiveQuery), [res?.files, effectiveQuery]);
+  const visiblePaths = useMemo(() => visibleFiles.map((file) => file.path), [visibleFiles]);
+  useEffect(() => {
+    setActivePath((current) => (current && res?.files.some((file) => file.path === current) ? current : res?.files[0]?.path));
+  }, [res]);
+  useEffect(() => {
+    if (!visiblePaths.length) return;
+    setActivePath((current) => (current && visiblePaths.includes(current) ? current : visiblePaths[0]));
+  }, [visiblePaths]);
+  const visiblePathKey = visiblePaths.join("\n");
+  useEffect(() => {
+    if (singleFile || !res?.files.length) return;
+    const onScroll = () => requestAnimationFrame(() => {
+      const current = currentDiff()?.dataset.diffPath;
+      if (current) setActivePath(current);
+    });
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => document.removeEventListener("scroll", onScroll, { capture: true });
+  }, [singleFile, res?.files.length, visiblePathKey]);
+  useEffect(() => {
+    if (!singleFile) return;
+    contentRef.current?.scrollTo?.({ top: 0 });
+  }, [singleFile, activePath]);
   const fileOf = useCallback((path: string) => (res ? (loaded.get(path) ?? res.files.find((f) => f.path === path)) : undefined), [res, loaded]);
   const count = key ? pending.comments.length : 0;
   const view = useMemo<UIView>(
@@ -171,7 +257,7 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
   const went = useRef<ReviewSpot | undefined>(undefined);
   useEffect(() => {
     if (!at || went.current === at || loading) return;
-    const showFile = () => openPanel({ kind: "file", mid, path: at.path, cwd, sid });
+    const showFile = () => openPanel({ kind: "file", mid, path: at.path, cwd, sid }, { replace: true });
     if (failure) {
       went.current = at;
       if (at.file) showFile();
@@ -180,15 +266,28 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
     // the scope this opening asked for, once the panel has taken it and its review is in
     const wanted = scope && scope !== "commit" ? scope : target.scope;
     if (!res || target.scope !== wanted || res.scope !== wanted) return;
-    went.current = at;
     const path = relativeTo(res.root, at.path);
-    if (at.file && !res.files.some((f) => f.path === path)) return showFile();
+    const hasFile = items.some((it) => it.path === path);
+    if (!hasFile) {
+      went.current = at;
+      if (at.file) showFile();
+      return;
+    }
+    if (fileQuery && !visiblePaths.includes(path)) setFileQuery("");
+    if (singleFile && activePath !== path) {
+      setActivePath(path);
+      return;
+    }
+    if (!singleFile && activePath !== path) setActivePath(path);
+    const selector = `[data-diff-path="${CSS.escape(path)}"]`;
+    if (singleFile && !(contentRef.current ?? document).querySelector(selector)) return;
+    went.current = at;
     requestAnimationFrame(() => {
-      const d = document.querySelector(`[data-diff-path="${CSS.escape(path)}"]`);
+      const d = (contentRef.current ?? document).querySelector(selector);
       const line = at.line === undefined ? null : d?.querySelector(`[data-ln="${at.old ? "old" : "new"}"][data-n="${at.line}"]`);
       (line ?? d)?.scrollIntoView({ block: line ? "center" : "start" });
     });
-  }, [at, scope, res, loading, failure, target.scope, mid, sid, cwd]);
+  }, [at, scope, res, items, loading, failure, target.scope, mid, sid, cwd, singleFile, activePath, fileQuery, visiblePaths]);
 
   /** The lines of a file on disk (the new side), read once per review. */
   const fileLines = (path: string): Promise<string[] | null> => {
@@ -338,11 +437,23 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
         compose(v.body ?? "");
         return;
       case "discard":
-        if (confirm(t("review.discard_confirm", { count }))) setPendingReview(session, { comments: [] });
+        void askConfirm({ title: t("review.discard_title"), message: t("review.discard_confirm", { count }), confirmLabel: t("review.discard_action"), destructive: true }).then((ok) => ok && setPendingReview(session, { comments: [] }));
     }
   };
 
   const totals = res ? reviewTotals(res.files) : null;
+  const activeIndex = activePath ? visiblePaths.indexOf(activePath) : -1;
+  const stepFile = (direction: -1 | 1) => {
+    if (!visiblePaths.length) return;
+    const current = activeIndex >= 0 ? activeIndex : direction < 0 ? 0 : -1;
+    const next = Math.min(visiblePaths.length - 1, Math.max(0, current + direction));
+    setActivePath(visiblePaths[next]);
+  };
+  const selectFile = (path: string) => {
+    if (effectiveQuery && !visiblePaths.includes(path)) setFileQuery("");
+    setActivePath(path);
+    if (!singleFile) document.querySelector(`[data-diff-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: "start" });
+  };
   const subtitle = res
     ? [res.head?.branch || (res.head ? t("review.detached") : ""), t("review.files", { count: res.files.length }), totals && res.files.length ? `+${totals.added} −${totals.deleted}` : ""].filter(Boolean).join(" · ")
     : shortPath(cwd);
@@ -351,7 +462,7 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
     key: f.path,
     label: f.path,
     hint: f.binary ? t("review.binary") : `+${f.added} −${f.deleted}`,
-    onSelect: () => document.querySelector(`[data-diff-path="${CSS.escape(f.path)}"]`)?.scrollIntoView({ block: "start" }),
+    onSelect: () => selectFile(f.path),
   }));
 
   return (
@@ -365,6 +476,13 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
         // the keys (n / p, j / k, v…) are the review's while the reader is in it
         if (e.target === e.currentTarget || !(e.target as HTMLElement).closest("input,textarea,button,a,[tabindex]")) e.currentTarget.focus({ preventScroll: true });
       }}
+      onKeyDown={(event) => {
+        if (!singleFile) return;
+        const direction = reviewFileKeyStep(event);
+        if (!direction) return;
+        event.preventDefault();
+        stepFile(direction);
+      }}
     >
       <PanelHeader
         icon="pullRequest"
@@ -373,6 +491,9 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
         onClose={onClose}
         actions={
           <>
+            {wide && res && res.files.length > 1 && (
+              <IconButton icon="sidebar" label={treeOpen ? t("review.hide_tree") : t("review.show_tree")} onClick={toggleTree} />
+            )}
             {res && res.files.length > 1 && (
               <>
                 <IconButton icon="list" label={t("review.jump")} onClick={filesMenu.open} />
@@ -388,12 +509,12 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
         <div className="flex shrink-0 items-center gap-2 border-b border-line bg-accent-tint/50 px-3 py-1.5 text-[12px] text-accent-ink" data-review-stale="">
           <Icon name="info" size={13} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate">{t("review.stale")}</span>
-          <button type="button" onClick={reload} className="h-6 shrink-0 rounded-[6px] px-2 font-medium whitespace-nowrap transition-colors hover:bg-hover">
+          <button type="button" onClick={reload} className="h-6 shrink-0 rounded-chip px-2 font-medium whitespace-nowrap transition-colors hover:bg-hover">
             {t("review.reload")}
           </button>
         </div>
       )}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div ref={columnsRef} className="flex min-h-0 flex-1 flex-col lg:flex-row">
         {target.scope === "commit" && !target.base ? (
           <Empty icon="commit" title={t("review.pick_commit")} detail={t("review.pick_commit_detail")} />
         ) : !res && loading ? (
@@ -405,17 +526,37 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
         ) : res && res.files.length === 0 ? (
           <Clean res={res} onScope={(s) => setTarget({ scope: s })} />
         ) : res ? (
-          <ReviewProvider view={view} page={`${session}:${target.scope}:${res.base.hash ?? ""}:${reloads}`} fetch={fetch} nativeCaches={caches.current}>
-            <div className={cx("@container flex flex-col gap-3 px-3 pt-3 pb-4 transition-opacity", loading && "opacity-60")} data-review-files="">
-              <ReviewToolbar view={view} onHelp={() => setHelp(true)} />
-              {!key && <p className="rounded-control bg-field px-3 py-2 text-[12px] text-ink-3">{t("review.read_only")}</p>}
-              {res.truncated && <p className="rounded-control bg-orange-tint px-3 py-2 text-[12px] text-orange">{t("review.truncated", { count: res.files.length })}</p>}
-              {items.map((it) => (
-                // a comment box as wide as the panel's column (its cards are 1.5rem in from it), not the page's
-                <DiffView key={it.key} item={it} act={act} busy={busy} fetch={fetch} note={noteOf(fileOf(it.path ?? ""))} room="calc(100cqw - 1.5rem)" askToLoad />
-              ))}
-              <ReviewBar view={view} act={act} busy={busy} />
-            </div>
+          <ReviewProvider view={view} page={`${session}:${target.scope}:${res.base.hash ?? ""}:${res.target?.hash ?? ""}:${reloads}`} fetch={fetch} nativeCaches={caches.current}>
+            <ReviewWorkspace
+              view={view}
+              items={items}
+              activePath={activePath}
+              activeIndex={activeIndex}
+              singleFile={singleFile}
+              onToggleSingleFile={toggleSingleFile}
+              onStepFile={stepFile}
+              onHelp={() => setHelp(true)}
+              act={act}
+              busy={busy}
+              fetch={fetch}
+              fileOf={fileOf}
+              noteOf={noteOf}
+              loading={loading}
+              truncated={res.truncated}
+              truncatedCount={res.files.length}
+              readOnly={!key}
+              contentRef={contentRef}
+              treeProps={{
+                files: visibleFiles,
+                activePath,
+                query: fileQuery,
+                onQueryChange: setFileQuery,
+                onSelect: selectFile,
+              }}
+              wide={wide}
+              treeOpen={wide && treeOpen}
+              treePane={treePane}
+            />
             {inside && <ReviewKeys onHelp={() => setHelp(true)} />}
             <KeysHelp open={help} onClose={() => setHelp(false)} />
           </ReviewProvider>
@@ -423,6 +564,139 @@ export function ReviewPanel({ mid, sid, cwd, scope, at, opened, onClose }: { mid
       </div>
     </div>
   );
+}
+
+type ReviewWorkspaceProps = {
+  view: UIView;
+  items: UIItem[];
+  activePath?: string;
+  activeIndex: number;
+  singleFile: boolean;
+  onToggleSingleFile: () => void;
+  onStepFile: (direction: -1 | 1) => void;
+  onHelp: () => void;
+  act: (action: UIAction, values?: Record<string, string>) => void;
+  busy: string;
+  fetch: (action: UIAction, values?: Record<string, string>, load?: LoadRequest) => Promise<UIActionResult | null>;
+  fileOf: (path: string) => GitReviewFile | undefined;
+  noteOf: (file: GitReviewFile | undefined) => string | undefined;
+  loading: boolean;
+  truncated?: boolean;
+  truncatedCount: number;
+  readOnly: boolean;
+  contentRef: React.RefObject<HTMLDivElement | null>;
+  treeProps: {
+    files: ReturnType<typeof filterReviewFiles>;
+    activePath?: string;
+    query: string;
+    onQueryChange: (query: string) => void;
+    onSelect: (path: string) => void;
+  };
+  wide: boolean;
+  treeOpen: boolean;
+  treePane: ReturnType<typeof useResizableTreeWidth>;
+};
+
+/** Drawn inside the provider: the tree and diff cards therefore read and write one Viewed state. */
+function ReviewWorkspace({
+  view, items, activePath, activeIndex, singleFile, onToggleSingleFile, onStepFile, onHelp, act, busy, fetch, fileOf, noteOf,
+  loading, truncated, truncatedCount, readOnly, contentRef, treeProps, wide, treeOpen, treePane,
+}: ReviewWorkspaceProps) {
+  const review = useReview();
+  const shown = singleFile ? items.filter((item) => item.path === activePath) : items;
+  return (
+    <>
+      {treeOpen && (
+        <nav
+          id="review-tree-pane"
+          aria-label={t("review.files_label")}
+          className="min-h-0 shrink-0 border-b border-line lg:h-full lg:border-b-0 lg:border-r"
+          style={{ width: treePane.width }}
+          data-review-tree-pane=""
+        >
+          <ReviewFileTree
+            {...treeProps}
+            viewed={review.viewed}
+            onToggleViewed={review.setViewed}
+          />
+        </nav>
+      )}
+      {treeOpen && (
+        <TreePaneSplitter
+          value={treePane.width}
+          min={treePane.min}
+          max={treePane.max}
+          onResize={treePane.setWidth}
+          onCommit={treePane.commitWidth}
+          onReset={treePane.resetWidth}
+          label={t("review.resize_label")}
+          title={t("review.resize_title")}
+          controls="review-tree-pane"
+          className="hidden lg:flex"
+        />
+      )}
+      <div ref={contentRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <div className={cx("@container flex flex-col gap-3 px-3 pt-3 pb-4 transition-opacity", loading && "opacity-60")} data-review-files="">
+          <ReviewToolbar view={view} onHelp={onHelp} />
+          <div className="flex flex-wrap items-center gap-2 text-tree-row">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={singleFile}
+              onClick={onToggleSingleFile}
+              className={cx("flex h-7 items-center gap-1.5 rounded-control px-2 whitespace-nowrap transition-colors hover:bg-hover", singleFile ? "text-accent-ink" : "text-ink-3")}
+              data-review-single-file=""
+            >
+              <Icon name={singleFile ? "fileDiff" : "list"} size={13} />
+              {t("review.one_file")}
+            </button>
+            {singleFile && wide && (
+              <div className="flex items-center gap-0.5" aria-label={t("review.one_file")}>
+                <button type="button" aria-label={t("review.previous_file")} onClick={() => onStepFile(-1)} disabled={activeIndex <= 0} className="flex size-7 items-center justify-center rounded-control text-ink-2 transition-colors hover:bg-hover disabled:text-ink-3">
+                  <Icon name="chevronLeft" size={14} />
+                </button>
+                <span className="min-w-[4.5ch] text-center text-tree-row text-ink-2 tabular-nums">{Math.max(0, activeIndex + 1)} / {treeProps.files.length}</span>
+                <button type="button" aria-label={t("review.next_file")} onClick={() => onStepFile(1)} disabled={activeIndex < 0 || activeIndex >= treeProps.files.length - 1} className="flex size-7 items-center justify-center rounded-control text-ink-2 transition-colors hover:bg-hover disabled:text-ink-3">
+                  <Icon name="chevronRight" size={14} />
+                </button>
+              </div>
+            )}
+          </div>
+          {readOnly && <p className="rounded-control bg-field px-3 py-2 text-[12px] text-ink-3">{t("review.read_only")}</p>}
+          {truncated && <p className="rounded-control bg-orange-tint px-3 py-2 text-[12px] text-orange">{t("review.truncated", { count: truncatedCount })}</p>}
+          {shown.map((it) => (
+            <PersistentDiffView key={it.key} item={it} act={act} busy={busy} fetch={fetch} note={noteOf(fileOf(it.path ?? ""))} room="calc(100cqw - 1.5rem)" askToLoad />
+          ))}
+          <ReviewBar
+            view={view}
+            act={act}
+            busy={busy}
+            fileNav={singleFile ? { index: activeIndex, total: treeProps.files.length, onStep: onStepFile } : undefined}
+          />
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** A web session's DiffView gets a path-scoped local store, so unmounting in one-file mode keeps open boxes and text. */
+function PersistentDiffView({ item, act, busy, fetch, note, room, askToLoad }: {
+  item: UIItem;
+  act: (action: UIAction, values?: Record<string, string>) => void;
+  busy: string;
+  fetch: (action: UIAction, values?: Record<string, string>, load?: LoadRequest) => Promise<UIActionResult | null>;
+  note?: string;
+  room: string;
+  askToLoad: boolean;
+}) {
+  const review = useReview();
+  const path = item.path ?? "";
+  const stateStore = useMemo<NativeLocal>(() => ({
+    get: <T,>(name: string): T | undefined => review.transient.get<T>(`${path}:${name}`),
+    set: <T,>(name: string, value: T) => review.transient.set(`${path}:${name}`, value),
+    clear: (name: string) => review.transient.set(`${path}:${name}`, undefined),
+  }), [review, path]);
+  return <DiffView item={item} act={act} busy={busy} stateStore={stateStore} fetch={fetch} note={note} room={room} askToLoad={askToLoad} />;
 }
 
 /** What a file shown without its lines says instead of "no changes". */
@@ -436,12 +710,21 @@ function noteOf(f: GitReviewFile | undefined): string | undefined {
   return undefined;
 }
 
-/** The three scopes, and what the files are compared with: HEAD, where the branch left the default branch, a commit
- *  (picked from the recent ones). */
+type GitBranchChoice = { name: string; current?: boolean; remote?: boolean; hash?: string; subject?: string };
+
+/** The scopes, and what the files are compared with: HEAD, a branch pair or default fork point, a commit
+ *  (picked from the recent ones), the latest turn checkpoint, or the whole session. */
 function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: string; target: ReviewTarget; res: GitReview | null; onChange: (t: ReviewTarget) => void }) {
   const menu = useMenu();
+  const baseBranchMenu = useMenu();
+  const targetBranchMenu = useMenu();
   const [commits, setCommits] = useState<GitCommit[] | null>(null);
+  const [branches, setBranches] = useState<GitBranchChoice[] | null>(null);
   const anchor = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    setCommits(null);
+    setBranches(null);
+  }, [mid, cwd]);
   const openCommits = async (el: HTMLElement | null) => {
     menu.openAt(el);
     if (commits) return;
@@ -453,6 +736,24 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
       toast(errorText(e), "error");
     }
   };
+  const loadBranches = async (closer: () => void) => {
+    if (branches) return;
+    try {
+      const r = await api<{ branches: GitBranchChoice[] }>(`/machines/${enc(mid)}/git/branches?cwd=${enc(cwd)}`);
+      setBranches(r.branches ?? []);
+    } catch (e) {
+      closer();
+      toast(errorText(e), "error");
+    }
+  };
+  const openBaseBranches = async (el: HTMLElement | null) => {
+    baseBranchMenu.openAt(el);
+    await loadBranches(baseBranchMenu.close);
+  };
+  const openTargetBranches = async (el: HTMLElement | null) => {
+    targetBranchMenu.openAt(el);
+    await loadBranches(targetBranchMenu.close);
+  };
   const base = res && res.scope === target.scope ? res.base : null;
   const against =
     target.scope === "uncommitted"
@@ -460,10 +761,24 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
         ? t("review.against_empty")
         : t("review.against_head", { sha: base?.short ?? "HEAD" })
       : target.scope === "branch"
-        ? base?.ref
-          ? t("review.against_branch", { ref: base.ref, sha: base.short ?? "" })
-          : ""
-        : "";
+        ? res?.scope === "branch" && res.target?.ref && base?.ref
+          ? t("review.against_branch_pair", { target: res.target.ref, ref: base.ref, sha: base.short ?? "" })
+          : base?.ref
+            ? t("review.against_branch", { ref: base.ref, sha: base.short ?? "" })
+            : ""
+        : target.scope === "turn"
+          ? res?.scope === "turn" && res.target?.working
+            ? t("review.turn_live", { sha: base?.short ?? "HEAD" })
+            : res?.scope === "turn" && res.target?.short
+              ? t("review.turn_done", { sha: res.target.short })
+              : t("review.reading")
+          : target.scope === "session"
+            ? res?.scope === "session" && res.target?.working
+              ? t("review.session_live", { sha: base?.short ?? "HEAD" })
+              : res?.scope === "session" && res.target?.short
+                ? t("review.session_done", { sha: res.target.short })
+                : t("review.reading")
+            : "";
   const items: MenuItem[] = commits
     ? commits.map((c, i) => ({
         key: c.hash,
@@ -476,6 +791,47 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
         onSelect: () => onChange({ scope: "commit", base: c.hash }),
       }))
     : [{ key: "loading", label: t("review.reading"), disabled: true, onSelect: () => {} }];
+  const branchHint = (b: GitBranchChoice) => (b.current ? t("review.branch_current") : b.remote ? t("review.branch_remote") : b.hash);
+  const baseBranchItems: MenuItem[] = branches
+    ? [
+        {
+          key: "__default__",
+          label: t("review.branch_default"),
+          radio: true,
+          checked: !target.base,
+          onSelect: () => onChange({ scope: "branch", ...(target.target ? { target: target.target } : {}) }),
+        },
+        ...branches.map((b) => ({
+          key: b.name,
+          label: b.name,
+          hint: branchHint(b),
+          radio: true,
+          checked: target.base === b.name,
+          onSelect: () => onChange({ scope: "branch", base: b.name, ...(target.target ? { target: target.target } : {}) }),
+        })),
+      ]
+    : [{ key: "loading", label: t("review.reading"), disabled: true, onSelect: () => {} }];
+  const targetBranchItems: MenuItem[] = branches
+    ? [
+        {
+          key: "__working__",
+          label: t("review.branch_working_tree"),
+          radio: true,
+          checked: !target.target,
+          onSelect: () => onChange({ scope: "branch", ...(target.base ? { base: target.base } : {}) }),
+        },
+        ...branches.map((b) => ({
+          key: b.name,
+          label: b.name,
+          hint: branchHint(b),
+          radio: true,
+          checked: target.target === b.name,
+          onSelect: () => onChange({ scope: "branch", ...(target.base ? { base: target.base } : {}), target: b.name }),
+        })),
+      ]
+    : [{ key: "loading", label: t("review.reading"), disabled: true, onSelect: () => {} }];
+  const baseBranchLabel = target.base || base?.ref || t("review.branch_default");
+  const targetBranchLabel = target.target || res?.target?.ref || t("review.branch_working_tree");
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-2">
       <Segmented<ReviewScope>
@@ -484,6 +840,8 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
         options={[
           ["uncommitted", t("review.uncommitted")],
           ["branch", t("review.branch")],
+          ["turn", t("review.this_turn")],
+          ["session", t("review.whole_session")],
           ["commit", t("review.since")],
         ]}
         onChange={(s) => {
@@ -498,13 +856,48 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
           }}
           type="button"
           onClick={(e) => void openCommits(e.currentTarget)}
-          className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[8px] px-2 text-left text-[12px] text-ink-2 transition-colors hover:bg-hover"
+          className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-left text-[12px] text-ink-2 transition-colors hover:bg-hover"
           data-review-commit=""
         >
           <Icon name="commit" size={13} className="shrink-0 text-ink-3" />
           <span className="min-w-0 flex-1 truncate">{base?.short ? t("review.since_commit", { sha: base.short, subject: base.subject ?? "" }) : t("review.pick_commit")}</span>
           <Icon name="chevron" size={11} stroke={2.2} className="shrink-0 text-ink-3" />
         </button>
+      ) : target.scope === "branch" ? (
+        <div
+          ref={(el) => {
+            anchor.current = el;
+          }}
+          className="flex w-full min-w-0 items-center gap-1.5 text-label text-ink-2"
+        >
+          <button
+            type="button"
+            onClick={(e) => void openBaseBranches(e.currentTarget)}
+            className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-control border border-line bg-surface px-2 text-left text-label text-ink-2 transition-colors hover:bg-hover"
+            data-review-branch-base=""
+            title={t("review.branch_base_header")}
+          >
+            <Icon name="branch" size={12} className="shrink-0 text-ink-3" />
+            <span className="min-w-0 truncate">{baseBranchLabel}</span>
+            <Icon name="chevron" size={10} stroke={2.2} className="shrink-0 text-ink-3" />
+          </button>
+          <span className="text-submeta text-ink-3" aria-hidden="true">→</span>
+          <button
+            type="button"
+            onClick={(e) => void openTargetBranches(e.currentTarget)}
+            className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-control border border-line bg-surface px-2 text-left text-label text-ink-2 transition-colors hover:bg-hover"
+            data-review-branch-target=""
+            title={t("review.branch_target_header")}
+          >
+            <span className="min-w-0 truncate">{targetBranchLabel}</span>
+            <Icon name="chevron" size={10} stroke={2.2} className="shrink-0 text-ink-3" />
+          </button>
+          {against && (
+            <span className="min-w-0 flex-1 truncate text-submeta text-ink-3" title={base?.subject}>
+              {against}
+            </span>
+          )}
+        </div>
       ) : (
         <span
           ref={(el) => {
@@ -515,6 +908,8 @@ function ScopeBar({ mid, cwd, target, res, onChange }: { mid: string; cwd: strin
         </span>
       )}
       {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={300} header={t("review.since_header")} />}
+      {baseBranchMenu.anchor && <Menu items={baseBranchItems} anchor={baseBranchMenu.anchor} onClose={baseBranchMenu.close} align="left" width={260} header={t("review.branch_base_header")} />}
+      {targetBranchMenu.anchor && <Menu items={targetBranchItems} anchor={targetBranchMenu.anchor} onClose={targetBranchMenu.close} align="left" width={260} header={t("review.branch_target_header")} />}
     </div>
   );
 }
@@ -525,7 +920,11 @@ function Clean({ res, onScope }: { res: GitReview; onScope: (s: ReviewScope) => 
       ? [t("review.clean_uncommitted"), t("review.clean_uncommitted_detail")]
       : res.scope === "branch"
         ? [t("review.clean_branch", { ref: res.base.ref ?? "" }), t("review.clean_branch_detail")]
-        : [t("review.clean_since", { sha: res.base.short ?? "" }), undefined];
+        : res.scope === "turn"
+          ? [t("review.clean_turn"), t("review.clean_turn_detail")]
+          : res.scope === "session"
+            ? [t("review.clean_session"), t("review.clean_session_detail")]
+            : [t("review.clean_since", { sha: res.base.short ?? "" }), undefined];
   return (
     <Empty
       icon="check"
@@ -548,9 +947,10 @@ function Failed({ failure, cwd, target, onRetry, onScope }: { failure: Failure; 
       return <Empty icon="branch" title={t("review.no_default_branch")} detail={t("review.no_default_branch_detail")} action={<Button onClick={() => onScope("uncommitted")}>{t("review.review_uncommitted")}</Button>} />;
     case "no_merge_base":
       return <Empty icon="branch" title={t("review.no_merge_base")} detail={failure.message} action={<Button onClick={() => onScope("uncommitted")}>{t("review.review_uncommitted")}</Button>} />;
+    case "no_checkpoint":
+      return <Empty icon="commit" title={t("review.no_checkpoint")} detail={t("review.no_checkpoint_detail")} action={<Button onClick={() => onScope("uncommitted")}>{t("review.review_uncommitted")}</Button>} />;
     case "bad_base":
       return <Empty icon="commit" title={target.scope === "commit" ? t("review.bad_commit") : t("review.bad_base")} detail={failure.message} action={<Button onClick={() => onScope("uncommitted")}>{t("review.review_uncommitted")}</Button>} />;
   }
   return <Empty icon="info" title={t("review.failed")} detail={failure.message} action={<Button icon="retry" onClick={onRetry}>{t("review.retry")}</Button>} />;
 }
-

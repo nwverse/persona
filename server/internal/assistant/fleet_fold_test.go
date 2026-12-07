@@ -1,12 +1,15 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
-	"fmt"
-	"math/rand/v2"
-	"reflect"
+	"encoding/json"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,8 +22,8 @@ func foldRow(id, state string, set func(*proto.Session)) proto.Session {
 }
 
 func foldOf(list []proto.Session) map[string]string {
-	f := foldSessions(list, nil)
-	f.apply(list)
+	f := fleetinventory.FoldSessions(list, nil)
+	f.Apply(list)
 	out := map[string]string{}
 	for i := range list {
 		if u := list[i].FoldedUnder(); u != "" {
@@ -39,87 +42,10 @@ func rowNamed(list []proto.Session, id string) *proto.Session {
 	return nil
 }
 
-// Every child folds under its topmost listed ancestor, however deep, and that ancestor alone carries the rollup of all
-// of them by their own states (#5120).
-func TestFoldSessionsTwoLevels(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, nil),
-		foldRow("mid", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-		foldRow("leaf", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID, s.RootSessionID = true, "mid", "lead" }),
-		foldRow("leaf2", proto.StateUnread, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "mid" }),
-		foldRow("alone", proto.StateWorking, nil),
-	}
-	got := foldOf(list)
-	if len(got) != 3 || got["mid"] != "lead" || got["leaf"] != "lead" || got["leaf2"] != "lead" {
-		t.Fatalf("folded %v", got)
-	}
-	if c := rowNamed(list, "lead").Children(); c != (proto.SessionChildren{Total: 3, Working: 1, NeedsYou: 1}) {
-		t.Fatalf("rollup %+v", c)
-	}
-	for _, id := range []string{"mid", "leaf", "leaf2", "alone"} {
-		if c := rowNamed(list, id).Hierarchy; c != nil && c.Children != nil {
-			t.Fatalf("%s carries a rollup: %+v", id, c.Children)
-		}
-	}
-	if s := rowNamed(list, "lead"); s.FoldedState() != proto.StateNeedsYou {
-		t.Fatalf("the parent shows %s", s.FoldedState())
-	}
-}
-
-// A child whose parent is not listed (archived, never listed) is an orphan: it stays a row of its own, unless its
-// root is listed. Rows that go round in a cycle fold under nothing; an archived row is in no fold.
-func TestFoldSessionsOrphansCyclesArchived(t *testing.T) {
-	list := []proto.Session{
-		foldRow("archived-lead", proto.StateIdle, func(s *proto.Session) { s.Archived = true }),
-		foldRow("orphan", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "archived-lead" }),
-		foldRow("gone", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "nobody" }),
-		foldRow("rooted", proto.StateIdle, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID, s.RootSessionID = true, "nobody", "top" }),
-		foldRow("top", proto.StateIdle, nil),
-		foldRow("a", proto.StateIdle, func(s *proto.Session) { s.ParentSessionID = "b" }),
-		foldRow("b", proto.StateIdle, func(s *proto.Session) { s.ParentSessionID = "a" }),
-		foldRow("into-cycle", proto.StateIdle, func(s *proto.Session) { s.ParentSessionID = "a" }),
-		foldRow("self", proto.StateIdle, func(s *proto.Session) { s.ParentSessionID, s.RootSessionID = "self", "self" }),
-		foldRow("archived-kid", proto.StateWorking, func(s *proto.Session) { s.Archived, s.IsSubagent, s.ParentSessionID = true, true, "top" }),
-	}
-	got := foldOf(list)
-	if len(got) != 1 || got["rooted"] != "top" {
-		t.Fatalf("folded %v", got)
-	}
-	if c := rowNamed(list, "top").Children(); c != (proto.SessionChildren{Total: 1}) {
-		t.Fatalf("an archived child is counted: %+v", c)
-	}
-}
-
-// A runtime child that waits for the user names its parent in asking_parent_session_id only (the node clears the
-// rest for the apps that fold every child away, #4494): it folds under its parent all the same, and its parent shows
-// that it needs the user.
-func TestFoldSessionsBlockedRuntimeChild(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, func(s *proto.Session) { s.SourceKind = proto.SourceRuntime }),
-		foldRow("mid", proto.StateWorking, func(s *proto.Session) {
-			s.SourceKind, s.IsSubagent, s.ParentSessionID, s.RootSessionID = proto.SourceRuntime, true, "lead", "lead"
-		}),
-		foldRow("asks", proto.StateNeedsYou, func(s *proto.Session) {
-			s.SourceKind = proto.SourceRuntime
-			s.SetAskingParentSessionID("mid")
-		}),
-	}
-	if got := foldOf(list); got["asks"] != "lead" || got["mid"] != "lead" {
-		t.Fatalf("folded %v", got)
-	}
-	lead := rowNamed(list, "lead")
-	if c := lead.Children(); c != (proto.SessionChildren{Total: 2, Working: 1, NeedsYou: 1}) || lead.FoldedState() != proto.StateNeedsYou {
-		t.Fatalf("rollup %+v, state %s", c, lead.FoldedState())
-	}
-	if asks := rowNamed(list, "asks"); asks.IsSubtask() {
-		t.Fatal("folding changed what counts as a subtask")
-	}
-}
-
 // A row decorated on its own (a push of one session) keeps what the machine's last complete list folded it as, and a
 // card sent to the apps names the session its agent folds under.
 func TestFoldSubsetAndInteractions(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	list := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
@@ -149,20 +75,6 @@ func TestFoldSubsetAndInteractions(t *testing.T) {
 	s.foldInventory("m1", []proto.Session{foldRow("lead", proto.StateIdle, nil)})
 	if ix := s.withTask(proto.Interaction{MachineID: "m1", SessionID: "kid"}); ix.FoldedUnder != "" {
 		t.Fatalf("a stale fold: %q", ix.FoldedUnder)
-	}
-}
-
-// A row folded the same way twice is not given a new hierarchy: the list's bytes, and the rows the hub keeps, stay.
-func TestFoldSessionsStable(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, nil),
-		foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-	}
-	foldSessions(list, nil).apply(list)
-	lead, kid := list[0].Hierarchy, list[1].Hierarchy
-	foldSessions(list, nil).apply(list)
-	if list[0].Hierarchy != lead || list[1].Hierarchy != kid {
-		t.Fatal("an unchanged fold made new hierarchies")
 	}
 }
 
@@ -202,8 +114,8 @@ func TestFoldLeavesReviewersOut(t *testing.T) {
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
 		foldRow("under-reviewer", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "reviewer" }),
 	}
-	f := foldSessions(list, map[string]bool{"reviewer": true})
-	f.apply(list)
+	f := fleetinventory.FoldSessions(list, map[string]bool{"reviewer": true})
+	f.Apply(list)
 	if got := rowNamed(list, "lead").Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
 		t.Fatalf("rollup %+v", got)
 	}
@@ -215,7 +127,7 @@ func TestFoldLeavesReviewersOut(t *testing.T) {
 	}
 
 	// The manager reads its reviewers off the to-dos, for the machine it folds only.
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
 		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
 	again := []proto.Session{
@@ -246,132 +158,10 @@ func inTab(space, slot string, n int, more ...func(*proto.Session)) func(*proto.
 	}
 }
 
-func foldedAs(list []proto.Session) map[string]string {
-	out := map[string]string{}
-	for i := range list {
-		if a := list[i].FoldedAs(); a != "" {
-			out[list[i].SessionID] = a
-		}
-	}
-	return out
-}
-
-// A tab's lead is the Agent in its first pane; every other running Agent of the tab is its worker, folded under it and
-// marked so, and the lead counts them, by their own states, in its rollup (#5180). Another tab, a row with no tab and
-// a row in a tab of another space kind fold nowhere.
-func TestFoldSessionsTabTeam(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("busy", proto.StateWorking, inTab("w1", "t1", 1)),
-		foldRow("asks", proto.StateNeedsYou, inTab("w1", "t1", 2)),
-		foldRow("next-tab", proto.StateWorking, inTab("w1", "t2", 1)),
-		foldRow("other-kind", proto.StateWorking, inTab("w1", "t1", 3, func(s *proto.Session) { s.SpaceKind = "orca" })),
-		foldRow("no-tab", proto.StateWorking, nil),
-	}
-	if got := foldOf(list); len(got) != 2 || got["busy"] != "lead" || got["asks"] != "lead" {
-		t.Fatalf("folded %v", got)
-	}
-	if got := foldedAs(list); len(got) != 2 || got["busy"] != proto.FoldedAsWorker || got["asks"] != proto.FoldedAsWorker {
-		t.Fatalf("folded as %v", got)
-	}
-	lead := rowNamed(list, "lead")
-	if c := lead.Children(); c != (proto.SessionChildren{Total: 2, Working: 1, NeedsYou: 1, Workers: 2}) || lead.FoldedState() != proto.StateNeedsYou {
-		t.Fatalf("rollup %+v, state %s", c, lead.FoldedState())
-	}
-	if lead.FoldedUnder() != "" || lead.FoldedAs() != "" {
-		t.Fatalf("the lead folds: %+v", lead.Hierarchy)
-	}
-	if busy := rowNamed(list, "busy"); busy.IsSubtask() || busy.Children() != (proto.SessionChildren{}) {
-		t.Fatalf("a worker is a subtask or carries a rollup: %+v", busy.Hierarchy)
-	}
-}
-
-// A tab folds only with exactly one lead: its first pane a shell (no Agent there), two rows claiming the first pane,
-// an offline or hidden Agent there, or a first pane that is a child's, leave its Agents peers (#5180).
-func TestFoldSessionsTabWithoutLead(t *testing.T) {
-	for name, lead := range map[string][]proto.Session{
-		"shell first": nil,
-		"two firsts": {
-			foldRow("one", proto.StateIdle, inTab("w1", "t1", 0)),
-			foldRow("two", proto.StateIdle, inTab("w1", "t1", 0)),
-		},
-		"offline lead":  {foldRow("lead", proto.StateOffline, inTab("w1", "t1", 0))},
-		"reviewer lead": {foldRow("reviewer", proto.StateIdle, inTab("w1", "t1", 0))},
-		"child first": {foldRow("kid", proto.StateWorking, inTab("w1", "t1", 0, func(s *proto.Session) {
-			s.IsSubagent, s.ParentSessionID = true, "elsewhere"
-		}))},
-		"assistant first": {foldRow("chat", proto.StateIdle, inTab("w1", "t1", 0, func(s *proto.Session) { s.Assistant = true }))},
-		"pane unknown":    {foldRow("lead", proto.StateIdle, inTab("w1", "t1", -1))},
-	} {
-		list := append(lead,
-			foldRow("a", proto.StateWorking, inTab("w1", "t1", 1)),
-			foldRow("b", proto.StateNeedsYou, inTab("w1", "t1", 2)),
-		)
-		f := foldSessions(list, map[string]bool{"reviewer": true})
-		f.apply(list)
-		for i := range list {
-			if list[i].Hierarchy != nil {
-				t.Fatalf("%s: %s folds %+v", name, list[i].SessionID, list[i].Hierarchy)
-			}
-		}
-	}
-}
-
-// A stopped pane has left the team: it stays a row of its own and is not counted. An assistant row in the tab is in
-// no team either (#5180).
-func TestFoldSessionsTabLeavesOfflineAndAssistantOut(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateWorking, inTab("w1", "t1", 0)),
-		foldRow("stopped", proto.StateOffline, inTab("w1", "t1", 1)),
-		foldRow("chat", proto.StateNeedsYou, inTab("w1", "t1", 2, func(s *proto.Session) { s.Assistant = true })),
-		foldRow("worker", proto.StateIdle, inTab("w1", "t1", 3)),
-	}
-	if got := foldOf(list); len(got) != 1 || got["worker"] != "lead" {
-		t.Fatalf("folded %v", got)
-	}
-	if c := rowNamed(list, "lead").Children(); c != (proto.SessionChildren{Total: 1, Workers: 1}) {
-		t.Fatalf("rollup %+v", c)
-	}
-}
-
-// A worker's child (a Codex subagent it started) folds under the worker's lead, its topmost listed ancestor, with no
-// folded_as of its own, and the lead counts it beside its workers. A child sitting in the tab is no worker: it keeps
-// folding by its parent (#5180).
-func TestFoldSessionsTabWorkerChild(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("worker", proto.StateIdle, inTab("w1", "t1", 1)),
-		foldRow("other", proto.StateWorking, inTab("w1", "t1", 2)),
-		foldRow("sub", proto.StateWorking, func(s *proto.Session) {
-			s.Agent, s.IsSubagent, s.ParentSessionID, s.RootSessionID = "codex", true, "worker", "worker"
-		}),
-		foldRow("solo", proto.StateIdle, nil),
-		foldRow("kid-in-tab", proto.StateNeedsYou, inTab("w1", "t1", 3, func(s *proto.Session) {
-			s.IsSubagent, s.ParentSessionID = true, "solo"
-		})),
-	}
-	got := foldOf(list)
-	if len(got) != 4 || got["worker"] != "lead" || got["other"] != "lead" || got["sub"] != "lead" || got["kid-in-tab"] != "solo" {
-		t.Fatalf("folded %v", got)
-	}
-	if as := foldedAs(list); len(as) != 2 || as["worker"] != proto.FoldedAsWorker || as["other"] != proto.FoldedAsWorker {
-		t.Fatalf("folded as %v", as)
-	}
-	if c := rowNamed(list, "lead").Children(); c != (proto.SessionChildren{Total: 3, Working: 2, Workers: 2}) {
-		t.Fatalf("lead rollup %+v", c)
-	}
-	if c := rowNamed(list, "solo").Children(); c != (proto.SessionChildren{Total: 1, NeedsYou: 1}) {
-		t.Fatalf("solo rollup %+v", c)
-	}
-	if rowNamed(list, "worker").Children() != (proto.SessionChildren{}) {
-		t.Fatal("a worker carries its child's rollup")
-	}
-}
-
 // A worker pushed on its own keeps folded_as, its lead the workers count, and a card a worker asks names its lead and
 // that it comes from a worker; the next complete list without the team drops both (#5180).
 func TestFoldSubsetAndInteractionsTabTeam(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	team := []proto.Session{
 		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
 		foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
@@ -423,133 +213,183 @@ func TestPublishedListFoldsTabTeam(t *testing.T) {
 	}
 }
 
-// foldSessions skips its walk for a list where no row can fold (mayFold) and says what the walk says of it: nothing.
-// A list whose only fold is a side session (#7944) is walked and folds. An orphan child (its parent is not listed) makes the walk run and folds nothing, so the fold of every list, with the
-// orphan or without, is the same, whether a list is walked or not.
-func TestFoldSessionsWithoutWalk(t *testing.T) {
-	orphan := foldRow("orphan", proto.StateWorking, func(s *proto.Session) { s.ParentSessionID = "not-listed" })
-	same := func(t *testing.T, name string, list []proto.Session, hidden map[string]bool) sessionFold {
-		t.Helper()
-		got := foldSessions(list, hidden)
-		if walked := foldSessions(append(slices.Clone(list), orphan), hidden); !reflect.DeepEqual(got, walked) {
-			t.Fatalf("%s: folded\n%+v\nwalked\n%+v", name, got, walked)
-		}
-		return got
-	}
-	for _, c := range []struct {
-		name   string
-		list   []proto.Session
-		hidden map[string]bool
-		may    bool
-		folds  bool
-	}{
-		{name: "no tabs, no children", list: []proto.Session{foldRow("a", proto.StateWorking, nil), foldRow("b", proto.StateIdle, nil)}},
-		{name: "one pane a tab", list: []proto.Session{
-			foldRow("a", proto.StateWorking, inTab("w1", "t1", 0)),
-			foldRow("b", proto.StateIdle, inTab("w1", "t2", 0)),
-			foldRow("c", proto.StateIdle, inTab("w2", "t1", 0)),
-		}},
-		{name: "a lead and a worker in other tabs", may: true, list: []proto.Session{
-			foldRow("a", proto.StateWorking, inTab("w1", "t1", 0)),
-			foldRow("b", proto.StateIdle, inTab("w1", "t2", 1)),
-		}},
-		{name: "a squad", may: true, folds: true, list: []proto.Session{
-			foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
-		}},
-		{name: "a squad without a pane index", list: []proto.Session{
-			foldRow("a", proto.StateIdle, inTab("w1", "t1", -1)),
-			foldRow("b", proto.StateWorking, inTab("w1", "t1", -1)),
-		}},
-		{name: "a squad whose lead is offline", list: []proto.Session{
-			foldRow("lead", proto.StateOffline, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
-		}},
-		{name: "a squad whose lead is hidden", hidden: map[string]bool{"lead": true}, list: []proto.Session{
-			foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
-		}},
-		{name: "a child", may: true, folds: true, list: []proto.Session{
-			foldRow("parent", proto.StateIdle, nil),
-			foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.ParentSessionID = "parent" }),
-		}},
-		{name: "an archived child", list: []proto.Session{
-			foldRow("parent", proto.StateIdle, nil),
-			foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.ParentSessionID, s.Archived = "parent", true }),
-		}},
-		// A side session (#7944) is no child and in no tab: it alone has to make the walk run.
-		{name: "a side, no tabs, no children", may: true, folds: true, list: []proto.Session{
-			foldRow("main", proto.StateIdle, nil),
-			foldRow("side", proto.StateWorking, func(s *proto.Session) { s.SetParentAgentID("main") }),
-		}},
-		{name: "a side of an unlisted row", may: true, list: []proto.Session{
-			foldRow("main", proto.StateIdle, nil),
-			foldRow("side", proto.StateWorking, func(s *proto.Session) { s.SetParentAgentID("gone") }),
-		}},
-		{name: "a row naming itself its side parent", list: []proto.Session{
-			foldRow("main", proto.StateIdle, nil),
-			foldRow("side", proto.StateWorking, func(s *proto.Session) { s.SetParentAgentID("side") }),
-		}},
-		{name: "an archived side", list: []proto.Session{
-			foldRow("main", proto.StateIdle, nil),
-			foldRow("side", proto.StateWorking, func(s *proto.Session) { s.SetParentAgentID("main"); s.Archived = true }),
-		}},
-		{name: "an assistant row naming a side parent", list: []proto.Session{
-			foldRow("main", proto.StateIdle, nil),
-			foldRow("side", proto.StateWorking, func(s *proto.Session) { s.SetParentAgentID("main"); s.Assistant = true }),
-		}},
-	} {
-		listed := func(s *proto.Session) bool { return (!s.Archived || s.Assistant) && !c.hidden[s.SessionID] }
-		if may := mayFold(c.list, listed); may != c.may {
-			t.Errorf("%s: mayFold %v, want %v", c.name, may, c.may)
-		}
-		f := same(t, c.name, c.list, c.hidden)
-		if (f.under != nil) != c.folds {
-			t.Errorf("%s: folded %+v", c.name, f)
-		}
-		if c.name == "a side, no tabs, no children" && (f.under["side"] != "main" || f.as["side"] != proto.FoldedAsSide) {
-			t.Errorf("%s: the side folds %+v", c.name, f)
-		}
+// End-to-end fleet publishing: when an A2A subagent starts on box for a parent on mac,
+// foldInventory folds box's child under mac/lead, updates mac's published parent rollup
+// asynchronously, and stamps folded_under_machine_id on box's pending interactions.
+func TestPublishedListFoldsCrossMachineSubagent(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	ft.d.add("box", "Box")
+	lead := proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"}
+	ft.sessions("mac", lead)
+	waitFor(t, "mac initial list", func() bool {
+		return rowNamed(ft.lastList("mac"), "lead") != nil
+	})
+
+	// Register durable subagent link in manager index (as a2aStart / a2aLaunched does).
+	ft.s.recordA2ASubagent(&a2aTask{
+		A2ARow:  db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	})
+	child := proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"}
+	ft.sessions("box", child)
+
+	waitFor(t, "cross-machine child tagged and folded on box", func() bool {
+		k := rowNamed(ft.lastList("box"), "sub-box")
+		return k != nil && k.IsSubagent && k.ParentSessionID == "lead" && k.ParentMachineID() == "mac" &&
+			k.A2ATaskID() == "task-cross-1" && k.SubagentOrigin() == proto.SubagentOriginA2A &&
+			k.FoldedUnder() == "lead" && k.FoldedUnderMachineID() == "mac"
+	})
+	waitFor(t, "parent rollup updated on mac", func() bool {
+		l := rowNamed(ft.lastList("mac"), "lead")
+		return l != nil && l.Children() == (proto.SessionChildren{Total: 1, Working: 1}) && l.FoldedState() == proto.StateWorking
+	})
+	if ix := ft.s.withTask(proto.Interaction{MachineID: "box", SessionID: "sub-box"}); ix.FoldedUnder != "lead" || ix.FoldedUnderMachineID != "mac" {
+		t.Fatalf("cross-machine interaction: under=%q underMachine=%q, want lead/mac", ix.FoldedUnder, ix.FoldedUnderMachineID)
 	}
 
-	// Lists of every shape: ids listed twice, tabs, panes, children, archived, offline, the assistant's, hidden rows.
-	r := rand.New(rand.NewPCG(5180, 5120))
-	ids := []string{"a", "b", "c", "d", "e", "f"}
-	states := []string{proto.StateWorking, proto.StateIdle, proto.StateNeedsYou, proto.StateOffline}
-	pick := func(of []string) string { return of[r.IntN(len(of))] }
-	var walks, skips int
-	for n := range 4000 {
-		list := make([]proto.Session, r.IntN(7))
-		for i := range list {
-			s := proto.Session{SessionID: pick(ids), State: pick(states), Archived: r.IntN(8) == 0, Assistant: r.IntN(10) == 0}
-			if r.IntN(3) > 0 {
-				s.SpaceKind, s.SpaceID, s.SlotID = "herdr", pick([]string{"w1", "w2"}), pick([]string{"t1", "t2"})
-				if p := r.IntN(4) - 1; p >= 0 {
-					s.PaneIndex = &p
-				}
-			}
-			switch r.IntN(6) {
-			case 0:
-				s.ParentSessionID = pick(append(ids, "gone"))
-			case 1:
-				s.IsSubagent, s.RootSessionID = true, pick(ids)
-			case 2:
-				s.SetParentAgentID(pick(append(ids, "gone")))
-			}
-			list[i] = s
-		}
-		var hidden map[string]bool
-		if r.IntN(4) == 0 {
-			hidden = map[string]bool{pick(ids): true}
-		}
-		if mayFold(list, func(s *proto.Session) bool { return (!s.Archived || s.Assistant) && !hidden[s.SessionID] }) {
-			walks++
-		} else {
-			skips++
-		}
-		same(t, fmt.Sprintf("list %d %+v hidden %v", n, list, hidden), list, hidden)
+	// Child becomes blocked -> parent rollup flips to needs_you.
+	child.Status = proto.StatusBlocked
+	ft.sessions("box", child)
+	waitFor(t, "parent rollup flips to needs_you", func() bool {
+		l := rowNamed(ft.lastList("mac"), "lead")
+		return l != nil && l.Children() == (proto.SessionChildren{Total: 1, NeedsYou: 1}) && l.FoldedState() == proto.StateNeedsYou
+	})
+
+	// Child disappears from box -> mac's parent rollup clears cleanly without leaving stale counts.
+	ft.sessions("box")
+	waitFor(t, "parent rollup clears when cross-machine child is gone", func() bool {
+		l := rowNamed(ft.lastList("mac"), "lead")
+		return l != nil && l.Children() == (proto.SessionChildren{}) && l.FoldedState() == proto.StateIdle
+	})
+}
+
+// Removing a machine hosting cross-machine subagents prunes foldMeta and clears stale rollups on remaining parents.
+func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	ft.d.add("box", "Box")
+	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
+	ft.s.recordA2ASubagent(&a2aTask{
+		A2ARow:  db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	})
+	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"})
+	waitFor(t, "mac parent rolls up box subagent", func() bool {
+		l := rowNamed(ft.lastList("mac"), "lead")
+		return l != nil && l.Children() == (proto.SessionChildren{Total: 1, Working: 1})
+	})
+
+	// Remove "box" from devices and prune removed fold state.
+	ft.d.mu.Lock()
+	delete(ft.d.machines, "box")
+	ft.d.order = slices.DeleteFunc(ft.d.order, func(id string) bool { return id == "box" })
+	ft.d.mu.Unlock()
+	ft.s.pruneRemovedFoldMachines()
+
+	waitFor(t, "mac parent rollup clears after box removed", func() bool {
+		l := rowNamed(ft.lastList("mac"), "lead")
+		return l != nil && l.Children() == (proto.SessionChildren{}) && l.FoldedState() == proto.StateIdle
+	})
+	ft.s.fleet.foldMu.Lock()
+	_, boxKept := ft.s.fleet.foldMeta["box"]
+	ft.s.fleet.foldMu.Unlock()
+	if boxKept {
+		t.Fatal("removed machine stayed in foldMeta")
 	}
-	if walks < 500 || skips < 500 {
-		t.Fatalf("%d lists walked, %d not: the lists do not try both ways", walks, skips)
+}
+
+// When a cross-machine parent arrives while its child already holds a pending interaction, foldInventory
+// refreshes the pending interaction on the hub with the newly resolved folded_under / folded_under_machine_id.
+func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	ft.d.add("box", "Box")
+	ft.s.recordA2ASubagent(&a2aTask{
+		A2ARow:  db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+	})
+	// Child arrives BEFORE parent is listed, with an active pending interaction.
+	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})
+	ft.s.fleet.mu.Lock()
+	ft.s.ixMapLocked()["ix-cross"] = &pending{
+		ix:   proto.Interaction{ID: "ix-cross", MachineID: "box", SessionID: "sub-box", Kind: proto.IxPermission, ToolName: "Bash"},
+		done: make(chan proto.Resolution, 1),
+	}
+	ft.s.fleet.mu.Unlock()
+
+	// Parent arrives on mac -> fold changes for box/sub-box -> pending card is republished with folded_under_machine_id="mac".
+	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
+	waitFor(t, "pending interaction refreshed with cross-machine fold", func() bool {
+		for _, raw := range ft.toldOf(assistantwire.EventFleetInteraction) {
+			var p assistantwire.FleetInteraction
+			if json.Unmarshal(raw, &p) == nil && p.Interaction.ID == "ix-cross" && p.Interaction.FoldedUnder == "lead" && p.Interaction.FoldedUnderMachineID == "mac" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// Adding an outgoing cross-machine edge to an already-cached parent machine is never treated as a
+// cache hit even when foldMeta[machine] was already pre-populated with identical entries (e.g. seeded).
+func TestFoldInventoryAddedOutgoingEdgeIsCacheMiss(t *testing.T) {
+	s := withKnowledge(&Service{})
+	macList := []proto.Session{foldRow("lead", proto.StateIdle, func(r *proto.Session) { r.MachineID = "mac" })}
+	relayList := []proto.Session{foldRow("mid", proto.StateWorking, func(r *proto.Session) {
+		r.MachineID, r.IsSubagent, r.ParentSessionID = "relay", true, "lead"
+		r.SetParentMachineID("mac")
+	})}
+	// Simulate both machines already cached in foldMeta (e.g. via seeding) without the relay -> mac edge recorded yet.
+	s.fleet.foldMu.Lock()
+	s.fleet.foldMeta = map[string][]fleetinventory.Entry{
+		"mac":   fleetinventory.Entries(macList, nil),
+		"relay": fleetinventory.Entries(relayList, nil),
+	}
+	s.fleet.folds = map[string]fleetinventory.Fold{}
+	s.fleet.foldMu.Unlock()
+
+	s.foldInventory("relay", relayList)
+	if relayList[0].FoldedUnder() != "lead" || relayList[0].FoldedUnderMachineID() != "mac" {
+		t.Fatalf("added outgoing edge was short-circuited: folded=%q machine=%q", relayList[0].FoldedUnder(), relayList[0].FoldedUnderMachineID())
+	}
+	s.fleet.foldMu.Lock()
+	macFold := s.fleet.folds["mac"]
+	s.fleet.foldMu.Unlock()
+	macFold.Apply(macList)
+	if got := macList[0].Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
+		t.Fatalf("parent rollup not computed after added outgoing edge: %+v", got)
+	}
+}
+
+// Concurrent local parent folding and cross-machine child arrival must never overwrite the parent's
+// cross-machine rollup when rechecking cross-machine membership under foldMu.
+func TestFoldInventoryLocalRecheckDoesNotClobberConcurrentCrossChild(t *testing.T) {
+	for range 32 {
+		s := withKnowledge(&Service{})
+		macRows := func() []proto.Session {
+			return []proto.Session{foldRow("lead", proto.StateIdle, func(r *proto.Session) { r.MachineID = "mac" })}
+		}
+		boxRows := func() []proto.Session {
+			return []proto.Session{foldRow("sub", proto.StateWorking, func(r *proto.Session) {
+				r.MachineID, r.IsSubagent, r.ParentSessionID = "box", true, "lead"
+				r.SetParentMachineID("mac")
+			})}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.foldInventory("box", boxRows())
+		}()
+		s.foldInventory("mac", macRows())
+		<-done
+
+		// Final settled fold for mac (after both goroutines finish, regardless of arrival order) MUST include box/sub.
+		s.foldInventory("mac", macRows())
+		s.fleet.foldMu.Lock()
+		fold := s.fleet.folds["mac"]
+		s.fleet.foldMu.Unlock()
+		list := macRows()
+		fold.Apply(list)
+		if got := list[0].Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
+			t.Fatalf("concurrent local fold clobbered cross-machine rollup: %+v", got)
+		}
 	}
 }

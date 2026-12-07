@@ -3,17 +3,20 @@
 import { t } from "../i18n";
 import { useEffect, useRef } from "react";
 import { toast } from "../ui/atoms";
-import { AGENT_GROUPINGS } from "./agent-groups";
+import { AGENT_GROUPINGS, type AgentGrouping } from "./agent-groups";
 import { adjacentTab, machineAt, panelToggle, terminalChat, type PaneRef } from "./shortcut-nav";
 import { closeHelp, toggleHelp } from "./shortcut-help";
 import { focusInColumn, toggleMaximized, toggleSidebarColumn } from "./layout";
 import { closePalette, getPalette, togglePalette, type PaletteMode } from "./palette";
 import { closePanel, getPanel, openPanel, type Panel } from "./panel";
+import { splitSubagentLink } from "./subagent-link";
 import { inWorkView, navigate, withWorkView, type Route } from "./router";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
 import { cycleGrouping, groupingLabel, setAllFolded, stepSidebarRow } from "./sidebar-api";
 import { focusWaitingCard } from "./card-keys";
+import { COMPOSER_INPUT } from "./dock-focus";
 import { dispatchKey, registerShortcut } from "./shortcuts";
+import { HOME_FEATURE } from "./shell-entry";
 import { getSession, getState } from "./store";
 
 export interface ShortcutContext {
@@ -46,7 +49,9 @@ let lastPanel: Panel | null = null;
 /** An overview-origin detail is valid only while that overview is open. Invalidate its visible and Cmd+B-remembered
  * states together when the origin goes away; a list-origin detail and an unrelated remembered panel stay untouched. */
 export function invalidateOverviewPanel(mid: string, sid: string) {
-  const dependent = (p: Panel | null) => p?.kind === "background" && p.from === "overview" && p.mid === mid && p.sid === sid;
+  const dependent = (p: Panel | null) =>
+    (p?.kind === "background" && p.from === "overview" && p.mid === mid && p.sid === sid) ||
+    (p?.kind === "subagent" && p.from === "overview" && (p.parentMid ?? p.mid) === mid && (p.parentSid ?? splitSubagentLink(p.sid)?.parent) === sid);
   if (dependent(lastPanel)) lastPanel = null;
   if (dependent(getPanel())) closePanel();
 }
@@ -59,12 +64,34 @@ export function overlayOpen(doc: Pick<Document, "querySelector"> = document): bo
   return Boolean(doc.querySelector(`[data-shortcut-layer], [role="dialog"][aria-modal="true"]:not([aria-label=${JSON.stringify(SIDEBAR_LABEL)}])`));
 }
 
-const visible = (el: Element) => el.getClientRects().length > 0;
+const visible = (el: Element) => el.getClientRects().length > 0 && !el.closest("[inert]") && getComputedStyle(el).visibility !== "hidden";
+const enabledInput = (el: HTMLElement) => !el.matches(":disabled,[aria-disabled=true]") && !el.closest("fieldset:disabled") && visible(el);
 
 /** ⌘I: the conversation's input box, else the terminal that is showing. */
 function focusInput(route: Route): boolean {
-  const chat = ["session", "tab", "persona", "persona-new", "agents"].includes(route.name);
-  const box = chat ? [...document.querySelectorAll<HTMLTextAreaElement>("main textarea:not(.xterm-helper-textarea)")].find((t) => !t.disabled && visible(t)) : undefined;
+  const chat = ["session", "tab", "persona", "persona-new", "agents", "split"].includes(route.name);
+  let box: HTMLElement | undefined;
+  if (chat) {
+    const scopeRoot: ParentNode =
+      route.name === "split"
+        ? document.querySelector('[data-split-pane][data-focused="true"]') ??
+          document.querySelector("[data-split-pane]") ??
+          document.querySelector("main") ??
+          document
+        : document.querySelector("main") ?? document;
+    const composers = [...scopeRoot.querySelectorAll<HTMLElement>(COMPOSER_INPUT)];
+    box = composers.length
+      ? composers.find(enabledInput)
+      : [...scopeRoot.querySelectorAll<HTMLTextAreaElement>("textarea:not(.xterm-helper-textarea)")].find(enabledInput);
+    if (!box && scopeRoot.querySelector("[data-composer-collapsed-bar]")) {
+      window.dispatchEvent(
+        new CustomEvent("persona:expand-composer", {
+          detail: { targetContainer: scopeRoot instanceof Element ? scopeRoot : null },
+        }),
+      );
+      return true;
+    }
+  }
   const el = box ?? [...document.querySelectorAll<HTMLTextAreaElement>(".xterm-helper-textarea")].find((t) => visible(t.closest(".xterm") ?? t));
   if (!el) return false;
   el.focus();
@@ -86,6 +113,13 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("persona", () => {
         navigate({ name: "persona" });
         // a route change closes the drawer (App.tsx); already on Persona it would stay open over it
+        if (at.current.narrow) at.current.closeDrawer?.();
+      }),
+      // the Terminal page (/shell), where the hub opens My terminals; else the key is left to the page. On the page
+      // already it takes the place of the shell on screen (which the page puts back), so Back does not repeat it.
+      registerShortcut("open-terminal", () => {
+        if (!getState().features.includes(HOME_FEATURE)) return false;
+        navigate({ name: "shell" }, at.current.route.name === "shell");
         if (at.current.narrow) at.current.closeDrawer?.();
       }),
       registerShortcut("machine", ({ digit }) => {
@@ -117,7 +151,7 @@ export function useShortcuts(ctx: ShortcutContext) {
         if ("close" in to) {
           lastPanel = current;
           closePanel();
-        } else openPanel(to.open);
+        } else openPanel(to.open, { push: false });
       }),
       registerShortcut("focus-input", () => focusInput(at.current.route)),
       // the card then answers on its own keys (lib/card-keys.ts, Interactions.tsx)
@@ -125,7 +159,11 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("prev-tab", () => step(-1)),
       registerShortcut("next-tab", () => step(1)),
       registerShortcut("sidebar-grouping", () => {
-        const offered = AGENT_GROUPINGS.map((g) => g.key).filter((k) => getState().todosSupported !== false || k !== "todo");
+        const st = getState();
+        const offered: AgentGrouping[] = [
+          ...(st.assistant?.agents_highlights === true ? ["highlights" as const] : []),
+          ...AGENT_GROUPINGS.map((g) => g.key).filter((k) => st.todosSupported !== false || k !== "todo"),
+        ];
         toast(t("lib-use-shortcuts.grouping_toast", { grouping: groupingLabel(cycleGrouping(offered)) }));
       }),
       registerShortcut("prev-row", () => stepSidebarRow(-1)),

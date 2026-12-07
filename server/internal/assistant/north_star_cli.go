@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -52,14 +51,14 @@ func NorthStarCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			return err
 		}
 	}
-	manager, err := attachReadOnly(ctx, mine, db.ManagerSet)
+	manager, err := db.AttachReadOnly(ctx, mine, db.ManagerSet)
 	if err != nil {
 		return fmt.Errorf("the manager's database: %w", err)
 	}
 	defer manager.Close()
 	var hub *db.DB
 	if mine != cfg.DatabaseURL {
-		if hub, err = attachReadOnly(ctx, cfg.DatabaseURL, db.HubSet); err != nil {
+		if hub, err = db.AttachReadOnly(ctx, cfg.DatabaseURL, db.HubSet); err != nil {
 			return fmt.Errorf("the hub's database: %w", err)
 		}
 		defer hub.Close()
@@ -89,6 +88,7 @@ func NorthStarCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		prev, prevUntil := yesterdayUntilNow(ns.Until, loc)
 		if b.Yesterday, err = northStarCommand(ctx, manager, hub, prev.Format(time.DateOnly), "", ns.TimeZone, prevUntil); err == nil {
 			b.yesterdayOK = true
+			b.Yesterday.ProactiveSync = nil // the nested call reads as "that day"; the latest-state gauge is not a yesterday reading
 		}
 		for _, line := range b.lines(i18n.Lang(*brief)) {
 			fmt.Fprintln(stdout, line)
@@ -119,10 +119,20 @@ func northStarCommand(ctx context.Context, manager, hub *db.DB, date, split, tz 
 	if err != nil {
 		return NorthStar{}, err
 	}
-	return northStarCommandWindow(ctx, manager, hub, since, until, at, loc)
+	syncAt := northStarSyncAt(date, now, loc)
+	return northStarCommandWindow(ctx, manager, hub, since, until, at, loc, syncAt)
 }
 
-func northStarCommandWindow(ctx context.Context, manager, hub *db.DB, since, until, at time.Time, loc *time.Location) (NorthStar, error) {
+// northStarSyncAt returns now for a current-day read and zero for a past date, which omits the current-state
+// proactive-sync gauge that cannot be reconstructed for history.
+func northStarSyncAt(date string, now time.Time, loc *time.Location) time.Time {
+	if date == "" || date == now.In(loc).Format(time.DateOnly) {
+		return now
+	}
+	return time.Time{}
+}
+
+func northStarCommandWindow(ctx context.Context, manager, hub *db.DB, since, until, at time.Time, loc *time.Location, syncAt time.Time) (NorthStar, error) {
 	roles, err := rolesNow(ctx, manager)
 	if err != nil {
 		return NorthStar{}, err
@@ -150,17 +160,5 @@ func northStarCommandWindow(ctx context.Context, manager, hub *db.DB, since, unt
 		}
 		extra = append(extra, a)
 	}
-	return readNorthStar(ctx, manager, northStarQuery{Since: since, Until: until, Split: at, Loc: loc, Extra: extra})
-}
-
-// attachReadOnly attaches to the database at raw with every transaction read-only (Postgres refuses any write).
-func attachReadOnly(ctx context.Context, raw string, sets db.Sets) (*db.DB, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, errors.New("not a postgres:// URL")
-	}
-	q := u.Query()
-	q.Set("default_transaction_read_only", "on")
-	u.RawQuery = q.Encode()
-	return db.Attach(ctx, u.String(), sets)
+	return readNorthStar(ctx, manager, northStarQuery{Since: since, Until: until, Split: at, Loc: loc, Extra: extra, SyncAt: syncAt})
 }

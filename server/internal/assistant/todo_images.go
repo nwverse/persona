@@ -46,6 +46,12 @@ type todoImageInputJSON struct {
 
 // parseTodoImages applies the meeting-photo input rules before a to-do is created. The status distinguishes malformed
 // images (400) from decoded-size and count limits (413); DecodeConfig bounds pixels before the complete Decode.
+// The limits of a to-do's image, those of a meeting's photo (the recording module's meeting_photos.go).
+const (
+	maxPhotoBytes = 1 << 20 // its image, decoded
+	maxPhotoSide  = 4096    // pixels on the image's long side
+)
+
 func parseTodoImages(in []todoImageInputJSON) ([]db.TodoImage, int, error) {
 	if len(in) > kb.MaxPhotos {
 		return nil, http.StatusRequestEntityTooLarge, i18n.Err("assistant-meeting.too_many_images", i18n.Args{"max": kb.MaxPhotos})
@@ -125,7 +131,13 @@ func todoImageMetadata(todoID string, rows []db.TodoImage) ([]TodoImage, map[str
 }
 
 func (s *Service) todoImageRoutes() {
-	s.handle("GET /api/v1/todos/{id}/images/{image}", func(w http.ResponseWriter, r *http.Request) {
+	s.handle("GET /api/v1/todos/{id}/images/{image}", s.todoImageHandler(func(w http.ResponseWriter) {
+		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))
+	}))
+}
+
+func (s *Service) todoImageHandler(notFound func(http.ResponseWriter)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		// Answer devices may draw the same to-do as full ones. An extension gets no media scope (route_scopes.txt).
 		if !fullRole(r) && r.Header.Get(RoleHeader) != "answer" {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-todos.images_forbidden"))
@@ -137,7 +149,7 @@ func (s *Service) todoImageRoutes() {
 		}
 		img, err := s.todoImageContent(r.Context(), r.PathValue("id"), r.PathValue("image"))
 		if errors.Is(err, db.ErrTodoImageNotFound) {
-			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-todos.not_found"))
+			notFound(w)
 			return
 		}
 		if err != nil {
@@ -149,7 +161,7 @@ func (s *Service) todoImageRoutes() {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Cache-Control", "private, no-store")
 		_, _ = w.Write(img.Data)
-	})
+	}
 }
 
 func (s *Service) todoImageContent(ctx context.Context, todoID, imageID string) (db.TodoImage, error) {

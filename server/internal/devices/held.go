@@ -28,6 +28,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // heldStore keeps the held messages (db.DB); a store without it holds none: a send fails as before.
@@ -262,6 +264,9 @@ func (d *Devices) heldLoop(ctx context.Context) {
 	h.mu.Lock()
 	h.ctx = ctx
 	h.mu.Unlock()
+	d.heldStarts.mu.Lock()
+	d.heldStarts.ctx = ctx
+	d.heldStarts.mu.Unlock()
 	t := time.NewTicker(heldTick)
 	defer t.Stop()
 	for {
@@ -279,6 +284,7 @@ func (d *Devices) heldLoop(ctx context.Context) {
 				d.heldWake(machine)
 			}
 		}
+		d.heldStartTick(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -341,11 +347,11 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
+	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
 		return true
 	}
 	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline
+	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -561,7 +567,7 @@ func (r *heldRow) wire(lang i18n.Lang, computer string, behind bool) proto.Undel
 		m.State = proto.UndeliveredFailed
 		switch r.Failure {
 		case db.HeldRefused:
-			reason := r.Error
+			reason := localizeHeldReason(lang, r.Error)
 			if reason == "" {
 				reason = i18n.T(lang, "devices-held.no_reason")
 			}
@@ -586,6 +592,44 @@ func (r *heldRow) wire(lang i18n.Lang, computer string, behind bool) proto.Undel
 		m.Error = i18n.T(lang, "devices-held.waiting", i18n.Args{"name": computer})
 	}
 	return m
+}
+
+// localizeHeldReason translates the node's generic terminal delivery and dialog refusal sentences into the viewer's
+// language while preserving any dialog headline and specific diagnostics verbatim.
+func localizeHeldReason(lang i18n.Lang, reason string) string {
+	switch reason {
+	case i18n.T(i18n.Default, "rpc-errors.not_delivered"):
+		return i18n.T(lang, "rpc-errors.not_delivered")
+	case i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"):
+		return i18n.T(lang, "rpc-errors.not_delivered_finished")
+	}
+	for _, key := range []string{"rpc-errors.not_delivered_botmux_owner_unresolved", "rpc-errors.not_delivered_botmux_owner_mismatch",
+		"rpc-errors.not_delivered_botmux_owner_refused"} {
+		if reason == i18n.T(i18n.Default, key) {
+			return i18n.T(lang, key)
+		}
+	}
+	if lang == i18n.ZhHans {
+		return reason
+	}
+	const (
+		dialogBare   = "电脑上的终端正开着一个对话框（确认、选择列表等），这条消息没有发出去：先回答或关掉它再发。" // i18n-ignore: matches node dialog_open refusal
+		dialogPrefix = "电脑上的终端正开着一个对话框（「"                              // i18n-ignore: matches node dialog_open refusal
+		dialogMid    = "」），这条消息没有发出去："                                 // i18n-ignore: matches node dialog_open refusal
+		dialogNotice = "它只是一条通知，按回车就关掉，可以让发送先关掉它再发。"                   // i18n-ignore: matches node dialog_open refusal
+	)
+	if reason == dialogBare {
+		return i18n.T(lang, "rpc-errors.dialog_open")
+	}
+	if rest, ok := strings.CutPrefix(reason, dialogPrefix); ok {
+		if head, tail, ok := strings.Cut(rest, dialogMid); ok && head != "" {
+			if tail == dialogNotice {
+				return i18n.T(lang, "rpc-errors.dialog_open_notice") + " (" + head + ")"
+			}
+			return i18n.T(lang, "rpc-errors.dialog_open") + " (" + head + ")"
+		}
+	}
+	return reason
 }
 
 // ---- sending ----
@@ -925,7 +969,7 @@ func heldEchoState(ctx context.Context, m *Machine, session, id string) (proto.S
 		return proto.EchoUnknown, errOffline
 	}
 	var status proto.SessionEchoStatus
-	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: session, ClientMsgID: id}, &status)
+	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: wireids.SessionID(session), ClientMsgID: wireids.ClientMsgID(id)}, &status)
 	if err != nil && !errors.Is(err, errEchoStatusUnsupported) {
 		return proto.EchoUnknown, err
 	}
@@ -993,7 +1037,7 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx, cancel := context.WithTimeout(ctx, heldSendTimeout)
 	defer cancel()
 	if p.Caller != nil && p.Caller.CredentialID != "" {
-		id := p.Caller.CredentialID
+		id := string(p.Caller.CredentialID)
 		d.held.mu.Lock()
 		revoked := d.held.revoked[id]
 		d.held.mu.Unlock()
@@ -1017,8 +1061,8 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx = i18n.With(context.WithValue(cctx, heldDeliveryKey{}, try), l)
 	_, err := d.callNode(cctx, p)
 	switch {
-	case !try.called && ctx.Err() != nil:
-		return heldNotSent, "" // the manager stopping before the node was asked: it waits again
+	case !try.called && (ctx.Err() != nil || errors.Is(err, errLaneNotDispatched)):
+		return heldNotSent, "" // stopped or lane-wait timed out before the node was asked: it waits again
 	case !try.called:
 		return heldRefused, heldReason(l, err)
 	case try.err == nil:
@@ -1623,7 +1667,7 @@ func (d *Devices) heldUnshare(ctx context.Context, r *heldRow, receipt *devicewi
 	if store == nil || receipt == nil {
 		return
 	}
-	_ = store.SettleShareSubmission(ctx, receipt.Submission.ID, receipt.MachineID, r.SessionID, "failed")
+	_ = store.SettleShareSubmission(ctx, string(receipt.Submission.ID), receipt.MachineID, r.SessionID, "failed")
 }
 
 // heldRPCError is a Retry's or Delete's error for the assistant's routes: coded, in ctx's language.

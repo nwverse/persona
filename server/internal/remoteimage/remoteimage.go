@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -281,6 +282,18 @@ func (f *Fetcher) serve(ctx context.Context, caller, sub, id string, size int, f
 	}
 }
 
+// Fit is fit (render.go) within the decode slots the fetches use: decoding may hold a large picture in memory, so a
+// burst of pictures sent to the channels waits its turn rather than decoding all at once. A wait ends with ctx.
+func (f *Fetcher) Fit(ctx context.Context, src []byte, most int) (*Image, error) {
+	select {
+	case f.decodes <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-f.decodes }()
+	return fit(src, most)
+}
+
 // make fetches (or finds) the source, draws the size and keeps it.
 func (f *Fetcher) make(ctx context.Context, caller, sub, id string, size int, out string, fetch func(context.Context) ([]byte, error)) (*Image, error) {
 	src, err := f.source(ctx, caller, sub, id, fetch)
@@ -370,8 +383,21 @@ func (f *Fetcher) given(ctx context.Context, get func(context.Context) ([]byte, 
 	return data, nil
 }
 
-// Drop forgets everything kept in sub (a source uninstalled, or its data deleted).
-func (f *Fetcher) Drop(sub string) { f.cache.drop(sub) }
+// Drop forgets everything kept in sub (a source uninstalled, or its data deleted), including remembered Make failures.
+func (f *Fetcher) Drop(sub string) {
+	if sub == "" || !validSub(sub) {
+		return
+	}
+	f.cache.drop(sub)
+	prefix := "\x00" + sub + "\x00"
+	f.mu.Lock()
+	for id := range f.failed {
+		if strings.HasPrefix(id, prefix) {
+			delete(f.failed, id)
+		}
+	}
+	f.mu.Unlock()
+}
 
 // failedLately is the error an address failed with in the last failedFor, if any.
 func (f *Fetcher) failedLately(addr string) *Error {

@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,6 +23,17 @@ import (
 // extension_name). The apps already out there still call /api/v1/plugins/… and /api/v1/admin/plugins…: those paths are
 // rewritten to the new ones and answered with the keys they have always read, and every such call is counted, so the
 // compatibility layer can go once nobody calls it (kept at least until 2027-05-05).
+
+func extensionConfigExpectedRevision(reg *extension.Registry, snapshot *extension.Extension, raw json.RawMessage) (string, error) {
+	if raw == nil {
+		// Older editors provide no draft revision. Use the revision of the record this request is editing.
+		_, revision := reg.ConfigSnapshot(snapshot)
+		return revision, nil
+	}
+	var revision string
+	err := json.Unmarshal(raw, &revision)
+	return revision, err
+}
 
 // legacyExtensionsKey marks a request that came in under an old path.
 type legacyExtensionsKey struct{}
@@ -163,7 +176,10 @@ type legacyUIPlace struct {
 	// Group as on the new path: an app old enough for these keys reads no group and ignores it
 	Group *extension.UIGroup `json:"group,omitempty"`
 	// IconColor as on the new path; such an app ignores it too
-	IconColor string `json:"icon_color,omitempty"`
+	IconColor  string                  `json:"icon_color,omitempty"`
+	NavIconURL string                  `json:"nav_icon_url,omitempty"`
+	WebBundle  *extwire.WebBundlePlace `json:"-"`
+	FallbackUI string                  `json:"-"`
 }
 
 func legacyUIPlaces(us []UIPlace) []legacyUIPlace {
@@ -185,22 +201,80 @@ func uiPlacesOut(r *http.Request, us []UIPlace) any {
 	return us
 }
 
-// legacyDetail is ExtensionDetail as the old paths have always answered it: its ui with the old keys.
-type legacyDetail struct {
+type extensionDetailResponse struct {
 	ExtensionDetail
+	SetupGuide *wire.SetupGuideSpec      `json:"setup_guide,omitempty"`
+	Secrets    []extensionSecretResponse `json:"secrets,omitempty"`
+}
+
+type extensionSecretResponse struct {
+	ExtensionSecretView
+	Section string `json:"section,omitempty"`
+}
+
+// legacyDetail uses the old keys for its ui.
+type legacyDetail struct {
+	extensionDetailResponse
 	UI []legacyUIPlace `json:"ui,omitempty"`
 }
 
-// detailOut is d for r: the old keys under an old path.
+// detailOut is d for r: the old keys under an old path. Entry-list editors require an explicit capability opt-in;
+// raw configuration stays intact, but older clients cannot turn object entries into destructive string-list controls.
 func detailOut(r *http.Request, d ExtensionDetail) any {
-	if !legacyExtensionRequest(r) {
-		return d
+	entryLists := r.URL.Query().Get("entry_lists") == "1"
+	if !entryLists && d.Form != nil {
+		form := *d.Form
+		form.Fields = slices.DeleteFunc(slices.Clone(d.Form.Fields), func(f extension.Field) bool { return f.EntryList() })
+		d.Form = &form
 	}
-	l := legacyDetail{ExtensionDetail: d}
+	out := extensionDetailResponse{ExtensionDetail: d, Secrets: detailSecrets(d, entryLists)}
+	if d.manifest != nil {
+		out.SetupGuide = d.manifest.SetupGuide.Spec()
+	}
+	if !legacyExtensionRequest(r) {
+		return out
+	}
+	l := legacyDetail{extensionDetailResponse: out}
 	if len(d.UI) > 0 {
 		l.UI = legacyUIPlaces(d.UI)
 	}
 	return l
+}
+
+func detailSecrets(d ExtensionDetail, entryLists bool) []extensionSecretResponse {
+	if len(d.Secrets) == 0 {
+		return nil
+	}
+	fixedSections := map[string]string{}
+	if d.manifest != nil {
+		for _, spec := range d.manifest.Secrets {
+			if section := spec.Section.String(); section != "" {
+				fixedSections[spec.Name] = section
+			}
+		}
+	}
+	entrySections := map[string]string{}
+	if entryLists && d.Form != nil {
+		for _, field := range d.Form.Fields {
+			if field.EntryList() && field.Secret != nil {
+				if section := field.Secret.Section.String(); section != "" {
+					entrySections[field.Name] = section
+				}
+			}
+		}
+	}
+	secrets := make([]extensionSecretResponse, 0, len(d.Secrets))
+	for _, secret := range d.Secrets {
+		section := fixedSections[secret.Name]
+		if secret.List != "" {
+			if !entryLists {
+				continue
+			}
+			section = entrySections[secret.List]
+		}
+		secrets = append(secrets, extensionSecretResponse{ExtensionSecretView: secret, Section: section})
+	}
+	return secrets
 }
 
 // legacyMarketView is MarketView as the old paths have always answered it.
@@ -219,6 +293,7 @@ type legacyMarketView struct {
 	AddedAt            time.Time           `json:"added_at"`
 	Official           bool                `json:"official,omitempty"`
 	Signature          MarketSignatureView `json:"signature"`
+	TrustedKeys        map[string]string   `json:"trusted_keys,omitempty"`
 }
 
 // marketOut is v for r: the old keys under an old path.
@@ -295,8 +370,11 @@ func withExtensionEnv(env []string) []string {
 }
 
 // extensionConfigs are hub.json's extensions: "extensions", then the old "plugins" (an id in both is taken from
-// "extensions").
+// "extensions"). Legacy entries warn once at manager startup and keep this merge behavior for one release.
 func (c *Config) extensionConfigs(logf func(string, ...any)) []ExtensionConfig {
+	if len(c.LegacyExtensions) > 0 {
+		logf("manager.json: plugins is deprecated; use extensions instead (plugins will stop being read after the one-release warning window)")
+	}
 	out := slices.Clone(c.Extensions)
 	for _, e := range c.LegacyExtensions {
 		if slices.ContainsFunc(out, func(x ExtensionConfig) bool { return x.ID == e.ID }) {

@@ -1,6 +1,11 @@
 package prompts
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
 
 func RenderAgentSessionName() string { return render("agents/session_name", nil) }
 
@@ -28,6 +33,16 @@ type TaskContinuation struct {
 }
 
 func RenderTaskContinuation(t TaskContinuation) string { return render("agents/task_continuation", t) }
+
+// SentinelRecovery is the deterministic hub instruction sent to a supervised agent after its turn ended on the
+// runtime "No response requested." sentinel (#18675), telling it to inspect partial state and resume.
+type SentinelRecovery struct {
+	Marker  string
+	Attempt int
+	Cap     int
+}
+
+func RenderSentinelRecovery(r SentinelRecovery) string { return render("agents/sentinel_recovery", r) }
 
 // RenderPlanFirstTaskConstraint carries a task's self-planning requirement in its first prompt, for launches whose
 // thinking-effort setting the underlying model does not act on: the prompt is the only lever there.
@@ -119,6 +134,28 @@ func RenderAgentWake(w AgentWake) string {
 // reset and its CLI did not say it goes on by itself (agents/limit_continue, docs/assistant/agent-work.md "Usage limits").
 func RenderAgentLimitContinue(language string) string {
 	return render("agents/limit_continue", struct{ Language string }{language})
+}
+
+// RenderRuntimeStepDesyncContinue is what the manager sends a conversation whose runtime cancelled the turn's own queued
+// tool steps (proto.TurnErrorRuntimeStepDesync, docs/assistant/agent-work.md "Runtime step desync"), once per input:
+// tools are the names of the steps that did not run, never their arguments. collision is a desync where a step may
+// have run twice or out of order (two runtime processes on one conversation): no tools are named, and the model checks
+// what already happened before repeating anything.
+func RenderRuntimeStepDesyncContinue(language string, tools []string, collision bool) string {
+	return render("agents/runtime_step_desync_continue", struct {
+		Language, Tools string
+		Collision       bool
+	}{language, strings.Join(tools, ", "), collision})
+}
+
+// LimitFallbackMarker starts agents/limit_fallback_continue in every language: ParseInjected knows it by this line.
+const LimitFallbackMarker = "<persona-limit-fallback />"
+
+// RenderLimitFallbackContinue is what the manager sends a conversation a usage limit stopped, once it moved the
+// conversation to a backup launcher (agents/limit_fallback_continue, docs/assistant/agent-work.md "Usage limits: a
+// backup launcher"). It goes in as the backup's first turn, after the switch's summary of what went before.
+func RenderLimitFallbackContinue(language string) string {
+	return render("agents/limit_fallback_continue", struct{ Language string }{language})
 }
 
 // AgentAnswer is the user's answers to the hub's decision card, sent on to the agent (agents/answer).
@@ -234,6 +271,7 @@ type AgentReview struct {
 	Scope    string   // what the diff is compared with, one line
 	Diff     string   // the capped diff text
 	Omitted  int      // files left out of the diff once the budget ran out
+	Focus    string   // owner-approved focus for automatic review
 }
 
 func RenderAgentReview(r AgentReview) string { return render("agents/review", r) }
@@ -248,6 +286,15 @@ type DispatchTask struct {
 
 func RenderDispatchTask(t DispatchTask) string { return render("agents/dispatch_task", t) }
 
+type A2AMessage struct {
+	ID, Sender, State, Text string
+	Language                string
+	Executable              string // a verified node executable, encoded as a JSON string, never shell code
+	Request                 bool
+}
+
+func RenderA2AMessage(t A2AMessage) string { return render("agents/a2a_message", t) }
+
 // TaskSuccessor is the first message of an agent Persona starts for a task whose agents have all stopped (#4754): who
 // worked on it before and its last reply, then the user's message on the task (agents/task_successor).
 type TaskSuccessor struct {
@@ -260,9 +307,17 @@ type TaskSuccessor struct {
 
 func RenderTaskSuccessor(t TaskSuccessor) string { return render("agents/task_successor", t) }
 
+// TaskLeader is what the task leader's note knows of how its Agent reaches its tools.
+type TaskLeader struct {
+	// Terminal: the assignment's verified entry is the terminal one (TaskHandoff.Terminal), named in the handoff note
+	// before this one; the note then says how task_plan and task_review run through it (#12136). False keeps the text
+	// an Agent with the Persona MCP gets.
+	Terminal bool
+}
+
 // RenderTaskLeader is what follows the prompt of a task whose agent is a task leader (agents/task_leader, #3656): that it
 // can hand direct workers to task_plan and how their reports reach it.
-func RenderTaskLeader() string { return render("agents/task_leader", struct{}{}) }
+func RenderTaskLeader(l TaskLeader) string { return render("agents/task_leader", l) }
 
 // RenderTaskWorker is what follows the prompt of a worker a task leader handed out (agents/task_worker).
 func RenderTaskWorker() string { return render("agents/task_worker", struct{}{}) }
@@ -271,7 +326,18 @@ func RenderTaskWorker() string { return render("agents/task_worker", struct{}{})
 // should get is named by its absolute path, never pasted as text. It is always asked for, unlike the closeout form,
 // which depends on a switch. language is the user's language by its own name; empty keeps the original Chinese.
 func RenderTaskFiles(language string) string {
-	return render("agents/task_files", struct{ Language string }{language})
+	return renderTaskFiles(language, false)
+}
+
+func RenderSlimTaskFiles(language string) string {
+	return renderTaskFiles(language, true)
+}
+
+func renderTaskFiles(language string, slim bool) string {
+	return render("agents/task_files", struct {
+		Language string
+		Slim     bool
+	}{language, slim})
 }
 
 func RenderWorkspaceRepositories(rows, language string) string {
@@ -283,14 +349,40 @@ type TaskHandoff struct {
 	Language   string // the caller's reply language; empty keeps the existing default
 	MCP        bool   // the selected launcher has the existing scoped Persona MCP tools
 	Executable string // a verified node executable, encoded as a JSON string, never shell code
+	Readonly   bool   // omit PR delivery guidance for read-only work
 }
 
+// Terminal: the entry rendered is the terminal one (`personad tool` through the verified Executable), not the MCP
+// tools, which win when both are known (agents/task_handoff).
+func (h TaskHandoff) Terminal() bool { return !h.MCP && h.Executable != "" }
+
 func RenderTaskHandoff(h TaskHandoff) string { return render("agents/task_handoff", h) }
+
+type SlimTaskHandoff struct {
+	TaskHandoff
+	HasTodo       bool
+	UnderLeader   bool
+	Continues     string
+	Investigation bool
+	PlanFirst     bool
+}
+
+func RenderSlimTaskHandoff(h SlimTaskHandoff) string { return render("agents/task_handoff_slim", h) }
 
 // RenderWorkerSupervise is the supervision message a task leader's agent gets about its workers (agents/worker_supervise,
 // assistant/task_leader.go): what each task of its own needs, from the same entries a conversation's message lists.
 func RenderWorkerSupervise(entries []SuperviseEntry) string {
 	return render("agents/worker_supervise", struct{ Entries []SuperviseEntry }{entries})
+}
+
+// workerSuperviseHeadRe is the first line of agents/worker_supervise, exactly as it renders.
+var workerSuperviseHeadRe = lazyre.New(`^Persona · supervision: [0-9]+ (?:of the worker tasks you handed out with task_plan need you|updates need your attention)\. This message is not from the user\.$`)
+
+// IsWorkerSupervise says whether text is a supervision message a task leader's agent got (RenderWorkerSupervise),
+// read by its first line: the manager types it into the leader's terminal with nothing else that marks it (#24235).
+func IsWorkerSupervise(text string) bool {
+	head, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	return workerSuperviseHeadRe.MatchString(head)
 }
 
 // AgentCloseoutRequired is what an agent is told when its stop is held for a missing closeout (#3612).
@@ -327,4 +419,24 @@ type AgentCloseoutBrief struct {
 
 func RenderAgentCloseoutBrief(c AgentCloseoutBrief) string {
 	return render("agents/closeout_brief", c)
+}
+
+// AgentWaitUnscheduled retains the Agent's report and asks its supervisor to own an unbound wait.
+type AgentWaitUnscheduled struct {
+	Lang string
+	Text string
+}
+
+func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
+	return render("agents/wait_unscheduled", w)
+}
+
+// RenderPlaceholderReplyResume is what the manager sends a supervised task's agent whose turn ended with only a
+// runtime's whole-reply placeholder ("No response requested.") while its task is still open
+// (agents/placeholder_reply_resume, #18675): attempt of most bounded resumes before its supervisor is told.
+func RenderPlaceholderReplyResume(language string, attempt, most int) string {
+	return render("agents/placeholder_reply_resume", struct {
+		Language      string
+		Attempt, Most int
+	}{language, attempt, most})
 }

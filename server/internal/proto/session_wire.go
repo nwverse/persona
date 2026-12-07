@@ -21,7 +21,10 @@ import (
 // fields differ from them (a field added, renamed, retyped or retagged by a change that did not update this file),
 // appendSession leaves every session to the reflect encoder: the session is sent whole, only slower, until its line
 // here and this hash are brought up to date. TestSessionWireMatchesReflect fails meanwhile and prints the new hash.
-const sessionWireLayout = 0xb0d3dbf6c057b07e
+// Derive the merged layout only after proving that it is the union of both incoming
+// schemas. Removing either new field must reproduce the layout from the branch that
+// did not add it. Any subsequent Session change still fails the layout comparison.
+var sessionWireLayout = uint64(0x71f622dac0a01a73)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -34,14 +37,14 @@ func sessionLayout() uint64 {
 // too, each type under its own layout hash: while one's fields differ from the ones written here, its values are left to
 // the reflect encoder (value), the rest of the session still written here.
 const (
-	backgroundWireLayout   = 0x2c6a40db481222e7
+	backgroundWireLayout   = 0x44955fb8a9be769e
 	subagentWireLayout     = 0xbf84f2ee699de074
 	workflowToolWireLayout = 0x56c71f2c71223998
 )
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x5c86aa0f845c6013
+const hierarchyWireLayout = 0xc5cc2cba13454de4
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -136,6 +139,20 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		w.str(`"pending_effort":`, *s.PendingEffort, false)
 	}
 	w.boolean(`"effort_change_failed":`, s.EffortChangeFailed, true)
+	w.boolean(`"context_restart_recommended":`, s.ContextRestartRecommended, true)
+	w.boolean(`"off_launcher":`, s.OffLauncher, true)
+	w.boolean(`"native_turn_verified":`, s.NativeTurnVerified, true)
+	w.boolean(`"auto_degraded":`, s.AutoDegraded, true)
+	w.boolean(`"unseen_result":`, s.UnseenResult, true)
+	if s.SpaceRole != SessionSpaceOrdinary {
+		w.str(`"space_role":`, string(s.SpaceRole.PaneSpaceRole()), false)
+	}
+	if s.BackgroundStalledSince != 0 {
+		w.time(`"background_stalled_since":`, s.BackgroundStalledSince.Time())
+	}
+	if s.ForegroundStalledSince != 0 {
+		w.time(`"foreground_stalled_since":`, s.ForegroundStalledSince.Time())
+	}
 	if s.Ultracode != nil {
 		w.boolean(`"ultracode":`, *s.Ultracode, false)
 	}
@@ -148,7 +165,6 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	}
 	w.integer(`"context_tokens":`, int64(s.ContextTokens), true)
 	w.integer(`"context_window":`, int64(s.ContextWindow), true)
-	w.integer(`"output_tokens":`, int64(s.OutputTokens), true)
 	w.strs(`"efforts":`, s.Efforts)
 	w.str(`"service_tier":`, s.ServiceTier, true)
 	if len(s.ServiceTiers) > 0 {
@@ -280,6 +296,7 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.strs(`"also_open_in":`, s.AlsoOpenIn)
 	w.str(`"host":`, s.Host, true)
 	if h := s.Hierarchy; h != nil { // sessionWire's hierarchy members, keys of the row itself (compatibility.go)
+		w.str(`"quota_scope":`, h.QuotaScope, true)
 		w.boolean(`"hidden_by_directory":`, h.HiddenByDirectory, true)
 		if h.CompletedTodo != nil {
 			w.value(`"completed_todo":`, h.CompletedTodo)
@@ -288,10 +305,15 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		if !h.StartedAt.IsZero() {
 			w.time(`"started_at":`, h.StartedAt)
 		}
+		w.str(`"creation_id":`, h.CreationID, true)
 		w.str(`"asking_parent_session_id":`, h.AskingParentSessionID, true)
 		w.str(`"folded_under":`, h.FoldedUnder, true)
+		w.str(`"folded_under_machine_id":`, h.FoldedUnderMachineID, true)
 		w.str(`"folded_as":`, h.FoldedAs, true)
 		w.str(`"folded_side":`, h.FoldedSide, true)
+		w.str(`"parent_machine_id":`, h.ParentMachineID, true)
+		w.str(`"a2a_task_id":`, h.A2ATaskID, true)
+		w.str(`"subagent_origin":`, h.SubagentOrigin, true)
 		if c := h.Children; c != nil {
 			w.key(`"children":`)
 			w.open()
@@ -317,8 +339,41 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 				w.value(`"background_ended":`, &h.BackgroundEnded)
 			}
 		}
+		if h.ContextBreakdown != nil {
+			w.value(`"context_breakdown":`, h.ContextBreakdown)
+		}
 		w.boolean(`"deleted":`, h.Deleted, true)
+		w.integer(`"output_tokens":`, int64(h.OutputTokens), true)
+		if h.View != nil {
+			w.value(`"view":`, h.View)
+		}
+		w.boolean(`"botmux_external_trigger":`, h.BotmuxExternalTrigger, true)
+		w.str(`"botmux_external_trigger_reason":`, string(h.BotmuxExternalTriggerReason), true)
+		if h.PromptCache != nil {
+			w.value(`"prompt_cache":`, h.PromptCache)
+		}
+		if !h.ContextSampleAt.IsZero() {
+			w.time(`"context_sample_at":`, h.ContextSampleAt)
+		}
+		if len(h.Routes) > 0 {
+			w.value(`"routes":`, &h.Routes)
+		}
+		if h.RouteLease != nil {
+			w.value(`"route_lease":`, h.RouteLease)
+		}
+		w.boolean(`"external_turn":`, h.ExternalTurn, true)
+		if h.ArchiveSource != nil {
+			w.value(`"archive_source":`, h.ArchiveSource)
+		}
+		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
+		if h.TopicSummary != nil {
+			w.value(`"topic_summary":`, h.TopicSummary)
+		}
+		w.str(`"execution_machine_id":`, string(h.ExecutionMachineID), true)
+		w.str(`"activity_summary":`, h.ActivitySummary, true)
+		w.str(`"activity_original":`, h.ActivityOriginal, true)
 	}
+	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)
 	return append(w.b, '}'), w.ok
 }
@@ -379,6 +434,19 @@ func (w *wireWriter) strs(k string, v []string) {
 	w.b = append(w.b, ']')
 }
 
+// currentSummary writes the derived one-line progress text without allocating. A Session does not store the field:
+// it is omitted for every non-working row and for a working row with no visible activity or last text.
+func (w *wireWriter) currentSummary(s *Session) {
+	src := currentSummarySource(s)
+	if src == "" {
+		return
+	}
+	var buf [currentSummaryMax * utf8.UTFMax]byte
+	text := appendCurrentSummaryText(buf[:0], src)
+	w.key(`"current_summary":`)
+	w.b = appendWireBytes(w.b, text)
+}
+
 // time writes t as time.Time's MarshalJSON does (RFC 3339 with nanoseconds); a year it refuses is left to it.
 func (w *wireWriter) time(k string, t time.Time) {
 	if y := t.Year(); y < 0 || y > 9999 {
@@ -413,8 +481,8 @@ func (w *wireWriter) backgroundTasks(list []BackgroundTask) {
 		}
 		t := &list[i]
 		w.open()
-		w.str(`"id":`, t.ID, false)
-		w.str(`"kind":`, t.Kind, false)
+		w.str(`"id":`, string(t.ID), false)
+		w.str(`"kind":`, string(t.Kind), false)
 		w.str(`"description":`, t.Description, true)
 		w.str(`"command":`, t.Command, true)
 		w.str(`"output_file":`, t.OutputFile, true)
@@ -422,14 +490,15 @@ func (w *wireWriter) backgroundTasks(list []BackgroundTask) {
 		if t.ExpiresAt != nil {
 			w.time(`"expires_at":`, *t.ExpiresAt)
 		}
-		w.str(`"run_id":`, t.RunID, true)
-		w.str(`"status":`, t.Status, true)
+		w.str(`"run_id":`, string(t.RunID), true)
+		w.str(`"status":`, string(t.Status), true)
 		if t.EndedAt != nil {
 			w.time(`"ended_at":`, *t.EndedAt)
 		}
 		if t.ExitCode != nil {
 			w.integer(`"exit_code":`, int64(*t.ExitCode), false)
 		}
+		w.boolean(`"moved_from_foreground":`, t.MovedFromForeground, true)
 		w.close()
 	}
 	w.b = append(w.b, ']')
@@ -530,6 +599,53 @@ func appendWireString(b []byte, s string) []byte {
 		switch {
 		case r == utf8.RuneError && n == 1:
 			b = append(append(b, s[start:i]...), "\ufffd"...)
+		case r == '\u2028' || r == '\u2029':
+			b = append(append(b, s[start:i]...), '\\', 'u', '2', '0', '2', wireHex[r&0xf])
+		default:
+			i += n
+			continue
+		}
+		i += n
+		start = i
+	}
+	return append(append(b, s[start:]...), '"')
+}
+
+// appendWireBytes writes valid UTF-8 bytes as appendWireString writes the same text, without converting them to a
+// string.
+func appendWireBytes(b, s []byte) []byte {
+	b = append(b, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				i++
+				continue
+			}
+			b = append(b, s[start:i]...)
+			switch c {
+			case '"', '\\':
+				b = append(b, '\\', c)
+			case '\b':
+				b = append(b, '\\', 'b')
+			case '\f':
+				b = append(b, '\\', 'f')
+			case '\n':
+				b = append(b, '\\', 'n')
+			case '\r':
+				b = append(b, '\\', 'r')
+			case '\t':
+				b = append(b, '\\', 't')
+			default:
+				b = append(b, '\\', 'u', '0', '0', wireHex[c>>4], wireHex[c&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, n := utf8.DecodeRune(s[i:])
+		switch {
 		case r == '\u2028' || r == '\u2029':
 			b = append(append(b, s[start:i]...), '\\', 'u', '2', '0', '2', wireHex[r&0xf])
 		default:

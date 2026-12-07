@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,19 +14,6 @@ import (
 
 // New messages from other people on a task's GitHub thread go straight to the task's agent, with supervisor fallbacks
 // (#7346 and #9916, supervise_inbox.go inboxToAgent).
-
-const linkedPRURL = "https://github.com/example/repo/pull/12"
-
-// agentTask is a supervised task of conv1 whose agent is the secretary sec00001 on box.
-func agentTask(t *testing.T, s *Service, f *fakeHub) Todo {
-	t.Helper()
-	secretary(f)
-	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001",
-		"text": "修登录崩溃", "task": map[string]any{"title": "修登录崩溃", "done_when": []string{"PR 合并"}}}); err != nil {
-		t.Fatal(err)
-	}
-	return onlyTodo(s)
-}
 
 // linkedPRItem is a GitHub PR thread linked to task todo, a new comment just received.
 func linkedPRItem(s *Service, todo, last, preview string) *InboxItem {
@@ -191,5 +180,95 @@ func TestInboxDeliveredCommentDoesNotHideFailedAgentDelivery(t *testing.T) {
 	}
 	if got := sentToAgent(f)[before:]; len(got) != 1 || !strings.Contains(got[0], "the second comment was delivered") || strings.Contains(got[0], "the first comment was not delivered") {
 		t.Fatalf("only the second comment should reach the agent: %q", got)
+	}
+}
+
+func TestInboxReviewsKeepReachingSupervisorAfterAcceptance(t *testing.T) {
+	s, f := newQuietService(t)
+	turnInboxSignalsOn(t, s)
+	ctx := t.Context()
+	task := agentTask(t, s, f)
+	s.setTaskStage(ctx, task.ID, "review", linkedPRURL)
+	now := time.Now().UTC()
+	s.todos.mu.Lock()
+	current := s.todos.todos[task.ID]
+	current.DoneAt = &now
+	current.Supervision.State = reviewAccepted
+	current.Supervision.Reviews = []TaskReview{{Verdict: reviewAccepted, At: now}}
+	s.todos.mu.Unlock()
+
+	it := linkedPRItem(s, "", "review:1", "Add a regression case for an expired request.")
+	it.Connector.ThreadState = "open"
+	b := &s.inbox
+	b.mu.Lock()
+	b.items[it.ID] = it
+	b.mu.Unlock()
+	before := len(sentToAgent(f))
+	s.linkInboxTaskURLs(ctx)
+	waitFor(t, "first post-acceptance review", func() bool { return len(f.notices()) == 1 })
+	s.linkInboxTaskURLs(ctx) // delivery is deduplicated across repeated collections of the same review
+
+	b.mu.Lock()
+	receive(b, it, "review:2", "Check the empty-state wording as well.", 1)
+	b.mu.Unlock()
+	s.linkInboxTaskURLs(ctx)
+	waitFor(t, "second post-acceptance review", func() bool { return len(f.notices()) == 2 })
+	notices := f.notices()
+	if !strings.Contains(notices[0], "Add a regression case") || !strings.Contains(notices[1], "Check the empty-state wording") ||
+		!strings.Contains(notices[1], "待办已验收") || !strings.Contains(notices[1], linkedPRURL) {
+		t.Fatalf("notices: %q", notices)
+	}
+	// A third review waits behind the supervisor's turn. Closing the PR before the queue drains retires it.
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	b.mu.Lock()
+	receive(b, it, "review:3", "Please check the final wording.", 1)
+	b.mu.Unlock()
+	s.linkInboxTaskURLs(ctx)
+	waitFor(t, "post-acceptance review to queue", func() bool { return s.queuedFor("conv1") == 1 })
+	b.mu.Lock()
+	it.Connector.ThreadState = "closed"
+	b.mu.Unlock()
+	drainQueuedDigest(t, s, f)
+	if len(f.notices()) != 2 || s.queuedFor("conv1") != 0 {
+		t.Fatalf("queued review after PR closure: notices=%q queue=%d", f.notices(), s.queuedFor("conv1"))
+	}
+	if after := todoNow(s, task.ID); after.DoneAt == nil || !acceptanceStands(after) || len(sentToAgent(f)) != before {
+		t.Fatalf("post-acceptance notifications changed the work: %+v, sends=%v", after.Supervision, sentToAgent(f))
+	}
+}
+
+func TestAcceptedTaskFeedbackDoesNotFollowClosedOrUnrelatedPRs(t *testing.T) {
+	for _, state := range []string{"closed", "merged", "other PR", "cancelled", "unknown state"} {
+		t.Run(state, func(t *testing.T) {
+			s, _ := newQuietService(t)
+			turnInboxSignalsOn(t, s)
+			task := supervisedTodo(t, s, "Fix the timer")
+			ctx := t.Context()
+			s.setTaskStage(ctx, task.ID, "review", linkedPRURL)
+			now := time.Now().UTC()
+			s.todos.mu.Lock()
+			current := s.todos.todos[task.ID]
+			current.DoneAt = &now
+			current.Supervision.State = reviewAccepted
+			current.Supervision.Reviews = []TaskReview{{Verdict: reviewAccepted, At: now}}
+			if state == "cancelled" {
+				current.CancelledAt = &now
+			}
+			s.todos.mu.Unlock()
+
+			it := linkedPRItem(s, task.ID, "review:1", "A new comment on the patch.")
+			switch state {
+			case "closed", "merged":
+				it.Connector.ThreadState = state
+			case "other PR":
+				it.Connector.URL, it.Connector.ThreadState = "https://github.com/example/other/pull/12", "open"
+			case "cancelled":
+				it.Connector.ThreadState = "open"
+			}
+			s.superviseInbox(ctx, []*InboxItem{it}, nil)
+			if _, ok := pendingInbox(s, task.ID); ok || it.Agent.signaledOf != "" {
+				t.Fatal("this feedback was treated as routable")
+			}
+		})
 	}
 }

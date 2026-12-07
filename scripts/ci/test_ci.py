@@ -163,6 +163,18 @@ class PathTests(unittest.TestCase):
         self.assertTrue(paths.select([".github/workflows/release.yml"])["image"])
         self.assertTrue(paths.select([".github/workflows/hub-image.yml"])["image"])
 
+    def test_cross_client_tracking_yaml_selects_scripts_only_while_spec_fixtures_keep_platform_lanes(self):
+        tracking_only = paths.select(["spec/cross-client-tracking.yaml"])
+        self.assertTrue(tracking_only["scripts"])
+        for lane in ("server", "web", "android", "apple", "core", "runtimes", "desktop", "image"):
+            self.assertFalse(tracking_only[lane], lane)
+
+        fixture = paths.select(["spec/fixtures/input-clip/cases.json"])
+        for lane in ("server", "android", "apple", "runtimes", "scripts", "image"):
+            self.assertTrue(fixture[lane], lane)
+
+        self.assertTrue(all(paths.select(["spec/cross-client-tracking.yaml"], all_platforms=True).values()))
+
 
 class PullRequestBaseTests(unittest.TestCase):
     """A PR is compared with the base branch as it is now, not where the PR was opened.
@@ -268,6 +280,18 @@ class ManualWorkflowTests(unittest.TestCase):
                     self.assertEqual(set(triggers['pull_request']), {'types'})
                     self.assertCountEqual(triggers['pull_request']['types'],
                                           ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'])
+                elif workflow.name == 'harmony-native.yml':
+                    self.assertEqual(set(triggers), {'workflow_dispatch', 'pull_request'})
+                    self.assertEqual(set(triggers['pull_request']), {'types'})
+                    self.assertCountEqual(triggers['pull_request']['types'],
+                                          ['opened', 'labeled', 'synchronize', 'reopened'])
+                    jobs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)['jobs']
+                    self.assertTrue(jobs)
+                    for job_name, job in jobs.items():
+                        with self.subTest(job=job_name):
+                            self.assertIn("github.event_name == 'workflow_dispatch'", job.get('if', ''))
+                            self.assertIn("contains(github.event.pull_request.labels.*.name, 'harmony-native')",
+                                          job.get('if', ''))
                 else:
                     self.assertIn('workflow_dispatch', triggers)
                     automatic = {event: value for event, value in triggers.items()
@@ -278,7 +302,7 @@ class ManualWorkflowTests(unittest.TestCase):
         full = ci.split('      full:\n', 1)[1].split('      lanes:\n', 1)[0]
         self.assertIn('type: boolean', full)
         self.assertIn('default: true', full)
-        selection = ci.split('      - id: paths\n', 1)[1].split('\n  server:\n', 1)[0]
+        selection = ci.split('      - id: paths\n', 1)[1].split('\n  guards:\n', 1)[0]
         self.assertIn('CI_FULL: ${{ inputs.full }}', selection)
         self.assertIn('if [ "$CI_FULL" = true ]; then', selection)
         self.assertIn('python3 scripts/ci/paths.py --all', selection)
@@ -291,6 +315,57 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertIn('run: python3 scripts/ci/required.py', gate)
         self.assertNotIn('continue-on-error:', ci)
         self.assertNotIn('pull_request', ci)
+
+    def test_a_guard_failure_never_skips_a_platform_lane(self):
+        root = Path(__file__).resolve().parents[2]
+        jobs = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
+        platforms = ('server', 'web', 'android', 'apple', 'core', 'runtimes', 'desktop', 'scripts')
+        # Display names other tools and people look for stay as they were; the old combined job is split in two.
+        self.assertEqual({name: jobs[name].get('name') for name in ('changes', 'guards', 'apple', 'required')},
+                         {'changes': 'Manual path selection', 'guards': 'Manual repository guards',
+                          'apple': 'iOS and Watch', 'required': 'CI required'})
+        guards = jobs['guards']
+        self.assertEqual(guards['needs'], 'changes')
+        self.assertNotIn('if', guards)
+        run = [step for step in guards['steps'] if step.get('run') == 'scripts/ci/guards.sh']
+        self.assertEqual(len(run), 1)
+        self.assertEqual(run[0]['name'], 'Repository guards')
+        # One base per run: the guards check the commit path selection resolved, not a second origin/main.
+        self.assertEqual(run[0]['env'], {'CI_BASE_SHA': '${{ needs.changes.outputs.base }}'})
+        self.assertEqual(jobs['changes']['outputs']['base'], '${{ steps.base.outputs.base }}')
+        self.assertNotIn('guards.sh', str(jobs['changes']['steps']))
+        for name in platforms:
+            with self.subTest(platform=name):
+                self.assertEqual(jobs[name]['needs'], 'changes')
+        needs = {name: [job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])
+                 for name, job in jobs.items()}
+        dependents = sorted(name for name, needed in needs.items() if 'guards' in needed)
+        self.assertEqual(dependents, ['required'])
+        self.assertEqual(jobs['required']['needs'], ['changes', 'guards', *platforms])
+
+    def test_required_reads_only_needs_from_a_shallow_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        required_job = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['required']
+        checkout = next(step for step in required_job['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(checkout['with'], {'persist-credentials': 'false'},
+                         'the default depth fetches one commit instead of every branch')
+        tree = ast.parse((root / 'scripts/ci/required.py').read_text())
+        imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                    for alias in node.names}
+        self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow checkout has no history for git or subprocesses')
+
+    def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
+        # Path selection, the guards (commit privacy range, migration freeze, ratchets) and the scripts shards read
+        # history and the base, but only a few files at the base: a blobless clone of every branch and tag, with each
+        # blob a check reads at the base fetched on demand, skips the screenshot branches' contents (#12753).
+        root = Path(__file__).resolve().parents[2]
+        ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
+        scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
+        for name, job in (('changes', ci['changes']), ('guards', ci['guards']), ('scripts', scripts['scripts'])):
+            with self.subTest(job=name):
+                checkout = next(step for step in job['steps'] if step.get('uses') == 'actions/checkout@v4')
+                self.assertEqual(checkout['with'],
+                                 {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
 
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
@@ -434,6 +509,7 @@ class RequiredTests(unittest.TestCase):
         needs = {name: {"result": "skipped"} for name in outputs}
         needs["scripts"] = {"result": "success"}
         needs["changes"] = {"result": "success", "outputs": outputs}
+        needs["guards"] = {"result": "success"}
         return needs
 
     def test_only_unselected_checks_can_skip(self):
@@ -460,10 +536,27 @@ class RequiredTests(unittest.TestCase):
             needs['apple']['result'] = ios_result
             self.assertTrue(required.failures(needs))
 
-    def test_guard_failure_never_passes(self):
+    def test_path_selection_failure_never_passes(self):
         needs = self.needs()
         needs["changes"]["result"] = "failure"
-        self.assertTrue(required.failures(needs))
+        self.assertIn("path selection did not succeed: failure", required.failures(needs))
+
+    def test_guard_failure_never_passes(self):
+        for result in ("failure", "cancelled", "skipped", None):
+            with self.subTest(result=result):
+                needs = self.needs()
+                needs["guards"]["result"] = result
+                self.assertEqual(required.failures(needs), [f"repository guards did not succeed: {result}"])
+        needs = self.needs()
+        del needs["guards"]
+        self.assertEqual(required.failures(needs), ["repository guards did not succeed: None"])
+
+    def test_a_guard_failure_and_a_lane_failure_are_both_reported(self):
+        needs = self.needs()
+        needs["guards"]["result"] = "failure"
+        needs["scripts"]["result"] = "failure"
+        self.assertEqual(required.failures(needs),
+                         ["repository guards did not succeed: failure", "scripts: selected but failure"])
 
 
 class DesktopWorkflowTests(unittest.TestCase):
@@ -472,7 +565,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         ci = (root / '.github/workflows/ci.yml').read_text()
         self.assertIn('uses: ./.github/workflows/desktop-test.yml', ci)
         self.assertIn('desktop: ${{ steps.paths.outputs.desktop }}', ci)
-        self.assertIn('needs: [changes, server, web, android, apple, core, runtimes, desktop, scripts]', ci)
+        self.assertIn('needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]', ci)
         workflow = yaml.load((root / '.github/workflows/desktop-test.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['jobs']), {'linux', 'macos', 'windows', 'update'})
         self.assertEqual(workflow['on']['workflow_call'], '')
@@ -508,14 +601,24 @@ class AppleWorkflowTests(unittest.TestCase):
         self.assertIn('      lane: ios', ios)
         self.assertNotIn('apple_macos', workflow)
         gate = workflow.split('\n  required:\n', 1)[1]
-        self.assertIn('needs: [changes, server, web, android, apple, core, runtimes, desktop, scripts]', gate)
+        self.assertIn('needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]', gate)
         self.assertNotIn('apple_macos', gate)
         self.assertNotIn('continue-on-error:', workflow)
 
     def test_reusable_lane_uses_quoted_environment_not_script_interpolation(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/apple-test.yml').read_text()
-        self.assertIn('options: [ios]', workflow)
+        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.lane == 'ios18'", workflow)
+        # The PersonaVision smoke (#19557) runs only when its lane is picked: never in the main job, nor for CI's ios lane.
+        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
+        vision = workflow.split('\n  vision:\n', 1)[1].split('\n  ios-core-only:\n', 1)[0]
+        self.assertIn("    if: inputs.lane == 'vision'\n", vision)
+        self.assertIn('run: scripts/ci/apple.sh vision', vision)
+        floor = workflow.split('\n  ios18:\n', 1)[1]
+        for required in ('runs-on: macos-15', '/Applications/Xcode_26.3.app/Contents/Developer',
+                         'run: scripts/ci/apple.sh ios18', 'timeout-minutes: 150'):
+            self.assertIn(required, floor)
         self.assertIn('APPLE_CI_LANE: ${{ inputs.lane }}', workflow)
         self.assertIn('run: scripts/ci/apple.sh "$APPLE_CI_LANE"', workflow)
         self.assertNotIn('continue-on-error:', workflow)
@@ -549,7 +652,8 @@ class PostgresCleanupTests(unittest.TestCase):
                 shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
                 copy_go_trimpath(root)
                 # Run the real entrypoint and EXIT trap without starting Docker or Go tests.
-                (root / "common.sh").write_text("""ci_run() {
+                (root / "common.sh").write_text("""ci_run() { ci_run_step "$@"; }
+ci_run_step() {
   local label="$1"
   shift 2
   case "$label" in
@@ -580,6 +684,36 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
                 self.assertEqual(list(fixtures.iterdir()), [])
 
 
+class ServerShardBudgetTests(unittest.TestCase):
+    def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
+        cases = [(lane, lane.removeprefix("core-"), "900" if "managers" in lane else "600", lane.startswith("core-"))
+                 for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
+        for lane, shard, seconds, core in cases:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixtures = root / "fixtures"
+                fixtures.mkdir()
+                shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
+                copy_go_trimpath(root)
+                log = root / "steps"
+                (root / "common.sh").write_text("""ci_run() {
+  printf '%s|%s|%s\n' "$1" "$2" "$GOFLAGS" >> "$FIXTURE_STEPS"
+}
+""")
+                docker = root / "docker"
+                docker.write_text("#!/bin/sh\nexit 0\n")
+                docker.chmod(0o755)
+                environment = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                                   TMPDIR=str(fixtures), FIXTURE_STEPS=str(log), GOFLAGS="-mod=readonly")
+                result = subprocess.run(["bash", str(root / "server.sh"), lane], cwd=root,
+                                        env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
+                steps = [line.split("|", 2) for line in log.read_text().splitlines()]
+                flags = "-mod=readonly -trimpath" + (" -tags=persona_core_only" if core else "")
+                self.assertEqual([step for step in steps if step[0] == label], [[label, seconds, flags]])
+
+
 def copy_go_trimpath(root):
     """server.sh composes GOFLAGS with scripts/test/go_trimpath.sh, relative to the repository root it runs from."""
     (root / "scripts/test").mkdir(parents=True)
@@ -595,7 +729,8 @@ class ServerGoFlagsTests(unittest.TestCase):
             shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
             copy_go_trimpath(root)
             log = root / "steps"
-            (root / "common.sh").write_text("""ci_run() {
+            (root / "common.sh").write_text("""ci_run() { ci_run_step "$@"; }
+ci_run_step() {
   printf '%s|%s|%s\\n' "$1" "$GOFLAGS" "$*" >> "$FIXTURE_STEPS"
 }
 """)

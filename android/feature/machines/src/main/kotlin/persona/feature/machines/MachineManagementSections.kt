@@ -17,6 +17,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AgentLauncher
+import persona.core.contracts.isTraeCliId
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.engines.Engines
@@ -95,7 +96,8 @@ internal fun LazyListScope.machineControls(
     }
     item("engine") {
         JGroupItem(GroupPosition.of(first, rows)) {
-            JRow(stringResource(R.string.machines_engine), leadingIcon = PhIcons.TerminalWindow, value = Engines.currentLabel(machine).text(), onClick = onEngine)
+            // A set of several engines (set up on the web) is named in full: "herdr + Orca + Paseo" (#17052).
+            JRow(stringResource(R.string.machines_engine), leadingIcon = PhIcons.TerminalWindow, value = Engines.summary(machine).text(), onClick = onEngine)
         }
     }
     if (botmux != null) item("botmux") {
@@ -183,11 +185,12 @@ internal fun LazyListScope.machineLaunchers(online: Boolean, state: MachineActio
     }
     itemsIndexed(launchers, key = { _, it -> "launcher-${it.name}" }, contentType = { _, _ -> "launcher" }) { index, launcher ->
         val model = launcherModel(launcher)
+        val title = if (isTraeCliId(launcher.name) || isTraeCliId(launcher.agentType)) launcher.title else launcher.name
         JGroupItem(GroupPosition.of(index, launchers.size)) {
             JRow(chevron = onLauncher != null, onClick = onLauncher?.let { open -> { open(launcher.name) } }, trailing = if (model == null) null else ({
                 Text(model, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
             })) {
-                Text(launcher.name, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, style = PersonaTheme.type.code, color = PersonaTheme.palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

@@ -8,11 +8,17 @@ struct AssistantDeps {
     var toast: (Toast) -> Void
     /// Show a conversation in the Persona tab (a task that was run now).
     var open: (SessionKey) -> Void
+    /// A successful local intake change; tests keep this side effect isolated.
+    var intakeChanged: () -> Void = {}
 
     static var live: AssistantDeps {
         let model = AppModel.shared
-        return AssistantDeps(api: { model.api }, report: { model.show($0) }, toast: { model.toast = $0 },
+        var deps = AssistantDeps(api: { model.api }, report: { model.show($0) }, toast: { model.toast = $0 },
                              open: { model.openAssistantConversation($0) })
+        #if os(iOS)
+        deps.intakeChanged = { Task { await HealthIntakeSync.shared.refresh(model: model) } }
+        #endif
+        return deps
     }
 }
 
@@ -37,6 +43,8 @@ struct AssistantDeps {
     /// The latest read: an older one that answers after it doesn't land.
     @ObservationIgnored private var reads = 0
     private var api: APIClient? { client ?? deps.api() }
+    /// The scoped assistant client backing this list, shared with the task editor for Cron previews.
+    var scopedAPI: APIClient? { api }
 
     init(deps: Deps = .live) { self.deps = deps }
 
@@ -85,8 +93,12 @@ struct AssistantDeps {
     /// a failure reports and reloads what the hub has.
     func save(_ t: Item) async -> Item? {
         guard let api else { return nil }
-        if let i = tasks.firstIndex(where: { $0.id == t.id && !t.id.isEmpty }) {
-            withAnimation(Theme.Motion.standard) { tasks[i] = t }
+        let existingIndex = tasks.firstIndex { $0.id == t.id && !t.id.isEmpty }
+        let previous = existingIndex.map { tasks[$0] }
+        if let i = existingIndex {
+            var optimistic = t
+            optimistic.includesPush = true
+            withAnimation(Theme.Motion.standard) { tasks[i] = optimistic }
         }
         do {
             if centralModels == nil {
@@ -97,7 +109,11 @@ struct AssistantDeps {
                     centralModels = false
                 }
             }
-            let saved = try await api.saveTask(t, includesModelSettings: centralModels != true)
+            var outbound = t
+            if let previous {
+                outbound.includesPush = (t.push ?? "") != (previous.push ?? "")
+            }
+            let saved = try await api.saveTask(outbound, includesModelSettings: centralModels != true)
             if let i = tasks.firstIndex(where: { $0.id == saved.id }) { tasks[i] = saved } else { tasks.append(saved) }
             return saved
         } catch {
@@ -134,14 +150,16 @@ struct AssistantDeps {
     }
 }
 
-/// Memory: the assistant's memory files, newest first, and deleting one. `space` "health" is the health space's own
+/// Memory: the assistant's cards, newest first, with editing and deletion. `space` "health" is the health space's own
 /// memory (Health › Health Memory, docs/assistant/health.md); nil the assistant's.
 @Observable final class AssistantMemoryModel {
     private(set) var files: [APIClient.MemoryFile] = []
+    private(set) var entries: [AssistantMemoryEntry] = []
     private(set) var loaded = false
     private(set) var error: String?
     let space: String?
     @ObservationIgnored private let deps: AssistantDeps
+    @ObservationIgnored private var revision = 0
 
     init(space: String? = nil, deps: AssistantDeps = .live) {
         self.space = space
@@ -150,23 +168,59 @@ struct AssistantDeps {
 
     func load() async {
         guard let api = deps.api() else { return }
+        revision += 1
+        let ticket = revision
         do {
-            files = try await api.assistantMemory(space: space)
+            let loadedFiles = try await api.assistantMemory(space: space, cards: true)
+            guard ticket == revision else { return }
+            files = loadedFiles
+            entries = AssistantMemoryEntry.list(loadedFiles)
             error = nil
+            loaded = true
         } catch {
+            guard ticket == revision else { return }
             self.error = error.shown ?? self.error
+            loaded = true
         }
-        loaded = true
     }
 
-    func delete(_ name: String) async {
-        guard let api = deps.api() else { return }
+    /// Another hub or assistant is current while the view stays open: clear and reload from the new scope.
+    func restart() async {
+        revision += 1
+        files = []
+        entries = []
+        error = nil
+        loaded = false
+        await load()
+    }
+
+    func edit(_ entry: AssistantMemoryEntry, _ edit: APIClient.MemoryEdit) async -> Bool {
+        guard let api = deps.api() else { return false }
+        do {
+            let file = try await api.editMemory(name: entry.id, edit: edit, space: space)
+            files = files.map { $0.name == entry.id ? file : $0 }
+            entries = AssistantMemoryEntry.list(files)
+            Haptics.success()
+            return true
+        } catch {
+            deps.report(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func delete(_ name: String) async -> Bool {
+        guard let api = deps.api() else { return false }
         do {
             try await api.deleteMemory(name: name, space: space)
             Haptics.success()
+            files.removeAll { $0.name == name }
+            entries.removeAll { $0.id == name }
             await load()
+            return true
         } catch {
             deps.report(error)
+            return false
         }
     }
 }

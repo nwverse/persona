@@ -66,4 +66,30 @@ class ContinuityFoldFlowTest {
         assertEquals(listOf(2, 3, 5, 6), snapshot.items.map { it.seq })
         assertTrue(snapshot.items.none { it.kind == "fold" })
     }
+
+    @Test fun emptyFoldRangeFailsWithoutDroppingFoldAndAllowsRetryRecovery() = runTest {
+        var attempts = 0
+        val transport = FakeChatTransport().also { it.fetch = { query ->
+            if (query.fromSeq != null) {
+                attempts++
+                if (attempts == 1) ItemsResponse(emptyList(), more = false, history = "h")
+                else ItemsResponse(listOf(work(2), work(3)), more = false, history = "h")
+            } else ItemsResponse(listOf(fold(2)), history = "h", toSeq = 3)
+        } }
+        val repository = HubChatRepository(transport, FakeConnection(), FakeItemsCache(CachedChat()), FakeSessions(), backgroundScope)
+        var snapshot = ChatSnapshot()
+        backgroundScope.launch { repository.observe(key).collect { snapshot = it } }
+        runCurrent()
+
+        val failed = runCatching { repository.expandFold(key, 2, 3) }.exceptionOrNull()
+        assertNotNull("An empty fold range must fail instead of unfolding nothing", failed)
+        runCurrent()
+        assertEquals(listOf("fold:2#0"), snapshot.items.map { it.id })
+
+        val retried = repository.expandFold(key, 2, 3)
+        runCurrent()
+        assertEquals(listOf(2, 3), retried.map { it.seq })
+        assertEquals(listOf(2, 3), snapshot.items.map { it.seq })
+        assertTrue(snapshot.items.none { it.kind == "fold" })
+    }
 }

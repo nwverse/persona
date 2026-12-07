@@ -19,10 +19,17 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// interactionPayloadIn is the alert for a new interaction, written in l. `category` must match a
-// UNNotificationCategory the app registers (apple/Persona/App/NotificationActions.swift): that is what puts Allow /
-// Deny / Approve on the notification, and the buttons answer `interaction_id` through the resolve API.
+// interactionPayloadIn is the alert for a new interaction, written in l, at the card's own push level
+// (proto.Interaction.PushLevel). `category` must match a UNNotificationCategory the app registers
+// (apple/Persona/App/NotificationActions.swift): that is what puts Allow / Deny / Approve on the notification, and the
+// buttons answer `interaction_id` through the resolve API.
 func interactionPayloadIn(l i18n.Lang, ix proto.Interaction, machine string) map[string]any {
+	return interactionPayloadAt(l, ix, machine, ix.PushLevel)
+}
+
+// interactionPayloadAt is interactionPayloadIn at the push level the manager asked for: its interruption level
+// follows the card's urgency (cardInterruption, #18008), so only blocking approvals break through Focus.
+func interactionPayloadAt(l i18n.Lang, ix proto.Interaction, machine, level string) map[string]any {
 	title := ""
 	if key, ok := map[string]string{
 		proto.IxElicitation: "push.elicitation_title",
@@ -33,15 +40,24 @@ func interactionPayloadIn(l i18n.Lang, ix proto.Interaction, machine string) map
 	if ix.Kind == proto.IxElicitation && ix.MCPServerName != "" {
 		title = i18n.T(l, "push.elicitation_server_title", i18n.Args{"server": ix.MCPServerName})
 	}
+	if ix.Kind == proto.IxQuestion && ix.Agent == "claude" { // Claude Code's question names it; push.question_title names no model (#18530)
+		title = i18n.T(l, "push.agent_asks", i18n.Args{"agent": "Claude"})
+	}
 	if ix.ToolName == "ask_user" {
 		title = i18n.T(l, "push.assistant_asks")
 	}
 	if ix.ToolName == workCardTool { // the manager asks on an agent's behalf (agents_link.go)
 		title = i18n.T(l, "push.decide_title")
 	}
-	name := map[string]string{"codex": "Codex", "traex": "TRAEX"}[ix.Agent]
+	name := map[string]string{"codex": "Codex", "traex": "TRAE CLI", "traecli": "TRAE CLI", "trae-cli": "TRAE CLI"}[ix.Agent]
 	if name == "" && ix.Agent != "" && ix.Agent != "claude" {
 		name = ix.AgentLabel // an agent runtime's card (docs/integrations/runtimes.md): "DSH needs your permission"
+		if ix.Agent == "paseo" {
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "traex", "traecli", "trae-cli", "trae cli":
+				name = "TRAE CLI"
+			}
+		}
 	}
 	if name != "" {
 		switch ix.Kind {
@@ -68,7 +84,7 @@ func interactionPayloadIn(l i18n.Lang, ix proto.Interaction, machine string) map
 		body += i18n.T(l, "push.delegate_recommend_suffix", i18n.Args{"answer": d.Recommend})
 	}
 	subtitle := transcript.Title(ix.SessionTitle)
-	if inHealth(ix.Cwd) { // a health conversation's card: the lock screen does not say what it is about (assistant.go)
+	if inSpace(ix.Cwd) { // a space conversation's card: the lock screen does not say what it is about (assistant.go)
 		subtitle, body = i18n.T(l, "push.health_title"), i18n.T(l, "push.health_body")
 	}
 	if ix.Private { // a Just me turn's card (proto.Interaction.Private): the room may see the phone
@@ -87,9 +103,12 @@ func interactionPayloadIn(l i18n.Lang, ix proto.Interaction, machine string) map
 			"sound":              "default",
 			"thread-id":          ix.SessionID,
 			"category":           category,
-			"interruption-level": "time-sensitive",
+			"interruption-level": cardInterruption(level, ix),
 		},
 		"interaction_id": ix.ID, "machine_id": ix.MachineID, "session_id": ix.SessionID,
+	}
+	if !ix.CreatedAt.IsZero() {
+		out["interaction_created_at"] = ix.CreatedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if q, ok := askQuestion(ix); ok {
 		labels := make([]string, len(q.Options))
@@ -104,7 +123,7 @@ func interactionPayloadIn(l i18n.Lang, ix proto.Interaction, machine string) map
 // askQuestion selects cards a notification can answer without opening the app: the manager's view of a to-do lets
 // the same cards be answered from its row (proto.Interaction.OneTapQuestion).
 func askQuestion(ix proto.Interaction) (proto.Question, bool) {
-	if q, ok := ix.OneTapQuestion(); ok && !inHealth(ix.Cwd) {
+	if q, ok := ix.OneTapQuestion(); ok && !inSpace(ix.Cwd) {
 		return q, true
 	}
 	return proto.Question{}, false
@@ -266,7 +285,7 @@ func decidePayloadIn(owner, machineID, machine, sessionID, title, text string, t
 		"sound":              "default",
 		"thread-id":          sessionID,
 		"category":           decideCategory,
-		"interruption-level": "time-sensitive",
+		"interruption-level": interruptionDecide,
 	}
 	if todo.Lockscreen != "" {
 		if todo.Ask != "" {
@@ -282,11 +301,17 @@ func decidePayloadIn(owner, machineID, machine, sessionID, title, text string, t
 			td["lockscreen"], aps["category"] = assistantwire.OwnerAskLockscreenOpenOnly, decideOpenCategory
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"aps":        aps,
 		"machine_id": machineID, "session_id": sessionID,
 		"todo": td,
 	}
+	// Top-level todo_id (without interaction_id) lets iOS recall delivered to-do decision pushes on todo-ask:<id>
+	// without NotificationWithdrawal.stale ever sweeping unanswered decisions (#13916). Older apps ignore it.
+	if todo.ID != "" {
+		out["todo_id"] = todo.ID
+	}
+	return out
 }
 
 // decideOptions are the option labels a decision's push carries: whole (the extension offers a label it can show, or

@@ -130,6 +130,9 @@ nonisolated enum CallOrigin: String, Equatable, Sendable {
     var presented = false
     /// Why a call to Persona could not be placed (the page's alert: title, message, Open Settings); the page clears it.
     var refusal: VoiceUnavailableNote?
+    /// The hub's speech setup steps a call to Persona refused for want of a voice service opened instead of the alert
+    /// (#23926); the sheet clears it.
+    var speechSetup: CallSpeechSetup?
     /// Where the call's sound goes (receiver, speaker, Bluetooth…), as the session has it.
     let route = CallRoute()
 
@@ -348,9 +351,10 @@ nonisolated enum CallOrigin: String, Equatable, Sendable {
     }
 
     /// A call that never reached the system (refused before Start): it ends with `note`, the page goes, and the note
-    /// is what the app shows (`refusal`). Not for an attempt that is over already (hung up while it waited for the hub or
-    /// the microphone prompt): a newer call's page and alert stay as they are.
-    func refuse(_ call: PersonaCall, note: VoiceUnavailableNote?) {
+    /// is what the app shows (`refusal`), or the hub's speech setup steps when `setup` is given (`speechSetup`, #23926).
+    /// Not for an attempt that is over already (hung up while it waited for the hub or the microphone prompt): a newer
+    /// call's page and alert stay as they are.
+    func refuse(_ call: PersonaCall, note: VoiceUnavailableNote?, setup: CallSpeechSetup? = nil) {
         guard call.phase.isLive else {
             Self.log.notice("call \(call.id.uuidString, privacy: .public): a refusal after it ended, not shown")
             return
@@ -358,7 +362,8 @@ nonisolated enum CallOrigin: String, Equatable, Sendable {
         _ = call.machine.handle(.settled(.failed), at: clock.now)
         call.note = note?.title
         call.sync()
-        refusal = note
+        refusal = setup == nil ? note : nil
+        speechSetup = setup
         presented = false
         finish(call)
         noteLive()
@@ -660,7 +665,7 @@ nonisolated enum CallOrigin: String, Equatable, Sendable {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             LiveCallGate.sessionQueue.async {
                 do {
-                    try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                    try AudioSessionBroker.shared.setCategory(.playAndRecord, mode: .voiceChat, options: options)
                 } catch {
                     PersonaCalls.log.notice("call: the audio category: \(error.localizedDescription, privacy: .public)")
                 }
@@ -693,20 +698,21 @@ nonisolated enum CallOrigin: String, Equatable, Sendable {
     /// Persona hears its own through `PhoneVoiceAudio`).
     private func watchInterruptions() {
         guard interruptions == nil else { return }
-        interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil,
-                                                               queue: .main) { @Sendable [weak self] note in
-            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
+        interruptions = AudioSessionBroker.shared.observeInterruptions(queue: .main) { @Sendable [weak self] event in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 for call in self.calls where call.kind.isUrgent && call.phase.isLive {
-                    if type == .began { self.dispatch(call, .interruptionBegan) } else if type == .ended { self.dispatch(call, .interruptionEnded) }
+                    switch event {
+                    case .began: self.dispatch(call, .interruptionBegan)
+                    case .ended: self.dispatch(call, .interruptionEnded)
+                    }
                 }
             }
         }
     }
 
     private func stopWatchingInterruptions() {
-        if let interruptions { NotificationCenter.default.removeObserver(interruptions) }
+        if let interruptions { AudioSessionBroker.shared.removeObserver(interruptions) }
         interruptions = nil
     }
 

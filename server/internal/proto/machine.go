@@ -1,6 +1,11 @@
 package proto
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/sessionhost"
+)
 
 type Machine struct {
 	ID string `json:"id"`
@@ -35,12 +40,18 @@ type Machine struct {
 	// protocol, or a required capability missing: update the node) or node_protocol_new (it needs a newer manager).
 	NodeProtocol     int    `json:"node_protocol,omitempty"`
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
+	// SessionImagePreview is available through this hub on nodes that announced it.
+	SessionImagePreview bool `json:"session_image_preview,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.
 	Deploying   bool   `json:"deploying,omitempty"`
 	DeployError string `json:"deploy_error,omitempty"`
 	// CanDeploy is explicit so clients can distinguish an older hub without capability reporting.
-	CanDeploy    *bool  `json:"can_deploy,omitempty"`
+	CanDeploy *bool `json:"can_deploy,omitempty"`
+	// DeploySource is the verified program used for this deployment, when known.
+	DeploySource string `json:"deploy_source,omitempty"`
 	DeployReason string `json:"deploy_reason,omitempty"`
+	// UpdateManagedBy names the external bundle updater (e.g., Persona Link.app) when node updates are bundle-managed.
+	UpdateManagedBy UpdateManagedBy `json:"update_managed_by,omitempty"`
 	// DeployNoPackage: the node itself could be updated from here, and what stops it is the hub's side: no node build it
 	// can send for its platform now (none, or the release site cannot be reached; DeployReason says which): not a node
 	// to reinstall (#10566).
@@ -72,6 +83,9 @@ type Machine struct {
 	EngineDefault         string        `json:"engine_default"`
 	EngineSuggested       *EngineChoice `json:"engine_suggested,omitempty"`
 	EngineSetsUnsupported bool          `json:"engine_sets_unsupported,omitempty"`
+	// Desktop: its own desktop over VNC, for a Linux computer while the screen-share module is on (#18142, Desktop);
+	// nil otherwise and from an older manager.
+	Desktop *Desktop `json:"desktop,omitempty"`
 	// Computer: operating it through Cua Driver, while the plugin cua is on and it is a Mac (Computer).
 	Computer *Computer `json:"computer,omitempty"`
 	// Browser: its ego lite, while the plugin ego is on and it is a Mac (Browser).
@@ -84,9 +98,18 @@ type Machine struct {
 	// FileTransfer: whether files may be sent to this computer to keep and between it and others (#3065,
 	// docs/protocol/file-transfer.md). Always set by a manager that knows the feature; nil (from an older one) is off.
 	FileTransfer *MachineFileTransfer `json:"file_transfer,omitempty"`
+	// OrcaChatStarts: "Start new Agents as Orca chats" (#17650, docs/integrations/engines.md "Orca chats as New Agent's
+	// default"), on or off, set only while Orca is in the computer's engine set, where it applies; absent otherwise and
+	// from an older manager (the apps then offer no switch). Changed with PUT …/orca-chat-starts.
+	OrcaChatStarts OrcaChatStarts `json:"orca_chat_starts,omitempty"`
 	// ClaudePlugin: the Persona plugin for Claude Code on it, as its node last said (docs/operations/link.md "Claude
 	// Code plugin"); nil from an older node or one that has not checked.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// NodeInstance: the node process the manager talks to now (NodeInfo.Instance), while the machine is online; nil
+	// while offline, from an older node and from an older manager. A new id after a deploy says the node really
+	// restarted.
+	NodeInstance  *NodeInstance `json:"node_instance,omitempty"`
+	LegacyRunners int           `json:"legacy_runners,omitempty"`
 	// Hub mesh (docs/server/mesh.md): the hub that connects to this machine (its owner), its name, the machine's own id
 	// (~/.persona/machine-uid, empty for an old node or one never reached) and how the hub the client talks to gets
 	// there. A hub without peers fills them in for its own machines too.
@@ -98,6 +121,38 @@ type Machine struct {
 	// is a member hub's; the machine detail and the admin page show them.
 	Paths []MachinePath `json:"paths,omitempty"`
 }
+
+// OrcaChatStarts is Machine.OrcaChatStarts, a closed set: the switch "Start new Agents as Orca chats" on a computer
+// where it applies. The zero value is absent: Orca is not in the computer's engine set, or the manager is older. A
+// client reads a value it does not know as absent (no switch), so a later state is never shown as on or off.
+type OrcaChatStarts string
+
+const (
+	OrcaChatStartsOn  OrcaChatStarts = "on"
+	OrcaChatStartsOff OrcaChatStarts = "off"
+)
+
+// Valid: one of the set (absent is not).
+func (s OrcaChatStarts) Valid() bool { return s == OrcaChatStartsOn || s == OrcaChatStartsOff }
+
+// OrcaChatStartsOf is the switch's state where it applies.
+func OrcaChatStartsOf(on bool) OrcaChatStarts {
+	if on {
+		return OrcaChatStartsOn
+	}
+	return OrcaChatStartsOff
+}
+
+// UpdateManagedBy identifies an external bundle updater (such as Persona Link.app) that replaces the entire .app bundle.
+type UpdateManagedBy string
+
+const (
+	// UpdateManagedByPersonaLinkApp indicates updates are managed atomically by Persona Link.app.
+	UpdateManagedByPersonaLinkApp UpdateManagedBy = "persona_link_app"
+)
+
+// Valid reports whether m is a recognized UpdateManagedBy value.
+func (m UpdateManagedBy) Valid() bool { return m == UpdateManagedByPersonaLinkApp }
 
 // MachineRoute is how the center reaches a machine now (docs/archive/operations/plan-hub-center.md 5): via one of its own ways (local |
 // service | link | ssh | tailcat, hops 0) or through a member hub (hub, hops 1); RTTMS is the node's round trip
@@ -183,26 +238,31 @@ type NodeInfo struct {
 	// Protocol, ProtocolMin and Capabilities are the node protocol handshake (internal/nodeproto, docs/protocol/protocol.md
 	// "Node handshake"): the node protocol it speaks, the oldest manager protocol it answers, and what it can do.
 	// Nodes from before the handshake leave all three out (protocol 0); managers from before it ignore them.
-	Protocol           int      `json:"protocol,omitempty"`
-	ProtocolMin        int      `json:"protocol_min,omitempty"`
-	Capabilities       []string `json:"capabilities,omitempty"`
-	NodeUpdate         bool     `json:"node_update,omitempty"`
-	NodeUpdateReason   string   `json:"node_update_reason,omitempty"`
-	ModelConfiguration bool     `json:"model_configuration,omitempty"`
-	Hostname           string   `json:"hostname"`
-	OS                 string   `json:"os"`
-	Arch               string   `json:"arch"`
-	Home               string   `json:"home"`
-	DataDir            string   `json:"data_dir,omitempty"`
-	HerdrVersion       string   `json:"herdr_version"`
-	ClaudeVersion      string   `json:"claude_version"`
-	Version            string   `json:"version"`
-	System             *System  `json:"system,omitempty"`
+	Protocol           int                 `json:"protocol,omitempty"`
+	ProtocolMin        int                 `json:"protocol_min,omitempty"`
+	Capabilities       []string            `json:"capabilities,omitempty"`
+	NodeUpdate         bool                `json:"node_update,omitempty"`
+	NodeUpdateReason   string              `json:"node_update_reason,omitempty"`
+	UpdateManagedBy    UpdateManagedBy     `json:"update_managed_by,omitempty"`
+	UpdateDraining     *NodeUpdateDraining `json:"update_draining,omitempty"`
+	ModelConfiguration bool                `json:"model_configuration,omitempty"`
+	Hostname           string              `json:"hostname"`
+	OS                 string              `json:"os"`
+	Arch               string              `json:"arch"`
+	Home               string              `json:"home"`
+	DataDir            string              `json:"data_dir,omitempty"`
+	HerdrVersion       string              `json:"herdr_version"`
+	ClaudeVersion      string              `json:"claude_version"`
+	Version            string              `json:"version"`
+	System             *System             `json:"system,omitempty"`
 	// Program is the program the node runs as (nodeproto.ProgramPersonad / ProgramPersonaNode) and Executable the file
 	// it runs from: an update brings the same kind of program, to that file. Older nodes leave both out (personad, at the
 	// machine's remote_bin).
 	Program    string `json:"program,omitempty"`
 	Executable string `json:"executable,omitempty"`
+	// Edition is the edition the node was built as (nodeproto.Edition): left out by a full build and by every node
+	// from before editions, "core" by a core-only one. An update brings a build of the same edition, never the other.
+	Edition nodeproto.Edition `json:"edition,omitempty"`
 	// Engine is the engine the node drives now; Engines, what it found (proto.Machine.Engines). Older nodes leave
 	// both out.
 	Engine  string   `json:"engine,omitempty"`
@@ -221,6 +281,12 @@ type NodeInfo struct {
 	// BuiltinPrograms are the extensions' programs built into this node (cua, ego): the hub asks them over
 	// plugin.node.call (node/builtin.go). An older node leaves it out, and the hub asks it by the old method names.
 	BuiltinPrograms []string `json:"builtin_programs,omitempty"`
+	// BuiltinHandoffs are the built-in program ids this node lets an installed package of the same id replace (#16271):
+	// while such a package runs with a live lease, plugin.node.call {id, method, params} and the legacy direct
+	// connector.* methods answer from it; otherwise the built-in program answers as before. An older node leaves it
+	// out, and the hub then never starts such a package there. Only ids in node/builtin.go's builtinHandoffs are
+	// announced (imessage); cua, ego and iphone are never handed off.
+	BuiltinHandoffs []string `json:"builtin_handoffs,omitempty"`
 	// Clipboard: whether the node reaches a clipboard where it runs (clipboard.get / clipboard.set, capability
 	// clipboard). An older node leaves it out.
 	Clipboard *ClipboardSupport `json:"clipboard,omitempty"`
@@ -231,6 +297,76 @@ type NodeInfo struct {
 	// ClaudePlugin is the Persona plugin for Claude Code there (claudeplugin.go): nil from older nodes and from a
 	// node that has not checked yet.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// Instance is the node process answering now (capability node_instance_v1, docs/protocol/protocol.md "Node
+	// handshake"): a new id every time the process starts, so a manager tells a restarted or exec'd node (same PID,
+	// maybe the same version) from the one it talked to before. Older nodes leave it out.
+	Instance *NodeInstance `json:"instance,omitempty"`
+	// Runners is optional inventory. Hot-update nodes report both counters after handover,
+	// including explicit zeroes; missing counters never authorize confirmation.
+	Runners           []NodeRunner `json:"runners,omitempty"`
+	RunnersBefore     *int         `json:"runners_before,omitempty"`
+	RunnersReattached *int         `json:"runners_reattached,omitempty"`
+	// Handover is the latest SessionHost hot-handover report (capability session_host_v1,
+	// server/internal/sessionhost): generation, session counts, manifest digests and any
+	// verification failure details. Older nodes leave it out.
+	Handover *sessionhost.Report `json:"handover,omitempty"`
+	// Signing is the Mac code-signing state of this node's executable (#21415): nil off macOS and when the
+	// probe is unavailable. It is informational for the signing-setup offer; no capability gates it.
+	Signing *NodeSigning `json:"signing,omitempty"`
+}
+
+// NodeRunner describes one conversation hosted outside the node process.
+type NodeRunner struct {
+	Session       string    `json:"session"`
+	RunnerVersion string    `json:"runner_version"`
+	Protocol      int       `json:"protocol"`
+	Since         time.Time `json:"since"`
+}
+
+// NodeInstance names one run of a node process. ID is a random UUIDv4 made when the process starts (an in-place exec
+// that keeps the PID makes a new one); PID is the operating system's process id; StartedAt is when this process image
+// started, in UTC. It identifies the process only: nothing about the node's state rides on it.
+type NodeInstance struct {
+	ID        NodeInstanceID `json:"id"`
+	PID       int            `json:"pid"`
+	StartedAt time.Time      `json:"started_at"`
+}
+
+// NodeInstanceID is NodeInstance.ID: a UUIDv4 naming one run of a node process, never another kind of id.
+type NodeInstanceID string
+
+// Valid: an id, a positive PID and a start time are all there (a node that sends less is read as not reporting one).
+func (i *NodeInstance) Valid() bool {
+	return i != nil && i.ID != "" && i.PID > 0 && !i.StartedAt.IsZero()
+}
+
+// NodeSigning reports the Mac code-signing state of the running node program (#21415). A self-built hub that
+// redeploys a Linux-built darwin node ships the Go linker's ad-hoc signature (identifier a.out, cdhash requirement),
+// so every update resets the TCC privacy grants the owner gave; node-signing.json plus a keychain certificate makes
+// every build meet one stable designated requirement. The node reports this so the hub and clients can offer to turn
+// signing on instead of the owner meeting a fresh permission prompt after every redeploy. The field is omitted on
+// non-darwin nodes and when the probe cannot run; older hubs ignore it.
+type NodeSigning struct {
+	// Available is true when the node runs on macOS and the probe ran (the other fields are meaningful).
+	Available bool `json:"available"`
+	// Configured reports a readable node-signing.json naming a certificate identity.
+	Configured bool `json:"configured"`
+	// AdHoc reports the running executable carries the Go linker's ad-hoc signature (the requirement is its cdhash).
+	AdHoc bool `json:"ad_hoc"`
+	// Suggest is the offer condition: macOS, no signing setting, the running build is ad-hoc, and the login keychain
+	// lists at least one identity codesign can sign with.
+	Suggest bool `json:"suggest"`
+	// Identities are the codesigning identities this Mac's keychain offers, for the owner to pick in the offer.
+	Identities []NodeSigningIdentity `json:"identities,omitempty"`
+	// Reason carries a short diagnostics note when part of the probe failed (missing tool, timeout, bad setting).
+	Reason string `json:"reason,omitempty"`
+}
+
+// NodeSigningIdentity is one certificate this Mac can sign with: its SHA-1 fingerprint and the name
+// `security find-identity -v -p codesigning` prints (the value node-signing.json's identity accepts).
+type NodeSigningIdentity struct {
+	SHA1 string `json:"sha1"`
+	Name string `json:"name"`
 }
 
 // System is what a machine is: OS, hardware, since when it runs (sysmon; docs/server/machines.md). Read once when the node

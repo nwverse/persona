@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -10,51 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// The model-only Inbox facts in a routine briefing (briefing.go). All items and times are synthetic.
-func briefFollowingTestTime(at time.Time) *time.Time { return &at }
-
 func briefFollowingTestItem(id, state string, checkAt *time.Time) InboxItem {
 	it := InboxItem{ID: id, Title: id, Now: state}
 	if checkAt != nil {
 		it.Follow = &InboxFollow{CheckAt: checkAt}
 	}
 	return it
-}
-
-func briefFollowingTestTitles(rows []prompts.BriefFollow) []string {
-	out := make([]string, len(rows))
-	for i, r := range rows {
-		out[i] = r.Title
-	}
-	return out
-}
-
-// briefFollowingTestCopy copies every field these tests can ask the pure function to read, including pointed-to state.
-func briefFollowingTestCopy(items []InboxItem) []InboxItem {
-	out := append([]InboxItem(nil), items...)
-	for i := range out {
-		if items[i].DoneAt != nil {
-			at := *items[i].DoneAt
-			out[i].DoneAt = &at
-		}
-		if items[i].Follow != nil {
-			f := *items[i].Follow
-			if f.CheckAt != nil {
-				at := *f.CheckAt
-				f.CheckAt = &at
-			}
-			out[i].Follow = &f
-		}
-		if items[i].Handling != nil {
-			h := *items[i].Handling
-			if h.Since != nil {
-				at := *h.Since
-				h.Since = &at
-			}
-			out[i].Handling = &h
-		}
-	}
-	return out
 }
 
 // Exactly 24 hours is not over a day. Done matters, other states and incomplete handling records never enter either list.
@@ -72,7 +35,7 @@ func TestBriefFollowingWaitingAgeThreshold(t *testing.T) {
 		{ID: "nil-handling", Title: "nil-handling", Now: NowWaiting},
 		{ID: "nil-since", Title: "nil-since", Now: NowWaiting, Handling: &InboxHandling{}},
 	}
-	waiting, due := briefFollowing(items, now, time.UTC)
+	waiting, due := briefFollowing(t, items, now, time.UTC)
 	want := []prompts.BriefFollow{{Title: "25h"}}
 	if !reflect.DeepEqual(waiting, want) {
 		t.Fatalf("waiting = %+v, want %+v", waiting, want)
@@ -98,7 +61,7 @@ func TestBriefFollowingTodayUsesOwnerZoneAcrossUTCDate(t *testing.T) {
 		briefFollowingTestItem("already-due", NowWaiting, briefFollowingTestTime(now.Add(-time.Hour))),
 		briefFollowingTestItem("local-start", NowWaiting, briefFollowingTestTime(day)),
 	}
-	waiting, due := briefFollowing(items, now, loc)
+	waiting, due := briefFollowing(t, items, now, loc)
 	if len(waiting) != 0 {
 		t.Fatalf("waiting = %+v, want no rows", waiting)
 	}
@@ -118,7 +81,7 @@ func TestBriefFollowingAlwaysListsReturnedFollowUps(t *testing.T) {
 		briefFollowingTestItem("needs-you", NowNeedsYou, briefFollowingTestTime(now)),
 		briefFollowingTestItem("ordinary-waiting", NowWaiting, nil),
 	}
-	waiting, due := briefFollowing(items, now, time.UTC)
+	waiting, due := briefFollowing(t, items, now, time.UTC)
 	if len(waiting) != 0 {
 		t.Fatalf("waiting = %+v, want no rows", waiting)
 	}
@@ -142,7 +105,7 @@ func TestBriefFollowingSortsAndLimits(t *testing.T) {
 		{ID: "w-tie-a", Title: "w-tie-a", Now: NowWaiting, Handling: &InboxHandling{Since: briefFollowingTestTime(now.Add(-40 * time.Hour))}},
 		{ID: "w-mid", Title: "w-mid", Now: NowWaiting, Handling: &InboxHandling{Since: briefFollowingTestTime(now.Add(-30 * time.Hour))}},
 	}
-	waiting, _ := briefFollowing(waitingItems, now, time.UTC)
+	waiting, _ := briefFollowing(t, waitingItems, now, time.UTC)
 	wantWaiting := []string{"w-old", "w-tie-a", "w-tie-b", "w-mid", "w-new"}
 	if got := briefFollowingTestTitles(waiting); !reflect.DeepEqual(got, wantWaiting) {
 		t.Fatalf("waiting titles = %v, want %v", got, wantWaiting)
@@ -158,7 +121,7 @@ func TestBriefFollowingSortsAndLimits(t *testing.T) {
 		briefFollowingTestItem("d-nil-a", NowCheckDue, nil),
 		briefFollowingTestItem("d-tie-a", NowWaiting, briefFollowingTestTime(tie)),
 	}
-	_, due := briefFollowing(dueItems, now, time.UTC)
+	_, due := briefFollowing(t, dueItems, now, time.UTC)
 	wantDue := []string{"d-first", "d-tie-a", "d-tie-b", "d-later", "d-nil-a"}
 	if got := briefFollowingTestTitles(due); !reflect.DeepEqual(got, wantDue) {
 		t.Fatalf("due titles = %v, want %v", got, wantDue)
@@ -182,7 +145,7 @@ func TestBriefFollowingFormatsTextWithoutChangingInput(t *testing.T) {
 		{ID: "nil-follow", Title: "No follow", Now: NowFollowUpAsk},
 	}
 	before := briefFollowingTestCopy(items)
-	waiting, due := briefFollowing(items, now, time.UTC)
+	waiting, due := briefFollowing(t, items, now, time.UTC)
 	plain := prompts.BriefFollow{Title: "Weekly report needs a reply", Who: "Reviewer team", Next: "Ask for an update"}
 	if want := []prompts.BriefFollow{plain}; !reflect.DeepEqual(waiting, want) {
 		t.Fatalf("waiting = %+v, want %+v", waiting, want)
@@ -202,6 +165,7 @@ func TestBriefFollowingFormatsTextWithoutChangingInput(t *testing.T) {
 
 // A cold-start briefing loads the Inbox, then carries both lists to the model even when a card carries the other facts.
 func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
+	needsLarkLayer(t)
 	e := newBriefEnv(t)
 	setSettings(t, e.s, func(v *Settings) { v.Timezone = "UTC" })
 	waitNeedsYouIdle(t, e.s)
@@ -226,7 +190,7 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 	if !reflect.DeepEqual(facts.InboxDue, want) {
 		t.Fatalf("InboxDue = %+v, want %+v", facts.InboxDue, want)
 	}
-	text := facts.modelText()
+	text := e.s.briefModelText(facts)
 	if !facts.Card || !e.s.inbox.loaded.Load() {
 		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.loaded.Load())
 	}

@@ -38,6 +38,9 @@ final class AssistantViewModel: ExtensionViewControlling {
     }
     let key: String
     let scope: AssistantViewScope
+    private let rootRuntime: ExtensionV14Runtime
+    private var pageRuntimes: [String: ExtensionV14Runtime] = [:]
+    var v14Runtime: ExtensionV14Runtime { page.flatMap { pageRuntimes[$0] } ?? rootRuntime }
     private(set) var root: ExtensionView
     private(set) var version: Int64
     private(set) var path: [String] = []
@@ -53,6 +56,7 @@ final class AssistantViewModel: ExtensionViewControlling {
     init(key: String, scope: AssistantViewScope, view: ExtensionView, version: Int64 = 1,
          complete: Bool = true, registered: Bool = true, store: AssistantViewsStore = .shared, deps: Deps) {
         self.key = key; self.scope = scope; root = view; self.version = version
+        self.rootRuntime = ExtensionV14Runtime(view: view)
         self.complete = complete; self.registered = registered; self.store = store; self.deps = deps
         rebuildDrafts(view, previous: nil)
     }
@@ -75,8 +79,21 @@ final class AssistantViewModel: ExtensionViewControlling {
     }
     func selected(_ action: String) -> Bool { record?.kind != "html" && record?.action == action }
     func isEnabled(_ action: ExtensionAction) -> Bool {
-        let methods = [action.reply != nil, action.open != nil, action.push?.page != nil, action.pop == true].filter { $0 }.count
-        guard complete, !action.id.isEmpty, methods == 1, action.submit != true || action.reply != nil else { return false }
+        let methods = [
+            action.reply != nil,
+            action.open != nil,
+            action.push?.page != nil,
+            action.pop == true,
+            action.set != nil,
+        ].filter { $0 }.count
+        guard !action.id.isEmpty, methods == 1, action.submit != true || action.reply != nil else { return false }
+        // UI v14 Action.set mutates local View.model with zero Hub roundtrip, never combines with confirm/submit,
+        // and stays enabled during streaming and after persistent reply.
+        if let setTarget = action.set {
+            guard action.confirm?.isEmpty != false, action.submit != true else { return false }
+            return (try? ExtensionV14Expr.validateSetAction(setTarget)) != nil
+        }
+        guard complete else { return false }
         // Open, push and pop lock nothing: they stay available while a reply is waiting for confirmation or in flight.
         if action.reply != nil { return registered && record == nil && attempt == nil && pending == nil && running == nil }
         return true
@@ -86,15 +103,34 @@ final class AssistantViewModel: ExtensionViewControlling {
     func update(_ next: ExtensionView, version: Int64, complete: Bool = true) {
         guard version >= self.version else { return }
         guard version > self.version || (version == self.version && next != root) || self.complete != complete else { return }
+        let resetModel = version > self.version && next.model != root.model
         pending = nil
         rebuildDrafts(next, previous: root)
+        if !self.complete, !resetModel, next.model != root.model {
+            rootRuntime.mergeStreamModel(from: root.model, to: next.model)
+        }
+        rootRuntime.reconcile(with: next, resetModel: resetModel)
+        pageRuntimes = pageRuntimes.filter { next.pages?[$0.key] != nil }
+        for (key, runtime) in pageRuntimes {
+            if let pageView = next.pages?[key] {
+                runtime.reconcile(with: pageView, bindings: rootRuntime.bindings, resetModel: pageView.model != root.pages?[key]?.model)
+            }
+        }
         root = next; self.version = version; self.complete = complete
         path = Array(path.prefix { next.pages?[$0] != nil })
     }
 
     func perform(_ action: ExtensionAction, with chosen: [String: String] = [:]) async -> ExtensionViewModel.Outcome {
         guard isEnabled(action), Self.actions(view).contains(action) else { return .init() }
+        // Zero-roundtrip local DataModel mutation for UI v14 Action.set.
+        if let setTarget = action.set {
+            _ = v14Runtime.applySet(setTarget)
+            return .init()
+        }
         var sent = action.submit == true ? submitted : [:]
+        // Evaluate UI v14 bound Action.values against live View.model before merging component choices.
+        let resolvedActionValues = v14Runtime.resolveActionValues(for: action)
+        sent.merge(resolvedActionValues) { _, bound in bound }
         sent.merge(chosen) { _, choice in choice }
         let selection = Confirmation(action: action, page: page, values: sent, version: version)
         if action.confirm?.isEmpty == false || (changed && action.reply != nil) { pending = selection; return .init() }
@@ -182,9 +218,13 @@ final class AssistantViewModel: ExtensionViewControlling {
             return .init(url: url)
         }
         if let page = action.push?.page {
-            guard root.pages?[page] != nil else { return .init(error: String(localized: "The card's detail page no longer exists")) }
+            guard let pageView = root.pages?[page] else { return .init(error: String(localized: "The card's detail page no longer exists")) }
             guard path.count + 1 < Self.maxDepth else { return .init(error: String(localized: "Already at the card's deepest level")) }
-            path.append(page); return .init()
+            if pageRuntimes[page] == nil {
+                pageRuntimes[page] = ExtensionV14Runtime(view: pageView, bindings: rootRuntime.bindings)
+            }
+            path.append(page)
+            return .init()
         }
         if action.pop == true { back(); return .init() }
         guard action.reply != nil, registered, record == nil, attempt == nil else { return .init() }
@@ -257,6 +297,8 @@ final class AssistantViewModel: ExtensionViewControlling {
                 case .segmented(let item): actions.append(item.action)
                 case .empty(let empty): if let button = empty.button { actions.append(button.action) }
                 case .graph(let graph): actions.append(contentsOf: graph.nodes.compactMap(\.action))
+                case .scene(let scene): actions.append(contentsOf: (scene.pins ?? []).compactMap(\.action))
+                case .map(let map): actions.append(contentsOf: (map.markers ?? []).compactMap(\.action))
                 default: break
                 }
             }

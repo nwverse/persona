@@ -45,9 +45,17 @@
       "sf": "chevron.left",
       "phosphor": "caret-left"
     },
+    "backgroundMonitor": {
+      "sf": "display",
+      "phosphor": "monitor"
+    },
     "backgroundTask": {
       "sf": "gearshape.2",
       "phosphor": "gear-six"
+    },
+    "backgroundTasks": {
+      "sf": "list.clipboard",
+      "phosphor": "list-checks"
     },
     "backgroundWaiting": {
       "sf": "clock.fill",
@@ -224,6 +232,10 @@
     "filterActive": {
       "sf": "line.3.horizontal.decrease.circle.fill",
       "phosphor": "funnel-simple"
+    },
+    "fixedOrder": {
+      "sf": "list.bullet",
+      "phosphor": "list"
     },
     "folder": {
       "sf": "folder",
@@ -420,6 +432,10 @@
     "music": {
       "sf": "music.note",
       "phosphor": "music-note"
+    },
+    "muted": {
+      "sf": "bell.slash.fill",
+      "phosphor": "prohibit"
     },
     "newConversation": {
       "sf": "plus.bubble",
@@ -625,6 +641,10 @@
       "sf": "puzzlepiece.extension",
       "phosphor": "puzzle-piece"
     },
+    "someday": {
+      "sf": "moon.stars.fill",
+      "phosphor": "couch"
+    },
     "space": {
       "sf": "square.stack.3d.up",
       "phosphor": "stack"
@@ -632,6 +652,10 @@
     "spaceFilled": {
       "sf": "square.stack.3d.up.fill",
       "phosphor": "stack"
+    },
+    "speed": {
+      "sf": "bolt.fill",
+      "phosphor": "lightning"
     },
     "sshKey": {
       "sf": "key.horizontal",

@@ -37,6 +37,8 @@ const { getState } = await import("../lib/store");
 const { navigate, useRoute } = await import("../lib/router");
 const { afterBack, onOverlayEntry } = await import("../lib/back-close");
 const { TodosView } = await import("./Todos");
+const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await HandoverDialog.preload();
 const { t } = await import("../i18n");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,7 +49,11 @@ const settle = async () => {
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const iso = (agoMs: number) => new Date(Date.now() - agoMs).toISOString();
-const todo = (id: string, title: string): Todo => ({ id, title, created_at: iso(7_200_000), updated_at: iso(3_600_000), agents: [] }) as unknown as Todo;
+const todo = (id: string, title: string): Todo => ({
+  id, title, created_at: iso(7_200_000),
+  // Make recency deterministic: constructing later rows with a fresh Date.now() can otherwise make b newer than a.
+  updated_at: iso(3_600_000 + (id.charCodeAt(0) - 97) * 1000), agents: [],
+}) as unknown as Todo;
 const todos = [todo("a", "Book the dentist"), todo("b", "Renew the passport"), todo("c", "Water the plants"), todo("d", "Pay the rent")];
 const seed = (patch: Record<string, unknown>) => Object.assign(getState() as unknown as Record<string, unknown>, patch);
 const before = { ...getState() };
@@ -63,7 +69,9 @@ const mount = async (at: string) => {
   await settle();
 };
 const row = (id: string) => host.querySelector<HTMLElement>(`[data-todo="${id}"]`)!;
-const current = () => [...host.querySelectorAll<HTMLElement>("[data-todo][aria-current]")].map((el) => el.dataset.todo);
+const current = () =>
+  [...host.querySelectorAll<HTMLElement>('[data-todo] [data-testid="todo-row-open"][aria-current="true"]')]
+    .map((el) => el.closest<HTMLElement>("[data-todo]")?.dataset.todo);
 // the to-dos whose page asked the hub for its repositories or decisions
 const loaded = () => [...new Set(api.mock.calls.map(([path]) => /^\/todos\/([^/?]+)\/(?:repositories|decisions)/.exec(path)?.[1]).filter(Boolean))];
 const detail = () => host.querySelector("[data-testid=todos-detail-column]")!;
@@ -166,8 +174,11 @@ describe("side by side", () => {
   it("still shows the first row's page beside the list", async () => {
     screen.width = 1280;
     await mount("/todos");
-    expect(current()).toEqual(["a"]);
-    // its page reads them once it has drawn, which a loaded machine can take past settle()
-    await vi.waitFor(() => expect(loaded()).toEqual(["a"]), { timeout: 5000 });
+    // Selection and its page reads can settle after the fixed loop on a loaded machine. Observe both under one
+    // deadline: two sequential 5 s waits would exceed Vitest's unchanged 5 s whole-test budget.
+    await vi.waitFor(() => {
+      expect(current()).toEqual(["a"]);
+      expect(loaded()).toEqual(["a"]);
+    }, { timeout: 4500 });
   });
 });

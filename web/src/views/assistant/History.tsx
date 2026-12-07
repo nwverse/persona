@@ -1,4 +1,4 @@
-import { shownManager, useShownManager } from "../../lib/manager-choice";
+import { defaultKnown, messageManager, sameManager, shownManager, useShownManager } from "../../lib/manager-choice";
 import { availableConversation, conversationDeleted, conversationDeletionRevision, conversationDeletionScope } from "../../lib/conversation-deleted";
 import { useCanDeleteConversation } from "../../lib/conversation-delete";
 // "All chats" (docs/assistant/assistant.md "Managing its own conversations", the iOS app's sidebar + ArchivedConversationsView): every conversation
@@ -10,22 +10,24 @@ import { conversationChannel, useChannels } from "../../lib/channels";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { ago, stateOf } from "../../lib/format";
+import { ago, activityOf } from "../../lib/format";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { conversationPage } from "../../lib/conversation-page";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
-import { onHubEvent, refreshAssistant, useStore } from "../../lib/store";
+import { markRead, onHubEvent, refreshAssistant, useStore } from "../../lib/store";
+import { manualRead } from "../../lib/manual-read";
 import { isResumed } from "../../lib/reconnect";
 import type { AssistantInfo, Session } from "../../lib/types";
-import { ConversationDeleteConfirmation, leaderItem } from "../ConversationMenu";
+import { ConversationDeleteConfirmation, leaderItem } from "../ConversationMenuItems";
 import { GroupCount } from "../SidebarSection";
 import { Button, Collapse, copyText, cx, Dialog, IconButton, Loading, Menu, StatePill, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { InfoTip } from "../../ui/InfoTip";
 import { Icon } from "../../ui/icons";
-import { arrange, conversationTitle, filterConversations, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, TAG_MAX_LENGTH, TAGS_MAX, type Conversation } from "./conversations";
+import { arrange, conversationTitle, filterConversations, hasTopicsNeedsAction, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, withTopicsNeedsAction, TAG_MAX_LENGTH, TAGS_MAX, type Conversation } from "./conversations";
 import { Empty, inputClass, SectionTitle } from "./parts";
 import { Chip } from "../inbox/InboxParts";
-import { autoConversations, autoOrigin, matchesOrigin, originLabel, parseOriginFilter, type OriginFilter } from "../../lib/conversation-origins";
+import { autoConversations, autoOrigin, isAside, matchesOrigin, originLabel, parseOriginFilter, type OriginFilter } from "../../lib/conversation-origins";
 import { backgroundSupervisorTitle, isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { t } from "../../i18n";
 import { ASSISTANT_SEARCH_FEATURE, markParts, mergeSearch, useAssistantSearch, type AssistantSearchHit } from "../../lib/assistant-search";
@@ -33,12 +35,21 @@ import { PHONE, useMedia } from "../../lib/viewport";
 import { saveRecentTaskChats } from "../../lib/recent-task-chats";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
 import { composing } from "../../lib/send-history";
+import { useConversationArrange } from "../../lib/use-conversation-arrange";
+import { holdArrangeDown, preloadHoldArrange } from "./hold-arrange-trigger";
+import { ConversationTagFilterBar } from "./ConversationTagFilterBar";
+import { tagFilterEntries } from "../../lib/conversation-tag-filters";
+import { saveConversationTagFilters } from "../../lib/conversation-tag-filters-save";
+import { HealthArchiveLink } from "../spaces/HealthArchiveLink";
 
 const NONE: Session[] = [];
 // A row's line under its title: the matching words of a search, or else its last message.
 const ROW_LINE = "mt-0.5 block truncate text-[12px] text-ink-3";
 // The pill beside a row's title ("Main chat", "Built in"): one shape, each in its own colors.
 const pill = (bg: string, ink: string) => `inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full ${bg} px-2 text-[11px] font-medium ${ink}`;
+// The /history/archived address opens the dedicated Archived view (#21060). It is not an origin filter:
+// parseOriginFilter maps the segment to "all", and the page switches its row scope to archived conversations.
+const ARCHIVED_ROUTE = "archived";
 
 export function History({ origin, onToggleSidebar }: { origin?: string; onToggleSidebar: () => void }) {
   const deletionRevision = useStore(conversationDeletionRevision);
@@ -49,6 +60,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   const priorAccount = useRef(account);
   const reads = useRef(0);
   const filter = parseOriginFilter(origin);
+  const archivedView = origin === ARCHIVED_ROUTE;
   const assistant = useStore((s) => s.assistant);
   const mid = assistant?.machine_id;
   const live = useStore((s) => (mid ? s.sessions[mid] ?? NONE : NONE));
@@ -59,6 +71,9 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   const [renaming, setRenaming] = useState<Conversation | null>(null);
   /** The tag whose chip narrows the list ("" = no tag filter). */
   const [activeTag, setActiveTag] = useState("");
+  /** Optional Conversation Topics Phase 2 filter: show only conversations with needs_action > 0. */
+  const [needsActionOnly, setNeedsActionOnly] = useState(false);
+  const [editingTagFilters, setEditingTagFilters] = useState(false);
   /** The conversation whose tag editor is open. */
   const [tagging, setTagging] = useState<Conversation | null>(null);
   /** Tag sets saved here before the hub has pushed them back: shown until the reload after the save settles. */
@@ -100,7 +115,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   useLayoutEffect(() => {
     reads.current++;
     if (priorAccount.current !== account) { priorAccount.current = account; setQuery(""); }
-    setFetched(null); setError(""); setTitles({}); setMarked({}); setRenaming(null); setActiveTag(""); setTagEdits({}); setTagging(null);
+    setFetched(null); setError(""); setTitles({}); setMarked({}); setRenaming(null); setActiveTag(""); setNeedsActionOnly(false); setEditingTagFilters(false); setTagEdits({}); setTagging(null);
   }, [manager, account]);
   useEffect(() => {
     void load();
@@ -108,7 +123,17 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   // read again after a reconnect (#4954's rule, as the scheduled tasks are): always when the read failed while the hub
   // was away, else when the hub could not resume, as the pushes missed meanwhile are not replayed
   const failed = error !== "";
-  useEffect(() => onHubEvent("hello", (msg) => (failed || !isResumed(msg)) && void load()), [load, failed]);
+  useEffect(() => {
+    const offHello = onHubEvent("hello", (msg) => (failed || !isResumed(msg)) && void load());
+    const offDirs = onHubEvent("directions", () => document.visibilityState === "visible" && void load());
+    const offTopics = onHubEvent("conversation_topics", (msg) => {
+      if (document.visibilityState !== "visible") return;
+      if (!defaultKnown() || sameManager(messageManager(msg), manager)) void load();
+    });
+    const onVis = () => { if (document.visibilityState === "visible") void load(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { offHello(); offDirs(); offTopics(); document.removeEventListener("visibilitychange", onVis); };
+  }, [load, failed, manager]);
   const [retrying, setRetrying] = useState(false);
   const [retried, setRetried] = useState(0);
   const retry = () => {
@@ -127,7 +152,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
 
   const all = useMemo(
     () =>
-      mergeConversations(fetched ?? [], assistant?.conversations ?? [], live, manager).filter(availableConversation).map((s) => {
+      mergeConversations(fetched ?? [], assistant?.conversations ?? [], live, manager).filter((s) => availableConversation(s) && !isAside(s)).map((s) => {
         const title = titles[s.session_id];
         const archived = marked[s.session_id];
         const tags = tagEdits[s.session_id];
@@ -144,24 +169,47 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   const said = useAssistantSearch(query, searchOn);
   // a found chat's line starts just before its match, as much of a lead-in as the row's width holds (#7045)
   const fit = useMedia(PHONE) ? "phone" : "wide";
+  const originShown = useMemo(() => all.filter((s) => matchesOrigin(s, filter, background)), [all, filter, background]);
   const { hits, saidBy } = useMemo(() => {
-    const shown = all.filter((s) => matchesOrigin(s, filter, background));
-    const merged = mergeSearch(filterConversations(shown, query, assistant?.main), said.answer, all, (r): Conversation => ({
-      machine_id: r.machine_id, session_id: r.session_id, title: r.title, cwd: "", status: "idle", assistant: true, archived: r.archived, updated_at: r.updated_at, origin: r.origin,
-      // a backend-only hit carries no tags of its own; the known row does when this chat is in the list
-      tags: all.find((c) => c.session_id === r.session_id)?.tags,
-    })).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background));
+    // The dedicated /history/archived view lists only archived rows; the default All view keeps every origin scope.
+    const inScope = originShown.filter((s) => !archivedView || s.archived);
+    const merged = mergeSearch(filterConversations(inScope, query, assistant?.main), said.answer, all, (r): Conversation => {
+      const known = all.find((c) => c.session_id === r.session_id);
+      return {
+        machine_id: r.machine_id, session_id: r.session_id, title: r.title, cwd: "", status: "idle", assistant: true, archived: r.archived, updated_at: r.updated_at, origin: r.origin,
+        // a backend-only hit carries no tags or topic summary of its own; the known row does when this chat is in the list
+        tags: known?.tags,
+        topic_summary: known?.topic_summary,
+      };
+    }).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background) && (!archivedView || chat.archived));
     const byId = new Map<string, AssistantSearchHit>();
     for (const r of said.answer?.results ?? []) if (r.hits[0] && !r.title_match) byId.set(r.session_id, r.hits[0]);
     return { hits: merged.map((m) => m.chat), saidBy: byId };
-  }, [all, query, filter, background, said.answer, assistant?.main]);
+  }, [all, originShown, query, filter, background, said.answer, assistant?.main, archivedView]);
   // the sources there are (#3264): "All" · "Mine" · one per kind of automatic conversation, when there are any
   const sources = useMemo(() => autoConversations(all, assistant?.main, background).groups, [all, assistant?.main, background]);
+  const needsActionUnarchived = useMemo(() => originShown.filter((s) => !s.archived && hasTopicsNeedsAction(s)).length, [originShown]);
+  const needsActionAny = useMemo(() => originShown.filter(hasTopicsNeedsAction).length, [originShown]);
+  const needsActionChipCount = needsActionUnarchived > 0 ? needsActionUnarchived : needsActionAny;
+  const showTopicsFilter = needsActionAny > 0 || needsActionOnly;
   // the labels in use, each once: the tag chips narrow the list the same way the origin chips do
   const tagChoices = useMemo(() => inUseTags(all), [all]);
-  const visible = useMemo(() => withTag(hits, activeTag), [hits, activeTag]);
-  const { main, days, archived } = useMemo(() => arrange(visible, assistant?.main, new Date(nowMs)), [visible, assistant?.main, nowMs]);
+  const tagEntries = useMemo(() => tagFilterEntries(tagChoices, assistant?.conversation_tag_filters), [tagChoices, assistant?.conversation_tag_filters]);
+  const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
+  const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
+  const visible = useMemo(() => withTopicsNeedsAction(withTag(hits, activeTag), needsActionOnly), [hits, activeTag, needsActionOnly]);
+  const orderRows = useMemo(() => visible.filter((s) => !s.archived && s.session_id !== assistant?.main), [visible, assistant?.main]);
+  // a press and hold on a row moves it (hold-arrange-trigger.ts); a row's menu has Move up / Move down
+  const { saved: conversationOrder, step, reset } = useConversationArrange(orderRows);
+  const orderAt = (s: Conversation) => {
+    const index = orderRows.findIndex((x) => x.session_id === s.session_id);
+    return index < 0 ? undefined : { first: index === 0, last: index === orderRows.length - 1, step: (by: -1 | 1) => step(s.session_id, by) };
+  };
+  const { main, days, archived } = useMemo(() => arrange(visible, assistant?.main, new Date(nowMs), conversationOrder), [visible, assistant?.main, nowMs, conversationOrder]);
   const total = all.filter((s) => !s.archived).length;
+  // The top Archived chip counts the archived rows the current search/tag/origin scope leaves (the same bucket the
+  // folded heading used); the chip itself is a view switch to /history/archived (#21060).
+  const archivedCount = archived.length;
   const searching = query.trim() !== "";
 
   const after = async () => {
@@ -203,6 +251,18 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
     await after();
   };
 
+  const saveTagFilters = async (next: string[] | null): Promise<boolean> => {
+    try {
+      await saveConversationTagFilters(next);
+      // An explicitly removed/reset selected entry must not leave an invisible filter behind.
+      if (activeTag && !(next ?? tagChoices).includes(activeTag)) setActiveTag("");
+      return true;
+    } catch (e) {
+      toast(t("conversation-tag-filters.save_failed", { error: errorText(e) }), "error");
+      return false;
+    }
+  };
+
   const loading = fetched === null && !error;
   const options = useMenu();
   const recentCount = useRecentCount();
@@ -210,6 +270,8 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   // that has it) and how many it lists (this browser's), the same settings as Settings has.
   const recentTaskChats = assistant?.recent_task_chats;
   const optionItems: MenuItem[] = [
+    ...(conversationOrder?.length ? [{ key: "order-reset", label: t("conversation-order.order_reset"), icon: "clock" as const, onSelect: reset }] : []),
+    ...(tagFiltersSupported ? [{ key: "tag-filters", label: t("conversation-tag-filters.customize"), icon: "tag" as const, onSelect: () => setEditingTagFilters(true) }] : []),
     ...(typeof recentTaskChats === "boolean"
       ? [{
           key: "task-chats", label: t("settings-assistantsettings.recent_task_chats"), checked: recentTaskChats,
@@ -227,8 +289,8 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{t("sidebar.all_chats")}</h1>
-          {total > 0 && (
+          <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{archivedView ? t("assistant-history.archived_chip") : filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
+          {total > 0 && !archivedView && (
             <GroupCount n={total} label={t("sidebar.unarchived_chat_count", { count: total })} className="shrink-0" />
           )}
           <InfoTip name={t("sidebar.all_chats")} text={t("assistant-history.scope_help")} className="[@media(pointer:coarse)]:size-11" />
@@ -254,30 +316,48 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
             {query && <IconButton icon="x" label={t("assistant-history.clear_search")} size={22} iconSize={12} onClick={() => setQuery("")} />}
           </label>
 
-          {(sources.length > 0 || filter !== "all") && (
-            <div role="group" aria-label={t("assistant-conversations.origin_filter")} className="-mt-2 mb-5 flex flex-wrap gap-1.5">
-              {(["all", "mine", ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
-                <Chip key={f} on={filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
-                  {f === "all" ? t("assistant-conversations.origin_all") : f === "mine" ? t("assistant-conversations.origin_mine") : originLabel(f)}
-                  {f !== "all" && f !== "mine" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
+          <HealthArchiveLink />
+
+          {(sources.length > 0 || filter !== "all" || showTopicsFilter || archivedCount > 0 || archivedView) && (
+            <div className="-mt-2 mb-5 flex flex-wrap items-center gap-1.5">
+              {/* Source origins + the dedicated Archived view share one filter-chip group (#21060). The Archived chip is a
+                  view switch to /history/archived, not an origin filter; its count follows the current scope. */}
+              <div role="group" aria-label={t("assistant-history.filter_chips")} className="flex flex-wrap gap-1.5">
+                {/* External (the phone tab bar's, lib/phone-nav.ts) is a chip only while it is the filter, so the default list is unchanged */}
+                {(["all", "mine", ...(filter === "external" ? ["external"] : []), ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
+                  <Chip key={f} on={!archivedView && filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
+                    {f === "all" ? t("assistant-conversations.origin_all") : f === "mine" ? t("assistant-conversations.origin_mine") : f === "external" ? t("shellswitch.external") : originLabel(f)}
+                    {f !== "all" && f !== "mine" && f !== "external" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
+                  </Chip>
+                ))}
+                <Chip on={archivedView} onClick={() => navigate({ name: "history", origin: archivedView ? undefined : ARCHIVED_ROUTE }, true)}>
+                  {t("assistant-history.archived_chip")}
+                  <span className="ml-1 tabular-nums opacity-60">{archivedCount}</span>
                 </Chip>
-              ))}
+              </div>
+              {showTopicsFilter && (
+                <div role="group" aria-label={t("assistant-history.topics_filter")} className="flex flex-wrap gap-1.5">
+                  <Chip on={needsActionOnly} onClick={() => setNeedsActionOnly((v) => !v)}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={cx("size-1.5 shrink-0 rounded-full", needsActionOnly ? "bg-surface" : "bg-status-needs")} aria-hidden="true" />
+                      <span>{t("assistant-history.topics_needs_action_filter")}</span>
+                      {needsActionChipCount > 0 && <span className="tabular-nums opacity-70">{needsActionChipCount}</span>}
+                    </span>
+                  </Chip>
+                </div>
+              )}
             </div>
           )}
 
-          {/* The labels actually in use: one chip per tag, click to narrow the list to chats carrying it. */}
-          {tagChoices.length > 0 && (
-            <div role="group" aria-label={t("assistant-history.tag_filter")} className="-mt-2 mb-5 flex flex-wrap gap-1.5">
-              {tagChoices.map((tag) => (
-                <Chip key={tag} on={activeTag === tag} onClick={() => setActiveTag((cur) => (cur === tag ? "" : tag))}>
-                  <span className="inline-flex items-center gap-1">
-                    <Icon name="tag" size={11} stroke={2} />
-                    {tag}
-                  </span>
-                </Chip>
-              ))}
-            </div>
-          )}
+          <ConversationTagFilterBar
+            entries={tagEntries}
+            active={activeTag}
+            customized={tagFiltersCustomized}
+            editing={editingTagFilters}
+            onSelect={(tag) => setActiveTag((cur) => (cur === tag ? "" : tag))}
+            onChange={saveTagFilters}
+            onDone={() => setEditingTagFilters(false)}
+          />
 
           {loading && (
             <div className="flex justify-center py-16">
@@ -297,60 +377,102 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               <Button size="sm" tone="quiet" icon="retry" busy={retrying} onClick={retry} className="touch-hit">{t("assistant-history-load.retry")}</Button>
             </div>
           )}
-          {!loading && !error && all.length === 0 && (
+          {!loading && !error && all.length === 0 && !archivedView && (
             <Empty icon="chat" title={t("assistant-history.empty_title")}>
               {t("assistant-history.empty_body")}
             </Empty>
           )}
           {searching && said.answer?.partial && <p className="-mt-3 mb-4 px-1 text-[12px] text-ink-3" role="status">{t("assistant-history.search_partial")}</p>}
           {!loading && searching && hits.length === 0 && all.length > 0 && <Empty icon="search" title={t("assistant-history.no_results", { query: query.trim() })} />}
-          {!loading && !searching && activeTag && visible.length === 0 && (
+          {!loading && !error && !searching && !activeTag && !needsActionOnly && filter === "external" && all.length > 0 && visible.length === 0 && (
+            <Empty icon="at" title={t("assistant-history.external_empty_title")}>
+              {t("assistant-history.external_empty_body")}
+            </Empty>
+          )}
+          {!loading && !searching && activeTag && !needsActionOnly && visible.length === 0 && (
             <Empty icon="tag" title={t("assistant-history.tag_empty", { tag: activeTag })} action={<Button tone="quiet" onClick={() => setActiveTag("")}>{t("assistant-history.tag_clear")}</Button>} />
           )}
-
-          {main && (
-            <section className="mb-5">
-              <div className="overflow-hidden rounded-card bg-surface shadow-card">
-                <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
-              </div>
-            </section>
+          {!loading && !searching && needsActionOnly && visible.length === 0 && (
+            <Empty
+              icon="list"
+              title={t("assistant-history.topics_needs_action_empty")}
+              action={
+                <Button
+                  tone="quiet"
+                  onClick={() => {
+                    setNeedsActionOnly(false);
+                    if (activeTag) setActiveTag("");
+                  }}
+                >
+                  {t("assistant-history.topics_needs_action_clear")}
+                </Button>
+              }
+            />
           )}
 
-          {days.map((d) => (
-            <section key={d.title} className="mb-5">
-              <SectionTitle>{d.title}</SectionTitle>
+          {archivedView ? (
+            <>
+              {archived.length === 0 && !loading && !error && !searching && !activeTag && !needsActionOnly && (
+                <Empty icon="archive" title={t("assistant-history.archived_empty_title")} />
+              )}
               <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-                {d.items.map((s) => (
+                {archived.map((s) => (
                   <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
                 ))}
               </div>
-            </section>
-          ))}
+              {archived.length > 0 && (
+                <p className="mt-1.5 px-1 text-xs leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
+              )}
+            </>
+          ) : (
+            <>
+              {main && (
+                <section className="mb-5">
+                  <div className="overflow-hidden rounded-card bg-surface shadow-card">
+                    <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                  </div>
+                </section>
+              )}
 
-          {archived.length > 0 && (
-            <section className="mb-5">
-              <button
-                type="button"
-                aria-expanded={showArchived || searching}
-                onClick={() => setShowArchived((v) => !v)}
-                className="touch-hit mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-[6px] px-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2"
-              >
-                <Icon name="archive" size={13} />
-                {t("assistant-history.archived_count", { count: archived.length })}
-                <Icon name="chevron" size={12} stroke={2.2} className={cx("transition-transform duration-200", !(showArchived || searching) && "-rotate-90")} />
-              </button>
-              <Collapse open={showArchived || searching}>
-                {/* folded: out of the tab order and the accessibility tree */}
-                <div inert={!(showArchived || searching)}>
-                <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-                  {archived.map((s) => (
-                    <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
-                  ))}
-                </div>
-                <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
-                </div>
-              </Collapse>
-            </section>
+              <div onPointerDown={(e) => holdArrangeDown(e, () => orderRows)} onPointerEnter={preloadHoldArrange}>
+              {days.map((d) => (
+                <section key={d.title} className="mb-5">
+                  <SectionTitle>{d.title}</SectionTitle>
+                  <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+                    {d.items.map((s) => (
+                      <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} order={orderAt(s)} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                    ))}
+                  </div>
+                </section>
+              ))}
+              </div>
+
+              {archived.length > 0 && (
+                <section className="mb-5">
+                  <button
+                    type="button"
+                    aria-expanded={showArchived || searching}
+                    onClick={() => setShowArchived((v) => !v)}
+                    className="touch-hit mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-[6px] px-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2"
+                  >
+                    <Icon name="archive" size={13} />
+                    {t("assistant-history.archived_count", { count: archived.length })}
+                    <Icon name="chevron" size={12} stroke={2.2} className={cx("transition-transform duration-200", !(showArchived || searching) && "-rotate-90")} />
+                  </button>
+                  <Collapse open={showArchived || searching}>
+                    {/* folded: out of the tab order and the accessibility tree */}
+                    <div inert={!(showArchived || searching)}>
+                    <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+                      {archived.map((s) => (
+                        <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                      ))}
+                    </div>
+                    <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
+                    </div>
+                  </Collapse>
+                </section>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -400,8 +522,10 @@ function ConvChannel({ ids }: { ids?: string[] }) {
   );
 }
 
-function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
+function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTags }: {
   s: Conversation; main?: boolean; now: number; said?: AssistantSearchHit; fit?: "phone" | "wide";
+  /** Its place among the ordinary conversations: a press and hold moves it, the menu steps it (#12017) */
+  order?: { first: boolean; last: boolean; step: (by: -1 | 1) => void };
   onRename: (s: Conversation) => void; onArchive: (s: Conversation, on: boolean) => void;
   onEditTags: (s: Conversation) => void;
 }) {
@@ -411,9 +535,12 @@ function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
   const owner = credentialOwner(), epoch = conversationDeletionScope(), manager = shownManager();
   // the background supervisor is built in (#5082): its own name and mark, and nothing to rename, archive or make 常驻
   const builtIn = useStore((x) => isBackgroundSupervisor(x.assistant, s.session_id));
+  const execMachine = useStore((x) =>
+    isSwitchedMachine(s, x.assistant?.machine_id) ? machineWithHub(executionMachineId(s), x.machines) : "",
+  );
   const title = main ? t("sidebar.main_chat") : builtIn ? backgroundSupervisorTitle(s) : conversationTitle(s);
   const split = builtIn ? null : splitTitle(title);
-  const st = stateOf(s);
+  const st = activityOf(s);
   const flagged = st === "needs_you" || st === "working" || st === "unread";
   const last = plainMarkdown(s.last_text);
   // opened by the hub itself (#3758, #5195): what opened it, in the channel's place, as on its sidebar row; decided as the
@@ -423,8 +550,23 @@ function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
   const leader = useStore((x) => !!x.assistant?.leaders?.includes(s.session_id));
   const own = !main && !builtIn;
   const canDelete = useCanDeleteConversation(s, main, builtIn);
+  const topicsNeedsAction = hasTopicsNeedsAction(s) ? s.topic_summary!.needs_action : 0;
+  const topicsTitle = topicsNeedsAction > 0
+    ? [
+        t("conversation-topics.count_needs_action", { count: topicsNeedsAction }),
+        s.topic_summary?.freshness === "stale"
+          ? t("conversation-topics.freshness_stale")
+          : s.topic_summary?.freshness === "incomplete"
+            ? t("conversation-topics.freshness_incomplete")
+            : s.topic_summary?.freshness === "error"
+              ? t("conversation-topics.freshness_error")
+              : "",
+      ].filter(Boolean).join(" · ")
+    : undefined;
   const [deleting, setDeleting] = useState(false);
   const items: MenuItem[] = [
+    // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's header
+    ...(manualRead() && st === "unread" ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check" as const, onSelect: () => markRead(s.machine_id, s.session_id) }] : []),
     ...(own && !s.archived ? [leaderItem(s, leader)] : []),
     ...(own ? [{ key: "rename", label: t("assistant-history.rename_ellipsis"), icon: "pencil" as const, onSelect: () => onRename(s) }] : []),
     // tags are user labels the main chat carries too; only the built-in supervisor keeps its copy-id-only menu
@@ -435,10 +577,14 @@ function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
           ? { key: "unarchive", label: t("assistant-history.unarchive"), icon: "archive" as const, onSelect: () => onArchive(s, false) }
           : { key: "archive", label: t("assistant-history.archive"), icon: "archive" as const, onSelect: () => onArchive(s, true) }]
       : []),
+    ...(order && own ? [
+      { key: "move-up", label: t("conversation-order.menu_move_up"), icon: "up" as const, tip: t("conversation-order.hold_hint"), disabled: order.first, divider: true, onSelect: () => order.step(-1) },
+      { key: "move-down", label: t("conversation-order.menu_move_down"), icon: "arrowDown" as const, tip: t("conversation-order.hold_hint"), disabled: order.last, onSelect: () => order.step(1) },
+    ] : []),
     ...(canDelete ? [{ key: "delete", label: t("conversation-menu.delete"), icon: "trash" as const, danger: true, divider: true, onSelect: () => setDeleting(true) }] : []),
   ];
   return (
-    <div className={cx("group relative flex items-center gap-1 pr-2 transition-colors hover:bg-hover", menu.anchor && "bg-hover")}>
+    <div data-arrange-row={order && own ? s.session_id : undefined} className={cx("group relative flex items-center gap-1 pr-2 transition-colors hover:bg-hover", menu.anchor && "bg-hover")}>
       <a
         href={href(route)}
         onClick={(e) => {
@@ -464,6 +610,16 @@ function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
               )}
             </span>
             {builtIn && <span data-testid="built-in" className={pill("bg-field", "text-ink-2")}>{t("assistant-history.built_in")}</span>}
+            {execMachine && (
+              <span
+                data-execution-machine={s.execution_machine_id}
+                title={t("chat-chatview.running_on_computer", { computer: execMachine })}
+                className="inline-flex h-5 max-w-36 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-field px-2 text-label font-medium text-ink-2"
+              >
+                <Icon name="machine" size={10} stroke={2} className="shrink-0 text-ink-3" />
+                <span className="truncate">{execMachine}</span>
+              </span>
+            )}
             {origin ? <OriginMark origin={origin} size={16} session={s} /> : <ConvChannel ids={s.channels} />}
           </span>
           {said ? (
@@ -473,14 +629,28 @@ function ConvRow({ s, main, now, said, fit, onRename, onArchive, onEditTags }: {
           ) : (
             last && <span className={ROW_LINE}>{last}</span>
           )}
-          {s.tags && s.tags.length > 0 && (
-            <span data-testid="row-tags" className="mt-1 flex flex-wrap gap-1">
-              {s.tags.map((tag) => (
-                <span key={tag} title={t("assistant-history.tag_mark", { tag })} className="inline-flex h-[18px] items-center gap-0.5 whitespace-nowrap rounded-full bg-field px-1.5 text-label font-medium text-ink-2">
-                  <Icon name="tag" size={9} stroke={2.2} />
-                  {tag}
+          {(topicsNeedsAction > 0 || (s.tags && s.tags.length > 0)) && (
+            <span className="mt-1 flex flex-wrap items-center gap-1">
+              {topicsNeedsAction > 0 && (
+                <span
+                  data-testid="row-topics-needs-action"
+                  title={topicsTitle}
+                  className="inline-flex h-[18px] items-center gap-1 whitespace-nowrap rounded-full bg-inset px-1.5 text-label font-medium text-status-needs-ink tabular-nums"
+                >
+                  <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden="true" />
+                  {t("conversation-topics.count_needs_action", { count: topicsNeedsAction })}
                 </span>
-              ))}
+              )}
+              {s.tags && s.tags.length > 0 && (
+                <span data-testid="row-tags" className="contents">
+                  {s.tags.map((tag) => (
+                    <span key={tag} title={t("assistant-history.tag_mark", { tag })} className="inline-flex h-[18px] items-center gap-0.5 whitespace-nowrap rounded-full bg-field px-1.5 text-label font-medium text-ink-2">
+                      <Icon name="tag" size={9} stroke={2.2} />
+                      {tag}
+                    </span>
+                  ))}
+                </span>
+              )}
             </span>
           )}
         </span>

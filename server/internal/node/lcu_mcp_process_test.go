@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // TestHelperLCUProcess is not a test: run by the tests below as a stand-in `lcu`, it answers initialize and every
@@ -45,7 +46,7 @@ func TestHelperLCUProcess(t *testing.T) {
 		default:
 			continue
 		}
-		frame, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: msg.ID, Result: result})
+		frame, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: msg.ID, Result: mcpResult(result)})
 		if msg.Method == "tools/call" && os.Getenv("PERSONA_LCU_HELPER_ORPHAN") == "1" {
 			// It ends after this answer while a child of its own keeps its stdout open, so its exit is not seen until
 			// the child is gone. Its stdin closes first: the next write to it fails.
@@ -176,6 +177,7 @@ func TestLCUFailedHandshakeStopsTheProcess(t *testing.T) {
 
 // The late exit of a replaced lcu does not mark the fresh session failed: the next call reuses the running process.
 func TestLCUOldProcessExitDoesNotFailTheNewSession(t *testing.T) {
+	testkit.Slow(t, "waits 4 s for the replaced process to close its output")
 	var starts atomic.Int32
 	// The background sleep keeps stdout open past the kill, so this process's exit lands after the restart.
 	standInLCU(t, &starts, "/bin/sh", "-c", "sleep 3 & exec sleep 300")

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -31,7 +33,7 @@ func TestLiveContextSnapshotIncludesOpenTodoRoster(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("takeSnapshot exceeded 10 seconds")
 	}
-	got := s.contextSnapshot(ctx, "", false)
+	got := s.contextSnapshot(ctx, "", false, nil)
 	if !strings.Contains(got, "开放待办：共 3 件（完整列表用 todo_list）") {
 		t.Fatalf("live context snapshot lacks open count and retrieval hint:\n%s", got)
 	}
@@ -263,11 +265,12 @@ func TestSnapshotListsAQuestionTodoOnceItsAskRecordIsPruned(t *testing.T) {
 }
 
 // A failed start is stored done with its start error, but the app's To-dos count it open while it waits on the owner
-// (triageCountsAsOpen): the snapshot's open count and roster do the same and mark it, so one failing to start no
+// (triageCountsAsOpen) in the legacy view: the snapshot's open count and roster do the same and mark it, so one failing to start no
 // longer takes one off the count and puts it back when it is taken up again (#10365). One older than the triage keeps
 // it waiting, one whose row's work finished in a related to-do (superseded), and a cancelled one stay out.
 func TestSnapshotCountsAFailedStartOpenAsTheAppDoes(t *testing.T) {
 	s := newStorelessService(t, newFakeHub().withMachine())
+	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	for _, id := range []string{"todo_open", "todo_failed", "todo_failed_old", "todo_failed_superseded", "todo_superseder", "todo_failed_cancelled"} {

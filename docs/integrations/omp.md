@@ -5,17 +5,24 @@ agent (`docs/integrations/pi.md`). In a herdr pane with the Persona extension in
 chat (text, thinking, tool calls and results, images) and token-by-token output. From the phone you can send messages, interrupt,
 rename, start a new omp with a first message, answer its `ask_user` questions and approve the tools you list.
 
-Verified with omp 18.18.x and herdr 0.9.5. Everything here needs a herdr engine.
+Verified with omp 18.18.x and herdr 0.9.5. The chat, the state and the controls need a herdr engine: the extension names only the herdr
+pane it runs in (`herdrPaneOf` in `integrations/pi/lib/pi.js`). Orca lists an omp terminal too (its process scan knows omp), as a
+terminal-only row, and New Agent starts omp in an Orca tab; a stopped omp resumes only in herdr.
 
-Being added in steps (issue #4148). Not here yet: resuming a stopped omp session from the phone, and starting omp from the iOS New
-Agent sheet with its first message.
+Added in steps (issue #4148).
+
+In New Agent on web or Android, select the computer's `omp` launcher in herdr or Orca. Enter a model ID such as
+`opus` or `openai/gpt-5.2` to use it for this session. You can enter an ID even when the model list is empty.
+Leaving the model at Default lets omp read `modelRoles.default` from its own configuration.
+An older Persona node offers the launcher default. Upgrade the node on that computer to enter a model ID.
+iOS and iPadOS leave the model to omp's own configuration, as described under "Starting from the apps".
 
 ## Scope
 
 | Works from the phone | Not supported |
 | --- | --- |
-| Start `omp` in a new herdr tab, with the first message | Choosing its model, thinking effort, permission mode or ultracode (omp's own `config.yml` decides; `omp_options`) |
-| List running omp sessions and their state, and the stopped ones of the last 7 days | Engines other than herdr, and Windows |
+| Start `omp` in a new herdr or Orca tab with a first message and an optional model | Setting thinking effort, permission mode or ultracode on that start |
+| List running omp sessions and their state, and the stopped ones of the last 7 days | Chat, state and controls in engines other than herdr (Orca lists an omp terminal as a terminal-only row and starts one), and Windows |
 | Read the chat, including live text | A web client for omp (the equivalent of pi-web) |
 | Send messages, interrupt, rename | Sessions under an `omp --profile` directory |
 | Answer `ask_user` questions and `approve` cards | Automatic updates of the Persona extension |
@@ -123,6 +130,20 @@ extension listed it and then left with the omp is resumed the same way: a runtim
 
 The hub puts the refusals into the reader's language (`rpc-errors.omp_resume_unknown`, `rpc-errors.omp_stopped`).
 
+## Starting from the apps
+
+Only the launcher named `omp` starts omp natively (the node lists it with agent `omp`), and a native start sets nothing omp's
+own config decides unless a client explicitly selects a supported model override:
+
+- **iOS and iPadOS New Agent.** With the native omp launcher picked (`Launcher.startsOmp`), Permissions & Thinking is not shown
+  (no permission mode, thinking effort or ultracode), the model picked for it goes with the start (none: omp's own default), and
+  the first message goes with the start, as a Codex's does: the node types it into omp's command and answers with omp's session. A message sent after the start would
+  reach an omp whose extension has not connected yet and be refused, so the first message is never sent that way. omp takes no
+  attachments: there is no add menu, and a photo or file picked before holds Start Chat back ("omp takes no attachments") until it
+  is removed.
+- **Pushes.** An omp card's push is titled with omp's name: the extension names its cards `omp`, and the hub uses a runtime
+  card's own label (`server/internal/hub/push_payload.go`).
+
 ## Differences from pi
 
 - **No pi-web and no companion process.** omp has no web client; its sessions live in its own process.
@@ -132,6 +153,10 @@ The hub puts the refusals into the reader's language (`rpc-errors.omp_resume_unk
   `omp`. The extension keeps its host in `__personaOmp` (`integrations/pi` uses `__personaPi`), so an omp and a pi loaded in the
   same process do not collide.
 - **Its own resume command.** `omp --resume <session file>`, where pi uses `pi --approve --session`.
+- **Its own word for a turn that is over.** omp's pi compatibility layer dispatches the loop's `agent_end` but no
+  `agent_settled`, pi's event for a run fully over (its automatic retry, compaction and queued continuation included), so the
+  host takes `agent_end` as the turn's end (`settleEvents` in `integrations/omp/lib/host.js`). Without it every session would
+  list as working forever after its first turn.
 
 Everything else is pi's code under omp's identity: the extension API, the conversation mapping, approval and question handling,
 live text, and the host's record of where a session last ran (`integrations/pi/lib/pi.js`).
@@ -146,7 +171,8 @@ entries (calls outside the conversation), orchestration tokens included, under t
 - Only omp's default agent directory is read. Sessions started with `omp --profile <name>` live elsewhere.
 - A stopped session is resumed only in herdr: an Orca default engine refuses it.
 - Only the launcher named exactly `omp` starts omp. A wrapper script or alias around omp is refused as an omp start.
-- A start with a model, permission mode, thinking effort or ultracode is refused with `omp_options` before anything runs.
+- A new `session.start` with a model passes `--model` and the selected ID to omp. The same choice is available to `agent_start`, `task_plan` and Agent presets. The override lasts for one session and leaves `~/.omp/agent/config.yml` untouched.
+- A resume uses the saved session. Asking for a model override on resume, or for a permission mode, thinking effort or ultracode on an omp start, is refused before a tab opens.
 - `omp -p`, `--print` and `--mode json` do not register with Persona: a one-shot run has nothing to drive from the phone.
 
 ## Validation
@@ -162,4 +188,19 @@ entries (calls outside the conversation), orchestration tokens included, under t
   resume from disk, two sends or two starts at once, a start racing a send, a send or start after the extension left, a
   start's images and `client_msg_id`, the refusals, a resume that never comes up and herdr's restore command; `server/internal/node/omp_guards_test.go`
   covers a live pane's file, a start for a runtime's session, the fallback row moving to its session, and the calls a stopped
-  session refuses.
+  session refuses. `server/internal/node/omp_start_model_test.go` checks the new session's recorded model and the arguments
+  the terminal receives for default, short and provider-qualified model IDs.
+- End-to-end node: `cd server && go test ./internal/node -run '^TestOmpEndToEnd' -count=1` drives `session.start` through
+  fake herdr, joins the extension's row, sends through the node, exits to the on-disk row and resumes the exact session file
+  into a replacement runtime. The refusal cases cover a missing extension, a session file deleted after the scan and an
+  existing file outside the trusted sessions root.
+- Opt-in live smoke: `./scripts/test/test-omp.sh` needs herdr, omp, Go and Python 3, builds `TestOmpLiveAttachesToHerdrAndRuntime`
+  with the `omplive` tag and checks that a real omp with only Persona's extension joins its isolated herdr pane. It uses a fresh
+  HOME, config and persona directory and a named disposable herdr session, clears inherited agent-directory and herdr-config
+  overrides, sends no message (so makes no model request), and cleans up its own processes and files. A missing tool prints `RESULT skip` and exits 0; success and failure print `RESULT ok`
+  or `RESULT fail`.
+- iOS: `apple/PersonaTests/OmpNewAgentTests.swift` covers telling an omp launcher, no modes or efforts and no attachments;
+  against `MOCK_OMP=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py` (which lists an `omp` launcher and refuses an omp
+  start that is async or sets those options, as the node does), `PersonaUITests/NewAgentAttachmentsTests/testOmpStartsWithItsFirstMessageAndNoOptions`
+  picks omp in New Agent and checks the start's body.
+- Hub: `TestRuntimePushTitle` (`server/internal/hub/runtime_test.go`) covers an omp card's push title.

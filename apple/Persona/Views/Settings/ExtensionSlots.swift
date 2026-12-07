@@ -21,7 +21,10 @@ import PersonaWire
 
     /// nav_page entries, in the hub's order.
     private(set) var pages: [ExtensionUIPlace] = []
-    /// overview_card entries, in the hub's order.
+    /// The entries Settings › Extensions lists: the extensions' own. Dashboards (#15017) are the assistant's, kept in the
+    /// sidebar and the drawer only.
+    var extensionPages: [ExtensionUIPlace] { pages.filter { !DashboardsUI.owns($0.owner) } }
+    /// overview_card entries, in the hub's order: the extensions' own (not a reserved "-" id's, see `reload`).
     private(set) var cards: [ExtensionUIPlace] = []
     /// The cards' models, made when the cards are listed (the page pushes what they ask for, `extensionPushes`).
     private var cardModels: [String: ExtensionViewModel] = [:]
@@ -40,6 +43,10 @@ import PersonaWire
 
     /// The hub has the slots (and so the context, charts and badges).
     var available: Bool { features().hasExtensionFeature("ui_slots") }
+
+    /// The optional domain-space product surface is enabled only while its
+    /// extension contributes a running navigation page.
+    var spaceConversationsEnabled: Bool { pages.contains { $0.owner == "space-conversations" && $0.id == "home" } }
 
     /// Asks the hub again for the entries and the cards (a list that cannot be read keeps what there was).
     func reload(for hub: String? = nil) async {
@@ -66,7 +73,9 @@ import PersonaWire
             if next != pages { pages = next }
         }
         do {
-            let next = all.filter { $0.placement == "overview_card" }
+            // Settings draws the extensions' own cards only: an id that starts with "-" is a manager's (Dashboards' watch
+            // cards, #13020, which a hub lists only to the web's Overview), never asked for or drawn here.
+            let next = all.filter { $0.placement == "overview_card" && !ReservedExtensionUI.reserved($0.owner) }
             if next != cards { cards = next }
             var models = cardModels.filter { k, _ in next.contains { Self.key($0) == k } }
             for c in next where models[Self.key(c)] == nil {
@@ -199,10 +208,11 @@ struct ExtensionSlotsSettingsSection: View {
     var body: some View {
         if slots.available {
             ExtensionCardsSection(link: $link, slots: slots)
-            if !slots.pages.isEmpty {
+            let pages = slots.extensionPages
+            if !pages.isEmpty {
                 Section {
                     Group {
-                        ForEach(slots.pages, id: \.scopedID) { page in
+                        ForEach(pages, id: \.scopedID) { page in
                             NavigationLink(value: SettingsPage.pluginPage(plugin: page.owner, ui: page.id, title: page.title, manager: slots.manager)) {
                                 ExtensionNavRow(place: page)
                             }
@@ -273,11 +283,15 @@ struct ExtensionCard: View {
     var open: () -> Void
 
     private var opens: Bool { card.opens?.isEmpty == false }
-    /// A graph preview owns its tap (full screen). The card's title keeps the card's ordinary page-opening path.
-    private var graphPreview: Bool {
+    /// Interactive previews and table headers own their taps. The card's title still opens its page.
+    private var hasInteractiveItems: Bool {
         model.view?.sections.contains { section in
             section.items.contains { item in
-                if case .graph = item { true } else { false }
+                switch item {
+                case .graph, .scene, .map: true
+                case .table(let table): table.sortable == true
+                default: false
+                }
             }
         } == true
     }
@@ -290,7 +304,7 @@ struct ExtensionCard: View {
 
     private var content: some View {
             VStack(alignment: .leading, spacing: Theme.Space.m) {
-                if opens && graphPreview {
+                if opens && hasInteractiveItems {
                     Button(action: open) { title }
                         .buttonStyle(.plain)
                         .tapTargetOutset(.vertical)
@@ -317,9 +331,9 @@ struct ExtensionCard: View {
             }
             .padding(.vertical, Theme.Space.xs)
             .contentShape(.rect)
-            .modifier(ExtensionCardOpenGesture(enabled: opens && !graphPreview, action: open))
+            .modifier(ExtensionCardOpenGesture(enabled: opens && !hasInteractiveItems, action: open))
             .accessibilityElement(children: .contain)
-            .accessibilityAddTraits(opens && !graphPreview ? .isButton : [])
+            .accessibilityAddTraits(opens && !hasInteractiveItems ? .isButton : [])
             .task { if model.view == nil { await model.load() } }
             .pluginRefresh(model)
     }

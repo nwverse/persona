@@ -50,6 +50,18 @@ struct DispatchedTasksTests {
         #expect(entries.map(\.id) == ["plan:plan:0", "plan:plan:1", "plan:plan:2"])
     }
 
+    @Test func quotaDetourFromTheHubReachesTheHandoffCard() throws {
+        let raw = """
+        {"title":"Check files","prompt":"Work","machine":"computer","cwd":"/example","todo_id":"one",
+         "dispatch":{"quota_note":"Using Backup instead. Primary is expected to recover in about 2 hr."}}
+        """
+        let task = try JSONDecoder().decode(PlanTask.self, from: Data(raw.utf8))
+        let p = plan([task])
+        let entries = try #require(DispatchedTasks.entries(for: feed(.plan), plans: [p.id: p],
+                                                          titleOf: { _ in nil }, fallback: "Task"))
+        #expect(entries.first?.quotaNote == "Using Backup instead. Primary is expected to recover in about 2 hr.")
+    }
+
     @Test func planTasksHaveNoDuplicateFeedLink() {
         let p = plan([task("Planned", id: "one")])
         #expect(DispatchedTasks.entries(for: feed(.task, ref: "one"), plans: [p.id: p], titleOf: { _ in nil }, fallback: "Task") == [])
@@ -141,12 +153,39 @@ struct DispatchedTasksTests {
         #expect(alone.first?.wake == "resumed")
     }
 
+    @Test func aPlanIdentifiesContinuationWithoutLinkingToThePreviousTodo() throws {
+        let continued = try JSON.decoder.decode(PlanTask.self, from: Data(#"{"title":"Carry on","prompt":"Work","machine":"computer","cwd":"/project","continues":"previous-task","error":"exit status 1"}"#.utf8))
+        let p = plan([continued, task("New", id: "new-task"), task("Empty", id: "")])
+        let entries = try #require(DispatchedTasks.entries(for: feed(.plan), plans: [p.id: p],
+                                                          titleOf: { _ in nil }, fallback: "Task"))
+        #expect(entries.map(\.wake) == ["continuation", nil, nil])
+        #expect(entries.map(\.detailTodoID) == [nil, "new-task", nil])
+    }
+
     @Test func decisionsAndDismissedPlansKeepTheirNormalCards() {
         for state in [TaskPlan.State.open, .dismissed, .unknown] {
             let p = plan([task("Proposed")], state: state)
             #expect(DispatchedTasks.entries(for: feed(.plan), plans: [p.id: p], titleOf: { _ in nil }, fallback: "Task") == nil)
         }
         #expect(DispatchedTasks.entries(for: feed(.message), plans: [:], titleOf: { _ in nil }, fallback: "Task") == nil)
+    }
+}
+
+@MainActor
+struct DispatchHandoffActivityTimeTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @Test(arguments: [5.0, 0, -10, -44.999])
+    func recentActivityReadsJustNow(offset: TimeInterval) {
+        #expect(DispatchHandoffCardBody.activityTime(now.addingTimeInterval(offset), now: now) == String(localized: "Just now"))
+    }
+
+    @Test(arguments: [45.0, 180, 7200])
+    func olderActivityKeepsTheShortRelativeTime(age: TimeInterval) {
+        let at = now.addingTimeInterval(-age)
+        let relative = RelativeDateTimeFormatter()
+        relative.unitsStyle = .short
+        #expect(DispatchHandoffCardBody.activityTime(at, now: now) == relative.localizedString(for: at, relativeTo: now))
     }
 }
 
@@ -159,9 +198,14 @@ struct DispatchHandoffFailureTests {
     }
 
     @Test func aTurnCutOffShowsOnTheCardWithWhy() throws {
-        let cut = try session(#""state":"idle","status":"idle","turn_error":"The model service did not answer""#)
+        let cutFields = #""state":"idle","status":"idle","turn_error":"The model service did not answer""#
+        let cut = try session(cutFields)
         #expect(DispatchHandoffCard.interruption(cut, closed: false) == "The model service did not answer")
         #expect(DispatchHandoffCard.interruption(cut, closed: true) == nil)
+        let deferred = try session(cutFields + #","work":{"phase":"blocked","on":"user","deferred":true}"#)
+        let actionable = try session(cutFields + #","work":{"phase":"blocked","on":"user","deferred":false}"#)
+        #expect(DispatchHandoffCard.interruption(deferred, closed: false) == nil)
+        #expect(DispatchHandoffCard.interruption(actionable, closed: false) == "The model service did not answer")
         // a usage limit has its own words on the card; an Agent at work again, or with no error, was not cut off
         #expect(DispatchHandoffCard.interruption(try session(#""state":"idle","status":"idle","turn_error":"limit","turn_error_kind":"usage_limit""#), closed: false) == nil)
         #expect(DispatchHandoffCard.interruption(try session(#""state":"working","status":"working","turn_error":"boom""#), closed: false) == nil)
@@ -183,12 +227,31 @@ struct DispatchHandoffFailureTests {
         #expect(W.plain("这台电脑上没装 Claude Code，装好后再试") == "这台电脑上没装 Claude Code，装好后再试")
         let english = "Claude Code isn't installed on this computer. Install it, then retry."
         #expect(W.plain(english) == english)
+        let dirty = #"The previous workspace has uncommitted changes. Commit or stash them, then retry. Changed files include "timeout.swift"."#
+        #expect(W.plain(dirty) == dirty)
         #expect(W.plain("exit status 1") == nil)
         #expect(W.plain("  ") == nil)
         #expect(W.rowLine("exit status 1") == W.details)
         #expect(W.rowLine("rpc: connection closed") == W.words(.connectionLost))
-        #expect(W.cardLine("rpc: connection closed") == String(localized: "Didn't start: \(W.words(.connectionLost)) [Tasks Store 38bbb7]"))
-        #expect(W.cardLine("exit status 1") == W.details)
+        #expect(W.cardLine("rpc: connection closed", canOpen: false) == String(localized: "Didn't start: \(W.words(.connectionLost)) [Tasks Store 38bbb7]"))
+        #expect(W.cardLine("exit status 1", canOpen: true) == W.details)
+        #expect(W.cardLine("exit status 1", canOpen: false) == String(localized: "Didn't start."))
+    }
+
+    @Test func aContinuationFailureKeepsTheReasonWithoutInternalIDs() {
+        typealias W = StartFailureWords
+        let stop = "continues: cannot stop agent timeout-computer/session on to-do prior-task:"
+        let confirm = "continues: cannot confirm agent example-computer/session stopped:"
+        let reasons = [
+            "Close the previous session, then try again.",
+            "请先关闭之前的会话，然后重试。", // i18n-ignore: synthetic hub text
+            "前の会話を閉じてからやり直してください。", // i18n-ignore: synthetic hub text
+        ]
+        for reason in reasons { #expect(W.plain("\(stop) \(reason)") == reason) }
+        #expect(W.plain("\(confirm) rpc: connection closed") == W.words(.connectionLost))
+        #expect(W.plain("\(confirm) its computer is unavailable") == W.words(.offline))
+        #expect(W.plain("\(stop) exit status 1") == nil)
+        #expect(W.plain("continues: unrecognized wrapper with 内部 ID") == nil) // i18n-ignore: synthetic hub text
     }
 
     @Test func theInterruptedLineSaysWhyWhenItCan() {

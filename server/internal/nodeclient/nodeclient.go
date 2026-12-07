@@ -23,16 +23,32 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// SocketPath is where hook and mcp subprocesses reach the node.
-func SocketPath() string {
+// DataDir is the node's top-level runtime directory (for launch.key, node-restarting, settings,
+// and op-guard state), distinct from filepath.Dir(SocketPath()) on Windows where node.sock lives
+// inside the DACL-isolated run\sock subdirectory.
+func DataDir() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(identity.SocketDir(home), "node.sock")
+	return identity.SocketDir(home)
 }
 
-// LaunchKeyPath is the machine's launch key, beside the socket: `personad launch` reads it and sends it with
+// LaunchKeyPath is the machine's launch key in the node data directory: `personad launch` reads it and sends it with
 // launcher.env, so the node gives a managed launcher's settings only to a caller that can read the data directory.
 func LaunchKeyPath() string {
-	return filepath.Join(filepath.Dir(SocketPath()), "launch.key")
+	return filepath.Join(DataDir(), "launch.key")
+}
+
+// hasNodeSocket reports whether either the primary socket or (on Windows) the legacy rolling-upgrade
+// socket path exists on disk.
+func hasNodeSocket() bool {
+	if _, err := os.Stat(SocketPath()); err == nil {
+		return true
+	}
+	if legacy := LegacySocketPath(); legacy != "" {
+		if _, err := os.Stat(legacy); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // HookTimeout is how long a hook waits for the phone before handing the dialog back to the terminal.
@@ -61,17 +77,28 @@ type Request struct {
 	SessionID string          `json:"session_id,omitempty"`
 	// CodexThreadID is the tool process's CODEX_THREAD_ID; the node resolves it in its own Codex registry.
 	CodexThreadID string `json:"codex_thread_id,omitempty"`
-	Assistant     bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
-	Guest         bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
+	// MCPConversationID is an optional per-call conversation/cascade ID from MCP tools/call _meta;
+	// the node accepts it only when the peer is a direct child of a verified local desktop runtime host PID.
+	MCPConversationID string `json:"mcp_conversation_id,omitempty"`
+	A2AToken          string `json:"a2a_token,omitempty"`
+	Assistant         bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
+	Guest             bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
 	// ToolSet: mcp.tools of a process started with a narrower tool set (PERSONA_TOOL_SET: "supervise", a background
 	// supervisor's round, node/assistant_round.go); "" the whole list.
 	ToolSet string `json:"tool_set,omitempty"`
 	// WaitUpdates explicitly opts this MCP call into interim {"wait_kind":...} lines before its final response.
 	// Older clients omit it and keep the single-response protocol.
 	WaitUpdates bool `json:"wait_updates,omitempty"`
+	// OpID names one MCP tool call (mcp.call) wherever it goes: the Persona MCP server makes one per tools/call and
+	// keeps it while it waits out a hub switch (mcpserver callNode), and the node hands it on to the hub. Older
+	// clients omit it; the node then makes one.
+	OpID string `json:"op_id,omitempty"`
 	// Attempt is the hook process's own id, the same on each reconnect; Resume marks those reconnects.
 	Attempt string `json:"attempt,omitempty"`
 	Resume  bool   `json:"resume,omitempty"`
+	// CreatedAt identifies the resumable hook occurrence across node reconnects.
+	// Older nodes ignore it and retain their legacy reconstruction behavior.
+	CreatedAt *time.Time `json:"created_at,omitempty"`
 	// AgentPID / AgentStart: the claude the hook runs under and when it started (AgentOf); 0 / "" when not found.
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
@@ -124,16 +151,21 @@ func mcpWaitInterim(line []byte) (proto.MCPWaitKind, bool) {
 	return proto.NormalizeMCPWaitKind(kind), true
 }
 
+// errNodeAway marks a standby resident node that explicitly answered {"away":true}, distinguishing
+// an active node on the primary socket from a missing or unreachable primary socket during fallback.
+var errNodeAway = errors.New("the node's manager is away")
+
 // Dial sends one request to the local node and returns the raw response line. It fails with ErrNoNode when no node
-// listens.
+// listens. On Windows it prefers the DACL-isolated SocketPath and falls back to LegacySocketPath during N/N-1
+// rolling upgrades if the primary socket is unreachable.
 func Dial(ctx context.Context, req any) ([]byte, error) {
-	return DialAt(ctx, SocketPath(), req)
+	return dialWithFallback(ctx, SocketPath(), LegacySocketPath(), req, false)
 }
 
 // DialInterruptible is Dial that also hangs up when ctx is cancelled (Ctrl-C in personad ask): the wait ends at once
 // and, with the connection, the node withdraws the card.
 func DialInterruptible(ctx context.Context, req any) ([]byte, error) {
-	return dial(ctx, SocketPath(), req, true)
+	return dialWithFallback(ctx, SocketPath(), LegacySocketPath(), req, true)
 }
 
 // DialAt is Dial for the node socket at path.
@@ -141,9 +173,24 @@ func DialAt(ctx context.Context, path string, req any) ([]byte, error) {
 	return dial(ctx, path, req, false)
 }
 
+func dialWithFallback(ctx context.Context, primary, legacy string, req any, hangUpOnCancel bool) ([]byte, error) {
+	line, err := dial(ctx, primary, req, hangUpOnCancel)
+	if err == nil || legacy == "" || legacy == primary || !errors.Is(err, ErrNoNode) || errors.Is(err, errNodeAway) {
+		return line, err
+	}
+	fallbackLine, fallbackErr := dial(ctx, legacy, req, hangUpOnCancel)
+	if fallbackErr == nil || !errors.Is(fallbackErr, ErrNoNode) {
+		return fallbackLine, fallbackErr
+	}
+	return nil, err
+}
+
 func dial(ctx context.Context, path string, req any, hangUpOnCancel bool) ([]byte, error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", path)
+	if err != nil {
+		c, err = retryReadonlyToolDial(ctx, path, req, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoNode, err)
 	}
@@ -195,16 +242,21 @@ func dial(ctx context.Context, path string, req any, hangUpOnCancel bool) ([]byt
 	if json.Unmarshal(line, &away) == nil && away.Away {
 		// A resident node in standby (its manager is away) that does not serve this request: as if no node listened,
 		// so the caller does what it always did then (nothing was run).
-		return nil, fmt.Errorf("%w: the node's manager is away", ErrNoNode)
+		return nil, fmt.Errorf("%w: %w", ErrNoNode, errNodeAway)
 	}
 	return line, nil
 }
 
 // DialResumable sends req to the node and returns its answer line. When the node goes away while the phone is deciding
 // (it answers {"retry":true}, or the connection breaks) it reconnects to the next one with the same request, marked
-// Resume, for up to ResumeWait. The error is ErrNoNode when nothing listens at the first try.
+// Resume, for up to ResumeWait. The error is ErrNoNode when nothing listens at the first try (tried again for up to
+// RestartRetryWait while a node's restart mark is fresh).
 func DialResumable(ctx context.Context, dial Dialer, req Request) ([]byte, error) {
-	line, err := dial(ctx, req)
+	if req.CreatedAt == nil || req.CreatedAt.IsZero() {
+		now := time.Now().UTC()
+		req.CreatedAt = &now
+	}
+	line, err := dialThroughRestart(ctx, dial, req) // a node restarting as a new process gets a few seconds (restartmark.go)
 	if errors.Is(err, ErrNoNode) {
 		return nil, err
 	}

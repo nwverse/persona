@@ -46,6 +46,9 @@ type fakeEnv struct {
 	systemd   bool // /run/systemd/system
 	linger    bool
 	onCommand func(args string) (string, error)
+	// trayCalls is what was done to the Windows tray; trayUp and trayAuto are whether it runs and starts at sign-in.
+	trayCalls        []string
+	trayUp, trayAuto bool
 }
 
 func newFakeEnv(t *testing.T) *fakeEnv {
@@ -72,9 +75,11 @@ func newFakeEnv(t *testing.T) *fakeEnv {
 			}
 			return fileExists(p)
 		},
-		now:   func() time.Time { return clock },
-		sleep: func(d time.Duration) { clock = clock.Add(d) },
-		wait:  5 * time.Second}
+		now:          func() time.Time { return clock },
+		sleep:        func(d time.Duration) { clock = clock.Add(d) },
+		wait:         5 * time.Second,
+		smAppService: func(string) bool { return false },
+	}
 	f.command = func(name string, args ...string) (string, error) {
 		call := name + " " + strings.Join(args, " ")
 		f.calls = append(f.calls, call)
@@ -86,6 +91,28 @@ func newFakeEnv(t *testing.T) *fakeEnv {
 	f.passthrough = func(name string, args ...string) error {
 		f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 		return nil
+	}
+	f.tray = trayControl{
+		setAutostart: func(exe string, on bool) error {
+			f.trayAuto = on
+			if !on {
+				f.trayCalls = append(f.trayCalls, "autostart off")
+				return nil
+			}
+			f.trayCalls = append(f.trayCalls, "autostart "+exe)
+			return nil
+		},
+		autostart:       func() bool { return f.trayAuto },
+		registerLinks:   func(exe string) error { f.trayCalls = append(f.trayCalls, "links "+exe); return nil },
+		unregisterLinks: func() { f.trayCalls = append(f.trayCalls, "unlinks") },
+		removeData:      func() error { f.trayCalls = append(f.trayCalls, "data"); return nil },
+		start:           func(exe string) error { f.trayCalls = append(f.trayCalls, "start "+exe); f.trayUp = true; return nil },
+		quit: func(string, time.Duration) bool {
+			f.trayCalls = append(f.trayCalls, "quit")
+			f.trayUp = false
+			return true
+		},
+		running: func(string) bool { return f.trayUp },
 	}
 	return f
 }
@@ -391,6 +418,12 @@ hub：「家里」，互联组共 3 台 hub
 func TestUninstall(t *testing.T) {
 	f := newFakeEnv(t)
 	f.pairHere(t)
+	routeFile := link.RouteHintPath(f.configPath())
+	for _, p := range []string{routeFile, routeFile + ".tmp"} {
+		if err := os.WriteFile(p, []byte("route hint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_ = os.MkdirAll(filepath.Dir(f.unitPath()), 0o755)
 	_ = os.WriteFile(f.unitPath(), []byte("x"), 0o644)
 	if _, _, err := f.installBinary(); err != nil {
@@ -399,7 +432,8 @@ func TestUninstall(t *testing.T) {
 	if err := uninstall(f.env, nil); err != nil {
 		t.Fatal(err)
 	}
-	if fileExists(f.unitPath()) || !fileExists(f.configPath()) || !fileExists(f.binPath()) {
+	if fileExists(f.unitPath()) || !fileExists(f.configPath()) || !fileExists(f.binPath()) ||
+		!fileExists(routeFile) || !fileExists(routeFile+".tmp") {
 		t.Fatal("uninstall takes the service away, nothing else")
 	}
 	if !strings.Contains(strings.Join(f.calls, "\n"), "systemctl --user disable --now persona-link.service") ||
@@ -418,7 +452,7 @@ func TestUninstall(t *testing.T) {
 	if err := uninstall(f.env, []string{"--purge"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{f.configPath(), link.StatusPath(f.configPath()), f.logPath(), f.binPath()} {
+	for _, p := range []string{f.configPath(), link.StatusPath(f.configPath()), f.logPath(), f.binPath(), routeFile, routeFile + ".tmp"} {
 		if fileExists(p) {
 			t.Errorf("%s still there", p)
 		}

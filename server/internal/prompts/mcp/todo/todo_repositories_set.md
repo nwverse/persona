@@ -1,4 +1,4 @@
-Replace atomically using revisions from todo_repositories_get/repositories_list. [] removes metadata. Frozen source snapshots: remove/reselect to adopt catalog identity changes. Editable after execution. Omit links to keep; [] clears. Omitted/empty titles keep. Reread/reconcile conflicts. No files, progress or completion changes.
+Replace atomically using revisions from todo_repositories_get/repositories_list. [] removes metadata. Frozen source snapshots: remove/reselect to adopt catalog identity changes. Editable after execution. Omit links to keep; [] clears. Omitted/empty titles keep. Reread/reconcile conflicts. No files, progress or completion changes.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -38,6 +38,7 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
           },
           "requested_ref": {
             "type": "object",
+            "description": "default: no value; branch/tag/commit/ref: a value.",
             "properties": {
               "kind": {
                 "type": "string",
@@ -57,28 +58,13 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
             "additionalProperties": false,
             "required": [
               "kind"
-            ],
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "default"
-                  }
-                }
-              },
-              {
-                "required": [
-                  "value"
-                ]
-              }
             ]
           },
           "links": {
             "type": "array",
             "items": {
               "type": "object",
+              "description": "url alone, or kind+number.",
               "properties": {
                 "url": {
                   "type": "string",
@@ -101,39 +87,7 @@ Replace atomically using revisions from todo_repositories_get/repositories_list.
                   "maxLength": 1024
                 }
               },
-              "additionalProperties": false,
-              "oneOf": [
-                {
-                  "required": [
-                    "url"
-                  ],
-                  "not": {
-                    "anyOf": [
-                      {
-                        "required": [
-                          "kind"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "number"
-                        ]
-                      }
-                    ]
-                  }
-                },
-                {
-                  "required": [
-                    "kind",
-                    "number"
-                  ],
-                  "not": {
-                    "required": [
-                      "url"
-                    ]
-                  }
-                }
-              ]
+              "additionalProperties": false
             },
             "maxItems": 50
           }

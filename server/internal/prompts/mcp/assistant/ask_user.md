@@ -1,21 +1,42 @@
-Ask the user one or more multiple-choice questions on their iPhone (a card in this conversation plus a push notification) and wait for the answers. Use it to confirm anything risky (sending messages / email for them, deleting, changing live systems) or to let them pick between options. AskUserQuestion does not work here; use this. They can also type a free-form answer. Waits up to 2 hours; if the user writes in this conversation instead of picking an option, the question is withdrawn and the tool returns at once, with their message following. If nobody answers in time, the question becomes a to-do that waits for the user's call (in their to-do list and the next briefing), and their answer comes to this conversation later as a new message. With a deadline (each question then recommends one of its options): if nobody answers by it and you marked it reversible, the recommended options are taken by default and recorded on the question's to-do; one that cannot be undone is only reminded again and keeps waiting. With wait false the card goes up the same way but the call returns at once: end the turn without guessing the answer; it comes later as a new message quoting the question and the answer (or saying the card was closed unanswered, or expired and became a to-do). Use wait false only where your instructions say to; a confirmation this same turn needs (approving a message before it is sent) keeps the default. A waiting call holds this turn, so anything else sent to this conversation waits behind it: once such a message waits and the question has been up for a couple of minutes, the call returns without the answer and the card stays up as with wait false; end the turn then.
+Ask multiple-choice questions with explicit decision rights. Use decision_scope=internal for execution choices or advice. The designated supervisor wakes and answers for Assistant. Owner decisions need why_owner or owner_action. For a personal unlock, use owner_action=personal_unlock. The owner acts in their app. Never ask for passwords or private keys. Owners may type answers. With wait=true (default), a new user message withdraws the question. Queued input can release the turn after two minutes. With wait=false, return and end the turn without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours, or until deadline. Unanswered internal questions grant no authority. Owner deadline defaults require reversible=true and a recommend per question. Outward, spending, personal, and irreversible actions never take defaults.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "required": ["questions"],
   "properties": {
+    "decision_scope": {
+      "type": "string",
+      "enum": ["internal", "owner"],
+      "description": "Internal questions go to a supervisor. Supply decision rights on every call."
+    },
+    "why_owner": {
+      "type": "string",
+      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
+      "description": "Owner-only reason. Omit for internal questions."
+    },
+    "owner_action": {
+      "type": "string",
+      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"],
+      "description": "Owner-only action. Omit for internal questions. No credentials."
+    },
     "wait": {
       "type": "boolean",
-      "description": "default true: hold this turn until the user answers. false: put the card up and return at once; the answer arrives later as a new message in this conversation"
+      "description": "True holds the turn. False returns immediately and delivers the receipt in this conversation."
     },
     "deadline": {
       "type": "string",
-      "description": "optional: until when the questions wait, a duration (\"30m\", \"4h\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible and a recommend on every question"
+      "description": "Duration (30m, 4h) or RFC 3339, 1 minute to 30 days ahead. Requires reversible and a recommend per question."
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether going ahead with the recommended options can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default"
+      "description": "Can the deadline default be undone? False for deletion, external sends, spending, or production changes."
+    },
+    "context_view": {
+      "type": "object",
+      "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Requires a plain-text fallback. Keep the question answerable on its own. No html, pages, inputs, model or actions.",
+      "required": ["fallback"],
+      "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
     "questions": {
       "type": "array",
@@ -37,7 +58,7 @@ Ask the user one or more multiple-choice questions on their iPhone (a card in th
           },
           "recommend": {
             "type": "string",
-            "description": "the label of the option you recommend; required with deadline"
+            "description": "Recommended option label. Required with deadline."
           },
           "options": {
             "type": "array",

@@ -43,6 +43,7 @@ export function ListPane({
   reloadKey,
   onToggleSidebar,
   onOpen,
+  onFirst,
 }: {
   kind: KBKind;
   selected?: { kind: string; id: string };
@@ -50,9 +51,13 @@ export function ListPane({
   reloadKey: number;
   onToggleSidebar: () => void;
   onOpen: (e: KBEntry, query?: string) => void;
+  /** The first entry this list shows, so the page can draw it beside the list while the address names no entry. The
+   *  list's kind can differ from the entry's (recordings under meetings). */
+  onFirst?: (first: { listKind: KBKind; entry: KBEntry } | undefined) => void;
 }) {
   const [tags, setTags] = useState<Partial<Record<KBKind, string>>>({});
   const tag = tags[kind];
+  // Recordings are existing knowledge data: the Meetings list and search keep them when the recording module is off.
   const key = listKey(kind, tag);
   const [list, setList] = useState<KBList | undefined>(() => lists.get(key));
   const [error, setError] = useState("");
@@ -125,6 +130,8 @@ export function ListPane({
   }, [error, searchError]);
 
   const sections = useMemo(() => (list?.items ? groupEntries(kind, list.items, tag) : []), [list, kind, tag]);
+  const first = sections[0]?.items[0];
+  useEffect(() => onFirst?.(first ? { listKind: kind, entry: first } : undefined), [first, kind, onFirst]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [limits, setLimits] = useState<Record<string, number>>({});
   const toggle = (k: string) =>
@@ -215,14 +222,15 @@ export function ListPane({
                     The chips carry no count: a count on the selected one only changed its width, so picking another kind
                     re-wrapped the row and moved every chip after it; each section under them says how many it holds. With
                     nothing that changes their width they stay put, while a kind loads too. */}
-                <div role="tablist" aria-label={t("knowledge-kblist.kinds")} className="flex min-w-0 flex-1 flex-wrap gap-1">
+                {/* Each kind is a page of its own (its route): links, the current one marked aria-current, not a tab bar
+                    (#24539). */}
+                <nav aria-label={t("knowledge-kblist.kinds")} className="flex min-w-0 flex-1 flex-wrap gap-1">
                   {LIST_KINDS.map((k) => {
                     const on = k === kind;
                     return (
                       <a
                         key={k}
-                        role="tab"
-                        aria-selected={on}
+                        aria-current={on ? "page" : undefined}
                         href={href({ name: "kb", kind: k })}
                         onClick={(e) => onPlainClick(e, () => navigate({ name: "kb", kind: k }))}
                         className={cx(
@@ -234,7 +242,7 @@ export function ListPane({
                       </a>
                     );
                   })}
-                </div>
+                </nav>
                 <TagFilter tags={list?.tags ?? lists.get(listKey(kind))?.tags ?? []} value={tag} onChange={setTag} />
               </div>
               {tag && (

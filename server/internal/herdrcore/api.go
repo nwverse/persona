@@ -2,9 +2,11 @@ package herdrcore
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,6 +40,7 @@ type Status struct {
 	App   string `json:"app"`
 	State string `json:"state"` // idle | working | done | blocked | error
 	Kind  string `json:"kind"`  // permission | question | auth (blocked only)
+	Msg   string `json:"msg,omitempty"`
 }
 
 // Foreground is what runs in a terminal right now.
@@ -185,28 +188,63 @@ type Event struct {
 // started once the core accepted it, and fn for each change, until ctx ends or the stream breaks or goes silent (the
 // core sends a heartbeat every 15 s); it returns why it stopped.
 func (c *Client) Subscribe(ctx context.Context, started func(), fn func(Event)) error {
-	err := c.subscribe(ctx, started, fn)
+	return c.subscribe(ctx, false, func(bool) {
+		if started != nil {
+			started()
+		}
+	}, fn)
+}
+
+// SubscribeWithObserverSupport probes hello on the event connection before
+// subscribing. Its advertised capabilities are valid for that connection's
+// lifetime. started runs once the subscription is accepted.
+func (c *Client) SubscribeWithObserverSupport(ctx context.Context, started func(canObserve bool), fn func(Event)) error {
+	return c.subscribe(ctx, true, started, fn)
+}
+
+func (c *Client) subscribe(ctx context.Context, probeObserver bool, started func(bool), fn func(Event)) error {
+	err := c.subscribeOnce(ctx, probeObserver, started, fn)
 	if ctx.Err() == nil {
 		c.note("events.subscribe", err)
 	}
 	return err
 }
 
-func (c *Client) subscribe(ctx context.Context, started func(), fn func(Event)) error {
+func (c *Client) subscribeOnce(ctx context.Context, probeObserver bool, started func(bool), fn func(Event)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conn, err := c.dial(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(callTimeout))
+	r := bufio.NewReaderSize(conn, 64<<10)
+	var canObserve bool
+	if probeObserver {
+		canObserve, err = observerSupport(ctx, conn, r, c.seq.Add(1))
+		if err != nil {
+			return err
+		}
+	}
 	id := c.seq.Add(1)
+	idStr := strconv.FormatInt(id, 10)
 	if err := writeRequest(conn, id, "events.subscribe", map[string]any{}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("herdr-core events.subscribe: %w", err)
 	}
-	r := bufio.NewReaderSize(conn, 64<<10)
 	for live := false; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line, err := readLine(r, maxLine)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -214,21 +252,39 @@ func (c *Client) subscribe(ctx context.Context, started func(), fn func(Event)) 
 			}
 			return fmt.Errorf("herdr-core events: %w", err)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
 		var msg response
 		if json.Unmarshal(line, &msg) != nil {
 			continue
 		}
+		if live {
+			_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
+		}
 		if !live {
 			if msg.Method != "" {
+				continue
+			}
+			rawID := bytes.TrimSpace(msg.ID)
+			if msg.Error != nil && (len(rawID) == 0 || string(rawID) == "null") {
+				return msg.decode(nil)
+			}
+			if string(rawID) != idStr {
 				continue
 			}
 			if err := msg.decode(nil); err != nil {
 				return err
 			}
 			_ = conn.SetWriteDeadline(time.Time{})
+			_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
 			live = true
-			started()
+			if ctx.Err() == nil {
+				c.note("events.subscribe", nil)
+			}
+			if started != nil {
+				started(canObserve)
+			}
+			continue
+		}
+		if fn == nil {
 			continue
 		}
 		switch msg.Method {

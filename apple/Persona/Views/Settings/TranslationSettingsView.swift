@@ -15,9 +15,11 @@ enum TranslationModelNote {
 }
 
 /// Settings › Translation (docs/apple/ios.md「Translation」): on / off, the target language, and what gets translated: mail (on), and the
-/// Feishu chats picked here (none: Feishu has too many messages to translate them all).
+/// Feishu chats picked here (none: Feishu has too many messages to translate them all). Then how Translate under a reply
+/// shows its translation (#20662), which applies whether or not the rest is on.
 struct TranslationSettingsView: View {
     @Environment(AppModel.self) private var model
+    @StoredValue(TranslationPrefs.replyModeKey) private var replyMode: ReplyTranslationMode = .bilingual
     @AppStorage(TranslationPrefs.enabledKey) private var enabled = false
     @AppStorage(TranslationPrefs.targetKey) private var target = TranslationPrefs.defaultTarget
     @AppStorage(TranslationPrefs.mailKey) private var mail = true
@@ -42,6 +44,16 @@ struct TranslationSettingsView: View {
                     Text("Content not in the target language is translated automatically, and you can switch back to the original anytime. Translation uses the translation model in Model Configuration.")
                     if let name = defaultAssistantName { Text(TranslationModelNote.text(name)) }
                 }
+            }
+            Section {
+                Picker(String(localized: "Show Translation As"), selection: $replyMode) {
+                    ForEach(ReplyTranslationMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .accessibilityIdentifier("settings.translation.replyMode")
+            } header: {
+                Text("Translating Replies")
+            } footer: {
+                Text("Translate under a reply shows each paragraph's translation under it, or only the translation. The menu beside Translate switches it on any reply.")
             }
             if enabled {
                 Section {
@@ -71,14 +83,6 @@ struct TranslationSettingsView: View {
                     Section("Lark Chats to Translate") {
                         ForEach(chats) { c in
                             Text(c.name).lineLimit(1)
-                                #if os(macOS)
-                                // A Mac form has no swipe to delete: the row's menu takes it off (#1221).
-                                .contextMenu {
-                                    Button("Stop Translating", role: .destructive) {
-                                        chatsRaw = TranslationPrefs.encode(chats.filter { $0.id != c.id })
-                                    }
-                                }
-                                #endif
                         }
                             .onDelete { idx in
                                 var list = chats
@@ -163,9 +167,6 @@ struct TranslationChatPicker: View {
             }
             .task { await load() }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     private func load() async {

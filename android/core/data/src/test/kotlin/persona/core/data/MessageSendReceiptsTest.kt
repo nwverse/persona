@@ -399,4 +399,24 @@ class MessageSendReceiptsTest {
         runCurrent()
         assertEquals(MessageTransportResult.Accepted, missing.await())
     }
+
+    @Test fun undeliveredSessionRowClosesMatchingProcessingReceiptWithoutDroppingKept() {
+        val state = reducer()
+        state.event(event("processing", id = "MSG-1"))
+        state.event(event("kept", id = "MSG-2"))
+        assertTrue(state.receipts.value.any { it.clientMessageId == "MSG-1" && it.processing })
+        assertTrue(state.receipts.value.any { it.clientMessageId == "MSG-2" && it.state == "kept" })
+
+        val updated = row.copy(
+            status = "working",
+            state = "working",
+            undelivered = listOf(
+                UndeliveredMessage("msg-1", "Queued 1", state = "waiting", reason = UndeliveredReason.QUEUED),
+                UndeliveredMessage("msg-2", "Queued 2", state = "waiting", reason = UndeliveredReason.QUEUED),
+            ),
+        )
+        state.sessions(listOf(updated))
+        assertFalse("processing receipt owned by Session.undelivered must close", state.receipts.value.any { it.clientMessageId == "MSG-1" })
+        assertTrue("kept receipt stays available for detail refresh triggers", state.receipts.value.any { it.clientMessageId == "MSG-2" && it.state == "kept" })
+    }
 }

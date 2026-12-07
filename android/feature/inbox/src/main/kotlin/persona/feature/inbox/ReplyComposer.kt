@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.annotation.StringRes
+import persona.core.contracts.api.LarkMention
 import persona.core.contracts.api.MailReplyTarget
 import persona.core.contracts.api.MailReplyTargetChanged
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import persona.core.inbox.*
 
 data class ReplyComposerState(
     val draft: ReplyDraft = ReplyDraft(""),
@@ -64,6 +66,7 @@ enum class ReplyError(@StringRes val text: Int) {
     NotSent(R.string.inbox_reply_error_not_sent),
     CantConfirm(R.string.inbox_reply_error_cant_confirm),
     CheckFailed(R.string.inbox_reply_error_check_failed),
+    SenderChanged(R.string.inbox_sender_refreshed_notice),
 }
 
 /**
@@ -160,12 +163,22 @@ class ReplyComposer(
         }
     }
 
-    fun update(text: String) {
+    fun update(text: String) = edit(text, state.value.draft.mentions)
+
+    /** Pick a person for the active @ query; the new text and its recipients share one durable draft. */
+    fun mention(mention: LarkMention) {
         val current = state.value
-        if (!current.canEdit || current.draft.text == text) return
+        if (!current.canEdit || larkMentionQuery(current.draft.text) == null) return
+        edit(larkInsertMention(current.draft.text, mention), current.draft.mentions + mention)
+    }
+
+    private fun edit(text: String, picked: List<LarkMention>) {
+        val current = state.value
+        if (!current.canEdit || current.draft.text == text && current.draft.mentions == picked) return
         pristine = false
-        // Edited AI text is still AI's draft; clearing it makes the reply the user's own.
-        val draft = ReplyDraft(text, ai = current.draft.ai && text.isNotBlank())
+        // Edited AI text is still AI's draft; clearing it makes the reply the user's own. Deleted @names stay pruned even
+        // if an undo later restores the characters: only a new explicit pick can restore that recipient.
+        val draft = ReplyDraft(text, ai = current.draft.ai && text.isNotBlank(), mentions = larkMentions(text, picked))
         mutableState.value = current.copy(draft = draft, error = null, sent = false, delivery = ReplyDelivery.Ready)
         save(draft)
     }
@@ -183,30 +196,80 @@ class ReplyComposer(
     }
 
     /** [context]: the sending page's (its manager pins), as the composer is shared by every page of the target. */
-    fun send(mailTarget: MailReplyTarget? = null, context: CoroutineContext = EmptyCoroutineContext) {
+    fun send(
+        mailTarget: MailReplyTarget? = null,
+        context: CoroutineContext = EmptyCoroutineContext,
+        selectedSender: String? = null,
+        outboundConversationId: String? = null,
+        outboundSource: String? = null,
+        replyTo: String? = null,
+        thread: Boolean? = null,
+        onSenderInvalidated: (() -> Unit)? = null,
+    ) {
         val current = state.value
         if (current.loading || current.sending || current.draft.text.isBlank()) return
         if (current.delivery in setOf(ReplyDelivery.Queued, ReplyDelivery.WaitingForNetwork, ReplyDelivery.Verifying)) return
         if (current.delivery in setOf(ReplyDelivery.Unknown, ReplyDelivery.NeedsConfirmation)) { verify(); return }
         val text = current.draft.text
-        mutableState.value = current.copy(sending = true, error = null, sent = false, delivery = ReplyDelivery.Sending, targetChanged = false)
+        // After a definite refusal (e.g. invalidated sender), mint a fresh clientId so changing sender never collides.
+        val baseDraft = if (current.delivery == ReplyDelivery.Refused) {
+            ReplyDraft(text, ai = current.draft.ai, mentions = current.draft.mentions)
+        } else current.draft
+        val draft = baseDraft.copy(mentions = larkMentions(text, baseDraft.mentions))
+        mutableState.value = current.copy(draft = draft, sending = true, error = null, sent = false,
+            delivery = ReplyDelivery.Sending, targetChanged = false)
         scope.launch(context) {
             var submitted = false
             try {
                 writes.withLock {
-                    repository.saveDraft(target, current.draft)
+                    repository.saveDraft(target, draft)
                     submitted = true
-                    repository.reply(target, ReplyRequest(text, current.draft.clientId, mailTarget))
+                    repository.reply(
+                        target,
+                        ReplyRequest(
+                            text = text,
+                            clientId = draft.clientId,
+                            mailTarget = mailTarget,
+                            mentions = draft.mentions,
+                            selectedSender = selectedSender,
+                            outboundConversationId = outboundConversationId,
+                            outboundSource = outboundSource,
+                            replyTo = replyTo,
+                            thread = thread,
+                        ),
+                    )
                 }
                 mutableState.value = ReplyComposerState(draft = ReplyDraft(""), loading = false, sent = true)
             } catch (error: CancellationException) {
                 mutableState.value = state.value.copy(sending = false, delivery = ReplyDelivery.Unknown, error = ReplyError.UnconfirmedShort)
                 throw error
             } catch (_: MailReplyTargetChanged) {
-                targetChanged(current.draft)
-            } catch (_: Exception) {
+                targetChanged(draft)
+            } catch (failure: Exception) {
+                val senderInvalidated = when (target) {
+                    is ReplyTarget.Inbox -> isInboxSenderInvalidation(failure, !selectedSender.isNullOrBlank())
+                    is ReplyTarget.Lark -> isMessagingSenderInvalidation(failure, !selectedSender.isNullOrBlank())
+                }
+                if (senderInvalidated) {
+                    onSenderInvalidated?.invoke()
+                    val fresh = ReplyDraft(draft.text, ai = draft.ai, mentions = draft.mentions)
+                    try {
+                        writes.withLock { repository.saveDraft(target, fresh) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Best-effort draft save on sender refresh.
+                    }
+                    mutableState.value = state.value.copy(
+                        draft = fresh,
+                        sending = false,
+                        delivery = ReplyDelivery.Ready,
+                        error = ReplyError.SenderChanged,
+                    )
+                    return@launch
+                }
                 val delivery = if (submitted) {
-                    try { repository.replyStatus(target, current.draft.clientId).takeUnless { it == ReplyDelivery.Ready } ?: ReplyDelivery.Unknown }
+                    try { repository.replyStatus(target, draft.clientId).takeUnless { it == ReplyDelivery.Ready } ?: ReplyDelivery.Unknown }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { ReplyDelivery.Unknown }
                 } else ReplyDelivery.Ready
@@ -222,7 +285,7 @@ class ReplyComposer(
     }
 
     private suspend fun targetChanged(previous: ReplyDraft) {
-        val draft = ReplyDraft(previous.text, ai = previous.ai)
+        val draft = ReplyDraft(previous.text, ai = previous.ai, mentions = previous.mentions)
         mutableState.value = state.value.copy(draft = draft, sending = false, targetChanged = true,
             delivery = ReplyDelivery.Ready, error = ReplyError.TargetChanged)
         try { writes.withLock { repository.saveDraft(target, draft) } }
@@ -239,7 +302,7 @@ class ReplyComposer(
                 mutableState.value = if (result == ReplyDelivery.Sent) {
                     ReplyComposerState(draft = ReplyDraft(""), loading = false, sent = true)
                 } else if (result == ReplyDelivery.Ready) {
-                    val fresh = ReplyDraft(draft.text, ai = draft.ai)
+                    val fresh = ReplyDraft(draft.text, ai = draft.ai, mentions = draft.mentions)
                     writes.withLock { repository.saveDraft(target, fresh) }
                     state.value.copy(draft = fresh, sending = false, delivery = ReplyDelivery.Ready, error = ReplyError.NotSent)
                 } else state.value.copy(sending = false, delivery = result,

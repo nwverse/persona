@@ -3,7 +3,9 @@
 // when a choice goes along to another computer; plus the shared panel's parts New Agent added (presets, no Recommended
 // group, the row lit shows the form's setup, engine choices).
 import { describe, expect, it } from "vitest";
-import type { LauncherModels, PickerTier } from "./launcher-models";
+import { t } from "../i18n";
+import { codexDefaultModels } from "./launcher-model-binding.fixture";
+import { startPicks, typedModelOffered, type LauncherModels, type PickerTier } from "./launcher-models";
 import { engineChoices, engineSetup, panelSections, shownEffort, type PanelProvider, type SectionsInput } from "./model-panel";
 import { choiceCarries, formChoice, newAgentPanel, newAgentPill, type ModelChoice } from "./new-agent-panel";
 import type { ModelList } from "./session-models";
@@ -55,16 +57,16 @@ const provider = (p: ReturnType<typeof panel>, id: string) => p.providers.find((
 describe("the panel's providers", () => {
   it("says which Persona providers pi can use too (#8194)", () => {
     const p = panel({ launchers: [...launchers.slice(0, 4), { name: "p-relay", display_name: "Team relay", source: "persona", pi: true }] });
-    expect(provider(p, "p-relay").alsoNote).toBe("pi 也能用");
+    expect(provider(p, "p-relay").alsoNote).toBe("pi 也可使用");
     expect(provider(p, "claude").alsoNote).toBeUndefined();
   });
   it("one per launcher in the hub's order, named by display name, each led by its Default row", () => {
     const p = panel();
     expect(p.providers.map((x) => [x.id, x.name, x.engine])).toEqual([
-      ["claude", "claude", "claude"],
+      ["claude", "Claude Code", "claude"],
       ["work_gw", "work_gw", "claude"],
       ["sonnetcc", "sonnetcc", "claude"],
-      ["codex", "codex", "codex"],
+      ["codex", "Codex", "codex"],
       ["p-relay", "Team relay", "claude"],
     ]);
     // a display name keeps its startup ID as secondary text (#5029); an rc alias has none
@@ -75,17 +77,47 @@ describe("the panel's providers", () => {
     expect(provider(p, "codex").isDefault).toBe(false);
     expect(claude.models?.map((m) => m.id)).toEqual(["default", "opus", "sonnet", "gateway/glm-5.3", "vendor/model-x"]);
     // the model settings run sonnet on claude: its Default row says so, and takes their effort as its default
-    expect(claude.models?.[0]).toMatchObject({ name: "默认：Sonnet 5.5", providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
+    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: `Sonnet 5.5 · ${t("ui-modelpanel.desc_use_default")}`, providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
     expect(claude.typable).toBe(true);
     // another launcher's Default row names the model its default entry stands for, by the list's own name for it
-    expect(provider(panel({ configured: null }), "claude").models?.[0].name).toBe("默认：Opus 5.5");
+    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: t("lib-new-agent-panel.follow_launcher"), description: `Opus 5.5 · ${t("ui-modelpanel.desc_use_default")}`, runs: "Opus 5.5" });
+  });
+
+  it("a launcher whose own settings fix a model: its Default row and the pill name that model, never the default entry", () => {
+    // the node marks the configured model's row default; Claude Code's own entry keeps only what it resolves to, and its
+    // words, about that other model, are not the Default row's
+    const fixedList: LauncherModels = { agent: "claude", models: [
+      { id: "default", name: "Default (recommended)", description: "Use the default model", resolved: "claude-opus-5-5", efforts: EFFORTS },
+      { id: "opus", name: "Opus", resolved: "claude-opus-5-5", default: true, efforts: EFFORTS },
+      { id: "sonnet", name: "Sonnet", resolved: "claude-sonnet-5-5", efforts: EFFORTS },
+    ] };
+    const gw: Launcher = { name: "gw" };
+    const p = panel({ launchers: [gw], listOf: () => ({ list: fixedList }), configured: null, runs: "gw", tiers: [] });
+    expect(provider(p, "gw").models?.map((m) => [m.id, m.name, m.description, m.currentDefault])).toEqual([
+      ["default", t("lib-new-agent-panel.follow_launcher"), "Opus", undefined],
+      ["opus", "Opus", undefined, true],
+      ["sonnet", "Sonnet", undefined, undefined],
+    ]);
+    expect(provider(p, "gw").defaultModel).toBe("Opus");
+    expect(newAgentPill({ launchers: [gw], runs: "gw", list: { list: fixedList }, choice: none, configured: null, fallback: "" }).model).toBe("Opus");
+  });
+
+  it("a model's reference price goes with its row; the Default row stands for no model of its own and has none", () => {
+    const price = { input: 4, output: 20, cache_read: 0.2 };
+    const priced: LauncherModels = { ...claudeList, models: claudeList.models.map((m) => (m.id === "opus" || m.id === "default" ? { ...m, price } : m)) };
+    const p = panel({ listOf: (name) => (name === "claude" ? { list: priced } : listOf(name)) });
+    const models = provider(p, "claude").models!;
+    expect(models.find((m) => m.id === "opus")?.price).toEqual(price);
+    expect(models.find((m) => m.id === "sonnet")?.price).toBeUndefined();
+    expect(models[0].providerDefault).toBe(true);
+    expect(models[0].price).toBeUndefined();
   });
 
   it("a launcher that failed its check here is listed, its rows off with why and a fix to show (#1643)", () => {
     const blocked = provider(panel(), "work_gw");
     expect(blocked.unavailable).toBeTruthy();
     // no list: its Default row alone, named by the model the launcher runs
-    expect(blocked.models?.map((m) => m.name)).toEqual(["默认：glm-5.3"]);
+    expect(blocked.models?.map((m) => [m.name, m.description])).toEqual([["跟随启动器默认", "glm-5.3"]]);
   });
 
   it("a provider left out on this computer comes after the launchers, off with the hub's reason (#8109)", () => {
@@ -106,9 +138,31 @@ describe("the panel's providers", () => {
   it("a launcher that fixes its own --model offers its Default row alone, with why, and no typed ID", () => {
     const locked = provider(panel(), "sonnetcc");
     expect(locked.models).toHaveLength(1);
-    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "默认：sonnet", description: "This launcher fixes its own model" });
+    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "跟随启动器默认", description: "sonnet · This launcher fixes its own model" });
     expect(locked.typable).toBeUndefined();
     expect(locked.locked).toBeUndefined();
+  });
+
+  it.each(["claude_desktop", "codex_app"])("%s retains its supported desktop model catalog and selection", (source) => {
+    const desktop: Launcher = { name: "desktop", agent: source === "codex_app" ? "codex" : "claude", source };
+    const list = source === "codex_app" ? codexList : claudeList;
+    const model = source === "codex_app" ? "gpt-5.5" : "sonnet";
+    const p = panel({ launchers: [desktop], listOf: () => ({ list }),
+      choice: { launcher: desktop.name, model, effort: "high" }, configured: null, runs: desktop.name, tiers: [] });
+    const item = provider(p, desktop.name);
+    expect(item.models?.some((row) => row.id === model)).toBe(true);
+    expect(item.typable).toBe(true);
+    expect(p.state.current).toEqual({ provider: desktop.name, model, effort: "high" });
+  });
+
+  it.each(["claude_desktop", "codex_app"])("%s respects a model catalog's explicit lock", (source) => {
+    const desktop: Launcher = { name: "desktop", agent: source === "codex_app" ? "codex" : "claude", source };
+    const p = panel({ launchers: [desktop], listOf: () => ({ list: { agent: desktop.agent!, models: [], locked: "Settings follow the desktop app." } }),
+      choice: none, configured: null, runs: desktop.name, tiers: [] });
+    const item = provider(p, desktop.name);
+    expect(item.models?.map((row) => row.id)).toEqual(["default"]);
+    expect(item.models?.[0].description).toBe("Settings follow the desktop app.");
+    expect(item.typable).toBeUndefined();
   });
 
   it("a list that couldn't be read: why and Retry, the launcher's Default row, and a typed ID for Claude Code and Codex", () => {
@@ -120,21 +174,68 @@ describe("the panel's providers", () => {
     expect(typed.flatMap((s) => s.rows).filter((r) => r.kind === "typed").map((r) => r.provider.id)).toEqual(["claude", "codex"]);
   });
 
-  it("a real model its list marks default (Codex's) keeps a row of its own; the Default row names it", () => {
-    const codex = provider(panel({ configured: null }), "codex");
-    expect(codex.models?.map((m) => [m.id, m.name])).toEqual([["default", "默认：5.5"], ["gpt-5.5", "5.5"], ["gateway/glm-5.3", "glm-5.3"]]);
+  it("offers one follow-default row and sends the ID only for a concrete pick", () => {
+    const catalog = codexDefaultModels();
+    const list = { ...catalog, models: [...catalog.models, { id: "default", name: "Default" }] };
+    const p = panel({ configured: null, runs: "codex", listOf: (name) => name === "codex" ? { list } : listOf(name) });
+    const codex = provider(p, "codex");
+    expect(codex.models?.map((m) => [m.id, m.name, m.description, m.currentDefault])).toEqual([
+      ["default", "跟随启动器默认", "GPT-6.2 Sol", undefined],
+      ["gpt-6.2-sol", "GPT-6.2 Sol", undefined, true],
+      ["gpt-6.2-astra", "GPT-6.2 Astra", undefined, undefined],
+    ]);
+    const rows = panelSections({ providers: [codex], state: p.state, view: { kind: "all" }, query: "", favorites: [], recent: [], overrides: {} }).flatMap((s) => s.rows);
+    const follow = rows.find((r) => r.model.providerDefault)!;
+    const pin = rows.find((r) => r.model.id === "gpt-6.2-sol")!;
+    expect(follow.current).toBe(true);
+    expect(pin.current).toBe(false);
+    const start = ({ model, effort }: ModelChoice, models = list) => startPicks({ agent: models.agent, list: models, model, effort });
+    expect(start(formChoice(follow.setup))).toEqual({});
+    expect(start(formChoice(pin.setup))).toEqual({ model: "gpt-6.2-sol" });
+
+    const locked = { ...list, locked: "This launcher fixes its own model" };
+    expect(typedModelOffered(list.agent, locked)).toBe(false);
+    expect(start(formChoice(pin.setup), locked)).toEqual({});
   });
 
   it("an ID typed for this start is not one the hub remembers: no Typed before, nothing to forget", () => {
     const row = provider(panel({ choice: { launcher: "claude", model: "vendor/new", effort: "" }, configured: null }), "claude").models?.at(-1);
     expect(row?.custom).toBeUndefined();
-    expect(row?.description).toBe("这次手输的模型 ID");
+    expect(row?.description).toBe("本次手动输入的模型 ID");
   });
 
-  it("Codex has no effort here (a start doesn't set it); a list still read is a spinner", () => {
-    const p = panel();
-    expect(provider(p, "codex").models?.every((m) => m.efforts.length === 0)).toBe(true);
+  it("Codex offers only each model's reported efforts and keeps unset effort at Codex's default; a list still read is a spinner", () => {
+    const p = panel({
+      listOf: (name) => name === "codex" ? { list: {
+        agent: "codex",
+        models: [
+          ...codexList.models,
+          { id: "gpt-5.5-none", name: "GPT-5.5 None", efforts: ["none", "low", "high"] },
+          { id: "gpt-5.5-plain", name: "GPT-5.5 Plain" },
+        ],
+      } } : listOf(name),
+      choice: { launcher: "codex", model: "unlisted-codex", effort: "" },
+      configured: null,
+      runs: "codex",
+    });
+    const codex = provider(p, "codex");
+    expect(codex.models?.map((m) => [m.id, m.efforts, m.defaultEffort])).toEqual([
+      ["default", ["low", "medium", "high"], undefined],
+      ["gpt-5.5", ["low", "medium", "high"], undefined],
+      ["gateway/glm-5.3", ["low", "medium", "high"], undefined],
+      ["gpt-5.5-none", ["low", "high"], undefined],
+      ["gpt-5.5-plain", [], undefined],
+      ["unlisted-codex", [], undefined],
+    ]);
     expect(provider(p, "p-relay")).toMatchObject({ models: null, loading: true });
+  });
+
+  it("supplies the tier encoded by the Antigravity variant to the start pill", () => {
+    const model = "gemini-4-neon-xhigh";
+    const list: LauncherModels = { agent: "agy", models: [{ id: model, name: "Gemini 4 Neon (XHigh)", default_effort: "xhigh" }] };
+    const choice = { launcher: "agy", model, effort: "" };
+    const view = newAgentPill({ launchers: [{ name: "agy", agent: "agy" }], runs: "agy", list: { list }, choice, configured: null, fallback: "" });
+    expect(view.effort).toBe("xhigh");
   });
 
   // A launcher that lists its permission modes (#8261, Paseo's Grok and its Codex providers) takes the efforts its models
@@ -190,7 +291,8 @@ describe("the row lit and the state", () => {
 
   it.each([
     { source: "Model settings", choice: none, effort: "" },
-    { source: "an explicit pick", choice: { launcher: "agy", model: "example", effort: "xhigh" }, effort: "xhigh" },
+    // another model opens at its own default, whatever the pick before had (#12315)
+    { source: "an explicit pick", choice: { launcher: "agy", model: "example", effort: "xhigh" }, effort: "" },
   ])("picks another agy model with the correct effort from $source", ({ choice, effort }) => {
     const agyList: LauncherModels = {
       agent: "agy",
@@ -236,7 +338,7 @@ describe("presets", () => {
     const p = panel();
     expect(p.presets).toEqual([
       { key: "quick", name: "quick", description: "Small, quick fixes", setup: { provider: "sonnetcc", model: "default" } },
-      { key: "review", name: "review", description: "claude · Opus 5.5 · 高", setup: { provider: "claude", model: "opus", effort: "high" } },
+      { key: "review", name: "review", description: "Claude Code · Opus 5.5 · High", setup: { provider: "claude", model: "opus", effort: "high" } },
     ]);
     const sections = panelSections({ providers: p.providers, state: p.state, view: { kind: "all" }, query: "", favorites: [{ uid: "f", provider: "claude", model: "sonnet" }], recent: [], overrides: {}, presets: p.presets });
     expect(sections.slice(0, 2).map((s) => s.kind)).toEqual(["favorites", "presets"]);
@@ -279,7 +381,7 @@ describe("engines", () => {
     const glm = rows.find((r) => r.provider.id === "claude" && r.model.id === "gateway/glm-5.3")!;
     const choices = engineChoices(p.providers, glm, p.state);
     expect(choices.map((c) => [c.engine, c.provider.id, c.own])).toEqual([["claude", "claude", true], ["codex", "codex", false]]);
-    expect(engineSetup(choices[1], { provider: "claude", model: "gateway/glm-5.3", effort: "high" })).toEqual({ provider: "codex", model: "gateway/glm-5.3" });
+    expect(engineSetup(choices[1], { provider: "claude", model: "gateway/glm-5.3", effort: "high" })).toEqual({ provider: "codex", model: "gateway/glm-5.3", effort: "high" });
     const def = rows.length ? panelSections({ providers: p.providers, state: p.state, view: { kind: "all" }, query: "", favorites: [], recent: [], overrides: {} }).flatMap((s) => s.rows).find((r) => r.provider.id === "claude" && r.model.providerDefault)! : glm;
     expect(engineChoices(p.providers, def, p.state)).toHaveLength(1);
   });
@@ -318,15 +420,29 @@ describe("engines", () => {
 
 describe("the pill", () => {
   it("names what runs: the model settings' model with their effort, the engine and the launcher's title", () => {
-    expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: none, configured, fallback: "Default model" })).toEqual({ engine: "claude", provider: "claude", model: "Sonnet 5.5", effort: "high", loading: false, failed: false });
+    expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: none, configured, fallback: "Default model" })).toEqual({ engine: "claude", provider: "Claude Code", model: "Sonnet 5.5", effort: "high", loading: false, failed: false });
   });
 
-  it("a model picked, a launcher's own default, a fixed model, a Codex launcher (no effort)", () => {
+  it("a model picked, a launcher's own default, a fixed model, a Codex launcher (reported effort only)", () => {
     expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: { launcher: "claude", model: "opus", effort: "max" }, configured: null, fallback: "" })).toMatchObject({ model: "Opus 5.5", effort: "max" });
     expect(newAgentPill({ launchers, runs: "claude", list: lists.claude, choice: { launcher: "claude", model: "", effort: "" }, configured: null, fallback: "" }).model).toBe("Opus 5.5");
     expect(newAgentPill({ launchers, runs: "sonnetcc", list: lists.sonnetcc, choice: { launcher: "sonnetcc", model: "", effort: "" }, configured: null, fallback: "" }).model).toBe("sonnet");
-    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "high" }, configured: null, fallback: "" })).toMatchObject({ engine: "codex", model: "5.5" });
-    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "", effort: "high" }, configured: null, fallback: "" }).effort).toBeUndefined();
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "" }, configured: null, fallback: "" })).toMatchObject({ engine: "codex", model: "GPT-5.5" });
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "" }, configured: null, fallback: "" }).effort).toBeUndefined();
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "high" }, configured: null, fallback: "" })).toMatchObject({ engine: "codex", model: "GPT-5.5", effort: "high" });
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "", effort: "high" }, configured: null, fallback: "" }).effort).toBe("high");
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "gpt-5.5", effort: "max" }, configured: null, fallback: "" }).effort).toBeUndefined();
+    expect(newAgentPill({ launchers, runs: "codex", list: lists.codex, choice: { launcher: "codex", model: "unlisted", effort: "high" }, configured: null, fallback: "" }).effort).toBeUndefined();
+  });
+
+  it.each(["claude_desktop", "codex_app"])("%s pills retain supported selected models and efforts", (source) => {
+    const desktop: Launcher = { name: "desktop", agent: source === "codex_app" ? "codex" : "claude", source };
+    const list = source === "codex_app" ? codexList : claudeList;
+    const model = source === "codex_app" ? "gpt-5.5" : "sonnet";
+    const pill = newAgentPill({ launchers: [desktop], runs: desktop.name, list: { list },
+      choice: { launcher: desktop.name, model, effort: "high" }, configured: null, fallback: "" });
+    expect(pill.model).toBe(source === "codex_app" ? "GPT-5.5" : "Sonnet 5.5");
+    expect(pill.effort).toBe("high");
   });
 
   it("while the list is read the first time, when that failed, and with no launcher known", () => {

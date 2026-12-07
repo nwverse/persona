@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,10 +36,10 @@ func TestHubStartedConversationsStartSignedIn(t *testing.T) {
 	}
 }
 
-// A background supervisor started before this manager whose last turn ended "Not logged in" was made in a private
-// profile with no login and cannot move: it is gone, and its replacement starts signed in. One this manager started is
-// not replaced for it: it already is in the signed-in profile, and a new one would only be signed out too.
-func TestBackgroundSupervisorSignedOutIsReplaced(t *testing.T) {
+// A background supervisor started before this manager whose last turn ended "Not logged in" cannot finish its old work.
+// Since #5732 no replacement is started: its pending and queued legacy notices move to main instead of creating a new
+// background endpoint for new work. One this manager started is not treated as gone for this error either.
+func TestBackgroundSupervisorSignedOutIsNotReplaced(t *testing.T) {
 	s, f, _ := newBackgroundService(t)
 	ctx := context.Background()
 	signedOut := proto.Session{SessionID: "bg1", MachineID: "server", Assistant: true, Status: proto.StatusDone,
@@ -60,21 +64,20 @@ func TestBackgroundSupervisorSignedOutIsReplaced(t *testing.T) {
 		t.Fatal("a signed-in background supervisor counted as gone")
 	}
 
-	// Started before this manager and signed out: gone, and replaced by one that starts signed in.
+	// Started before this manager and signed out: gone, with no replacement; legacy notices move to main.
 	f.setSessions("server", main, signedOut)
 	if s.backgroundThere(ctx, s.settings(ctx), "bg1") {
 		t.Fatal("a signed-out background supervisor from before this manager is still there")
 	}
 	id, gone := s.ensureBackground(ctx)
-	if id == "" || id == "bg1" || gone != "bg1" {
+	if id != "" || gone != "bg1" {
 		t.Fatalf("ensureBackground = %q, gone %q", id, gone)
 	}
-	starts := conversationStarts(f)
-	if len(starts) != 1 || starts[0]["config_dir"] != meetingProfile {
-		t.Fatalf("the replacement started as %v", starts)
+	if starts := conversationStarts(f); len(starts) != 0 {
+		t.Fatalf("a legacy replacement started as %v", starts)
 	}
-	if got := s.settings(ctx).BackgroundSupervisor; got != id {
-		t.Fatalf("settings keep %q, want %q", got, id)
+	if got := s.settings(ctx).BackgroundSupervisor; got != "bg1" {
+		t.Fatalf("settings keep %q, want the old id for relay recovery", got)
 	}
 }
 
@@ -121,7 +124,7 @@ func TestATaskConversationSignedOutElsewhereIsReplaced(t *testing.T) {
 		t.Helper()
 		f := newFakeHub().withMachine()
 		s := newStorelessService(t, f)
-		setTasks(s, Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+		setTasks(s, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 		first, err := runNow(t, s, "p")
 		if err != nil {
 			t.Fatal(err)
@@ -267,7 +270,7 @@ func TestATaskOnACodexLauncherTheHubCannotTellStarts(t *testing.T) {
 		attempts int
 	}{
 		{"hidden from the pickers", func(t *testing.T, s *Service, _ *fakeHub) {
-			if err := s.putSetting(context.Background(), launchersHiddenKey, []string{"codex-work"}); err != nil {
+			if err := s.models().PutSetting(context.Background(), models.LaunchersHiddenKey, []string{"codex-work"}); err != nil {
 				t.Fatal(err)
 			}
 		}, 1},
@@ -281,7 +284,7 @@ func TestATaskOnACodexLauncherTheHubCannotTellStarts(t *testing.T) {
 			f.onAssistantSend = func(_ *fakeHub, p map[string]any) { asked = append(asked, maps.Clone(p)) }
 			s := newTestService(t, f)
 			tc.setup(t, s, f)
-			setTasks(s, Task{ID: "weekly", Title: "weekly report", Prompt: "write the weekly report", Repeat: repeatInterval, EveryMinutes: 7 * 24 * 60, Enabled: true})
+			setTasks(s, schedule.Task{ID: "weekly", Title: "weekly report", Prompt: "write the weekly report", Repeat: schedule.RepeatInterval, EveryMinutes: 7 * 24 * 60, Enabled: true})
 			setModel(t, s, "task.weekly", ModelBinding{Provider: "launcher.codex-work"})
 			sess, err := runNow(t, s, "weekly")
 			if err != nil {

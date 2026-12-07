@@ -6,6 +6,9 @@ import PersonaCoreTestSupport
 import PersonaWire
 
 @MainActor struct AgentSortShadowTests {
+    /// What By Status's five phases change against the core's six-state sections (#15397, P5b).
+    private static let fivePhaseSections: Set<String> = ["grouping", "active-groups", "rank", "folding", "folded-state"]
+
     private func session(_ json: ContinuityJSON) throws -> Session {
         try JSON.decoder.decode(Session.self, from: Data(json.encoded().utf8))
     }
@@ -49,6 +52,11 @@ import PersonaWire
         nativeSettings.model = settings.text("model_filter") ?? ""
         nativeSettings.pinnedOnly = settings["pinned_only"]?.bool ?? false
         if let held = settings.text("held") { nativeSettings.held = SessionKey(path: held) }
+        for (path, place) in settings["held_seen"]?.object ?? [:] {
+            if let key = SessionKey(path: path) {
+                nativeSettings.heldSeen[key] = place.string == "just_finished" ? .justFinished : .unread
+            }
+        }
         nativeSettings.kept = Set((settings["kept"]?.array?.compactMap(\.string) ?? []).compactMap(SessionKey.init(path:)))
         // These shared fixtures predate multi-pane rows. They describe the underlying session order, not a tab-card UI.
         let sessions = try (input["native_sessions"]?.array ?? input["sessions"]?.array ?? []).map(session)
@@ -72,7 +80,13 @@ import PersonaWire
                 let native = AgentSortComparable(native: input, presentation: snapshot.presentation, now: snapshot.now)
                 let core = try ProjectionFixture.project(fixture.input, fixture.name, using: PersonaCoreProjections.sort)
                 let coreComparable = try AgentSortComparable(core: try JSONDecoder().decode(AgentSortCoreProjection.self, from: Data(PersonaCoreProjections.sort(inputJSON: AgentSortProjectionAdapter.coreInput(input, presentation: snapshot.presentation, now: snapshot.now)).utf8)), input: input, presentation: snapshot.presentation)
-                let differences = AgentSortComparable.differences(native: native, core: coreComparable)
+                var differences = AgentSortComparable.differences(native: native, core: coreComparable)
+                // iOS goes first with the five phases (#15397, P5b): By Status's sections and their order are the view's
+                // (`AgentView.rank`), while the core and these shared cases still draw the six-state sections. Only how
+                // a By Status list is sectioned and ordered may differ; what it filters, pins, counts and marks may not.
+                if input.settings.grouping == "state" {
+                    differences.removeAll { Self.fivePhaseSections.contains($0) }
+                }
                 let known: [String: Set<String>] = [:]
                 if let expected = known[fixture.name], expected == Set(differences) {
                     withKnownIssue("Tracked core discrepancy for \(fixture.name)") {
@@ -105,27 +119,50 @@ import PersonaWire
         #expect(AgentSortComparable.differences(native: native, core: core) == [])
     }
 
+    /// The open row seen while it was Just finished keeps Done's place until it is left (#2213), in By Status's five
+    /// phases (#15397, P5b); the core, still on the six-state sections, agrees on everything but the sections.
     @Test func holdingASeenJustFinishedRowKeepsItsRankThroughTheRealCABI() throws {
         let fixture = try #require(ProjectionFixture.cases(in: "sort", operation: "agents_list")
             .first { $0.name == "just_finished_rank_and_precedence" })
         var input = try nativeInput(fixture)
         let i = try #require(input.sessions.firstIndex { $0.sessionID == "finished" })
-        let sharedGroups = try #require(fixture.expected["groups"]?.array)
+        let path = input.sessions[i].key.path
         let original = AgentSortComparable(native: input)
-        #expect(original.groups.map(\.id) == sharedGroups.compactMap { $0.text("id") })
-        #expect(original.groups.map(\.rows) == sharedGroups.map { $0["rows"]?.array?.compactMap(\.string) ?? [] })
+        #expect(original.groups.first { $0.rows.contains(path) }?.id == "state/done")
         input.settings.held = input.sessions[i].key
         input.settings.heldJustFinished = true
-        input.sessions[i].markLocallySeen()
+        input.sessions[i].seenByTheHub()
         for held in [true, false] {
             if !held { input.settings.held = nil; input.settings.heldJustFinished = false }
             let native = AgentSortComparable(native: input)
             let output = try PersonaCoreProjections.sort(inputJSON: AgentSortProjectionAdapter.coreInput(input))
             let core = try AgentSortComparable(core: JSONDecoder().decode(AgentSortCoreProjection.self, from: Data(output.utf8)), input: input)
-            #expect(AgentSortComparable.differences(native: native, core: core).isEmpty)
-            #expect(native.groups.contains { $0.id == "state/just_finished" } == held)
+            #expect(AgentSortComparable.differences(native: native, core: core).filter { !Self.fivePhaseSections.contains($0) }.isEmpty)
+            #expect(native.groups.first { $0.rows.contains(path) }?.id == (held ? "state/done" : "state/idle"))
             #expect(native.unread.isEmpty)
         }
+    }
+
+    @Test func multipleHeldSeenRowsCompareThroughShadowWithNoHeldSetScope() async throws {
+        let fixture = try #require(ProjectionFixture.cases(in: "sort", operation: "agents_list")
+            .first { $0.name == "held_set_machine_section_shows_read_rows" })
+        let snapshot = try nativeSnapshot(fixture)
+        var input = snapshot.input
+        let extra = try session(.object([
+            "machine_id": .string("machine-a"), "session_id": .string("read-two"),
+            "title": .string("Read second"), "cwd": .string("/home/user/project"),
+            "status": .string("idle"), "state": .string("idle"),
+            "space_id": .string("space-a"), "space_name": .string("Example project"),
+            "updated_at": .string("2026-01-01T00:00:15Z"),
+        ]))
+        input.sessions.append(extra)
+        input.settings.heldSeen[extra.key] = .unread
+        let recorder = Recorder()
+        let shadow = AgentSortShadow(report: { mismatch in Task { await recorder.report(mismatch) } })
+        shadow.submit(input, presentation: snapshot.presentation, now: snapshot.now)
+        try await recorder.waitForSummary()
+        let reports = await recorder.reports
+        #expect(reports.map(\.rule) == ["summary-compared-1-mismatches-0"], "unexpected shadow reports: \(reports)")
     }
 
     @Test func adapterKeepsSwiftOutputIdentical() throws {
@@ -244,6 +281,48 @@ import PersonaWire
         #expect(reports.map(\.rule) == ["summary-compared-1-mismatches-0"])
     }
 
+    /// Regression for Swift 6.4 actor-isolation SIGTRAP (#22225): `AgentSortShadow.submit` runs `makeGroups` on
+    /// `DispatchQueue.global(qos: .utility)` and calls `StateCounts.spoken(_:)` -> `AgentState.label` for every space
+    /// when `grouping == "space"`. Must complete off-main without trapping and report zero mismatches.
+    @Test func spaceGroupingComparesOffMainWithoutIsolationTrap() async throws {
+        let machine = try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"machine-a","name":"Fixture","kind":"local","online":true}"#.utf8))
+        let sessions = try [
+            ("s-need", "needs_you", "idle", false, "2027-01-01T00:00:05Z"),
+            ("s-work", "working", "working", false, "2027-01-01T00:00:04Z"),
+            ("s-unread", "unread", "idle", false, "2027-01-01T00:00:03Z"),
+            ("s-bg", "working", "working", true, "2027-01-01T00:00:02Z"),
+            ("s-idle", "idle", "idle", false, "2027-01-01T00:00:01Z"),
+        ].map { id, state, status, bgWaiting, updated in
+            var s = try self.session(.object([
+                "machine_id": .string("machine-a"), "session_id": .string(id),
+                "title": .string("Session \(id)"), "state": .string(state), "status": .string(status),
+                "space_id": .string("space-a"), "space_name": .string("Project A"),
+                "updated_at": .string(updated),
+            ]))
+            s.backgroundWaiting = bgWaiting
+            return s
+        }
+        let input = AgentListProjection.Input(sessions: sessions, machines: [machine], settings: .init(grouping: "space"))
+        // Verify direct off-main call to `StateCounts.spoken` and `AgentState.label` on a utility GCD queue does not trap.
+        let group = try #require(AgentListProjection.build(input).active.first)
+        let (offMain, spokenOffMain) = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, String), Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                let notMain = !Thread.isMainThread
+                _ = AgentState.allCases.map(\.label)
+                continuation.resume(returning: (notMain, StateCounts.spoken(group)))
+            }
+        }
+        #expect(offMain)
+        #expect(!spokenOffMain.isEmpty)
+
+        let recorder = Recorder()
+        let shadow = AgentSortShadow(report: { value in Task { await recorder.report(value) } })
+        shadow.submit(input)
+        try await recorder.waitForSummary()
+        let reports = await recorder.reports
+        #expect(reports.map(\.rule) == ["summary-compared-1-mismatches-0"], "unexpected shadow reports: \(reports)")
+    }
+
     @Test func shadowComparesScopedComposableFiltersThroughTheRealCABI() async throws {
         let machine = try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"m","name":"Build Mac","kind":"local","online":true}"#.utf8))
         let claude = try session(.object([
@@ -285,7 +364,7 @@ import PersonaWire
             "machine_id": .string("m"), "session_id": .string("child"), "title": .string("Failed"),
             "cwd": .string("/code/plain"), "state": .string("working"), "status": .string("idle"),
             "agent": .string("codex"), "source_kind": .string("codex_history"), "source_thread_id": .string("child"),
-            "is_subagent": .bool(true), "parent_session_id": .string("parent"), "turn_error": .string("Failed child"),
+            "parent_session_id": .string("parent"), "turn_error": .string("Failed child"),
             "goal": .object(["objective": .string("Needle objective"), "status": .string("active")]),
         ]))
         var settings = AgentListProjection.Settings(grouping: "state", query: "failed needle")
@@ -476,7 +555,7 @@ import PersonaWire
         input.sessions = [parent, branch, side, orphan]
         let sidePresentation = AgentSortPresentation(compact: true)
         let nativeSide = AgentSortComparable(native: input, presentation: sidePresentation)
-        #expect(nativeSide.presentationRows?.map(\.id) == ["box/orphan", "tab|box/herdr:w1/s1"])
+        #expect(nativeSide.presentationRows?.map(\.id) == ["tab|box/herdr:w1/s1"])
         #expect(nativeSide.presentationRows?.last?.rows == ["box/lead", "box/branch"])
         let coreSide = try AgentSortComparable(core: JSONDecoder().decode(AgentSortCoreProjection.self, from: Data(PersonaCoreProjections.sort(inputJSON: AgentSortProjectionAdapter.coreInput(input, presentation: sidePresentation)).utf8)), input: input, presentation: sidePresentation)
         #expect(coreSide.groups.map(\.visibleRows) == nativeSide.groups.map(\.visibleRows))
@@ -575,7 +654,7 @@ import PersonaWire
 
     @Test func nestedSubtaskSearchRetainsPreparedParentThroughRealCABI() throws {
         let parent = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("e"), "title": .string("ordinary parent"), "state": .string("offline"), "status": .string("offline")]))
-        let child = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("child"), "title": .string("needle"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "is_subagent": .bool(true), "parent_session_id": .string("e")]))
+        let child = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("child"), "title": .string("needle"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "parent_session_id": .string("e")]))
         let machine = try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"machine-a","name":"Machine A","kind":"local","online":true}"#.utf8))
         var settings = AgentListProjection.Settings(grouping: "state", query: "needle")
         settings.preferences[""] = .init()
@@ -594,7 +673,7 @@ import PersonaWire
 
     @Test func promotedSubtaskSearchDoesNotRetainItsOfflineParent() throws {
         let parent = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("e"), "title": .string("ordinary parent"), "state": .string("offline"), "status": .string("offline")]))
-        let child = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("child"), "title": .string("needle"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "is_subagent": .bool(true), "parent_session_id": .string("e")]))
+        let child = try session(.object(["machine_id": .string("machine-a"), "session_id": .string("child"), "title": .string("needle"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "parent_session_id": .string("e")]))
         let machine = try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"machine-a","name":"Machine A","kind":"local","online":true}"#.utf8))
         let settings = AgentListProjection.Settings(grouping: "state", query: "needle")
         let input = AgentListProjection.Input(sessions: [parent, child], machines: [machine], settings: settings)
@@ -688,7 +767,7 @@ import PersonaWire
 
     @Test func nestedRowsAreNotFlattenedIntoTheCoreInventory() throws {
         let parent = try session(.object(["machine_id": .string("m"), "session_id": .string("parent"), "state": .string("working"), "status": .string("idle")]))
-        let child = try session(.object(["machine_id": .string("m"), "session_id": .string("child"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "is_subagent": .bool(true), "parent_session_id": .string("parent")]))
+        let child = try session(.object(["machine_id": .string("m"), "session_id": .string("child"), "state": .string("working"), "status": .string("idle"), "source_kind": .string("runtime"), "parent_session_id": .string("parent")]))
         let input = AgentListProjection.Input(sessions: [parent, child], machines: [], settings: .init(grouping: "state"))
         let encoded = try AgentSortProjectionAdapter.coreInput(input)
         let object = try #require(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any])

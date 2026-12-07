@@ -21,7 +21,7 @@ func (s *Service) todoProject(ctx context.Context, name string) (string, error) 
 	if name == "" {
 		return "", nil
 	}
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil {
 		return "", fmt.Errorf("project %q can't be checked: %w", name, err)
 	}
@@ -55,6 +55,19 @@ func ownProject(e *kb.Engine, t Todo) *kb.Project {
 		return nil
 	}
 	return p
+}
+
+// setCreatedDirection resolves creation context once and stores even an unassigned direction.
+func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
+	row.DirectionID = strings.TrimSpace(row.DirectionID)
+	if row.DirectionID == "" && !row.DirectionStored {
+		if s.isLeader(ctx, row.Origin) {
+			row.DirectionID = row.Origin
+		} else if parent, ok := s.todoNow(row.PartOf); ok {
+			row.DirectionID = parent.DirectionID
+		}
+	}
+	row.DirectionStored = true
 }
 
 // directionForTodo resolves the one current direction above a todo. A worker supervised by a task-leader Agent first

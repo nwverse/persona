@@ -1,10 +1,10 @@
 import { wirePackageName } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readlinkSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { packageHash } from '../../runtime-sdk/lib/package.js'
+import { installCurrent, packageHash } from '../../runtime-sdk/lib/package.js'
 import { createPiHost, herdrPaneOf, piWebOf } from '../lib/pi.js'
 
 /** A pi session manager over entries (file order); the branch runs from the leaf back through parentId. */
@@ -23,6 +23,7 @@ function sessionManager(id, cwd, entries = [], name = '') {
       for (let e = byId.get(sm.leaf); e; e = byId.get(e.parentId)) out.unshift(e)
       return out
     },
+    appendCustomEntry(customType, data) { sm.append({ type: 'custom', id: `c${sm.entries.length}`, parentId: sm.leaf, customType, data }) },
     append(e) {
       sm.entries = [...sm.entries, e]
       sm.leaf = e.id
@@ -292,6 +293,8 @@ test('the pi-web companion lists sessions on disk, opens one to send to it, and 
   await n.ready
   assert.equal(n.hello.runtime, 'pi-files')
   assert.equal(n.hello.launcher, 'pi-web')
+  assert.deepEqual(n.hello.launchers[0].models, [{ id: 'default', name: 'pi', default: true }], 'the display label must not become a model argument')
+  assert.deepEqual(n.hello.launchers[0].permission_modes, ['default', 'bypassPermissions'])
   await until('listed', () => n.last('runtime.sessions')?.sessions.length === 2)
   const old = n.last('runtime.sessions').sessions.find((s) => s.session_id === 's-old')
   assert.equal(old.status, 'offline')
@@ -307,8 +310,19 @@ test('the pi-web companion lists sessions on disk, opens one to send to it, and 
   assert.deepEqual(posts[1].body, { cwd: '/w/new', type: 'prompt', message: 'hello' })
 })
 
+test('an assistant start pi-web has not written yet is refused as delivered nothing, so a switch rolls back', async (t) => {
+  const { n, host, posts } = await setup(t, { web: true, disk: [], files: {}, listDisk: true })
+  const live = piSession('s-live')
+  host.register(live.pi)
+  await live.fire('session_start')
+  await n.ready
+  await assert.rejects(n.peer.call('session.start', { cwd: '/w/new', assistant: true, permission_mode: 'default' }),
+    (error) => error.code === 'assistant_supervision_runtime' && error.data?.delivered === 'none')
+  assert.deepEqual(posts.at(-1).body, { cwd: '/w/new', type: 'ensure_session' }, 'no prompt went to pi-web')
+})
+
 test('approvals of configured tools go to the phone when it drives the session; pi\'s dialog otherwise; no answer blocks', async (t) => {
-  const { n, host } = await setup(t, { approve: ['bash'], answerFirst: 'phone' })
+  const { n, host } = await setup(t, { approve: ['bash', 'edit'], answerFirst: 'phone' })
   const a = piSession('s-x')
   host.register(a.pi)
   await a.fire('session_start')
@@ -317,6 +331,13 @@ test('approvals of configured tools go to the phone when it drives the session; 
   n.resolve = () => ({ allow: true })
   assert.equal(await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c1', input: { command: 'rm -rf build' } }), undefined)
   assert.deepEqual([n.asked[0].tool_name, n.asked[0].summary, n.asked[0].tool_input.command], ['Bash', 'rm -rf build', 'rm -rf build'])
+  assert.equal(await a.fire('tool_call', {
+    toolName: 'edit',
+    toolCallId: 'c1m',
+    input: { path: 'a.go', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'c', newText: 'd' }] },
+  }), undefined)
+  assert.equal(n.asked[1].tool_name, 'MultiEdit')
+  assert.equal(n.asked[1].always_label, '本会话不再问 Edit')
   n.resolve = () => ({ allow: false, message: 'not now' })
   assert.deepEqual(await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c2', input: { command: 'ls' } }), { block: true, reason: 'not now' })
   assert.equal(await a.fire('tool_call', { toolName: 'read', toolCallId: 'c3', input: { path: 'x' } }), undefined, 'tools not listed run as pi runs them')
@@ -401,6 +422,52 @@ async function askSetup(t, opts = {}) {
   const ask = (id, params) => tool.execute(id, params, a.ctx.signal, undefined, a.ctx)
   return { ...env, a, tool, status, ask }
 }
+
+test('A2A tools send and report from the active pi session', async (t) => {
+  const { Type } = await import('./typebox-stub.js')
+  const { n, host } = await setup(t)
+  const a = piSession('s-a2a')
+  const integerCalls = []
+  const trackedType = { ...Type, Integer(opts) { integerCalls.push(opts); return Type.Integer(opts) } }
+  host.register(a.pi, { A2AType: trackedType })
+  await a.fire('session_start')
+  await n.ready
+  await until('A2A session listed', () => n.last('runtime.sessions')?.sessions.some(s => s.session_id === 's-a2a'))
+  assert.ok(!a.pi.tools.some(t => t.name === 'ask_user'))
+  const report = a.pi.tools.find(t => t.name === 'a2a_report')
+  const args = { task_id: 'task', message_id: 'report', state: 'completed', text: 'Test result' }
+  const result = await report.execute('call', args, a.ctx.signal, undefined, a.ctx)
+  assert.equal(result.details.error, false)
+  assert.deepEqual(n.toolCalls.at(-1), { name: 'a2a_report', args, session_id: 's-a2a' })
+
+  const read = a.pi.tools.find(t => t.name === 'a2a_read')
+  assert.deepEqual(integerCalls, [{ minimum: 1, maximum: 10 }])
+  assert.deepEqual(read.parameters.properties.turns, { type: 'integer', minimum: 1, maximum: 10, optional: true })
+  assert.deepEqual(read.parameters.properties.machine_id, { type: 'string' })
+  assert.deepEqual(read.parameters.properties.session_id, { type: 'string' })
+  const send = a.pi.tools.find(t => t.name === 'a2a_send')
+  assert.deepEqual(send.parameters.properties.wake, { type: 'boolean', optional: true })
+  assert.deepEqual(report.parameters.properties.state, { type: 'string', enum: ['progress', 'input_required', 'completed', 'failed'] })
+  const readArgs = { machine_id: 'm1', session_id: 's1', turns: 5 }
+  const readRes = await read.execute('call-read', readArgs, a.ctx.signal, undefined, a.ctx)
+  assert.equal(readRes.details.error, false)
+  assert.deepEqual(n.toolCalls.at(-1), { name: 'a2a_read', args: readArgs, session_id: 's-a2a' })
+
+  // A minimal Type builder without Type.Integer still preserves integer bounds instead of throwing or downgrading to string.
+  const b = piSession('s-a2a-minimal')
+  const { Integer: _omitInt, Number: _omitNum, ...minimalType } = Type
+  host.register(b.pi, { A2AType: minimalType })
+  const minimalRead = b.pi.tools.find(t => t.name === 'a2a_read')
+  assert.deepEqual(minimalRead.parameters.properties.turns, { type: 'integer', minimum: 1, maximum: 10, optional: true })
+
+  // When Type.Unsafe is available without Type.Integer, delegate to Type.Unsafe.
+  const c = piSession('s-a2a-unsafe')
+  const unsafeCalls = []
+  host.register(c.pi, { A2AType: { ...minimalType, Unsafe(schema) { unsafeCalls.push(schema); return { ...schema, unsafe: true } } } })
+  const unsafeRead = c.pi.tools.find(t => t.name === 'a2a_read')
+  assert.deepEqual(unsafeCalls, [{ type: 'integer', minimum: 1, maximum: 10 }])
+  assert.deepEqual(unsafeRead.parameters.properties.turns, { type: 'integer', minimum: 1, maximum: 10, unsafe: true, optional: true })
+})
 
 /** A phone that has not answered yet: resolve(answer) answers the card it holds. */
 function heldPhone(n) {
@@ -701,6 +768,113 @@ test('the companion installs the node\'s version and exits for its supervisor', 
   assert.equal(readlinkSync(join(dir, 'current')), n.offer.hash)
 })
 
+test('a store lock retries the verified package without fetching it again', async (t) => {
+  const dir = store(t)
+  const exits = []
+  const logs = []
+  const n = await startFakeNode(t)
+  n.offer = offerOf('v2-locked')
+  const lock = join(dir, '.install.lock')
+  mkdirSync(lock)
+  writeFileSync(join(lock, `${process.pid}-0000000000000000`), '')
+  const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/') }, web: { port: 1, host: '127.0.0.1' }, log: (msg) => logs.push(msg) },
+    { socketPath: n.path, retryMs: 20, listDisk: true, update: { name: PKG, hash: 'the-running-version', store: dir, exit: (h) => exits.push(h) } })
+  t.after(() => host.stop())
+  host.start()
+  await until('the package fetched once', () => n.packageCalls.length === 1)
+  await until('asynchronous lock retries', () => logs.filter((msg) => msg.includes('store is busy')).length >= 2)
+  assert.equal(n.packageCalls.length, 1, 'lock retries do not fetch again')
+  assert.throws(() => readlinkSync(join(dir, 'current')))
+  rmSync(lock, { recursive: true, force: true })
+  await until('the verified package installs after the lock is released', () => exits.length === 1)
+  assert.equal(exits[0], n.offer.hash)
+  assert.equal(n.packageCalls.length, 1)
+})
+
+test('a newer offer invalidates an older pi lock retry', async (t) => {
+  const dir = store(t)
+  const logs = []
+  const n = await startFakeNode(t)
+  const older = offerOf('v2-older')
+  const newer = offerOf('v2-newer')
+  n.offer = older
+  const lock = join(dir, '.install.lock')
+  mkdirSync(lock)
+  writeFileSync(join(lock, `${process.pid}-0000000000000000`), '')
+  const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/') }, web: { port: 1, host: '127.0.0.1' }, log: (msg) => logs.push(msg) },
+    { socketPath: n.path, retryMs: 100, listDisk: true, update: { name: PKG, hash: 'the-running-version', store: dir } })
+  t.after(() => host.stop())
+  host.start()
+  await until('the older offer is waiting on the lock', () => logs.some((msg) => msg.includes('store is busy')))
+  n.offer = newer
+  rmSync(lock, { recursive: true, force: true })
+  n.peer.close(new Error('a newer node offer arrives'))
+  await until('the newer offer installs', () => {
+    try { return readlinkSync(join(dir, 'current')) === newer.hash } catch { return false }
+  })
+  await new Promise((r) => setTimeout(r, 160))
+  assert.equal(readlinkSync(join(dir, 'current')), newer.hash, 'the older timed retry cannot roll current back')
+  assert.equal(n.packageCalls.length, 2)
+})
+
+test('a rollback hello keeps a stale pi retry from installing while reconnecting', async (t) => {
+  const dir = store(t)
+  const logs = []
+  const n = await startFakeNode(t)
+  const running = offerOf('rollback-A')
+  const offered = offerOf('rollback-B')
+  installCurrent(dir, running.hash, running.files.map((file) => ({ path: file.path, data: Buffer.from(file.data, 'base64') })))
+  n.offer = offered
+  const lock = join(dir, '.install.lock')
+  mkdirSync(lock)
+  writeFileSync(join(lock, `${process.pid}-0000000000000000`), '')
+  const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/') }, web: { port: 1, host: '127.0.0.1' }, log: (msg) => logs.push(msg) },
+    { socketPath: n.path, retryMs: 100, listDisk: true, update: { name: PKG, hash: running.hash, store: dir } })
+  t.after(() => {
+    rmSync(lock, { recursive: true, force: true })
+    return host.stop()
+  })
+  host.start()
+  await until('the stale offer is waiting on the lock', () => logs.some((msg) => msg.includes('store is busy')))
+  const hellos = n.hellos
+  let answerHello
+  n.holdHello = new Promise((resolve) => { answerHello = resolve })
+  t.after(() => { answerHello(); n.holdHello = undefined })
+  n.offer = running
+  rmSync(lock, { recursive: true, force: true })
+  n.peer.close(new Error('node rollback'))
+  await until('the rollback hello is negotiating', () => n.hellos > hellos)
+  await new Promise((resolve) => setTimeout(resolve, 160))
+  assert.equal(readlinkSync(join(dir, 'current')), running.hash, 'the cached package cannot install before the replacement hello')
+  n.hello = undefined
+  answerHello()
+  n.holdHello = undefined
+  await until('the rollback hello completed', () => n.hello?.package?.hash === running.hash)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(readlinkSync(join(dir, 'current')), running.hash)
+  assert.equal(n.packageCalls.length, 1)
+})
+
+test('stopping during a package fetch does not install or schedule another retry', async (t) => {
+  const dir = store(t)
+  const n = await startFakeNode(t)
+  n.offer = offerOf('v2-stopped')
+  const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/') }, web: { port: 1, host: '127.0.0.1' } },
+    { socketPath: n.path, retryMs: 20, listDisk: true, update: { name: PKG, hash: 'the-running-version', store: dir } })
+  t.after(() => host.stop())
+  const push = n.packageCalls.push.bind(n.packageCalls)
+  n.packageCalls.push = (...args) => {
+    const result = push(...args)
+    host.stop()
+    return result
+  }
+  host.start()
+  await until('the in-flight package request stopped the host', () => n.packageCalls.length === 1)
+  await new Promise((r) => setTimeout(r, 70))
+  assert.equal(n.packageCalls.length, 1, 'the stopped host did not poll the offer again')
+  assert.throws(() => readlinkSync(join(dir, 'current')), 'the stopped host did not install the fetched package')
+})
+
 test('when the reload brings the same version back, it connects again and does not take that version again', async (t) => {
   const dir = store(t)
   const { n, host } = await setup(t, { update: { name: PKG, hash: 'the-running-version', store: dir } })
@@ -716,6 +890,30 @@ test('when the reload brings the same version back, it connects again and does n
   assert.equal(n.packageCalls.length, 1, 'the same version is not fetched again')
   assert.equal(reloads(a).length, 1)
   assert.equal(host.retired, false)
+})
+
+test('a valid package whose hash differs from the hello offer is not installed', async (t) => {
+  const dir = store(t)
+  const running = offerOf('offer-A')
+  const offered = offerOf('offer-B')
+  const replacement = offerOf('offer-C')
+  installCurrent(dir, running.hash, running.files.map((file) => ({ path: file.path, data: Buffer.from(file.data, 'base64') })))
+  const n = await startFakeNode(t)
+  n.offer = offered
+  const push = n.packageCalls.push.bind(n.packageCalls)
+  n.packageCalls.push = (...args) => {
+    const result = push(...args)
+    n.offer = replacement
+    return result
+  }
+  const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/') }, web: { port: 1, host: '127.0.0.1' } },
+    { socketPath: n.path, retryMs: 20, listDisk: true, update: { name: PKG, hash: running.hash, store: dir } })
+  t.after(() => host.stop())
+  host.start()
+  await until('the replacement package answered', () => n.packageCalls.length === 1)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(readlinkSync(join(dir, 'current')), running.hash, 'C is not cached or installed for the B offer')
+  assert.equal(n.packageCalls.length, 1, 'the mismatched response does not start a retry loop')
 })
 
 test('a package whose files do not match its hash is not installed', async (t) => {
@@ -784,4 +982,349 @@ test('a host can serve another agent of the same extension API (omp)', async (t)
   n.resolve = () => ({ allow: true })
   await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c1', input: { command: 'ls' } })
   assert.match(n.asked.at(-1).id, /^omp-/, 'its cards carry its own id prefix')
+})
+
+test('a turn settles on the agent\'s own event: omp on agent_end, pi only on agent_settled', async (t) => {
+  // omp's pi compatibility layer dispatches no agent_settled (pi's word for a run fully over): without settleEvents a
+  // session would list as working forever after its first turn.
+  const statusOf = (n) => () => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === 's-ompe')?.status
+  const mk = async (options) => {
+    const n = await startFakeNode(t)
+    const host = createPiHost({ SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) }, pid: 4343, log: () => {} },
+      { socketPath: n.path, retryMs: 20, pushDelayMs: 5, agent: 'omp', name: 'omp', instancePrefix: 'omp', interactionPrefix: 'omp', ...options })
+    t.after(() => host.stop())
+    return { n, host }
+  }
+  const entries = [msg('u1', null, 'user', 'one'), msg('a1', 'u1', 'assistant', 'done')]
+  const omp = await mk({ settleEvents: ['agent_end'] })
+  const o = piSession('s-ompe', '/w/app', entries)
+  omp.host.register(o.pi)
+  await o.fire('session_start')
+  await omp.n.ready
+  await until('listed', () => statusOf(omp.n)() === 'done')
+  await o.fire('agent_start')
+  await until('working', () => statusOf(omp.n)() === 'working')
+  await o.fire('agent_end') // omp's own word for the turn being over
+  await until('settled to done', () => statusOf(omp.n)() === 'done')
+
+  const pi = await mk({}) // no settleEvents: pi as it always was
+  const p = piSession('s-ompe', '/w/app', entries)
+  pi.host.register(p.pi)
+  await p.fire('session_start')
+  await pi.n.ready
+  await until('listed', () => statusOf(pi.n)() === 'done')
+  await p.fire('agent_start')
+  await p.fire('agent_end') // the loop ended; its retry, compaction or queue may still run
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(statusOf(pi.n)(), 'working', 'a pi settles only on agent_settled')
+  await p.fire('agent_settled')
+  await until('settled to done', () => statusOf(pi.n)() === 'done')
+})
+
+test('Assistant native shell gates survive bypass mode and unavailable rules; ordinary pi stays unchanged', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const assistant = piSession('guarded'), ordinary = piSession('ordinary')
+  host.register(assistant.pi)
+  host.register(ordinary.pi)
+  await assistant.fire('session_start')
+  await ordinary.fire('session_start')
+  await n.ready
+  n.tools = [{ name: 'send_message', shell: ['send-message'], input_schema: { type: 'object' } }]
+  await n.peer.call('session.send', { session_id: 'guarded', assistant: true, text: 'continue', mode: 'bypassPermissions' })
+  const direct = await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'send-message --to example' } })
+  assert.equal(direct.block, true)
+  const nested = await assistant.fire('tool_call', { toolName: 'bash', input: { command: `bash -lc 'send-"message" --to example'` } })
+  assert.equal(nested.block, true)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } }), undefined)
+  assert.equal(await ordinary.fire('tool_call', { toolName: 'bash', input: { command: 'send-message --to example' } }), undefined)
+  n.setHub(false)
+  await until('hub disconnected', () => !host.runtime.hubConnected)
+  assert.equal((await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } })).block, true)
+  n.setHub(true)
+  await until('hub connected', () => host.runtime.hubConnected)
+  Object.defineProperty(n, 'tools', { get() { throw new Error('rules unavailable') }, configurable: true })
+  const unavailable = await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } })
+  assert.equal(unavailable.block, true)
+  assert.equal(n.toolCalls.length, 0, 'a native permission check never executes a Persona action')
+})
+
+test('Assistant shell gates inspect all command/container fields, aliases, and padded names and fail closed on opaque payloads', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const assistant = piSession('guarded-bypass'), ordinary = piSession('ordinary-bypass')
+  host.register(assistant.pi)
+  host.register(ordinary.pi)
+  await assistant.fire('session_start')
+  await ordinary.fire('session_start')
+  await n.ready
+  n.tools = [{ name: 'send_message', shell: ['send-message'], input_schema: { type: 'object' } }]
+  await n.peer.call('session.send', { session_id: 'guarded-bypass', assistant: true, text: 'continue', mode: 'bypassPermissions' })
+
+  const blocked = [
+    ['dual-field { command, cmd } shadowing', { toolName: 'bash', input: { command: 'pwd', cmd: 'send-message --to example' } }],
+    ['dual-container input+args command shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { command: 'send-message --to example' } }],
+    ['dual-container input+args cmd shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { cmd: 'send-message --to example' } }],
+    ['blank secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: '   ' } }],
+    ['non-string secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: ['send-message'] } }],
+    ['non-object secondary args container', { toolName: 'bash', input: { command: 'pwd' }, args: 'send-message --to example' }],
+    ['array input container', { toolName: 'bash', input: ['send-message'] }],
+    ['empty input object', { toolName: 'bash', input: {} }],
+    ['whitespace-padded bash name', { toolName: ' bash ', input: { command: 'send-message --to example' } }],
+    ['whitespace-padded uppercase shell name', { toolName: 'SHELL ', args: { cmd: 'send-message --to example' } }],
+    ['dual toolName/name shadowing', { toolName: 'read', name: 'bash', input: { command: 'send-message --to example' } }],
+    ['exec_command alias', { toolName: 'exec_command', input: { command: 'send-message --to example' } }],
+    ['execute_command alias', { toolName: 'execute_command', input: { cmd: 'send-message --to example' } }],
+    ['run_command alias', { toolName: 'run_command', args: { command: 'send-message --to example' } }],
+    ['run_terminal_command alias', { toolName: 'run_terminal_command', input: { command: 'send-message --to example' } }],
+  ]
+  for (const [label, event] of blocked) {
+    const res = await assistant.fire('tool_call', event)
+    assert.equal(res?.block, true, `${label} must be blocked under bypassPermissions`)
+  }
+
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', args: { cmd: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: null, args: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'exec_command', input: { command: 'pwd' } }), undefined)
+  assert.equal(await ordinary.fire('tool_call', { toolName: 'exec_command', input: { command: 'send-message --to example' } }), undefined)
+  assert.equal(n.toolCalls.length, 0)
+})
+
+test('Assistant messages wait for a fresh turn context; ordinary steering remains available', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const a = piSession('context-turn')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await n.peer.call('session.send', { session_id: 'context-turn', assistant: true, text: 'first', context: 'snapshot one', supervision_instructions: 'role', mode: 'default' })
+  await a.fire('agent_start')
+  const count = a.sm.getEntries().length
+  await assert.rejects(n.peer.call('session.send', { session_id: 'context-turn', assistant: true, text: 'second', context: 'snapshot two', supervision_instructions: 'role', mode: 'default' }), (error) => error.code === 'busy' && error.data?.delivered === 'none')
+  assert.equal(a.pi.sent.length, 1)
+  assert.equal(a.sm.getEntries().length, count, 'busy input cannot mutate an active turn’s state')
+  await a.fire('agent_settled')
+  await n.peer.call('session.send', { session_id: 'context-turn', assistant: true, text: 'second', context: 'snapshot two', supervision_instructions: 'role', mode: 'default' })
+  const applied = await a.fire('before_agent_start', { systemPrompt: 'base' })
+  assert.equal(applied.systemPrompt, 'base\n\nrole')
+  assert.equal(applied.message.content, 'snapshot two')
+  assert.equal(a.pi.sent.length, 2)
+})
+
+test('session.image and session.item reject malformed item_id values and listDisk tolerates invalid modified dates', async (t) => {
+  const now = Date.now()
+  const disk = [
+    { id: 's-older', path: '/p/older.jsonl', cwd: '/w', modified: new Date(now - 20_000).toISOString(), messageCount: 1 },
+    { id: 's-bad-str', path: '/p/bad-str.jsonl', cwd: '/w', modified: 'not-a-date', messageCount: 1 },
+    { id: 's-bad-num', path: '/p/bad-num.jsonl', cwd: '/w', modified: 8.64e16, messageCount: 1 },
+    { id: 's-missing', path: '/p/missing.jsonl', cwd: '/w', modified: undefined, messageCount: 1 },
+    { id: 's-newer', path: '/p/newer.jsonl', cwd: '/w', modified: new Date(now - 5_000).toISOString(), messageCount: 1 },
+  ]
+  const { n, host } = await setup(t, { web: true, disk, listDisk: true })
+  const a = piSession('s-img', '/w/app', [{
+    type: 'message',
+    id: 'u1',
+    parentId: null,
+    timestamp: new Date(now).toISOString(),
+    message: {
+      role: 'user',
+      content: [
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        { type: 'text', text: 'caption' },
+      ],
+    },
+  }])
+  host.register(a.pi)
+  await a.fire('session_start')
+  host.start()
+  await n.ready
+  await until('listed with disk sessions', () => (n.last('runtime.sessions')?.sessions.length ?? 0) >= 3)
+  const initialIds = n.last('runtime.sessions').sessions.map((s) => s.session_id)
+  assert.deepEqual(initialIds, ['s-img', 's-newer', 's-older'])
+
+  const img = await n.peer.call('session.image', { session_id: 's-img', item_id: '1#0' })
+  assert.equal(img.data, 'AAAA')
+  const txt = await n.peer.call('session.item', { session_id: 's-img', item_id: '1#1' })
+  assert.equal(txt.text, 'caption')
+
+  for (const badId of ['1#', '1#-1', '1#0#extra', '01#0', '0x1#0', '1# ', '0#0']) {
+    await assert.rejects(
+      n.peer.call('session.image', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.image should reject ${badId}`,
+    )
+    await assert.rejects(
+      n.peer.call('session.item', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.item should reject ${badId}`,
+    )
+  }
+
+  await n.peer.call('session.send', { session_id: 's-bad-str', text: 'wake', client_msg_id: 'wake-bad-date' })
+  await until('touched bad-date session listed safely', () => n.last('runtime.sessions')?.sessions.some((s) => s.session_id === 's-bad-str'))
+  const badRow = n.last('runtime.sessions').sessions.find((s) => s.session_id === 's-bad-str')
+  assert.equal(badRow.updated_at, '1970-01-01T00:00:00.000Z')
+  assert.equal(badRow.rev, 0)
+})
+
+test('session_shutdown and host.stop withdraw pending ask_user prompts and release dialogs', async (t) => {
+  const { n, a, status, ask } = await askSetup(t)
+  t.after(() => a.ctx.stopTurn())
+  a.ui.hang = true
+  heldPhone(n)
+  const asked = ask('q-drop', { question: 'Still there?', options: ['yes', 'no'] })
+  let done = false
+  asked.then(() => { done = true })
+  await until('card on the phone', () => n.asked.length === 1)
+  await until('listed as blocked', () => status() === 'blocked')
+
+  await a.fire('session_shutdown')
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done, true, 'session_shutdown must withdraw a pending ask_user prompt')
+  const res = await asked
+  assert.equal(res.content[0].text, 'The question was withdrawn: the user stopped this turn.')
+  assert.equal(a.ui.dialogs[0].signal.aborted, true, 'local dialog must be aborted on shutdown')
+  await until('phone card cancelled', () => n.all('interaction.cancel').some((c) => c.id === n.asked[0].id))
+
+  // Stopping the host directly must also withdraw an active ask_user prompt.
+  const second = await askSetup(t)
+  t.after(() => second.a.ctx.stopTurn())
+  second.a.ui.hang = true
+  heldPhone(second.n)
+  const asked2 = second.ask('q-stop', { question: 'Keep going?' })
+  let done2 = false
+  asked2.then(() => { done2 = true })
+  await until('second card on the phone', () => second.n.asked.length === 1)
+  second.host.stop()
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done2, true, 'host.stop() must withdraw pending ask_user prompts')
+  assert.equal((await asked2).content[0].text, 'The question was withdrawn: the user stopped this turn.')
+})
+
+test('a stale pi instance shutting down does not wake or cut off a replacement owner for the same session', async (t) => {
+  const { n, host } = await setup(t, { interruptSettleMs: 2_000 })
+  const first = piSession('s-handover')
+  const second = piSession('s-handover')
+  host.register(first.pi)
+  await first.fire('session_start')
+  await n.ready
+
+  host.register(second.pi)
+  await second.fire('session_start')
+  await n.peer.call('session.watch', { session_id: 's-handover' })
+  await second.fire('agent_start')
+  await second.fire('message_update', {
+    assistantMessageEvent: { type: 'text_delta', partial: { content: [{ type: 'text', text: 'live text' }] } },
+  })
+  await until('live stream delta emitted', () => n.all('session.delta').some((d) => d.text === 'live text'))
+
+  second.ctx.stuck = true
+  let settledEarly = false
+  const stopping = n.peer.call('session.interrupt', { session_id: 's-handover' })
+  stopping.then(() => { settledEarly = true }, () => { settledEarly = true })
+  await until('interrupt reached replacement session', () => second.ctx.aborted === 1)
+
+  // Stale owner shuts down: must leave the replacement session's settle waiter and live stream untouched.
+  await first.fire('session_shutdown')
+  // Round-trip over the same FIFO socket so any premature interrupt reply or streamEnd delta would have arrived.
+  await n.peer.call('session.items', { session_id: 's-handover' })
+  assert.equal(host.live.get('s-handover')?.pi, second.pi)
+  assert.equal(host.live.get('s-handover')?.settleWaiters?.size, 1, 'stale owner shutdown must not clear replacement settleWaiters')
+  assert.equal(settledEarly, false, 'stale owner shutdown must not wake replacement session settleWaiters')
+  assert.equal(n.all('session.delta').at(-1)?.text, 'live text', 'stale owner shutdown must not call streamEnd for replacement session')
+
+  await second.fire('agent_settled')
+  assert.deepEqual(await stopping, { ok: true, settled: true })
+})
+
+test('refreshBrowsers cancels non-OK debug response bodies', async (t) => {
+  const n = await startFakeNode(t)
+  let bodyCancelled = false
+  const host = createPiHost({
+    SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) },
+    web: { port: 30141, host: '127.0.0.1', password: 'pw' },
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array([110, 111])); },
+      cancel() { bodyCancelled = true },
+    }), { status: 404 }),
+    pid: 4242,
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, approve: ['bash'] })
+  t.after(() => host.stop())
+
+  const a = piSession('s-dbg')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: true })
+  a.ui.answer = true
+  await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c-dbg', input: { command: 'ls' } })
+  assert.equal(bodyCancelled, true, 'non-OK /api/agent/debug response body must be cancelled')
+})
+
+// ---- #24036: uncapped on-disk session history (driver.listHistory -> caps.history) ----
+
+test('pi declares caps.history and returns every on-disk session in the window, beyond the live 7d/80 list', async (t) => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const iso = (ms) => new Date(ms).toISOString()
+  // Rows span 100 days; the live list's rt.recent default window is 7 days / 80 sessions.
+  const disk = [
+    { id: 'h-new', path: '/s/h-new.jsonl', cwd: '/w/app', name: 'New work', firstMessage: 'new task', modified: new Date(now - 2 * 864e5) },
+    { id: 'h-week', path: '/s/h-week.jsonl', cwd: '/w/app', name: 'Week old', firstMessage: 'week task', modified: new Date(now - 6 * 864e5) },
+    { id: 'h-month', path: '/s/h-month.jsonl', cwd: '/w/other', name: 'Month old', firstMessage: 'month task', modified: new Date(now - 30 * 864e5) },
+    { id: 'h-old', path: '/s/h-old.jsonl', cwd: '/w/other', name: 'Hundred days', firstMessage: 'old task', modified: new Date(now - 100 * 864e5) },
+    { id: 'h-future', path: '/s/h-future.jsonl', cwd: '/w/app', name: 'Future', firstMessage: 'future', modified: new Date(now + 10 * 864e5) },
+  ]
+  const { n, host } = await setup(t, { web: true, listDisk: true, disk })
+  host.start()
+  await n.ready
+  assert.equal(n.hello.caps?.history, true, 'the hello must advertise caps.history once listHistory exists')
+
+  const page = await n.peer.call('sessions.history', {
+    since: iso(now - 120 * 864e5),
+    until: iso(now + 1 * 864e5),
+    limit: 200,
+  })
+  const ids = page.rows.map((r) => r.session_id)
+  assert.deepEqual(ids, ['h-new', 'h-week', 'h-month', 'h-old'], 'windowed newest-first; future row excluded')
+  assert.equal(page.complete, true)
+  const byId = Object.fromEntries(page.rows.map((r) => [r.session_id, r]))
+  // Real on-disk mtimes must survive (not replay time), and rows carry the history contract fields.
+  assert.equal(byId['h-month'].updated_at, iso(now - 30 * 864e5))
+  assert.equal(byId['h-month'].cwd, '/w/other')
+  assert.equal(byId['h-month'].title, 'Month old')
+  assert.equal(byId['h-old'].updated_at, iso(now - 100 * 864e5))
+})
+
+test('pi history works for the in-process extension host (not only the listDisk companion)', async (t) => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const disk = [
+    { id: 'ext-1', path: '/s/ext-1.jsonl', cwd: '/w/app', modified: new Date(now - 3 * 864e5) },
+    { id: 'ext-2', path: '/s/ext-2.jsonl', cwd: '/w/app', modified: new Date(now - 40 * 864e5) },
+  ]
+  const { n, host } = await setup(t, { disk }) // no listDisk: the terminal/RPC extension host
+  host.start()
+  await n.ready
+  assert.equal(n.hello.caps?.history, true)
+  const page = await n.peer.call('sessions.history', { since: new Date(now - 60 * 864e5).toISOString(), until: new Date(now).toISOString() })
+  assert.deepEqual(page.rows.map((r) => r.session_id), ['ext-1', 'ext-2'])
+})
+
+test('pi history reports complete=false when on-disk enumeration fails (P3 review)', async (t) => {
+  const n = await startFakeNode(t)
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const host = createPiHost({
+    SessionManager: {
+      listAll: async () => { throw new Error('disk unavailable') },
+      open: () => sessionManager('x', '/', []),
+    },
+    pid: 4242,
+    log: () => {},
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, instance: 'pi-history-fail' })
+  t.after(() => host.stop())
+  host.start()
+  await n.ready
+  const page = await n.peer.call('sessions.history', {
+    since: new Date(now - 30 * 864e5).toISOString(),
+    until: new Date(now).toISOString(),
+  })
+  assert.equal(page.complete, false, 'a failed listAll must not claim the window is fully listed')
+  assert.ok(Array.isArray(page.rows))
 })

@@ -4,6 +4,7 @@ import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { HttpFailure } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
+import { Haptics } from '../platform/Haptics';
 import type { HubRepository } from './HubRepository';
 import { Wire } from './Wire';
 import type { ClientModel } from './ClientModel';
@@ -52,6 +53,12 @@ export class DeviceLook {
   @Trace selectedAvatar: DeviceLookAvatar = new DeviceLookAvatar(BUILTIN_ID, 'Mochi');
   @Trace accentId: string = 'style';
   @Trace density: string = 'standard';
+  @Trace private agentRowStyle:string='avatar';
+  @Trace private agentCompactList:boolean=false;
+  @Trace phoneNavigation: string = 'separate';
+  @Trace composerGlow: boolean = false;
+  @Trace returnSends: boolean = false;
+  @Trace hapticsEnabled: boolean = true;
   @Trace avatars: DeviceLookAvatar[] = [new DeviceLookAvatar(BUILTIN_ID, 'Mochi')];
   @Trace busy: boolean = false;
   @Trace error: string = '';
@@ -93,6 +100,10 @@ export class DeviceLook {
     this.storage = store;
     try { fileIo.statSync(this.cacheRoot); } catch (_) { fileIo.mkdirSync(this.cacheRoot, true); }
     await this.restore();
+    this.composerGlow = await store.get('ui.composerGlow').catch(() => '') === 'true';
+    this.returnSends = await store.get('ui.returnSends').catch(() => '') === 'true';
+    this.hapticsEnabled = (await store.get('ui.hapticsEnabled').catch(() => '')) !== 'false';
+    Haptics.setEnabled(this.hapticsEnabled);
   }
 
   /** Binds to the current Hub. An older Hub uses its documented `/personas` list after `/looks` returns 404. */
@@ -241,6 +252,61 @@ export class DeviceLook {
     return this.commitSelection(undefined, undefined, value);
   }
 
+  get agentDisplay():string { return this.agentCompactList ? 'list' : this.agentRowStyle; }
+
+  async setAgentDisplay(display:string):Promise<boolean> {
+    if(!this.ready || !['avatar','compact','cards','list'].includes(display))return false;
+    return this.commitSelection(undefined,undefined,undefined,undefined,display);
+  }
+
+  async setHapticsEnabled(on: boolean): Promise<boolean> {
+    return this.setChatInteraction('ui.hapticsEnabled', on);
+  }
+
+  async setChatInteraction(key: string, value: boolean): Promise<boolean> {
+    if (!this.ready || (key !== 'ui.composerGlow' && key !== 'ui.returnSends' && key !== 'ui.hapticsEnabled')) return false;
+    const task = this.commitTail.then(async (): Promise<boolean> => {
+      const store = this.storage;
+      if (!store) return false;
+      const prior = key === 'ui.composerGlow'
+        ? this.composerGlow
+        : key === 'ui.returnSends'
+          ? this.returnSends
+          : this.hapticsEnabled;
+      if (prior === value) {
+        if (key === 'ui.hapticsEnabled') Haptics.setEnabled(value);
+        return true;
+      }
+      if (key === 'ui.composerGlow') this.composerGlow = value;
+      else if (key === 'ui.returnSends') this.returnSends = value;
+      else {
+        this.hapticsEnabled = value;
+        Haptics.setEnabled(value);
+      }
+      try {
+        await store.put(key, String(value));
+        this.error = '';
+        return true;
+      } catch (_) {
+        if (key === 'ui.composerGlow') this.composerGlow = prior;
+        else if (key === 'ui.returnSends') this.returnSends = prior;
+        else {
+          this.hapticsEnabled = prior;
+          Haptics.setEnabled(prior);
+        }
+        this.error = 'device_look_storage_failed';
+        return false;
+      }
+    });
+    this.commitTail = task.then(() => {}).catch(() => {});
+    return task;
+  }
+
+  async setPhoneNavigation(value:string):Promise<boolean> {
+    if (!this.ready || !['separate','merged'].includes(value)) return false;
+    return this.commitSelection(undefined,undefined,undefined,value);
+  }
+
   accentOptions(): string[] {
     const options: string[] = ['style'];
     if (this.avatarColors || this.accentId === 'avatar') options.push('avatar');
@@ -378,6 +444,10 @@ export class DeviceLook {
       const saved = Wire.record(JSON.parse(raw) as Object);
       const accent = Wire.text(saved, 'accentId', 'style');
       this.accentId = validAccentId(accent) ? accent : 'style';
+      this.phoneNavigation = Wire.text(saved,'phoneNavigation') === 'merged' ? 'merged' : 'separate';
+      const rowStyle=Wire.text(saved,'agents.rowStyle','avatar');
+      this.agentRowStyle=['compact','cards'].includes(rowStyle)?rowStyle:'avatar';
+      this.agentCompactList=Wire.bool(saved,'dev.compact');
       const density = Wire.text(saved, 'density', 'standard');
       this.density = density === 'compact' ? 'compact' : 'standard';
       const id = Wire.text(saved, 'avatarId', BUILTIN_ID);
@@ -395,12 +465,17 @@ export class DeviceLook {
     } catch (_) { this.selectedAvatar = new DeviceLookAvatar(BUILTIN_ID, 'Mochi'); }
   }
 
-  private selectionJSON(selected: DeviceLookAvatar, accent: string, density: string): string {
-    return JSON.stringify(Wire.payload(['version', 'avatarId', 'accentId', 'density', 'profileId', 'hubId', 'rev', 'file', 'infoJSON', 'ownerName'],
-      [1, selected.id, accent, density, selected.profileId, selected.hubId, selected.rev, selected.file, selected.infoJSON, selected.ownerName]));
+  private selectionJSON(selected: DeviceLookAvatar, accent: string, density: string, navigation: string = this.phoneNavigation,
+    agentRowStyle:string=this.agentRowStyle,agentCompactList:boolean=this.agentCompactList): string {
+    const data = Wire.payload(['version', 'avatarId', 'accentId', 'density', 'profileId', 'hubId', 'rev', 'file', 'infoJSON', 'ownerName'],
+      [1, selected.id, accent, density, selected.profileId, selected.hubId, selected.rev, selected.file, selected.infoJSON, selected.ownerName]);
+    if (navigation === 'merged') data['phoneNavigation'] = navigation;
+    if(agentRowStyle!=='avatar')data['agents.rowStyle']=agentRowStyle;
+    if(agentCompactList)data['dev.compact']=true;
+    return JSON.stringify(data);
   }
 
-  private async commitSelection(avatar: DeviceLookAvatar | undefined, accent: string | undefined, density: string | undefined): Promise<boolean> {
+  private async commitSelection(avatar: DeviceLookAvatar | undefined, accent: string | undefined, density: string | undefined, navigation?:string,display?:string): Promise<boolean> {
     if (!this.ready) return false;
     const ownerKey = avatar && !avatar.isBuiltin() ? JSON.stringify([avatar.profileId, avatar.hubId]) : '';
     const epoch = this.forgetEpochs.get(ownerKey) || 0;
@@ -410,15 +485,19 @@ export class DeviceLook {
       if (!store) { this.error = 'device_look_storage_failed'; this.changed(); return; }
       const next = avatar || this.selectedAvatar, color = accent === undefined ? this.accentId : accent;
       const nextDensity = density === undefined ? this.density : density;
+      const nextNavigation = navigation || this.phoneNavigation;
+      const nextRowStyle=!display||display==='list'?this.agentRowStyle:display;
+      const nextList=display===undefined?this.agentCompactList:display==='list';
       const current = (): boolean => !avatar || avatar.isBuiltin() || (this.forgetEpochs.get(ownerKey) || 0) === epoch && this.cachedSize(avatar.imagePath) > 0;
       if (!current()) return;
-      if (next.optionKey() === this.avatarKey && color === this.accentId && nextDensity === this.density) { committed = true; return; }
+      if (next.optionKey() === this.avatarKey && color === this.accentId && nextDensity === this.density && nextNavigation === this.phoneNavigation && nextRowStyle===this.agentRowStyle && nextList===this.agentCompactList) { committed = true; return; }
       if (color === 'avatar' && !next.packageInfo?.colors && this.accentId !== 'avatar') return;
       const previous = this.selectionJSON(this.selectedAvatar, this.accentId, this.density);
       try {
-        await store.put(STORAGE_KEY, this.selectionJSON(next, color, nextDensity));
+        await store.put(STORAGE_KEY, this.selectionJSON(next, color, nextDensity,nextNavigation,nextRowStyle,nextList));
         if (!current()) { await store.put(STORAGE_KEY, previous); return; }
-        this.selectedAvatar = next; this.accentId = color; this.density = nextDensity; this.error = ''; committed = true;
+        this.selectedAvatar = next; this.accentId = color; this.density = nextDensity; this.phoneNavigation = nextNavigation;
+        this.agentRowStyle=nextRowStyle;this.agentCompactList=nextList;this.error = ''; committed = true;
         this.avatars = this.withSelected(this.avatars); this.changed();
       } catch (_) { this.error = 'device_look_storage_failed'; this.changed(); }
     });

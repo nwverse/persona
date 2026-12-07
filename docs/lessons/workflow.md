@@ -6,6 +6,15 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
 
+- Keep verified owner chat provenance separate from an Agent's paraphrase (#21239). A relayed task decision needs
+  its owner-message reference and actual words through both send and record paths; cancellation must recheck the
+  current task, authorized recorder, latest decision and source freshness before abandoning received findings.
+
+- A clean ready task workspace can still hold a stopped launch receipt. Continuation recovery must release that
+  exact receipt through the Node before replacing the manager's workspace head; checkout drift is not required.
+  Preserve the old directory and choose a separate directory and generated branch for the replacement. A changed
+  branch alone does not avoid a collision with a to-do's stable directory name (#18771).
+
 - Disposable Postgres containers need `docker rm -fv`, not only `docker rm -f` (#8832): the image creates an anonymous
   data volume even without a mount argument. Remove only the current fixture's container; never prune historical
   volumes or change persistent database cleanup to repair a test fixture leak.
@@ -14,11 +23,22 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   `origin/main` between inspection and local commit consolidation, turning an older tree into apparent reversions
   of unrelated main changes. Capture the full base SHA or fetch into a task-specific ref before integrating or
   consolidating unpublished commits. Compare against that fixed base and stage only the task's files before pushing;
-  never force-push a published branch or rewrite another task's commits to repair the mismatch.
+  never force-push a published branch or rewrite another task's commits to repair the mismatch. The same holds for two
+  processes in one clone: a watcher preparing a review worktree and `scripts/hooks/merge-pr.sh` read `FETCH_HEAD` after
+  fetching, so whichever fetch runs second wins and the other reports a moved base or head for an unchanged PR
+  (#16759). Fetch into a per-PR ref (`+pull/<n>/head:<ref>`) and compare that ref.
+
+- A pack writer can outlive a failed Git fetch even after closing its output pipes (#18269). It may still hold an
+  inherited workspace lock after its parent exits. Confirm the inherited descriptors have closed before
+  reaping temporary receive files. On restart, acquiring the workspace lock gives the same evidence.
 
 - Privacy hooks must resolve the tracked default branch, not assume `origin/master` (#733). A new remote branch has an all-zero old SHA, so falling back to that SHA and skipping an unavailable range silently lets its first push through. Test real first pushes to an isolated bare repository, retain existing-ref and deletion controls, and refuse a new branch when no scan base is available.
 
 - PR merges and progress comments must be checked serially (#2024): `gh pr merge` can fail on a new conflict; if a compound shell command does not stop, the "merged" comment after it still goes out. Exit when the merge command fails, and read the PR's `state` again before posting a completion comment; mark it done only on `MERGED`. `mergeable: UNKNOWN` is not confirmation that it can merge, nor proof of a conflict; read back a definite state before acting. On a false report, edit the original comment first, keeping the verified results and the unfinished items; never leave two contradicting progress comments.
+- Lightweight semantic verification is not local build/test evidence. Require a dedicated exact-head runner status
+  at the automatic merge boundary, including cached approvals and merge retries. Baseline exceptions must name the
+  fixed comparison commit; never infer success from an interrupted remote run.
+
 - An unattended PR review service must bind every result to repository + PR + head SHA, and a pre-existing review must not bypass its own checks. Treat model failure, malformed findings, unavailable platform tests and GitHub read failures as not verified. Run manual and automated merges through the same shared-Git-directory lock and exact-head wrapper (`docs/operations/pr-review-automation.md`); an in-process lock alone cannot protect two service instances or a manual merge.
 
 - Migration inventories must distinguish actual extension packages from SDK templates, schema examples and duplicate application worktrees (#5956). Deduplicate real package IDs across repository copies before counting runtime kinds; a manifest with a command under `runtime` is executable even when `runtime.mode` is omitted. Finding and classifying authoring fixtures is not evidence of a third marketplace or additional migrated extensions.
@@ -27,13 +47,17 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
 
 - Synthetic Git tests must remove inherited repository-locator variables from each child process environment (#1161): `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` can redirect a command even when it uses `git -C` with a temporary fixture. Use independent test Git metadata, not the reviewed worktree's refs or index. If a test accidentally writes to that worktree, verify its branch, HEAD, index and protected files after restoring only the test's changes; report the write rather than claiming an entirely read-only review. This occurred during the Sentry source review: a local test commit changed refs/index; those changes were restored and protected source/diff hashes remained unchanged. No push occurred. Never prune the shared repository to hide test objects.
 
+- An explicitly reported delivery PR can originate from a child clone while the session keeps a non-Git cwd
+  (#21201). Resolve that URL and the authenticated author independently; automatic report discovery must still require
+  checkout/native-action proof, so deployment reports cannot adopt other tasks' PRs merely by mentioning them.
+
 - Multiple agents working in this repo at once: each uses its own simulator (`SIM=<udid> scripts/app/sim.sh`); when someone else's unfinished files do not compile, build your own changes in a `git worktree`;
   commits stage only your own files / hunks.
 - mock hub ports collide too (2026-10-31: another lane's `mock_hub.py` held 18794, your own mock with `MOCK_DRAWER=1` could not start, the tests connected to someone else's mock
   and reported "chat not loaded"): before starting a mock, check with `lsof -nP -iTCP:<port> -sTCP:LISTEN`; on failure read the mock's log, not just the test error.
   Stop your own mock by port (`kill $(lsof -t -iTCP:<port> -sTCP:LISTEN)`), not `pkill -f mock_hub.py`: it also kills mocks other lanes are using (hit on 2026-10-31).
   A remote `pkill -f <path>` over ssh also matches the `bash -c '…'` ssh itself started (its command line contains the same path), killing this ssh along with the commands after it: stop by the recorded pid / process group.
-- Scripts must run on macOS's bundled Python 3.9 (2026-11-03, #579): `def f(x: str | None = None)` written on a newer Python raises `TypeError: unsupported operand type(s) for |` on import under 3.9, so TestFlight could not be released from the Mac mini, while all tests passed on the newer Python. If annotations use `X | None`, add `from __future__ import annotations` at the top of the file; it cannot rescue uses outside annotations like `isinstance(x, int | str)` or `A = int | None`; use a tuple / `Optional` there. On 3.9, `datetime.fromisoformat` accepts only 3 or 6 fractional-second digits, while RFC 3339 times written by Go have 0–9; pad to 6 digits before parsing (`ts` in `redact_transcript.py`). `scripts/test/test_script_layout.py` scans source for `X | Y` in annotations and syntax newer than 3.9; it cannot catch `|` outside annotations.
+- Scripts must run on macOS's bundled Python 3.9 (#579: an `X | None` annotation blocked a TestFlight release). `scripts/test/test_script_layout.py` parses them as 3.9 and requires `from __future__ import annotations` for `X | Y` annotations; it cannot see `|` outside annotations (`isinstance(x, int | str)`, `A = int | None`): use a tuple / `Optional`. On 3.9 `datetime.fromisoformat` takes only 3 or 6 fractional digits; pad Go's RFC 3339 times to 6 (`ts` in `redact_transcript.py`).
 - Worktrees for deploying the site / releasing must be created on a freshly fetched `origin/main` (2026-11-04): `git worktree add --detach … origin/main` uses the locally recorded `origin/main`,
   which can be behind after a few minutes without a fetch. That time the `SITE_ONLY=1 publish.sh` worktree was 7 minutes older than #1164 (Hong Kong entry, relay trusting the IP forwarded by the entry); `wrangler deploy` replaced the live
   `worker.mjs` wholesale with the old version, and for about 30 minutes the relay again rate-limited only by the entry's egress IP; the old `wrangler.jsonc` also tried to bind the site's apex domain, already handed to DNS, back to the Worker
@@ -84,6 +108,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   Resident processes a script starts along the way (mock hub) must have the whole background group's output redirected: `( cd … && exec python3 … ) > log 2>&1 < /dev/null &`.
   Written as `(cd … && python3 … > log 2>&1 &)`, the background shell layer still holds the script's stdout, so `script | tail` never sees the end,
   and the session waiting on it is never woken even long after the script finished (2026-11-01, stalled for almost 6 hours).
+
+- A displayed overdue wait is not proof of a supervisor wake (#21220). Progress-only runtime waits need the same
+  deadline signal identity as blocked reports. Non-native external URLs require a watch or explicit recheck; use
+  registered code-host adapters for merge events and retain command-watch approval and risk controls.
 - macOS sed does not understand `\b`; for whole-word replacement use `perl -pi -e 's/\bFoo\b/Bar/g'`.
 - When the temp disk is too small for Go builds, point `GOTMPDIR` at a **short physical directory outside the repo**, and give `GOCACHE` a cache of this lane's own (#2469). `go test` passes that temp directory to tests: putting it in the worktree makes fixtures that are "not in a repo" look like a real repo to Git, which may even try a real fetch/push; a path that is too long makes Unix sockets fail with `bind: invalid argument`. Do not hide a long directory behind a short symlink: Git's canonical root and the fixture's logical path diverge, and directory-rejection tests may change their result. Keep the failure record, rerun in a suitable directory, and do not delete the shared cache or raise test baselines.
 - Server tests used to all connect to the same `persona_test` database: several lanes and deploys running at once wiped each other, migrated each other's tables, and tests randomly failed on empty or someone else's data (#545, #556, #583).
@@ -115,6 +143,14 @@ Node 24 removed `--experimental-default-type=module`; a portable SDK driver that
 SDK synchronization intentionally replaces only the selected SDK subtree (#1471). Keep the destination guard on each recursive deletion (`"${dest:?}/sdk/go"` and `"${dest:?}/sdk/ts"`), even when the entrypoint already rejects an empty destination. Verify that selective synchronization preserves both the unselected SDK and unrelated destination files, and records the source checkout's commit in `sdk/VERSION`. This makes cleanup ownership explicit without changing the official copy contents or release versions.
 
 ## Hosted CI path aggregation
+
+- Repository-wide caller guards should shortlist tracked files with a literal Git search, then inspect non-comment command
+  lines (#12258). An optional greedy prefix in the XcodeGen expression backtracked on long unrelated source lines and
+  exceeded 60 seconds; keep the same path exclusions, inspect working-tree edits, and fail on Git errors rather than
+  returning an empty inventory. Synthetic paths must not look like real dependency literals to the check-fast input
+  inventory; extensionless fixture scripts still exercise the same tracked-path scan. Build-mode guards must check
+  actual arguments per lane: the iOS 18.6 lane intentionally
+  requests only the simulator Rust-core slice, while release and the other Apple CI lanes still require the full framework.
 
 - The web lane's inputs outside `web/` are derived, not listed (#10619): `scripts/ci/paths.py` scans `web/src` and the web tests for the paths they name relative to themselves, and both CI's web lane and `check-fast` use that scan. The hand list it replaced named 6 of the ~25 fixture directories the tests read. Read a fixture by a path relative to the file (an import, `new URL("../…", import.meta.url)`, `join(__dirname, "../…")` or `".."` elements); a path built from the working directory or a variable root is invisible to the scan. Legacy JSON fixture members must be composed from their existing compatibility carrier, not repeated in a new test file or allowed by broadening the identifier registry. Fix the source of failures rather than weakening portable guards.
 
@@ -338,3 +374,25 @@ Apple builds, where a cold build costs the most:
 - After merging `main`, `cannot find 'persona_core_…'` means the Rust core's XCFramework is stale: run
   `native/app-core/scripts/build-apple.sh` first. If `ContinuityFixture` reports a wrong `fold_id` argument, delete the old
   `PersonaCore*.swiftmodule` at the root of `Build/Products/<config>/` in DerivedData.
+
+- Finish static review, generated tool snapshots and fixture corrections before queuing expensive shared-runner verification. A dedupe key prevents repeated submissions of one commit/group set; it cannot coalesce a series of intermediate commits. While a run waits, collect further fixes into one candidate instead of queuing each edit. Reuse an earlier shard result only when its relevant source is unchanged, and record the exact candidate and baseline commits in the PR.
+
+- Inspect test-running Git hooks before remote-only verification: merging upstream can stage token or icon files and trigger local tests even when the feature itself changes server code. Keep privacy scanning enabled and run the triggered test suites through the prescribed remote workflow.
+
+- A CLI aimed at a test hub by `HOME` alone reaches the real hub (2026-11-26, #16244). `personad extension …` (and every
+  command that reads `hub.json`) resolves the hub from `PERSONA_HOME` first, and a shell or an Agent started on a machine
+  that runs a hub inherits `PERSONA_HOME` (with its older alias). Overriding only `HOME`, a sample extension was
+  installed with `--yes` onto the machine's own hub instead of the temporary one; nothing in the output named the hub.
+  Unsetting is not enough to rely on. Run every hub command of a test as
+  `env -i HOME=<temp home> PERSONA_HOME=<temp home>/.persona PATH="$PATH" personad …`, read the address that home
+  resolves to (`hub.json`'s `listen`) and compare it with the test hub's before the first command. Before every write,
+  run the read-only `personad extension list` in that same environment and print and verify the home and address again
+  (the list itself does not print them), as `scripts/ci/core-sample.py` does; the smoke scripts start their hubs with a
+  clean environment for the same reason.
+
+- A managed checkout can have a canonical receipt path while Git retains registration through a symlinked home directory
+  (#21187). Resolve only the registered path for comparison with the guarded checkout; do not relax the actual checkout
+  or Git metadata path checks. Otherwise registration failure masks branch drift and prevents guarded task recovery.
+
+- Routed questions without offered options need one text answer in both structured normalization and final validation
+  (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.

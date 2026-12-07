@@ -7,6 +7,7 @@
 // /api/v1/launchers/import/parse); a reload for a sign-in in front of the hub puts it back first (lib/edge-auth.ts).
 // Kept apart from lib/provider-link.ts: this is on the first screen, and the link builder is not.
 import { BASE, stripBase } from "./base";
+import { preserveSafeUi } from "./settings/safe-ui";
 
 /** The link in `href`, when its fragment names `import`: `text`, the whole link as given (the hub reads it), and `rest`,
  *  where the address bar goes instead: the settings page on its Model providers tab, without the link's `import` and
@@ -23,11 +24,14 @@ export function takeImportLink(href: string): { text: string; rest: string } | n
   hash.delete("import");
   hash.delete("v");
   const left = hash.toString() ? `#${hash.toString()}` : "";
-  if (stripBase(u.pathname).replace(/\/+$/, "") !== "/settings") return { text: href, rest: `${BASE}/settings?tab=models${left}` };
-  // the providers are on the Model providers tab: a link to another one would leave the link waiting unseen
+  // The providers are on the Models tab's Connections page (views/settings/models-pages.ts, whose words these are:
+  // this file is on the first screen and imports nothing of Settings). A link to another tab or page would leave the
+  // link waiting unseen.
+  if (stripBase(u.pathname).replace(/\/+$/, "") !== "/settings") return { text: href, rest: preserveSafeUi(`${BASE}/settings?tab=models&view=connections${left}`, u) };
   const q = new URLSearchParams(u.search);
-  if (q.get("tab") === "models") return { text: href, rest: u.pathname + u.search + left };
   q.set("tab", "models");
+  q.set("view", "connections");
+  q.delete("purpose"); // an open use is on another page
   return { text: href, rest: `${u.pathname}?${q.toString()}${left}` };
 }
 

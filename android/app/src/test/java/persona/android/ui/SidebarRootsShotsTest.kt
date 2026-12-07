@@ -120,16 +120,16 @@ import persona.feature.assistant.AssistantSidebarContent
 import persona.feature.inbox.InboxConversations
 import persona.feature.inbox.InboxEventRoute
 import persona.feature.inbox.InboxLanding
-import persona.feature.inbox.InboxPreferences
-import persona.feature.inbox.InboxRecord
+import persona.core.inbox.InboxPreferences
+import persona.core.inbox.InboxRecord
 import persona.feature.inbox.InboxRepository
 import persona.feature.inbox.InboxScreen
-import persona.feature.inbox.InboxSnapshot
+import persona.core.inbox.InboxSnapshot
 import persona.feature.inbox.LocalInboxLanding
-import persona.feature.inbox.LarkConversation
-import persona.feature.inbox.ReplyDraft
-import persona.feature.inbox.ReplyRequest
-import persona.feature.inbox.ReplyTarget
+import persona.core.inbox.LarkConversation
+import persona.core.inbox.ReplyDraft
+import persona.core.inbox.ReplyRequest
+import persona.core.inbox.ReplyTarget
 import java.io.File
 
 /**
@@ -294,11 +294,11 @@ class SidebarRootsShotsTest {
                     assertNoVisibleChevron(popEnd, "$size $styleName $tone re-pick", overlay)
                     val inboxShade = sample(popEnd, "Inbox", nextStyle)
                     val todosShade = sample(popEnd, "To-dos", nextStyle)
-                    val scheduleShade = sample(popEnd, "Scheduled tasks", nextStyle)
+                    val moreShade = sample(popEnd, "More", nextStyle)
                     assertTrue("$size $styleName $tone inbox row ($inboxShade) is shaded and To-dos ($todosShade) is not",
                         channelDelta(inboxShade, todosShade) > 8)
-                    assertTrue("$size $styleName $tone inbox row ($inboxShade) differs from Scheduled tasks ($scheduleShade)",
-                        channelDelta(inboxShade, scheduleShade) > 8)
+                    assertTrue("$size $styleName $tone inbox row ($inboxShade) differs from More ($moreShade)",
+                        channelDelta(inboxShade, moreShade) > 8)
                 }
 
                 reveal(overlay)
@@ -318,11 +318,11 @@ class SidebarRootsShotsTest {
                 else {
                     val inboxShade = sample(swapEnd, "Inbox", nextStyle)
                     val todosShade = sample(swapEnd, "To-dos", nextStyle)
-                    val scheduleShade = sample(swapEnd, "Scheduled tasks", nextStyle)
+                    val moreShade = sample(swapEnd, "More", nextStyle)
                     assertTrue("$size $styleName $tone only To-dos is shaded ($todosShade) not Inbox ($inboxShade)",
                         channelDelta(todosShade, inboxShade) > 8)
-                    assertTrue("$size $styleName $tone To-dos ($todosShade) differs from Scheduled tasks ($scheduleShade)",
-                        channelDelta(todosShade, scheduleShade) > 8)
+                    assertTrue("$size $styleName $tone To-dos ($todosShade) differs from More ($moreShade)",
+                        channelDelta(todosShade, moreShade) > 8)
                 }
                 val pageMid = if (overlay) mask(shot("page-todos"), 320, swapMid.height) else pageBesideColumn(swapMid)
                 val pageEnd = if (overlay) mask(shot("page-todos"), 320, swapEnd.height) else pageBesideColumn(swapEnd)
@@ -590,6 +590,7 @@ private fun SidebarRootsHarness(
                     onInbox = { pick(InboxRoute) }, onKnowledge = {}, onTodos = { pick(TodosRoute) },
                     todoCount = 1, showTodos = true, inboxCount = 2, settingsCount = 0, settingsDot = false,
                     settingsBadge = null, pages = emptyList(), onPage = { _ -> }, onRetired = { _ -> },
+                    fullWindowSearch = true,
                     shadedPlace = hosts.current.firstOrNull()?.let { sidebarShadeKey(it) })
             },
             width = if (overlay) persona.android.navigation.PaneSplits.DefaultLeft.dp else 320.dp,
@@ -695,7 +696,7 @@ private class ShotInbox(records: List<InboxRecord>) : InboxRepository {
     override suspend fun readDraft(target: ReplyTarget): ReplyDraft? = null
     override suspend fun saveDraft(target: ReplyTarget, draft: ReplyDraft) = Unit
     override suspend fun reply(target: ReplyTarget, request: ReplyRequest) = Unit
-    override suspend fun downloadFile(file: persona.feature.inbox.LarkPart.File): String = error("not used")
+    override suspend fun downloadFile(file: persona.core.inbox.LarkPart.File): String = error("not used")
 }
 
 private fun item(id: String, title: String, tier: String = "action") = InboxRecord(

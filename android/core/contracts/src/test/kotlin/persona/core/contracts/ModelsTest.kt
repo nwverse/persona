@@ -6,6 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.api.AgentLauncher
+import persona.core.contracts.api.HubLauncher
+import persona.core.contracts.api.UnavailableLauncher
 
 class ModelsTest {
     @Test fun agentTaskResultsDecodeRunningAndKeepOriginalReportIdentity() {
@@ -78,6 +81,16 @@ class ModelsTest {
         assertEquals(java.time.Instant.parse("2026-10-31T05:58:40.205893083Z"), parseTime("2026-10-31T13:58:40.205893083+08:00"))
         assertEquals(java.time.Instant.parse("2026-10-31T05:58:40.205893083Z"), parseTime("2026-10-31T05:58:40.205893083Z"))
         assertNull(parseTime("not a time"))
+        // Fast-path edge cases: negative & sub-hour offsets, leap years, non-leap Feb 29, lowercase t/z, fractional lengths, 2000 boundary.
+        assertEquals(java.time.Instant.parse("2024-02-29T23:59:59Z"), parseTime("2024-02-29T23:59:59Z"))
+        assertEquals(java.time.Instant.parse("2000-02-29T00:00:00Z"), parseTime("2000-02-29t00:00:00z"))
+        assertNull(parseTime("2025-02-29T00:00:00Z"))
+        assertNull(parseTime("2100-02-29T00:00:00Z"))
+        assertEquals(java.time.Instant.parse("2026-11-02T14:00:00.123456Z"), parseTime("2026-11-02T08:30:00.123456-05:30"))
+        assertEquals(java.time.Instant.parse("2000-01-01T00:00:00Z"), parseTime("2000-01-01T08:00:00+08:00"))
+        assertNull(parseTime("2000-01-01T07:59:59+08:00"))
+        assertNull(parseTime("2026-13-02T08:30:00Z"))
+        assertNull(parseTime("2026-11-02T08:30:00+25:00"))
     }
 
     @Test fun resolutionOmitsUnsetFields() {
@@ -122,18 +135,76 @@ class ModelsTest {
         assertEquals(said, JsonCodec.decodeFromString<SessionCapabilities>(encoded))
     }
 
+    @Test fun codexTakeoverCapabilityAndDtosDecodeSafelyAndRoundTrip() {
+        val withTakeover = JsonCodec.decodeFromString<SessionCapabilities>(
+            """{"read":true,"send":false,"takeover":{"running":true,"can_resume":false,"reason":"encrypted_context"}}""",
+        )
+        assertTrue(withTakeover.read && !withTakeover.send)
+        assertEquals(CodexTakeoverCapability(running = true, canResume = false, reason = "encrypted_context"), withTakeover.takeover)
+        val roundTripped = JsonCodec.decodeFromString<SessionCapabilities>(JsonCodec.encodeToString(withTakeover))
+        assertEquals(withTakeover, roundTripped)
+
+        // Malformed takeover drops only itself without discarding sibling capabilities.
+        val malformed = JsonCodec.decodeFromString<SessionCapabilities>("""{"read":true,"takeover":"bad"}""")
+        assertEquals(SessionCapabilities(read = true, takeover = null), malformed)
+
+        // Older hubs omit takeover.
+        val older = JsonCodec.decodeFromString<SessionCapabilities>("""{"read":true}""")
+        assertNull(older.takeover)
+
+        val info = JsonCodec.decodeFromString<CodexTakeoverInfo>(
+            """{"running":false,"can_resume":true,"token":"tok-1","cwd":"/work","transcript_path":"/tmp/t","continuation_prompt":"Continue"}""",
+        )
+        assertEquals(CodexTakeoverInfo(running = false, canResume = true, token = "tok-1", cwd = "/work", transcriptPath = "/tmp/t", continuationPrompt = "Continue"), info)
+        assertEquals("""{"token":"tok-1","confirm_stop":true}""", JsonCodec.encodeToString(CodexTakeoverRequest("tok-1", confirmStop = true)))
+        val response = JsonCodec.decodeFromString<CodexTakeoverResponse>("""{"session":{"machine_id":"m","session_id":"s","status":"working"}}""")
+        assertEquals(SessionKey("m", "s"), response.session.key)
+    }
+
     @Test fun agentLabelNamesEveryAgent() {
         fun label(json: String) = JsonCodec.decodeFromString<Session>("""{"session_id":"s",$json}""").agentLabel
         assertEquals("Claude", label(""""status":"idle""""))
         assertEquals("Claude", label(""""agent":"claude""""))
         assertEquals("Codex", label(""""agent":"codex""""))
         assertEquals("Codex", label(""""source_kind":"codex_app_server""""))
-        assertEquals("TRAEX", label(""""agent":"traex""""))
+        assertEquals("TRAE CLI", label(""""agent":"traex""""))
+        assertEquals("TRAE CLI", label(""""agent":"traecli""""))
+        assertEquals("TRAE CLI", label(""""agent":"trae-cli""""))
         assertEquals("DSH", label(""""agent":"dsh","agent_label":"DSH""""))
         assertEquals("pi", label(""""agent":"pi""""))
         val dsh = JsonCodec.decodeFromString<Session>("""{"session_id":"s","agent":"dsh"}""")
         assertTrue(!dsh.isClaude && !dsh.isCodex)
         assertTrue(JsonCodec.decodeFromString<Session>("""{"session_id":"s","agent":""}""").isClaude)
+    }
+
+    @Test fun namedTraeCliLaunchersKeepTheirConfigurationIdentifiersAndCustomTitles() {
+        val builtIn = AgentLauncher(name = "traex", agentType = "traex")
+        for (label in listOf(null, "TRAEX", "TraeCLI")) {
+            assertEquals("TRAE CLI", builtIn.copy(displayName = label).title)
+            assertEquals("TRAE CLI", UnavailableLauncher(name = "traex", displayName = label, agent = "traex").title)
+            assertEquals("TRAE CLI", HubLauncher(name = "traex", displayName = label, agent = "traex").title)
+        }
+        assertEquals("traex", builtIn.name)
+        assertEquals("My CLI", builtIn.copy(displayName = "My CLI").title)
+        assertEquals("Claude Code", builtIn.copy(name = "claude", agentType = "claude").title)
+        assertEquals("Codex", builtIn.copy(name = "codex", agentType = "codex").title)
+        assertEquals("Claude Desktop", AgentLauncher(name = "claude-desktop", agentType = "claude").title)
+        assertEquals("Codex App", AgentLauncher(name = "codex-app", agentType = "codex").title)
+        assertEquals("Antigravity CLI", AgentLauncher(name = "agy", agentType = "agy").title)
+        assertEquals("Custom Claude", HubLauncher(name = "traex", displayName = "Custom Claude").title)
+    }
+
+    @Test fun anOlderHubsBuiltinCliHasItsDisplayNameWithoutChangingAgentType() {
+        val raw = """{"name":"traex","base_url":"(traex)"}"""
+        val launcher = JsonCodec.decodeFromString<AgentLauncher>(raw)
+        val settings = JsonCodec.decodeFromString<HubLauncher>(raw)
+        assertEquals("traex", launcher.name)
+        assertEquals("claude", launcher.agentType)
+        assertEquals("TRAE CLI", launcher.title)
+        assertEquals("TRAE CLI", settings.title)
+        assertEquals("My CLI", launcher.copy(displayName = "My CLI").title)
+        assertEquals("custom-cli", launcher.copy(name = "custom-cli", source = "persona").title)
+        assertEquals("TRAE CLI", launcher.copy(baseUrl = null).title)
     }
 
     @Test fun aPaseoProviderIsNamedByItsOwnNameNeverTheEngines() {
@@ -144,6 +215,13 @@ class ModelsTest {
         assertEquals("grok", label(""""agent_label":"Paseo","launcher":"grok""""))
         assertEquals("grok", label(""""agent_label":" ","launcher":"grok""""))
         assertEquals("grok", label(""""launcher":"grok""""))
+        for (id in listOf("traex", "traecli", "trae-cli")) {
+            assertEquals("TRAE CLI", label(""""agent_label":"TRAEX","launcher":"$id""""))
+            assertEquals("TRAE CLI", label(""""launcher":"$id""""))
+            assertEquals("My agent", label(""""agent_label":"My agent","launcher":"$id""""))
+            assertEquals("TRAE CLI", AgentLauncher(name = id, agentType = "paseo").title)
+            assertEquals("My agent", HubLauncher(name = id, agent = "paseo", displayName = "My agent").title)
+        }
         // Nothing else to go by: as before.
         assertEquals("Paseo", label(""""agent_label":"Paseo""""))
         assertEquals("paseo", label(""""status":"idle""""))
@@ -159,6 +237,7 @@ class ModelsTest {
         // A node that labels the card with the row's label (#8142): the provider's name.
         val named = JsonCodec.decodeFromString<Interaction>("""{"id":"p","kind":"question","agent":"paseo","agent_label":"Grok"}""")
         assertEquals("Grok", named.agentDisplayName)
+        assertEquals("TRAE CLI", named.copy(agentLabelHint = "TRAEX").agentDisplayName)
         assertTrue(named.fromOtherAgent)
         assertEquals("Grok 在问你", (named.headline).zhAny())
         // An older node's card names only the engine: no name, never "Paseo" (nor "Claude"), and still another agent's card.
@@ -215,8 +294,10 @@ class ModelsTest {
         assertEquals("DSH", (dsh.agentDisplayName).zhAny())
         assertEquals("DSH 在问你", (dsh.headline).zhAny())
         assertEquals("DSH 请求使用 read_file：读取报表", (dsh.copy(kind = "permission", toolName = "read_file", summary = "读取报表").headline).zhAny())
-        assertNull(JsonCodec.decodeFromString<Interaction>("""{"id":"c","kind":"question","agent":"claude"}""").agentDisplayName)
-        assertEquals("Claude 在问你", (JsonCodec.decodeFromString<Interaction>("""{"id":"c","kind":"question"}""").headline).zhAny())
+        val claude = JsonCodec.decodeFromString<Interaction>("""{"id":"c","kind":"question","agent":"claude"}""")
+        assertNull(claude.agentDisplayName)
+        assertEquals("Claude 在问你", claude.headline.zhAny())
+        assertEquals("Persona 在问你", (JsonCodec.decodeFromString<Interaction>("""{"id":"c","kind":"question"}""").headline).zhAny())
     }
 
     @Test fun questionOptionDecodesDeferActionAndDefaultsForOldHubs() {
@@ -334,5 +415,86 @@ class ModelsTest {
             """{"id":"ix_malformed","kind":"permission","can_clarify":"yes"}""",
         )
         assertFalse(JsonCodec.encodeToString(malformed).contains("can_clarify"))
+    }
+
+    @Test fun noHandBackRoundTripsAndDefaultsFalseForOlderHubs() {
+        val headless = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"ix_headless","machine_id":"computer","session_id":"chat","kind":"permission","no_hand_back":true}""",
+        )
+        assertTrue(headless.noHandBack)
+        val wire = JsonCodec.encodeToString(headless)
+        assertTrue(wire, wire.contains(""""no_hand_back":true"""))
+        assertEquals(headless, JsonCodec.decodeFromString<Interaction>(wire))
+
+        val legacy = JsonCodec.decodeFromString<Interaction>("""{"id":"ix_legacy","kind":"permission"}""")
+        assertFalse(legacy.noHandBack)
+        val legacyWire = JsonCodec.encodeToString(legacy)
+        assertFalse(legacyWire, legacyWire.contains("no_hand_back"))
+        assertEquals(legacy, JsonCodec.decodeFromString<Interaction>(legacyWire))
+
+        val malformed = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"ix_malformed_hb","kind":"permission","no_hand_back":"yes"}""",
+        )
+        assertFalse(malformed.noHandBack)
+        assertFalse(JsonCodec.encodeToString(malformed).contains("no_hand_back"))
+    }
+
+    @Test fun sessionViewHostUnknownRoundTripsAndToleratesOlderHubs() {
+        val unknownView = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m1","session_id":"s1","status":"idle","state":"idle","view":{"phase":"idle","reason":{"kind":"host_unknown"},"rank":41}}""",
+        )
+        assertEquals(persona.core.contracts.generated.AgentPhase.Idle, unknownView.view?.phase)
+        assertTrue(unknownView.view?.reason is persona.core.contracts.generated.ReasonHostUnknown)
+        assertEquals(41, unknownView.view?.rank)
+        val wire = JsonCodec.encodeToString(unknownView)
+        assertTrue(wire, wire.contains("\"host_unknown\""))
+        assertEquals(unknownView, JsonCodec.decodeFromString<Session>(wire))
+
+        val legacy = JsonCodec.decodeFromString<Session>("""{"machine_id":"m1","session_id":"s2","status":"idle"}""")
+        assertNull(legacy.view)
+
+        val malformed = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"m1","session_id":"s3","status":"idle","view":"broken"}""",
+        )
+        assertNull(malformed.view)
+        assertEquals("idle", malformed.status)
+    }
+
+    @Test fun sessionDecodesServiceTierAndTiersAndOmitsThemForOlderHubs() {
+        val raw = """{"machine_id":"box","session_id":"s-speed","status":"idle","agent":"codex","service_tier":"priority","service_tiers":[{"id":"default","name":"Standard"},{"id":"priority","name":"Fast","description":"Lower latency"},{"id":"ultrafast","name":"Ultrafast"}]}"""
+        val decoded = JsonCodec.decodeFromString<Session>(raw)
+        assertEquals("priority", decoded.serviceTier)
+        assertEquals(
+            listOf(
+                ServiceTier("default", "Standard"),
+                ServiceTier("priority", "Fast", "Lower latency"),
+                ServiceTier("ultrafast", "Ultrafast"),
+            ),
+            decoded.serviceTiers,
+        )
+
+        val oldHub = JsonCodec.decodeFromString<Session>("""{"machine_id":"box","session_id":"s-old","status":"idle","agent":"codex"}""")
+        assertNull(oldHub.serviceTier)
+        assertTrue(oldHub.serviceTiers.isEmpty())
+        val wire = JsonCodec.encodeToString(oldHub)
+        assertFalse(wire, wire.contains("service_tier"))
+    }
+
+    @Test fun effectiveLauncherResolvesAgyWithoutExplicitLauncher() {
+        val agyTerminal = Session(machineId = "box", sessionId = "s-agy", agent = "agy", paneId = "herdr:w1:p1")
+        assertEquals("agy", agyTerminal.effectiveLauncher)
+        assertEquals("custom-agy", agyTerminal.copy(launcher = "custom-agy").effectiveLauncher)
+        assertEquals("codex", Session(machineId = "box", sessionId = "s-cx", agent = "codex").effectiveLauncher)
+        assertEquals("codex-app", Session(machineId = "box", sessionId = "s-cx-app", agent = "codex", spaceKind = "codex_app").effectiveLauncher)
+        assertEquals("claude", Session(machineId = "box", sessionId = "s-cl", agent = "claude").effectiveLauncher)
+    }
+
+    @Test fun agentModelDecodesServiceTiersAndDefaultsEmpty() {
+        val model = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>(
+            """{"id":"gpt-5.5","name":"GPT 5.5","service_tiers":[{"id":"default","name":"Standard"},{"id":"priority","name":"Fast"}]}""",
+        )
+        assertEquals(listOf(ServiceTier("default", "Standard"), ServiceTier("priority", "Fast")), model.serviceTiers)
+        val legacy = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>("""{"id":"claude-opus-5-5","name":"Opus 5.5"}""")
+        assertTrue(legacy.serviceTiers.isEmpty())
     }
 }

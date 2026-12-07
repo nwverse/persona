@@ -21,6 +21,7 @@ export interface RunSpec {
   inlinePrompt?: boolean;
   model?: string;
   effort?: string;
+  serviceTier?: string;
   launcherDefaultEffort?: boolean;
   permissionMode?: string;
   host?: string;
@@ -78,7 +79,7 @@ function readSpec(v: unknown): RunSpec | null {
   const s = v as Record<string, unknown>;
   if (typeof s.launcher !== "string") return null;
   const spec: RunSpec = { launcher: s.launcher };
-  for (const k of ["agentType", "model", "effort", "permissionMode", "host"] as const) {
+  for (const k of ["agentType", "model", "effort", "serviceTier", "permissionMode", "host"] as const) {
     const x = str(s[k]);
     if (x) spec[k] = x;
   }
@@ -100,9 +101,11 @@ function readGroup(v: unknown): CompareGroup | null {
   return { id: g.id, at: g.at, mid: g.mid, cwd: g.cwd, spec, attachments: g.attachments === true, runs };
 }
 
-export function loadGroups(store: Storage = localStorage): CompareGroup[] {
+export function loadGroups(store?: Storage): CompareGroup[] {
   try {
-    const raw = store.getItem(compareRunsKey());
+    const s = store ?? (typeof localStorage === "undefined" ? undefined : localStorage);
+    if (!s) return [];
+    const raw = s.getItem(compareRunsKey());
     const list: unknown = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(list)) return [];
     return list.map(readGroup).filter((g): g is CompareGroup => g !== null).slice(0, MAX_GROUPS);
@@ -111,10 +114,12 @@ export function loadGroups(store: Storage = localStorage): CompareGroup[] {
   }
 }
 
-function saveGroups(groups: CompareGroup[], store: Storage) {
+function saveGroups(groups: CompareGroup[], store?: Storage) {
   try {
-    if (groups.length) store.setItem(compareRunsKey(), JSON.stringify(groups.slice(0, MAX_GROUPS)));
-    else store.removeItem(compareRunsKey());
+    const s = store ?? (typeof localStorage === "undefined" ? undefined : localStorage);
+    if (!s) return;
+    if (groups.length) s.setItem(compareRunsKey(), JSON.stringify(groups.slice(0, MAX_GROUPS)));
+    else s.removeItem(compareRunsKey());
   } catch {
     // storage full or blocked: the runs go on, and this tab still shows them
   }
@@ -127,14 +132,13 @@ const listeners = new Set<() => void>();
 
 function groupsNow(): CompareGroup[] {
   // a render with no browser storage (the server's) has none
-  if (typeof localStorage === "undefined") return [];
   if (!cache) cache = loadGroups();
   return cache;
 }
 
 function publish(next: CompareGroup[]) {
   cache = next.slice(0, MAX_GROUPS);
-  saveGroups(cache, localStorage);
+  saveGroups(cache);
   listeners.forEach((l) => l());
 }
 

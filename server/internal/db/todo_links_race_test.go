@@ -44,7 +44,7 @@ func TestTodoLinkRacesAutoLink(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _, autoErr = d.AutoLinkUnlinkedTodoAgent(ctx, "t_auto", "m", session, "", "", "", "", "chat", "oc_x", now)
+			_, _, autoErr = d.AutoLinkUnlinkedTodoAgent(ctx, "t_auto", "m", session, "", "", "", "", "chat", "oc_x", now, nil)
 		}()
 		go func() {
 			defer wg.Done()
@@ -61,7 +61,7 @@ func TestTodoLinkRacesAutoLink(t *testing.T) {
 		}
 	}
 	// A late automatic link of an agent that works for another todo: nothing changes.
-	inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_auto", "m", "s0", "", "", "", "", "chat", "oc_x", now.Add(time.Second))
+	inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_auto", "m", "s0", "", "", "", "", "chat", "oc_x", now.Add(time.Second), nil)
 	if err != nil || inserted || len(released) != 0 {
 		t.Fatalf("late auto-link: %v %v %v", inserted, released, err)
 	}
@@ -130,7 +130,7 @@ func TestTodoLinksOfDifferentAgents(t *testing.T) {
 			if i%2 == 0 {
 				_, errs[i] = d.LinkTodoAgent(ctx, "t_many", "m", fmt.Sprintf("s%d", i), "", "", "", "", now)
 			} else {
-				_, _, errs[i] = d.AutoLinkUnlinkedTodoAgent(ctx, "t_many", "m", fmt.Sprintf("s%d", i), "", "", "", "", "space", "m/w", now)
+				_, _, errs[i] = d.AutoLinkUnlinkedTodoAgent(ctx, "t_many", "m", fmt.Sprintf("s%d", i), "", "", "", "", "space", "m/w", now, nil)
 			}
 		}()
 	}
@@ -142,6 +142,40 @@ func TestTodoLinksOfDifferentAgents(t *testing.T) {
 		if got := activeTodosOf(t, d, "m", fmt.Sprintf("s%d", i)); len(got) != 1 {
 			t.Fatalf("agent %d: active %v", i, got)
 		}
+	}
+}
+
+// A delayed creation-id may link its exact done card, but it remains an automatic link: a manual membership committed
+// after the decision wins, and the done target is inserted without reviving an existing or dismissed row (#5732).
+func TestAutoLinkDoneCreationKeepsLaterManualChoice(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, id := range []string{"t_done", "t_hand"} {
+		if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: id, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := true
+	if _, err := d.UpdateTodo(ctx, "t_done", nil, nil, &done, now); err != nil {
+		t.Fatal(err)
+	}
+	decided := now
+	if _, err := d.LinkTodoAgent(ctx, "t_hand", "m", "s_choice", "", "", "", "", decided.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	inserted, released, err := d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, "t_done", "m", "s_choice", "", "", "", "", "assistant_start", "t_done", decided, nil)
+	if err != nil || inserted || len(released) != 0 {
+		t.Fatalf("late done creation overrode the manual choice: inserted=%v released=%v err=%v", inserted, released, err)
+	}
+	if got := activeTodosOf(t, d, "m", "s_choice"); len(got) != 1 || got[0] != "t_hand" {
+		t.Fatalf("late done creation moved the manual membership: %v", got)
+	}
+	inserted, released, err = d.AutoLinkUnlinkedTodoAgentOfDoneTask(ctx, "t_done", "m", "s_exact", "", "", "", "", "assistant_start", "t_done", decided, nil)
+	if err != nil || !inserted || len(released) != 0 {
+		t.Fatalf("the exact unlinked done creation was not retained: inserted=%v released=%v err=%v", inserted, released, err)
+	}
+	if got := activeTodosOf(t, d, "m", "s_exact"); len(got) != 1 || got[0] != "t_done" {
+		t.Fatalf("exact done creation membership = %v", got)
 	}
 }
 
@@ -165,14 +199,14 @@ func TestAutoLinkReleasesADoneTodo(t *testing.T) {
 		t.Fatal(err)
 	}
 	decided := now.Add(time.Second)
-	if inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_done", "", "", "", "", "space", "m/w", decided); err != nil ||
+	if inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_done", "", "", "", "", "space", "m/w", decided, nil); err != nil ||
 		!inserted || len(released) != 1 || released[0] != "t_done" {
 		t.Fatalf("done todo: %v %v %v", inserted, released, err)
 	}
 	if got := activeTodosOf(t, d, "m", "s_done"); len(got) != 1 || got[0] != "t_new" {
 		t.Fatalf("done todo: active %v", got)
 	}
-	if inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_open", "", "", "", "", "space", "m/w", decided); err != nil ||
+	if inserted, released, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_open", "", "", "", "", "space", "m/w", decided, nil); err != nil ||
 		inserted || len(released) != 0 {
 		t.Fatalf("open todo: %v %v %v", inserted, released, err)
 	}
@@ -180,7 +214,7 @@ func TestAutoLinkReleasesADoneTodo(t *testing.T) {
 	if _, err := d.LinkTodoAgentOfDoneTask(ctx, "t_done", "m", "s_late", "", "", "", "", "manual", "", decided.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if inserted, _, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_late", "", "", "", "", "space", "m/w", decided); err != nil || inserted {
+	if inserted, _, err := d.AutoLinkUnlinkedTodoAgent(ctx, "t_new", "m", "s_late", "", "", "", "", "space", "m/w", decided, nil); err != nil || inserted {
 		t.Fatalf("late link: %v %v", inserted, err)
 	}
 	if got := activeTodosOf(t, d, "m", "s_late"); len(got) != 1 || got[0] != "t_done" {

@@ -1,5 +1,5 @@
-// An agent row behind a prefix keeps room for its title: the prefix gives way first, and a tab with several panes
-// (endRoom) leaves its terminal mark to its pane rows.
+// An agent row with a tab's name or a pane's code keeps room for its title: the code follows the title and gives way
+// first, and a tab with several panes (endRoom) leaves its source mark to its pane rows.
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Session } from "../lib/types";
@@ -19,11 +19,51 @@ const s: Session = { machine_id: "mac", session_id: "s1", title: "整理发布�
 const props = { s, k: "s:mac/s1", reg: () => () => {}, hover: () => {}, active: false, to: { name: "session", mid: "mac", sid: "s1" } as const, go: () => () => {} };
 const titleOf = (html: string) => html.match(/<span class="([^"]*)">整理发布说明<\/span>/)?.[1] ?? "";
 
-describe("an agent row's title behind a prefix", () => {
-  it("keeps its named minimum width, and the prefix may shrink", () => {
-    const html = renderToStaticMarkup(<SessionRow {...props} prefix="release" prefixClass="min-w-0 shrink truncate" />);
+describe("a pinned direction row's title beside long metadata", () => {
+  it("keeps a nonzero minimum while launcher, counts, and time metadata truncate first", () => {
+    const html = renderToStaticMarkup(<SessionRow {...props} hint="Antigravity · Needs you 12 · 123 minutes ago" hintFull showState={false} keepTrailing onMenu={() => {}} />);
     expect(titleOf(html)).toContain("min-w-(--row-title-min)");
-    expect(titleOf(html)).not.toContain("min-w-0");
+    const metadata = html.match(/<span class="([^"]*)">Antigravity · Needs you 12 · 123 minutes ago<\/span>/)?.[1] ?? "";
+    expect(metadata).toContain("min-w-0");
+    expect(metadata).toContain("shrink-[20]");
+    expect(metadata).toContain("truncate");
+    expect(metadata).not.toContain("shrink-0");
+  });
+  it("keeps the ordinary title basis when there is no trailing metadata", () => {
+    const html = renderToStaticMarkup(<SessionRow {...props} hintFull showState={false} keepTrailing onMenu={() => {}} />);
+    expect(titleOf(html)).toContain("min-w-0");
+    expect(titleOf(html)).not.toContain("--row-title-min");
+  });
+  it("keeps the same minimum on the title column when a draft adds a second line", () => {
+    localStorage.setItem("draft:mac/s1", "unfinished");
+    try {
+      const html = renderToStaticMarkup(<SessionRow {...props} hint="Antigravity · Needs you 12 · 123 minutes ago" hintFull showState={false} keepTrailing onMenu={() => {}} />);
+      expect(html).toContain('data-draft=""');
+      // the column holds the title's line (the title, then any code after it) and the draft's line under it
+      const column = html.match(/<span class="([^"]*)"><span class="flex min-w-0 items-baseline[^"]*"><span class="[^"]*truncate text-\[13px\][^"]*">整理发布说明<\/span><\/span><span data-row-line="true" data-draft=""/)?.[1] ?? "";
+      expect(column).toContain("min-w-(--row-title-min)");
+      expect(column).not.toContain("min-w-0");
+    } finally {
+      localStorage.removeItem("draft:mac/s1");
+    }
+  });
+});
+
+describe("an agent row's title with a prefix after it", () => {
+  it("keeps its named minimum width on the title, and the code after it keeps up to 40% of the line", () => {
+    const html = renderToStaticMarkup(<SessionRow {...props} prefix="release" prefixClass="min-w-0 truncate" />);
+    // the title and the code after it share one line whose minimum is the title's room
+    const line = html.match(/<span class="([^"]*)"><span class="[^"]*">整理发布说明<\/span><span class="[^"]*" style="[^"]*">release<\/span><\/span>/)?.[1] ?? "";
+    expect(line).toContain("min-w-(--row-title-min)");
+    expect(line).not.toContain("min-w-0");
+    // the code comes after the title (the title is what a row is read by); a long title no longer squeezes it to
+    // nothing: it does not shrink, and past 40% of the line it truncates (2026-12-02)
+    expect(html.indexOf("整理发布说明")).toBeLessThan(html.indexOf(">release<"));
+    const code = html.match(/<span class="([^"]*)" style="max-width:40%">release<\/span>/)?.[1] ?? "";
+    expect(code).toContain("shrink-0");
+    expect(code).not.toContain("shrink-[20]");
+    expect(code).toContain("truncate");
+    expect(titleOf(html)).toContain("truncate");
   });
 
   it("without a prefix it is what it was", () => {
@@ -32,8 +72,11 @@ describe("an agent row's title behind a prefix", () => {
     expect(html).not.toContain("--row-title-min");
   });
 
-  it("a tab with several panes leaves its 终端 mark to the rows of its panes", () => {
-    expect(renderToStaticMarkup(<SessionRow {...props} prefix="release" />)).toContain('data-source="terminal"');
-    expect(renderToStaticMarkup(<SessionRow {...props} prefix="release" endRoom />)).not.toContain("data-source=");
+  it("draws no 终端 mark for a terminal pane, and a tab with several panes leaves a desktop mark to its pane rows", () => {
+    // most rows are terminals: the row's end says when it last moved instead of a terminal mark on every row
+    expect(renderToStaticMarkup(<SessionRow {...props} prefix="release" />)).not.toContain("data-source=");
+    const desktop = { ...s, pane_id: undefined, space_kind: "codex_app", source_kind: "codex_history" };
+    expect(renderToStaticMarkup(<SessionRow {...props} s={desktop} prefix="release" />)).toContain('data-source="desktop"');
+    expect(renderToStaticMarkup(<SessionRow {...props} s={desktop} prefix="release" endRoom />)).not.toContain("data-source=");
   });
 });

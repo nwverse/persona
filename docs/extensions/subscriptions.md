@@ -40,7 +40,7 @@ A built-in connector of this kind can also implement `connector.ReadJSON` (found
 | `mail` | `accounts` | `accounts` | the account's id |
 | `mail` | `search` | `messages` | the Message-ID, else `account:mailbox:uid` |
 
-iMessage declares a catalog of its own (`connector.Catalog`, #6317): the three tools above as the derived catalog had them (same names, descriptions and schemas, so existing subscriptions keep theirs), and `inbox_things`, which answers the rows its `Collect` has, computed by the same function (`rows` in `connector/imessage/persona.go`). `inbox_things` is a catalog tool only, not one of the assistant's. `connector/imessage/inbox_things_test.go` compares the rows field by field: `Collect`'s with the tool's, and with what iMessage's default things subscription hands the Inbox once its feed is switched (P5a).
+iMessage declares a catalog of its own (`connector.Catalog`, #6317): the three tools above as the derived catalog had them (same names, descriptions and schemas, so existing subscriptions keep theirs), and `inbox_things`, which answers the rows its `Collect` has, computed by the same function (`rows` in `modules/imessage/persona.go`). `inbox_things` is a catalog tool only, not one of the assistant's. `modules/imessage/inbox_things_test.go` compares the rows field by field: `Collect`'s with the tool's, and with what iMessage's default things subscription hands the Inbox once its feed is switched (P5a).
 
 `mail` `read` stays text: one message has no list to follow. The answers are pinned in each connector's `testdata/readjson`, and `server/internal/subscriptions/builtin_test.go` dry-runs them item by item. A snapshot subscription already made on one of these tools keeps working; its state is now the JSON.
 
@@ -86,10 +86,11 @@ Required fields are `mode`, `tool`, `kind`, and `group_by`. The tool must be a s
 
 The setup form has no pickers for these five: saving it keeps the recipe's own while the subscription reads the same tool.
 
-**Things** (#6296). In `mode: "things"` the tool's answer lists Inbox rows already made, in the connectors' own shape (`ConnectorInboxThing`: thread, kind, title, sender, preview, context, at, last, url, open_url, reply_to, can_reply, tier, done, read, tags…), at `items_path` (found as for items when empty). Each row needs a `thread` and a `last`; a row without a `kind` takes the recipe's. `group_by` must be `thread` (one Inbox row per the connector's thread), and the recipe maps no `fields` and has no pagination: an answer is the connector's current rows.
+**Things** (#6296). In `mode: "things"` the tool's answer lists Inbox rows already made, in the connectors' own shape (`ConnectorInboxThing`: thread, kind, title, sender, preview, context, at, last, url, open_url, reply_to, can_reply, tier, done, read, tags…), at `items_path` (found as for items when empty). Each row needs a `thread` and a `last`; a row without a `kind` takes the recipe's. `group_by` must be `thread` (the rows bring their own threads), and the recipe maps no `fields` and has no pagination: an answer is the connector's current rows.
 
-- **Kept** as the connector made it, as this build reads the connectors' rows, keyed by a hash of all of it. A row whose state changes (read on the phone, replied, a new move) is kept again; an unchanged one isn't.
-- **Delivered** as each thread's newest kept row, exactly as it came: no `sub:` prefix, tag, tier or count is added, and there is no digest. The rows a built-in's `Collect` makes and the ones its `inbox_things` tool answers then reach the Inbox the same way, which is what lets a built-in's default subscription (below) keep every row as it was.
+- **Kept** as the connector made it, as this build reads the connectors' rows, keyed by a hash of all of it. A row whose state changes (read on the phone, replied, a new move) is kept again; an unchanged one isn't. Each run also keeps its answer, the ids of its rows in its order, with its run state (`keep.answer`, `keep.answer_at`), and the answer's rows are not pruned while they are in it, however old.
+- **Delivered** as the latest answer (#13637): every row of the connector's last answer, exactly as it came and in its order. No `sub:` prefix, tag, tier or count is added, and there is no digest. A connector's several rows of one thread stay apart (a conversation's batch of new messages and its events' read and replied state, from a connector that relates messages to events), and a row the connector no longer hands is not handed again (a batch already related). The Inbox only acts on the rows it is handed: a thread an answer leaves out keeps its item as it was, and only a row that says it is done closes one. The rows a built-in's `Collect` makes and the ones its `inbox_things` tool answers then reach the Inbox the same way, which is what lets a built-in's default subscription (below) keep every row as it was.
+  - **Before an answer is kept** (a subscription's first run after an upgrade to a build that keeps one, an answer an older manager dropped, a switch turned on again, a recipe changed), the Inbox gets each thread's newest kept row, as builds before did, until the next run; a restart keeps the answer.
 - **Read-only.** The tool is held to the same read-only rules as any recipe's.
 - **The generic `inbox_things`** (#6381). The subscriptions add an `inbox_things` tool to the catalog they read of every connector with an Inbox that doesn't declare its own, in the connector's own source. It answers the connector's `Collect`, the very rows the Inbox's own round gets. It is the Inbox's own rows, so it is left out of the catalogs the pages and the assistant list, no subscription is made with it, and a default subscription's recipe can't be changed. Only a built-in's default subscription reads it; each source's M step confirms with a comparison test that its `Collect` has no side effects.
 - **Inbox only.** The knowledge base takes none of a things subscription's rows (it reads the source itself); turning it on is refused, and the pages leave its switch out.
@@ -243,6 +244,32 @@ with a **Source Relationships** row whose press answers `open_url` `persona://so
 extension with filters, a sheet for the picked source). Only these pages may answer it, and a device that may only look may
 press it too, as it changes nothing. The frozen Mac app sends no `context.graph`.
 
+Connector and relationship responses can include `sync_health`. Each record describes one synchronization stage for
+an entire source or one opaque account or binding. It includes the outcome, redacted reason, and latest attempt and
+success times when known. An Inbox enumeration failure has its own record, so a failed inventory cannot be mistaken
+for a successful empty inventory. Inbox triage continues to use its existing backlog state and read-error notices.
+
+Mail stores its observations in Manager Postgres settings under `source_sync_health.v1.mail`. Subscriptions and Lark user
+sync use their own persisted run and binding state. For frequent sources, a blocking failure is sustained after
+three consecutive failures and at least the longer of ten minutes or two poll intervals. A daily source can record
+an outage from its first failed scheduled run. Confirmed credential rejection requires reconnection immediately.
+A complete read clears the active failure and leaves notification cooldown timestamps available for future incidents.
+A disabled feed is excluded from active outages and a failed body read is an informational degradation.
+
+The main Assistant conversation reads active sustained outages on each turn. Daily briefings include outages that have
+lasted an hour and sources that need reconnection. The fixed facts appear beside the brief in the existing chat notice
+format, and the model-failure fallback uses the same section. The copy contains only a localized source category and
+the repair entry in Settings.
+
+An outage can issue one P1 after an hour. An enabled Inbox entry that is blocked can issue one P0 after 24 hours of
+blockage or immediately on confirmed credential rejection. A daily source's outage starts at the first failed scheduled
+read, with a failed early manual read counting from its next slot. The notification policy is independent of the briefing
+schedule. Each effective level has a 12-hour cooldown across incidents. The manager commits each receipt with its outbox
+item and checks the live outage again before handing the push to the hub.
+
+When a mail archive page fails, the archive commits any healthy batches and their safe cursor before returning the
+failure. The unread folder or gap remains eligible on the next scheduled read.
+
 | Page (`state.p`) | What it shows |
 | --- | --- |
 | list (none) | Needs attention (built-in sources that can't read: signed out, a failed read, an account that failed; `failing` and `needs_recipe` subscriptions), Read by Persona (the built-in sources: where their things go, how often, when they were read), Subscriptions, Turned off, Recommended, This device's Shortcuts source, and a row to More to Subscribe. `{"ext": id}` or `{"c": id}` narrows it to one extension or connector, with its sources to subscribe to listed on it (an extension's or connector's Subscriptions row) |
@@ -331,17 +358,18 @@ A built-in source's Inbox feed can be switched to its default subscription and b
   - **On** makes the subscription when there is none, both destinations off, and sets `migrated`; it is pulled at once. Its catch-up reaches a day back and comes as rows, never a digest. The rows the built-in already brought are known by their ids, so nothing between the built-in's last round and the subscription's first is missed, and nothing comes twice.
   - **Off** clears `migrated`. The subscription stays, not pulled, with its seen keys and items; the built-in is read again from the next round.
   - Deleting the subscription switches it back first.
-- **Mixed versions and rollback.** `migrated` is kept with the subscription's run data; its own `to_inbox` and `to_kb` stay false. A manager from before this knows neither the field nor the id, sees an off subscription, and never pulls it. The built-in's own feed is never switched off, so rolling the hub back restores the built-in on its next round, with no duplicates. Its pages are drawn by the manager, so no client needs a feature flag.
+- **Mixed versions and rollback.** `migrated` is kept with the subscription's run data; its own `to_inbox` and `to_kb` stay false. A manager from before this knows neither the field nor the id, sees an off subscription, and never pulls it. The built-in's own feed is never switched off, so rolling the hub back restores the built-in on its next round, with no duplicates. Its pages are drawn by the manager, so no client needs a feature flag. The latest answer of its things recipe (#13637) is kept in the same run data: a manager from before it reads past it and drops it when it writes the subscription back, and this one then hands each thread's newest kept row until the subscription's next run.
 - **The knowledge base** stays on the built-in's path (decision 3): `migrated` moves only the Inbox feed.
 - **For the AI twin** a switched source's rows read as the built-in's: the round names no subscription (`via`) for them.
+- **Known differences** from the built-in's round. A switched source is read on its connector's `changed` events (3 seconds after) and every 15 minutes, where the built-in's round also reads every 2 minutes. So a row the connector stops handing on time alone, with no `changed` event (an event's state that expired), stops coming up to 15 minutes later rather than 2. The Inbox only acts on the rows it is handed, so this changes how long an unchanged row is handed again, not what the Inbox shows.
 - **In the round** (#6381) a switched source's entry is its built-in's, as `readConnectors` makes it: whether it is a plugin's, `migrated`, grouping (`group`, `meta`), settling and its kinds. It has the subscription's rows and read error. Its `counts` are the subscription's only when a recipe makes its rows; a things recipe's are the connector's.
 - **On the pages** (#6345). A built-in source with a default subscription has a How it's read section on its page, with a Read through its subscription switch ("通过订阅读取").
   - Turning it on asks once (decision 2): the Inbox gets the same rows, so nothing there changes, and it can be switched back. Turning it off switches back at once.
   - While it is on, the page's Inbox destination says "Through its subscription" instead of offering the connector's own switch, and a row opens the subscription's page (runs, schedule, a recipe "provided by the connector").
   - The default subscriptions are left out of the list and the relationship view, which reads the built-in as through its subscription, so a source shows once. A default subscription's own page has no Inbox switch, only a line saying it is switched on its built-in's page; its stored switches stay off.
   - A default subscription's recipe is the manager's (origin `persona`, "Comes with Persona"): its page offers a try, not the assistant, another tool or the raw recipe, so its rows stay the built-in's. A things recipe's row reads "Provided by the connector", never its tool's name.
-  - The manager keeps each source's default (`migrations` in `server/internal/extmgr/inbox_sources.go`). iMessage's is a `things` recipe over its `inbox_things` tool (#6317), so its rows stay the ones its `Collect` makes. GitHub's (#6404) is a `things` recipe over the generic `inbox_things` (#6381), which answers its `Collect`; a test reads the same notifications both ways and compares the rows field by field.
-  - A default can be held back until the source before it has had its week on the owner's hub (decision 6; `withheld`, now GitHub). Its source then has no How it's read section, and the manager refuses to switch it on; one already switched on keeps the section, so it can be switched back.
+  - The manager keeps each source's default (`migrations` in `server/internal/extmgr/inbox_sources.go`). iMessage's is a `things` recipe over its `inbox_things` tool (#6317), so its rows stay the ones its `Collect` makes. GitHub's (#6404) is a `things` recipe over the generic `inbox_things` (#6381), which answers its `Collect`; a test reads the same notifications both ways and compares the rows field by field. Lark's (#13672) is a `things` recipe over the generic `inbox_things` too, answering the Lark extension's `Collect`: chats, documents and moments of several accounts, with a conversation's batch of new messages beside its events' state under one thread; a test reads made-up rows of that shape both ways, through the extension protocol.
+  - A default can be held back until the source before it has had its week on the owner's hub (decision 6; `withheld`: GitHub's is offered since iMessage's week, #13599, and Lark's waits for GitHub's, #13672). Its source then has no How it's read section, and the manager refuses to switch it on; one already switched on keeps the section, so it can be switched back.
 
 ### Push sources
 

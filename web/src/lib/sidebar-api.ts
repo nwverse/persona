@@ -1,12 +1,13 @@
-import { storedValue, storeValue } from "./compatibility";
+import { browserStorage, storedValue, storeValue } from "./compatibility";
 // What the sidebar offers the keyboard shortcuts (docs/web/web.md "Keyboard shortcuts"): fold or open every group, switch how Agents are
 // grouped, walk the rows. The sidebar's groups subscribe through useFolded (`onFoldAll`), Sidebar.tsx subscribes to
 // `onGrouping` and marks its list `data-sidebar-rows`, and the shortcuts call the rest. Kept out of the sidebar's views
 // so they only gain the few lines that listen.
-import { AGENT_GROUPINGS, agentGrouping, type AgentGrouping } from "./agent-groups";
+import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping } from "./agent-groups";
 import { noteFoldAll } from "./fold-all";
 
 export const GROUPING_KEY = "persona.agentGrouping";
+export const PREVIOUS_GROUPING_KEY = "persona.agentPreviousGrouping";
 
 /** Whether the Agents block draws the hub's paged list (`BoundedAgentsBlock`) rather than the complete one (#6662): every
  *  grouping but By repository, whose worktree level needs every session, and By to-do only on a hub that lists sessions by
@@ -41,14 +42,21 @@ export function setAllFolded(folded: boolean, scope?: string) {
 /** The Agents list menu's "Collapse all" / "Expand all" (#3027, the app's foldAll): every group of the Agents block. Opening also
  *  opens the spaces and tab groups folded by hand that are not drawn now (another grouping, inside a folded group), so
  *  switching to them later finds them open too (Android #2792). */
-export function setAgentsFolded(folded: boolean, store: Pick<Storage, "length" | "key" | "getItem" | "setItem"> = localStorage) {
+export function setAgentsFolded(folded: boolean, store?: Pick<Storage, "length" | "key" | "getItem" | "setItem">) {
   if (!folded) {
-    const keys: string[] = [];
-    for (let i = 0; i < store.length; i++) {
-      const k = store.key(i);
-      if (k && /^fold:(space|tree):/.test(k) && store.getItem(k) === "1") keys.push(k);
+    const s = store ?? browserStorage();
+    if (s) {
+      try {
+        const keys: string[] = [];
+        for (let i = 0; i < s.length; i++) {
+          const k = s.key(i);
+          if (k && /^fold:(space|tree):/.test(k) && s.getItem(k) === "1") keys.push(k);
+        }
+        keys.forEach((k) => s.setItem(k, "0"));
+      } catch {
+        // storage blocked or full
+      }
     }
-    keys.forEach((k) => store.setItem(k, "0"));
   }
   setAllFolded(folded, AGENTS_FOLD);
 }
@@ -89,18 +97,21 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
 
 /** Choose a grouping from another navigation surface, keeping mounted sidebar and phone views in sync. */
 export function setAgentGrouping(grouping: AgentGrouping): void {
+  if (grouping !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, grouping);
   storeValue(GROUPING_KEY, grouping);
   groupingListeners.forEach((listener) => listener(grouping));
 }
 
 /** Switches the sidebar to its next grouping (kept in this browser, as the menu's choice is); returns it. */
 export function cycleGrouping(offered?: readonly AgentGrouping[]): AgentGrouping {
-  const next = nextGrouping(agentGrouping(storedValue(GROUPING_KEY)), offered);
+  const stored = storedValue(GROUPING_KEY);
+  const current: AgentGrouping = stored === "highlights" && offered?.includes("highlights") ? "highlights" : agentGrouping(stored);
+  const next = nextGrouping(current, offered);
   setAgentGrouping(next);
   return next;
 }
 
-export const groupingLabel = (g: AgentGrouping) => AGENT_GROUPINGS.find((x) => x.key === g)?.label ?? "";
+export const groupingLabel = (g: AgentGrouping) => (g === "highlights" ? HIGHLIGHTS_GROUPING.label : AGENT_GROUPINGS.find((x) => x.key === g)?.label ?? "");
 
 // ── walking the rows ─────────────────────────────────────
 
@@ -121,4 +132,15 @@ export function stepSidebarRow(dir: 1 | -1, root: ParentNode = document): boolea
   to.click();
   to.scrollIntoView({ block: "nearest" });
   return true;
+}
+
+// A move that leaves the sidebar's scroll where it is (the pinned Agents' chip, the owner 2026-12-02: the reader may not
+// want the list to jump to its Pinned group at the top): for a moment the newly open row of this key is not brought
+// into view. Keyed and timed rather than taken once, as more than one list follows the open row.
+let held: { key: string; until: number } | null = null;
+export function holdSidebarScroll(key: string, now = Date.now()) {
+  held = { key, until: now + 2000 };
+}
+export function sidebarScrollHeld(key: string, now = Date.now()): boolean {
+  return held !== null && held.key === key && now < held.until;
 }

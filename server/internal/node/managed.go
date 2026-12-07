@@ -60,6 +60,7 @@ func (n *Node) setManaged(list []proto.ManagedLauncher) {
 	n.managed.mu.Lock()
 	n.managed.byID, n.managed.full, n.managed.infer = m, nil, infer
 	n.managed.mu.Unlock()
+	forgetOfflineScan() // cached transcript rows include the launcher's context window
 }
 
 // setCatalog is launchers.catalog: the providers in this computer's scope. What was pulled stays while the provider is
@@ -72,6 +73,9 @@ func (n *Node) setCatalog(list []proto.ManagedLauncher) {
 			continue
 		}
 		m[l.Name] = l
+		// A pushed provider is kept ahead of a start. Managed agy providers follow the same on-demand policy as other
+		// runtimes: catalog updates only refresh the in-memory index and rev, and credentials are pulled when a session
+		// or probe uses that channel.
 		if l.Withheld && l.Pushed() {
 			prefetch = append(prefetch, l.Name)
 		}
@@ -86,6 +90,7 @@ func (n *Node) setCatalog(list []proto.ManagedLauncher) {
 	infer := buildManagedInferLaunchers(m)
 	n.managed.byID, n.managed.full, n.managed.infer = m, full, infer
 	n.managed.mu.Unlock()
+	forgetOfflineScan()
 	if len(prefetch) > 0 {
 		go func() {
 			for _, name := range prefetch {
@@ -193,6 +198,11 @@ func (n *Node) launcherCommandQ(name string, q func(string) string) string {
 	if _, ok := n.managedLauncher(name); ok {
 		return q(n.bin) + " launch " + name
 	}
+	if n.isAgyRemoteCLI(name, false) {
+		// The program itself: model lists and sign-in checks ask the same agy; only a pane's start and resume line
+		// add --remote-agent (agyPaneLauncherQ).
+		return agyAgent
+	}
 	if name == "claude" {
 		if d := n.claudeStartDir.Load(); d != nil && *d != "" {
 			return "CLAUDE_CONFIG_DIR=" + shellDirQ(*d, q) + " " + name
@@ -275,7 +285,7 @@ func managedEnv(l proto.ManagedLauncher) []string {
 		if l.APIKey != "" {
 			env = append(env, "OPENAI_API_KEY="+l.APIKey)
 		}
-		env = withLauncherEnv(env, l.Env)
+		env = withLauncherEnv(env, l)
 		env = withCodexHeaders(env, l.Headers)
 		if effectiveBase := envValue(env, "OPENAI_BASE_URL"); modelhttp.OpenCodeGo(effectiveBase) && envValue(env, openCodeSessionEnv) == "" {
 			session := cmp.Or(modelhttp.OpenCodeSessionHeaderValue(l.Headers), modelhttp.OpenCodeSessionID("launcher:"+cmp.Or(l.Name, effectiveBase)))
@@ -290,15 +300,17 @@ func managedEnv(l proto.ManagedLauncher) []string {
 		if l.APIKey != "" {
 			env = append(env, "GEMINI_API_KEY="+l.APIKey)
 		}
-		return withLauncherEnv(env, l.Env)
+		return withLauncherEnv(env, l)
 	}
 	return envList(providerEnv(l, "", "", false))
 }
 
-// withLauncherEnv is env (KEY=value entries) with a launcher's own environment over it (#5953), for an agent that is no
-// Claude Code (providerEnv does that for one).
-func withLauncherEnv(env []string, raw string) []string {
-	for _, kv := range launcherEnvVars(raw) {
+// withLauncherEnv adds the proxy fields and then the launcher's explicit environment (#5953).
+func withLauncherEnv(env []string, l proto.ManagedLauncher) []string {
+	for _, kv := range launcherProxyVars(l) {
+		env = append(env, kv[0]+"="+kv[1])
+	}
+	for _, kv := range launcherEnvOverrides(l.Env) {
 		env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, kv[0]+"=") })
 		env = append(env, kv[0]+"="+kv[1])
 	}
@@ -345,11 +357,10 @@ var agentSystemDirs = []string{"/opt/homebrew/bin", "/usr/local/bin"}
 // node puts claude. commonNodePaths looks there after agentSystemDirs; a test points it elsewhere with them (#6257).
 var distroNodeDir = "/usr/bin"
 
-// claudeExecutable finds claude: PATH first, then the usual install spots. A node started by launchd (macOS) has a
-// minimal PATH that misses /opt/homebrew/bin, and nothing in `personad launch`'s own path adds it.
-func agentExecutable(bin string) (string, error) {
+// agentExecutableOnDisk finds a CLI on PATH or in the usual install locations without running shell startup files.
+func agentExecutableOnDisk(bin string) string {
 	if p, err := exec.LookPath(bin); err == nil {
-		return p, nil
+		return p
 	}
 	home := userHome()
 	var candidates []string
@@ -364,9 +375,11 @@ func agentExecutable(bin string) (string, error) {
 		filepath.Join(home, ".claude", "local", bin),
 		filepath.Join(home, ".volta", "bin", bin),
 	)
-	nvmDirs, _ := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin", bin))
-	sort.Sort(sort.Reverse(sort.StringSlice(nvmDirs)))
-	candidates = append(candidates, nvmDirs...)
+	for _, dir := range nvmVersionsDirs(home) {
+		paths, _ := filepath.Glob(filepath.Join(dir, "*", "bin", bin))
+		slices.Reverse(paths)
+		candidates = append(candidates, paths...)
+	}
 	for _, np := range commonNodePaths() {
 		candidates = append(candidates, filepath.Join(filepath.Dir(np), bin))
 	}
@@ -377,10 +390,16 @@ func agentExecutable(bin string) (string, error) {
 		}
 		seen[p] = true
 		if st, err := os.Stat(p); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-			return p, nil
+			return p
 		}
 	}
+	return ""
+}
 
+func agentExecutable(bin string) (string, error) {
+	if p := agentExecutableOnDisk(bin); p != "" {
+		return p, nil
+	}
 	agentExecutableMu.Lock()
 	cached := agentExecutableCache[bin]
 	agentExecutableMu.Unlock()
@@ -395,19 +414,12 @@ func agentExecutable(bin string) (string, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := loginShell(ctx, "command -v "+shellQuote(bin))
-	if out, err := cmd.Output(); err == nil {
-		lines := strings.Split(strings.TrimSpace(terminalEscapes.ReplaceAllString(string(out), "")), "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			line := strings.TrimSpace(lines[i])
-			if filepath.IsAbs(line) {
-				if st, err := os.Stat(line); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-					agentExecutableMu.Lock()
-					agentExecutableCache[bin] = line
-					agentExecutableMu.Unlock()
-					return line, nil
-				}
-			}
+	if path := shellAgentPath(ctx, bin); path != "" {
+		if st, err := os.Stat(path); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
+			agentExecutableMu.Lock()
+			agentExecutableCache[bin] = path
+			agentExecutableMu.Unlock()
+			return path, nil
 		}
 	}
 
@@ -420,7 +432,103 @@ func agentExecutable(bin string) (string, error) {
 	return "", fmt.Errorf("%s not found in PATH or the usual install locations (node service environment; add its bin directory to PATH and restart the node, or symlink into ~/.local/bin)", bin)
 }
 
+func shellAgentPath(ctx context.Context, bin string) string {
+	const begin, end = "\x01persona-agent-path-begin\x01", "\x01persona-agent-path-end\x01"
+	script := `if __persona_agent_path=$(builtin command -v ` + shellQuote(bin) + `); then
+  builtin printf '\001persona-agent-path-begin\001%s\001persona-agent-path-end\001' "$__persona_agent_path"
+fi`
+	out, err := launcherShellOutput(ctx, script)
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		return ""
+	}
+	// An rc child can hold stdout open even when the lookup never ran. Require its completed result.
+	_, body, began := strings.Cut(string(out), begin)
+	path, _, ended := strings.Cut(body, end)
+	if !began || !ended || strings.ContainsAny(path, "\r\n") || !filepath.IsAbs(path) {
+		return ""
+	}
+	return path
+}
+
 func claudeExecutable() (string, error) { return agentExecutable("claude") }
+
+func canProbeManagedClaudeDirectly() bool { return canProbeManagedDirectly("claude") }
+
+func canProbeManagedCodexDirectly() bool { return canProbeManagedDirectly("codex") }
+
+func managedProbeExecutable(agent string) string {
+	path := agentExecutableOnDisk(agent)
+	if path == "" && agent == "codex" {
+		return bundledCodexCLI()
+	}
+	return path
+}
+
+// A managed model probe can skip the user's rc file when its CLI and interpreter are already available.
+func canProbeManagedDirectly(agent string) bool {
+	if runtime.GOOS == "windows" {
+		return true // keep the Windows executable and wrapper handling in Launch
+	}
+	exe := managedProbeExecutable(agent)
+	if exe == "" {
+		return false
+	}
+	dir, needsNode := launcherNodeDir(exe)
+	if dir != "" {
+		return true
+	}
+	if !needsNode {
+		// An arbitrary wrapper may depend on tools added by the user's shell.
+		return nativeExecutable(exe)
+	}
+	_, err := exec.LookPath("node")
+	return err == nil
+}
+
+type launcherEnvResponse struct {
+	Agent         string            `json:"agent"`
+	Model         string            `json:"model"`
+	Effort        string            `json:"effort"`
+	Env           []string          `json:"env"`
+	Clear         []string          `json:"clear"` // what to drop from the shell's env first (envClearFor)
+	Args          []string          `json:"args"`
+	Error         string            `json:"error"`
+	Config        string            `json:"config_fingerprint"`
+	ModelDefaults map[string]string `json:"model_defaults"`
+	// the provider's models that take no thinking level: Effort is not passed when the session runs one
+	// (launchEffort); and its models' reported reply limits, for the limit of the model the session runs
+	// (sessionOutput). An older node sends neither: Effort and Env as before.
+	NoEffort  []string       `json:"no_effort"`
+	MaxOutput map[string]int `json:"max_output_tokens"`
+	// for a provider whose bypass list joins the inherited ones (mergesNoProxy): the user's settings env's lists, which
+	// come before the shell's. An older node does not send it: the provider's list alone.
+	NoProxyMerge map[string]string `json:"no_proxy_merge"`
+	// for a Codex provider whose gateway serves Codex's model catalog (codex_catalog.go): its URL, and the codex
+	// whose version the node checked. An older node sends neither: no catalog, as before.
+	CodexCatalogURL   string `json:"codex_catalog_url"`
+	CodexCatalogCodex string `json:"codex_catalog_codex"`
+	// the node's PERSONA_MODEL_SOURCE_HOSTS, which a pane's shell need not carry (adoptSourceHosts). An older node
+	// does not send it: the process's own, as before.
+	ModelSourceHosts string `json:"model_source_hosts"`
+	// DisableOneMillionSuffix keeps bare gateway model IDs unmarked when resolving [1m] tier aliases at launch.
+	DisableOneMillionSuffix bool `json:"disable_one_million_suffix"`
+}
+
+func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
+	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
+	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
+	launcherArgs := gatewayModelArgsFor(resp.Args, resp.Env, resp.DisableOneMillionSuffix, warn)
+	argv := launchArgv("claude", args, launcherArgs, "", "", nil, "")
+	argv, env, err := managedClaudeLaunchOverrideFor(argv, resp.Env, resp.Model, resp.ModelDefaults, resp.DisableOneMillionSuffix, nodeDir)
+	if err != nil {
+		return nil, err
+	}
+	model := sessionModelFor(argv[1:], nil, env, resp.DisableOneMillionSuffix)
+	resp.Clear = withProviderToolSearch(resp.Clear, env)
+	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
+	effort := launchEffort(resp.Effort, resp.NoEffort, model)
+	return claudeEffortArgs(argv, len(argv)-len(args), effort), nil
+}
 
 // Launch is `personad launch [--ticket <ticket>] <name> [claude args…]`: the managed launcher's settings from the
 // local node, a hand-off's values with a ticket (secretenv.go), then claude.
@@ -429,27 +537,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if err != nil {
 		return fmt.Errorf("personad launch %s: %w", name, err)
 	}
-	var resp struct {
-		Agent  string   `json:"agent"`
-		Model  string   `json:"model"`
-		Effort string   `json:"effort"`
-		Env    []string `json:"env"`
-		Clear  []string `json:"clear"` // what to drop from the shell's env first (envClearFor)
-		Args   []string `json:"args"`
-		Error  string   `json:"error"`
-		// the provider's models that take no thinking level: Effort is not passed when the session runs one
-		// (launchEffort); and its models' reported reply limits, for the limit of the model the session runs
-		// (sessionOutput). An older node sends neither: Effort and Env as before.
-		NoEffort  []string       `json:"no_effort"`
-		MaxOutput map[string]int `json:"max_output_tokens"`
-		// for a provider whose bypass list joins the inherited ones (mergesNoProxy): the user's settings env's lists, which
-		// come before the shell's. An older node does not send it: the provider's list alone.
-		NoProxyMerge map[string]string `json:"no_proxy_merge"`
-		// for a Codex provider whose gateway serves Codex's model catalog (codex_catalog.go): its URL, and the codex
-		// whose version the node checked. An older node sends neither: no catalog, as before.
-		CodexCatalogURL   string `json:"codex_catalog_url"`
-		CodexCatalogCodex string `json:"codex_catalog_codex"`
-	}
+	var resp launcherEnvResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
 		return err
 	}
@@ -460,21 +548,34 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "" {
 		agent = "claude"
 	}
-	exe, err := agentExecutable(agent)
-	if err != nil {
-		return fmt.Errorf("personad launch: %w", err)
+	var exe string
+	if os.Getenv(managedModelProbeEnv) == "1" {
+		// Prefer the probe's on-disk CLI before agentExecutable would look in the user's shell.
+		exe = managedProbeExecutable(agent)
 	}
-	var env []string
+	if exe == "" && os.Getenv("PERSONA_HERDR_NATIVE") == "1" {
+		exe = herdrCoreNativeExecutable(agent)
+		if exe == "" {
+			return fmt.Errorf("personad launch: %s native executable not found", agent)
+		}
+	}
+	if exe == "" {
+		exe, err = agentExecutable(agent)
+		if err != nil {
+			return fmt.Errorf("personad launch: %w", err)
+		}
+	}
+	var argv, env []string
+	nodeDir := nodeclient.DataDir()
 	if agent == "claude" {
 		if len(resp.Clear) == 0 {
 			resp.Clear = legacyEnvClear
 		}
-		// The last guard for a tier alias behind a gateway (#10365), wherever the --model came from (a terminal, an
-		// older node's start, the assistant's own Bash).
 		warn := func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) }
-		args, resp.Args = gatewayModelArgs(args, resp.Env, warn), gatewayModelArgs(resp.Args, resp.Env, warn)
-		resp.Clear = withProviderToolSearch(resp.Clear, resp.Env)
-		resp.Env, resp.Clear = sessionOutput(resp.Env, resp.Clear, resp.MaxOutput, sessionModel(args, resp.Args, resp.Env))
+		argv, err = resp.claudeArgs(args, nodeDir, warn)
+		if err != nil {
+			return fmt.Errorf("personad launch %s: %w", name, err)
+		}
 		resp.Clear = inheritedOutputClear(resp.Clear, resp.Env, os.Getenv) // a session Persona launched runs this one
 		resp.Clear, resp.Env = launchEnvFor(resp.Clear, resp.Env, os.Getenv("PERSONA_ASSISTANT") == "1")
 		if resp.NoProxyMerge != nil { // the inherited bypasses still hold for what claude runs
@@ -484,8 +585,16 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		// A proxy the shell still names that no longer answers would hold every request (deadproxy.go, #5953).
 		env = withoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
 			func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) })
-		if err := approveClaudeAPIKey(env); err != nil { // apikeyapproval.go: else Claude asks whether to use the key, default No
-			fmt.Fprintf(os.Stderr, "personad launch %s: could not mark the API key as approved for Claude Code: %v\n", name, err)
+		if os.Getenv("PERSONA_ASSISTANT") == "1" {
+			argv, env, err = applyCacheProxyNoProxy(argv, env, resp.Clear, resp.NoProxyMerge, nodeDir, os.Getenv)
+			if err != nil {
+				return fmt.Errorf("personad launch %s: %w", name, err)
+			}
+		}
+		if !crossManagedProfileEnv(env, name, nodeDir) {
+			if err := approveClaudeAPIKey(env); err != nil { // apikeyapproval.go: else Claude asks whether to use the key, default No
+				fmt.Fprintf(os.Stderr, "personad launch %s: could not mark the API key as approved for Claude Code: %v\n", name, err)
+			}
 		}
 	} else {
 		// What the launcher sets replaces the shell's: with both, the agent would read the shell's (the first).
@@ -509,11 +618,17 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if catalog != "" && !sameFile(exe, resp.CodexCatalogCodex) && !codexReadsCatalog(codexVersionAt(context.Background(), exe)) {
 		catalog = ""
 	}
-	argv := launchArgv(agent, args, resp.Args, launchEffort(resp.Effort, resp.NoEffort, sessionModel(args, resp.Args, resp.Env)), resp.Model, resp.Env, catalog)
+	if agent != "claude" {
+		argv = launchArgv(agent, args, resp.Args, "", resp.Model, resp.Env, catalog)
+	}
+	if agent == "claude" && resp.Config != "" && os.Getenv("PERSONA_ASSISTANT") != "1" {
+		stamp := managedLaunchStamp(name, resp.Config, settingsArg(argv), nodeDir)
+		env = append(withoutEnv(env, []string{managedLaunchConfigEnv}), managedLaunchConfigEnv+"="+stamp)
+	}
 	if agent == "codex" && os.Getenv(codexBypassEnv) == "1" {
 		argv = codexBypassArgs(argv)
 	}
-	env = withoutEnv(env, []string{codexBypassEnv})
+	env = withoutEnv(env, []string{codexBypassEnv, managedModelProbeEnv})
 	if agent == "codex" {
 		// The provider wrapper is another native process boundary. Resolve npm's
 		// shim too; never let cmd.exe parse the first message on this final hop.
@@ -522,6 +637,18 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
 	}
+	if agent == "codex" {
+		home, _ := os.UserHomeDir()
+		cwd, _ := os.Getwd()
+		if err := guardCodexWritableSymlinks(ctx, argv, env, cwd, home); err != nil {
+			return err
+		}
+		if hosts := adoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
+			env = append(withoutEnv(env, []string{modelhttp.SourceHostsEnv}), hosts)
+		}
+		argv, env = codexModelSource(argv, env, cwd, home)
+	}
+	env = withOpGuardEnv(env, nodeDir)
 	exe, argv, env, _ = launchExec(agent, exe, argv, env)
 	if agent == "codex" {
 		if err := codexStartCommandLine(argv); err != nil {
@@ -531,24 +658,83 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	return osproc.Exec(exe, argv, env)
 }
 
-// LaunchWithSecrets is `personad launch --ticket <ticket> -- <command> [args…]`: plain claude (or what argv names)
-// with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
-func LaunchWithSecrets(ctx context.Context, ticket string, argv []string) error {
-	if len(argv) == 0 || argv[0] != "claude" { // the only command the node starts this way (withSecretTicket)
-		return errors.New("personad launch --ticket: only -- claude …")
-	}
-	exe, err := exec.LookPath(argv[0])
-	if err != nil {
-		if exe, err = agentExecutable(argv[0]); err != nil {
-			return fmt.Errorf("personad launch: %w", err)
+// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (withSecretTicket): the
+// command with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
+// The command is plain claude, a launcher script by its absolute path, or with shell a function or alias of the login
+// shell, which personad starts the way the launchers are listed (loginShellProgram, shellFlag) to run it
+// (secretLaunchArgv). The values are fetched only once the command is known to be one of these.
+func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []string) error {
+	var exe string
+	var err error
+	if os.Getenv("PERSONA_HERDR_NATIVE") == "1" && len(argv) > 0 {
+		argv, err = herdrCoreFallbackArgv(herdrCoreNativeExecutable(argv[0]), argv)
+		if err == nil {
+			exe = argv[0]
 		}
+	} else {
+		exe, argv, err = secretLaunchArgv(shell, argv, loginShellProgram)
+	}
+	if err != nil {
+		return err
 	}
 	secrets, err := fetchSecretEnv(ctx, ticket)
 	if err != nil {
 		return errors.New("personad launch " + argv[0] + ": " + err.Error())
 	}
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
+	env = withOpGuardEnv(env, nodeclient.DataDir())
 	return osproc.Exec(exe, argv, env)
+}
+
+// secretLaunchArgv is what LaunchWithSecrets execs for argv: plain claude where the PATH (or the node) finds it; a
+// launcher script by its absolute path, an executable regular file (a link to one counts); with shell, the login shell
+// running `<name> "$@"` with the arguments after it, name a shell word, so neither it nor the arguments are parsed
+// again (#20563).
+func secretLaunchArgv(shell bool, argv []string, loginShellProgram func() string) (string, []string, error) {
+	if len(argv) == 0 {
+		return "", nil, errors.New("personad launch --ticket: -- needs a command")
+	}
+	name := argv[0]
+	switch {
+	case shell:
+		if !shellcmd.NameRe.MatchString(name) {
+			return "", nil, errors.New("personad launch --ticket --shell: not a shell function or alias name")
+		}
+		sh := loginShellProgram()
+		exe, err := exec.LookPath(sh)
+		if err != nil {
+			return "", nil, fmt.Errorf("personad launch: the login shell %s: %w", sh, err)
+		}
+		return exe, append([]string{sh, shellFlag(sh), name + ` "$@"`, name}, argv[1:]...), nil
+	case name == "claude":
+		exe, err := exec.LookPath(name)
+		if err != nil {
+			if exe, err = agentExecutable(name); err != nil {
+				return "", nil, fmt.Errorf("personad launch: %w", err)
+			}
+		}
+		return exe, argv, nil
+	case filepath.IsAbs(name):
+		st, err := os.Stat(name)
+		if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+			return "", nil, errors.New("personad launch --ticket: " + name + " is not an executable file")
+		}
+		return name, argv, nil
+	}
+	return "", nil, errors.New("personad launch --ticket: only -- claude, a launcher script's path, or --shell -- <function or alias>")
+}
+
+// crossManagedProfileEnv reports whether CLAUDE_CONFIG_DIR points to another launcher's private Persona profile
+// (<nodeDir>/profiles/<other> with other != launcher), so Launch must not mutate that profile's .claude.json.
+func crossManagedProfileEnv(env []string, launcher, nodeDir string) bool {
+	dir := strings.TrimSpace(envValue(env, "CLAUDE_CONFIG_DIR"))
+	if dir == "" || nodeDir == "" || launcher == "" {
+		return false
+	}
+	profilesRoot := filepath.Join(nodeDir, "profiles")
+	cleanDir := filepath.Clean(dir)
+	owner := filepath.Base(cleanDir)
+	return owner != launcher && sameScopePath(cleanDir, filepath.Join(profilesRoot, owner))
 }
 
 // withProviderToolSearch is clear (what `personad launch` drops from the shell) with ENABLE_TOOL_SEARCH added when env,
@@ -566,6 +752,10 @@ func withProviderToolSearch(clear, env []string) []string {
 // Anthropic's API) replaced by the model env gives that tier, or left out with its value when env gives none, which
 // warn says (#10365): Claude Code would send the alias to the gateway as the model's name.
 func gatewayModelArgs(args, env []string, warn func(string)) []string {
+	return gatewayModelArgsFor(args, env, false, warn)
+}
+
+func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(string)) []string {
 	if anthropicEndpoint(envValue(env, "ANTHROPIC_BASE_URL")) {
 		return args
 	}
@@ -588,7 +778,7 @@ func gatewayModelArgs(args, env []string, warn func(string)) []string {
 		}
 		r := m
 		if isTierAlias(m) {
-			r = resolveTier(planTier(m), func(k string) string { return envValue(env, k) })
+			r = resolveTierFor(planTier(m), func(k string) string { return envValue(env, k) }, disableSuffix)
 		}
 		switch {
 		case isTierAlias(r):
@@ -614,14 +804,10 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 	}
 	hasModelArg := false
 	hasSettingsArg := false
-	hasEffortArg := false
 	cleanRespArgs := slices.Clone(respArgs)
 	for _, arg := range args {
 		if arg == "--" {
 			break
-		}
-		if arg == "--effort" || strings.HasPrefix(arg, "--effort=") {
-			hasEffortArg = true
 		}
 		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
 			hasModelArg = true
@@ -635,9 +821,6 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 		if arg == "--" {
 			break
 		}
-		if arg == "--effort" || strings.HasPrefix(arg, "--effort=") {
-			hasEffortArg = true
-		}
 		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
 			hasModelArg = true
 		}
@@ -647,9 +830,7 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 	}
 	launchArgs := append([]string{agent}, cleanRespArgs...)
 	if agent == "claude" {
-		if respEffort != "" && !hasEffortArg {
-			launchArgs = append(launchArgs, "--effort", respEffort)
-		}
+		return claudeEffortArgs(append(launchArgs, args...), len(launchArgs), respEffort)
 	} else if agent == "codex" {
 		launchArgs = insertBeforeDashDash(launchArgs, codexProviderArgs(append(slices.Clone(cleanRespArgs), args...), respEnv, codexCatalog))
 		if respModel != "" && !hasModelArg {
@@ -659,14 +840,29 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 		if respModel != "" && !hasModelArg {
 			launchArgs = append(launchArgs, "--model", respModel)
 		}
-		for _, kv := range respEnv {
-			if strings.HasPrefix(kv, "GEMINI_API_KEY=") && len(kv) > len("GEMINI_API_KEY=") && !hasSettingsArg {
-				launchArgs = append(launchArgs, "--settings", `{"modelProvider":"gemini"}`)
-				break
-			}
+		// The provider this launcher's channel implies goes to this process only, never to agy's settings.json; a
+		// --settings the arguments carry (a pane's own, or a model run's settings file, which names it) is kept.
+		if provider := agyLauncherProvider(respEnv); provider != "" && !hasSettingsArg {
+			launchArgs = append(launchArgs, "--settings", agyProviderSettings(provider))
 		}
 	}
 	return append(launchArgs, args...)
+}
+
+func claudeEffortArgs(argv []string, callerStart int, effort string) []string {
+	if effort == "" {
+		return argv
+	}
+	for i, arg := range argv {
+		if arg == "--" {
+			callerStart = min(i, callerStart)
+			break
+		}
+		if arg == "--effort" || strings.HasPrefix(arg, "--effort=") {
+			return argv
+		}
+	}
+	return slices.Insert(argv, callerStart, "--effort", effort)
 }
 
 // codexProviderArgs point a managed Codex launcher's codex at its gateway: a model provider of Persona's own, read
@@ -776,7 +972,16 @@ func launchExec(agent, exe string, argv, env []string) (string, []string, []stri
 		return sandbox.NewStatusReason("node-doctor.sandbox_unmanaged_agent", i18n.Args{"agent": agent})
 	}
 	logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, "personad launch: "+format+"\n", a...) }
-	wrapped, wenv, st := wrapAgent("launch "+agent, home, identity.DataDir(home), cwd, settingsArgs(rest), inner, append([]string{exe}, rest...), env, logf)
+	command := append([]string{exe}, rest...)
+	if (agent == "claude" || agent == "codex") && os.Getenv(managedModelProbeEnv) == "1" {
+		if dir, _ := launcherNodeDir(exe); dir != "" {
+			// Only the probe needs this interpreter. Keep the child environment's PATH order for every other command.
+			exe = filepath.Join(dir, "node")
+			command = append([]string{exe}, command...)
+			argv = command
+		}
+	}
+	wrapped, wenv, st := wrapAgent("launch "+agent, home, identity.DataDir(home), cwd, settingsArgs(rest), inner, command, env, logf)
 	if wrapped[0] == exe {
 		return exe, argv, env, st
 	}
@@ -791,19 +996,28 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	}
 	if l.Withheld {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := n.ensureManaged(ctx, name)
+		var err error
+		l, err = n.readyManagedLauncher(ctx, name)
 		cancel()
 		if err != nil {
 			return map[string]any{"error": err.Error()}
 		}
-		if l, _ = n.managedLauncher(name); l.Withheld {
-			return map[string]any{"error": errManagerAway(name).Error()}
-		}
+	}
+	if l.Name == "" { // removed from the catalog while its settings were being fetched
+		return map[string]any{"error": "no managed launcher " + name + " on this computer"}
 	}
 	if strings.TrimSpace(l.Headers) != "" && !l.CustomHeadersSupported() {
 		return map[string]any{"error": "custom_headers_unsupported: this runtime cannot send provider headers on the selected model path; clear them in Settings › Model Providers"}
 	}
-	out := map[string]any{"env": managedEnv(l), "clear": envClearFor(l), "args": l.Args, "agent": l.AgentType(), "model": l.Model}
+	env := managedEnv(l)
+	out := map[string]any{"env": env, "clear": envClearFor(l), "args": l.Args, "agent": l.AgentType(), "model": l.Model}
+	if l.AgentType() == "claude" {
+		out["config_fingerprint"] = managedClaudeFingerprint(l)
+		out["model_defaults"] = managedClaudeModelDefaults(l, env)
+		if l.DisableOneMillionSuffix {
+			out["disable_one_million_suffix"] = true
+		}
+	}
 	if effort := launcherDefaultEffort(l); effort != "" {
 		out["effort"] = effort
 		if ids := noEffortModels(l); len(ids) > 0 { // the models it is not passed for (launchEffort)
@@ -818,6 +1032,9 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	}
 	if mergesNoProxy(l) {
 		out["no_proxy_merge"] = n.userNoProxy(l)
+	}
+	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && l.AgentType() == "codex" {
+		out["model_source_hosts"] = hosts // a pane's shell need not carry the node's allowlist (adoptSourceHosts)
 	}
 	return out
 }

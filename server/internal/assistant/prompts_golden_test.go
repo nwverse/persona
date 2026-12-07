@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 // Golden tests for the prompts the assistant writes (docs/assistant/prompts.md), compared byte for byte with
@@ -14,27 +16,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-func golden(t *testing.T, name, got string) {
-	t.Helper()
-	path := filepath.Join("testdata", "prompts", name+".golden")
-	if os.Getenv("UPDATE_GOLDEN") != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return
+func TestGoldenUpdateKeepsARealFixtureOnAnIncompleteRender(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(filepath.Join("testdata", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("%s: %v (UPDATE_GOLDEN=1 writes it)", name, err)
+	path := filepath.Join("testdata", "prompts", "kept.golden")
+	if err := os.WriteFile(path, []byte("real fixture"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got != string(want) {
-		t.Errorf("%s differs from %s\n--- got ---\n%s\n--- want ---\n%s", name, path, got, want)
+	t.Setenv("UPDATE_GOLDEN", "1")
+	t.Run("incomplete render", func(t *testing.T) {
+		if err := writeGolden(path, ""); err == nil {
+			t.Fatal("an incomplete render was accepted")
+		}
+	})
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "real fixture" {
+		t.Fatalf("an incomplete render replaced the fixture: %q, %v", raw, err)
+	}
+	golden(t, "kept", "intentional replacement")
+	raw, err = os.ReadFile(path)
+	if err != nil || string(raw) != "intentional replacement" {
+		t.Fatalf("an intentional update was not kept: %q, %v", raw, err)
 	}
 }
 
@@ -44,7 +52,7 @@ func TestGoldenSessionTitle(t *testing.T) {
 	f.replies = []string{"改个名字", "修复 | 搜索框和顶栏重叠"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", ""); got != "1101 | 修复 | 搜索框和顶栏重叠" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", "")); got != "1101 | 修复 | 搜索框和顶栏重叠" {
 		t.Fatalf("%q", got)
 	}
 	c := f.modelCalls()
@@ -63,7 +71,7 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 	f.replies = []string{"探索 | 连通性测试"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping"); got != "1101 | 探索 | 连通性测试" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping")); got != "1101 | 探索 | 连通性测试" {
 		t.Fatalf("%q", got)
 	}
 	golden(t, "session_title.user_hinted", f.modelCalls()[0].User)
@@ -71,7 +79,7 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 
 func TestGoldenRelay(t *testing.T) {
 	golden(t, "relay", relayText(relayMsg{From: "b2e4d6f8-0000-4000-8000-000000000002", FromTitle: `1101 | 研究 | "示例"<主题>`,
-		Tool: "conversation_send", Text: "示例消息：把结果整理一下", Hop: 2}))
+		Tool: "conversation_send", Text: "示例消息：把结果整理一下", Hop: 2}, quoteWords{}))
 }
 
 func TestGoldenRelayQuote(t *testing.T) {
@@ -80,10 +88,25 @@ func TestGoldenRelayQuote(t *testing.T) {
 		Conversation: "b2e4d6f8-0000-4000-8000-000000000001", MessageID: "msg-1",
 		Via: []string{"b2e4d6f8-0000-4000-8000-000000000001", "b2e4d6f8-0000-4000-8000-000000000003"},
 	}}
-	msg := relayMsg{From: q.Conversation, FromTitle: "Persona", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
-	golden(t, "relay.quote", relayText(msg))
-	q.Text, q.Part, q.PartRef = "把导出修好", true, "example-part-id"
-	golden(t, "relay.quote_part", relayText(msg))
+	msg := relayMsg{From: q.Conversation, FromTitle: "主对话", Tool: "conversation_send", Text: "示例消息：这件交给你", Hop: 1, Quote: &q}
+	// What whoever reads the receiving chat reads: the owner's own clock and language, the conversation the owner
+	// wrote in. The zone and the language are passed in, so the output depends on neither the machine's zone nor a
+	// title book. The context block above it stays as it is in every language: the clients match it to hide it.
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := q
+	part.Text, part.Part, part.PartRef = "把导出修好", true, "example-part-id"
+	for _, l := range []struct{ suffix, language string }{{"", ""}, {".en", "English"}, {".ja", "日本語"}} {
+		w := quoteWords{main: q.Conversation, zone: shanghai, lang: l.language}
+		whole := msg
+		whole.Quote = &q
+		golden(t, "relay.quote"+l.suffix, relayText(whole, w))
+		excerpt := msg
+		excerpt.Quote = &part
+		golden(t, "relay.quote_part"+l.suffix, relayText(excerpt, w))
+	}
 }
 
 func TestGoldenTaskPrompt(t *testing.T) {
@@ -91,33 +114,36 @@ func TestGoldenTaskPrompt(t *testing.T) {
 	due := time.Date(2026, 10, 31, 1, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
 		name      string
-		task      Task
+		task      schedule.Task
 		late      time.Duration
 		manual    bool
 		kb        bool
 		continued bool
 	}{
-		{"once_late", Task{Title: "看 CI", Prompt: "看看 CI 跑完没有", Repeat: repeatOnce}, 25 * time.Minute, false, true, false},
-		{"once_untitled", Task{Prompt: "提醒我喝水", Repeat: repeatOnce}, time.Minute, false, true, false},
-		{"interval_late", Task{Prompt: "巡检各台电脑上的 Agent，有卡住的告诉我", Repeat: repeatInterval, EveryMinutes: 120}, 3 * time.Hour, false, false, false},
-		{"interval_manual", Task{Title: "巡检", Prompt: "巡检", Repeat: repeatInterval, EveryMinutes: 30}, 3 * time.Hour, true, true, false},
-		{"daily_kb", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily}, 2 * time.Hour, false, true, false},
-		{"daily_nokb", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily}, 0, false, false, false},
+		{"once_late", schedule.Task{Title: "看 CI", Prompt: "看看 CI 跑完没有", Repeat: schedule.RepeatOnce}, 25 * time.Minute, false, true, false},
+		{"once_untitled", schedule.Task{Prompt: "提醒我喝水", Repeat: schedule.RepeatOnce}, time.Minute, false, true, false},
+		{"interval_late", schedule.Task{Prompt: "巡检各台电脑上的 Agent，有卡住的告诉我", Repeat: schedule.RepeatInterval, EveryMinutes: 120}, 3 * time.Hour, false, false, false},
+		{"interval_manual", schedule.Task{Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30}, 3 * time.Hour, true, true, false},
+		{"daily_kb", schedule.Task{Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily}, 2 * time.Hour, false, true, false},
+		{"daily_nokb", schedule.Task{Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily}, 0, false, false, false},
 		// Later runs in the task's own conversation: no knowledge-base hint or "don't reschedule" again.
-		{"daily_continued", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily}, 0, false, true, true},
-		{"interval_continued_late", Task{Title: "巡检", Prompt: "巡检", Repeat: repeatInterval, EveryMinutes: 30}, 3 * time.Hour, false, true, true},
+		{"daily_continued", schedule.Task{Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily}, 0, false, true, true},
+		{"interval_continued_late", schedule.Task{Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30}, 3 * time.Hour, false, true, true},
 		// A task that pushes only what the run sends (#2396): the run is told so above its prompt.
-		{"interval_push_asked", Task{Title: "新邮件", Prompt: "看看邮箱有没有新邮件，有就告诉我", Repeat: repeatInterval, EveryMinutes: 5, Push: pushAsked}, 0, false, false, false},
-		{"interval_inbox_worthy", Task{Title: "价格监控", Prompt: "看看我关注的商品有没有降价", Repeat: repeatInterval, EveryMinutes: 30, Push: pushAsked, Inbox: inboxWorthy}, 0, false, false, false},
-		{"daily_inbox_every", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Inbox: inboxEvery}, 0, false, false, false},
-		{"daily_continued_push_asked", Task{Title: "日报", Prompt: "有要紧的事才告诉我", Repeat: repeatDaily, Push: pushAsked}, 0, false, true, true},
+		{"interval_push_asked", schedule.Task{Title: "新邮件", Prompt: "看看邮箱有没有新邮件，有就告诉我", Repeat: schedule.RepeatInterval, EveryMinutes: 5, Push: schedule.PushAsked}, 0, false, false, false},
+		{"interval_inbox_worthy", schedule.Task{Title: "价格监控", Prompt: "看看我关注的商品有没有降价", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Push: schedule.PushAsked, Inbox: schedule.InboxWorthy}, 0, false, false, false},
+		{"daily_inbox_every", schedule.Task{Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Inbox: schedule.InboxEvery}, 0, false, false, false},
+		{"daily_continued_push_asked", schedule.Task{Title: "日报", Prompt: "有要紧的事才告诉我", Repeat: schedule.RepeatDaily, Push: schedule.PushAsked}, 0, false, true, true},
+		// A run that may end as nothing to report (#20495): told when, and for an asked task instead of "say a short line".
+		{"interval_quiet", schedule.Task{Title: "看 CI", Prompt: "看看 main 的 CI，只在失败时告诉我", Repeat: schedule.RepeatInterval, EveryMinutes: 30, QuietOK: true}, 0, false, false, true},
+		{"interval_push_asked_quiet", schedule.Task{Title: "新邮件", Prompt: "看看邮箱有没有新邮件，有就告诉我", Repeat: schedule.RepeatInterval, EveryMinutes: 5, Push: schedule.PushAsked, QuietOK: true}, 0, false, false, false},
 	} {
-		golden(t, "task_prompt."+c.name, taskPrompt(c.task, due, due.Add(c.late), loc, c.manual, c.kb, c.continued))
+		golden(t, "task_prompt."+c.name, schedule.TaskPrompt(c.task, due, due.Add(c.late), loc, c.manual, c.kb, c.continued))
 	}
 }
 
 func TestGoldenDefaultRoutines(t *testing.T) {
-	for _, r := range defaultRoutines("") {
+	for _, r := range schedule.DefaultRoutines("") {
 		golden(t, "routine."+r.ID, r.Prompt)
 	}
 }
@@ -138,7 +164,7 @@ func TestGoldenBriefFacts(t *testing.T) {
 	golden(t, "routine_facts.later", prompts.RenderBriefFacts(prompts.BriefFacts{Hours: 12, LaterTotal: 2}))
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	due := time.Date(2026, 10, 31, 1, 0, 0, 0, time.UTC)
-	golden(t, "task_prompt.daily_facts", taskPrompt(Task{Title: "早报", Prompt: prompts.RenderMorningRoutine(), Repeat: repeatDaily, Facts: true, factsText: facts},
+	golden(t, "task_prompt.daily_facts", schedule.TaskPrompt(schedule.Task{Title: "早报", Prompt: prompts.RenderMorningRoutine(), Repeat: schedule.RepeatDaily, Facts: true, FactsText: facts},
 		due, due, loc, false, false, false))
 }
 
@@ -209,10 +235,70 @@ func TestGoldenTodoThreadReply(t *testing.T) {
 	golden(t, "bot_message.topic", prompts.RenderBotMessage(in))
 }
 
+func TestGoldenUnboundTopicMessage(t *testing.T) {
+	for _, locale := range []string{"en", "zh-Hans", "ja"} {
+		in := prompts.BotMessage{Persona: true, Topic: true, UnboundTopic: true,
+			Language: answerLanguage(locale), Text: "Review the seed order"}
+		golden(t, "bot_message.answer_only."+locale, prompts.RenderBotMessage(in))
+		in.TopicMessageID = "om_example"
+		golden(t, "bot_message.main_decides."+locale, prompts.RenderBotMessage(in))
+	}
+}
+
 func TestGoldenStandingActions(t *testing.T) {
 	golden(t, "standing_actions.system", prompts.RenderStandingActions())
 	golden(t, "standing_actions.input", prompts.RenderStandingActionsInput(prompts.StandingActionsInput{
 		Task: "Merge the current pull request after checks pass; verify locally.", Directory: "/code/app",
 		Card: `{"plan":"Merge PR #123, then run local tests."}`,
 	}))
+}
+
+// What the main conversation gets for the owner's "@bot /read …" in a Lark group (bot/read_group, #11803): in each
+// language, in a topic, and with no words after the command; the answer held for the owner (#14437), and with the
+// read_group_direct switch posted straight into the group.
+func TestGoldenBotReadGroup(t *testing.T) {
+	// The prompt as the lark module fills it for a /read (its read.go; readPrompt checks it is these).
+	readPrompt := func(owner, lang, chat, message, thread, task string, direct bool) prompts.BotReadGroup {
+		return prompts.BotReadGroup{Owner: owner, Language: lang, ChatID: chat, MessageID: message, ThreadID: thread, Task: task,
+			Dir: "~/.persona/lark-read/" + message, Default: 40, Most: 500, FileMB: 50, TotalMB: 200, Images: 20,
+			Minutes: 20, Calls: 40, Direct: direct}
+	}
+	for _, direct := range []bool{false, true} {
+		suffix := ""
+		if direct {
+			suffix = ".direct"
+		}
+		in := readPrompt("示例用户", "", "oc_example", "om_example", "", "看下这几条告警是不是同一个原因", direct)
+		golden(t, "bot_read_group"+suffix, prompts.RenderBotReadGroup(in))
+		in.Language, in.Owner, in.Task = "English", "Example User", "Are these alerts the same cause?"
+		golden(t, "bot_read_group"+suffix+".en", prompts.RenderBotReadGroup(in))
+		in.Language, in.Owner, in.Task = "日本語", "サンプルユーザー", "これらのアラートは同じ原因ですか"
+		golden(t, "bot_read_group"+suffix+".ja", prompts.RenderBotReadGroup(in))
+	}
+	in := readPrompt("", "", "oc_example", "om_example", "omt_example", "", false)
+	golden(t, "bot_read_group.topic_no_task", prompts.RenderBotReadGroup(in))
+}
+
+func TestGoldenLogicalSegmentHandoff(t *testing.T) {
+	for _, language := range []string{"en", "zh-Hans", "ja"} {
+		golden(t, "segment_handoff_"+language, prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Language: language, Summary: "Earlier work", Recent: []prompts.HandoffTurn{{Role: "user", Text: "Continue the same task"}}, Partial: true, Text: "Next message"}))
+	}
+}
+
+func TestGoldenLogicalSegmentSummary(t *testing.T) {
+	for _, language := range []string{"en", "zh-Hans", "ja"} {
+		golden(t, "segment_summary_"+language, prompts.RenderSegmentSummary(language))
+	}
+	// The caller supplies answerLanguage's display names, and empty retains the historical Chinese bytes.
+	for _, tc := range []struct{ language, golden string }{{"", "zh-Hans"}, {"Chinese", "zh-Hans"}, {"English", "en"}, {"Japanese", "ja"}} {
+		got := prompts.RenderSegmentSummary(tc.language)
+		path := filepath.Join("testdata", "prompts", "segment_summary_"+tc.golden+".golden")
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != string(want) {
+			t.Errorf("language %q does not preserve the %s rendering", tc.language, tc.golden)
+		}
+	}
 }

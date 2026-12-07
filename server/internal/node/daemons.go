@@ -14,7 +14,7 @@ package node
 //   - its session ids reach the hub as "<id>.<its id>" and its interaction ids are replaced, so its sessions never
 //     collide with this machine's or another runtime's — and a call about a session without its prefix (the node
 //     asking every runtime who has an unknown session) is answered by the link, never shown to the daemon;
-//   - only the protocol's caps (start, send, interrupt, rename, close), no mcp.* (phone and Persona tools), and no
+//   - only approved runtime capabilities and opt-in A2A tools for their own sessions, with no
 //     pane_id / resume_argv / transcript (a pane to claim, a command to run in the terminal engine, a transcript to read).
 
 import (
@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"io"
 	"net"
@@ -107,6 +108,7 @@ type daemonConfig struct {
 	// Launcher names its entry in the new-session form when it can start sessions; default ID.
 	Launcher string `json:"launcher,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
+	A2A      bool   `json:"a2a,omitempty"`
 }
 
 // validate checks one entry; the error says which field is wrong, never a value of the token.
@@ -228,7 +230,9 @@ func (rh *RuntimeHost) reservedID(id string) bool {
 // startDaemons dials the configured daemons until ctx ends, reading the config again every so often (daemonTimings).
 func (rh *RuntimeHost) startDaemons(ctx context.Context) {
 	rh.syncDaemons(ctx)
+	rh.bgWG.Add(1)
 	go func() {
+		defer rh.bgWG.Done()
 		t := time.NewTicker(rh.daemonTimings().reload)
 		defer t.Stop()
 		for {
@@ -307,7 +311,9 @@ func (rh *RuntimeHost) syncDaemons(ctx context.Context) {
 				prev = s
 			}
 		}
+		rh.bgWG.Add(1)
 		go func() {
+			defer rh.bgWG.Done()
 			// A changed daemon's old connection leaves first: the new one would find its own id still taken.
 			if prev != nil {
 				<-prev.done
@@ -395,6 +401,7 @@ func (rh *RuntimeHost) dialDaemon(ctx context.Context, c daemonConfig) (connecte
 	stream := &wsStream{c: ws, ctx: lctx}
 	l := &daemonLink{cfg: c}
 	l.dp = rpc.New("n", stream)
+	l.dp.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	l.rp = rpc.New("d", linkEnd)
 	l.dp.OnRequest = l.fromDaemon
 	l.dp.OnEvent = l.fromDaemonEvent
@@ -605,11 +612,39 @@ func (l *daemonLink) fromDaemon(ctx context.Context, method string, params json.
 		err := l.rp.Call(ctx, "interaction.create", p, &res)
 		return res, err
 	case "mcp.tools":
+		if l.cfg.A2A {
+			return l.a2aTool(ctx, method, params)
+		}
 		return map[string]any{"tools": []any{}}, nil
 	case "mcp.call":
+		if l.cfg.A2A {
+			return l.a2aTool(ctx, method, params)
+		}
 		return nil, errUnsupportedForDaemons("Persona tools")
 	}
 	return nil, &rpc.Error{Message: "unsupported: unknown method " + method, Code: "unsupported"}
+}
+
+func (l *daemonLink) a2aTool(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	var p struct {
+		Name      string          `json:"name"`
+		SessionID string          `json:"session_id"`
+		Args      json.RawMessage `json:"args"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	sid, ok := l.outer(p.SessionID)
+	if !ok {
+		return nil, errUnsupportedForDaemons("tools without an owned session")
+	}
+	p.Name = compat.MCPToolIdentity(p.Name)
+	if method == "mcp.call" && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
+		return nil, errUnsupportedForDaemons("non-A2A tools")
+	}
+	var res json.RawMessage
+	err := l.rp.Call(ctx, method, map[string]any{"name": p.Name, "session_id": sid, "args": p.Args}, &res)
+	return res, err
 }
 
 // hello is what the host hears: the config's id, name, agent and launcher; only the caps daemons may have.
@@ -712,7 +747,7 @@ func (l *daemonLink) fromDaemonEvent(event string, params json.RawMessage) {
 			}
 		}
 		_ = l.rp.Notify("runtime.sessions", map[string]any{"sessions": out})
-	case "session.items", "session.delta", "usage.report":
+	case "session.items", "session.delta", "session.live", "usage.report":
 		var p map[string]json.RawMessage
 		if json.Unmarshal(params, &p) != nil || p == nil {
 			return

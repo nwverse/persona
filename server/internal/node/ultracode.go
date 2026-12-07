@@ -453,8 +453,11 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 	// After a node restart, not before the stored observation is read in: one taken before would give way to it
 	// (ultracodeLocked), and a dismissal or a verdict answered as done would be undone by the record it was meant to
 	// change. Not in line for the input yet, so the messages behind do not wait for the load.
-	if err := n.state.loaded(ctx); err != nil {
+	if err := n.awaitStateLoaded(ctx); err != nil {
 		return fmt.Errorf("这台电脑上的 node 刚启动，会话状态还没载入，稍后再试: %w", err)
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return ultracodeUnsupported("guest conversations do not support ultracode")
 	}
 	if on == nil {
 		n.mu.Lock()
@@ -504,9 +507,14 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 		n.notifySessions()
 		return nil
 	}
+	prevSince := u.Since
+	prevPending, prevNote := u.pending, u.note
+	prevFailures, prevRetryAt := u.failures, u.retryAt
 	u.pending, u.note = ultraBool(*on), ""
 	u.failures, u.retryAt = 0, time.Time{}
+	dismissed := false
 	if dismiss {
+		dismissed = !u.LostDismissed || u.LostAt != nil
 		u.LostDismissed = true
 		u.LostAt = nil
 	}
@@ -515,7 +523,24 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 		n.persistUltracode(id)
 	}
 	_, err = n.applyUltracode(ctx, id, pane)
+	if err != nil && !dismissed && prevPending != nil {
+		var re *rpc.Error
+		if errors.As(err, &re) && deliveredOf(re) == deliveredNone {
+			// Nothing was typed and no dismissal committed: restore the prior queued toggle only if the same Claude
+			// process generation is still running (never carry a queued toggle onto a newly resumed process).
+			n.mu.Lock()
+			u := n.ultracodeLocked(id)
+			if u.Since.Equal(prevSince) && u.pending == nil {
+				u.pending, u.note = prevPending, prevNote
+				u.failures, u.retryAt = prevFailures, prevRetryAt
+			}
+			n.mu.Unlock()
+		}
+	}
 	n.notifySessions()
+	if err != nil && dismissed {
+		return partialModesErr(err)
+	}
 	return err
 }
 
@@ -584,7 +609,7 @@ func (n *Node) applyUltracode(ctx context.Context, id, pane string) (typed bool,
 		n.mu.Unlock()
 		return false, nil
 	}
-	if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 		wait(ultracodeWaitNote(err))
 		return false, nil
 	}

@@ -33,7 +33,7 @@ export const MAX_HUBS = 20;
 export const MAX_REMOVED = 50;
 
 // The first segments of the page's own routes (lib/router.ts) and the hub's own paths.
-const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
+const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "starred", "published", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
 
 /** This page's hub: its origin and the sub-path it is served under. */
 export const here = () => (typeof location === "undefined" ? "" : location.origin + BASE);
@@ -138,8 +138,12 @@ export function loadRemoved(): RemovedHub[] {
 
 function saveRemoved(list: RemovedHub[]) {
   const kept = newestRemoved(list);
-  if (kept.length) localStorage.setItem(REMOVED_KEY, JSON.stringify(kept));
-  else localStorage.removeItem(REMOVED_KEY);
+  try {
+    if (kept.length) localStorage.setItem(REMOVED_KEY, JSON.stringify(kept));
+    else localStorage.removeItem(REMOVED_KEY);
+  } catch {
+    // storage blocked or full
+  }
 }
 
 /** A hub added again since: an add newer than the marker wins over it. */
@@ -154,7 +158,11 @@ const listeners = new Set<() => void>();
 
 function saveHubs(list: SavedHub[]): SavedHub[] {
   const kept = clean(list);
-  localStorage.setItem(KEY, JSON.stringify(kept));
+  try {
+    localStorage.setItem(KEY, JSON.stringify(kept));
+  } catch {
+    // storage blocked or full
+  }
   listeners.forEach((fn) => fn());
   return kept;
 }
@@ -199,6 +207,19 @@ export function renameHub(url: string, label: string): SavedHub[] {
 export function removeHub(url: string): SavedHub[] {
   saveRemoved([{ url, at: Date.now() }, ...loadRemoved()]);
   return saveHubs(loadHubs().filter((h) => h.url !== url));
+}
+
+/** Undo of removeHub (#18014): the hub goes back where it was, with its label and name, and its removal marker goes
+ *  (it counts as added again now, so a marker another page already took loses to it). */
+export function restoreHub(hub: SavedHub, index: number): SavedHub[] {
+  const list = loadHubs();
+  if (list.some((h) => h.url === hub.url)) return list;
+  if (list.length >= MAX_HUBS) throw new Error(t("lib-hubs.too_many", { count: MAX_HUBS }));
+  const marker = loadRemoved().find((r) => r.url === hub.url);
+  const added = Math.max(Date.now(), (marker?.at ?? 0) + 1);
+  forget(hub.url);
+  const at = Math.max(0, Math.min(index, list.length));
+  return saveHubs([...list.slice(0, at), { ...hub, added }, ...list.slice(at)]);
 }
 
 /** Union by address: what this browser already has keeps its place and its label; new hubs go at the end. */

@@ -33,7 +33,61 @@ const (
 // answer is checked (node): the revision covers what the window shows.
 const DialogLines = 40
 
-var numberedRE = lazyre.New(`^(\s*)(?:([❯›>])\s*)?(\d)\.\s+(\S.*)$`)
+// DialogPaneLines reads the whole visible pane (more rows than a pane shows; a visible read is capped at 400): what
+// DialogRead picks a dialog's rows from (#23323).
+const DialogPaneLines = 400
+
+// DialogRead is the part of a whole visible pane (plain, as read) a dialog is read from: the bottom DialogLines rows,
+// which a dialog was always read from (whole false), unless they start inside a permission prompt's command (CommandCut) and the pane
+// shows the whole prompt above them. Then it is the pane from the prompt's top rule down (whole), so the prompt is read whole
+// and all of its command is in Rev (#23323: the start of a command above the bottom rows was neither shown nor
+// compared). That rule is the first one above the bottom rows, with no row of the conversation in between, and the rows
+// from it read as a whole command prompt (its title, the whole box) asking the same question with the same options.
+// Every other pane keeps the bottom rows, and with them its card and its revision: a prompt taller than the pane
+// (Claude Code clips it: "↑ 18 more lines"), whose top no read reaches, and every other dialog, of which rows above the
+// old read would let more of the conversation in (one with no rule over it: a rewind list, a model picker).
+func DialogRead(pane string) (read string, whole bool) {
+	starts := []int{0} // where each row of the pane begins
+	for i := 0; i < len(pane); i++ {
+		if pane[i] == '\n' && i+1 < len(pane) {
+			starts = append(starts, i+1)
+		}
+	}
+	bottom := max(0, len(starts)-DialogLines)
+	if bottom == 0 {
+		return pane, false
+	}
+	read = pane[starts[bottom]:]
+	cut := ParseDialog(read)
+	if cut == nil || !cut.CommandCut {
+		return read, false
+	}
+	for i := bottom - 1; i >= 0; i-- {
+		l := ""
+		if row := dialogLines(pane[starts[i]:starts[i+1]]); len(row) > 0 {
+			l = row[0]
+		}
+		if isHistory(l) {
+			return read, false
+		}
+		if !isRule(l) {
+			continue
+		}
+		d := ParseDialog(pane[starts[i]:])
+		if d == nil || d.CommandCut || d.Command == "" || d.Question != cut.Question ||
+			!slices.EqualFunc(d.Options, cut.Options, func(a, b Option) bool { return a.Key == b.Key && a.Label == b.Label }) {
+			return read, false
+		}
+		return pane[starts[i]:], true
+	}
+	return read, false
+}
+
+var numberedRE = lazyre.New(`^([ \t]*)(?:([❯›>])[ \t]*)?(?:(\[[ ✔✓xX]\])[ \t]*)?(\d)\.[ \t]+(\S.*)$`)
+
+// angleNumberedFooterRE is the Enter / Esc footer under an older numbered list drawn with an ASCII `>` cursor
+// (`Press Enter to continue`). Without such a footer, `> 1. …` is a Markdown blockquote, not a selected option.
+var angleNumberedFooterRE = lazyre.New(`(?i)\b(?:enter\b.*\b(?:continue|confirm|select|submit|set)|esc\b.*\b(?:cancel|close|go back|quit|skip))\b`)
 
 // cursorRE is the selected row of an unnumbered list: `❯ No, exit`.
 var cursorRE = lazyre.New(`^(\s*)❯\s+(\S.*)$`)
@@ -55,8 +109,7 @@ const previewNote = "Notes: press n to add notes"
 // submitRE is the row under a multi-select question's options that sends them, maybe under the cursor.
 var submitRE = lazyre.New(`^\s*(❯)?\s*(Submit|Next)$`)
 
-// ParseDialog reads the dialog at the bottom of a plain screen, or nil when there is none.
-func ParseDialog(plain string) *Dialog {
+func dialogLines(plain string) []string {
 	lines := strings.Split(Plain(plain), "\n") // a colored read is the same dialog (#5538)
 	for i, l := range lines {
 		lines[i] = strings.TrimRight(strings.ReplaceAll(l, " ", " "), " ")
@@ -65,7 +118,12 @@ func ParseDialog(plain string) *Dialog {
 	// Code's Bypass Permissions confirmation on a start: 36 of them in a 50-row pane). The readers below look back
 	// from the last row a fixed number of rows (dialogTop, the cursor's search), so those rows pushed the dialog out
 	// and no card could offer its choices.
-	lines = withoutBlankTail(lines)
+	return withoutBlankTail(lines)
+}
+
+// ParseDialog reads the dialog at the bottom of a plain screen, or nil when there is none.
+func ParseDialog(plain string) *Dialog {
+	lines := dialogLines(plain)
 	if d := numbered(lines); d != nil {
 		return d
 	}
@@ -163,18 +221,27 @@ type row struct {
 // Nothing below dialogTop is the conversation — dialogTop stops under the last conversation row it finds, so a
 // finished turn under the list ("✻ Cooked for 12s") is already outside the window read here.
 func numbered(lines []string) *Dialog {
+	top := dialogTop(lines)
+	live := lines[top:]
 	var rows []row
-	for i := dialogTop(lines); i < len(lines); i++ {
+	for i := top; i < len(lines); i++ {
 		l := lines[i]
 		m := numberedRE.FindStringSubmatchIndex(l)
 		if m == nil {
 			continue
 		}
-		n, _ := strconv.Atoi(l[m[6]:m[7]])
+		if m[4] >= 0 && l[m[4]:m[5]] == ">" && !angleNumberedCursor(live, i-top) {
+			continue // Markdown blockquote (`> 1. …`), not an ASCII `>` dialog cursor
+		}
+		n, _ := strconv.Atoi(l[m[8]:m[9]])
 		if n < 1 {
 			continue
 		}
-		rows = append(rows, row{i: i, n: n, label: strings.TrimSpace(l[m[8]:m[9]]), indent: len([]rune(l[:m[8]])), cursor: m[4] >= 0})
+		label := strings.TrimSpace(l[m[10]:m[11]])
+		if m[6] >= 0 {
+			label = l[m[6]:m[7]] + " " + label
+		}
+		rows = append(rows, row{i: i, n: n, label: label, indent: len([]rune(l[:m[10]])), cursor: m[4] >= 0})
 	}
 	// The last run 1, 2, 3… is the live dialog.
 	start := -1
@@ -392,14 +459,32 @@ func describe(d *Dialog, lines []string, first int) {
 			break
 		}
 	}
+	// No rule above the options: the dialog is taller than the read (or than the pane), which starts inside it.
+	cut := top == 0
 	var quoted, plain []string
 	var box command // the rows between the dashed rules around a command (╌╌╌)
 	above := -1     // how many plain rows were above that box (-1: no box)
+	afterCommand := 0
 	rows := lines[top:first]
 	for i := 0; i < len(rows); i++ {
 		l := rows[i]
 		t := strings.TrimSpace(l)
 		if dashedRE.MatchString(t) {
+			if !box.open && above < 0 && cut && len(plain) == 0 && len(quoted) > 0 {
+				// The box's closing rule, its opening one (and the prompt's title) above the read: the │ rows over it
+				// are the command's last rows, what is asked. Taken for an opening rule, it made them the warning,
+				// which is not in Rev (another command ending in the same description and question passed for this
+				// one), and every row under it a command row: the countdown with them, which moved Rev every second
+				// (#23309). Not a Command: without the title it may be another box (a diff), and it is only the end of it.
+				above, d.CommandCut = 0, true
+				for _, row := range quoted {
+					if row != "" {
+						plain = append(plain, row)
+					}
+				}
+				quoted = nil
+				continue
+			}
 			if !box.open && above < 0 {
 				above = len(plain)
 			}
@@ -445,12 +530,21 @@ func describe(d *Dialog, lines []string, first int) {
 			quoted = append(quoted, strings.TrimSpace(strings.TrimLeft(t, "│|")))
 		default:
 			plain = append(plain, t)
+			if len(plain) == 1 && commandPromptRE.MatchString(t) {
+				if cmd, n := borderlessCommand(rows[i+1:]); len(cmd) > 0 {
+					d.Command = strings.Join(cmd, "\n")
+					plain = append(plain, cmd...)
+					afterCommand = len(plain)
+					i += n
+				}
+			}
 		}
 	}
 	asks := len(plain) > 0 && strings.ContainsAny(plain[len(plain)-1], "?？")
 	// What is asked, in the order it is on screen, for Rev: which wrapped row holds the question mark moves with the
 	// pane's width, so Question and Detail are cut differently at another width (#5538).
 	asked := strings.Join(append(slices.Clone(quoted), plain...), "\n")
+	var detail []string
 	switch {
 	case len(quoted) > 0 && asks:
 		// A boxed note above a question that is asked in plain words (a permission prompt's warning): the note is
@@ -458,29 +552,32 @@ func describe(d *Dialog, lines []string, first int) {
 		d.Warning = joinWrapped(quoted)
 		asked = strings.Join(plain, "\n") // the warning is not in Rev
 		d.Question = plain[len(plain)-1]
-		d.Detail = strings.Join(plain[:len(plain)-1], "\n")
+		detail = plain[:len(plain)-1]
 	case len(quoted) > 0:
 		d.Question = joinWrapped(quoted)
-		d.Detail = strings.Join(plain, "\n")
+		detail = plain
 	case len(plain) > 0:
 		// The last line that asks something (a trust prompt ends in a "Security guide" link), else the last line.
 		q := len(plain) - 1
-		for i := len(plain) - 1; i >= 0; i-- {
+		for i := q; i >= afterCommand; i-- {
 			if strings.ContainsAny(plain[i], "?？") {
 				q = i
 				break
 			}
 		}
 		d.Question = plain[q]
-		d.Detail = strings.Join(append(slices.Clone(plain[:q]), plain[q+1:]...), "\n")
+		detail = append(slices.Clone(plain[:q]), plain[q+1:]...)
 	default:
 		d.Question, d.Header = d.Header, ""
 		asked = d.Question
 	}
-	// A shell command's permission prompt: "Bash command", the agent's words for it, the command in its box.
+	d.Detail = strings.Join(detail, "\n")
+	// A shell permission prompt puts its description before the dashed box or after the borderless command.
 	if above > 0 && commandPromptRE.MatchString(plain[0]) {
 		d.Command = box.text()
 		d.Description = joinWrapped(plain[1:above])
+	} else if afterCommand > 0 && afterCommand <= len(detail) {
+		d.Description = joinWrapped(detail[afterCommand:])
 	}
 	if strings.HasPrefix(d.Warning, "Dangerous rm operation") {
 		d.Risk = RiskDelete
@@ -490,6 +587,29 @@ func describe(d *Dialog, lines []string, first int) {
 
 // commandPromptRE is the first row of a permission prompt for a shell command.
 var commandPromptRE = lazyre.New(`^(Bash|PowerShell) command\b`)
+
+// borderlessCommand reads the consecutive pipe rows immediately under the heading. A blank or description row
+// separates them from any warning. Dashed prompts use their rules to delimit the command.
+func borderlessCommand(rows []string) (cmd []string, n int) {
+	for ; n < len(rows); n++ {
+		t := strings.TrimSpace(rows[n])
+		if t == "" && len(cmd) == 0 {
+			continue
+		}
+		row, ok := strings.CutPrefix(t, "│")
+		if !ok {
+			row, ok = strings.CutPrefix(t, "|")
+		}
+		if !ok {
+			break
+		}
+		cmd = append(cmd, strings.TrimPrefix(row, " "))
+	}
+	if len(cmd) > 0 && slices.ContainsFunc(rows[n:], func(l string) bool { return dashedRE.MatchString(strings.TrimSpace(l)) }) {
+		return nil, 0
+	}
+	return cmd, n
+}
 
 // command is the box a permission prompt draws a command in: its rows, and the width of the rules around it (the
 // pane's).
@@ -541,7 +661,7 @@ func displayWidth(s string) int {
 // refused.
 func hash(d *Dialog, asked, window string) {
 	h := sha256.New()
-	h.Write([]byte(squash(d.Header) + "\x00" + squash(asked)))
+	h.Write([]byte(squash(d.Header) + "\x00" + stoppedClocks(squash(asked))))
 	if window != "" {
 		h.Write([]byte("\x00" + window))
 	}
@@ -554,6 +674,19 @@ func hash(d *Dialog, asked, window string) {
 	}
 	d.Rev = hex.EncodeToString(h.Sum(nil))[:12]
 	legacyHash(d, window)
+}
+
+// countdownClockRE is the clock of Claude Code's countdown (deadlineRE) in what a dialog asks, white space squashed out:
+// "willautomaticallyblockthisrequestin1:58". Only a few letters may stand between the verb and "in", so a clock further on
+// in a command is not one.
+var countdownClockRE = lazyre.New(`(?i)(willautomatically(?:block|deny|allow|approve|accept|reject).{0,24}?in)\d+:\d{2}`)
+
+// stoppedClocks is asked (squashed) with the clock of every countdown in it stopped. describe keeps the countdown out of
+// what is asked; a row of it read as anything else (a layout describe does not know yet) would move Rev every second, and
+// every answer would be refused until the countdown answered for the user (#5265, #23309). Only the clock is left out:
+// the rest of the row is compared as before, and a dialog without a countdown hashes as it always has.
+func stoppedClocks(asked string) string {
+	return countdownClockRE.ReplaceAllString(asked, "${1}-:--")
 }
 
 // legacyHash sets LegacyRev: Rev as hubs and nodes before #5538 compute it, wrapped rows and all.

@@ -14,6 +14,7 @@ vi.hoisted(() => {
 const { getState, refresh, refreshTodos } = await import("../lib/store");
 const { getToken, setToken } = await import("../lib/api");
 const { TodosView } = await import("./Todos");
+const { Toasts } = await import("../ui/atoms");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const fixture: Todo = {
@@ -47,7 +48,7 @@ async function edit(name: Field, value: string) {
 const blur = async (name: Field) => { await act(async () => field(name).dispatchEvent(new FocusEvent("focusout", { bubbles: true }))); };
 const flush = async () => { for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); }); };
 const reload = async (full = false) => { await act(async () => { await (full ? refresh() : refreshTodos()); }); };
-const render = async (id = fixture.id) => { await act(async () => root.render(<TodosView selectedId={id} />)); };
+const render = async (id = fixture.id) => { await act(async () => root.render(<><TodosView selectedId={id} /><Toasts /></>)); };
 function commit(write: Write) {
   const todo = server.find((todo) => write.path === `/todos/${todo.id}`)!;
   Object.assign(todo, write.body);
@@ -61,7 +62,7 @@ beforeEach(async () => {
   setToken("synthetic-draft-owner-a");
   Object.assign(getState(), { todos: server.map((todo) => ({ ...todo })), todosLoaded: true, todosError: null, todosSupported: true, machines: [], sessions: {}, interactions: [], answered: {} });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
-    const path = String(url).replace("/api/v1", "");
+    const path = new URL(String(url), "http://hub").pathname.replace("/api/v1", "");
     if (init.method === "PATCH") {
       const write = { path, body: JSON.parse(String(init.body)) };
       writes.push(write);
@@ -74,6 +75,8 @@ beforeEach(async () => {
       readNext = undefined;
       return handler ? handler() : json({ todos: server.map((todo) => ({ ...todo })) });
     }
+    const todo = server.find((todo) => path === `/todos/${todo.id}`);
+    if (todo) return json({ todo });
     return json({});
   }));
   host = document.createElement("div");
@@ -204,7 +207,19 @@ it("clears blank notes, rejects a blank title and normalizes a valid title on bl
   expect(field("title").value).toBe("Trimmed checklist");
 });
 
-it.each(["success", "failure"])("retires old callbacks on task switch after late %s", async (result) => {
+it("flushes a dirty field on selection change and resets the detail scroll position", async () => {
+  const column = host.querySelector<HTMLElement>("[data-testid=todos-detail-column]")!;
+  column.scrollTop = 500;
+  await edit("notes", "Save on leaving");
+  await render("todo-other");
+  await flush();
+  expect(writes).toEqual([{ path: "/todos/todo-example", body: { notes: "Save on leaving" } }]);
+  expect(server[0].notes).toBe("Save on leaving");
+  expect(field("notes").value).toBe("Other requirements");
+  expect(column.scrollTop).toBe(0);
+});
+
+it.each(["success", "failure"])("handles a late %s for the original task without disrupting the new detail", async (result) => {
   const patch = deferred<Response>();
   patchNext = () => patch.promise;
   await edit("notes", "Old task snapshot");
@@ -216,11 +231,31 @@ it.each(["success", "failure"])("retires old callbacks on task switch after late
   await act(async () => patch.resolve(result === "success" ? commit(writes[0]) : json({ error: "Old task failed" }, 503)));
   await flush();
   expect(field("notes").value).toBe("New task draft");
-  expect(vi.mocked(fetch).mock.calls).toHaveLength(reads);
+  const next = vi.mocked(fetch).mock.calls.slice(reads).map(([url]) => String(url));
+  expect(next.sort()).toEqual(result === "success"
+    ? ["/api/v1/todos/todo-other", "/api/v1/todos?closed_limit=50&fields=list"]
+    : []);
+  if (result === "failure") expect(document.body.textContent).toContain("Old task failed");
   await blur("notes");
   expect(writes[1]).toEqual({ path: "/todos/todo-other", body: { notes: "New task draft" } });
   await render();
-  expect(field("notes").value).not.toBe("New task draft");
+  expect(field("notes").value).toBe("Old task snapshot");
+});
+
+it("flushes the latest unsent edit on leaving while a different snapshot is in flight", async () => {
+  const patch = deferred<Response>();
+  patchNext = () => patch.promise;
+  await edit("notes", "First snapshot");
+  await blur("notes");
+  await edit("notes", "Unsent replacement");
+  await render("todo-other");
+  expect(writes).toHaveLength(1);
+  await act(async () => patch.resolve(json({ error: "First snapshot failed" }, 503)));
+  await flush();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual({ path: "/todos/todo-example", body: { notes: "Unsent replacement" } });
+  expect(getState().todos.find((todo) => todo.id === fixture.id)?.notes).toBe("Unsent replacement");
+  expect(field("notes").value).toBe("Other requirements");
 });
 
 it("retires pending saves and resets drafts when a new owner reuses the same task id", async () => {

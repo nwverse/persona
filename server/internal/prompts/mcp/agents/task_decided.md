@@ -1,4 +1,4 @@
-Record the owner's needs_user choice; main chat or supervisor only. Quote their words and exact option; never guess. told_agent=true means already delivered (also direct Agent chat): record only. Otherwise send and record. Both settle the ask.
+Record the owner's needs_user choice or user_check Pass ("Pass"); main chat/supervisor only. Never guess.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -15,11 +15,15 @@ Record the owner's needs_user choice; main chat or supervisor only. Quote their 
     },
     "said": {
       "type": "string",
-      "description": "owner's words"
+      "description": "owner's exact words"
+    },
+    "quote": {
+      "type": "string",
+      "description": "owner message ID or exact words, verified; authorizes owner-only cancellation"
     },
     "told_agent": {
       "type": "boolean",
-      "description": "true: already delivered to the Agent, record only; false: relay and record"
+      "description": "true: already relayed, record only; false: relay too; both settle the ask"
     }
   }
 }

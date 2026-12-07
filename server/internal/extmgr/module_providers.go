@@ -1,0 +1,146 @@
+package extmgr
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
+)
+
+// Modules from extensions (#16254, docs/architecture/core-and-modules.md "Modules from extensions"): an installed
+// extension supplies a module's flag only when the host's own list (modapi.ExtensionModules) names its id and the
+// installation is the official one. What the package's manifest says never counts: it cannot name a module, and the
+// reserved features are dropped from what it publishes (extension_api.go).
+
+// moduleMarketWait bounds reading the markets for the report: the first report after a start may be the one that
+// reads them from the database.
+const moduleMarketWait = 10 * time.Second
+
+// reportModules are the approved installed extensions that supply a module, each with whether its flag is on now.
+func (h *Manager) reportModules() []extwire.ModuleProvider {
+	ps := h.extensions
+	if ps == nil {
+		return nil
+	}
+	var out []extwire.ModuleProvider
+	for _, m := range modapi.ExtensionModules() {
+		p := ps.reg.SnapshotExact(string(m.ID))
+		if p == nil {
+			continue
+		}
+		if !approvedModuleProvider(m, p.Record, h.marketSpec) {
+			continue
+		}
+		out = append(out, extwire.ModuleProvider{ID: extwire.ModuleID(m.ID), On: h.moduleProviderOn(m, p.Record)})
+	}
+	return out
+}
+
+// moduleProviderOn is moduleProviderOn plus the switch of a connector-point contribution: a module whose only
+// contribution is a connector (imessage -> connectors/imessage) has that contribution's switch at the connector's
+// own toggle (extension/contributions.go redirects it there), so turning the Messages connector off reports
+// module.imessage off too. Non-connector contributions keep the stored DisabledContributions rule.
+func (h *Manager) moduleProviderOn(m modapi.ExtensionModule, rec extension.Record) bool {
+	if !moduleProviderOn(m, rec, h.modules()) {
+		return false
+	}
+	for _, c := range m.Contributions {
+		point, id, ok := strings.Cut(c, "/")
+		if ok && point == "connectors" && !h.connectorSwitchShown(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// moduleConnectorSwitch reports whether connector id is the own switch of a connectors/<id> contribution of a
+// host-owned module provider (today imessage -> module.imessage). Flipping that connector changes moduleProviderOn,
+// so the connector-settings path must push a fresh report to the hub, as it does for the wechat connector.
+func moduleConnectorSwitch(id string) bool {
+	for _, m := range modapi.ExtensionModules() {
+		for _, c := range m.Contributions {
+			point, cid, ok := strings.Cut(c, "/")
+			if ok && point == "connectors" && cid == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// approvedModuleProvider: rec is the official installation of module m. It is the extension of m's id, a package
+// installed on this machine (not the built-in, not a remote plugin installed from remote: without a package; an
+// installed package whose program is attached, Record.AttachedPackage, still is one), from a market whose spec is the
+// official one (specOf: the spec of a market by id, false when there is none), verified with the official signing key
+// or a retired one (extension.Official). A local upload, a private market's package and a remote plugin never are.
+func approvedModuleProvider(m modapi.ExtensionModule, rec extension.Record, specOf func(id string) (string, bool)) bool {
+	return rec.ID == string(m.ID) && officialPackage(rec, specOf)
+}
+
+// officialPackage: rec is a package from the official market. It is a package installed on this machine (not a
+// built-in, not a remote plugin installed from remote: without a package; an installed package whose program is
+// attached, Record.AttachedPackage, still is one), from a market whose spec is the official one (specOf: the spec of a
+// market by id, false when there is none), verified with the official signing key or a retired one
+// (extension.Official). A local upload, a private market's package and a remote plugin never are.
+func officialPackage(rec extension.Record, specOf func(id string) (string, bool)) bool {
+	id := rec.ID
+	if rec.Source != extension.SourceInstalled || (rec.Remote != nil && !rec.AttachedPackage()) {
+		return false
+	}
+	mid := extension.FromMarket(rec.Origin)
+	if mid == "" || rec.Origin != extension.MarketOrigin(mid, id) {
+		return false
+	}
+	spec, ok := specOf(mid)
+	if !ok || !extension.IsOfficialMarket(spec) {
+		return false
+	}
+	return officialSigningKey(rec.MarketKey)
+}
+
+// officialSigningKey: key is the official market's signing key, current or retired.
+func officialSigningKey(key string) bool {
+	o := extension.Official
+	if key == "" || o.SigningKey == "" {
+		return false
+	}
+	return key == o.SigningKey || slices.Contains(o.PreviousSigningKeys, key)
+}
+
+// moduleProviderOn: the approved provider supplies module m's flag now: it is enabled, every contribution m needs is
+// on, and the modules setting leaves m on. Whether its program runs, or has a problem, does not count: the flag says
+// the owner's choice, and a program that is restarting keeps it.
+func moduleProviderOn(m modapi.ExtensionModule, rec extension.Record, sw moduleswitch.Set) bool {
+	if !rec.Enabled || !sw.On(string(m.ID)) {
+		return false
+	}
+	for _, c := range m.Contributions {
+		if slices.Contains(rec.DisabledContributions, c) {
+			return false
+		}
+	}
+	return true
+}
+
+// marketSpec is the spec of market id as the manager keeps it, false when there is none or the markets cannot be
+// read. It reads the markets once (marketsLoad) and takes only the markets' lock, never the registry's with it.
+func (h *Manager) marketSpec(id string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), moduleMarketWait)
+	defer cancel()
+	if h.marketsLoad(ctx) != nil {
+		return "", false
+	}
+	ms := h.marketsState()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	s := ms.byID[id]
+	if s == nil {
+		return "", false
+	}
+	return s.rec.Spec, true
+}

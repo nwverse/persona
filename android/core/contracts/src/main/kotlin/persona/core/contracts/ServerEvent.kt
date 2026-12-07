@@ -2,7 +2,10 @@
 
 package persona.core.contracts
 
+import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
+import persona.core.contracts.generated.CountsView
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
 import kotlinx.serialization.KSerializer
@@ -11,6 +14,9 @@ import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -62,7 +68,12 @@ data class Hello(
     @SerialName("min_app_build") val minAppBuild: Int? = null,
     /** Dedicated hub-owned receipt protocol version; an extension's feature string cannot establish trust. */
     @SerialName("message_send_state") val messageSendState: Int? = null,
-) : ServerEvent
+    /** The pictures a message may carry; older hubs use the same documented defaults, not a four-picture cap. */
+    @SerialName("image_limits") val imageLimits: ImageLimitsTable? = null,
+) : ServerEvent {
+    fun imageLimitsFor(agent: String? = null): ImageLimits =
+        (imageLimits ?: ImageLimitsTable.Standard).forAgent(agent)
+}
 
 @KeepGeneratedSerializer
 @Serializable(with = HubMeshSerializer::class)
@@ -93,6 +104,9 @@ data class ItemsEvent(
     val backlog: Boolean = false,
     @SerialName("has_more") val hasMore: Boolean? = null,
     @SerialName("more_after") val moreAfter: Boolean = false,
+    @SerialName("tail_branches") val tailBranches: List<TailBranch>? = null,
+    /** True when the hub pushed a degraded fallback snapshot rather than an authoritative page. */
+    val fallback: Boolean = false,
 ) : ServerEvent
 
 @KeepGeneratedSerializer
@@ -118,9 +132,25 @@ data class MessageSendStateEvent(
     @kotlinx.serialization.Transient val socketGeneration: Long? = null,
 ) : ServerEvent
 
+/** Decodes an optional boolean flag tolerantly: only JSON boolean `true` reads as true; other shapes read as false. */
+object LenientTrueBooleanSerializer : KSerializer<Boolean> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("LenientTrueBoolean", PrimitiveKind.BOOLEAN)
+    override fun deserialize(decoder: Decoder): Boolean {
+        val jsonDecoder = decoder as? JsonDecoder ?: return runCatching { decoder.decodeBoolean() }.getOrDefault(false)
+        val primitive = jsonDecoder.decodeJsonElement() as? JsonPrimitive ?: return false
+        return !primitive.isString && primitive.booleanOrNull == true
+    }
+    override fun serialize(encoder: Encoder, value: Boolean) = encoder.encodeBoolean(value)
+}
+
 /** A bounded runtime list invalidation hint, never a completed HTTP baseline. */
 @Serializable
-data class SessionsListEvent(val revision: String) : ServerEvent
+data class SessionsListEvent(
+    val revision: String,
+    @SerialName("space_order")
+    @Serializable(with = LenientTrueBooleanSerializer::class)
+    val spaceOrder: Boolean = false,
+) : ServerEvent
 
 @KeepGeneratedSerializer
 @Serializable(with = MachinesEventSerializer::class)
@@ -158,6 +188,9 @@ data class InteractionResolvedEvent(
     val reason: String? = null,
     /** By question text; raw, so a value that is not text drops alone and not the whole answer (iOS `Delegated.answers(in:)`). */
     @SerialName("answers") val answersJson: JsonElement? = null,
+    /** The occurrence that ended; absent from an older hub, whose ID-only behavior stays unchanged. */
+    @WireTime @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("answer_delivery") val answerDelivery: String? = null,
 ) : ServerEvent {
     val byAssistant: Boolean get() = answeredBy == DelegatedAnswer.ASSISTANT
     val answers: Map<String, String> get() = textValues(answersJson)
@@ -214,6 +247,7 @@ data class NotifyEvent(
     val quiet: Boolean = false,
     /** An extension's page and declared notification buttons; absent on older hubs and ordinary alerts. */
     @SerialName("extension_notification") val extensionNotification: ExtensionNotification? = null,
+    @SerialName("delivery_id") val deliveryId: String? = null,
 ) : ServerEvent
 
 /**
@@ -260,6 +294,14 @@ data class KnowledgeSelectionEvent(val manager: String? = null) : ServerEvent
 @Serializable
 data class SavedPromptsEvent(val manager: String? = null) : ServerEvent
 
+/** One assistant's starred messages changed. An absent manager names the hub's default assistant. */
+@Serializable
+data class StarredMessagesEvent(val manager: String? = null) : ServerEvent
+
+/** Content-free invalidation for one logical conversation's Conversation Topics board. */
+@Serializable
+data class ConversationTopicsEvent(val conversation: String, val version: Long = 0) : ServerEvent
+
 /**
  * An extension's install, upgrade or uninstall moved on (docs/protocol/protocol.md "Extension install, upgrade and uninstall progress"): only to a client
  * that says `extension_operations`, and not replayed after a reconnect (the page lists them again).
@@ -284,6 +326,38 @@ data class ExtensionAuthEvent(val extension: String, val auth: persona.core.cont
 data object DirectionsEvent : ServerEvent
 
 /**
+ * The assistant's Dashboards places changed (#15017, `assistant_pages`, payload `{}`): a page was kept, pinned,
+ * unpinned, renamed, removed or restored, or the switch in Settings › Assistant was turned. Only from a hub that
+ * says `assistant_pages`; the clients read the extension places list (`GET /api/v1/extensions/-/ui`) again.
+ */
+data object AssistantPagesEvent : ServerEvent
+
+/**
+ * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
+ * carries whichever of `start`, `pages`, and `overview` changed so every device updates at once.
+ */
+@Serializable
+data class NavigationEvent(
+    val start: String? = null,
+    val pages: SidebarPrefs? = null,
+    val overview: JsonElement? = null,
+) : ServerEvent
+
+/** Broadcast when the default manager updates the Workspace Board (`server/internal/assistant/workspace_board.go`). */
+@Serializable
+data class WorkspaceBoardEvent(
+    val revision: Long? = null,
+    val manager: String? = null,
+) : ServerEvent
+
+/** Broadcast when the Workspace Board enabled switch changes (`server/internal/assistant/workspace_board_settings.go`). */
+@Serializable
+data class WorkspaceBoardSettingsEvent(
+    val enabled: Boolean? = null,
+    val manager: String? = null,
+) : ServerEvent
+
+/**
  * Whose an extension push is (`extension_ui`, `extension_operation`, `extension_auth`): the hub puts a top-level
  * `manager` on every manager's but the assistant's it starts, so none is the assistant's (docs/assistant/managers.md,
  * the same extension id under several managers, #1834).
@@ -296,7 +370,35 @@ fun pushManager(manager: String?): String = manager?.takeIf { it.isNotBlank() } 
  */
 data object ManagersEvent : ServerEvent
 
+/**
+ * Hub relay of one manager's canonical counts view (docs/protocol/counts.md, "The hub's relay").
+ * [view] is null when the manager's connection to the hub ended; clients retain their last kept view.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = CountsEventSerializer::class)
+data class CountsEvent(
+    val manager: String = "",
+    val view: CountsView? = null,
+) : ServerEvent
+
 data object UnknownEvent : ServerEvent
+
+/** A malformed optional `pages` payload is ignored instead of wiping the arrangement or dropping the event. */
+private fun decodeWorkspaceBoardEvent(obj: JsonObject): WorkspaceBoardEvent = WorkspaceBoardEvent(
+    revision = (obj["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull,
+    manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+)
+
+private fun decodeWorkspaceBoardSettingsEvent(obj: JsonObject): WorkspaceBoardSettingsEvent = WorkspaceBoardSettingsEvent(
+    enabled = (obj["enabled"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull,
+    manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+)
+
+private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
+    start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+    pages = decodeSidebarPrefsOrNull(obj["pages"]),
+    overview = obj["overview"]?.takeUnless { it is JsonNull },
+)
 
 /** A malformed optional extension payload degrades to the ordinary alert instead of dropping the whole event. */
 private fun decodeNotifyEvent(json: Json, obj: JsonObject): NotifyEvent {
@@ -354,6 +456,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "hub_update" -> input.json.decodeFromJsonElement<HubUpdateEvent>(obj)
             "kb_selection" -> input.json.decodeFromJsonElement<KnowledgeSelectionEvent>(obj)
             "managers" -> ManagersEvent
+            "counts" -> decodeCountsEvent(obj)
             "subscription" -> input.json.decodeFromJsonElement<SubscriptionEvent>(obj)
             "extension_operation" -> input.json.decodeFromJsonElement<ExtensionOperationEvent>(obj).also {
                 require(it.operation.id.isNotEmpty()) { "An operation has its id" }
@@ -373,12 +476,23 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "todos" -> input.json.decodeFromJsonElement<TodosEvent>(obj)
             "assistant_feed" -> input.json.decodeFromJsonElement<AssistantFeedEvent>(obj)
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
+            "assistant_starred" -> input.json.decodeFromJsonElement<StarredMessagesEvent>(obj)
+            "conversation_topics" -> input.json.decodeFromJsonElement<ConversationTopicsEvent>(obj).also {
+                require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
+            }
             "directions" -> DirectionsEvent
+            "assistant_pages" -> AssistantPagesEvent
+            "navigation" -> decodeNavigationEvent(obj)
+            "workspace_board" -> decodeWorkspaceBoardEvent(obj)
+            "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
             "assistant_view" -> input.json.decodeFromJsonElement<AssistantViewEvent>(obj)
             "assistant_view_action" -> input.json.decodeFromJsonElement<AssistantViewActionEvent>(obj)
             "assistant_view_block" -> input.json.decodeFromJsonElement<AssistantViewBlockEvent>(obj).also {
                 require(it.conversation.isNotEmpty() && it.key.isNotEmpty()) { "A block names its conversation and key" }
+            }
+            "assistant_surface_stream" -> input.json.decodeFromJsonElement<AssistantSurfaceStreamEvent>(obj).also {
+                require(it.conversation.isNotEmpty() && it.surfaceId.isNotEmpty()) { "A surface stream names its conversation and surface_id" }
             }
             "personas" -> input.json.decodeFromJsonElement<PersonasEvent>(obj)
             "look" -> input.json.decodeFromJsonElement<LookEvent>(obj).let {
@@ -420,6 +534,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is HubUpdateEvent -> "hub_update" to output.json.encodeToJsonElement(value)
             is KnowledgeSelectionEvent -> "kb_selection" to output.json.encodeToJsonElement(value)
             ManagersEvent -> "managers" to JsonObject(emptyMap())
+            is CountsEvent -> "counts" to buildJsonObject {
+                put("manager", value.manager)
+                put("view", value.view?.let { CountsWireJson.encodeToJsonElement(CountsView.serializer(), it) } ?: JsonNull)
+            }
             is SubscriptionEvent -> "subscription" to output.json.encodeToJsonElement(value)
             is ExtensionOperationEvent -> "extension_operation" to output.json.encodeToJsonElement(value)
             is ExtensionAuthEvent -> "extension_auth" to output.json.encodeToJsonElement(value)
@@ -433,11 +551,18 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is TodosEvent -> "todos" to output.json.encodeToJsonElement(value)
             is AssistantFeedEvent -> "assistant_feed" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
+            is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
+            is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
+            is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
+            is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
+            is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
+            AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)
             is AssistantViewActionEvent -> "assistant_view_action" to output.json.encodeToJsonElement(value)
             is AssistantViewBlockEvent -> "assistant_view_block" to output.json.encodeToJsonElement(value)
+            is AssistantSurfaceStreamEvent -> "assistant_surface_stream" to output.json.encodeToJsonElement(value)
             is PersonasEvent -> "personas" to output.json.encodeToJsonElement(value)
             is LookEvent -> "look" to output.json.encodeToJsonElement(value)
             is DesktopsEvent -> "desktops" to output.json.encodeToJsonElement(value)
@@ -450,7 +575,29 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
     }
 }
 
-object HelloSerializer : WireSerializer<Hello>(Hello.generatedSerializer())
+private fun decodeCountsEvent(obj: JsonObject): ServerEvent {
+    val manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+        ?: return UnknownEvent
+    val rawView = obj["view"] ?: return UnknownEvent
+    if (rawView is JsonNull) return CountsEvent(manager = manager, view = null)
+    val parsed = parseCountsView(rawView) ?: return UnknownEvent
+    return CountsEvent(manager = manager, view = parsed)
+}
+
+object CountsEventSerializer : WireSerializer<CountsEvent>(CountsEvent.generatedSerializer())
+
+object HelloSerializer : WireSerializer<Hello>(Hello.generatedSerializer()) {
+    override fun deserialize(decoder: Decoder): Hello {
+        val input = decoder as? JsonDecoder ?: throw SerializationException("Wire models require JSON")
+        val obj = input.decodeJsonElement() as? JsonObject ?: throw SerializationException("Expected hello object")
+        val limits = parseImageLimitsTable(obj["image_limits"])
+        val withoutLimits = JsonObject(obj.filterKeys { it != "image_limits" })
+        return input.json.decodeFromJsonElement(
+            object : WireSerializer<Hello>(Hello.generatedSerializer()) {},
+            withoutLimits,
+        ).copy(imageLimits = limits)
+    }
+}
 object HubMeshSerializer : WireSerializer<HubMesh>(HubMesh.generatedSerializer())
 object MeshHubSerializer : WireSerializer<MeshHub>(MeshHub.generatedSerializer())
 object ItemsEventSerializer : WireSerializer<ItemsEvent>(ItemsEvent.generatedSerializer())

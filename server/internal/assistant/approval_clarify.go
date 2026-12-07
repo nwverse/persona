@@ -12,6 +12,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,6 +22,7 @@ import (
 // operation.
 type preparedApproval struct {
 	op           approvalops.Operation
+	durable      *approvalops.Durable // non-nil once persisted in prepared_approvals (#21461)
 	caller       context.Context
 	outcome      approvalops.Outcome
 	result       proto.Resolution
@@ -30,6 +32,7 @@ type preparedApproval struct {
 
 	clarified  bool
 	waiting    bool // its decision window ended unanswered and it was kept for the owner (keepWaiting)
+	ownerSpoke bool // an owner message arrived before startPreparedTimer armed the initial wait
 	release    chan struct{}
 	attempt    *clarifyAttempt
 	terminal   bool
@@ -37,6 +40,8 @@ type preparedApproval struct {
 
 	decisionTimer    *time.Timer
 	pauseTimer       *time.Timer
+	staleTimer       *time.Timer
+	decisionGen      uint64    // bumped whenever decisionTimer is stopped or replaced
 	decisionDeadline time.Time // current effective decision deadline while not paused
 	remaining        time.Duration
 	paused           bool
@@ -60,6 +65,9 @@ type clarifyAttempt struct {
 	clientMsgID string
 	text        string
 	originKey   string
+	sending     bool
+	turnStarted bool
+	turnEnded   bool
 }
 
 type clarifyDelivery struct {
@@ -86,6 +94,8 @@ var (
 	approvalInitialWait = 75 * time.Second
 	// approvalWaitingWindow is how long a prepared card stays pending after the original tool call returned unanswered.
 	approvalWaitingWindow = 24 * time.Hour
+	// approvalStaleNoticeAfter is how old a drafted prepared approval card must be before showing its drafted-age notice.
+	approvalStaleNoticeAfter = time.Hour
 )
 
 // waitPreparedCard registers an authoritative prepared approval. The original
@@ -94,6 +104,9 @@ var (
 func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
 	if reservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
 		return approvalops.Outcome{}, errClarifyUnavailable
+	}
+	if proto.InternalMaintenanceApproval(ix) {
+		return s.waitOneShotPreparedCard(ctx, ix, op)
 	}
 	live := ix.MachineID != "" && ix.SessionID != ""
 	if live {
@@ -117,7 +130,7 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if !live {
 		return s.waitOneShotPreparedCard(ctx, ix, op)
 	}
-	state := &preparedApproval{op: op, caller: ctx, release: make(chan struct{}), deliveries: map[string]clarifyDelivery{}, decisionDeadline: ix.ExpiresAt}
+	state := &preparedApproval{op: op, caller: ctx, release: make(chan struct{}), deliveries: map[string]clarifyDelivery{}}
 	ix.CanClarify = true
 	_, err := s.waitInteractionPrepared(ctx, s.ownCard(ctx, ix), state)
 	if errors.Is(err, errApprovalClarifying) {
@@ -141,8 +154,10 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 // awaitPrepared releases only the original tool call on clarification. Final
 // resolution, expiry and replacement still finish the interaction normally.
 // Every waiter listens to the broadcast, never the one-shot p.done: a snapshot
-// waiter cannot steal the original caller's terminal result.
-func (s *Service) awaitPrepared(ctx context.Context, p *pending) (proto.Resolution, error) {
+// waiter cannot steal the original caller's terminal result. An auxiliary
+// snapshot waiter's cancellation detaches only that waiter; the original
+// caller owns the prepared operation's cancellation lifecycle.
+func (s *Service) awaitPrepared(ctx context.Context, p *pending, auxiliary bool) (proto.Resolution, error) {
 	s.fleet.mu.Lock()
 	if p.resolved == nil {
 		p.resolved = make(chan struct{})
@@ -153,7 +168,7 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending) (proto.Resoluti
 		s.fleet.mu.Lock()
 		r := p.prepared.result
 		s.fleet.mu.Unlock()
-		s.finishInteraction(p.ix.ID)
+		s.finishPending(p)
 		return r, nil
 	}
 	// Prefer an already published terminal result over a clarification release
@@ -177,7 +192,7 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending) (proto.Resoluti
 		s.fleet.mu.Lock()
 		settled := p.claimed || p.prepared.terminal
 		orphaned := false
-		if !settled && p.ix.Resumable && s.fleet.interactions[p.ix.ID] == p {
+		if !settled && !auxiliary && p.ix.Resumable && p.prepared.durable == nil && s.fleet.interactions[p.ix.ID] == p {
 			orphaned = s.orphanLocked(p)
 		}
 		s.fleet.mu.Unlock()
@@ -187,6 +202,11 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending) (proto.Resoluti
 			// card that has already finished.
 			<-resolved
 			return terminal()
+		}
+		if auxiliary {
+			// The snapshot stopped asking for this card. Its auxiliary waiter
+			// leaves, but the original operation and owner card remain pending.
+			return proto.Resolution{Dismiss: true}, nil
 		}
 		if orphaned {
 			// Match the ordinary hook waiter: a transient disconnect does not
@@ -201,20 +221,66 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending) (proto.Resoluti
 // startPreparedTimer is called after the card is registered and announced.
 func (s *Service) startPreparedTimer(p *pending) {
 	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if p.prepared == nil || p.prepared.terminal {
+	a := p.prepared
+	if a == nil || a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p || a.paused || a.clarified {
+		s.fleet.mu.Unlock()
 		return
 	}
-	wait := min(max(0, time.Until(p.ix.ExpiresAt)), approvalInitialWait)
-	p.prepared.decisionTimer = time.AfterFunc(wait, func() {
-		s.expirePrepared(p)
+	if persistentOwnerProposal(p.ix) {
+		if a.decisionTimer != nil {
+			a.decisionTimer.Stop()
+			a.decisionTimer = nil
+		}
+		a.decisionGen++
+		s.fleet.mu.Unlock()
+		return
+	}
+	if !p.ix.ExpiresAt.IsZero() {
+		a.decisionDeadline = p.ix.ExpiresAt
+	}
+	if a.decisionDeadline.IsZero() {
+		s.fleet.mu.Unlock()
+		return
+	}
+	if a.decisionTimer != nil {
+		a.decisionTimer.Stop()
+	}
+	a.decisionGen++
+	gen := a.decisionGen
+	wait := min(max(0, time.Until(a.decisionDeadline)), approvalInitialWait)
+	a.decisionTimer = time.AfterFunc(wait, func() {
+		s.expirePreparedGen(p, gen)
 	})
+	detachNow := a.ownerSpoke && p.ix.Detachable && p.orphaned == nil && a.caller.Err() == nil
+	a.ownerSpoke = false
+	s.fleet.mu.Unlock()
+	if detachNow {
+		go s.detachPreparedGen(p, gen, false)
+	}
 }
 
 func (s *Service) expirePrepared(p *pending) {
 	s.fleet.mu.Lock()
+	var gen uint64
+	if p != nil && p.prepared != nil {
+		gen = p.prepared.decisionGen
+	}
+	s.fleet.mu.Unlock()
+	s.expirePreparedGen(p, gen)
+}
+
+func (s *Service) expirePreparedGen(p *pending, gen uint64) {
+	if p == nil {
+		return
+	}
+	s.fleet.mu.Lock()
+	a := p.prepared
+	if a == nil || a.decisionGen != gen {
+		s.fleet.mu.Unlock()
+		return
+	}
 	orphaned := false
-	if a := p.prepared; p.ix.Resumable && a != nil && !a.clarified && !p.claimed &&
+	if p.ix.Resumable && a.durable == nil && !a.clarified && !p.claimed &&
 		s.fleet.interactions[p.ix.ID] == p && a.caller.Err() != nil {
 		// The disconnect and initial-wait callbacks can race. Start the same
 		// reconnect grace here when the caller has gone but awaitPrepared has not
@@ -228,24 +294,40 @@ func (s *Service) expirePrepared(p *pending) {
 		// prepared.caller and lets a later initial wait complete normally.
 		return
 	}
-	if s.keepWaiting(p) {
+	if s.keepWaitingGen(p, gen) {
 		return
 	}
-	s.endPreparedIf(p, "expired", "", func(a *preparedApproval) bool { return !a.paused })
+	s.endPreparedIf(p, "expired", "", func(a *preparedApproval) bool {
+		return !a.paused && a.decisionGen == gen
+	})
 }
 
-// keepWaiting is the end of an unanswered card's first decision window. The card is not taken off the apps: the
+// keepWaitingGen is the end of an unanswered card's first decision window. The card is not taken off the apps: the
 // owner may have had no notification at all (no working push, the app in the background) and only sees it when they
 // open the Persona app or the web. Its original tool call returns a non-final result (approvalops.WaitingText), the
 // card stays pending for approvalWaitingWindow more with its new deadline told to the apps (no second push), and its
 // final outcome reaches the conversation through the approval journal, as after a question. It keeps nothing waiting
-// when the caller already went away, once the card has clarified (its own timing applies) or ended. False: expire.
-func (s *Service) keepWaiting(p *pending) bool {
+// when the caller already went away, once the card has clarified (its own timing applies), superseded, or ended. False: expire.
+func (s *Service) keepWaitingGen(p *pending, gen uint64) bool {
+	return s.detachPreparedGen(p, gen, true)
+}
+
+func (s *Service) detachPreparedGen(p *pending, gen uint64, expireOnError bool) bool {
+	// A scheduled task's own conversation has nobody present to continue the turn
+	// between rounds. Let its detachable card expire at the initial window instead
+	// of retaining a needs-you session that makes every later round skip as busy.
+	// Classification reads settings and the schedule book, so it runs without mu.
+	s.fleet.mu.Lock()
+	detachable, machineID, sessionID := p.ix.Detachable, p.ix.MachineID, p.ix.SessionID
+	s.fleet.mu.Unlock()
+	if detachable && s.dispatchConversationClass(context.Background(), machineID, sessionID) == dispatchClassScheduled {
+		return false
+	}
 	for {
 		s.fleet.mu.Lock()
 		a := p.prepared
 		if a == nil || a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p || a.clarified || a.paused ||
-			a.caller.Err() != nil {
+			a.decisionGen != gen || a.caller.Err() != nil {
 			s.fleet.mu.Unlock()
 			return false
 		}
@@ -258,34 +340,257 @@ func (s *Service) keepWaiting(p *pending) bool {
 		attempt := &clarifyAttempt{done: make(chan struct{}), first: true}
 		a.attempt = attempt
 		ix := p.ix
+		hasDurable := a.durable != nil
 		s.fleet.mu.Unlock()
 
-		err := s.approvalJournalStarted(context.Background(), ix)
-		s.fleet.mu.Lock()
-		a.attempt = nil
-		close(attempt.done)
-		ended := a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p
-		if err != nil || ended || a.caller.Err() != nil {
-			s.fleet.mu.Unlock()
+		deadline := time.Now().Add(approvalWaitingWindow).UTC()
+		var waitingUntil time.Time
+		if ix.Resumable && (ix.Detachable || hasDurable) {
+			waitingUntil = deadline
+		}
+		err := s.startApprovalJournal(context.Background(), ix, waitingUntil)
+		if err == nil {
+			err = s.updateInteractionDeadline(context.Background(), ix.ID, ix.CreatedAt, deadline)
+			if err == nil && hasDurable {
+				err = s.updatePreparedApprovalExpiry(context.Background(), p, deadline)
+			}
 			if err != nil {
-				s.logf("approval %s: could not keep the unanswered card waiting, it expires: %v", ix.ID, err)
+				// approvalJournalStarted succeeded, so balance its new entry before
+				// this card expires. A failed start already removed that entry.
+				s.approvalJournalAborted(context.Background(), ix)
+			}
+		}
+		s.fleet.mu.Lock()
+		ended := a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p
+		stale := a.decisionGen != gen
+		if err != nil || ended || stale || a.caller.Err() != nil {
+			if err != nil {
+				a.attempt = nil
+				close(attempt.done)
+				s.fleet.mu.Unlock()
+				if expireOnError {
+					s.logf("approval %s: could not keep the unanswered card waiting, it expires: %v", ix.ID, err)
+				} else {
+					s.logf("approval %s: could not detach waiting card on owner message, keeping initial wait: %v", ix.ID, err)
+				}
 				return false
 			}
-			s.approvalJournalAborted(context.Background(), ix.ID)
-			return ended // ended meanwhile: nothing more to do; its caller gone: it expires as before
+			// Keep a.attempt held while rolling back the unused journal entry so a
+			// waiting resolvePreparedAnswer cannot race approvalJournalApplying with
+			// approvalJournalAborted.
+			s.fleet.mu.Unlock()
+			s.approvalJournalAborted(context.Background(), ix)
+			s.fleet.mu.Lock()
+			a.attempt = nil
+			close(attempt.done)
+			s.fleet.mu.Unlock()
+			return ended || stale // ended/superseded meanwhile: nothing more to do; its caller gone: it expires as before
 		}
+		a.attempt = nil
+		close(attempt.done)
 		a.clarified, a.waiting = true, true
-		p.ix.ExpiresAt = time.Now().Add(approvalWaitingWindow).UTC()
+		p.ix.ExpiresAt = deadline
 		a.decisionDeadline = p.ix.ExpiresAt
 		ix = p.ix
 		if a.decisionTimer != nil {
 			a.decisionTimer.Stop()
 		}
-		a.decisionTimer = time.AfterFunc(approvalWaitingWindow, func() { s.expirePrepared(p) })
+		a.decisionGen++
+		nextGen := a.decisionGen
+		a.decisionTimer = time.AfterFunc(approvalWaitingWindow, func() { s.expirePreparedGen(p, nextGen) })
+		s.armPreparedStaleTimerLocked(p)
 		s.fleet.mu.Unlock()
 		s.show(ix) // the apps keep the card, with its new deadline
+		s.armPendingReminder(ix)
 		close(a.release)
 		return true
+	}
+}
+
+func stopPreparedTimersLocked(a *preparedApproval) {
+	if a == nil {
+		return
+	}
+	if a.decisionTimer != nil {
+		a.decisionTimer.Stop()
+		a.decisionTimer = nil
+	}
+	if a.pauseTimer != nil {
+		a.pauseTimer.Stop()
+		a.pauseTimer = nil
+	}
+	if a.staleTimer != nil {
+		a.staleTimer.Stop()
+		a.staleTimer = nil
+	}
+}
+
+// armPreparedStaleTimerLocked schedules a silent card refresh at the next whole-hour mark
+// after CreatedAt (starting at approvalStaleNoticeAfter) so live clients and the hub's cached
+// pending card show an up-to-date "Drafted X hours ago" notice without sending a second push.
+func (s *Service) armPreparedStaleTimerLocked(p *pending) {
+	if p == nil || p.prepared == nil {
+		return
+	}
+	a := p.prepared
+	if a.staleTimer != nil {
+		a.staleTimer.Stop()
+		a.staleTimer = nil
+	}
+	if a.terminal || p.claimed || p.ix.CreatedAt.IsZero() || p.ix.Secret || approvalStaleNoticeAfter <= 0 {
+		return
+	}
+	now := time.Now()
+	age := now.Sub(p.ix.CreatedAt)
+	var fireAt time.Time
+	if age < approvalStaleNoticeAfter {
+		fireAt = p.ix.CreatedAt.Add(approvalStaleNoticeAfter)
+	} else {
+		nextHours := int(age/time.Hour) + 1
+		fireAt = p.ix.CreatedAt.Add(time.Duration(nextHours) * time.Hour)
+	}
+	if !a.paused && !persistentOwnerProposal(p.ix) && !a.decisionDeadline.IsZero() && !fireAt.Before(a.decisionDeadline) {
+		return
+	}
+	a.staleTimer = time.AfterFunc(max(0, fireAt.Sub(now)), func() {
+		s.refreshPreparedStaleness(p)
+	})
+}
+
+func (s *Service) refreshPreparedStaleness(p *pending) {
+	if p == nil {
+		return
+	}
+	s.fleet.mu.Lock()
+	a := p.prepared
+	if a == nil || a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p {
+		s.fleet.mu.Unlock()
+		return
+	}
+	ix := p.displayInteraction()
+	s.armPreparedStaleTimerLocked(p)
+	s.fleet.mu.Unlock()
+	s.show(ix)
+}
+
+func approvalDraftAgeNotice(lang i18n.Lang, createdAt, now time.Time) string {
+	if createdAt.IsZero() || approvalStaleNoticeAfter <= 0 {
+		return ""
+	}
+	age := now.Sub(createdAt)
+	if age < approvalStaleNoticeAfter {
+		return ""
+	}
+	hours := max(1, int(age/time.Hour))
+	return i18n.T(lang, "assistant-outbound.drafted_hours_ago", i18n.Args{"count": hours})
+}
+
+func applyPreparedStalenessNotice(ix proto.Interaction, lang i18n.Lang, now time.Time) proto.Interaction {
+	notice := approvalDraftAgeNotice(lang, ix.CreatedAt, now)
+	if notice == "" {
+		return ix
+	}
+	if ix.Summary == "" {
+		ix.Summary = notice
+		return ix
+	}
+	if ix.Summary == notice || strings.HasPrefix(ix.Summary, notice+"\n") {
+		return ix
+	}
+	ix.Summary = notice + "\n\n" + ix.Summary
+	return ix
+}
+
+func (s *Service) withPreparedStaleness(ix proto.Interaction) proto.Interaction {
+	if ix.Kind != proto.IxPermission || !ix.CanClarify || ix.CreatedAt.IsZero() || ix.Secret {
+		return ix
+	}
+	lang := i18n.Default
+	if s != nil && s.hub != nil {
+		lang = s.lang(context.Background())
+	}
+	return applyPreparedStalenessNotice(ix, lang, time.Now())
+}
+
+// Both new questions and decisions claim this window under fleet.mu. A late
+// timer cannot extend a released card's deadline by accepting either one.
+func detachedWaitElapsedLocked(p *pending) bool {
+	a := p.prepared
+	return a != nil && a.waiting && !a.paused && !persistentOwnerProposal(p.ix) && !a.decisionDeadline.IsZero() && !a.decisionDeadline.After(time.Now())
+}
+
+type clarifyingCardKey struct{}
+
+func withClarifyingCard(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, clarifyingCardKey{}, id)
+}
+
+func clarifyingCardOf(ctx context.Context) string {
+	id, _ := ctx.Value(clarifyingCardKey{}).(string)
+	return id
+}
+
+// detachPendingApprovalsOnOwnerMessage moves any unanswered Detachable approval
+// card for (machine, session) out of its initial synchronous wait into the
+// retained approvalWaitingWindow state so the blocked tool call releases the
+// turn promptly for the owner's new message. The card stays pending in the UI
+// and is never cancelled; non-detachable cards and scheduled conversations are
+// untouched. Runs asynchronously so owner sends never block or fail on storage.
+func (s *Service) detachPendingApprovalsOnOwnerMessage(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	type candidate struct {
+		p         *pending
+		machineID string
+		gen       uint64
+	}
+	s.fleet.mu.Lock()
+	var candidates []candidate
+	for _, p := range s.fleet.interactions {
+		a := p.prepared
+		if a == nil || !p.ix.Detachable || p.ix.SessionID != session {
+			continue
+		}
+		if a.terminal || p.claimed || a.clarified || a.paused || p.orphaned != nil || a.caller.Err() != nil {
+			continue
+		}
+		candidates = append(candidates, candidate{p: p, machineID: p.ix.MachineID, gen: a.decisionGen})
+	}
+	s.fleet.mu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+	var ready []candidate
+	for _, c := range candidates {
+		if c.machineID != machine && !s.sameMachine(c.machineID, machine) {
+			continue
+		}
+		if c.gen == 0 {
+			// Registration (record/announce) has not reached startPreparedTimer yet.
+			// Re-check under fleet.mu so startPreparedTimer detaches once recorded.
+			s.fleet.mu.Lock()
+			a := c.p.prepared
+			if a != nil && s.fleet.interactions[c.p.ix.ID] == c.p &&
+				!a.terminal && !c.p.claimed && !a.clarified && !a.paused &&
+				c.p.orphaned == nil && a.caller.Err() == nil {
+				if a.decisionGen == 0 {
+					a.ownerSpoke = true
+				} else {
+					c.gen = a.decisionGen
+					ready = append(ready, c)
+				}
+			}
+			s.fleet.mu.Unlock()
+			continue
+		}
+		ready = append(ready, c)
+	}
+	if len(ready) == 0 {
+		return
+	}
+	for _, c := range ready {
+		go s.detachPreparedGen(c.p, c.gen, false)
 	}
 }
 
@@ -323,10 +628,15 @@ func (s *Service) pausePreparedLocked(p *pending) bool {
 		return false
 	}
 	now := time.Now()
+	if a.decisionDeadline.IsZero() && !p.ix.ExpiresAt.IsZero() {
+		a.decisionDeadline = p.ix.ExpiresAt
+	}
 	a.remaining = max(0, a.decisionDeadline.Sub(now))
 	if a.decisionTimer != nil {
 		a.decisionTimer.Stop()
+		a.decisionTimer = nil
 	}
+	a.decisionGen++
 	a.paused = true
 	a.pauseStarted = now
 	p.ix.ExpiresAt = now.Add(clarificationPauseBudget - a.pausedTotal).UTC()
@@ -356,7 +666,7 @@ func (s *Service) armPauseBudgetLocked(p *pending) {
 // tells clients the resumed decision deadline without another arrival or push.
 func (s *Service) resumePreparedLocked(p *pending) (proto.Interaction, bool) {
 	a := p.prepared
-	if !a.paused || a.terminal || a.attempt != nil || a.questionSeq != a.acceptedSeq || a.acceptedSeq != a.answeredSeq || len(a.channelRuns) != 0 {
+	if !a.paused || a.terminal || p.claimed || s.fleet.interactions[p.ix.ID] != p || a.attempt != nil || a.questionSeq != a.acceptedSeq || a.acceptedSeq != a.answeredSeq || len(a.channelRuns) != 0 {
 		return proto.Interaction{}, false
 	}
 	now := time.Now()
@@ -366,9 +676,14 @@ func (s *Service) resumePreparedLocked(p *pending) (proto.Interaction, bool) {
 		a.pauseTimer.Stop()
 		a.pauseTimer = nil
 	}
+	if a.decisionTimer != nil {
+		a.decisionTimer.Stop()
+	}
+	a.decisionGen++
+	gen := a.decisionGen
 	a.decisionDeadline = now.Add(a.remaining).UTC()
 	p.ix.ExpiresAt = a.decisionDeadline
-	a.decisionTimer = time.AfterFunc(a.remaining, func() { s.expirePrepared(p) })
+	a.decisionTimer = time.AfterFunc(a.remaining, func() { s.expirePreparedGen(p, gen) })
 	return p.ix, true
 }
 
@@ -379,7 +694,14 @@ func (s *Service) clarificationTurnStarted(machine, session string) {
 	defer s.fleet.mu.Unlock()
 	for _, p := range s.fleet.interactions {
 		a := p.prepared
-		if a == nil || !a.clarified || a.terminal || p.ix.MachineID != machine || p.ix.SessionID != session {
+		if a == nil || a.terminal || p.ix.MachineID != machine || p.ix.SessionID != session {
+			continue
+		}
+		if a.attempt != nil && a.attempt.sending && a.answeredSeq == a.acceptedSeq {
+			a.attempt.turnStarted = true
+			a.attempt.turnEnded = false
+		}
+		if !a.clarified || a.acceptedSeq == a.answeredSeq {
 			continue
 		}
 		a.turnActive = true
@@ -387,12 +709,18 @@ func (s *Service) clarificationTurnStarted(machine, session string) {
 	}
 }
 
-func (s *Service) clarificationTurnEnded(machine, session string) {
+func (s *Service) clarificationTurnEndedSync(machine, session string) []proto.Interaction {
 	s.fleet.mu.Lock()
 	var tells []proto.Interaction
 	for _, p := range s.fleet.interactions {
 		a := p.prepared
-		if a == nil || !a.clarified || a.terminal || p.ix.MachineID != machine || p.ix.SessionID != session || !a.turnActive {
+		if a == nil || a.terminal || p.ix.MachineID != machine || p.ix.SessionID != session {
+			continue
+		}
+		if a.attempt != nil && a.attempt.sending && a.attempt.turnStarted {
+			a.attempt.turnEnded = true
+		}
+		if !a.clarified || !a.turnActive {
 			continue
 		}
 		a.turnActive = false
@@ -402,7 +730,11 @@ func (s *Service) clarificationTurnEnded(machine, session string) {
 		}
 	}
 	s.fleet.mu.Unlock()
-	for _, ix := range tells {
+	return tells
+}
+
+func (s *Service) clarificationTurnEnded(machine, session string) {
+	for _, ix := range s.clarificationTurnEndedSync(machine, session) {
 		s.show(ix)
 	}
 }
@@ -431,6 +763,10 @@ func validateClarifyQuestion(text string) error {
 // state. Different questions submitted concurrently are processed in order;
 // only a replay of the same delivery is deduplicated.
 func (s *Service) clarify(ctx context.Context, id, text, clientMsgID string, origin *clarificationOrigin) error {
+	return s.clarifyAt(ctx, id, text, clientMsgID, origin, nil)
+}
+
+func (s *Service) clarifyAt(ctx context.Context, id, text, clientMsgID string, origin *clarificationOrigin, expected *time.Time) error {
 	if err := validateClarifyQuestion(text); err != nil {
 		return err
 	}
@@ -441,6 +777,10 @@ func (s *Service) clarify(ctx context.Context, id, text, clientMsgID string, ori
 
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
+	if p != nil && expected != nil && !p.ix.CreatedAt.Equal(*expected) {
+		s.fleet.mu.Unlock()
+		return errClarifyUnavailable
+	}
 	if p == nil || p.prepared == nil || !p.ix.CanClarify {
 		s.fleet.mu.Unlock()
 		return errClarifyUnavailable
@@ -466,51 +806,73 @@ func (s *Service) clarify(ctx context.Context, id, text, clientMsgID string, ori
 			}
 			return running.err
 		}
-		return s.clarify(ctx, id, text, clientMsgID, origin)
+		return s.clarifyAt(ctx, id, text, clientMsgID, origin, expected)
+	}
+	if detachedWaitElapsedLocked(p) {
+		gen := a.decisionGen
+		s.fleet.mu.Unlock()
+		s.expirePreparedGen(p, gen)
+		return errClarifyUnavailable
 	}
 	attempt := &clarifyAttempt{done: make(chan struct{}), first: !a.clarified,
 		clientMsgID: clientMsgID, text: text, originKey: originKey}
+	var waitingUntil time.Time
+	if p.ix.Detachable && a.waiting && a.questionSeq == 0 {
+		waitingUntil = a.decisionDeadline
+	}
 	a.attempt = attempt
+	ix := p.ix
 	s.fleet.mu.Unlock()
 
 	if attempt.first {
-		if err := s.approvalJournalStarted(ctx, p.ix); err != nil {
-			s.finishClarifyAttempt(p, attempt, nil, err)
-			return err
+		if err := s.approvalJournalStarted(ctx, ix); err != nil {
+			return s.finishClarifyAttempt(p, attempt, nil, err)
 		}
 	}
 
 	// Validate the exact destination before changing expiry or releasing the
 	// tool. SendParams rejects a missing/ended conversation; no main-chat fallback.
-	questionParams := map[string]any{"session_id": p.ix.SessionID, "text": text, "client_msg_id": clientMsgID}
+	questionParams := map[string]any{"session_id": ix.SessionID, "text": text, "client_msg_id": clientMsgID}
 	if token := assistantwire.ClarificationProofOf(ctx); token != "" {
 		questionParams[assistantwire.ClarificationProofParam] = token
 		questionParams[assistantwire.ClarificationInteractionParam] = id
 	}
-	params, err := s.SendParams(ctx, SendParams{MachineID: p.ix.MachineID, SessionID: p.ix.SessionID, Params: questionParams, VerbatimText: true})
+	params, err := s.SendParams(withClarifyingCard(ctx, id), SendParams{MachineID: ix.MachineID, SessionID: ix.SessionID, Params: questionParams, VerbatimText: true})
 	if err != nil {
-		s.finishClarifyAttempt(p, attempt, nil, err)
-		return err
+		return s.finishClarifyAttempt(p, attempt, nil, err)
 	}
 	var run *channel.Run
 	if origin != nil && origin.Channel == channel.Feishu {
 		// Base is captured before the owner's message, as for every channel run:
 		// the watcher must read this question's answer, not an older turn.
+		base := s.lastBase(ctx, ix.MachineID, ix.SessionID)
 		run = &channel.Run{ID: "approval-" + id + "-" + randomHex(4), Channel: channel.Feishu,
-			MachineID: p.ix.MachineID, SessionID: p.ix.SessionID, TargetKind: channel.TargetConversation,
-			ReplyTo: origin.MessageID, Started: time.Now().UTC(), Base: s.lastSeq(ctx, p.ix.MachineID, p.ix.SessionID),
+			MachineID: ix.MachineID, SessionID: ix.SessionID, TargetKind: channel.TargetConversation,
+			ReplyTo: origin.MessageID, Started: time.Now().UTC(), Base: base.seq, BaseHistory: base.history,
 			MsgIDs: []string{clientMsgID}, Ext: map[string]string{"clarify": id, "chat": origin.ChatID}}
 	}
-	s.UserSpoke(ctx, SessionRef{MachineID: p.ix.MachineID, SessionID: p.ix.SessionID})
-	if p.ix.Private {
+	// A clarification needs process-local turn and pause state. Clear the wait
+	// marker before sending it, and restore it after a definite rejection.
+	if !waitingUntil.IsZero() {
+		if err := s.approvalJournalStarted(ctx, ix); err != nil {
+			return s.finishClarifyAttempt(p, attempt, nil, err)
+		}
+	}
+	s.UserSpoke(ctx, SessionRef{MachineID: ix.MachineID, SessionID: ix.SessionID})
+	if ix.Private {
 		// The owner's question starts a new turn after the original Just me turn
 		// may have ended. Mark that answer turn before dispatch, not at its end.
-		s.justMeSent(p.ix.MachineID, p.ix.SessionID)
+		s.justMeSent(ix.MachineID, ix.SessionID)
 	}
-	err = s.sendOnce(ctx, p.ix.MachineID, params)
+	s.fleet.mu.Lock()
+	attempt.sending = true
+	s.fleet.mu.Unlock()
+	err = s.sendOnce(ctx, ix.MachineID, params)
 	if err != nil && !relayInDoubt(err) {
-		s.finishClarifyAttempt(p, attempt, nil, err)
-		return err
+		if !waitingUntil.IsZero() {
+			err = errors.Join(err, s.startApprovalJournal(context.Background(), ix, waitingUntil))
+		}
+		return s.finishClarifyAttempt(p, attempt, nil, err)
 	}
 	if err != nil {
 		// The request may already have been accepted. Rolling back into a blocked
@@ -520,11 +882,10 @@ func (s *Service) clarify(ctx context.Context, id, text, clientMsgID string, ori
 		s.logf("approval %s: question delivery outcome uncertain; retaining the pending card: %v", id, err)
 		err = nil
 	}
-	s.finishClarifyAttempt(p, attempt, run, nil)
-	return nil
+	return s.finishClarifyAttempt(p, attempt, run, nil)
 }
 
-func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run *channel.Run, err error) {
+func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run *channel.Run, err error) error {
 	s.fleet.mu.Lock()
 	a := p.prepared
 	attempt.err = err
@@ -532,10 +893,27 @@ func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run 
 	var tell proto.Interaction
 	tellDeadline := false
 	if err == nil && !a.terminal && !p.claimed && s.fleet.interactions[p.ix.ID] == p {
+		prevAccepted := a.acceptedSeq
 		release = attempt.first && !a.clarified
 		a.clarified = true
 		a.questionSeq++
 		a.acceptedSeq = a.questionSeq
+		prev := s.fleet.prev[p.ix.MachineID][p.ix.SessionID]
+		working := prev.Status == proto.StatusWorking || prev.WorkingBeforeUnknown
+		if attempt.turnEnded {
+			a.turnActive = false
+			a.answeredSeq = max(a.answeredSeq, a.acceptedSeq)
+		} else if attempt.turnStarted {
+			a.turnActive = true
+			a.turnSeq = a.acceptedSeq
+		} else if working && !a.turnActive && a.answeredSeq == prevAccepted {
+			// Headless assistant sessions remain StatusWorking through waitPreparedCard/waitDetachedCard
+			// and either steer the owner's question into the running turn (Codex) or coalesce the
+			// tool-turn end and answer-turn start inside notifySessionsSoon (Claude), emitting only
+			// StatusWorking -> StatusDone with no intermediate stopped edge.
+			a.turnActive = true
+			a.turnSeq = a.acceptedSeq
+		}
 		a.deliveries[attempt.clientMsgID] = clarifyDelivery{text: attempt.text, originKey: attempt.originKey}
 		if run != nil {
 			if a.channelRuns == nil {
@@ -544,32 +922,39 @@ func (s *Service) finishClarifyAttempt(p *pending, attempt *clarifyAttempt, run 
 			a.channelRuns[run.ID] = true
 		}
 		tellDeadline = s.pausePreparedLocked(p)
+		s.armPreparedStaleTimerLocked(p)
 		tell = p.ix
 	} else if err == nil {
 		err = errClarifyUnavailable
 		attempt.err = err
 	}
+	finalErr := attempt.err
 	a.attempt = nil
-	if !a.terminal {
+	if !a.terminal && !p.claimed && s.fleet.interactions[p.ix.ID] == p {
 		if ix, ok := s.resumePreparedLocked(p); ok {
 			tell, tellDeadline = ix, true
 		}
 	}
 	close(attempt.done)
+	ix := p.ix
 	s.fleet.mu.Unlock()
 
 	if tellDeadline {
 		s.show(tell)
 	}
-	if err != nil && attempt.first {
-		s.approvalJournalAborted(context.Background(), p.ix.ID)
+	if finalErr != nil && attempt.first {
+		s.approvalJournalAborted(context.Background(), ix)
 	}
-	if run != nil && attempt.err == nil {
+	if run != nil && finalErr == nil {
 		s.startChannelRun(run)
 	}
 	if release {
 		close(a.release)
 	}
+	if finalErr == nil {
+		s.detachPendingApprovalsOnOwnerMessage(ix.MachineID, ix.SessionID)
+	}
+	return finalErr
 }
 
 // clarificationChannelEnded resumes expiry after this Lark answer has either
@@ -590,22 +975,33 @@ func (s *Service) clarificationChannelEnded(id, runID string) {
 	}
 }
 
+type approvalEndHandledKey struct{}
+
 // approvalAnswerTurnStarted/Ended are small indirections used by Service's turn
 // events and tests.
 func (s *Service) approvalAnswerTurnStarted(r SessionRef) {
 	s.clarificationTurnStarted(r.MachineID, r.SessionID)
 }
+func (s *Service) approvalAnswerTurnEndedSync(r SessionRef) []proto.Interaction {
+	return s.clarificationTurnEndedSync(r.MachineID, r.SessionID)
+}
 func (s *Service) approvalAnswerTurnEnded(r SessionRef) {
 	s.clarificationTurnEnded(r.MachineID, r.SessionID)
 }
 
-// approvalBook is defined here; its durable journal implementation is in
-// approval_journal.go.
+// approvalBook holds approval delivery and one-time continuation grants.
 type approvalBook struct {
-	mu         sync.Mutex
-	loaded     bool
-	list       []approvalJournalEntry
-	delivering bool
-	again      bool
-	retry      bool
+	detached      detachedGrantBook // approval_detached.go owns the grant lifecycle.
+	mu            sync.Mutex
+	loaded        bool
+	list          []approvalJournalEntry
+	handled       map[string]bool
+	delivering    bool
+	again         bool
+	retry         bool
+	retryDelay    time.Duration // 0: approvalResultRetryDelay; tests shorten it
+	recovering    bool
+	recoveryDone  bool
+	recoveryRetry bool
+	recoverySeq   uint64
 }

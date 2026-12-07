@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -81,6 +83,96 @@ class BaselineProfileTest(unittest.TestCase):
         methods, classes, _, _ = self.rules('HSLpersona/a/Kept;->run(Lpersona/a/Kept;)V\nLpersona/a/Kept;\n')
         self.assertEqual({'H', 'S'}, methods[('Lpersona/a/Kept;', 'run', '(Lpersona/a/Gone;)V')])
         self.assertEqual({'Lpersona/a/Kept;', 'Lpersona/a/Gone;'}, classes)
+
+    def test_cli_preserves_existing_files_when_no_rules_remain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dump, mapping, output, report = (root / name for name in ('dump.txt', 'mapping.txt', 'profile.txt', 'report.json'))
+            mapping.write_text(MAPPING)
+            command = [sys.executable, '-B', str(Path(__file__).with_name('android_baseline_profile.py')), 'rules',
+                       str(dump), '--mapping', str(mapping), '--out', str(output), '--report', str(report)]
+            for source, extra in [('', []), ('capture unavailable\n', []), (DUMP, ['--only', 'persona.missing'])]:
+                with self.subTest(source=source[:30], extra=extra):
+                    dump.write_text(source)
+                    output.write_text('existing profile\n')
+                    report.write_text('existing report\n')
+                    run = subprocess.run(command + extra, capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(run.returncode, 0, run.stdout)
+                    self.assertIn('no baseline profile rules', run.stderr)
+                    self.assertEqual(output.read_text(), 'existing profile\n')
+                    self.assertEqual(report.read_text(), 'existing report\n')
+
+    def test_cli_accepts_class_only_and_method_only_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dump, mapping, output = (root / name for name in ('dump.txt', 'mapping.txt', 'profile.txt'))
+            mapping.write_text('')
+            for rule in ('Lpersona/example/Fixture;', 'HLpersona/example/Fixture;->work()V'):
+                with self.subTest(rule=rule):
+                    dump.write_text(rule + '\n')
+                    command = [sys.executable, '-B', str(Path(__file__).with_name('android_baseline_profile.py')), 'rules',
+                               str(dump), '--mapping', str(mapping), '--out', str(output)]
+                    run = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)['rules'], 1)
+                    self.assertEqual(output.read_text().splitlines()[-1], rule)
+
+    def test_array_classes_in_profman_dump_are_not_emitted_as_class_rules(self):
+        methods, classes = {}, set()
+        read_dump(
+            '=== profile ===\n\tclasses:\n\t\tpersona.b.OnlyArray[],\n\t\tpersona.b.TwoDim[][],\n',
+            methods,
+            classes,
+        )
+        self.assertEqual(set(), classes)
+
+    def test_synthetic_context_class_maps_back_through_r8_originals(self):
+        mapping = Mapping(
+            MAPPING
+            + 'persona.a.Orig -> persona.a.Residual:\n'
+            + 'persona.a.Residual$$ExternalSyntheticLambda0 -> persona.a.Residual$$ExternalSyntheticLambda0:\n'
+            + '# {"id":"com.android.tools.r8.synthesized"}\n'
+            + '    1:1:void persona.a.Orig.lambda$0():10:10 -> run\n'
+        )
+        dump = (
+            'SLpersona/a/Kept$$ExternalSyntheticLambda0;->invoke()Ljava/lang/Object;\n'
+            'Lpersona/a/Residual$$ExternalSyntheticLambda0;\n'
+        )
+        methods, classes = {}, set()
+        read_dump(dump, methods, classes)
+        out_methods, out_classes, _, _ = to_rules(mapping, methods, classes)
+        self.assertIn(('Lpersona/a/Kept;', 'run$lambda$0', '(I)Lkotlin/Unit;'), out_methods)
+        self.assertEqual({'Lpersona/a/Kept;', 'Lpersona/a/Gone;', 'Lpersona/a/Orig;'}, out_classes)
+
+    def test_cli_only_filter_respects_package_boundaries_and_cross_package_r8_merging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dump, mapping, output = (root / name for name in ('dump.txt', 'mapping.txt', 'profile.txt'))
+            mapping.write_text(
+                '# compiler: R8\n'
+                'androidx.Carrier -> androidx.Carrier:\n'
+                'persona.b.Moved -> androidx.Carrier:\n'
+                '    1:1:void work():10:10 -> work\n'
+                'persona.a.Host -> persona.a.Host:\n'
+                'androidx.MergedIn -> persona.a.Host:\n'
+            )
+            dump.write_text(
+                'HLandroidx/Carrier;->work()V\n'
+                'Landroidx/Carrier;\n'
+                'Lpersona/a/Host;\n'
+                'Lpersonax/Other;\n'
+            )
+            command = [
+                sys.executable, '-B', str(Path(__file__).with_name('android_baseline_profile.py')), 'rules',
+                str(dump), '--mapping', str(mapping), '--out', str(output), '--only', 'persona',
+            ]
+            run = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = [line for line in output.read_text().splitlines() if not line.startswith('#')]
+            self.assertEqual(
+                ['Lpersona/a/Host;', 'Lpersona/b/Moved;', 'HLpersona/b/Moved;->work()V'],
+                lines,
+            )
 
 
 if __name__ == '__main__':

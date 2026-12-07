@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Claude Code's effort levels and permission modes (node/modes.go sets them; the hub checks a scheduled task's).
@@ -92,6 +94,9 @@ func ProjectEfforts(levels, vocab []string) []string {
 	return out
 }
 
+// ModeDefault applies the ordinary permission rules.
+const ModeDefault = "default"
+
 // ModeBypass skips every permission prompt; a headless claude only takes it at start (--permission-mode).
 const ModeBypass = "bypassPermissions"
 
@@ -117,6 +122,16 @@ const (
 	StatusInterrupted = "interrupted"
 )
 
+// LauncherRefreshSendWait leaves time for a terminal Claude send to check the provider, quit and resume the
+// conversation in place before typing. The node bounds preparation and the restart separately.
+const LauncherRefreshSendWait = 4 * time.Minute
+
+// CanRefreshTerminalLauncher identifies sends that may need the longer wait. Only the node knows which process
+// and launcher configuration are actually in the pane.
+func (s *Session) CanRefreshTerminalLauncher() bool {
+	return s.PaneID != "" && !s.Assistant && s.SourceKind == "" && (s.Agent == "claude" || s.Agent == "")
+}
+
 // Unified agent states (docs/protocol/agent-states.md).
 const (
 	StateNeedsYou = "needs_you" // waiting for the user: a question, plan, permission or any TUI dialog
@@ -130,6 +145,12 @@ const (
 // CodedStartErrorMax is how many runes of a coded refusal's start_error a list row or a task keeps where a summary would
 // be clipped shorter: the hub's sentence for the code (StartErrorCode) is bounded, and its remedy comes last (#1642).
 const CodedStartErrorMax = 600
+
+// TitleMax is the most runes a session's title has in a list of sessions or a session frame (#16343): the node, the
+// manager and the hub cut a longer one (transcript.ListTitle), and the list answers' rows were already cut to it. A
+// title that long is an opening prompt an agent stored as its title (a Codex thread name, a runtime's own title),
+// which no row shows; the transcript keeps the prompt whole.
+const TitleMax = 256
 
 // ToolLoop is a node-detected repetition. It contains no tool input or output.
 // Since identifies the start of this repetition within the current turn.
@@ -232,6 +253,48 @@ type Session struct {
 	// optional effort metadata within the row size budget.
 	PendingEffort      *string `json:"pending_effort,omitempty"`
 	EffortChangeFailed bool    `json:"effort_change_failed,omitempty"`
+	// ContextRestartRecommended: the latest three measured requests each used over 300,000 input
+	// tokens since the last compaction. Omitted when false or the runtime has no request-level evidence.
+	// Kept with EffortChangeFailed so it fits the row's allocation size class.
+	ContextRestartRecommended bool `json:"context_restart_recommended,omitempty"`
+	// OffLauncher: Persona started this Claude Code Agent on Launcher, but the claude that runs it now was not started
+	// by Persona's command (it lacks Persona's --mcp-config): herdr's bare `claude --resume <id>` after a restart on a
+	// herdr older than 0.9.2, or a resume typed by hand (#11792). Launcher's settings, model, MCP and hooks do not
+	// apply to it, and a launcher switch to Launcher itself brings it back there. Beside EffortChangeFailed, in its
+	// padding: a Session stays in its allocation size class.
+	OffLauncher bool `json:"off_launcher,omitempty"`
+	// NativeTurnVerified says the AGY terminal's working or done status is backed by its current transcript and lifecycle hook.
+	NativeTurnVerified bool `json:"native_turn_verified,omitempty"`
+	// LogicalPlaceholder is manager-internal provenance: this row stands in for a logical conversation whose active
+	// physical segment is not listed. Its Assistant identity comes from the logical root, not from a physical Cwd.
+	// Kept with NativeTurnVerified beside BackgroundStalledSince so Session stays in its allocation size class.
+	LogicalPlaceholder bool `json:"-"`
+	// AutoDegraded: this session explicitly requested "auto" permission mode, and the node or runtime degraded it to
+	// bypassPermissions because Auto mode is unavailable on this agent/machine (#17279). Cleared when the session leaves
+	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
+	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
+	AutoDegraded bool `json:"auto_degraded,omitempty"`
+	// UnseenResult: a pending card takes precedence over an unread, completed reply from this session.
+	UnseenResult bool `json:"unseen_result,omitempty"`
+	// SpaceRole is the role of the space the session is in (SpaceID, SpaceName), as panes.list's workspaces[].role says
+	// it: home for a session in the computer's home space (My terminals, docs/integrations/terminal.md "Home space"),
+	// left out for every other space. Clients read it and never match SpaceName. One byte in the flags' padding, so
+	// Session keeps its size class (TestSessionFitsItsSizeClass).
+	SpaceRole SessionSpaceRole `json:"space_role,omitempty"`
+	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
+	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
+	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
+	// foreground; two for shells gone from under the live claude). Beside a subagent, workflow or Monitor, state stays
+	// working and this only tells a client the work looks stuck; when stalled background commands are all that is left,
+	// the manager leaves the finished turn's own state and the task's turn settles. Zero (omitted) otherwise. Whole
+	// seconds in a uint32, in the padding before Ultracode: a Session stays in its allocation size class
+	// (TestSessionFitsItsSizeClass).
+	BackgroundStalledSince UnixTime32 `json:"background_stalled_since,omitempty"`
+	// ForegroundStalledSince is the start of a stretch without visible pane or transcript progress. The node only
+	// sets it once an eligible working pane has been quiet for its full grace period. Zero otherwise. This is
+	// supervision evidence for an alert, with no effect on session state or timeout policy.
+	// It fills the remaining four bytes before Ultracode, keeping the same Session allocation size.
+	ForegroundStalledSince UnixTime32 `json:"foreground_stalled_since,omitempty"`
 	// Ultracode is Claude Code's independent session-only workflow switch: nil means unknown.
 	// UltracodePending (beside AsksRead) means a requested change waits for an idle input box; LostAt asks the client
 	// to offer reopening after a resumed process reset an enabled switch. Reopening or dismissing the notice clears
@@ -252,8 +315,7 @@ type Session struct {
 	// largest windows are a few million tokens (Tokens32 saturates anything bigger).
 	ContextTokens int32 `json:"context_tokens,omitempty"`
 	ContextWindow int32 `json:"context_window,omitempty"`
-	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
-	OutputTokens int `json:"output_tokens,omitempty"`
+	// Cumulative generated output lives in SessionHierarchy; see OutputTokensValue / SetOutputTokens.
 	// Efforts are the levels session.modes takes for Effort when they are not Claude Code's (which the apps know): a
 	// Codex thread the phone drives through its app-server (node/codex_effort.go), its model's levels weakest first; a
 	// runtime's row of an agent that is not Claude Code's, as the runtime lists them (Paseo's, #8133; the node drops
@@ -263,8 +325,8 @@ type Session struct {
 	// ServiceTier is the acknowledged native speed, omitted while unknown.
 	ServiceTier  string        `json:"service_tier,omitempty"`
 	ServiceTiers []ServiceTier `json:"service_tiers,omitempty"`
-	// Space is the assistant's space it runs in: "health" for the health space's (docs/assistant/health.md), "" for the
-	// assistant's own. Set by the hub on the assistant's conversations.
+	// Space is "health" for a session in the health space (docs/assistant/health.md), or empty otherwise.
+	// The node can preserve it from the start directory even when a live pane's working directory moves.
 	Space string `json:"space,omitempty"`
 	// ModelPick is the launcher / model / effort picked for one of the assistant's conversations, which its next
 	// messages run on (#5033, docs/assistant/model-config.md "A conversation's own model"); nil follows Model
@@ -429,8 +491,9 @@ type Session struct {
 	// rollout's own rate limits), else what the hub reads off Claude Code's words when they name a time zone. Nil: not
 	// known, and nothing waits for it. Only a subscription's limit has one: a gateway's or an API key's 429 never does.
 	TurnErrorResetsAt *time.Time `json:"turn_error_resets_at,omitempty"`
-	// TurnErrorCode says what is wrong when the hub can tell from TurnError (docs/assistant/onboarding.md 5.2): one of the
-	// TurnErrorCode* values, for a card that says what to fix (sign in, the key, the model). Empty: not known.
+	// TurnErrorCode says what is wrong when the hub or node can tell from TurnError (docs/assistant/onboarding.md 5.2):
+	// one of the TurnError* values below, for a client fix card (sign in, the key, the model) or for upstream-stall
+	// visibility (TurnErrorUpstreamUnavailable). Empty: not known.
 	TurnErrorCode string `json:"turn_error_code,omitempty"`
 	// ModelFallback is the refusal fallback still active in this session, as the runtime recorded it.
 	ModelFallback *ModelRefusal `json:"model_fallback,omitempty"`
@@ -519,6 +582,19 @@ const (
 	// TurnErrorToolSearchUnsupported: the gateway refused Claude Code's on-demand tool loading (tool search, #10365). The
 	// node now starts that launcher and model with every tool loaded, so a retry works: not the user's to fix.
 	TurnErrorToolSearchUnsupported = "tool_search_unsupported"
+	// TurnErrorUpstreamUnavailable: the model gateway reported an exhausted upstream account pool, or the session hit >= 2
+	// consecutive upstream 5xx turns with no assistant progress in between (#13372). Visibility label: TurnErrorKind stays
+	// transient unless another rule marks it.
+	TurnErrorUpstreamUnavailable = "upstream_unavailable"
+	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
+	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
+	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
+	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
+	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
+	// and the error follows the turn's last input, with TurnErrorKind transient: the cancelled steps never ran, so the
+	// manager continues the conversation once per input (docs/assistant/agent-work.md "Runtime step desync").
+	TurnErrorRuntimeStepDesync = "runtime_step_desync"
 )
 
 // Codes a call refuses with when the assistant's conversation cannot start on a machine (docs/assistant/onboarding.md 4.6, 5.2):
@@ -528,6 +604,10 @@ const (
 	CodeMachinePending  = "machine_pending"  // the machine has not been confirmed as the user's yet
 	CodeClaudeMissing   = "claude_missing"   // Claude Code is not installed (or not on the launcher's PATH) there
 	CodeLauncherMissing = "launcher_missing" // the launcher (a ~/.zshrc function or alias) is not there
+	// CodeLauncherIncompatible: the resolved or requested launcher cannot run this execution mode or origin (for
+	// example an unattested runtime on origin:inbox, or TRAE CLI outside an attested Inbox conversation). Permanent;
+	// retrying cannot help.
+	CodeLauncherIncompatible = "launcher_incompatible"
 	// CodeTerminalNotReady: the new tab's terminal would not take the start command (herdr's pane_send_failed), or the
 	// start line never showed in an Orca tab and never ran (node/startevidence.go, #10588); nothing ran, the tab is
 	// closed, a retry may work (node/typedstart.go). 503, retryable.
@@ -535,6 +615,18 @@ const (
 	// CodeAgentStartStalled: the agent opened but its session never became identifiable. This says nothing about
 	// launcher health and must not trigger an automatic retry or a health detour.
 	CodeAgentStartStalled = "agent_start_stalled"
+	// CodeCodexNotLoggedIn: a Codex start met Codex's sign-in screen (node/codex_start.go): Codex has no login on that
+	// computer, so no wait would bring its session up. The launcher's sign-in (launcher health's auth), not a stalled
+	// start; the new tab is closed, and someone runs `codex login` on that computer.
+	CodeCodexNotLoggedIn = "codex_not_logged_in"
+	// CodeCodexInvalidConfigModel: a Codex config.toml specifies an invalid model value (e.g. a display name with spaces)
+	// that Codex CLI would reject; refused before launching until cleared or fixed to a valid slug.
+	CodeCodexInvalidConfigModel = "codex_invalid_config_model"
+	// CodeClaudeNotLoggedIn: a terminal Claude start's pre-start `claude auth status --json` probe authoritatively
+	// reported loggedIn:false for the resolved launcher/profile (node/claude_start_signin.go, #22966). No tab was
+	// opened, no launch command typed and no first message delivered; someone signs in with `claude auth login` or
+	// chooses a signed-in launcher. Unknown probe states fail open.
+	CodeClaudeNotLoggedIn = "claude_not_logged_in"
 	// CodeShellWaiting: the new tab's shell stopped on a question of its startup files (an update prompt, [Y/n]) before
 	// the start command was typed (#2570). Nothing ran; the tab is kept a while for someone to answer (node/shellsettle.go).
 	CodeShellWaiting = "shell_waiting"
@@ -545,6 +637,34 @@ const (
 	// would act on when an engine types the directory (Orca's `cd`, node/hostorca_launch.go). Nothing ran; a refusal of
 	// the request, not the launcher's fault.
 	CodeDirectoryUntypable = "directory_untypable"
+	// CodeAgyCompanionOffline: the start named HostAgy on a computer whose Antigravity companion is not connected
+	// (node/starthost.go). Nothing ran. A task start the hub sent there by default starts again in the computer's
+	// default host (assistant/tasks_placement.go, #13447); one that named the host is refused.
+	CodeAgyCompanionOffline = "agy_companion_offline"
+	// CodeAgyPoolFull: the Antigravity shared worker pool reached its resident cap and could not admit a new
+	// directory worker within the admission budget (#21106). Nothing ran.
+	CodeAgyPoolFull = "agy_pool_full"
+	// CodeAgyUpgrading: the Antigravity companion is upgrading or draining to restart (#21106). Nothing ran.
+	CodeAgyUpgrading = "agy_upgrading"
+	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
+	// Nothing ran.
+	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyStartTimeout: a dispatched agy start had already opened its terminal tab and typed the start command, but
+	// herdr never reported the pane's Antigravity agent as registered within the bounded work-agent wait (#24107). This
+	// is a post-dispatch failure, unlike CodeAgyCompanionOffline (the explicit host=agy refusal before anything opens,
+	// "Nothing ran"): the tab and command exist and the companion may even be connected while the pane's agent still
+	// fails to come up. Data may carry last_error, the agy bridge's latest deterministic reason. The start is recorded
+	// as failed for task_retry or a launcher switch, and the same idempotency key replays the definitive reply.
+	CodeAgyStartTimeout = "agy_start_timeout"
+	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
+	// Nothing ran.
+	CodeAgyIncompatible = "agy_incompatible"
+	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
+	// on this computer (#21106). Nothing ran.
+	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
+	// CodeWorkspaceSessionActive: a live session is already running in this exclusive task workspace directory on
+	// this computer (#21106). Nothing ran.
+	CodeWorkspaceSessionActive = "workspace_session_active"
 )
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
@@ -553,8 +673,31 @@ const (
 	// effort change only there. Its row's capabilities say modes: false.
 	CodeModesOnComputer = "modes_on_computer"
 	// CodeModesNotRunning: no process or pane runs the session; a message resumes it.
-	CodeModesNotRunning     = "modes_not_running"
+	CodeModesNotRunning = "modes_not_running"
+	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
+	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
+	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
+	// the session yet, so it could not tell when that process exits.
+	CodeModesProcessUnknown = "modes_process_unknown"
+	// CodeModesBypassUnavailable: Allow Everything is not in this running Claude Code process's shift+tab cycle and the
+	// session cannot be restarted automatically into it.
+	CodeModesBypassUnavailable = "modes_bypass_unavailable"
+	// CodeModesNoComposer: Claude Code's input box / footer is not visible in the terminal (for example scrolled away
+	// or covered by a menu), so Persona pressed nothing.
+	CodeModesNoComposer = "modes_no_composer"
+	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode.
+	CodeModesTUIFailed = "modes_tui_failed"
+	// A Codex on the terminal route, whose model and effort the node types as `/model <model> --reasoning=<level>`
+	// (node/codex_terminal_modes.go, #12572). CodeModesCodexVersion: a Codex older than 0.169 started the session, and
+	// its /model takes no arguments. CodeModesCodexNoRollout: the session has no rollout yet to confirm a change by.
+	// CodeModesCodexRefused: Codex answered the command with a refusal; the message is Codex's own words.
+	// CodeModesCodexUnconfirmed: the command went in, and the rollout did not record the change in time (delivered
+	// "unknown": it may still have taken).
+	CodeModesCodexVersion     = "modes_codex_version"
+	CodeModesCodexNoRollout   = "modes_codex_no_rollout"
+	CodeModesCodexRefused     = "modes_codex_refused"
+	CodeModesCodexUnconfirmed = "modes_codex_unconfirmed"
 )
 
 // CodeNotLoaded is what session.items and session.item refuse with when reading the session would start its agent: an
@@ -564,15 +707,23 @@ const (
 // language (apierr.Call). 409.
 const CodeNotLoaded = "not_loaded"
 
-// NotFoundNoTranscript and NotFoundUnknownSession are why a node's read of a session's history (session.items,
-// session.item, session.image, session.visualization) is not_found, its data.reason (node/transcript_files.go
-// readErr): a session the node knows with no transcript to read (its file gone, or none ever written), or an id it
-// has no record of. The hub words each in the request's language (apierr.Call); a not_found without one (an older
-// node, a runtime's own answer, a missing file) keeps the plain summary (#11388).
+// NotFoundNoTranscript, NotFoundUnknownSession and NotFoundSessionUnreadable are why a node or runtime answers
+// not_found for a session, its data.reason (node/transcript_files.go readErr, antigravity runtime): a session the
+// node knows with no transcript to read (its file gone, or none ever written), an id it has no record of, or a
+// session whose runtime can no longer read its data even after reloading. The hub words each in the request's
+// language (apierr.Call); a not_found without one (an older node, a runtime's own answer, a missing file) keeps the
+// plain summary (#11388, #17176).
 const (
-	NotFoundNoTranscript   = "no_transcript"
-	NotFoundUnknownSession = "unknown_session"
+	NotFoundNoTranscript      = "no_transcript"
+	NotFoundUnknownSession    = "unknown_session"
+	NotFoundSessionUnreadable = "session_unreadable"
 )
+
+// NotRunningEngine is the data.reason of a node's not_running refusal of a message to a session that is not live in an
+// engine that cannot bring it back from the phone (node/sendsafe.go notRunningRefusal), with data.engine the engine's
+// name. The hub words it in the request's language (apierr.Call, rpc-errors.not_running_engine); a not_running without
+// it (an older node, a runtime's own answer, a resume that never came up) keeps the node's words (#17044).
+const NotRunningEngine = "engine_cannot_reopen"
 
 // CodeTurnOverBackground is session.interrupt's answer when the Escape went to a session whose turn was already over
 // and only its background work (a background command, a subagent, a workflow) keeps it Working: nothing was
@@ -582,6 +733,17 @@ const CodeTurnOverBackground = "turn_over_background"
 // CodeAgentStopped is what session.send refuses with for an Agent that has stopped and is read-only (node/stopped.go,
 // #4754): nothing was typed, and it takes no message until it is resumed (the user's Resume on its terminal page).
 const CodeAgentStopped = "agent_stopped"
+
+// CodeForkResumeFailed is what session.send refuses a branch's first message with when the branch could not be
+// started (node/fork.go, #22976): nothing was typed, and data.detail says why (Claude Code exited at once, no
+// conversation under that id in the profile it ran in…), so the branch's chat says so instead of a generic failure.
+const CodeForkResumeFailed = "fork_resume_failed"
+
+// CodeResumeUnknown is what session.start refuses a resume with when the computer has nothing of the conversation to
+// resume (no transcript, start or record of the id), and, for a resume carrying resume_outside_health, also when what
+// it has started or was recorded in a health space or an Agent folder kept out of Persona (#10941): a new
+// conversation would otherwise be listed under the id of another. Nothing was started. 409.
+const CodeResumeUnknown = "resume_unknown"
 
 // PendingSwitch is Session.PendingSwitch: the launcher the Agent moves to, the model and effort to run it with ("":
 // the launcher's own default model; the effort it runs with now), and when the user picked it. Agent is the engine
@@ -642,10 +804,21 @@ const (
 	CodeSwitchBusy = "switch_busy"
 )
 
+// Refusals from session.clear.
+const (
+	CodeClearUnsupported   = "clear_unsupported"
+	CodeClearBusy          = "clear_busy"
+	CodeClearNotStopped    = "clear_not_stopped"
+	CodeClearFailed        = "clear_failed"
+	CodeClearFailedStopped = "clear_failed_stopped"
+)
+
 // TodoRef names a session's associated todo; Session.Todo is active, CompletedTodo() is display-only history.
 type TodoRef struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	Supervised bool   `json:"supervised,omitempty"`
 }
 
 // SourceRuntime is the source_kind of a session an agent runtime lists (docs/integrations/runtimes.md): source_instance_id names
@@ -668,9 +841,9 @@ type NativeArchive struct {
 	// Archived is what the tool was asked for: archived (true) or restored.
 	Archived bool `json:"archived"`
 	// State: done (the tool has it so), pending (not yet: the machine offline, the agent working, an error; tried
-	// again), unsupported (the tool has no archive Persona can drive: the archive is Persona's alone).
+	// again), unsupported (the archive is Persona's alone because of a missing capability or a permanent refusal).
 	State string `json:"state"`
-	// Error is why the last try did not finish, while pending.
+	// Error is the reason for a failed attempt or an unavailable native archive.
 	Error string `json:"error,omitempty"`
 }
 
@@ -690,6 +863,11 @@ type ModelPick struct {
 	Launcher string `json:"launcher"`
 	Model    string `json:"model,omitempty"`
 	Effort   string `json:"effort,omitempty"`
+	// Runtime and Channel are the pick's two other dimensions (docs/assistant/execution-spec.md): the engine and the
+	// connection the launcher alias stands for. A newer client may send them without a launcher; the hub then finds
+	// the alias, and an older client keeps reading the launcher.
+	Runtime string `json:"runtime,omitempty"`
+	Channel string `json:"channel,omitempty"`
 }
 
 // UndeliveredMessage is one of Session.Undelivered: an owner's message its manager keeps after it could not go in.
@@ -705,10 +883,28 @@ type UndeliveredMessage struct {
 	NextAt     *time.Time `json:"next_at,omitempty"`     // when the next try is due while waiting
 	Error      string     `json:"error,omitempty"`       // why the last try did not go in, in the owner's language
 	DeleteOnly bool       `json:"delete_only,omitempty"` // a failure the owner can delete but cannot retry
+	// Queued is true when a waiting kept message is queued behind active conversation work (busy, compacting,
+	// engine switch, or earlier queued messages) rather than delayed by an offline computer or startup failure.
+	// Clients render it with a neutral queued style instead of an undelivered warning while keeping Delete available.
+	Queued bool `json:"queued,omitempty"`
 	// Computer is set on a message held for an Agent while its computer was away (#10661, internal/devices held.go):
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).
 	Computer string `json:"computer,omitempty"`
+	// Reason is set on an input of a logical conversation's delivery queue (assistant/logical_undelivered.go,
+	// docs/operations/logical-input-reconciliation.md "Delivery deadline"): why it has not gone in yet. Empty on the
+	// kept and held messages above, which say it in Error alone. Error is still the line in the owner's language.
+	Reason UndeliveredReason `json:"reason,omitempty"`
+	// Since is when the current wait began: the attempt's dispatch for awaiting_receipt, the queueing otherwise, the
+	// expiry for receipt_expired.
+	Since time.Time `json:"since,omitzero"`
+	// Deadline is when an awaiting_receipt attempt stops waiting for its receipt and expires (nothing is sent twice).
+	Deadline time.Time `json:"deadline,omitzero"`
+	// Ahead is how many inputs wait before this one; Behind how many wait after the one awaiting its receipt.
+	Ahead  int `json:"ahead,omitempty"`
+	Behind int `json:"behind,omitempty"`
+	// BlockedBy is the client_msg_id of the input a queued one waits behind (the one awaiting its receipt).
+	BlockedBy wireids.ClientMsgID `json:"blocked_by,omitempty"`
 }
 
 // UndeliveredMessage states.
@@ -716,6 +912,31 @@ const (
 	UndeliveredWaiting = "waiting"
 	UndeliveredFailed  = "failed"
 )
+
+// UndeliveredReason is UndeliveredMessage.Reason: a closed set.
+type UndeliveredReason string
+
+const (
+	// UndeliveredAwaitingReceipt: it was dispatched and its receipt is not in yet. Waiting, until Deadline.
+	UndeliveredAwaitingReceipt UndeliveredReason = "awaiting_receipt"
+	// UndeliveredBehindUnconfirmed: queued behind an input awaiting its receipt (BlockedBy). Waiting.
+	UndeliveredBehindUnconfirmed UndeliveredReason = "behind_unconfirmed"
+	// UndeliveredSwitchPending: queued while the conversation moves to another engine. Waiting.
+	UndeliveredSwitchPending UndeliveredReason = "switch_pending"
+	// UndeliveredQueued: queued and about to go in. Waiting.
+	UndeliveredQueued UndeliveredReason = "queued"
+	// UndeliveredReceiptExpired: no receipt came by its deadline; it left the queue and later input went on. Failed:
+	// it may have gone in, so the owner looks and picks Retry (sent once more, last in the queue) or Delete.
+	UndeliveredReceiptExpired UndeliveredReason = "receipt_expired"
+)
+
+func (r UndeliveredReason) Valid() bool {
+	switch r {
+	case UndeliveredAwaitingReceipt, UndeliveredBehindUnconfirmed, UndeliveredSwitchPending, UndeliveredQueued, UndeliveredReceiptExpired:
+		return true
+	}
+	return false
+}
 
 // QueueEdit is the answer to POST /api/v1/sessions/{mid}/{sid}/queue in a Persona conversation (node session.queue.edit,
 // docs/protocol/protocol.md): the messages that were queued before the edit, in order, and their photos for the composer
@@ -725,7 +946,7 @@ type QueueEdit struct {
 	Images [][]Image `json:"images,omitempty"`
 }
 
-// ServiceTier is a speed advertised by the native Codex model catalog.
+// ServiceTier is an advertised running-session speed or a native Codex catalog tier.
 type ServiceTier struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -744,4 +965,43 @@ const ContextNearlyFullShare = 0.85
 // ContextNearlyFull: what the model saw in the latest reply fills ContextNearlyFullShare of its window (both known).
 func ContextNearlyFull(tokens, window int) bool {
 	return window > 0 && tokens > 0 && float64(tokens) >= ContextNearlyFullShare*float64(window)
+}
+
+// UnixTime32 is a time in whole seconds since the epoch (zero: not set) that is sent as RFC 3339 like the other times;
+// four bytes, so that it fits the padding in Session.
+type UnixTime32 uint32
+
+// UnixTime32Of is t as a UnixTime32 (zero for the zero time and for times it cannot hold).
+func UnixTime32Of(t time.Time) UnixTime32 {
+	if t.IsZero() || t.Unix() <= 0 || t.Unix() > 1<<32-1 {
+		return 0
+	}
+	return UnixTime32(t.Unix())
+}
+
+// Time is the time it holds (the zero time when not set).
+func (u UnixTime32) Time() time.Time {
+	if u == 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(u), 0).UTC()
+}
+
+// MarshalJSON writes null for a zero one, so that a Session leaves it out of every encoder's output.
+func (u UnixTime32) MarshalJSON() ([]byte, error) {
+	if u == 0 {
+		return []byte("null"), nil
+	}
+	return u.Time().MarshalJSON()
+}
+
+func (u *UnixTime32) UnmarshalJSON(b []byte) error {
+	var t time.Time
+	if string(b) != "null" {
+		if err := t.UnmarshalJSON(b); err != nil {
+			return err
+		}
+	}
+	*u = UnixTime32Of(t)
+	return nil
 }

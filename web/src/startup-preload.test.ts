@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { brotliCompressSync, brotliDecompressSync, constants, gzipSync } from "node:zlib";
 import { LANG_MATCHES, LANGS, preferredLanguage } from "./i18n";
+import { rememberHubModules } from "./core/module-hub-storage";
 import {
-  brotliCopies, BROTLI_MIN_SIZE, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, gzipBytes,
-  HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadScript, startupGaps,
+  brotliCopies, BROTLI_MIN_SIZE, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes,
+  HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus,
 } from "./startup-preload";
 
 const langs = localeDirs(join(__dirname, "i18n/locales"));
@@ -16,7 +17,7 @@ const langs = localeDirs(join(__dirname, "i18n/locales"));
 const files = {
   shared: ["assets/react.js"],
   app: ["assets/App.js", "assets/App.css"],
-  screen: ["assets/ScreenView.js"],
+  standalone: { screen: { module: "screen-share", files: ["assets/standalone.js"] } },
   catalogs: Object.fromEntries(Object.keys(langs).map((lang) => [lang, `assets/${lang}.js`])),
   matches: Object.fromEntries(Object.entries(langs).flatMap(([lang, ms]) => ms.map((m) => [m.toLowerCase(), lang]))),
 };
@@ -33,6 +34,32 @@ afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   document.head.innerHTML = "";
+});
+
+describe("preload insertion", () => {
+  it("places the classic script directly after the base and ahead of all stylesheets and modules", () => {
+    const headStart = "<head>\n    <base href='/persona/' />";
+    const headEnd = [
+      "",
+      '<link rel="stylesheet" href="one.css">',
+      '<script type="module" src="one.js"></script>',
+      '<script type="module" src="two.js"></script>',
+      '<link rel="stylesheet" href="two.css">',
+      "</head>",
+    ].join("\n");
+    expect(preloadAfterBase(headStart + headEnd, "preload();"))
+      .toBe(`${headStart}\n    <script>preload();</script>${headEnd}`);
+  });
+
+  it("reports a missing base tag", () => {
+    expect(() => preloadAfterBase("<head><basefont></head>", "preload();"))
+      .toThrow("startup-preload: index.html is missing a <base> tag");
+  });
+
+  it("preserves the script source verbatim", () => {
+    const script = "\nconst substitutions = \"$& $$ $1 $` $'\";\n";
+    expect(preloadAfterBase('<head><base href="/">\n</head>', script)).toContain(`<script>${script}</script>`);
+  });
 });
 
 describe("startup preload script", () => {
@@ -56,19 +83,112 @@ describe("startup preload script", () => {
     expect(run()[0]).toBe(files.catalogs[preferredLanguage()]);
   });
 
-  it("preloads App on client pages and only the screen view on the live screen", () => {
+  it("preloads App on client pages and only a module's page of its own on its addresses", () => {
+    const screen = files.standalone.screen.files;
     expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.app]);
     window.history.pushState(null, "", "/screen/mac");
     try {
-      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.screen]);
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...screen]);
       window.history.pushState(null, "", "/persona/screen/mac");
-      expect(run("/persona/")).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.screen]);
+      expect(run("/persona/")).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...screen]);
       window.history.pushState(null, "", "/persona/");
       expect(run("/persona/")).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.app]);
+      // no machine: not the page; another address with a second segment: App
+      window.history.pushState(null, "", "/screen/");
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.app]);
+      window.history.pushState(null, "", "/kb/notes");
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.app]);
     } finally {
       window.history.pushState(null, "", "/");
     }
   });
+
+  it("preloads none of a module's page while this browser switched the module off", () => {
+    window.history.pushState(null, "", "/screen/mac");
+    try {
+      localStorage.setItem("persona.modules.off", JSON.stringify(["screen-share"]));
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.app]);
+      localStorage.setItem("persona.modules.off", JSON.stringify(["health"]));
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files]);
+      localStorage.setItem("persona.modules.off", "not json");
+      expect(run()).toEqual([files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files]);
+    } finally {
+      window.history.pushState(null, "", "/");
+    }
+  });
+
+  it("follows the hub's remembered module flags before a fresh hello", () => {
+    const key = `persona.modules.hub:${location.origin}`;
+    const app = [files.catalogs[preferredLanguage()], ...files.shared, ...files.app];
+    const screen = [files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files];
+    window.history.pushState(null, "", "/screen/mac");
+    try {
+      localStorage.setItem(key, JSON.stringify([]));
+      expect(run()).toEqual(app);
+      localStorage.setItem(key, JSON.stringify(["module.screen-share"]));
+      expect(run()).toEqual(screen);
+      localStorage.removeItem(key);
+      expect(run()).toEqual(screen);
+      localStorage.setItem(key, JSON.stringify(["modules"]));
+      expect(run()).toEqual(screen);
+      localStorage.setItem(key, "not json");
+      expect(run()).toEqual(screen);
+      vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Storage access denied", "SecurityError"); });
+      expect(run()).toEqual(screen);
+    } finally {
+      window.history.pushState(null, "", "/");
+    }
+  });
+
+  it("keeps remembered hub flags separate by origin and reverse-proxy base", () => {
+    const app = [files.catalogs[preferredLanguage()], ...files.shared, ...files.app];
+    const screen = [files.catalogs[preferredLanguage()], ...files.shared, ...files.standalone.screen.files];
+    window.history.pushState(null, "", "/persona/screen/mac");
+    try {
+      rememberHubModules(["modules"], location.origin, "/persona");
+      expect(localStorage.getItem(`persona.modules.hub:${location.origin}/persona`)).toBe("[]");
+      expect(run("/persona/")).toEqual(app);
+      rememberHubModules(["modules", "module.screen-share"], location.origin, "/persona");
+      expect(run("/persona/")).toEqual(screen);
+      rememberHubModules(["modules"], location.origin, "/other");
+      expect(run("/persona/")).toEqual(screen);
+    } finally {
+      window.history.pushState(null, "", "/");
+    }
+  });
+});
+
+describe("modules' pages of their own", () => {
+  it("reads each module's standalonePages, and refuses one without its standalone.tsx", () => {
+    expect(standalonePages(join(__dirname, "modules"))).toEqual([{ base: "screen", module: "screen-share" }]);
+    const dir = mkdtempSync(join(tmpdir(), "standalone-"));
+    mkdirSync(join(dir, "garden"));
+    writeFileSync(join(dir, "garden", "module.ts"), 'export const garden = { id: "garden", standalonePages: ["live", "yard"] };');
+    mkdirSync(join(dir, "plain"));
+    writeFileSync(join(dir, "plain", "module.ts"), 'export const plain = { id: "plain" };');
+    expect(() => standalonePages(dir)).toThrow(/module "garden" names standalonePages but has no standalone.tsx/);
+    writeFileSync(join(dir, "garden", "standalone.tsx"), "export {};");
+    expect(standalonePages(dir)).toEqual([{ base: "live", module: "garden" }, { base: "yard", module: "garden" }]);
+    rmSync(dir, { recursive: true });
+  });
+});
+
+it("defers the font startup module until the app has committed and had a frame to paint", async () => {
+  const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+  const root = document.createElement("div");
+  root.id = "root";
+  document.body.appendChild(root);
+  try {
+    new Function(fontStartupScript("assets/fonts.js"))();
+    expect(frame).not.toHaveBeenCalled();
+    root.appendChild(document.createElement("main"));
+    await Promise.resolve();
+    expect(frame).toHaveBeenCalledTimes(1);
+    frame.mock.calls[0]![0](0);
+    expect(frame).toHaveBeenCalledTimes(2);
+  } finally {
+    root.remove();
+  }
 });
 
 describe("brotli copies", () => {
@@ -338,6 +458,13 @@ describe("idle tier", () => {
     expect(idleImports(host)).toEqual([]);
   });
 
+  it("loads AssistantCardBody and LiveCardBody only when a card mounts, outside the idle tier", () => {
+    const card = readFileSync(join(__dirname, "ui/AssistantCard.tsx"), "utf8");
+    expect(card).toContain('lazyPage(() => import("./AssistantCardBody").then((m) => m.AssistantCardBody))');
+    expect(card).toContain('lazyPage(() => import("./AssistantCardBody").then((m) => m.LiveCardBody))');
+    expect(idleImports(card)).toEqual([]);
+  });
+
   it("counts each file gzipped at the best level, or as it is under 1 KB", async () => {
     const dir = mkdtempSync(join(tmpdir(), "idle-gz-"));
     mkdirSync(join(dir, "assets"));
@@ -374,10 +501,52 @@ describe("startup catalog check", () => {
   });
 });
 
+describe("early catalog budget", () => {
+  it("measures each language's Brotli copy or its original file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "early-catalog-"));
+    try {
+      const catalogs: [string, string][] = [["en", "early-en.js"], ["ja", "early-ja.js"]];
+      writeFileSync(join(dir, "early-en.js"), "x".repeat(EARLY_CATALOG_BUDGET + 1));
+      writeFileSync(join(dir, "early-ja.js"), "x".repeat(EARLY_CATALOG_BUDGET));
+      const compressed = await brotliCopies(dir, ["early-en.js"]);
+      expect(await earlyCatalogBytes(dir, catalogs)).toEqual([["en", compressed.after], ["ja", 14_700]]);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe("startup catalog surplus (#23435)", () => {
+  const keys = ["common.ok", "common.cancel", "page.title", "page.title_other", "page.step_a", "menu.open", "menu.close", "health.auth_title", "health.timeout_title"];
+
+  it("names the entries none of whose keys the first screen's code could read, in the list's order", () => {
+    const code = ['t("common.ok");t("page.title",{count:n})'];
+    expect(startupSurplus(code, keys, ["common", "menu", "page.step_", "page.title", "health.auth_"])).toEqual(["menu", "page.step_", "health.auth_"]);
+  });
+
+  it("reads every key a literal could begin, as startupGaps does", () => {
+    expect(startupSurplus(['x(`page.step_${n}`)', 'y("health.")'], keys, ["page.step_", "health.auth_", "health.timeout_"])).toEqual([]);
+  });
+
+  it("counts a bare namespace literal as reading all of it, since code could add the name at run time", () => {
+    expect(startupSurplus(['const ns = "menu"'], keys, ["menu", "menu.open"])).toEqual([]);
+  });
+
+  it("does not judge an entry whose namespace has no key among the client's (a module's)", () => {
+    expect(startupSurplus([""], keys, ["module-x", "module-x.a"])).toEqual([]);
+  });
+
+  it("is the mirror of startupGaps: what one asks for the other never calls surplus", () => {
+    const code = ['t("common.ok");t("menu.open");t("page."+k)'];
+    const gaps = startupGaps(code, keys, []);
+    expect(startupSurplus(code, keys, gaps)).toEqual([]);
+  });
+});
+
 describe("first-screen room", () => {
   it("says each language's count and the room left in the fullest", () => {
-    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 4000)).toEqual({
-      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 2,500 B left under FIRST_SCREEN_BUDGET (ja)",
+    expect(firstScreenRoom([["en", 1000], ["ja", 1500], ["zh-Hans", 1200]], 7000)).toEqual({
+      line: "startup-preload: first screen en 1,000 B, ja 1,500 B, zh-Hans 1,200 B; 5,500 B left under FIRST_SCREEN_BUDGET (ja)",
       low: false,
     });
   });
@@ -386,5 +555,15 @@ describe("first-screen room", () => {
     const room = firstScreenRoom([["en", 3000], ["ja", 3100]], 3100 + FIRST_SCREEN_LOW_ROOM - 1);
     expect(room.low).toBe(true);
     expect(room.line).toContain(`${(FIRST_SCREEN_LOW_ROOM - 1).toLocaleString("en-US")} B left under FIRST_SCREEN_BUDGET (ja), under FIRST_SCREEN_LOW_ROOM`);
+  });
+
+  it("uses a 3,000 B advisory and does not warn at or above it", () => {
+    expect(FIRST_SCREEN_LOW_ROOM).toBe(3000);
+    for (const room of [3000, 3001, 5000]) {
+      const result = firstScreenRoom([["en", 1000], ["ja", 2000]], 2000 + room);
+      expect(result.low).toBe(false);
+      expect(result.line).not.toContain("under FIRST_SCREEN_LOW_ROOM");
+    }
+    expect(firstScreenRoom([["en", 1000], ["ja", 2000]], 4999).line).toContain("under FIRST_SCREEN_LOW_ROOM (3,000 B)");
   });
 });

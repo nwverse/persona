@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,8 +63,10 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	}
 	if mode == "" {
 		mode = "plan"
-		if assignment != nil && assignment.Permission != "" {
-			mode = assignment.Permission
+		if assignment != nil {
+			// Prefer durable evidence of the assignment's actual start. Falling back to its caller-owned mode is
+			// conservative; inferring Allow all from the launcher could broaden a real plan-mode parent.
+			mode = firstNonEmpty(assignment.StartPermission, assignment.Permission, mode)
 		}
 	}
 	project := t.Project
@@ -70,11 +75,51 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 			project = d.Project
 		}
 	}
+	assignmentLauncherDefault := assignment != nil && assignment.LauncherDefaultModel && s.models().StartLauncher(ctx, assignment.Launcher) == parent.Launcher
+	parentModel := s.taskSpawnModel(ctx, machine, parent, assignment)
+	parentDefaults := assistantwire.LaunchDefaultsInput{
+		Machine:    machine,
+		Workdir:    parent.Cwd,
+		Launcher:   parent.Launcher,
+		Model:      parentModel,
+		Effort:     parent.Effort,
+		Capability: mode,
+	}
+	if parentResolved, ok := s.resolvedLaunchFor(ctx, machine, session); ok && (parent.Launcher == "" || parentResolved.LegacyLauncher == "" || parentResolved.LegacyLauncher == parent.Launcher) {
+		parentDefaults = parentResolved.DefaultsInput()
+		parentDefaults.Machine = machine
+		parentDefaults.Workdir = parent.Cwd
+		parentDefaults.Launcher = firstNonEmpty(parent.Launcher, parentResolved.LegacyLauncher)
+		parentDefaults.Model = firstNonEmpty(parentModel, parentResolved.EffectiveModel())
+		parentDefaults.Effort = firstNonEmpty(parent.Effort, parentResolved.Effort)
+		parentDefaults.Capability = mode
+	}
+	launcherDefault := assignmentLauncherDefault || parent.RequestedModel != nil && *parent.RequestedModel == ""
+	if launcherDefault {
+		parentDefaults.Model = ""
+	}
+	resolved, _, rerr := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: machine, Workdir: parent.Cwd, Todo: t.ID,
+			LegacyPermissionMode: mode, ReadonlyWork: mode == "plan",
+		},
+		DraftFn:       launchadapt.DraftFromTaskSpawn,
+		SpaceDefaults: &parentDefaults,
+		Caller: assistantwire.LaunchCallerInput{
+			Ceiling: mode, ParentMachine: machine, ParentSession: session, Outbound: "allowed",
+		},
+		SkipModelDefaults: launcherDefault,
+	})
 	child := PlanTask{TodoID: t.ID, Project: project, Supervisor: t.Supervision.Supervisor,
 		Title: a.Title, Prompt: a.Prompt, Machine: machine, Cwd: parent.Cwd,
-		Launcher: parent.Launcher, Model: s.taskSpawnModel(ctx, machine, parent, assignment), Effort: parent.Effort,
+		Launcher: parent.Launcher, Model: parentDefaults.Model, Effort: parent.Effort,
 		Permission: mode, Readonly: mode == "plan", preservePermission: true,
-		launcherDefaultModel: parent.RequestedModel != nil && *parent.RequestedModel == ""}
+		LauncherDefaultModel: launcherDefault}
+	if rerr == nil {
+		child.Resolved = &resolved
+		child.Launcher = firstNonEmpty(resolved.LegacyLauncher, parent.Launcher)
+		child.Model, child.Effort = firstNonEmpty(parentDefaults.Model, resolved.EffectiveModel()), resolved.Effort
+	}
 	// A caller disconnecting must not abandon a start before its ownership is recorded.
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
@@ -99,6 +144,10 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		stopErr := s.call(stopCtx, mid, deviceSessionStop, map[string]any{"session_id": sid}, nil)
 		return "", fmt.Errorf("child %s/%s was not linked: %w; stop result: %v; tell your supervisor", mid, sid, err, stopErr)
 	}
+	s.recordSubagentLink(mid, sid, machine, session, proto.SubagentOriginSpawned)
+	if s.fleetOn() {
+		go s.publishSessions(mid)
+	}
 	t, ok = s.ensureSupervisor(startCtx, t.ID)
 	if !ok {
 		return "", fmt.Errorf("child %s/%s was linked, but the task closed or lost its supervisor; tell your supervisor", mid, sid)
@@ -111,8 +160,13 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 // An assignment identifies its own Agent's model. Other managed sessions report the exact launch argument,
 // including an empty value for the launcher's default. Only older or observed sessions need a catalog lookup.
 func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent proto.Session, assignment *PlanTask) string {
-	if assignment != nil && assignment.Model != "" && s.startLauncher(ctx, assignment.Launcher) == parent.Launcher {
-		return assignment.Model
+	if assignment != nil && s.models().StartLauncher(ctx, assignment.Launcher) == parent.Launcher {
+		if assignment.LauncherDefaultModel {
+			return ""
+		}
+		if assignment.Model != "" {
+			return assignment.Model
+		}
 	}
 	if parent.RequestedModel != nil {
 		return *parent.RequestedModel
@@ -123,9 +177,9 @@ func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent pro
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if parent.Host != "" {
-		ctx = context.WithValue(ctx, launcherModelHostKey{}, parent.Host)
+		ctx = context.WithValue(ctx, models.LauncherModelHostKey{}, parent.Host)
 	}
-	catalog, err := s.launcherModelRows(ctx, machine, parent.Launcher, false)
+	catalog, err := s.models().LauncherModelRows(ctx, machine, parent.Launcher, false)
 	if err != nil {
 		return parent.Model
 	}
@@ -136,7 +190,7 @@ func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent pro
 		if row.ID == parent.Model || row.ResolvedOffered && row.Resolved == parent.Model || slices.Contains(row.Aliases, parent.Model) {
 			return parent.Model
 		}
-		if row.Resolved != parent.Model || !proto.ValidModelID(row.ID) || row.ID == "default" || slices.Contains(unfoldedAliases, strings.TrimSuffix(strings.ToLower(row.ID), "[1m]")) {
+		if row.Resolved != parent.Model || !proto.ValidModelID(row.ID) || row.ID == "default" || slices.Contains(models.UnfoldedAliases, strings.TrimSuffix(strings.ToLower(row.ID), "[1m]")) {
 			continue
 		}
 		if match != "" && match != row.ID {
@@ -144,7 +198,7 @@ func (s *Service) taskSpawnModel(ctx context.Context, machine string, parent pro
 		}
 		match = row.ID
 	}
-	if match == "" || s.declaredSpawnModel(ctx, machine, parent) {
+	if match == "" || s.models().DeclaredSpawnModel(ctx, machine, parent) {
 		return parent.Model
 	}
 	return match

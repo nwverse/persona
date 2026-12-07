@@ -2,7 +2,8 @@
 // apart from ExtensionChart so ViewBody can draw the same frame, with an empty plot of the same height, while the chart's
 // chunk loads (lib/lazy-page.ts): the item is as tall before the chunk arrives as after, and nothing below it moves.
 import type { ReactNode } from "react";
-import { seriesColors, type UIItem } from "../../lib/extension-ui";
+import { seriesColors } from "../../lib/extension-ui-presentation";
+import type { UIItem } from "../../lib/extension-ui";
 import { cx } from "../../ui/atoms";
 
 /** The labels under the plot, px. */

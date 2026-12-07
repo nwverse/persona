@@ -4,12 +4,22 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/links"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// planInboxSource validates a caller-selected item. matchPlannedInbox handles source inference for plans.
 func (s *Service) planInboxSource(ctx context.Context, machine, conversation string, t *PlanTask) error {
-	t.InboxItem = strings.TrimSpace(t.InboxItem)
+	source := strings.TrimSpace(t.InboxItem)
+	if source == "none" {
+		t.InboxItem, t.InboxHandoff, t.InboxOptOut = "", "", true
+		return nil
+	}
+	t.InboxItem = source
 	if t.InboxItem == "" {
 		return nil
 	}
@@ -39,6 +49,12 @@ func (b *inboxBook) checkTaskInbox(conversation string, t PlanTask) error {
 	it := b.items[t.InboxItem]
 	if it == nil || !it.open() || !inboxTaskLinkEligible(it) {
 		return fmt.Errorf("inbox_item %q is missing, filed or excluded from task links", t.InboxItem)
+	}
+	if t.InboxMatch != "" && it.Agent != nil && it.Agent.TodoID != "" && it.Agent.TodoID != t.ReuseTodo && it.Agent.TodoID != t.ReservedTodoID && it.Agent.TodoID != t.TodoID {
+		return fmt.Errorf("inbox_item %q already belongs to another task", t.InboxItem)
+	}
+	if t.InboxMatch != "" {
+		return b.checkSoftInbox(t, time.Now(), func(it *InboxItem) bool { return it.VisibilityExcluded })
 	}
 	h := handoffOp(it, t.InboxHandoff)
 	if t.InboxHandoff == "" || h == nil || h.SessionID != conversation {
@@ -71,16 +87,38 @@ func (s *Service) linkPlannedInbox(ctx context.Context, conversation string, t P
 	if todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
 		return false, fmt.Errorf("todo %s already belongs to another Inbox item", todo.ID)
 	}
+	b := &s.inbox
+	b.mu.Lock()
+	err = b.checkTaskInbox(conversation, t)
+	var src, title, rawURL string
+	var prov assistantwire.ExternalProvider
+	if err == nil {
+		src, title, rawURL, prov = inboxItemLinkMeta(b.items[t.InboxItem])
+	}
+	b.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	auth := links.AuthorityExplicit()
+	if t.InboxMatch != "" {
+		auth = links.AuthorityAutomatic()
+	}
+	if _, blocked, _, pErr := taskapp.PersistGovernedInboxLink(ctx, s.store(), todo.ID, t.InboxItem, src, title, rawURL, prov,
+		links.SourceKindPlan(), auth, links.ConfidenceNone(), time.Now().UTC()); pErr != nil {
+		return false, pErr
+	} else if blocked {
+		return false, fmt.Errorf("inbox_item %q was previously rejected from task %s", t.InboxItem, todo.ID)
+	}
 	changed := todo.InboxItem != t.InboxItem
 	if changed {
 		if _, err := s.editTodo(ctx, todo.ID, db.TodoEdit{InboxItem: &t.InboxItem}); err != nil {
 			return false, err
 		}
 	}
-	b := &s.inbox
 	b.mu.Lock()
 	err = b.checkTaskInbox(conversation, t)
 	var w *inboxWrite
+	var related []*inboxWrite
 	if err == nil {
 		it := b.items[t.InboxItem]
 		w = beginWrite(it)
@@ -88,15 +126,22 @@ func (s *Service) linkPlannedInbox(ctx context.Context, conversation string, t P
 			it.Agent = &InboxAgent{State: AgentSkipped}
 		}
 		it.Agent.TodoID = todo.ID
+		it.Agent.TaskMatchOf, it.Agent.TaskMatchHigh = "", false
+		related = b.linkSoftInboxRelated(t, it)
 		b.settle(w)
 	}
 	b.mu.Unlock()
-	if err == nil && s.saveWrites(ctx, []*inboxWrite{w}, "its planned task link")[t.InboxItem] {
+	failed := false
+	if err == nil {
+		for _, bad := range s.saveWrites(ctx, append([]*inboxWrite{w}, related...), "its planned task link") {
+			failed = failed || bad
+		}
+	}
+	if err == nil && failed {
 		b.mu.Lock()
 		it := b.items[t.InboxItem]
 		keep = it != nil && it.Agent != nil && it.Agent.TodoID == todo.ID
 		b.mu.Unlock()
-		// Do not remove a target the current item still references; the failed admission must not start an Agent.
 		if keep {
 			return true, errInboxNotPersisted
 		}

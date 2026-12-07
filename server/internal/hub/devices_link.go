@@ -9,7 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -35,7 +35,8 @@ func (managerOfflineError) Is(target error) bool { return target == apierr.ErrOf
 
 // devicesState is the hub's side of the manager's machines.
 type devicesState struct {
-	mu sync.Mutex
+	transportOwners map[string]string // manager-owned transport aliases, no session mapping
+	mu              sync.Mutex
 	// entries are hub.json's machines and those the admin page added since (handed to the manager).
 	entries []MachineConfig
 	// absorbed: a hub.json entry whose computer another entry has → that machine's id; recEntries: this hub's
@@ -47,15 +48,16 @@ type devicesState struct {
 	// the managers removed since, the machines removed since, not taken back from the setting read late; refused:
 	// the ids each manager's last report named that are not its own (logged once); reportedDue: a write is to go;
 	// reportedSaved: the last write; reportedSave keeps writes one at a time.
-	reported       reportedMachines
-	reportedSince  map[string]bool // the managers that reported since the hub started
-	reportedRead   bool
-	reportedForgot map[string]bool
-	entriesForgot  map[string]bool
-	refused        map[string]map[string]bool
-	reportedDue    bool
-	reportedSaved  time.Time
-	reportedSave   sync.Mutex
+	reported         reportedMachines
+	reportedSince    map[string]bool // the managers that reported since the hub started
+	reportedRead     bool
+	reportedForgot   map[string]bool
+	entriesForgot    map[string]bool
+	refused          map[string]map[string]bool
+	reportedDue      bool
+	reportedDeferred bool
+	reportedSaved    time.Time
+	reportedSave     sync.Mutex
 	// kept: the machines their manager keeps in its own list, out of hub.json (machines_kept.go), machine → manager;
 	// keptRead: that is what machinesKeptKey holds. putTried: the hub.json machines put to their manager's own list
 	// (settleOwnList), each once per manager.
@@ -128,11 +130,7 @@ func init() {
 		}
 		m.onEvent(ev.Event, ev.Params)
 	})
-	handleBus(devicewire.MethodRequest, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var p devicewire.NodeCall
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: devicewire.MethodRequest + ": " + err.Error()}
-		}
+	handleTypedBus(devicewire.RequestMethod, devicewire.MethodRequest+": ", func(h *Hub, ctx context.Context, c *busConn, p devicewire.NodeCall) (json.RawMessage, error) {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
 			return nil, err
 		}
@@ -146,7 +144,7 @@ func init() {
 		}
 		ctx, done := h.requestScope(ctx, requestKey(c, p.Request))
 		defer done()
-		return m.onRequest(ctx, p.Method, args)
+		return deviceRequestReply(m.onRequest(ctx, p.Method, args))
 	})
 	handleBusEvent(devicewire.EventRequestEnd, func(h *Hub, c *busConn, params json.RawMessage) {
 		var p devicewire.RequestEnd
@@ -156,13 +154,9 @@ func init() {
 		// Its own requests only (the keys are its own); an end mark kept ahead of the request only for its own machine.
 		h.requestEnded(requestKey(c, p.Request), h.ownsMachine(c, p.MachineID) == nil)
 	})
-	handleBus(devicewire.MethodConnected, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var p devicewire.Connected
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: devicewire.MethodConnected + ": " + err.Error()}
-		}
+	handleTypedBus(devicewire.ConnectedMethod, devicewire.MethodConnected+": ", func(h *Hub, ctx context.Context, c *busConn, p devicewire.Connected) (devicewire.ConnectedReply, error) {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
-			return nil, err
+			return devicewire.ConnectedReply{}, err
 		}
 		m := h.machineByID(p.MachineID)
 		if m == nil {
@@ -171,29 +165,33 @@ func init() {
 		return h.machineConnected(ctx, m, p.ConnectedAt), nil
 	})
 	// A service machine's credential goes only to the manager that carries it (ownership.go).
-	handleBus(devicewire.MethodConnectorCred, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var p devicewire.ConnectorCred
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
-		}
+	handleTypedBus(devicewire.ConnectorCredMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.ConnectorCredRequest) (devicewire.ConnectorCred, error) {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
-			return nil, err
+			return devicewire.ConnectorCred{}, err
 		}
 		return h.connectorCred(ctx, p.MachineID)
 	})
-	handleBus(devicewire.MethodConnectorPaired, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var p devicewire.ConnectorCred
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
-		}
+	handleTypedBus(devicewire.ConnectorPairedMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.ConnectorCred) (buswire.None, error) {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
-			return nil, err
+			return buswire.None{}, err
 		}
-		return map[string]any{}, h.keepConnectorCred(ctx, p)
+		return buswire.None{}, h.keepConnectorCred(ctx, p)
 	})
 }
 
 // ---- the nodes' requests ----
+
+func deviceRequestReply(result any, err error) (json.RawMessage, error) {
+	if err != nil {
+		return nil, err
+	}
+	// Use the same encoder as the RPC peer, including its HTML escaping policy.
+	raw, err := rpc.Marshal(result)
+	if err != nil {
+		return nil, &rpc.Error{Message: err.Error()}
+	}
+	return raw, nil
+}
 
 // requestScope is a node's request's context: the bus connection's, ended too when the manager says the node's
 // connection is gone (devices.request_end), as a node's own connection ending ends what the hub does for it.

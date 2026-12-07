@@ -11,6 +11,15 @@ type LarkRule struct {
 	Action string         `json:"action"`
 }
 
+// CommandGatePolicy holds opt-in, file-only operator overrides for the assistant's Bash command gate.
+// Every flag defaults to false (strictest behavior). Hard redlines (outward writes, credential paths,
+// explicit deny/confirm rules, and Inbox mutation/outbound boundaries) are never relaxed.
+type CommandGatePolicy struct {
+	AllowLocalDownloadPaths     bool `json:"allow_local_download_paths,omitempty"`
+	RelaxNonGatedBypassScripts  bool `json:"relax_non_gated_bypass_scripts,omitempty"`
+	AllowInboxLocalReadOnlyBash bool `json:"allow_inbox_local_readonly_bash,omitempty"`
+}
+
 // AssistantLark is what the assistant's machine needs to gate its skills' Feishu commands: the write gate's extra
 // rules, lark-cli and the plugins' command gates. Sent by the hub to the assistant's node only; never written to disk
 // or logs. (It no longer carries the Lark gateway's base and token: that is an extension's now, which supplies its own gate
@@ -24,6 +33,8 @@ type AssistantLark struct {
 	Gates []CommandGate `json:"gates,omitempty"`
 	// MCPServers are the extensions' MCP servers for the assistant (mcp_servers, docs/extensions/extensions.md "MCP servers").
 	MCPServers []AssistantMCPServer `json:"mcp_servers,omitempty"`
+	// Policy holds opt-in, file-only operator overrides from manager.json. Omitted on the wire when all flags are false.
+	Policy CommandGatePolicy `json:"policy,omitzero"`
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools
@@ -68,6 +79,12 @@ type CommandGate struct {
 	// Auth is how the node's proxy puts the credentials on a request; nil: Env goes into the assistant's process
 	// whole, Secret included (a gate whose script needs its secret itself, or a hub from before #1317).
 	Auth *GateAuth `json:"auth,omitempty"`
+	// Relay: the API is the extension's unix socket on the manager's machine, named by SocketEnv (#12904). The hub
+	// gives such a gate no Auth, so a node from before keeps putting Env (socket and token) into the process; a node
+	// that knows Relay proxies it as a gate with Auth, giving the process its proxy address in BaseEnv and neither
+	// the socket nor Secret, and sends each call to the manager (MethodGateRelay), which adds the credentials.
+	Relay     bool   `json:"relay,omitempty"`
+	SocketEnv string `json:"socket_env,omitempty"`
 }
 
 // GateAuth is a command gate's credentials as its API takes them: the header Header set to Value, each ${NAME} in it

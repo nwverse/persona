@@ -206,10 +206,12 @@ func TestHerdrListFallsBackToAgentListWithoutSnapshot(t *testing.T) {
 	f.reply("session.snapshot", herdrFail{Code: "internal", Message: "no snapshot"})
 	// (Still working: a turn ending would start reading the screen for a suggestion.)
 	// The agent moved to tab 2 and to a workspace the last snapshot did not have.
-	f.reply("agent.list", map[string]any{"agents": []any{
+	agents := []any{
 		claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t2", "w1", "/tmp/repo", "t"),
 		claudeAgent(sidB, proto.StatusIdle, "w8:p1", "w8:t1", "w8", "/tmp/repo", "t"),
-	}})
+	}
+	f.reply("agent.list", map[string]any{"agents": agents})
+	f.reply("pane.list", map[string]any{"panes": agents})
 	list := listSessions(t, n)
 	if got := ids(list); strings.Join(got, ",") != sidA+","+sidB {
 		t.Fatalf("listed %v", got)
@@ -221,7 +223,7 @@ func TestHerdrListFallsBackToAgentListWithoutSnapshot(t *testing.T) {
 	if b.SpaceKind != "herdr" || b.SpaceID != "w8" || b.SpaceName != "" || b.SlotName != "" {
 		t.Errorf("B = %+v", b)
 	}
-	assertTrace(t, f.trace(), []string{call("session.snapshot", nil), call("agent.list", nil)})
+	assertTrace(t, f.trace(), []string{call("session.snapshot", nil), call("agent.list", nil), call("pane.list", nil)})
 
 	// Both fail: the list keeps the agents it had.
 	f.reset()
@@ -343,16 +345,16 @@ func TestHerdrTraexPanesAreMergedIntoTheList(t *testing.T) {
 	}
 	tr, ok := m[thread1]
 	if !ok {
-		t.Fatalf("no TRAEX session: %v", ids(list))
+		t.Fatalf("no TRAE CLI session: %v", ids(list))
 	}
 	// No rollout, and its herdr tab has a name: the title stays empty rather than the directory's name, so the apps
 	// name it by its tab (slot_name; decorate, #11631, docs/protocol/protocol.md).
 	if tr.Agent != traexAgent || tr.Status != proto.StatusWorking || tr.PaneID != "w3:p2" || tr.SpaceName != "tools" ||
 		tr.SlotName != "traex" || tr.SlotIndex != 2 || tr.Title != "" || tr.Cwd != "/tmp/tools/sub" {
-		t.Errorf("TRAEX session %+v", tr)
+		t.Errorf("TRAE CLI session %+v", tr)
 	}
 	if _, ok := m[thread2]; ok {
-		t.Error("a claude pane was taken for TRAEX")
+		t.Error("a claude pane was taken for TRAE CLI")
 	}
 	assertTrace(t, f.trace(), []string{call("session.snapshot", nil)})
 }

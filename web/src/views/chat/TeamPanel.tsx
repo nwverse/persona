@@ -5,7 +5,7 @@
 // A session's Side sessions panel (#7944, lib/side-panel.ts) is the same layout over its side sessions: their strip in the
 // panel's order, and the chosen side's own conversation, landed at a search hit's message when a link asked for one.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { sessionTitle, stateOf } from "../../lib/format";
+import { sessionTitle, activityOf, stateOf } from "../../lib/format";
 import { agentLabel } from "../../lib/mentions";
 import { STATE_LABEL, stateName } from "../../lib/state-labels";
 import { getSession, useStore } from "../../lib/store";
@@ -13,9 +13,10 @@ import { awaitsReply, justFinished } from "../../lib/agent-groups";
 import { shownWorker, showWorker, teamWorkers, workerCount } from "../../lib/team";
 import { sidesAmong } from "../../lib/side-fold";
 import { shownSide, showSide } from "../../lib/side-panel";
+import { isAside } from "../../lib/side-chat";
 import { useChildSessions } from "../../lib/use-child-sessions";
 import type { Session } from "../../lib/types";
-import { cx, Loading } from "../../ui/atoms";
+import { cx, Loading, Pill } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { StatusMark } from "../../ui/StatusMark";
@@ -44,13 +45,13 @@ export function workerHint(w: Session, awaiting: boolean, finished = false): str
 
 /** A pill's state word: Awaiting your reply (#5096) and Just finished (#9751) over the seen state they stand on. */
 function pillState(w: Session, awaiting: boolean, finished: boolean): string {
-  const st = stateOf(w);
+  const st = w.view ? stateOf(w) : activityOf(w);
   if (st === "idle" && awaiting) return stateName("awaits_reply");
   if (st === "idle" && finished) return stateName("just_finished");
   return STATE_LABEL[st];
 }
 
-export function TeamPanel({ mid, sid, worker, onClose }: { mid: string; sid: string; worker?: string; onClose: () => void }) {
+export function TeamPanel({ mid, sid, worker, at, onClose }: { mid: string; sid: string; worker?: string; at?: string; onClose: () => void }) {
   const lead = useStore(() => getSession(mid, sid));
   // the lead's folded rows (lib/use-child-sessions.ts): the store's, or on a paging hub one bounded read of them
   const kids = useChildSessions(mid, sid, workerCount(lead) > 0 || Boolean(worker));
@@ -70,7 +71,7 @@ export function TeamPanel({ mid, sid, worker, onClose }: { mid: string; sid: str
     >
       {shown ? (
         // the worker's conversation: its own chat, keyed by it, so switching pills starts it at its latest message
-        <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded />
+        <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded embeddedPanel="team" landAt={shown.session_id === worker ? at : undefined} />
       ) : !kids.loaded ? (
         <div className="flex flex-1 items-center justify-center"><Loading /></div>
       ) : (
@@ -96,7 +97,7 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
     <StripPanel
       icon="sideSessions"
       title={t("chat-teampanel.side_sessions")}
-      subtitle={shown ? sessionTitle(shown) : undefined}
+      subtitle={shown ? <SideTitle side={shown} /> : undefined}
       onClose={onClose}
       strip={sides.length > 0 && <SessionStrip members={sides} shown={shown?.session_id} controls={body} onPick={(w) => showSide(mid, sid, w.session_id)} words={SIDE_WORDS} hint={sideHint} named />}
       body={body}
@@ -104,7 +105,7 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
     >
       {shown ? (
         // the side's own conversation (its composer, its cards, Stop); a link's landing only on the side it asked for
-        <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded landAt={shown.session_id === side ? at : undefined} />
+        <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded embeddedPanel="sides" assistant={shown.assistant || undefined} landAt={shown.session_id === side ? at : undefined} />
       ) : !kids.loaded ? (
         <div className="flex flex-1 items-center justify-center"><Loading /></div>
       ) : (
@@ -114,8 +115,25 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
   );
 }
 
+/** The shown side's title; a Persona conversation's side chat (lib/side-chat.ts) marked Read-only beside it, its hover
+ *  text saying what that means and how a reply gets back (Send to main chat, ReplyBar). */
+function SideTitle({ side }: { side: Session }) {
+  const title = sessionTitle(side);
+  if (!isAside(side)) return title;
+  const hint = t("chat-teampanel.read_only_hint");
+  return (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <span className="truncate">{title}</span>
+      <span title={hint} data-side-read-only className="flex shrink-0">
+        <Pill size="sm">{t("chat-teampanel.read_only")}</Pill>
+        <span className="sr-only">{hint}</span>
+      </span>
+    </span>
+  );
+}
+
 /** The two panels' frame: the side panel's header, the strip, and under it the shown session's conversation. */
-function StripPanel({ icon, title, subtitle, onClose, strip, body, shown, children }: { icon: IconName; title: string; subtitle?: string; onClose: () => void; strip: React.ReactNode; body: string; shown?: Session; children: React.ReactNode }) {
+function StripPanel({ icon, title, subtitle, onClose, strip, body, shown, children }: { icon: IconName; title: string; subtitle?: React.ReactNode; onClose: () => void; strip: React.ReactNode; body: string; shown?: Session; children: React.ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PanelHeader icon={icon} title={title} subtitle={subtitle} onClose={onClose} />
@@ -204,7 +222,7 @@ function SessionStrip({ members: workers, shown, controls, onPick, words, hint, 
       >
         {workers.map((w, i) => {
           const on = i === at;
-          const st = stateOf(w);
+          const st = w.view ? stateOf(w) : activityOf(w);
           const awaiting = awaitsReply(w, mutes);
           const finished = justFinished(w, mutes);
           return (

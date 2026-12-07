@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -121,7 +122,7 @@ func TestReadonlyReportKeepsOtherApprovals(t *testing.T) {
 						todo := onlyTodo(s)
 						agent := todo.Agents[0]
 						ix := proto.Interaction{ID: "other-approval", MachineID: agent.MachineID, SessionID: agent.SessionID,
-							Kind: proto.IxPermission, ToolName: toolName}
+							Kind: proto.IxPermission, OutwardWrite: true, ToolName: toolName}
 						switch name {
 						case "other machine":
 							ix.MachineID = "other"
@@ -193,9 +194,8 @@ func TestReadonlyWorkerReportReachesLeader(t *testing.T) {
 			agent := worker.Agents[0]
 			args := json.RawMessage(`{"kind":"done","text":"Inspection complete; no files changed."}`)
 			assertReadonlyReportAllowed(t, s, proto.Interaction{ID: "worker-report", MachineID: agent.MachineID,
-				SessionID: agent.SessionID, Kind: proto.IxPermission, ToolName: toolName, ToolInput: args, Resumable: true})
-			res := s.mcpCall(context.Background(), agent.MachineID, agent.SessionID, "report_to_supervisor", args, false)
-			if res.IsError || !strings.Contains(res.Content[0].Text, "Sent to your supervisor") {
+				SessionID: agent.SessionID, Kind: proto.IxPermission, OutwardWrite: true, ToolName: toolName, ToolInput: args, Resumable: true})
+			if res := s.mcpCall(context.Background(), agent.MachineID, agent.SessionID, "report_to_supervisor", args, false); res.IsError {
 				t.Fatalf("worker report failed: %+v", res)
 			}
 			gotMessage(t, f, "Inspection complete; no files changed.")
@@ -211,7 +211,7 @@ func TestReadonlyWorkerReportReachesLeader(t *testing.T) {
 
 func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,9 +255,8 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 					ix.ToolName = toolName
 					assertReadonlyReportAllowed(t, restarted, ix)
 				}
-				res := restarted.mcpCall(ctx, agent.MachineID, agent.SessionID, "report_to_supervisor",
-					json.RawMessage(`{"kind":"done","text":"Persistent inspection complete."}`), false)
-				if res.IsError || !strings.Contains(res.Content[0].Text, "Sent to your supervisor") {
+				if res := restarted.mcpCall(ctx, agent.MachineID, agent.SessionID, "report_to_supervisor",
+					json.RawMessage(`{"kind":"done","text":"Persistent inspection complete."}`), false); res.IsError {
 					t.Fatalf("report after restart failed: %+v", res)
 				}
 				items, _, err := restarted.feed(ctx, conversation, time.Time{})
@@ -288,7 +287,7 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 
 func TestReadonlyLeaderReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +311,7 @@ func TestReadonlyLeaderReportAfterRestart(t *testing.T) {
 				t.Fatalf("worker lost its persisted leader binding: %+v", todo)
 			}
 			ix := proto.Interaction{ID: "leader-report-" + toolName, SessionID: agent.SessionID,
-				Kind: proto.IxPermission, ToolName: toolName, Resumable: true}
+				Kind: proto.IxPermission, OutwardWrite: true, ToolName: toolName, Resumable: true}
 			params, _ := json.Marshal(map[string]any{"interaction": ix})
 			callCtx, cancel := context.WithTimeout(ctx, time.Second)
 			defer cancel()

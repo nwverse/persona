@@ -1,10 +1,6 @@
 import Foundation
 import ImageIO
-#if canImport(UIKit)
 import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
 import PersonaWire
 
 /// The personas on this phone (docs/apple/persona.md「On the phone」): which one is chosen, what the hub offers, and the packages
@@ -212,6 +208,7 @@ final class PersonaStore {
         self.defaults = defaults
         _ = NativeStateMigration.defaults(defaults)
         frameCache.countLimit = 6
+        imageCache.countLimit = 32 // avatars: a few personas, each at a few sizes
         if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([PersonaInfo].self, from: data) {
             offered = Persona.builtins + list.filter(Self.supportedPackage).map(Persona.init(info:))
         }
@@ -837,11 +834,7 @@ final class PersonaFrames: Sendable {
         var total = 0.0
         for i in 0..<CGImageSourceGetCount(src) {
             guard let cg = CGImageSourceCreateImageAtIndex(src, i, opts) else { continue }
-            #if os(iOS) || os(visionOS)
             images.append(UIImage(cgImage: cg))
-            #else
-            images.append(NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))) // AppKit's own init: callable off the main actor
-            #endif
             let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
             let png = props?[kCGImagePropertyPNGDictionary] as? [CFString: Any]
             let delay = (png?[kCGImagePropertyAPNGUnclampedDelayTime] as? Double) ?? (png?[kCGImagePropertyAPNGDelayTime] as? Double) ?? 0
@@ -850,6 +843,12 @@ final class PersonaFrames: Sendable {
         guard !images.isEmpty else { return nil }
         self.images = images
         duration = total
+    }
+
+    /// Frames made here (a picked picture's preview in the avatar sheet, #15449).
+    nonisolated init(images: [UIImage], duration: TimeInterval) {
+        self.images = images
+        self.duration = duration
     }
 }
 
@@ -937,7 +936,9 @@ nonisolated extension APIClient {
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status))
+            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
+                           fields: APIError.fields(in: data),
+                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id"))
         }
         return data
     }

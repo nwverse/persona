@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,9 +37,14 @@ class TasksStorePushInterceptsTest {
     private class Api(var enabled: Boolean, var rows: List<PushIntercept>) : TasksApi {
         var modeCalls = 0
         var listCalls = 0
+        var modeError: Exception? = null
         var listError: Exception? = null
         var gate: CompletableDeferred<Unit>? = null
-        override suspend fun lnMode(): LnModeResponse { modeCalls++; return LnModeResponse(enabled) }
+        override suspend fun lnMode(): LnModeResponse {
+            modeCalls++
+            modeError?.let { throw it }
+            return LnModeResponse(enabled)
+        }
         override suspend fun pushIntercepts(): PushInterceptsResponse {
             listCalls++
             gate?.await()
@@ -52,8 +58,15 @@ class TasksStorePushInterceptsTest {
         override suspend fun retryTask(todoId: String): Todo = error("unused")
         override suspend fun removeTask(todoId: String) = Unit
         override suspend fun route(conversation: String, todoId: String, text: String): FeedItem = error("unused")
-        override suspend fun today(conversation: String): FeedItem = error("unused")
-        override suspend fun mainConversation(): String? = null
+        val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        var todayGate: CompletableDeferred<Unit>? = null
+        var mainId: String? = "main"
+        override suspend fun today(conversation: String): FeedItem {
+            todayCalls.incrementAndGet()
+            todayGate?.await()
+            return FeedItem("today-$conversation", conversation = conversation, kind = "today", ref = "2026-11-14")
+        }
+        override suspend fun mainConversation(): String? = mainId
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
     }
 
@@ -71,10 +84,54 @@ class TasksStorePushInterceptsTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val store = TasksStore(api, Connection(), scope, clock = Clock.fixed(now, ZoneId.of("Asia/Shanghai")))
         store.refreshPushIntercepts()
-        assertFalse(store.lnModeEnabled.value)
+        assertEquals(false, store.lnModeEnabled.value)
         assertEquals(1, api.modeCalls)
         assertEquals(0, api.listCalls)
         scope.cancel()
+    }
+
+    @Test fun modeStaysUnknownUntilTheHubConfirmsIt() {
+        val api = Api(true, emptyList())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val store = TasksStore(api, Connection(), scope)
+            assertNull(store.lnModeEnabled.value)
+
+            api.modeError = java.io.IOException("Connection lost")
+            store.refreshPushIntercepts()
+            assertNull(store.lnModeEnabled.value)
+            assertEquals(0, api.listCalls)
+
+            api.modeError = null
+            store.refreshPushIntercepts()
+            assertEquals(true, store.lnModeEnabled.value)
+            assertEquals(1, api.listCalls)
+
+            api.modeError = java.io.IOException("Connection lost")
+            store.refreshPushIntercepts()
+            assertEquals(true, store.lnModeEnabled.value)
+            assertEquals(1, api.listCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    class UnavailableModeRoute(val status: Int) : RuntimeException()
+
+    @Test fun legacyHubsWithoutModeRouteKeepHeldPushesHidden() {
+        for (status in listOf(404, 405)) {
+            val api = Api(true, emptyList()).apply { modeError = UnavailableModeRoute(status) }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val store = TasksStore(api, Connection(), scope)
+                assertNull(store.lnModeEnabled.value)
+                store.refreshPushIntercepts()
+                assertEquals(false, store.lnModeEnabled.value)
+                assertEquals(0, api.listCalls)
+            } finally {
+                scope.cancel()
+            }
+        }
     }
 
     @Test fun enabledModeReadsRowsAndListFailureKeepsRetry() = runBlocking {
@@ -82,13 +139,13 @@ class TasksStorePushInterceptsTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val store = TasksStore(api, Connection(), scope, clock = Clock.fixed(now, ZoneId.of("Asia/Shanghai")))
         store.refreshPushIntercepts()
-        assertTrue(store.lnModeEnabled.value)
+        assertEquals(true, store.lnModeEnabled.value)
         assertEquals(1, store.heldPushes.value.total)
         assertEquals(1, api.listCalls)
 
         api.listError = RuntimeException("404")
         store.refreshPushIntercepts()
-        assertFalse(store.lnModeEnabled.value)
+        assertEquals(false, store.lnModeEnabled.value)
         assertTrue(store.heldPushesFailed.value)
         scope.cancel()
     }
@@ -127,5 +184,39 @@ class TasksStorePushInterceptsTest {
         first.join()
         assertFalse(store.heldPushesLoading.value)
         scope.cancel()
+    }
+
+    @Test fun concurrentLoadTodayDeduplicatesWithoutRaceAndClearsInFlightOnCancellation() = runBlocking {
+        val api = Api(false, emptyList())
+        val gate = CompletableDeferred<Unit>()
+        api.todayGate = gate
+        val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = TasksStore(api, Connection(), workerScope, clock = Clock.fixed(now, ZoneId.of("Asia/Shanghai")))
+        try {
+            val callers = (0 until 64).map { idx ->
+                launch(Dispatchers.Default) {
+                    store.loadToday("conv-${idx % 16}")
+                    store.loadTodayIfMain("main")
+                }
+            }
+            callers.forEach { it.join() }
+            gate.complete(Unit)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (store.feeds.value.size < 17 && System.nanoTime() < deadline) yield()
+            // 16 distinct conv-* + 1 "main", each asked once despite 64 concurrent callers across worker threads
+            assertEquals(17, api.todayCalls.get())
+            assertEquals(17, store.feeds.value.size)
+        } finally {
+            workerScope.cancel()
+        }
+
+        val cancelGate = CompletableDeferred<Unit>()
+        api.todayGate = cancelGate
+        val cancelScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val cancellingStore = TasksStore(api, Connection(), cancelScope, clock = Clock.fixed(now, ZoneId.of("Asia/Shanghai")))
+        cancellingStore.loadToday("cancelled-conv")
+        assertEquals(18, api.todayCalls.get())
+        cancelScope.cancel()
+        assertTrue(cancelGate.isActive)
     }
 }

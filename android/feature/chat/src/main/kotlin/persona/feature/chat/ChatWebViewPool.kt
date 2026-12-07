@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.os.Build
 import android.os.Message
 import android.view.ActionMode
 import android.view.Menu
@@ -17,8 +18,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.webkit.*
-import java.net.URI
 import java.util.concurrent.Executors
+import persona.feature.inbox.WebHandoff
+import persona.feature.inbox.handOff
 import org.json.JSONTokener
 import kotlinx.coroutines.CompletableDeferred
 
@@ -36,6 +38,7 @@ internal fun interface ChatWebFeatures {
 internal class ChatWebViewPool(
     private val context: Context,
     private val features: ChatWebFeatures = ChatWebFeatures.Platform,
+    private val setAlgorithmicDarkening: (WebSettings, Boolean) -> Unit = ::applyPlatformAlgorithmicDarkening,
     private val viewFactory: (Context) -> ChatSelectionWebView = { ChatSelectionWebView(it) },
 ) {
     /** Steady state: the page on screen and up to three preloaded links. A pending acquisition can add one while it commits. */
@@ -73,7 +76,10 @@ internal class ChatWebViewPool(
         val view = pages[url] ?: create().also { pages[url] = it; if (url in noCache) it.settings.cacheMode = WebSettings.LOAD_NO_CACHE; it.loadUrl(url) }
         // Only the newest uncommitted view needs protection. A composition abandoned before activate leaves no permanent held entry.
         pending = view
-        if (speculative.remove(url)) {
+        val wasSpeculative = speculative.remove(url)
+        val hadSuppressedDownload = view.suppressedBackgroundDownload
+        view.suppressedBackgroundDownload = false
+        if (wasSpeculative || hadSuppressedDownload) {
             if (view.paused) {
                 view.paused = false
                 view.onResume()
@@ -125,8 +131,8 @@ internal class ChatWebViewPool(
 
     @androidx.annotation.OptIn(markerClass = [Profile.ExperimentalUrlPrefetch::class])
     fun preload(url: String) {
-        // Loopback addresses (the phone's own) and direct media files are never preloaded in a paused background WebView.
-        if (closed || isLoopback(url) || isDirectMedia(url) || pages.containsKey(url)) return
+        // Loopback addresses (the phone's own), direct media, and direct file downloads are never preloaded in a paused background WebView.
+        if (closed || classifyWebDownloadHost(url) != WebDownloadHostSafety.Allowed || isDirectMedia(url) || isDirectDownload(url) || pages.containsKey(url)) return
         val view = create()
         pages[url] = view
         view.needsMediaRecovery = true
@@ -154,7 +160,7 @@ internal class ChatWebViewPool(
         val entry = pages.entries.firstOrNull { it.value === view } ?: return
         val url = entry.key
         view.exitCustomView()
-        view.onPick = null; view.onExternal = null
+        view.onPick = null; view.onDownload = null; view.downloadGuard.clear()
         (view.parent as? ViewGroup)?.removeView(view)
         pauseView(view)
         if (active === view) active = null
@@ -200,7 +206,8 @@ internal class ChatWebViewPool(
     private fun destroyView(view: ChatSelectionWebView) {
         view.exitCustomView()
         view.onPick = null
-        view.onExternal = null
+        view.onDownload = null
+        view.downloadGuard.clear()
         view.onWindowAttached = null
         (view.parent as? ViewGroup)?.removeView(view)
         view.destroy()
@@ -238,16 +245,28 @@ internal class ChatWebViewPool(
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        // Match Chrome for arbitrary web links: allow passive mixed content (images, QR codes, media) on HTTPS pages
+        // while still blocking active mixed content (HTTP scripts, stylesheets, iframes).
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         // Honor standard HTTP Cache-Control / ETag semantics so cacheable assets stay fast while no-store / no-cache
         // pages and HTML5 <video> byte-range requests are never served stale from disk.
         settings.cacheMode = WebSettings.LOAD_DEFAULT
+        // Match Chrome viewport and pinch-zoom behavior so responsive and desktop-width pages fit phone width cleanly.
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = false
-        if (features.supported(WebViewFeature.ALGORITHMIC_DARKENING) &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            // Optional appearance only: a framework / WebView version mismatch must not make the link card unusable.
-            try { WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true) } catch (_: UnsupportedOperationException) {}
+        // Do not heuristically invert pages (or their images and QR codes) in dark mode; let each page's own
+        // prefers-color-scheme / color-scheme decide, matching Chrome.
+        isForceDarkAllowed = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            settings.isAlgorithmicDarkeningAllowed = false
+        }
+        if (features.supported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            setAlgorithmicDarkening(settings, false)
         }
         // Logins embedded in a page (a sign-in frame from another site) need its cookies; every page shares the store.
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -257,13 +276,12 @@ internal class ChatWebViewPool(
         }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val target = request.url.toString()
-                if (ChatLinks.webUrl(target) != null) return false
-                // Another app's link (mailto:, tel:, intent:): only for a tap on a page that is on screen, and only after
-                // asking. Preloaded pages and scripts cannot start apps; this app's own persona: links never come from a page.
-                if (ChatLinks.kind(target) == ChatLinkKind.External && request.hasGesture() && view.parent != null) page.onExternal?.invoke(target)
-                else if (request.isForMainFrame) failure = view.context.getString(R.string.chat_web_cannot_open)
-                return true
+                // Another app's link (Feishu's sign-in lark:// or intent://, a Feishu AppLink, mailto:, tel:) goes to that app,
+                // only for a tap (or its redirect) on the page on screen: preloaded pages and scripts cannot start apps, and
+                // this app's own persona: links, scripts and local files never open from a page (handOff).
+                val handoff = view.handOff(request, appsAllowed = view.parent != null && active === page)
+                if (handoff == WebHandoff.Stay && request.isForMainFrame) failure = view.context.getString(R.string.chat_web_cannot_open)
+                return handoff != WebHandoff.Load
             }
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 page.exitCustomView()
@@ -292,7 +310,7 @@ internal class ChatWebViewPool(
             override fun getDefaultVideoPoster(): Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (view == null || closed || page.gone || active !== page) {
-                    runCatching { callback?.onCustomViewHidden() }
+                    val _ = runCatching { callback?.onCustomViewHidden() }
                     return
                 }
                 page.showCustomView(view, callback)
@@ -307,7 +325,12 @@ internal class ChatWebViewPool(
                 popups.add(popup)
                 popup.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        ChatLinks.webUrl(request.url.toString())?.let { this@apply.loadUrl(it) }
+                        // A page opens here; another app's link goes to that app under the same rule as above: a tap (or
+                        // its redirect) on the page on screen, so a script steering the window later cannot start an app.
+                        // handOff on this view loads a fallback here too.
+                        if (this@apply.handOff(request, appsAllowed = this@apply.parent != null && active === page) == WebHandoff.Load) {
+                            ChatLinks.webUrl(request.url.toString())?.let { this@apply.loadUrl(it) }
+                        }
                         popup.post { if (popups.remove(popup)) popup.destroy() }
                         return true
                     }
@@ -317,19 +340,36 @@ internal class ChatWebViewPool(
                 return true
             }
         }
+        setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, contentLength ->
+            if (!canAcceptDownload(page)) {
+                if (!closed && !page.gone && active !== page && page !in held && page !== pending) {
+                    page.suppressedBackgroundDownload = true
+                }
+                return@setDownloadListener
+            }
+            val safeUrl = ChatLinks.webUrl(downloadUrl.orEmpty()) ?: return@setDownloadListener
+            val referer = page.currentUrl.ifBlank { page.url.orEmpty() }.takeIf { it.isNotBlank() }
+            page.onDownload?.invoke(
+                ChatWebDownloadRequest(
+                    url = safeUrl,
+                    userAgent = userAgent.orEmpty(),
+                    contentDisposition = contentDisposition.orEmpty(),
+                    mimeType = mimetype.orEmpty(),
+                    contentLength = contentLength,
+                    referer = referer,
+                ),
+            )
+        }
     }
 
-    private fun isLoopback(url: String): Boolean {
-        val host = runCatching { URI(url.trim()).host }.getOrNull()?.lowercase() ?: return false
-        return host in loopbackHosts || host.endsWith(".localhost")
+    private fun canAcceptDownload(view: ChatSelectionWebView): Boolean {
+        if (closed || view.gone || active !== view || view.paused || view.parent == null) return false
+        return speculative.none { pages[it] === view }
     }
 
-    private fun isDirectMedia(url: String): Boolean {
-        val path = runCatching { URI(url.trim()).path }.getOrNull()?.lowercase() ?: return false
-        val segment = path.substringAfterLast('/', "")
-        val ext = segment.substringAfterLast('.', "")
-        return ext.isNotEmpty() && ext != segment && ext in directMediaExtensions
-    }
+    private fun isDirectMedia(url: String): Boolean = extractUrlExtension(url) in directMediaExtensions
+
+    private fun isDirectDownload(url: String): Boolean = isDirectDownloadUrl(url)
 
     private fun mute(view: WebView, muted: Boolean) {
         if (features.supported(WebViewFeature.MUTE_AUDIO) && WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
@@ -366,11 +406,20 @@ internal class ChatWebViewPool(
     }
 }
 
-/** The hosts that mean this phone itself (the same set as `PortLinks`, which also needs a port). */
-private val loopbackHosts = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "::", "[::1]", "[::]")
+private fun applyPlatformAlgorithmicDarkening(settings: WebSettings, allowed: Boolean) {
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+        // Optional appearance only: a framework / WebView version mismatch must not make the link card unusable.
+        try { WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, allowed) } catch (_: UnsupportedOperationException) {}
+    }
+}
 
 /** Direct audio/video file extensions skipped by background preloading so they load only in an active, visible WebView. */
-private val directMediaExtensions = setOf("mp4", "m4v", "mov", "webm", "mkv", "ogv", "m3u8", "mpd", "mp3", "m4a", "ogg", "wav", "flac")
+private val directMediaExtensions = setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp", "3gpp", "ogv", "m3u8", "mpd", "mp3", "m4a", "ogg", "wav", "flac")
+
+/** Direct file download extensions skipped by background preloading so downloads only begin on an explicit foreground open. */
+private val directDownloadExtensions = setOf("apk", "aab", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "pdf", "dmg", "exe", "msi", "deb", "rpm", "pkg", "ipa", "iso", "bin")
+
+internal fun isDirectDownloadUrl(url: String): Boolean = extractUrlExtension(url) in directDownloadExtensions
 
 /**
  * Re-triggers `load()` on `<video>` elements that stalled at `readyState < 2` while a preloaded WebView was paused and
@@ -388,8 +437,12 @@ internal open class ChatSelectionWebView(context: Context) : WebView(context) {
     /** The items put first in the text selection menu, in this order. */
     var picks: List<ChatLinkPick> = listOf(ChatLinkPick.Edit, ChatLinkPick.Context)
     var onPick: ((ChatLinkPick, ChatLinkContext) -> Unit)? = null
-    /** A tapped link for another app (mailto:, tel:, intent:): the host asks before it leaves. */
-    var onExternal: ((String) -> Unit)? = null
+    /** A file download triggered by a foreground, mounted page; the host routes it through [ChatWebDownloader]. */
+    var onDownload: ((ChatWebDownloadRequest) -> Unit)? = null
+    /** Per-view in-flight and short-cooldown deduplication guard; cleared on release and destroy. */
+    internal val downloadGuard: ChatWebDownloadGuard = ChatWebDownloadGuard()
+    /** True when a background preloaded view suppressed a download so the next foreground acquire reloads cleanly. */
+    internal var suppressedBackgroundDownload: Boolean = false
     /** Active fullscreen custom view requested via [WebChromeClient.onShowCustomView], if any. */
     var customView by mutableStateOf<View?>(null)
         internal set
@@ -440,7 +493,7 @@ internal open class ChatSelectionWebView(context: Context) : WebView(context) {
         customView = null
         customViewCallback = null
         (current?.parent as? ViewGroup)?.removeView(current)
-        runCatching { callback?.onCustomViewHidden() }
+        val _ = runCatching { callback?.onCustomViewHidden() }
         return true
     }
 

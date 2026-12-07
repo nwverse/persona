@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -19,7 +21,7 @@ func TestTaskDoneSourceSurvivesTranscriptParsing(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login test passes"}, 0)
-			s.taskWorking(ctx, "box", "s1")
+			s.taskWorking(ctx, "box", "s1", startRow{})
 			text := prompts.RenderSideConversation("Did you handle a separate parser problem?")
 			if !wrapped {
 				text = "<persona-context>Source: another conversation.</persona-context>\n<persona-side-conversation />\nDid you handle a separate parser problem?"
@@ -47,7 +49,7 @@ func TestTaskDonePreservesTurnSourceBeforeClipping(t *testing.T) {
 	ask := strings.Repeat("a", 1200) + `<persona-context kind="side-conversation">Another task's question</persona-context>` + strings.Repeat("b", 1200)
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "user", From: "peer-agent", Text: ask},
 		proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Another session was informed; the task was not handled here."})
-	replies, blocked := s.taskReplies(context.Background(), todo)
+	replies, blocked, _ := s.taskReplies(context.Background(), todo)
 	if !blocked || len(replies) != 1 || replies[0].From != "peer-agent" || replies[0].Source != "peer" {
 		t.Fatalf("source lost: blocked=%v replies=%+v", blocked, replies)
 	}
@@ -67,6 +69,7 @@ func TestTaskDoneSourceAllowsBackgroundWorkButKeepsQueuedPeer(t *testing.T) {
 		{items: []proto.Item{{Kind: proto.KindNotice, Role: "system", Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "supervise"}}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "inbox"}}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "wake"}}}},
+		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Text: prompts.RenderLimitFallbackContinue("English")}}},
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "limit_continue"}}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Queued: true}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Text: "Continue the login fix"}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindNotice, Role: "system", Task: &proto.TaskNote{}}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
@@ -138,13 +141,70 @@ func TestDoneSignals(t *testing.T) {
 		{"发了 TestFlight，构建号 1234", false, true},
 		{"没有全改完", false, false},
 	} {
-		got := doneSignals([]prompts.TaskDoneReply{{Text: tc.text}})
+		reply := doneReply(tc.text)
+		reply.pr = "https://github.com/o/r/pull/12"
+		got := doneSignals([]taskDoneReply{reply})
 		if got.MergedPR != tc.pr || got.Build != tc.build {
 			t.Errorf("doneSignals(%q) = %+v", tc.text, got)
 		}
 	}
 	if s := clipMiddle(strings.Repeat("a", 10)+strings.Repeat("b", 10), 4); s != "aaaa\n…\nbbbb" {
 		t.Fatalf("clipMiddle = %q", s)
+	}
+}
+
+// A legacy task joins main supervision before its judgment is marked complete. While it cannot (its ledger write
+// fails, or no main conversation is set) the turn stays unjudged and the task as it was, so the same completed work
+// retries and reaches main review once the store recovers or a main is set, instead of stranding it.
+func TestLegacyDoneRetriesUntilMainSupervisionTakesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) (s *Service, block, unblock func())
+	}{
+		{"ledger write fails", func(t *testing.T) (*Service, func(), func()) {
+			st := &ledgerDown{DB: todoTestDB(t)}
+			st.down.Store(true)
+			s, _ := newQuietServiceOn(t, st)
+			return s, func() {}, func() { st.down.Store(false) }
+		}},
+		{"no main conversation", func(t *testing.T) (*Service, func(), func()) {
+			s, _ := newQuietService(t)
+			return s, func() { setSettings(t, s, func(v *Settings) { v.Main = "" }) },
+				func() { setSettings(t, s, func(v *Settings) { v.Main = "conv1" }) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, block, unblock := tc.setup(t)
+			ctx := context.Background()
+			todo, err := s.createTodo(ctx, "Legacy delivery", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			work := time.Now().UTC()
+			if _, again := s.takeTurn(ctx, todo, turnRow(proto.StatusDone, 1, "delivered"), nil,
+				turnClose{Key: "legacy-turn"}, true, work, turnDone); again {
+				t.Fatal("the terminated test turn was already taken")
+			}
+			block()
+			check := taskDoneCheck{Verdict: verdictDone, Reason: "delivered"}
+			s.applyTaskDone(ctx, todo, work, true, check, nil)
+			if e, ok := s.turnOf(ctx, todo.ID); !ok || e.Judged != nil {
+				t.Fatalf("the turn was marked judged without main supervision: %+v, %v", e, ok)
+			}
+			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision != nil {
+				t.Fatalf("the failed attach changed the legacy task: %+v", cur)
+			}
+
+			unblock()
+			s.applyTaskDone(ctx, todo, work, true, check, nil)
+			cur := todoNow(s, todo.ID)
+			if cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != reviewPending {
+				t.Fatalf("the retry did not reach main review: %+v", cur)
+			}
+			if e, ok := s.turnOf(ctx, todo.ID); !ok || e.Judged == nil {
+				t.Fatalf("the successful retry did not record its judgment: %+v, %v", e, ok)
+			}
+		})
 	}
 }
 

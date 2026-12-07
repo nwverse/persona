@@ -1,6 +1,8 @@
 package node
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 
 // Exercise the actual launch boundary, including guest restrictions. The fake runtimes never call a model or read a real home.
 func TestAssistantMCPRegistrationAtStart(t *testing.T) {
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, runtime := range []string{"cli", "guest", "windows-cli", "windows-guest"} {
 		for _, tc := range []struct {
 			name    string
@@ -37,8 +41,16 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 				n.hubPersonaContracts.Store(tc.persona)
 				const id = "11111111-2222-3333-4444-555555555555"
 				cwd := filepath.Join(n.home, ".persona", "assistant")
+				if err := n.syncAssistantSkills(cwd); err != nil {
+					t.Fatal(err)
+				}
 				if engine == "guest" {
-					n.state.put(id, sessionState{Guest: []string{"lark_agent_reply"}})
+					// A guest runs in a guest's directory, never the owner's assistant workspace (checkGuestCwd, #24466).
+					cwd = filepath.Join(n.home, ".persona", "guest", "lark")
+					if err := os.MkdirAll(cwd, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					n.state.put(id, sessionState{Guest: []string{"lark_agent_reply"}, Cwd: cwd})
 				}
 				p, err := n.spawnClaude(id, cwd, "claude", tc.resume, false)
 				if err != nil {
@@ -95,11 +107,12 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 				if len(servers) != wantCount || servers["persona"] == nil || (servers[compat.MCPServer] != nil) != legacy {
 					t.Fatalf("servers = %v, legacy = %v", servers, legacy)
 				}
+				// Since #19442, the Office no-ask rule requires a node-written copy, so the setup syncs skills as prepare does.
 				if engine == "guest" {
 					if want := compat.MCPAllowedToolNames([]string{"lark_agent_reply"}, legacy); !slices.Equal(allowed, want) {
 						t.Fatalf("guest allowed %v, want %v", allowed, want)
 					}
-				} else if !slices.Contains(allowed, "mcp__persona") || slices.Contains(allowed, "mcp__"+compat.MCPServer) != legacy || !slices.Contains(allowed, officeRule(n.assistantOfficeScript())) {
+				} else if !slices.Contains(allowed, "mcp__persona") || slices.Contains(allowed, "mcp__"+compat.MCPServer) != legacy || !slices.Contains(allowed, noAskRule(filepath.Join(n.assistantSkillsDir(), "persona-office", "scripts", "office.sh"))) {
 					t.Fatalf("allowed = %v, legacy = %v", allowed, legacy)
 				}
 				wantBuiltin := []string{"Bash", "Read", "Write", "Edit", "Monitor", "Skill", "Agent", "ListAgents", "SendMessage", "TaskStop", "WebFetch", "WebSearch", "ToolSearch"}
@@ -146,28 +159,62 @@ func mcpFlag(t *testing.T, flags []string, key string) string {
 	return flags[i+1]
 }
 
-func TestDoctorMCPRetainsAliasesForAutomaticResume(t *testing.T) {
-	e := newDoctorEnv(t)
-	e.n.hubPersonaContracts.Store(true)
-	if err := e.n.writeClaudeConfig(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(e.opts.Dir, "mcp.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Servers map[string]any `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(raw, &config); err != nil {
-		t.Fatal(err)
-	}
-	if len(config.Servers) != 2 || config.Servers["persona"] == nil || config.Servers[compat.MCPServer] == nil {
-		t.Fatalf("shared resume config lost aliases: %s", raw)
-	}
-	for _, check := range checkGenerated(e.opts) {
-		if check.Name == "mcp.json" && (check.Status != DoctorOK || check.State != "current") {
-			t.Fatalf("doctor disagrees with generated config: %+v", check)
+// The shared Agent mcp.json follows the same hub-capability snapshot as the Agent --allowedTools list and the
+// in-node doctor check: a hub that announced persona_contracts_v1 yields the single persona namespace, while an
+// old or unknown hub keeps both persona and compat.MCPServer. The doctor's expected file uses the same policy
+// (DoctorOptions.MCPContracts, wired from the live snapshot in Node.doctorOptions) for both checking and fixing.
+func TestDoctorMCPRegistrationFollowsContractsSnapshot(t *testing.T) {
+	for _, contracts := range []bool{false, true} {
+		name := "legacy-dual"
+		if contracts {
+			name = "negotiated-single"
 		}
+		t.Run(name, func(t *testing.T) {
+			e := newDoctorEnv(t)
+			e.n.hubPersonaContracts.Store(contracts)
+			e.healthy(t)
+			e.opts.MCPContracts = e.n.doctorOptions().MCPContracts
+			mcp := filepath.Join(e.opts.Dir, "mcp.json")
+			raw := mustRead(t, mcp)
+			var config struct {
+				Servers map[string]any `json:"mcpServers"`
+			}
+			if err := json.Unmarshal(raw, &config); err != nil {
+				t.Fatal(err)
+			}
+			if config.Servers["persona"] == nil {
+				t.Fatalf("mcp.json lost the canonical persona server: %s", raw)
+			}
+			if gotLegacy := config.Servers[compat.MCPServer] != nil; gotLegacy == contracts {
+				t.Fatalf("legacy alias presence = %v, contracts = %v; servers: %s", gotLegacy, contracts, raw)
+			}
+			wantCount := 1
+			if !contracts {
+				wantCount = 2
+			}
+			if len(config.Servers) != wantCount {
+				t.Fatalf("server count = %d, want %d: %s", len(config.Servers), wantCount, raw)
+			}
+			ctx := context.Background()
+			wantStatus(t, RunDoctor(ctx, e.opts), "mcp.json", DoctorOK, "current")
+
+			other, err := agentMCPGeneratedFile(e.opts.Bin, e.opts.Dir, contracts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(mcp, other.Content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			wantStatus(t, RunDoctor(ctx, e.opts), "mcp.json", DoctorWarn, "stale")
+			e.opts.Fix = true
+			rep := RunDoctor(ctx, e.opts)
+			wantStatus(t, rep, "mcp.json", DoctorOK, "current")
+			if !slices.Equal(rep.Fixed, []string{"mcp.json"}) {
+				t.Errorf("fixed %v, want [mcp.json]", rep.Fixed)
+			}
+			if got := mustRead(t, mcp); !bytes.Equal(got, raw) {
+				t.Errorf("mcp.json after fix = %s, want %s", got, raw)
+			}
+		})
 	}
 }

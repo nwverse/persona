@@ -178,9 +178,11 @@ func (n *Node) mergedMemoryDir(cwd string) string {
 }
 
 // conversationMemoryDir is the autoMemoryDirectory of conversation id's Claude start in cwd, "" when the start keeps
-// Claude Code's own: a guest or a meeting's room (auto memory is off there), and any directory but the assistant's own.
+// Claude Code's own or disables auto memory: a guest or a meeting's room, an Inbox AI twin (auto memory is off there),
+// and any directory but the assistant's own.
 func (n *Node) conversationMemoryDir(id, cwd string) string {
-	if !oneMemory(cwd) || n.guestOf(id) != nil || n.guestKindOf(id) != "" {
+	isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
+	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox {
 		return ""
 	}
 	return n.memoryForUse(cwd)
@@ -690,7 +692,14 @@ func memoryIndexLinks(line, name string) bool {
 		if i < 0 {
 			return false
 		}
+		escapeStart := i
+		for escapeStart > 0 && rest[escapeStart-1] == '\\' {
+			escapeStart--
+		}
 		rest = rest[i+2:]
+		if (i-escapeStart)%2 != 0 {
+			continue // A renamed label can itself contain a literal "](".
+		}
 		end := strings.IndexByte(rest, ')')
 		if end < 0 {
 			return false

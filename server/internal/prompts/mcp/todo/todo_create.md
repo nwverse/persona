@@ -1,4 +1,4 @@
-Record requested/agreed work or reminders immediately, without confirmation; execute via task_plan. Open title/due duplicates return existing to-dos but refuse bindings: use todo_repositories_get/set. Short title in the user's language; details in notes. In leader chats: record that direction's work; task_plan dispatches, todo_complete finishes unassigned work. Bindings save atomically; IDs/catalog_revision from repositories_list. No files or task progress changes.
+Record agreed work/reminders; run via task_plan. Open title/due duplicates reuse existing to-do; edit bindings via todo_repositories_get/set. Leaders record work in their direction and close unassigned work via todo_complete. Bindings are atomic (repositories_list IDs+revision). No file/progress changes. Active related Agent result means reuse it.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -9,19 +9,23 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
   "properties": {
     "title": {
       "type": "string",
-      "description": "what is to be done, in a line, in the user's language"
+      "description": "One-line task in user's language."
     },
     "notes": {
       "type": "string",
       "description": "Details."
     },
+    "topic_message_id": {
+      "type": "string",
+      "description": "Lark message ID."
+    },
     "due": {
       "type": "string",
-      "description": "Day only: YYYY-MM-DD; otherwise YYYY-MM-DD HH:MM (user time zone) or RFC3339. Relative 2h/3d accepted."
+      "description": "YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or 2h/3d."
     },
     "remind": {
       "type": "string",
-      "description": "Future reminder (user time zone/RFC3339 or relative 30m/2h/1d). Only if requested or deadline close and important."
+      "description": "Future time/30m/2h/1d; only if asked/urgent."
     },
     "priority": {
       "type": "string",
@@ -30,7 +34,7 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
         "normal",
         "low"
       ],
-      "description": "normal when left out"
+      "description": "Default normal."
     },
     "kind": {
       "type": "string",
@@ -38,22 +42,52 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
         "todo",
         "concern"
       ],
-      "description": "todo (default); concern (main chat only) tracks a user-raised matter until concern_report reports its outcome; other completion tools cannot close it."
+      "description": "todo (default); concern (main only, closes via concern_report)."
+    },
+    "audience": {
+      "type": "string",
+      "enum": [
+        "human",
+        "autonomous"
+      ],
+      "description": "human/autonomous."
+    },
+    "direction_id": {
+      "type": "string",
+      "description": "Direction ID."
+    },
+    "conversation_id": {
+      "type": "string",
+      "description": "Conversation ID or self."
+    },
+    "waiting_kind": {
+      "type": "string",
+      "enum": [
+        "owner_decision",
+        "owner_action",
+        "external"
+      ],
+      "description": "Wait kind."
+    },
+    "waiting_on": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Waited-on target (needs waiting_kind)."
     },
     "project": {
       "type": "string",
-      "description": "Existing kb_list project slug/name; prefer long-term work. Only when clear; no near-duplicates."
+      "description": "KB slug/name."
     },
     "part_of": {
       "type": "string",
-      "description": "Request to-do id this is a piece of; hand out via task_plan todo_id."
+      "description": "Parent request ID."
     },
     "after": {
       "type": "array",
       "items": {
         "type": "string"
       },
-      "description": "With part_of: sibling piece ids it waits for."
+      "description": "Sibling IDs to wait for."
     },
     "repository_bindings": {
       "type": "object",
@@ -83,6 +117,7 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
               },
               "requested_ref": {
                 "type": "object",
+                "description": "default: no value; branch/tag/commit/ref: a value.",
                 "properties": {
                   "kind": {
                     "type": "string",
@@ -102,28 +137,13 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
                 "additionalProperties": false,
                 "required": [
                   "kind"
-                ],
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "properties": {
-                      "kind": {
-                        "type": "string",
-                        "const": "default"
-                      }
-                    }
-                  },
-                  {
-                    "required": [
-                      "value"
-                    ]
-                  }
                 ]
               },
               "links": {
                 "type": "array",
                 "items": {
                   "type": "object",
+                  "description": "url alone, or kind+number.",
                   "properties": {
                     "url": {
                       "type": "string",
@@ -142,43 +162,11 @@ Record requested/agreed work or reminders immediately, without confirmation; exe
                     },
                     "title": {
                       "type": "string",
-                      "description": "Plain source title; trim; ≤1024 UTF-8 bytes.",
+                      "description": "Plain title; ≤1024 bytes.",
                       "maxLength": 1024
                     }
                   },
-                  "additionalProperties": false,
-                  "oneOf": [
-                    {
-                      "required": [
-                        "url"
-                      ],
-                      "not": {
-                        "anyOf": [
-                          {
-                            "required": [
-                              "kind"
-                            ]
-                          },
-                          {
-                            "required": [
-                              "number"
-                            ]
-                          }
-                        ]
-                      }
-                    },
-                    {
-                      "required": [
-                        "kind",
-                        "number"
-                      ],
-                      "not": {
-                        "required": [
-                          "url"
-                        ]
-                      }
-                    }
-                  ]
+                  "additionalProperties": false
                 },
                 "maxItems": 50
               }

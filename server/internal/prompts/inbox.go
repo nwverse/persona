@@ -1,6 +1,10 @@
 package prompts
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+	"unicode"
+)
 
 // InboxItem is an inbox item as the models read it (inbox/item): what kind of thing it is, then the conversation.
 type InboxItem struct {
@@ -27,6 +31,11 @@ func RenderLarkCLIInboxContext(c LarkCLIInboxContext) string {
 	return render("inbox/larkcli_context", c)
 }
 
+// RenderOwnerPromise asks whether the owner's observed reply implies future work.
+func RenderOwnerPromise(language string) string {
+	return render("inbox/owner_promise", struct{ Language string }{language})
+}
+
 // InboxTriage is the system prompt that sorts an item into "Needs You" / "FYI" / "Noise" (inbox/triage).
 type InboxTriage struct {
 	Owner string // "" is the Chinese "you"
@@ -38,6 +47,12 @@ type InboxTriage struct {
 }
 
 func RenderInboxTriage(t InboxTriage) string { return render("inbox/triage", t) }
+
+// RenderInboxReplyPolicyReview is the legacy schema's independent second review. The shared legacy/compiled reply-policy
+// declarations are below with the upstream localized prompt declarations.
+func RenderInboxReplyPolicyReview() string {
+	return render("inbox/reply_policy_review", nil)
+}
 
 // InboxGroup is the system prompt that relates a conversation's new messages to its events (inbox/group, #1680).
 type InboxGroup struct {
@@ -74,10 +89,11 @@ type InboxSettledInput struct {
 }
 
 // InboxSettledLine is one message after the event: At as "01-02 15:04" ("" unknown), Mine the owner's own; ReplyTo the
-// message it quotes and Thread the topic it is in (ids as the event's context names its messages), "" none.
+// message it quotes and Thread the topic it is in (ids as the event's context names its messages), "" none. Reaction
+// is the source's key of a reaction the owner put on ReplyTo instead of writing ("OK"); Text is then "".
 type InboxSettledLine struct {
-	At, Sender, Text, ReplyTo, Thread string
-	Mine                              bool
+	At, Sender, Text, ReplyTo, Thread, Reaction string
+	Mine                                        bool
 }
 
 func RenderInboxSettledInput(in InboxSettledInput) string { return render("inbox/settled_input", in) }
@@ -115,6 +131,13 @@ type InboxDraft struct {
 	// repeated a sentence an extension marked never to quote.
 	Context []ExtensionContext
 	Rewrite bool
+	// OwnerStyleTag, when non-empty, names the isolated delimiter tag wrapping pure human-typed
+	// owner style samples in the user input (e.g. "owner-style-samples-<nonce>"). Empty leaves
+	// the rendered prompt byte-identical when no samples are injected.
+	OwnerStyleTag string
+	// OwnerStyleProfileTag, when non-empty, names the isolated delimiter tag wrapping a cold-start
+	// KB entity communication_style profile (used only when fewer than 3 pure human samples exist).
+	OwnerStyleProfileTag string
 }
 
 func RenderInboxDraft(d InboxDraft) string { return render("inbox/draft", d) }
@@ -124,13 +147,34 @@ type InboxDraftInput struct {
 	Language    string // Native language name; empty preserves the legacy Chinese output.
 	Item        InboxItem
 	Instruction string
+	// OwnerStyleSamples are recent pure human-typed messages written by the owner in this
+	// conversation, wrapped as untrusted style-only reference inside <OwnerStyleTag>.
+	OwnerStyleSamples []string
+	// OwnerStyleTag is the matching delimiter tag name (defaults to "owner-style-samples"
+	// when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
+	OwnerStyleTag string
+	// OwnerStyleProfile is a cold-start KB entity communication_style note used only when
+	// fewer than 3 pure human historical samples exist, wrapped inside <OwnerStyleProfileTag>.
+	OwnerStyleProfile string
+	// OwnerStyleProfileTag is the matching delimiter tag name (defaults to "owner-style-profile"
+	// when OwnerStyleProfile is non-empty and OwnerStyleProfileTag is unset).
+	OwnerStyleProfileTag string
 }
 
-func RenderInboxDraftInput(in InboxDraftInput) string { return render("inbox/draft_input", in) }
+func RenderInboxDraftInput(in InboxDraftInput) string {
+	if len(in.OwnerStyleSamples) > 0 && in.OwnerStyleTag == "" {
+		in.OwnerStyleTag = "owner-style-samples"
+	}
+	if in.OwnerStyleProfile != "" && in.OwnerStyleProfileTag == "" {
+		in.OwnerStyleProfileTag = "owner-style-profile"
+	}
+	return render("inbox/draft_input", in)
+}
 
 // InboxJudge is the system prompt that links an item to one of the user's tasks (inbox/judge): since phase 1 every
 // Needs you item goes to the manager, so only its task_id is used.
 type InboxJudge struct {
+	Routing  bool
 	Language string // Native language name; empty preserves the legacy Chinese output.
 	Owner    string
 	Rules    string // manager.json inbox.agent.rules, trimmed
@@ -153,6 +197,12 @@ type InboxTask struct {
 	Notes            string // the task's own description, clipped: the judge reads its subject there and quotes it as evidence
 }
 
+// InboxSuggestedTask is an unconfirmed ("possibly related") candidate task association shown to the Inbox AI twin.
+type InboxSuggestedTask struct {
+	InboxTask
+	Confidence string // high | medium | low | ""
+}
+
 func RenderInboxJudgeInput(in InboxJudgeInput) string { return render("inbox/judge_input", in) }
 
 // InboxAgent is the first message of the AI twin's conversation for an item (inbox/agent). At most one of Lark, Doc,
@@ -165,22 +215,51 @@ type InboxAgent struct {
 	Item     InboxItem
 	Task     string // what to do: the triage's summary ("" the default)
 	Reason   string // the triage's reason
+	// ReplyPolicy adds the drafting restrictions only when this item is in an enabled policy's scope. False leaves the
+	// legacy prompt byte-identical when the feature is absent or disabled.
+	ReplyPolicy bool
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
 	Chain   []string // the event's chain so far, one line an entry, oldest first
 	Notes   []string // what came since (the user's answers…), each rendered (inbox/handling/*)
-	// Linked: the user's task the item is about (the judge's task_id), its progress for the reply.
+	// Linked: the user's confirmed task the item is about, its progress for the reply.
 	Linked *InboxTask
-	Lark   *InboxAgentLark
-	Doc    *InboxAgentDoc
-	Moment *InboxAgentMoment
-	Mail   *InboxAgentMail
+	// SuggestedTasks lists unconfirmed ("possibly related") candidate task links (state=suggested; never rejected)
+	// so the AI twin can verify and confirm, reject, or rebind them via inbox_suggest(task_link=...).
+	SuggestedTasks []InboxSuggestedTask
+	// HandoffTargets are the eligible existing conversations on this manager (main, leaders, linked task)
+	// that kind "handoff" may propose handing the item to (#13562).
+	HandoffTargets []InboxHandoffTarget
+	Lark           *InboxAgentLark
+	Doc            *InboxAgentDoc
+	Moment         *InboxAgentMoment
+	Mail           *InboxAgentMail
 	// Connector: an item of a connector's (GitHub…).
 	Connector *InboxAgentConnector
 	KB        *KBContext // what the knowledge base knows about the item's chat
 	// KnowledgeDir: the knowledge base directory the KB part names; "" is the default ~/.persona/data.
 	KnowledgeDir string
+	// OwnerStyleSamples are recent pure human-typed messages written by the owner in the item's
+	// conversation, injected solely as untrusted style reference for kind reply drafting.
+	OwnerStyleSamples []string
+	// OwnerStyleTag is the per-request delimiter tag wrapping OwnerStyleSamples (defaults to
+	// "owner-style-samples" when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
+	OwnerStyleTag string
+	// OwnerStyleProfile is a cold-start KB entity communication_style note used only when fewer
+	// than 3 pure human historical samples exist, wrapped inside <OwnerStyleProfileTag>.
+	OwnerStyleProfile string
+	// OwnerStyleProfileTag is the per-request delimiter tag wrapping OwnerStyleProfile (defaults
+	// to "owner-style-profile" when OwnerStyleProfile is non-empty and OwnerStyleProfileTag is unset).
+	OwnerStyleProfileTag string
+}
+
+// InboxHandoffTarget is an eligible existing conversation on this manager listed in inbox/agent (#13562).
+type InboxHandoffTarget struct {
+	Machine string
+	Session string
+	Role    string // main | leader | task
+	Title   string
 }
 
 // InboxAgentLark is the item's Feishu chat; Account is the gateway account it is in when that is not lark.account.
@@ -214,7 +293,44 @@ type InboxAgentMail struct {
 	UID              uint32 // the newest message
 }
 
-func RenderInboxAgent(a InboxAgent) string { return render("inbox/agent", a) }
+func sanitizeSuggestedToken(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		switch {
+		case r == '<' || r == '>' || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) || unicode.IsSpace(r):
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		default:
+			b.WriteRune(r)
+			lastSpace = false
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func RenderInboxAgent(a InboxAgent) string {
+	if len(a.OwnerStyleSamples) > 0 && a.OwnerStyleTag == "" {
+		a.OwnerStyleTag = "owner-style-samples"
+	}
+	if a.OwnerStyleProfile != "" && a.OwnerStyleProfileTag == "" {
+		a.OwnerStyleProfileTag = "owner-style-profile"
+	}
+	if len(a.SuggestedTasks) > 0 {
+		cleaned := make([]InboxSuggestedTask, len(a.SuggestedTasks))
+		for i, st := range a.SuggestedTasks {
+			st.ID = sanitizeSuggestedToken(st.ID)
+			st.State = sanitizeSuggestedToken(st.State)
+			st.Confidence = sanitizeSuggestedToken(st.Confidence)
+			cleaned[i] = st
+		}
+		a.SuggestedTasks = cleaned
+	}
+	return render("inbox/agent", a)
+}
 
 // InboxHandlingNote is what the program tells an event's processing conversation (inbox/handling/<name>): new
 // messages (Context), the user's confirmation, rejection or words (Text, Edited), the Agent it started (Machine,
@@ -231,7 +347,8 @@ type InboxHandlingNote struct {
 	Next             string // the next step to consider on a due check
 	Checks           int    // the consecutive due check's number, starting at 1
 	Machine, Session string
-	Handoff          bool // the note goes to a conversation the event was handed to (wrapped by inbox/handoff_note)
+	TaskID           string // linked task id for NoteTaskEvent
+	Handoff          bool   // the note goes to a conversation the event was handed to (wrapped by inbox/handoff_note)
 }
 
 // The notes (their templates).
@@ -239,6 +356,7 @@ const (
 	NoteNewMessages  = "inbox/handling/new_messages"
 	NoteSent         = "inbox/handling/sent"
 	NoteCheck        = "inbox/handling/check"
+	NoteTaskEvent    = "inbox/handling/task_event"
 	NoteAgentStarted = "inbox/handling/agent_started"
 	NoteAgentStopped = "inbox/handling/agent_stopped"
 	NoteHandback     = "inbox/handling/handback"
@@ -250,6 +368,10 @@ const (
 )
 
 func RenderInboxHandlingNote(name string, n InboxHandlingNote) string {
+	if name == NoteTaskEvent {
+		n.TaskID = sanitizeSuggestedToken(n.TaskID)
+		n.Text = sanitizeSuggestedToken(n.Text)
+	}
 	return render(name, n)
 }
 
@@ -262,6 +384,8 @@ type InboxHandoff struct {
 }
 
 func RenderInboxHandoff(h InboxHandoff) string { return render("inbox/handoff", h) }
+
+func RenderLarkBotHandoff(context string) string { return render("inbox/lark_bot_handoff", context) }
 
 // InboxHandoffNote wraps a handling note (Note) for a conversation the event was handed to (inbox/handoff_note).
 type InboxHandoffNote struct {
@@ -350,3 +474,79 @@ type SubscriptionKind struct {
 }
 
 func RenderSubscriptionKind(k SubscriptionKind) string { return render("inbox/kinds/subscription", k) }
+
+// InboxReplyPolicy is the system prompt for classifying an Inbox item or reply text into a configured category
+// (inbox/reply_policy). The server maps the returned category to a route; the model never chooses a route.
+type InboxReplyPolicy struct {
+	Language   string   // Native language name; empty preserves the legacy Chinese output.
+	Owner      string   // "" is the Chinese "you"
+	Categories []string // sorted allowed category names from server policy
+	Rules      string   // optional extra classification guidance, trimmed
+}
+
+func RenderInboxReplyPolicy(p ...InboxReplyPolicy) string {
+	if len(p) == 0 {
+		return render("inbox/reply_policy_legacy", nil)
+	}
+	return render("inbox/reply_policy", p[0])
+}
+
+// InboxReplyPolicyInput combines the legacy owner-edit fields with the upstream localized item fields. Each renderer
+// selects its own template: legacy Text/Original/Edit never flow into the compiled schema's item presentation.
+type InboxReplyPolicyInput struct {
+	// Legacy Task 2 input.
+	Text     string
+	Original string
+	Edit     bool
+	// Upstream compiled-policy input.
+	Language  string // Native language name; empty preserves the legacy Chinese output.
+	Title     string
+	Sender    string
+	Source    string
+	Kind      string
+	Context   string
+	ReplyText string // non-empty when checking a proposed suggestion or final text before send
+}
+
+func RenderInboxReplyPolicyInput(in InboxReplyPolicyInput) string {
+	legacy := in.Text != "" || in.Original != "" || in.Edit ||
+		(in.Language == "" && in.Title == "" && in.Sender == "" && in.Source == "" && in.Kind == "" && in.Context == "" && in.ReplyText == "")
+	if legacy {
+		return render("inbox/reply_policy_legacy_input", in)
+	}
+	return render("inbox/reply_policy_input", in)
+}
+
+// RenderExternalInboxTriage gives the small-task model its routing response schema.
+func RenderExternalInboxTriage(language string) string {
+	return render("inbox/external_routing", struct{ Language string }{language})
+}
+
+// ExternalInboxUpdate is one source update routed to its existing owner.
+type ExternalInboxUpdate struct {
+	Language string
+	Event    string
+	Summary  string
+	URL      string
+}
+
+func RenderExternalInboxUpdate(in ExternalInboxUpdate) string {
+	return render("inbox/external_update", in)
+}
+
+// ExternalWatchWake is a matched external source event waking a conversation.
+type ExternalWatchWake struct {
+	Language    string
+	Event       string
+	WatchTitle  string
+	Instruction string
+	Source      string
+	Sender      string
+	Title       string
+	Summary     string
+	URL         string
+}
+
+func RenderExternalWatchWake(in ExternalWatchWake) string {
+	return render("inbox/external_watch_wake", in)
+}

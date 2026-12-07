@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Session } from "../lib/types";
-import { agentRowMenuItems } from "./AgentMenus";
+import { agentRowMenuItems } from "./AgentRowMenu";
 import { AgentsPage } from "./AgentsPage";
 import { Palette } from "./Palette";
 import { ShellSwitchView } from "./ShellSwitch";
@@ -34,7 +34,7 @@ describe("「助手 | Agents」", () => {
   it("carries the agents waiting for you on its Agents side, none at 0", () => {
     const html = renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={3} />);
     expect(html).toContain('aria-label="Agents，3 个需要你"');
-    expect(html).toMatch(/text-attention[^"]*">3<\/span>/);
+    expect(html).toMatch(/text-status-needs-ink[^"]*">3<\/span>/);
     expect(renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={0} />)).not.toContain("bg-red");
   });
   it("has a 44 hit area and single-line labels", () => {
@@ -73,16 +73,20 @@ describe("the Agents page", () => {
 
 describe("the drawer's page grid", () => {
   const pages: NavPage[] = [
-    { k: "home", to: { name: "home" }, icon: "home", label: "总览", badge: 2, badgeTone: "red" },
+    { k: "home", to: { name: "home" }, icon: "grid", label: "总览", badge: 2, badgeTone: "red" },
     { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: "工作流看板", short: "看板" },
     { k: "settings", to: { name: "settings" }, icon: "gear", label: "设置" },
   ];
-  it("lays the pages in two even rows, at most five across", () => {
-    expect(navGridColumns(9)).toBe(5);
-    expect(navGridColumns(8)).toBe(4);
-    expect(navGridColumns(10)).toBe(5);
-    expect(navGridColumns(3)).toBe(2);
+  it("lays the pages in one row up to six, then two even rows, at most six across", () => {
     expect(navGridColumns(1)).toBe(1);
+    expect(navGridColumns(3)).toBe(3);
+    expect(navGridColumns(6)).toBe(6);
+    expect(navGridColumns(7)).toBe(4);
+    expect(navGridColumns(8)).toBe(4);
+    expect(navGridColumns(9)).toBe(5);
+    expect(navGridColumns(10)).toBe(5);
+    expect(navGridColumns(12)).toBe(6);
+    expect(navGridColumns(14)).toBe(6);
   });
   it("is one link per page with its short name, badge and the current one marked", () => {
     const html = renderToStaticMarkup(<NavGrid pages={pages} activeKey="settings" go={() => () => {}} />);
@@ -102,6 +106,17 @@ describe("a sidebar row's ⋯", () => {
     expect(items(offline)).toEqual(expect.arrayContaining(["pin", "link-todo", "delete"]));
     expect(items(offline)).not.toContain("unlink-todo");
     expect(items(session({ todo: { id: "t1", title: "发版" } } as Partial<Session>))).toEqual(expect.arrayContaining(["link-todo", "unlink-todo"]));
+  });
+  it("keeps its Mark as seen on an Unread agent while Manual mark as read is on (#7356): the one way to read it there", async () => {
+    const { setManualReadLocal } = await import("../lib/manual-read");
+    const unread = session({ state: "unread", status: "done" });
+    setManualReadLocal(true);
+    try {
+      expect(items(unread)).toContain("seen");
+      expect(items(session())).not.toContain("seen");
+    } finally {
+      setManualReadLocal(false);
+    }
   });
   it("says 改挂到其他待办… on an agent that already works for a todo (#2348)", () => {
     const label = (s: Session) => agentRowMenuItems(s, { pinned: false, muted: false, onRename: () => {}, onDelete: () => {}, onLinkTodo: () => {} }).find((i) => i.key === "link-todo")?.label;

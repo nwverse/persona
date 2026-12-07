@@ -22,11 +22,25 @@ fun Interaction.requestSourceLabel(): CoreText? = listOfNotNull(
 ).takeIf { it.isNotEmpty() }?.let { CoreText.joined("\n", it) }
 
 /**
- * "Always allow" for this card: as the manager says where it does ([Interaction.alwaysHonored], #3590); else Claude's
- * offers it ("Always allow this session"), and another agent's card (Codex, a compatible CLI, a runtime's) only when
+ * "Always allow" for this card: never offered when the card carries selectable outbound senders ([hasSenderOptions]);
+ * else as the manager says where it does ([Interaction.alwaysHonored], #3590); else Claude's offers it
+ * ("Always allow this session"), and another agent's card (Codex, a compatible CLI, a runtime's) only when
  * its TUI names what it would allow ([Interaction.alwaysLabel]), as on iOS and the web.
  */
-val Interaction.offersAlways: Boolean get() = alwaysHonored ?: (!fromOtherAgent || !alwaysLabel.isNullOrBlank())
+val Interaction.offersAlways: Boolean
+    get() = when {
+        hasSenderOptions -> false
+        isSecretHandoff -> !alwaysLabel.isNullOrBlank() && secretHandoff?.variables?.isNotEmpty() == true
+        else -> alwaysHonored ?: (!fromOtherAgent || !alwaysLabel.isNullOrBlank())
+    }
+
+/** Permission card offering outbound sending identities (`sender_options`); never allows Always or blind quick allow. */
+val Interaction.hasSenderOptions: Boolean
+    get() = kind == "permission" && !senderOptions.isNullOrEmpty()
+
+/** Permission card carrying editable outbound text (`editable_text`); edited text may be sent on plain Allow only. */
+val Interaction.hasEditableText: Boolean
+    get() = kind == "permission" && !editableText.isNullOrEmpty()
 
 /**
  * A permission card that needs its fields filled in (a password) before it can be allowed, so no quick answer
@@ -34,25 +48,31 @@ val Interaction.offersAlways: Boolean get() = alwaysHonored ?: (!fromOtherAgent 
  * card in its conversation: a password card's ([Interaction.isSecretRun], #1137) own Run (#1581), any other card's
  * fields form ([hasFieldsForm], #4641).
  */
-val Interaction.needsFieldValues: Boolean get() = kind == "permission" && (isSecretRun || fields.orEmpty().any { !it.optional })
+val Interaction.needsFieldValues: Boolean
+    get() = kind == "permission" && (isSecretRun || isSecretHandoff || fields.orEmpty().any { !it.optional })
+
+/** Any permission card that must be reviewed in its full form instead of blindly 1-tap allowed. */
+val Interaction.blocksQuickAllow: Boolean
+    get() = needsFieldValues || hasSenderOptions
 
 /**
  * A permission card that declares fields, other than a password card: in its conversation it is a form, one field per
  * declared field (secret ones masked), answered with Deny or Fill In & Allow and never Always (#4641, as iOS
  * `PermissionInputForm`; docs/protocol/protocol.md "Permission cards that need filling in").
  */
-val Interaction.hasFieldsForm: Boolean get() = kind == "permission" && !isSecretRun && !fields.isNullOrEmpty()
+val Interaction.hasFieldsForm: Boolean
+    get() = kind == "permission" && !isSecretRun && !isSecretHandoff && !fields.isNullOrEmpty()
 
 /** The button for it: Claude's "Always allow this session", another agent's "Always allow" (what it allows is shown beside it). */
 val Interaction.alwaysActionLabel: CoreText
-    get() = CoreText.of(if (!fromOtherAgent) Key.AlwaysAllowSession else Key.AlwaysAgree)
+    get() = CoreText.of(if (!fromOtherAgent && !isSecretHandoff) Key.AlwaysAllowSession else Key.AlwaysAgree)
 
 /** Describe the remembered rule, retaining the scope supplied by other agents. */
 val Interaction.alwaysScopeDetail: CoreText?
     get() {
         alwaysLabel?.takeIf(String::isNotBlank)?.let { return CoreText.plain(it) }
-        if (fromOtherAgent) return null
         val keys = alwaysKeys.orEmpty()
+        if (fromOtherAgent && keys.isEmpty()) return null
         val key = when {
             keys.isNotEmpty() && keys.all { it.startsWith("tool:Read(") && it.endsWith("/**)") } -> Key.AlwaysScopeReadDirectory
             keys.isNotEmpty() && keys.all { it.startsWith("tool:Edit(") && it.endsWith("/**)") } -> Key.AlwaysScopeEditDirectory

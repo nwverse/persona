@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -55,50 +56,74 @@ func (s *Service) hasRequestGate(rootID string) bool {
 	return s.hasRequestGateLocked(rootID)
 }
 
-// requestBlockers reads the live graph, not a plan's stale copy or the client projection of cancelled to-dos.
+// requestBlockers checks the review policy of an explicit legacy request.
 func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
-	s.todos.mu.RLock()
-	book := s.todos.todos
-	parent, piece := book[task.RequestGate], book[task.TodoID]
-	if piece != nil && piece.PartOf == task.RequestGate && len(piece.After) == 0 && len(task.After) == 0 {
-		s.todos.mu.RUnlock()
+	if st := s.todoBlockerDB(); st != nil {
+		rows, err := st.ListTodoBlockersByTodo(ctx, task.TodoID)
+		if err != nil {
+			rejectTodoListCache(ctx)
+			return []string{task.RequestGate}
+		}
+		return s.requestBlockersForRows(ctx, task, rows)
+	}
+	piece, _ := s.todoNow(task.TodoID)
+	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, piece.After)))
+}
+
+func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, rows []db.TodoBlockerRow) []string {
+	var ids []string
+	for _, edge := range rows {
+		if edge.LegacyAfter && edge.State != db.TodoBlockerStateCancelled {
+			ids = append(ids, edge.TargetRef)
+		}
+	}
+	// A saved approval still requires the dependencies that were reviewed with it.
+	// Edits invalidate that approval without rebuilding an edge from the plan.
+	for _, id := range task.After {
+		if !slices.Contains(ids, id) {
+			return []string{id}
+		}
+	}
+	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, ids)))
+}
+
+func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids []string) []string {
+	parent, ok := s.todoNow(task.RequestGate)
+	piece, found := s.todoNow(task.TodoID)
+	if found && piece.PartOf == task.RequestGate && len(ids) == 0 {
 		return nil
 	}
-	if parent == nil || parent.Cancelled() || parent.PartOf != "" || piece == nil || piece.PartOf != task.RequestGate {
-		s.todos.mu.RUnlock()
+	if !ok || parent.Cancelled() || parent.PartOf != "" || !found || piece.PartOf != task.RequestGate {
 		return []string{task.RequestGate}
 	}
 	var blockers []string
-	var ownerChecks []Todo
-	// Later edits may add prerequisites. Removing an approved edge cannot waive its review.
-	for _, id := range cleanIDs(slices.Concat(task.After, piece.After)) {
-		dep := book[id]
-		if dep == nil || dep.PartOf != task.RequestGate || dep.DoneAt == nil || dep.Cancelled() || dep.StartError != "" ||
-			dep.Supervision.state(*dep) != reviewAccepted || len(dep.Supervision.Reviews) == 0 {
+	for _, id := range ids {
+		dep, ok := s.todoNow(id)
+		if !ok || !s.requestPrerequisiteAccepted(ctx, dep, task.RequestGate) {
 			blockers = append(blockers, id)
-			continue
-		}
-		review := dep.Supervision.Reviews[len(dep.Supervision.Reviews)-1]
-		if review.Verdict != reviewAccepted || dep.DoneBy != db.DoneByReview {
-			blockers = append(blockers, id)
-		} else if review.UserCheck {
-			ownerChecks = append(ownerChecks, Todo{ID: id, DoneAt: dep.DoneAt, ReopenedAt: dep.ReopenedAt})
-		}
-	}
-	s.todos.mu.RUnlock()
-	if len(ownerChecks) > 0 {
-		s.accept.mu.Lock()
-		defer s.accept.mu.Unlock()
-		loaded := s.loadAcceptLocked(ctx)
-		for _, dep := range ownerChecks {
-			ask := s.accept.asks[dep.ID]
-			if !loaded || ask == nil || ask.Conclusion || decideAsk(ask) || ask.ByAssistant || ask.BySupervisor || ask.ByDefault ||
-				ask.AskedAt.IsZero() || acceptAskStale(ask, dep) || ask.AcceptedAt.Before(*dep.DoneAt) || ask.AcceptedAt.Before(ask.AskedAt) {
-				blockers = append(blockers, dep.ID)
-			}
 		}
 	}
 	return blockers
+}
+
+func (s *Service) requestPrerequisiteAccepted(ctx context.Context, dep Todo, parent string) bool {
+	if dep.PartOf != parent || dep.DoneAt == nil || dep.Cancelled() || dep.StartError != "" ||
+		dep.DoneBy != db.DoneByReview || dep.Supervision.state(dep) != reviewAccepted || len(dep.Supervision.Reviews) == 0 {
+		return false
+	}
+	review := dep.Supervision.Reviews[len(dep.Supervision.Reviews)-1]
+	if review.Verdict != reviewAccepted {
+		return false
+	}
+	if !review.UserCheck {
+		return true
+	}
+	s.accept.mu.Lock()
+	defer s.accept.mu.Unlock()
+	loaded := s.loadAcceptLocked(ctx)
+	ask := s.accept.asks[dep.ID]
+	return loaded && ask != nil && !ask.Conclusion && !decideAsk(ask) && !ask.ByAssistant && !ask.BySupervisor && !ask.ByDefault &&
+		!ask.AskedAt.IsZero() && !acceptAskStale(ask, dep) && !ask.AcceptedAt.Before(*dep.DoneAt) && !ask.AcceptedAt.Before(ask.AskedAt)
 }
 
 func (s *Service) prerequisiteQueue(ctx context.Context, task PlanTask, blockers []string) *TaskQueue {
@@ -166,6 +191,20 @@ func (s *Service) requeueRequestStart(ctx context.Context, task PlanTask, blocke
 // replaceRequestQueue compares the exact queue entry, not only the plan state. The launch claim is committed
 // before any remote mutations. An unanswered launch or a crash after the claim is never replayed automatically.
 func (s *Service) replaceRequestQueue(ctx context.Context, task PlanTask, next *TaskQueue) bool {
+	return s.replaceTaskQueue(ctx, task, next, queueOwnerStart)
+}
+
+type queueCASPolicy int
+
+const (
+	queueCAS queueCASPolicy = iota
+	queueOwnerStart
+	queueQuotaStart
+	queueDispatch
+	queueReconnectWait
+)
+
+func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *TaskQueue, policy queueCASPolicy) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	book := &s.tasks
@@ -179,26 +218,67 @@ func (s *Service) replaceRequestQueue(ctx context.Context, task PlanTask, next *
 	current := &plan.Tasks[index]
 	expected, _ := json.Marshal(task.Queue)
 	actual, _ := json.Marshal(current.Queue)
-	if current.TodoID != task.TodoID || current.RequestGate != task.RequestGate || !current.OwnerStarted || string(expected) != string(actual) {
+	if current.TodoID != task.TodoID || current.RequestGate != task.RequestGate || policy == queueOwnerStart && !current.OwnerStarted || string(expected) != string(actual) {
 		return false
 	}
 	current.Queue = next
+	// Change the card's placement summary in the same compare-and-set as the queue.
+	// The queue token stays readable by a manager from before placement records.
+	var decision json.RawMessage
+	if next != nil {
+		if task.Placement != nil {
+			current.Placement = task.Placement
+		}
+		current.Placement = queuedPlacement(*current, next)
+		decision, err = json.Marshal(current.Placement)
+		if err != nil {
+			return false
+		}
+	}
 	var changed bool
-	if store, ok := s.store().(interface {
-		CompareTaskQueue(context.Context, string, int, string, json.RawMessage, json.RawMessage, time.Time) (bool, error)
+	st := s.store()
+	var gate *db.TodoDispatchGate
+	if policy == queueDispatch || next != nil && next.Claimed && (task.Queue == nil || !task.Queue.Claimed) {
+		dispatch := s.todoDispatchGate(ctx, task)
+		gate = &dispatch
+	}
+	if policy == queueQuotaStart && st != nil {
+		store, ok := st.(gatewayQueueStore)
+		if !ok || task.Queue.Gateway == nil {
+			return false
+		}
+		plan.UpdatedAt = time.Now().UTC()
+		replacement, _ := json.Marshal(next)
+		changed, err = store.ClaimUnstartedTaskQueue(ctx, plan.ID, index, task.TodoID,
+			task.Queue.Gateway.Since, expected, replacement, decision, plan.UpdatedAt, gate)
+	} else if store, ok := st.(interface {
+		CompareTaskQueue(context.Context, string, int, string, json.RawMessage, json.RawMessage, json.RawMessage, *db.TodoRun, time.Time, *db.TodoDispatchGate) (bool, error)
 	}); ok {
 		plan.UpdatedAt = time.Now().UTC()
 		replacement, _ := json.Marshal(next)
-		changed, err = store.CompareTaskQueue(ctx, plan.ID, index, task.TodoID, expected, replacement, plan.UpdatedAt)
+		run := task.run
+		if policy == queueReconnectWait {
+			run = current.run
+		}
+		changed, err = store.CompareTaskQueue(ctx, plan.ID, index, task.TodoID, expected, replacement, decision, run, plan.UpdatedAt, gate)
 	} else {
+		if policy == queueQuotaStart {
+			ready, err := s.gatewayTaskReadyAt(ctx, task, task.Queue.Gateway.Since)
+			if err != nil || !ready {
+				return false
+			}
+		}
 		changed, err = s.movePlan(ctx, plan, planStarted)
 	}
 	if err != nil {
-		s.logf("task %s: save prerequisite queue: %v", task.TodoID, err)
+		s.logf("task %s: compare task queue: %v", task.TodoID, err)
 		return false
 	}
 	if changed {
-		s.event(ctx, map[string]any{"type": "task_plan", "plan": plan})
+		if next != nil {
+			s.savePlacement(ctx, current.Placement)
+		}
+		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, plan)})
 	}
 	return changed
 }

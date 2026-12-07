@@ -14,10 +14,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,10 @@ func newPublisher(t *testing.T, version string, build int64) *fakePublisher {
 	return newPublisherWith(t, version, build, func(*update.Manifest) {})
 }
 
+func testFeedPath() string {
+	return "/dl/" + update.FeedName(update.ThisEdition)
+}
+
 // newPublisherWith is newPublisher with the manifest changed first (its commit and ancestors).
 func newPublisherWith(t *testing.T, version string, build int64, edit func(*update.Manifest)) *fakePublisher {
 	t.Helper()
@@ -49,15 +55,23 @@ func newPublisherWith(t *testing.T, version string, build int64, edit func(*upda
 		Files: map[string]update.File{runtime.GOOS + "-" + runtime.GOARCH: {Name: name, Size: int64(len(gz)),
 			SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}}}
 	edit(&m)
+	// The fixture is a release of the binary under test: a core-only hub reads and accepts only the core feed.
+	m.Edition = update.ThisEdition.Marker()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+	file := m.Files[plat]
+	if update.ThisEdition.Marker() != "" {
+		file.Served = update.ThisEdition.Served(file.Name)
+	}
+	m.Files[plat] = file
 	data, _ := json.Marshal(m)
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p.asked != nil {
 			p.asked(r.URL.Path)
 		}
 		switch r.URL.Path {
-		case "/dl/latest.json":
+		case testFeedPath():
 			w.Write(data)
-		case "/dl/" + name:
+		case "/dl/" + file.Remote():
 			if p.corrupt {
 				w.Write(bytes.Repeat([]byte{0}, len(gz)))
 				return
@@ -119,10 +133,68 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// waitForUpdate is waitFor for an update in progress: when it runs out it says where the update stood and where its
+// goroutines were, so a run that stalls on a loaded machine shows what it waited on.
+func waitForUpdate(t *testing.T, u *updater, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-time.After(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	v := u.view()
+	t.Fatalf("timed out waiting for %s: update %q %q %q\n%s", what, v.State, v.Progress, v.Error, updateStacks())
+}
+
+// updateStacks are the stacks of the goroutines in an update (the hub's updater, internal/update).
+func updateStacks() string {
+	buf := make([]byte, 1<<22)
+	buf = buf[:runtime.Stack(buf, true)]
+	var out []string
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "hub.(*updater)") || strings.Contains(g, "/internal/update.") {
+			out = append(out, g)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
 func setSessions(m *Machine, ss ...proto.Session) {
 	m.mu.Lock()
 	m.sessions = ss
 	m.mu.Unlock()
+}
+
+func TestUpdateViewReleaseTimestamp(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		released time.Time
+		wantJSON string
+	}{
+		{name: "omitted"},
+		{name: "published", released: time.Date(2026, 11, 20, 15, 4, 5, 0, time.UTC), wantJSON: `"2026-11-20T15:04:05Z"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.upd.release = &update.Published{Manifest: &update.Manifest{Version: "v1.0.0", Build: 202611201504, Released: tc.released}}
+			data, err := json.Marshal(h.upd.view())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var status struct {
+				Latest map[string]json.RawMessage `json:"latest"`
+			}
+			if err := json.Unmarshal(data, &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.Latest == nil {
+				t.Fatal("latest release missing from update status")
+			}
+			if got := string(status.Latest["released"]); got != tc.wantJSON {
+				t.Errorf("latest.released = %q, want %q", got, tc.wantJSON)
+			}
+		})
+	}
 }
 
 // Nothing restarts while a conversation is working or waiting for the user; once all is idle the new binary is in
@@ -514,10 +586,9 @@ func TestUpdateUnsavedStartCountGoesBack(t *testing.T) {
 	if b, _ := os.ReadFile(target); string(b) != "old" || len(execs()) != 1 {
 		t.Fatalf("an unsaved start count kept the new version (execd %v)", execs())
 	}
-	for _, want := range []string{"save start count", "save rollback marker", "remove pending marker"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log misses %q:\n%s", want, logs.String())
-		}
+	// Why: the directory's own error.
+	if !strings.Contains(logs.String(), os.ErrPermission.Error()) {
+		t.Errorf("the log does not say why:\n%s", logs.String())
 	}
 }
 
@@ -696,15 +767,15 @@ func TestUpdateNodesBinariesInPlace(t *testing.T) {
 	local := newMachine(h, MachineConfig{ID: "hub", Name: "Hub", Kind: "local"})
 	local.online, local.info.Version = true, "v1" // the hub's own: runs the hub's binary, never deployed to
 	h.machines, h.byID["hub"] = []*Machine{local}, local
-	h.upd.updateNodes(context.Background(), staged, "")
+	h.upd.updateNodes(update.Pending{Nodes: staged})
 	if b, _ := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64")); string(b) != "node for macs" {
 		t.Fatalf("node binary %q", b)
 	}
 	if _, err := os.Stat(filepath.Join(nodes, "personad-darwin-arm64.gz")); !os.IsNotExist(err) {
 		t.Fatal("the download itself went in with the binaries")
 	}
-	if _, err := os.Stat(filepath.Join(nodes, "personad-darwin-arm64.version")); !os.IsNotExist(err) {
-		t.Fatal("the old build's version file stayed beside the release's")
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64.version")); err != nil || string(b) != "v2\n" {
+		t.Fatalf("package version = %q, %v", b, err)
 	}
 	_ = local // the manager decides what to redeploy (internal/devices TestUpdateNodesSkipsTheHubsOwn)
 }
@@ -723,10 +794,24 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 			body := gz(script)
 			sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
 			name := "personad-" + plat + ".gz"
-			m.Files[plat] = update.File{Name: name, Size: int64(len(body)),
+			f := update.File{Name: name, Size: int64(len(body)),
 				SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
-			served["/dl/"+name] = body
+			if update.ThisEdition.Marker() != "" {
+				f.Served = update.ThisEdition.Served(name)
+			}
+			m.Files[plat] = f
+			served["/dl/"+f.Remote()] = body
 		}
+		// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
+		body := gz(script)
+		sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
+		f := update.File{Name: "personad-windows-amd64.exe.gz", Size: int64(len(body)),
+			SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
+		if update.ThisEdition.Marker() != "" {
+			f.Served = update.ThisEdition.Served(f.Name)
+		}
+		m.Files["windows-amd64"] = f
+		served["/dl/"+f.Remote()] = body
 	})
 	p.extra = served
 	var mu sync.Mutex
@@ -768,7 +853,8 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	}
 	mu.Unlock()
 	for _, plat := range want {
-		if path := "/dl/personad-" + plat + ".gz"; counts[path] != 1 {
+		path := "/dl/" + update.ThisEdition.Served("personad-"+plat+".gz")
+		if counts[path] != 1 {
 			t.Fatalf("%s was fetched %d times, want 1 (all fetches: %v)", path, counts[path], counts)
 		}
 	}
@@ -779,12 +865,21 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	} else if !bytes.Equal(b, p.script) {
 		t.Fatalf("the node binary for %s is not the hub's binary: %d bytes, gzip %v", own, len(b), len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b)
 	}
+	if _, err := os.Stat(filepath.Join(staged, "personad-windows-amd64.exe")); err != nil {
+		t.Fatalf("the release's Windows node build was not downloaded: %v", err)
+	}
 	// What the new hub does with them: "Redeploy" takes them from NodeBinaryDir (internal/devices nodeBinary).
-	h.upd.updateNodes(context.Background(), staged, "")
+	if err := os.WriteFile(filepath.Join(nodes, "personad-windows-amd64.exe"), []byte("the old Windows build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.upd.updateNodes(update.Pending{Nodes: staged})
 	for _, plat := range want {
 		if _, err := os.Stat(filepath.Join(nodes, "personad-"+plat)); err != nil {
 			t.Fatalf("no node binary for %s in NodeBinaryDir: %v", plat, err)
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-windows-amd64.exe")); err != nil || !bytes.Equal(b, script) {
+		t.Fatalf("the Windows node build was not replaced: %q %v", b, err)
 	}
 }
 
@@ -878,7 +973,8 @@ func TestUpdateSwapsPrograms(t *testing.T) {
 		t.Fatal("the program is not next to the hub's binary")
 	}
 	var pend update.Pending
-	if ok, _ := update.Load(update.PendingPath(h.upd.dir), &pend); !ok || len(pend.Programs) != 1 || pend.Programs[0].Target != placed || pend.Programs[0].Prev != "" {
+	if ok, _ := update.Load(update.PendingPath(h.upd.dir), &pend); !ok || !pend.RecoveryReady || !pend.InstallComplete ||
+		len(pend.Programs) != 1 || pend.Programs[0].Target != placed || pend.Programs[0].Prev != "" {
 		t.Fatalf("pending %+v", pend)
 	}
 	h.upd.rollback(pend, "test")
@@ -920,4 +1016,199 @@ func TestUpdateRefusesAWrongProgram(t *testing.T) {
 	if !strings.Contains(h.upd.view().Error, "persona-examplechat") {
 		t.Fatalf("error %q", h.upd.view().Error)
 	}
+}
+
+func TestUpdateDelayedProbeCannotForceAnotherAttempt(t *testing.T) {
+	h := serviceCase{programs: []string{"persona-manager"}, files: map[string]string{"user/old.service": unitRunningHub}}.hub(t)
+	u := h.upd
+	if _, err := u.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	setSessions(h.machine, proto.Session{SessionID: "busy", Status: proto.StatusWorking})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	probing, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	var calls atomic.Int32
+	u.services.state = func(bool, string) (bool, bool) {
+		if calls.Add(1) == 1 {
+			close(probing)
+			<-release
+		}
+		return false, true
+	}
+	done := make(chan error, 1)
+	go func() { done <- u.begin(ctx, true) }()
+	select {
+	case <-probing:
+	case <-time.After(time.Second):
+		t.Fatal("delayed request did not reach service discovery")
+	}
+	if err := u.begin(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	u.mu.Lock()
+	acceptedNormally := u.running && !u.now
+	u.mu.Unlock()
+	if !acceptedNormally {
+		t.Fatal("ordinary attempt was not reserved with its own idle policy")
+	}
+	once.Do(func() { close(release) })
+	select {
+	case err := <-done:
+		u.mu.Lock()
+		forced := u.now
+		u.mu.Unlock()
+		if !errors.Is(err, errUpdateBusy) || forced {
+			t.Fatalf("delayed request changed another attempt: err=%v now=%v", err, forced)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("delayed request did not finish")
+	}
+	cancel()
+	waitFor(t, "cancelled ordinary attempt", func() bool { u.mu.Lock(); defer u.mu.Unlock(); return !u.running })
+}
+
+func TestRestoreUpdateFailureRetainsRecovery(t *testing.T) {
+	for _, failure := range []string{"hub", "companion", "web"} {
+		t.Run(failure, func(t *testing.T) {
+			h := newTestHub(t)
+			u := h.upd
+			if err := os.MkdirAll(u.dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target, companion := filepath.Join(u.dir, "personad"), filepath.Join(u.dir, "persona-hub")
+			write := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, path := range []string{target, companion} {
+				write(path, "new")
+				write(path+".prev", "old")
+			}
+			p := update.Pending{FromBuild: 1, ToBuild: 2, Target: target, Prev: target + ".prev", Run: companion,
+				Programs: []update.Swapped{{Target: companion, Prev: companion + ".prev"}}, RecoveryReady: true,
+				Development: &update.DevelopmentCandidate{Commit: gitA}}
+			if failure == "web" {
+				p.Web, p.WebPrev = filepath.Join(u.dir, "web"), filepath.Join(u.dir, "web-previous")
+				for _, path := range []string{p.Web, p.WebPrev} {
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+					write(filepath.Join(path, "index.html"), "Web")
+				}
+			} else {
+				missing := p.Prev
+				if failure == "companion" {
+					missing = companion + ".prev"
+				}
+				if err := os.Remove(missing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := update.Save(update.PendingPath(u.dir), p); err != nil {
+				t.Fatal(err)
+			}
+			if err := update.BeginDevelopmentAdoption(u.dir, p); err != nil {
+				t.Fatal(err)
+			}
+			staged := u.stagedDir(2)
+			if err := os.MkdirAll(staged, 0700); err != nil {
+				t.Fatal(err)
+			}
+			write(filepath.Join(staged, "node"), "retained package")
+			before := map[string][]byte{}
+			for _, path := range []string{update.PendingPath(u.dir), update.DevelopmentAdoptionPath(u.dir)} {
+				before[path], _ = os.ReadFile(path)
+			}
+			if bin, ok, err := restoreUpdateIn(u.dir, 2, errors.New("fixture activation failure")); err == nil || ok || bin != "" {
+				t.Fatalf("failed restore selected executable %q %v", bin, ok)
+			}
+			u.pruneDownloads(0)
+			for path, want := range before {
+				if got, err := os.ReadFile(path); err != nil || string(got) != string(want) {
+					t.Fatal("failed recovery changed journal", path, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(staged, "node")); err != nil {
+				t.Fatal("staging lost", err)
+			}
+			if _, err := os.Stat(update.RolledBackPath(u.dir)); !os.IsNotExist(err) {
+				t.Fatal("failed restore reported rollback", err)
+			}
+			if failure == "web" {
+				if err := os.Rename(p.Web, p.Web+".conflict"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(p.Prev, "old")
+				write(companion+".prev", "old")
+			}
+			if bin, ok, err := restoreUpdateIn(u.dir, 2, nil); err != nil || !ok || bin != companion {
+				t.Fatal("repaired recovery did not select restored Hub", bin, ok)
+			}
+			for _, path := range []string{target, companion} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
+					t.Fatal("program not restored", path, err)
+				}
+			}
+			for path := range before {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatal("successful recovery kept journal", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateSourceRejectsEveryInvalidValueWithoutSideEffects(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		for _, current := range []string{"", "release", "web-dev", "invalid-existing"} {
+			for _, invalid := range []string{"", "invalid-existing", "Release", " web-dev"} {
+				t.Run(fmt.Sprintf("active=%v/current=%q/input=%q", active, current, invalid), func(t *testing.T) {
+					u, st, _ := updaterWithStoredSettings(t)
+					u.h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
+					if err := u.load(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+					u.settings.Source = current
+					u.running = active
+					before := u.settings
+					stored := append([]byte(nil), st.vals[updateSettingsKey]...)
+					candidate := &update.Published{Manifest: &update.Manifest{Version: "selected", Build: 2}}
+					u.release = candidate
+					body, _ := json.Marshal(map[string]any{"source": invalid, "auto": true, "auto_update_nodes": true})
+					w := nodePolicyRequest(t, u, http.MethodPut, string(body))
+					if w.Code != http.StatusConflict || !reflect.DeepEqual(u.settings, before) || string(st.vals[updateSettingsKey]) != string(stored) || u.release != candidate {
+						t.Fatalf("invalid source changed settings/selection: status=%d before=%+v after=%+v", w.Code, before, u.settings)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestUpdateNowConfirmsAcceptedWaitingAttempt(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, execs := updatingHub(t, p, "release")
+	setSessions(m, proto.Session{SessionID: "busy", Status: proto.StatusWorking})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := h.upd.check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.upd.begin(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "accepted idle wait", func() bool { return h.upd.view().State == "waiting_idle" })
+	if len(execs()) != 0 {
+		t.Fatal("ordinary attempt interrupted a busy session")
+	}
+	if err := h.upd.begin(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "explicitly confirmed restart", func() bool { return len(execs()) == 1 })
 }

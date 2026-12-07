@@ -88,9 +88,14 @@ func (n *Node) lcuComputerCall(ctx context.Context, params json.RawMessage) (*pr
 		Args         json.RawMessage `json:"args"`
 		KeepAwake    bool            `json:"keep_awake"`
 		CallID       json.RawMessage `json:"call_id"`
+		// Secrets are Cua Driver's only (computer_fill.go): LCU refuses them rather than run the steps without.
+		Secrets json.RawMessage `json:"secrets"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
+	}
+	if len(p.Secrets) > 0 && string(p.Secrets) != "null" {
+		return nil, errors.New("Nothing was filled: secrets are filled through Cua Driver; this Mac's computer-use backend is LCU")
 	}
 	if p.KeepAwake {
 		awake.operated()
@@ -345,7 +350,7 @@ func (s *lcuSession) readLoop(r io.Reader) {
 func (s *lcuSession) serve(msg mcpMessage) {
 	var result map[string]any
 	if msg.Method == "elicitation/create" {
-		result = s.onElicit(msg.Params)
+		result = s.onElicit(json.RawMessage(msg.Params))
 	} else {
 		result = map[string]any{"action": "cancel"}
 	}
@@ -416,7 +421,7 @@ func (s *lcuSession) attachPipes(stdout io.Reader, stdin io.WriteCloser) {
 	}()
 }
 
-func lcuToolResult(raw json.RawMessage) (*proto.ComputerResult, error) {
+func lcuToolResult(raw mcpResult) (*proto.ComputerResult, error) {
 	var res struct {
 		Content []struct {
 			Type     string `json:"type"`
@@ -497,12 +502,34 @@ func lcuTool(tool string, raw json.RawMessage) (string, map[string]any, error) {
 	}
 }
 
+// mcpParams is the method-specific JSON parameters of an LCU MCP message. The session decodes them by method.
+type mcpParams json.RawMessage
+
+// MarshalJSON writes the parameters as JSON rather than as a base64 byte slice.
+func (p mcpParams) MarshalJSON() ([]byte, error) { return json.RawMessage(p).MarshalJSON() }
+
+// UnmarshalJSON retains a copy of the method-specific parameters for their decoder.
+func (p *mcpParams) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(p).UnmarshalJSON(data)
+}
+
+// mcpResult is the method-specific JSON result of an LCU MCP message. The session decodes it by the call in flight.
+type mcpResult json.RawMessage
+
+// MarshalJSON writes the result as JSON rather than as a base64 byte slice.
+func (r mcpResult) MarshalJSON() ([]byte, error) { return json.RawMessage(r).MarshalJSON() }
+
+// UnmarshalJSON retains a copy of the method-specific result for its decoder.
+func (r *mcpResult) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(r).UnmarshalJSON(data)
+}
+
 type mcpMessage struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
-	ID      *int64          `json:"id,omitempty"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
+	JSONRPC string    `json:"jsonrpc,omitempty"`
+	ID      *int64    `json:"id,omitempty"`
+	Method  string    `json:"method,omitempty"`
+	Params  mcpParams `json:"params,omitempty"`
+	Result  mcpResult `json:"result,omitempty"`
 	Error   *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`

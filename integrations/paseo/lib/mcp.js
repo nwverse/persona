@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
  * PERSONA_SESSION_ID in its environment (the agent's Persona session, not the provider's own session id).
  * Nothing usable (no path, no file, no stdio server): undefined, with the reason logged; creating the agent goes on.
  */
-export function personaMcpServers(path, sessionId, log = () => {}) {
+export function personaMcpServers(path, sessionId, log = () => {}, a2aToken) {
   if (!path) {
     log('paseo: no MCP config given; the new agent gets no Persona tools')
     return undefined
@@ -22,10 +22,11 @@ export function personaMcpServers(path, sessionId, log = () => {}) {
     return undefined
   }
   const out = {}
-  for (const [name, s] of Object.entries(servers && typeof servers === 'object' ? servers : {})) {
+  for (const [name, s] of Object.entries(servers && typeof servers === 'object' && !Array.isArray(servers) ? servers : {})) {
     if (!s || typeof s.command !== 'string' || !s.command || (s.type && s.type !== 'stdio')) continue
     const env = {}
-    for (const [k, v] of Object.entries(s.env ?? {})) if (typeof v === 'string') env[k] = v
+    const rawEnv = s.env && typeof s.env === 'object' && !Array.isArray(s.env) ? s.env : {}
+    for (const [k, v] of Object.entries(rawEnv)) if (typeof v === 'string') env[k] = v
     out[name] = {
       type: 'stdio',
       command: s.command,
@@ -36,6 +37,10 @@ export function personaMcpServers(path, sessionId, log = () => {}) {
   if (!Object.keys(out).length) {
     log(`paseo: the MCP config ${path} has no stdio server; the new agent gets no Persona tools`)
     return undefined
+  }
+  const persona = Object.hasOwn(out, 'persona') ? out.persona : Object.hasOwn(out, 'jarvis') ? out.jarvis : undefined
+  if (a2aToken && persona) {
+    out.persona_a2a = { ...persona, env: { ...persona.env, PERSONA_A2A_TOKEN: a2aToken } }
   }
   return out
 }

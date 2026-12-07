@@ -149,11 +149,14 @@ internal object HubUpdateText {
     }
 
     fun state(s: HubUpdateStatus, resources: Resources): String = when (s.state) {
-        "checking" -> resources.getString(R.string.settings_hub_update_state_checking)
+        "resolving", "checking" -> resources.getString(R.string.settings_hub_update_state_checking)
+        "building" -> resources.getString(R.string.settings_hub_ops_state_building)
+        "backing_up" -> resources.getString(R.string.settings_hub_ops_state_backing_up)
+        "applying_backup" -> resources.getString(R.string.settings_hub_ops_state_applying_backup)
         "downloading" -> resources.getString(R.string.settings_hub_update_state_downloading)
         "waiting_idle" -> if (s.busy.isEmpty()) resources.getString(R.string.settings_hub_update_state_waiting_idle)
             else resources.getQuantityString(R.plurals.settings_hub_update_state_waiting_busy, s.busy.size, s.busy.size)
-        "restarting" -> resources.getString(R.string.settings_hub_update_state_restarting)
+        "installing", "restarting" -> resources.getString(R.string.settings_hub_update_state_restarting)
         "confirming" -> resources.getString(R.string.settings_hub_update_state_confirming)
         "updated" -> resources.getString(R.string.settings_hub_update_state_updated)
         "rolled_back" -> resources.getString(R.string.settings_hub_update_state_rolled_back)

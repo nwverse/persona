@@ -1,39 +1,337 @@
+import { useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { t } from "../../i18n";
+import { deleteExternalBinding } from "../../features/external-sources/api";
+import { confirmInboxItemTaskLink, unlinkInboxItemFromTask } from "../../features/tasks/api";
+import { errorText } from "../../lib/api";
 import { useKnownDefault } from "../../lib/manager-choice";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
-import type { InboxItem } from "../../lib/inbox";
-import type { Todo } from "../../lib/todos";
+import { refreshInboxItem, type InboxItem, type InboxLinkedTask, type InboxTodoForward } from "../../lib/inbox";
+import { hasInboxWorkProjection, inboxWorkRoute, useInboxWorkScope, type InboxWorkKind, type InboxWorkScope } from "../../lib/inbox-work";
+import { explicitTodoItemType, type Todo } from "../../lib/todos";
+import { Button, cx, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { openRebindTaskDialog } from "./InboxTaskDialogsHost";
+
+export function todoForwardLabel(status: InboxTodoForward["status"]): string {
+  switch (status) {
+    case "queued":
+      return t("inbox-inboxdetail.forward_queued");
+    case "resumed":
+      return t("inbox-inboxdetail.forward_resumed");
+    case "fallback":
+      return t("inbox-inboxdetail.forward_fallback");
+    case "failed":
+      return t("inbox-inboxdetail.forward_failed");
+    default:
+      return t("inbox-inboxdetail.forward_forwarded");
+  }
+}
+
+function todoForwardReason(reason: string): string {
+  switch (reason) {
+    case "parked":
+      return t("inbox-inboxdetail.forward_reason_parked");
+    case "no bound agent on to-do":
+      return t("inbox-inboxdetail.forward_reason_unlinked");
+    case "no_live_agent":
+    case "no usable bound agent":
+      return t("inbox-inboxdetail.forward_reason_unavailable");
+    case "stopped":
+    case "the bound Agent is stopped":
+      return t("inbox-inboxdetail.forward_reason_stopped");
+    case "offline":
+      return t("inbox-inboxdetail.forward_reason_offline");
+    default:
+      return reason;
+  }
+}
+
+export type InboxRouteClick = (event: ReactMouseEvent, route: Route) => void;
+
+export interface InboxTaskLinksProps {
+  item: InboxItem;
+  /** Explicit to-dos let a controlled panel own the data without reading the default store. */
+  todos?: Todo[];
+  /** Explicit manager identity for a controlled panel without the default manager-choice store. */
+  defaultManager?: string;
+  /** Builds a link address without using the default router. */
+  resolveHref?: (route: Route) => string;
+  /** Receives link activation while preserving the original event for modifier-key handling. */
+  onRouteClick?: InboxRouteClick;
+  scope?: InboxWorkScope;
+  /** Optional refresh callback for controlled panels after link governance mutations. */
+  onRefresh?: () => void | Promise<void>;
+  /** Optional rebind opener for controlled panels that manage dialogs themselves. */
+  onRebind?: (task: InboxLinkedTask) => void;
+}
+
+interface InboxTaskLinksViewProps extends InboxTaskLinksProps {
+  todos: Todo[];
+  defaultManager: string;
+  resolveHref: (route: Route) => string;
+  onRouteClick: InboxRouteClick;
+}
+
+function isControlled(props: InboxTaskLinksProps): props is Required<Pick<InboxTaskLinksProps, "todos" | "defaultManager" | "resolveHref" | "onRouteClick">> & InboxTaskLinksProps {
+  return props.todos !== undefined && props.defaultManager !== undefined && Boolean(props.resolveHref) && Boolean(props.onRouteClick);
+}
 
 /** The business task and its current workers, separate from the Inbox's draft-processing chat. */
-export function InboxTaskLinks({ item }: { item: InboxItem }) {
-  const defaultManager = useKnownDefault();
+export function InboxTaskLinks(props: InboxTaskLinksProps) {
+  if (isControlled(props)) {
+    return <InboxTaskLinksView {...props} />;
+  }
+  return <DefaultInboxTaskLinks {...props} />;
+}
+
+function DefaultInboxTaskLinks(props: InboxTaskLinksProps) {
+  const knownDefault = useKnownDefault();
+  const itemScope = useInboxWorkScope()(props.item.manager);
+  const scope = props.scope ?? itemScope;
+  const projected = scope.tasksKernel && hasInboxWorkProjection(props.item, scope);
+  const storedTodos = useStore((s) => projected ? undefined : s.todos);
+  return (
+    <InboxTaskLinksView
+      {...props}
+      defaultManager={props.defaultManager ?? knownDefault}
+      todos={props.todos ?? storedTodos ?? []}
+      scope={scope}
+      resolveHref={props.resolveHref ?? href}
+      onRouteClick={props.onRouteClick ?? onLinkClick}
+    />
+  );
+}
+
+interface WorkLink {
+  id: string;
+  kind: InboxWorkKind;
+  title: string;
+  todo?: Todo;
+  task?: InboxLinkedTask;
+}
+
+function legacyLinks(item: InboxItem, todos: Todo[], defaultManager: string, tasksKernel?: boolean): WorkLink[] {
   const id = item.agent?.todo_id;
-  const todos = useStore((s) => s.todos);
-  const linked = todos.filter((x) => (x.manager ?? defaultManager) === (item.manager ?? defaultManager) && (x.inbox_item === item.id || x.id === id));
+  const fwd = item.todo_forward;
+  const linked = todos.filter((x) => (x.manager ?? defaultManager) === (item.manager ?? defaultManager) && (x.inbox_item === item.id || x.id === id || (fwd && x.id === fwd.todo_id)));
   const tasks: { id: string; todo?: Todo }[] = linked.map((todo) => ({ id: todo.id, todo }));
   if (id && !tasks.some((x) => x.id === id)) tasks.push({ id });
-  if (!tasks.length) return null;
-  const link = "flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-xs text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent";
+  if (fwd?.todo_id && !tasks.some((x) => x.id === fwd.todo_id)) tasks.push({ id: fwd.todo_id });
+  return tasks.map(({ id: taskID, todo }) => ({
+    id: taskID,
+    kind: tasksKernel && explicitTodoItemType(todo?.item_type) === "personal" ? "personal" : "task",
+    title: todo?.title || (fwd?.todo_id === taskID ? fwd.todo_title : undefined) || taskID,
+    todo,
+  }));
+}
+
+type PendingLinkAction = {
+  taskId: string;
+  action: "confirm" | "unlink";
+};
+
+function isSuggestedTaskLink(task: InboxLinkedTask): boolean {
+  return task.via !== "entity" && task.link_state === "suggested";
+}
+
+function InboxTaskLinksView({ item, todos, defaultManager, resolveHref, onRouteClick, scope, onRefresh, onRebind }: InboxTaskLinksViewProps) {
+  const [pendingByKey, setPendingByKey] = useState<Record<string, PendingLinkAction>>({});
+  const inFlightRef = useRef(new Set<string>());
+  const fwd = item.todo_forward;
+  const projectedTasks = item.linked_tasks ?? [];
+  const orderedTasks = [
+    ...projectedTasks.filter((task) => !isSuggestedTaskLink(task)),
+    ...projectedTasks.filter((task) => isSuggestedTaskLink(task)),
+  ];
+  const links: WorkLink[] = scope?.tasksKernel && hasInboxWorkProjection(item, scope) ? [
+    ...orderedTasks.map((task): WorkLink => ({ id: task.id, kind: "task", title: task.title, task })),
+    ...(item.linked_personal_todos ?? []).map((todo): WorkLink => ({ id: todo.id, kind: "personal", title: todo.title })),
+  ] : legacyLinks(item, todos, defaultManager, scope?.tasksKernel);
+  if (!links.length && !fwd) return null;
+
+  const manager = scope?.manager || item.manager || defaultManager;
+  const currentKey = `${manager}\u0000${item.id}`;
+  const currentPending = pendingByKey[currentKey];
+  const isBusy = Boolean(currentPending);
+  const refreshLinks = async (targetManager: string) => {
+    if (onRefresh) await onRefresh();
+    else await refreshInboxItem(targetManager ? { ...item, manager: targetManager } : item);
+  };
+  const clearPending = (actionKey: string) => {
+    inFlightRef.current.delete(actionKey);
+    setPendingByKey((prev) => {
+      if (!(actionKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[actionKey];
+      return next;
+    });
+  };
+
+  const confirmLink = async (task: InboxLinkedTask) => {
+    const actionKey = currentKey;
+    const actionManager = manager;
+    if (inFlightRef.current.has(actionKey)) return;
+    inFlightRef.current.add(actionKey);
+    setPendingByKey((prev) => ({ ...prev, [actionKey]: { taskId: task.id, action: "confirm" } }));
+    let ok = false;
+    try {
+      await confirmInboxItemTaskLink(task.id, item.id, actionManager);
+      ok = true;
+    } catch (e) {
+      toast(t("inbox-inboxdetail.confirm_task_failed", { error: errorText(e) }), "error");
+    }
+    try {
+      await refreshLinks(actionManager);
+      if (ok) toast(t("inbox-inboxdetail.confirmed_task_toast", { title: task.title }), "ok");
+    } catch (e) {
+      if (ok) toast(t("inbox-inboxdetail.refresh_links_failed", { error: errorText(e) }), "error");
+    } finally {
+      clearPending(actionKey);
+    }
+  };
+
+  const unlink = async (task: InboxLinkedTask) => {
+    const actionKey = currentKey;
+    const actionManager = manager;
+    if (inFlightRef.current.has(actionKey)) return;
+    inFlightRef.current.add(actionKey);
+    const suggested = isSuggestedTaskLink(task);
+    setPendingByKey((prev) => ({ ...prev, [actionKey]: { taskId: task.id, action: "unlink" } }));
+    let ok = false;
+    try {
+      if (task.via === "entity" && task.binding_id) await deleteExternalBinding(actionManager, task.binding_id);
+      await unlinkInboxItemFromTask(task.id, item.id, actionManager);
+      ok = true;
+    } catch (e) {
+      toast(t(suggested ? "inbox-inboxdetail.dismiss_task_failed" : "inbox-inboxdetail.unlink_task_failed", { error: errorText(e) }), "error");
+    }
+    try {
+      await refreshLinks(actionManager);
+    } catch (e) {
+      if (ok) toast(t("inbox-inboxdetail.refresh_links_failed", { error: errorText(e) }), "error");
+    } finally {
+      clearPending(actionKey);
+    }
+  };
+
+  const startRebind = (task: InboxLinkedTask) => {
+    if (inFlightRef.current.has(currentKey)) return;
+    if (onRebind) {
+      onRebind(task);
+      return;
+    }
+    openRebindTaskDialog(item, task, { manager: manager || undefined, onRefresh });
+  };
+
+  const layout = "flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-xs";
+  const link = cx(layout, "text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent");
+  const suggestedLink = cx(layout, "text-ink-2 hover:text-ink hover:underline focus-visible:outline-2 focus-visible:outline-accent");
+  const reason = fwd?.reason && todoForwardReason(fwd.reason);
   return (
     <div className="mt-3 flex flex-col items-start gap-1.5" data-inbox-task-links>
-      {tasks.map(({ id: taskID, todo }) => {
+      {fwd && (
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-xs" data-inbox-todo-forward={fwd.status}>
+          <span className={cx("shrink-0 rounded-chip bg-field px-1.5 py-0.5 text-submeta font-medium", fwd.status === "failed" ? "text-red" : "text-ink-2")}>
+            {todoForwardLabel(fwd.status)}
+          </span>
+          {reason && <span className="min-w-0 break-words text-ink-3" title={reason}>{reason}</span>}
+        </div>
+      )}
+      {links.map(({ id, kind, title, todo, task }) => {
         const current = todo?.lineage?.filter((x) => x.current);
         // A current lineage supersedes previous workers, even while the next Agent is starting.
         const agents = current?.length ? current.flatMap((x) => x.machine && x.session_id ? [{
           machine: x.machine, session: x.session_id,
           title: todo?.agents?.find((a) => a.session_id === x.session_id && a.machine_id === x.machine)?.title || x.agent || x.session_id,
         }] : []) : (todo?.agents ?? []).filter((x) => !x.released_at && !x.start_error).map((x) => ({ machine: x.machine_id, session: x.session_id, title: x.title || x.session_id }));
-        const taskRoute: Route = { name: "todos", id: taskID };
-        return <div key={taskID} className="contents">
-          <a href={href(taskRoute)} onClick={(e) => onLinkClick(e, taskRoute)} className={link}>
-            <Icon name="todo" size={13} /><span className="shrink-0">{t("inbox-inboxdetail.linked_task")}</span>
-            <span className="truncate">{todo?.title || taskID}</span>
-          </a>
+        const route = inboxWorkRoute(id, scope, kind);
+        const isEntity = task?.via === "entity";
+        const suggested = Boolean(task && isSuggestedTaskLink(task));
+        const label = suggested
+          ? undefined
+          : t(kind === "personal" ? "inbox-inboxdetail.linked_personal_todo" : scope?.tasksKernel ? "inbox-inboxdetail.linked_task" : "inbox-inboxdetail.legacy_linked_task");
+        const content = <>
+            <Icon name="todo" size={13} />{label && <span className="shrink-0">{label}</span>}
+            <span className="truncate">{title}</span>
+        </>;
+        const canGovern = Boolean(task && scope?.tasksInbox);
+        const canStopFollowing = Boolean(canGovern && isEntity && task!.binding_id);
+        const canConfirm = Boolean(canGovern && suggested);
+        // Item-level /rebind only mutates task_links and does not remove live external_bindings,
+        // so entity-bound links only expose Stop following to avoid leaving orphan via="entity" bindings.
+        const canRebind = Boolean(canGovern && !isEntity);
+        const canUnlink = Boolean(canGovern && !isEntity);
+        const confirming = isBusy && currentPending?.taskId === task?.id && currentPending.action === "confirm";
+        const unlinking = isBusy && currentPending?.taskId === task?.id && currentPending.action === "unlink";
+        return <div key={`${kind}:${id}`} className="contents">
+          <div
+            role={kind === "task" ? "group" : undefined}
+            aria-label={kind === "task" ? title : undefined}
+            className={cx(
+              "flex min-w-0 max-w-full flex-wrap items-center gap-1.5",
+              suggested && "rounded-control border border-dashed border-line bg-inset px-2 py-1",
+            )}
+            data-inbox-task-link={kind === "task" ? id : undefined}
+            data-link-state={task ? (suggested ? "suggested" : "confirmed") : undefined}
+            data-link-via={task?.via}
+          >
+            {suggested && <Pill tone="orange">{t("inbox-inboxdetail.suggested_task")}</Pill>}
+            {route
+              ? <a href={resolveHref(route)} onClick={(e) => onRouteClick(e, route)} className={suggested ? suggestedLink : link}>{content}</a>
+              : <span className={cx(layout, "text-ink-2")}>{content}</span>}
+            {!suggested && task?.following && <Pill>{t("inbox-inboxdetail.following_task")}</Pill>}
+            {canConfirm && task && (
+              <Button
+                size="sm"
+                tone="secondary"
+                busy={confirming}
+                disabled={isBusy}
+                data-task-action="confirm"
+                onClick={() => void confirmLink(task)}
+              >
+                {t("inbox-inboxdetail.confirm_task_link")}
+              </Button>
+            )}
+            {canRebind && task && (
+              <Button
+                size="sm"
+                tone="quiet"
+                disabled={isBusy}
+                data-task-action="rebind"
+                onClick={() => startRebind(task)}
+              >
+                {t("inbox-inboxdetail.rebind_task_link")}
+              </Button>
+            )}
+            {canUnlink && task && (
+              <Button
+                size="sm"
+                tone="quiet"
+                busy={unlinking}
+                disabled={isBusy}
+                data-task-action={suggested ? "dismiss" : "unlink"}
+                onClick={() => void unlink(task)}
+              >
+                {t(suggested ? "inbox-inboxdetail.dismiss_task_link" : "inbox-inboxdetail.unlink_task")}
+              </Button>
+            )}
+            {canStopFollowing && task && (
+              <Button
+                size="sm"
+                tone="quiet"
+                busy={unlinking}
+                disabled={isBusy}
+                data-task-action="stop-following"
+                onClick={() => void unlink(task)}
+              >
+                {t("inbox-inboxdetail.stop_following")}
+              </Button>
+            )}
+          </div>
           {agents.map((agent) => {
             const route: Route = { name: "session", mid: agent.machine, sid: agent.session };
-            return <a key={`${agent.machine}/${agent.session}`} href={href(route)} onClick={(e) => onLinkClick(e, route)} className={link}>
+            return <a key={`${agent.machine}/${agent.session}`} href={resolveHref(route)} onClick={(e) => onRouteClick(e, route)} className={link}>
               <Icon name="agent" size={13} /><span className="shrink-0">{t("inbox-inboxdetail.linked_agent")}</span>
               <span className="truncate">{agent.title}</span>
             </a>;

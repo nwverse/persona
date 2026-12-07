@@ -1,9 +1,23 @@
 package persona.core.domain.sort
 
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.ReasonAsks
+import persona.core.contracts.generated.ReasonBackground
+import persona.core.contracts.generated.ReasonCards
+import persona.core.contracts.generated.ReasonHostUnknown
+import persona.core.contracts.generated.ReasonJustFinished
+import persona.core.contracts.generated.ReasonModel
+import persona.core.contracts.generated.ReasonNotRunning
+import persona.core.contracts.generated.ReasonRestartInterrupted
+import persona.core.contracts.generated.ReasonStartRefused
+import persona.core.contracts.generated.ReasonTerminalDialog
+import persona.core.contracts.generated.ReasonUnseen
+import persona.core.contracts.generated.ReasonUsageLimit
 import persona.core.contracts.AgentState
 import persona.core.contracts.CoreText
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.Session
+import persona.core.domain.engines.Engines
 import persona.core.domain.modelShortName
 
 // What an Agents row says beside its title and its latest words, as iOS's default row draws it (the Avatar style:
@@ -68,6 +82,8 @@ data class AgentRowContext(
     val slot: String? = null,
     /** Under a By Status section that names its state (iOS `inStateSection`): no state word. */
     val stateSection: Boolean = false,
+    /** Hub setting `use_herdr_tab_name`: promotes the herdr tab name to title and moves the CLI title to the detail line. */
+    val preferHerdrTabName: Boolean = false,
 )
 
 /**
@@ -82,13 +98,16 @@ fun AgentSession.rowContent(
     val s = session
     val place = mutableListOf<CoreText>()
     val pane = context.pane
+    val primaryTab = s.displayTabName(context.preferHerdrTabName)
+    s.displayTitleDetail(context.preferHerdrTabName)?.let { place += CoreText.plain(it) }
     val source = s.source?.let { CoreText.joined(" · ", listOfNotNull(it.label, it.agentName?.let(CoreText::plain))) }
     (pane?.name?.let(CoreText::plain) ?: source)?.let {
         place += it
         if (pane?.launcher == true) place += CoreText.of(Key.AgentsStartedTab)
     }
-    if (context.host) s.hostKind.takeIf { it.isNotEmpty() && it != "herdr" }?.let { place += CoreText.plain(it) }
-    val slot = if (pane == null) context.slot ?: s.slotLabel else null
+    // the host by its name ("Orca", "Herdr App"), never its id (#17054)
+    if (context.host) s.hostKind.takeIf { it.isNotEmpty() && it != "herdr" }?.let { place += CoreText.plain(Engines.displayName(it)) }
+    val slot = if (pane == null && primaryTab == null) context.slot ?: s.slotLabel else null
     val space = if (context.located) s.spaceName?.takeIf(String::isNotBlank) ?: s.folderName.takeIf(String::isNotBlank) else null
     when {
         space != null -> place += CoreText.plain(slot?.let { "$space › $it" } ?: space)
@@ -96,7 +115,12 @@ fun AgentSession.rowContent(
     }
     if (context.located) context.machine?.takeIf(String::isNotBlank)?.let { place += CoreText.plain(it) }
     return AgentRowContent(
-        stateWord = (if (display.rowParts.stateAtFoot) cardStateWord(muted) else rowStateWord(muted)).takeUnless { context.stateSection },
+        stateWord = when {
+            seenPlace != null -> CoreText.of(Key.StateIdle)
+            context.stateSection -> sectionReasonWord
+            display.rowParts.stateAtFoot -> cardStateWord(muted)
+            else -> rowStateWord(muted)
+        },
         source = s.agentSource?.takeIf { !s.assistant },
         place = place,
         model = s.rowModel,
@@ -112,12 +136,40 @@ fun AgentSession.rowContent(
  */
 fun AgentSession.rowStateWord(muted: Boolean): CoreText? = when {
     muted -> null
-    state == AgentState.NeedsYou -> CoreText.of(Key.StateNeedsYou)
+    phase == AgentPhase.Error -> reasonWord
+    phase == AgentPhase.NeedsYou -> if ((view.reason as? ReasonCards)?.held == true) reasonWord else CoreText.of(Key.StateNeedsYou)
     asksYou -> CoreText.of(Key.StateAwaitingReply)
     showsJustFinished -> CoreText.of(Key.StateJustFinished)
     waitsInBackground -> CoreText.of(Key.StateBackgroundWaiting)
     else -> null
 }
+
+/**
+ * The reason of the manager's view in words (docs/protocol/agent-states.md "Five phases"), as the web's row line: why it
+ * waits, what stopped it, how it works or finished. Null for a plain turn, a seen row and a card the row lists itself.
+ */
+val AgentSession.reasonWord: CoreText? get() = when (val reason = view.reason) {
+    is ReasonCards -> if (reason.held == true) CoreText.of(Key.ReasonCardsHeld) else null
+    is ReasonTerminalDialog -> CoreText.of(Key.ReasonTerminalDialog)
+    is ReasonBackground -> CoreText.of(if (reason.waiting == true) Key.StateBackgroundWaiting else Key.StateWorkingBackground)
+    is ReasonUnseen -> CoreText.of(Key.StateUnread)
+    is ReasonAsks -> CoreText.of(Key.StateAwaitingReply)
+    is ReasonJustFinished -> if (showsJustFinished) CoreText.of(Key.StateJustFinished) else null
+    is ReasonUsageLimit -> CoreText.of(Key.ReasonUsageLimit)
+    is ReasonModel -> CoreText.of(Key.ReasonModelError)
+    is ReasonStartRefused -> CoreText.of(Key.TaskFailed)
+    is ReasonRestartInterrupted -> CoreText.of(if (reason.resumable == true) Key.ReasonRestartedResumable else Key.ReasonRestarted)
+    is ReasonNotRunning -> CoreText.of(Key.StateNotRunning)
+    is ReasonHostUnknown -> CoreText.of(Key.StateUnknown)
+    else -> null
+}
+
+/**
+ * Under a By Status section, which names the phase: the reason only where it says more than the section's title, and
+ * never Needs you's own word under Needs you.
+ */
+private val AgentSession.sectionReasonWord: CoreText? get() =
+    if (phase == AgentPhase.NeedsYou && view.reason !is ReasonCards) null else reasonWord
 
 /**
  * The model a row names: the session's model, else its launcher's (as iOS's `Session.modelShortName`), by its short name

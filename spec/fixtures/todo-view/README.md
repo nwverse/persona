@@ -12,7 +12,7 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 53: every phase and section at least once, every reason the hub produces, each kind of ask's risk |
+| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 65: every phase and section at least once, every reason the hub produces, each kind of ask's risk, and compatibility edge cases, unfinished closeout and pending acceptance |
 
 ## Format
 
@@ -36,8 +36,9 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 - `input.steps` (optional, added here): its steps, the to-dos whose `part_of` names it, as the list carries them. A row
   does not list its own pieces, so `steps {done, total}` cannot be worked out from the to-do alone. Their runs'
   sessions are in `input.sessions` too.
-- `input.superseded` (optional, added here): the to-do is a failed start whose work finished in a related to-do, one
-  closed without a start error that has the same plan, PR, issue or title
+- `input.superseded` (optional, added here): the to-do is a failed start whose work is covered by a related
+  non-cancelled, non-failed-start to-do — either an active/open replacement matching on work identity (PR, issue or
+  normalized title) or a closed finished to-do sharing plan, PR, issue or title
   (`docs/assistant/todo-status-sop.md` "Related to-dos"). The hub works it out over the whole list, as
   `spec/fixtures/todo-counts` shows.
 - `expected.view`: the `TodoSummary`. Compare as JSON values: a field that is absent must stay absent. Optional
@@ -55,10 +56,12 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | Case | View: phase · section · reason | Proposal 6.3 | Today's hub: section · rule |
 | --- | --- | --- | --- |
 | `failed_start_recent` | needs_you · needs_you · `failed_start` | row 1 | waiting · failed_start |
+| `failed_start_supervised` | working · working · `persona_working`, line `failed_start`, no ask | row 1, supervised | waiting · failed_start |
 | `failed_start_after_two_days` | todo · todo · `rest`, with `inactive` | rows 1, 13, 14 | done · failed_start |
 | `failed_start_edited_since` | todo · todo · `rest` | rows 1, 13, 14 | waiting · failed_start |
 | `failed_start_due_ahead` | todo · todo · `rest`, with `inactive` | rows 1, 13, 14 | done · failed_start |
 | `agent_asks_question` | needs_you · needs_you · `agent_asks` | row 2 | waiting · agent_asks |
+| `agent_asks_held_by_supervisor` | working · working · `persona_working`, the card `delegating` | rows 2, 5 | waiting · agent_asks |
 | `interrupted_turn` | needs_you · needs_you · `interrupted` | row 2 | waiting · agent_asks |
 | `owner_decides_decision` | needs_you · needs_you · `owner_decides` | row 3 | waiting · owner_decides |
 | `can_wait_decision` | needs_you · can_wait · `can_wait` | row 4 | waiting · owner_decides |
@@ -107,6 +110,14 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `run_question_with_options_safe` | needs_you · needs_you · `agent_asks`, a `question` by its card, `safe` | row 2, 3.7 | waiting · agent_asks |
 | `run_plan_open_with_card` | needs_you · needs_you · `agent_asks`, a `plan` by its card, `open` | row 2, 3.7 | waiting · agent_asks |
 | `run_permission_is_tool` | needs_you · needs_you · `agent_asks`, a `tool` by its card, `open` | row 2, 3.7 | waiting · agent_asks |
+| `can_wait_with_agent_asks` | needs_you · needs_you · `agent_asks`, both asks listed (run first, `can_wait` second) | rows 2, 4 | waiting · agent_asks |
+| `supervisor_held_vs_real_owner_ask` | needs_you · needs_you · `agent_asks`, only the real owner ask listed | rows 2, 5 | waiting · agent_asks |
+| `multi_agent_asks_same_todo` | needs_you · needs_you · `agent_asks`, two asking runs sorted oldest first | row 2 | waiting · agent_asks |
+| `steps_with_superseded_child` | working · working · `agent_running`, superseded failed-start step counted done (`2/3`) | row 5, 3.4 "Steps roll up", Rule 1a | other · rest |
+| `delivery_merged_not_live` | todo · todo · `rest`, `merged` does not settle into Just finished | rows 9, 13, 14 | other · rest |
+| `new_activity_after_seen_at` | ready · just_finished · `finished_unseen`, `seen` cleared by newer turn | row 9 | just_done · finished_unseen |
+| `parked_until_expired_stays_waiting` | waiting · waiting · `parked`, expired `until` sets no `next_change_at` | row 8 | parked · parked |
+| `parked_real_wake_agent_running` | working · working · `agent_running`, real wake beats lingering park | rows 5, 8 | working · agent_running |
 
 The last column is what `triageTodo` answers for the same input, for the web's shadow comparison; the view differs
 from it only where 6.3 changes a rule. It was computed with `triageTodo` as of commit `d477f040e2` (the last change to
@@ -186,7 +197,7 @@ offers nothing on the lock screen (`lockscreen` `open_only`).
 
 | Ask | `kind` | `risk` |
 | --- | --- | --- |
-| The to-do's decision, or a conclusion that says it cannot be done | `decision` | the listed ask's `risk`: the manager's rule (`askRisk` in `server/internal/assistant/todo_ask.go`) makes it `open` when `why_owner` is `irreversible` or `visible_to_others`, or Persona would take it at a deadline that cannot be undone, also once that deadline was handled and the list no longer shows it; else `safe` |
+| The to-do's decision, or a conclusion that says it cannot be done | `decision` | the listed ask's `risk`: the manager's rule (`askRisk` in `server/internal/assistant/todo_ask.go`) makes it `open` when `why_owner` is `irreversible` or `visible_to_others`, its recommendation requires the owner’s terminal, or Persona would take it at a deadline that cannot be undone, also once that deadline was handled and the list no longer shows it; else `safe` |
 | A failed start's retry | `retry` | `safe` |
 | A run's card a notification may answer: one question with options (single or multiple choice), no fields, not `private` | `question` | `safe` |
 | The same card when its asker says going ahead cannot be undone (`reversible` false) | `question` | `open` |
@@ -205,8 +216,9 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | Key | Reason | Args |
 | --- | --- | --- |
 | `failed_start` | `failed_start` | `error`: the to-do's `start_error`, the hub's text (see "Judgement calls") |
-| `agent_asks` | `agent_asks` | `run`: the asking run's title; `text`: what it asks (as its ask's `text`), absent when nothing says |
+| `agent_asks` | `agent_asks` | `run`: the asking run's title; `text`: what it asks (as its ask's `text`), absent when nothing says. A waiting generic external run (#16160): `run` is its `source`, `text` its `summary`, else its status |
 | `interrupted` | `interrupted` | `run` |
+| `stopped_unfinished` | `stopped_unfinished` | `run`, optional `text` |
 | `decision` | `owner_decides` or `can_wait`, for a decision | `text`: the question (a `needs_user` review's when no ask is listed); `recommend`, absent when none is recommended |
 | `decision_default` | `can_wait`, for a decision Persona takes at its deadline | `text`, `recommend`, `default_at` |
 | `cannot` | `owner_decides`, for a conclusion that says it cannot be done | none |
@@ -216,7 +228,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | `starting` | `starting` | `run` |
 | `background` | `background` | `run` |
 | `parked` | `parked`, `someone_else` | `reason`: the park's reason; `until`: the park's end |
-| `finished` | `finished_unseen`, `finished_recent` | `run`: the run whose turn finished; absent when a review not done yet or the ask says it finished |
+| `finished` | `finished_unseen`, `finished_recent`; `rest`, for a failed or cancelled generic external run (#16160) | `run`: the run whose turn finished (an external run's `source`); absent when a review not done yet or the ask says it finished; `reason`: a failed or cancelled external run's `summary`, absent when none |
 | `accepted` | `finished_unseen`, `finished_recent`, for accepted work | none |
 | `deployed` | `finished_unseen`, `finished_recent`, for deployed work | none |
 | `pr_open` | `pr_open` | none: a row never names a PR |
@@ -226,7 +238,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | `completed` | `closed_unseen` or `completed`, a to-do closed any other way | `by`: its `done_by` (`auto`, `review` for an accepting review), absent when the owner closed it |
 | `canceled` | `closed_unseen` or `canceled`, a cancelled to-do: `done_by` `review` with the ledger's `state` `cancelled` (or a `cancelled_at`) | `reason`: the first line of the cancelling review's `note`, else its `cancelled_reason`; absent when neither |
 | `reported` | `closed_unseen` or `reported`, a concern closed by its report | none |
-| `superseded` | `closed_unseen` or `superseded`, a failed start whose work finished in a related to-do | none |
+| `superseded` | `closed_unseen` or `superseded`, a failed start whose work is covered by a related active or finished to-do | `todo_id`, `todo_title`: the covering to-do when known; absent when not supplied |
 | `someday` | `deferred` | `until`: `someday_until`, absent for Someday with no date |
 
 A `rest` row has no line: line 2 of a plain To do is the first line of its notes, which every client already has. A
@@ -282,6 +294,10 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   among runs in the same state the first in the list's order (the newest link first), except that every asking run is
   an ask, the oldest first. So a run that works keeps its to-do in Working while another of its runs waits
   (`working_and_waiting_runs`). A run the hub does not list reads as offline and places nothing.
+- **Superseded interruptions.** A newer linked run in a known non-error state supersedes an interruption when its
+  link or state time is strictly later. A parallel worker that finishes at or before the error leaves the
+  interruption visible. For an expired usage limit, the comparison uses the later of the run's state time and the
+  end of its reset grace period (`finished_with_a_limited_run`).
 - **A computer that does not answer** the hub's session list leaves its runs offline, and the to-do gets no Inactive
   mark (nor a `next_change_at` toward one): a run there may be working on it, as the direction tree judges no task
   stuck then.
@@ -318,7 +334,11 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   hub sends accepted and deployed work to Done 24 hours after it finished. Accepted or deployed work never reads as
   `pr_open`, as today; an open concern is never accepted or deployed.
 - **A plain "Please verify" is a finish, not `verify`**: it stays in Just finished as the SOP's "Decision table" keeps
-  it (see "Not produced yet").
+  it. A supervisor's explicit `accepted` + `user_check` is optional owner verification: #15680 (#15638) keeps it out of
+  the Needs you row and its urgent count and surfaces it as the calm "to verify" layer (the direction tree's `review`
+  state plus `counts.user_check`, and a calm web tray). Its listed `ask` still supplies the existing round-bound Pass
+  action. An older hub can still send the Needs you view with reason `verify`; clients honor that authoritative view
+  while the rolling upgrade lasts.
 - **A park on someone else is `someone_else`**, with the park's line: row 8 places it, and its `waiting_on` names the
   reason row 10 has for it.
 - **Steps roll up only into Needs you, Working, Waiting and Can wait**, and only when ahead of the parent's own
@@ -335,7 +355,10 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   Inactive mark, which it gets 48 hours after its return if nothing moves.
 - **A cancellation is read off the ledger**, as the web reads it: the list sends a cancelled to-do's `done_by` as
   `review`, and its supervision's `state` says `cancelled` (`canceled_seen`). An owner's close of a task once cancelled
-  and reopened is the owner's (`done_by` empty).
+  and reopened is the owner's (`done_by` empty). A failed start its supervisor cancelled before #5322 keeps its
+  `start_error` with `done_by` empty in the store; the list sends it as #5322 leaves one (`done_by` `review`, a
+  `cancelled_at`, no `start_error`), and the projection reads the stored shape as cancelled too when the ledger's last
+  review is that cancellation, at or after the failure (`CancelledFailedStart`, #24264).
 - **A start that fails on a to-do already closed** keeps the close as its `done_at` (FailTodo leaves a set one), so it
   reads as a failed start, open, its 48 hours counted from the close; today's hub reads it the same way.
 - **A due day ends at midnight in `loc`**, and a task due ahead gets no Inactive mark (`due_day_in_loc`, where the day
@@ -346,9 +369,6 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
 The projection never answers these reasons, since today's list row carries no input for them; each comes with the
 fact it needs, adding a case here:
 
-- `verify` (6.3 row 3, a Check the result that blocks under Needs you): which asks block is open while #10047's work
-  on personal verification is in flight; a plain "Please verify" stays a finish (row 9).
-- `stopped_unfinished`: a run's end reason, which the session list does not carry yet.
 - `steps_proposed`, `signin` and `duplicate`: no such ask exists on the hub yet.
 - `queued`: a start the admission gate holds is kept in the plan (`PlanTask.Queue`), not on the listed to-do.
 - `computer_offline`: Start When It's Back has no state yet. An open to-do whose runs' computer is away (`orphaned`
@@ -362,3 +382,20 @@ fact it needs, adding a case here:
 python3 scripts/test/test_wire_schema.py                                      # every view holds to TodoSummary
 (cd server && go test ./internal/assistantwire -run TodoView)                 # Go reads and writes each one back
 ```
+
+### Closeout follow-up (#9823, aligned with #10174)
+
+The projection reads the session's structured closeout and `work.turn_at`; an older snapshot without either keeps its
+compatibility reading, including the upstream unread/wait judgement call below. A known unfinished stop, or a seen
+missing-closeout stop with a recorded turn time, is To do during its
+follow-up window, then Needs you (`stopped_unfinished`) only after a full hour. Explicit owner asks, actual foreground,
+child/background work, a named Agent/external wait (#10411), an intentional park and settled work keep their own homes. The latest evidenced stopped run
+wins over an older closeout. The clock uses the turn and `supervision.followed_up_at` or an explicit review (empty
+`by`), never a read receipt, an automatic review or the ledger's `updated_at`. `next_change_at` names the strict
+one-hour boundary plus one nanosecond.
+
+A reported `done` is ready, never closed, even after its reply was read. Its finish time stays the recorded turn time;
+Just finished's seen window uses that result rather than a later read-receipt timestamp. The shared cases
+`stopped_unfinished_closeout_needs_followup` and `reported_done_seen_awaits_acceptance` pin those two classifications;
+`projection/closeout_test.go` also checks the exact boundary, follow-up provenance, resumed work, parks, acceptance,
+the seen window and counts (Needs you 1, Waiting 1, uncounted Just finished 1; Open 3).

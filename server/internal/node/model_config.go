@@ -1,24 +1,40 @@
 package node
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
+	"os"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // modelExecution is non-secret per-turn execution metadata supplied by the hub.
 type modelExecution struct {
-	Strict           bool   `json:",omitempty"` // scheduled execution never substitutes another model or agent
-	TaskInstructions string `json:"-"`
-	TaskAttachments  string `json:"-"`
-	Model            string
-	Effort           string
+	ModelAliases  *proto.ModelAliases `json:"-"`
+	ExplicitModel string              `json:"-"`
+	Source        modelhttp.Source    `json:"ModelSource,omitzero"`
+
+	CodexEffortFallback string `json:"-"`
+	Strict              bool   `json:",omitempty"` // scheduled execution never substitutes another model or agent
+	TaskInstructions    string `json:"-"`
+	TaskAttachments     string `json:"-"`
+	Model               string
+	Effort              string
+	Orchestrator        *proto.OrchestratorConfig `json:"-"`
+	// Exec is the spec this turn runs and its wire values (proto.ExecTurn, the send's "exec"), from a hub that sends
+	// one; Model and Effort are then its wire values (withExec). Not part of the fingerprint: Model and Effort are.
+	Exec *proto.ExecTurn `json:"-"`
 	// Speed is a one-shot Agent start choice, resolved only against the actual terminal dispatch. FastMode is the
 	// Claude Code form. Neither is kept as process state or included in the execution fingerprint.
 	Speed    string `json:"-"`
@@ -28,24 +44,29 @@ type modelExecution struct {
 	ServiceTier string `json:"-"`
 	UseEffort   bool
 	Fingerprint string
-	Ultracode   *bool `json:"-"` // explicit TUI start request; never a default or execution fingerprint
+	// ProcFingerprint is the hub's proc_fingerprint: Fingerprint without the model, the effort and the launcher's
+	// model list, what processKey keys a process by ("" from an older hub: Fingerprint). Not in a fingerprint itself.
+	ProcFingerprint string `json:"-"`
+	Ultracode       *bool  `json:"-"` // explicit TUI start request; never a default or execution fingerprint
 	// PlanThen: the permission mode a start in plan mode goes on in once its plan is approved (planthen.go); never
 	// part of a fingerprint.
 	PlanThen string `json:"-"`
 	// Runtime preserves an external request's raw value for admission only. Ordinary conversations always use the CLI.
 	Runtime string `json:"-"`
 	// StartupContext belongs to the current external send only and is cleared before recording a process model.
-	StartupContext context.Context `json:"-"`
-	IsMain         bool            `json:",omitempty"`
+	StartupContext context.Context               `json:"-"`
+	CacheKeepalive *assistantwire.CacheKeepalive `json:",omitempty"`
+	IsMain         bool                          `json:",omitempty"`
 	// FollowsSetting: a leader/background supervisor conversation the manager sends with the main chat's model
-	// setting (#7824). With IsMain it identifies the protected conversations whose recovery is visible and reversible;
+	// setting (#7824). With IsMain it identifies conversations that must keep their configured model;
 	// worker Agent conversations have neither flag.
-	FollowsSetting bool   `json:",omitempty"`
-	ConfigDir      string `json:"-"` // a conversation's directory, not its model; retained across process restarts
-	// MainCompactWindow: the compaction window the manager holds the main conversation to (assistant.main_compact_window,
-	// #7314), sent with is_main; 0 (another conversation, a launcher Persona does not manage, an older manager, the
-	// setting at 0) leaves the launcher's (assistantCompactionPolicy). Omitted when 0, so a fingerprint from before it
-	// stays the same.
+	FollowsSetting     bool   `json:",omitempty"`
+	ConfigDir          string `json:"-"` // a conversation's directory, not its model; retained across process restarts
+	RequireClaudeHooks bool   `json:"-"` // confirmed takeover must load the managed terminal hooks
+	// MainCompactWindow: the compaction window the manager holds the main conversation (sent with is_main) and each leader
+	// conversation to (assistant.main_compact_window, #7314, #15318); 0 (another conversation, a guest, an unsupported
+	// unmanaged launcher such as Codex or an external adapter, an older manager, the setting at 0) leaves the launcher's
+	// (assistantCompactionPolicy). Omitted when 0, so a fingerprint from before it stays the same.
 	MainCompactWindow int `json:",omitempty"`
 	// SupervisionInstructions is manager-authorized role policy, never task or event data.
 	// It changes the execution fingerprint so a role change resumes in a fresh process.
@@ -58,6 +79,13 @@ type modelExecution struct {
 	// OriginKnown distinguishes a manager's explicit ordinary (empty-origin) decision from a pre-upgrade record whose
 	// origin is unknown. It is likewise authorization metadata and never changes the execution fingerprint.
 	OriginKnown bool `json:"-"`
+	// InboxPermissionMode is the manager-only AI-twin choice, carried separately from caller-controlled mode. It is
+	// per-send authorization metadata, never a model fingerprint or a persisted process setting.
+	InboxPermissionMode string `json:"-"`
+	// DefaultPermissionMode is the manager's current default, not a per-conversation choice. PermissionModeExplicit
+	// distinguishes an explicit generic mode on a start/send; neither changes the execution fingerprint.
+	DefaultPermissionMode  string `json:"-"`
+	PermissionModeExplicit bool   `json:"-"`
 	// OriginDecisionRequired marks the RPC and autonomous-resume entries that must fail closed on a legacy unknown
 	// origin. Trusted in-process model plumbing may carry an existing execution without setting this per-entry gate.
 	OriginDecisionRequired bool `json:"-"`
@@ -74,6 +102,13 @@ type modelExecution struct {
 	// NewModelChoice classifies this request against the previous recovery chain. It is per-turn provenance, never
 	// persisted or included in the execution fingerprint, and is committed only when the input is delivered.
 	NewModelChoice bool `json:"-"`
+	// PersistedModel marks a model restored from sessionState.Model when the caller supplied no model choice on this
+	// turn (for example after cross-engine launcher fallback cleared options). Per-turn provenance only: never
+	// persisted or included in the execution fingerprint.
+	PersistedModel bool `json:"-"`
+	// FromRecovery marks a model chosen by automatic recovery or a temporary fallback hold rather than an explicit
+	// user/hub choice. Per-turn provenance only: never persisted or included in the execution fingerprint.
+	FromRecovery bool `json:"-"`
 	// SecretTicket: the hand-off a new Claude Code start puts in its environment (secretenv.go). Per start, never
 	// part of a fingerprint, never kept for a resume.
 	SecretTicket string `json:"-"`
@@ -104,15 +139,64 @@ func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) cont
 // leave a supervisor unsupervised; anything else (a person's message the hub could not tell was for a runtime
 // conversation) goes through without the policy rather than shutting that conversation's owner out.
 func (n *Node) runtimePolicyDropped(ctx context.Context, id string) error {
-	if ctx.Value(supervisionDeliveryKey{}) == true {
-		return supervisionRuntimeRefusal(ctx)
+	_, preparing := ctx.Value(segmentTitleKey{}).(string)
+	if preparing || ctx.Value(supervisionDeliveryKey{}) == true {
+		return n.supervisionRuntimeRefusal(ctx)
 	}
 	n.logf("assistant %s: runs on a runtime, which has no channel for supervision policy: sending the message without it", short(id))
 	return nil
 }
 
-func supervisionRuntimeRefusal(ctx context.Context) error {
-	return refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime"), nil)
+func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
+	// Use an existing inventory only. A refusal must not start engines or shell discovery.
+	launcherCache.Lock()
+	list := append([]proto.Launcher(nil), launcherCache.list...)
+	launcherCache.Unlock()
+	if n.runtimes != nil {
+		list = n.runtimes.withShell(n.runtimes.launchers(), list)
+	}
+	list = append(list, n.managedInferLaunchers()...)
+	names := proto.SupervisionLauncherNames(list)
+	return refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime",
+		supervisionNamesArgs(i18n.From(ctx), names)), map[string]any{"launchers": names})
+}
+
+// Preserve the runtime's delivery evidence. A coded refusal alone does not prove
+// that an unknown or older runtime sent nothing.
+func (n *Node) localizeSupervisionRefusal(ctx context.Context, err error) error {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return err
+	}
+	if re.Code == assistantwire.CodeSupervisionAccount {
+		copy := *re
+		copy.Message = i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_account")
+		return &copy
+	}
+	if re.Code != assistantwire.CodeSupervisionRuntime {
+		return err
+	}
+	localized := n.supervisionRuntimeRefusal(ctx).(*rpc.Error)
+	var data map[string]any
+	if len(re.Data) > 0 && json.Unmarshal(re.Data, &data) != nil {
+		return err
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	var inventory map[string]any
+	_ = json.Unmarshal(localized.Data, &inventory)
+	data["launchers"] = inventory["launchers"]
+	localized.Data, _ = json.Marshal(data)
+	return localized
+}
+
+func supervisionNamesArgs(lang i18n.Lang, names []string) i18n.Args {
+	label := strings.Join(names, ", ")
+	if label == "" {
+		label = i18n.T(lang, "rpc-errors.assistant_supervision_none")
+	}
+	return i18n.Args{"launchers": label}
 }
 
 // check refuses a model that is not a model id (proto.ValidModelID, #1644) before anything runs; the error's text is
@@ -121,6 +205,17 @@ func supervisionRuntimeRefusal(ctx context.Context) error {
 func (m modelExecution) check(launcher string) error {
 	if err := m.checkModel(); err != nil {
 		return err
+	}
+	if err := m.Orchestrator.Validate(); err != nil {
+		return err
+	}
+	if !m.Orchestrator.Empty() {
+		if launcher != agyAgent {
+			return errors.New("orchestrator settings require an Antigravity launcher")
+		}
+		if m.Model != "" && !proto.IsOrchestratorModelID(m.Model) {
+			return errors.New("orchestrator settings require an Orchestrator model")
+		}
 	}
 	return validModesFor(launcher, "", m.Effort)
 }
@@ -135,18 +230,46 @@ func (m modelExecution) checkModel() error {
 // assistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools. Other origin values
 // remain useful audit metadata, but user, channel, spawned and an explicitly ordinary empty origin all run the same tools.
 func assistantOriginToolPolicy(origin string) string {
-	if origin == originInbox {
-		return originInbox
+	if origin == originInbox || origin == originAside {
+		return origin // each has its own tools: a process started for another must start again
 	}
 	return ""
 }
 
 // executionFingerprint also detects a managed provider changed before the next turn (any of its fields, the #2455 ones
-// included): another process, resumed on the same conversation.
+// included): another process, resumed on the same conversation. It is the process key (processKey) with the turn key
+// (the model and effort) in it.
 func (n *Node) executionFingerprint(launcher string, m modelExecution) string {
+	return n.fingerprintOf(launcher, m, true)
+}
+
+// processKey is what a running process was started with besides its turn key (docs/assistant/execution-spec.md,
+// "Switch levels"): a send whose process key is the process's own and whose model or effort is another goes into the
+// same process when its agent switches them live (assistant_live_switch.go). The start environment the model decides
+// (its window, compaction, reply limit, a tier named for it) is part of it: a model with other limits restarts.
+func (n *Node) processKey(launcher string, m modelExecution) string {
+	return n.fingerprintOf(launcher, m, false)
+}
+
+func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) string {
 	m.Origin = assistantOriginToolPolicy(m.Origin)
+	m.Source.Session = "" // assigned once by the runtime; it cannot change the process role
+	model := m.Model
+	if !turn {
+		m.Model, m.Effort, m.UseEffort = "", "", false
+		m.Fingerprint = cmp.Or(m.ProcFingerprint, m.Fingerprint)
+	}
 	raw, _ := json.Marshal(m)
+	if hosts := os.Getenv(modelhttp.SourceHostsEnv); hosts != "" {
+		raw = append(raw, []byte(hosts)...)
+	}
 	if l, ok := n.managedCatalog(launcher); ok { // as named: the same before and after a withheld one's pull (its Rev)
+		// What the model in use takes of the entry; with a hub that says what a process depends on (ProcRev), the
+		// model list and the Rev it moves are the catalog's revision, not the process's.
+		raw = append(raw, modelStartKey(l, model)...)
+		if l.ProcRev != "" {
+			l.Models, l.Rev = nil, ""
+		}
 		v, _ := json.Marshal(l)
 		raw = append(raw, v...)
 	}
@@ -154,11 +277,111 @@ func (n *Node) executionFingerprint(launcher string, m modelExecution) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// catalogFingerprint is executionFingerprint as it was before the process key (and the same bytes): what keys a
+// launcher's model list, its cached catalog and its skills' scope, which follow every change of the entry, its models
+// included.
+func (n *Node) catalogFingerprint(launcher string) string {
+	raw, _ := json.Marshal(modelExecution{})
+	if hosts := os.Getenv(modelhttp.SourceHostsEnv); hosts != "" {
+		raw = append(raw, []byte(hosts)...)
+	}
+	if l, ok := n.managedCatalog(launcher); ok {
+		v, _ := json.Marshal(l)
+		raw = append(raw, v...)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// modelStartKey is what a start of l on model takes from the model beyond its name: the environment providerEnv writes
+// for it without the model variables that only follow the session model (a live switch changes those), and its declared
+// window. Explicitly configured tier/small/subagent routes (configuredClaudeRoute or l.Env) are fixed process settings
+// and stay in the key even when the session switches to the same model ID.
+func modelStartKey(l proto.ManagedLauncher, model string) []byte {
+	env, window := modelStartEnv(l, model)
+	raw, _ := json.Marshal(struct {
+		Env    map[string]string
+		Window int
+	}{env, window})
+	return raw
+}
+
+func modelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, int) {
+	env := providerEnv(l, model, "", true)
+	gateway := !anthropicEndpoint(managedBaseURL(l))
+	explicitEnv := map[string]bool{}
+	for _, kv := range launcherEnvOverrides(l.Env) {
+		if kv[1] != "" {
+			explicitEnv[kv[0]] = true
+		}
+	}
+	for _, k := range tierModelVars {
+		if k == "ANTHROPIC_MODEL" || (configuredClaudeRoute(l, k, gateway) == "" && !explicitEnv[k]) {
+			delete(env, k)
+		}
+	}
+	pm, _ := providerModel(l, cmp.Or(model, l.Model))
+	return env, pm.ContextWindow
+}
+
+// processKeyDiff returns a privacy-safe category naming why before and after produce different processKey values on
+// launcher, for liveSwitch fallback diagnostics.
+func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
+	strip := func(m modelExecution) modelExecution {
+		m.Origin = assistantOriginToolPolicy(m.Origin)
+		m.Source.Session = ""
+		m.Model, m.Effort, m.UseEffort = "", "", false
+		m.Fingerprint = cmp.Or(m.ProcFingerprint, m.Fingerprint)
+		return m
+	}
+	b, a := strip(before), strip(after)
+	if b.Fingerprint != a.Fingerprint {
+		return "proc_fingerprint"
+	}
+	rb, _ := json.Marshal(b)
+	ra, _ := json.Marshal(a)
+	if !bytes.Equal(rb, ra) {
+		return "execution_fields"
+	}
+	if l, ok := n.managedCatalog(launcher); ok {
+		eb, wb := modelStartEnv(l, before.Model)
+		ea, wa := modelStartEnv(l, after.Model)
+		if wb != wa {
+			return "window"
+		}
+		if eb[maxOutputEnv] != ea[maxOutputEnv] {
+			return "max_output_tokens"
+		}
+		if eb["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != ea["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] ||
+			eb["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] != ea["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] {
+			return "context_env"
+		}
+		if !maps.Equal(eb, ea) {
+			return "model_start_env"
+		}
+	}
+	return "catalog_rev"
+}
+
 func executionOption(options []modelExecution) modelExecution {
 	if len(options) > 0 {
 		return options[0]
 	}
 	return modelExecution{}
+}
+
+// withExec is m on the turn exec says (nil: a hub that sends none, m as it is): the model the runtime gets is exec's
+// wire model, never the spec's canonical one, and the spec rides along for the process to keep.
+func (m modelExecution) withExec(exec *proto.ExecTurn) modelExecution {
+	if exec == nil {
+		return m
+	}
+	e := *exec
+	m.Exec = &e
+	if e.WireModel != "" {
+		m.Model = e.WireModel
+	}
+	return m
 }
 
 func (m modelExecution) withSupervision(policy *string) modelExecution {
@@ -181,21 +404,32 @@ func (n *Node) assistantModel(ctx context.Context, id string) (string, modelExec
 // hub and an unavailable answer all leave a pre-upgrade record unknown and must not start it with ordinary tools.
 func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, modelExecution, bool) {
 	var res struct {
-		Launcher                string                   `json:"launcher"`
-		Model                   string                   `json:"model"`
-		Effort                  string                   `json:"effort"`
-		ModelFingerprint        string                   `json:"model_fingerprint"`
-		Runtime                 string                   `json:"runtime"`
-		IsMain                  bool                     `json:"is_main"`
-		MainCompact             int                      `json:"main_compact_window"`
-		External                *proto.ExternalExecution `json:"external"`
-		Origin                  string                   `json:"origin"`
-		OriginKnown             bool                     `json:"origin_known"`
-		SupervisionInstructions *string                  `json:"supervision_instructions"`
-		ClaudeInteractive       bool                     `json:"claude_interactive"` // #10058: a send's own flag, here for starts no send makes
+		Source                  modelhttp.Source              `json:"model_source"`
+		Launcher                string                        `json:"launcher"`
+		Model                   string                        `json:"model"`
+		Effort                  string                        `json:"effort"`
+		ModelFingerprint        string                        `json:"model_fingerprint"`
+		ProcFingerprint         string                        `json:"proc_fingerprint"`
+		Runtime                 string                        `json:"runtime"`
+		CacheKeepalive          *assistantwire.CacheKeepalive `json:"cache_keepalive"`
+		IsMain                  bool                          `json:"is_main"`
+		MainCompact             int                           `json:"main_compact_window"`
+		External                *proto.ExternalExecution      `json:"external"`
+		Origin                  string                        `json:"origin"`
+		OriginKnown             bool                          `json:"origin_known"`
+		InboxPermissionMode     string                        `json:"inbox_permission_mode"`
+		DefaultPermissionMode   string                        `json:"default_permission_mode"`
+		PermissionModeExplicit  bool                          `json:"permission_mode_explicit"`
+		SupervisionInstructions *string                       `json:"supervision_instructions"`
+		ClaudeInteractive       bool                          `json:"claude_interactive"` // #10058: a send's own flag, here for starts no send makes
 	}
 	if n.peer == nil || n.peer.Call(ctx, "assistant.model", map[string]any{"session_id": id}, &res) != nil {
 		return "", modelExecution{}, false
 	}
-	return res.Launcher, (modelExecution{Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, MainCompactWindow: res.MainCompact, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, Interactive: res.ClaudeInteractive}).withSupervision(res.SupervisionInstructions), true
+	return res.Launcher, (modelExecution{Source: res.Source, Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, ProcFingerprint: res.ProcFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, CacheKeepalive: res.CacheKeepalive, MainCompactWindow: res.MainCompact, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode, PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive}).withSupervision(res.SupervisionInstructions), true
+}
+
+// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
+func strictProtectedExecution(m modelExecution) bool {
+	return m.IsMain || m.FollowsSetting
 }

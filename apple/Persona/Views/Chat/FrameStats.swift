@@ -1,9 +1,6 @@
 #if DEBUG
 import Foundation
 import QuartzCore
-#if os(macOS)
-import AppKit
-#endif
 
 /// Simulator profiling (`-showAutoScroll YES`, ChatView): measures every frame while the chat list sweeps end to end
 /// and writes the hitches (frames late by more than half a frame) to Documents/frames.json for scripts to read.
@@ -52,12 +49,7 @@ final class FrameStats: NSObject {
         }
         for o in [wake, sleep] { CFRunLoopAddObserver(CFRunLoopGetMain(), o, .commonModes) }
         observers = [wake, sleep].compactMap { $0 }
-        #if os(iOS) || os(visionOS)
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        #else
-        // A Mac's display link comes from the screen it draws on.
-        guard let link = NSScreen.main?.displayLink(target: self, selector: #selector(tick(_:))) else { return }
-        #endif
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -180,7 +172,6 @@ extension FrameStats {
     }
 }
 
-#if os(iOS) || os(visionOS)
 import UIKit
 
 /// Frames measured on a UI test's cue (`-showFrameProbe YES`, the performance UI tests, #5730): the test posts the
@@ -199,7 +190,7 @@ import UIKit
     /// A tab chosen as iPhone Duo's tab bar chooses it (`AppModel.selectHomeTab`, #9837): this prefix and the tab's raw
     /// value (`com.persona.perf.tab.chats`), for the frames of its lens and its page switching.
     static let chooseTab = "com.persona.perf.tab."
-    private static let chosenTabs: [AppTab] = [.assistant, .chats, .feishu]
+    private static let chosenTabs: [AppTab] = [.assistant, .chats, .messages]
     /// The Sidebar layout's column folded or brought back, with the animation its buttons use (#4206): a UI test's
     /// taps and waits inside the measured frames cost the app's main thread their accessibility snapshots.
     static let toggleSidebar = "com.persona.perf.sidebar.toggle"
@@ -416,5 +407,4 @@ import UIKit
         }
     }
 }
-#endif
 #endif

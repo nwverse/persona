@@ -2,7 +2,13 @@
 // the independent index without coupling the rail's gestures to transcript loading.
 
 import { NAV_RAIL_METRICS } from "../ui/nav-rail-metrics";
-import { isLoopTick, isOwnMessage, type ChatLine, type Segment, type UserMessage } from "./turns";
+import { lineItemIds } from "./chat-search";
+import { parseCommentBlock, rangeLabel } from "./comments";
+import { splitQuotes, type DraftQuote } from "./drafts";
+import { splitInlineTrailer } from "./inline-mentions";
+import { isLoopTick, isOwnMessage, parseUserText, type ChatLine, type Segment, type UserMessage } from "./turns";
+import type { Item } from "./types";
+import { hasInputExcerpt, inputEntry, type UserInputIndex, type UserInputPosition } from "./user-input-index";
 
 /** One of your questions in the loaded conversation: what a tick knows. */
 export interface NavRailTick {
@@ -10,15 +16,25 @@ export interface NavRailTick {
   id: string;
   /** Optional loaded row owner and stable sequence from the independent server index. */
   lineId?: string;
+  /** Owner in the retained live tail when the corresponding row is outside the reading window. */
+  retainedLineId?: string;
   seq?: number;
   /** An unloaded input's ordinal, localized by the component rather than cached in its preview. */
   ordinal?: number;
   /** The question's first line worth showing (quote blocks skipped, trimmed, capped): the preview card and the label. */
   preview: string;
+  /** Concrete user comment notes (or fallback target/selection labels) extracted from Comment / Code / Element blocks. */
+  comments?: string[];
   /** A question with no words of its own (only pictures, files or picked contexts): how many, for a fallback label. */
   attachmentsOnly?: number;
   /** A bounded answer excerpt, or visible follow-up text in this exchange while the answer is not available. */
   answerExcerpt?: string;
+  /** A compact position whose excerpt can be requested on demand. */
+  loadPreview?: boolean;
+  /** Optional additive highlight marks from highlights=1 server index (needs_you, starred, decision, conclusion). */
+  marks?: string[];
+  /** Optional non-user visible turn origin ("supervision", "scheduled_task", "conversation", "extension", "system"). */
+  origin?: string;
 }
 
 /** Even a single loaded input is a useful position and selection target. */
@@ -26,7 +42,7 @@ export const NAV_RAIL_MIN_TICKS = 1;
 export const NAV_RAIL_TICK_PITCH = NAV_RAIL_METRICS.tickPitch;
 export const NAV_RAIL_TICK_MIN_PITCH = NAV_RAIL_METRICS.minTickPitch;
 export const NAV_RAIL_MIN_HEIGHT = NAV_RAIL_METRICS.minHeight;
-/** The card renders at most two excerpt lines; this also bounds the underlying accessible description. */
+/** The card renders at most three excerpt lines. This also bounds the accessible description. */
 export const NAV_RAIL_EXCERPT_MAX = 200;
 /** The question line's cap for the label; the card truncates to one line, the label carries the whole preview. */
 export const NAV_RAIL_PREVIEW_MAX = 120;
@@ -67,11 +83,17 @@ const ticksOf = new WeakMap<ChatLine, { seg: Segment; user: Segment["user"]; ans
 function segmentTick(line: Extract<ChatLine, { kind: "segment" }>): NavRailTick | null {
   const msg = line.seg.user;
   if (!msg || !isOwnMessage(msg) || isLoopTick(msg)) return null;
-  const preview = navRailPreview(wordsOf(msg));
+  const { preview, comments } = parseNavRailInput(wordsOf(msg));
   const attachments = msg.images.length + (msg.files?.length ?? 0) + (msg.photos?.length ?? 0) + msg.contexts.length;
-  if (!preview && !attachments) return null;
+  if (!preview && !comments?.length && !attachments) return null;
   const answer = responseExcerpt(line.seg);
-  return { id: line.id, preview, ...(preview ? {} : { attachmentsOnly: attachments }), ...(answer ? { answerExcerpt: answer } : {}) };
+  return {
+    id: line.id,
+    preview,
+    ...(comments?.length ? { comments } : {}),
+    ...(preview || comments?.length ? {} : { attachmentsOnly: attachments }),
+    ...(answer ? { answerExcerpt: answer } : {}),
+  };
 }
 
 /** Prefer the answer, then visible text from this exchange only. Never inspect tool payloads, private reasoning,
@@ -95,14 +117,80 @@ function wordsOf(msg: UserMessage): string {
   return msg.parts ? msg.parts.join("\n") : msg.text;
 }
 
-/** The question's first own line: quote blocks (`> `, drawn as cards by Quote.tsx) are skipped for your words above
- *  them, and a message that is all quote falls back to the quote's first line. */
-export function navRailPreview(text: string): string {
+function capPreview(line: string): string {
+  return line.length > NAV_RAIL_PREVIEW_MAX ? `${cutUnits(line, NAV_RAIL_PREVIEW_MAX - 1)}…` : line;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function firstOwnLine(text: string): string {
+  const lines = text.split("\n");
+  const own = lines.find((l) => l.trim() && !l.trimStart().startsWith(">"));
+  return own ? capPreview(own.trim()) : "";
+}
+
+function commentSummary(quote: DraftQuote): string {
+  const c = quote.comment;
+  if (!c) return "";
+  const note = oneLine(c.body);
+  if (note) return capPreview(note);
+  if (c.image) {
+    const base = c.image.src.split(/[/\\]/).filter(Boolean).pop() ?? c.image.src;
+    return capPreview(oneLine(base));
+  }
+  if (c.spot) {
+    const loc = oneLine(`${c.spot.file}:${rangeLabel(c.spot.from, c.spot.to)}`);
+    const fallback = quote.text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+    return capPreview(loc || fallback);
+  }
+  if (c.element) {
+    const label = c.element.component || c.element.selector || c.element.text || c.element.url;
+    return capPreview(oneLine(label));
+  }
+  const selected = oneLine(quote.text);
+  if (selected) return capPreview(selected);
+  if (c.file) return capPreview(oneLine(c.file.location));
+  return "";
+}
+
+/** Extracts any standalone user query line and structured comment summaries from a user message. */
+export function parseNavRailInput(text: string): { preview: string; comments?: string[] } {
+  if (!text) return { preview: "" };
+  if (!text.includes(">")) return { preview: firstOwnLine(text) };
+  const split = splitQuotes(text);
+  if (split) {
+    const comments: string[] = [];
+    for (const block of split.quotes) {
+      const parsed = parseCommentBlock(block);
+      if (!parsed?.comment) continue;
+      const summary = commentSummary(parsed);
+      if (summary) comments.push(summary);
+    }
+    if (comments.length) {
+      return { preview: firstOwnLine(split.rest), comments };
+    }
+  }
+  return { preview: plainNavRailPreview(text) };
+}
+
+function plainNavRailPreview(text: string): string {
   const lines = text.split("\n");
   const own = lines.find((l) => l.trim() && !l.trimStart().startsWith(">"));
   const any = lines.find((l) => l.trim()) ?? "";
   const line = (own ?? any).replace(/^\s*>\s?/, "").trim();
-  return line.length > NAV_RAIL_PREVIEW_MAX ? `${cutUnits(line, NAV_RAIL_PREVIEW_MAX - 1)}…` : line;
+  return capPreview(line);
+}
+
+/** The question's first own line: quote blocks (`> `, drawn as cards by Quote.tsx) are skipped for your words above
+ *  them; comment-only turns surface concrete comment notes instead of bare `Comment 1`, and a plain all-quote message
+ *  falls back to the quote's first line. */
+export function navRailPreview(text: string): string {
+  const parsed = parseNavRailInput(text);
+  if (parsed.preview) return parsed.preview;
+  if (parsed.comments?.length) return capPreview(parsed.comments.join(" · "));
+  return "";
 }
 
 /** The answer's start as one plain line: Markdown marks a preview does not render are stripped (links keep their
@@ -160,15 +248,15 @@ function excerptHead(raw: string): string | undefined {
   return open ? undefined : linked.slice(0, -4);
 }
 
-/** Idle marks stay uniformly short; only an interactive preview creates bell-shaped focus shoulders. */
+/** Idle marks stay short, with emphasis on the current input. A preview creates bell-shaped focus shoulders. */
 export function navRailMark(index: number, count: number, current: number | null, preview: number | null) {
   const m = NAV_RAIL_METRICS;
   const isCurrent = index === current;
   if (preview === null) {
     return {
       state: isCurrent ? "current" : "idle",
-      width: m.tickWidth,
-      height: m.tickHeight,
+      width: isCurrent ? m.currentWidth : m.tickWidth,
+      height: isCurrent ? m.currentHeight : m.tickHeight,
       opacity: isCurrent ? 1 : m.tailOpacity,
     };
   }
@@ -189,18 +277,21 @@ export function navRailMark(index: number, count: number, current: number | null
 export interface NavRailPlan {
   start: number;
   pitch: number;
-  hidden: number;
   count: number;
+  content: number;
+  viewport: number;
 }
 
-/** Bound the DOM, not the navigable history: keep a window around the selected input. Keyboard navigation and
- *  the rail's wheel can move this window in either direction; older inputs are never permanently discarded. */
-export function planNavRailTicks(count: number, height: number, focus = count - 1): NavRailPlan {
-  if (count <= 0 || height <= 0) return { start: 0, pitch: NAV_RAIL_TICK_PITCH, hidden: 0, count: 0 };
-  const capacity = Math.max(1, Math.floor(height / NAV_RAIL_TICK_MIN_PITCH));
-  const shown = Math.min(count, capacity);
-  const start = Math.max(0, Math.min(Math.floor(focus) - Math.floor(shown / 2), count - shown));
-  return { start, pitch: Math.min(NAV_RAIL_TICK_PITCH, height / shown), hidden: count - shown, count: shown };
+/** A full-height track with only the marks in and just outside its viewport mounted. */
+export function planNavRailTicks(count: number, height: number, scrollTop = 0): NavRailPlan {
+  if (count <= 0 || height <= 0) return { start: 0, pitch: NAV_RAIL_TICK_PITCH, count: 0, content: 0, viewport: 0 };
+  const pitch = Math.min(NAV_RAIL_TICK_PITCH, Math.max(NAV_RAIL_TICK_MIN_PITCH, Math.floor(height / count)));
+  const content = count * pitch;
+  const viewport = Math.min(height, content);
+  const top = Math.max(0, Math.min(scrollTop, content - viewport));
+  const start = Math.max(0, Math.floor(top / pitch) - NAV_RAIL_METRICS.overscan);
+  const end = Math.min(count, Math.ceil((top + viewport) / pitch) + NAV_RAIL_METRICS.overscan);
+  return { start, pitch, count: end - start, content, viewport };
 }
 
 /** Cached monotone offsets make normal scrolling logarithmic, without per-message DOM reads. */
@@ -216,9 +307,64 @@ export function activeNavRailOffset(offsets: { index: number; top: number }[], t
   return offsets[Math.max(0, lo - 1)].index;
 }
 
-/** Explicit data-source seam: an index adapter may load missing content before resolving a selection. */
-export interface NavRailSource {
-  ticks: NavRailTick[];
-  total?: number;
-  select: (id: string) => void | Promise<void>;
+export function withInputPreview(tick: NavRailTick, input?: UserInputPosition): NavRailTick {
+  if (!input) return tick;
+  const hasLocal = Boolean(tick.preview || tick.comments?.length);
+  const parsed = hasLocal ? undefined : parseNavRailInput(splitInlineTrailer(input.preview ?? "").text);
+  const preview = tick.preview || parsed?.preview || "";
+  const comments = tick.comments ?? parsed?.comments;
+  const hasContent = Boolean(preview || comments?.length);
+  return {
+    ...tick,
+    preview,
+    ...(comments?.length ? { comments } : {}),
+    attachmentsOnly: hasContent ? undefined : tick.attachmentsOnly ?? input.attachments,
+    answerExcerpt: tick.answerExcerpt || navRailExcerpt(input.answer ?? "") || undefined,
+    marks: tick.marks ?? input.marks,
+    origin: tick.origin ?? input.origin,
+  };
+}
+
+export function indexedNavTicks(index: UserInputIndex, lines: ChatLine[], items: Item[], retained?: { lines: ChatLine[]; items: Item[] }): NavRailTick[] {
+  const owner = new Map<string, string>();
+  for (const line of lines) for (const id of lineItemIds(line)) owner.set(inputEntry(id), line.id);
+  const loaded = new Map(navRailTicks(lines).map((tick) => [tick.id, tick]));
+  const retainedOwners = new Map<string, string>();
+  for (const line of retained?.lines ?? []) for (const id of lineItemIds(line)) retainedOwners.set(inputEntry(id), line.id);
+  for (const tick of retained ? navRailTicks(retained.lines) : []) {
+    if (!loaded.has(tick.id)) loaded.set(tick.id, tick);
+  }
+  const words = new Map<string, string>();
+  for (const source of retained ? [retained.items, items] : [items]) {
+    const byEntry = new Map<string, string>();
+    for (const item of source) {
+      if (item.role === "user" && item.kind === "text") {
+        const key = inputEntry(item.id);
+        const title = item.source?.title?.trim();
+        const part = item.source && title ? title : parseUserText(item.text ?? "").text;
+        byEntry.set(key, [byEntry.get(key), part].filter(Boolean).join("\n"));
+      }
+    }
+    for (const [id, text] of byEntry) words.set(id, text);
+  }
+  return index.inputs.map((input, i) => {
+    const key = inputEntry(input.id);
+    const lineId = owner.get(key);
+    const retainedLineId = lineId ? undefined : retainedOwners.get(key);
+    const local = lineId ?? retainedLineId;
+    const tick = local ? loaded.get(local) : undefined;
+    const raw = words.get(key);
+    const parsed = raw ? parseNavRailInput(raw) : undefined;
+    const preview = parsed?.preview || tick?.preview || "";
+    const comments = parsed?.comments?.length ? parsed.comments : tick?.comments;
+    const loadPreview = !local && !words.has(key) && !hasInputExcerpt(input);
+    return withInputPreview({
+      id: `seg:${input.id}`, seq: input.seq, lineId, retainedLineId, ordinal: i + 1, preview, loadPreview,
+      ...(comments?.length ? { comments } : {}),
+      attachmentsOnly: preview || comments?.length ? undefined : tick?.attachmentsOnly,
+      answerExcerpt: tick?.answerExcerpt,
+      ...(input.marks?.length ? { marks: input.marks } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+    }, hasInputExcerpt(input) ? input : undefined);
+  });
 }

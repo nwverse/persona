@@ -65,9 +65,11 @@ Tools for the **assistant** (via the hub); descriptions live in `prompts/mcp/bro
 - `browser_run {machine, script, timeout_ms?}`: run a piece of ego JS on that Mac.
   - The node wraps the script before handing it to `ego-browser nodejs` (via stdin):
     - first `taskSpace("persona-<first 8 chars of the chat id>")`, so the same chat always lands in the same task space and refs stay valid across calls;
+    - downloads on the initial tab and tabs opened with `task.newPage()` go to Persona's browser downloads directory (`~/.persona/browser-downloads`);
     - then the user's script, and finally a JSON result;
     - on a throw, the output so far is returned together with the error, so nothing is lost to ego's "throw and lose the output" behavior.
 - `browser_look {machine, page?, full?}`: snapshot text of the current tab, plus a screenshot (`page.screenshot` writes a temp file, the node reads it back and converts to JPEG). Images are handled as with Cua: passed to the model as an image block, and the App draws it in the tool details.
+- `browser_fetch_download {machine, filename}`: retrieve a completed download by its exact filename. Persona returns its path or copies the file to the connected personal computer running the conversation.
 - **Write operations** (`browser_run`): allowed by default; the hub log only records the script's byte count and duration. With the plugin's "confirm on the phone before acting" on, an approval card pops up first.
 - **Cookies are not exposed as a tool**: the model never sees raw cookies and cannot import or export them.
 
@@ -134,6 +136,12 @@ The user decided: go step by step, periodic screenshots first, cookies go into t
   - First-run setup: `ego.welcome_page_shown` in `Local State`, plus whether `~/.local/bin/ego-browser` exists. Whether data was imported: `ego.onboarding_imported_browser_data`.
   - Analytics: if Chromium's `Consent To Send Stats` file exists, it is on.
   - Ready: once setup is done, run one read-only probe (`listTaskSpaces()`, touching no page) and keep the result for a minute.
+  - Not reachable (#22590): when `ego-browser` cannot reach ego lite's browser service ("Failed to connect to ego_cli
+    bootstrap"), its note about an agent sandbox and Full Access does not apply (the node runs it in none). The probe's note
+    and a call's error say instead what the node found (`egoUnreachable`): `bioutil -r` not finishing within 5 s means
+    macOS's Touch ID service is stuck, and ego lite, which checks passkeys on its main thread while starting, never brings
+    up its browser service until that service or the Mac restarts (`hub-browser.rpc_ego_touch_id`); otherwise ego lite is
+    running but not answering: quit it, then restart the Mac (`hub-browser.rpc_ego_not_answering`).
   - Finally stamp `checked` (the hub orders by it, see #1387).
 - **Install** (`browser.install`): download the official DMG from the README, mount it read-only and verify (`fetchEgo`), install into Applications and verify again. Files the node downloads carry no quarantine attribute, so the Gatekeeper check is done by `spctl` once before and once after installing.
   - Verification: `codesign --verify --deep`; `codesign -dv` TeamIdentifier is `JGQLC6YQYJ`; `spctl` is accepted and Notarized. No `--strict`, which fails because of a FinderInfo attribute.

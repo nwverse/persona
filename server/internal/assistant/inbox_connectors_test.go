@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -12,50 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// inboxConnector is a connector with an inbox, on made-up data.
-type inboxConnector struct {
-	things  []connector.InboxThing
-	replies []string
-}
-
-func (*inboxConnector) ID() string   { return "example" }
-func (*inboxConnector) Name() string { return "Example" }
-func (*inboxConnector) Manifest() connector.Manifest {
-	return connector.Manifest{Capabilities: []connector.Capability{connector.CapInbox}, Kinds: []string{"review_requested"}}
-}
-func (c *inboxConnector) Collect(context.Context) ([]connector.InboxThing, error) {
-	return c.things, nil
-}
-func (c *inboxConnector) Reply(_ context.Context, r connector.InboxReply) error {
-	c.replies = append(c.replies, r.Thread+": "+r.Text)
-	return nil
-}
-
-func thing(last string, at time.Time) connector.InboxThing {
-	return connector.InboxThing{Thread: "example-org/example-repo#12", Kind: "review_requested", Label: "请你 review",
-		Title: "Add the example", Sender: "bob", Preview: "请看一下", Context: "上下文", At: at, Last: last,
-		URL: "https://github.com/example-org/example-repo/pull/12", ReplyTo: "评论到 example-org/example-repo#12", CanReply: true, Tier: TierAction}
-}
-
-func openItems(h *inboxHub) []*InboxItem {
-	var out []*InboxItem
-	for _, it := range h.inbox.items {
-		if it.open() {
-			out = append(out, it)
-		}
-	}
-	return out
-}
-
 // One open item per thread gathers its moves; done, a later move starts a new item, the same one does not; a thing
 // that is over closes the open item.
 func TestConnectorThingsBecomeItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
 	apply := func(things ...connector.InboxThing) []*InboxItem {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
-		return h.inbox.applyConnector("example", "Example", things, now)
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		return h.Service.inbox.applyConnector("example", "Example", things, now)
 	}
 
 	if ch := apply(thing("a", now.Add(-time.Hour))); len(ch) != 1 {
@@ -65,8 +32,8 @@ func TestConnectorThingsBecomeItems(t *testing.T) {
 	if it.Source != "example" || it.AccountName != "Example" || it.Connector.Label != "请你 review" || !it.Connector.CanReply || it.Count != 1 {
 		t.Fatalf("%+v %+v", it, it.Connector)
 	}
-	if h.inbox.ruleTier(it) != TierAction {
-		t.Fatalf("rule tier %s", h.inbox.ruleTier(it))
+	if h.Service.inbox.ruleTier(it) != TierAction {
+		t.Fatalf("rule tier %s", h.Service.inbox.ruleTier(it))
 	}
 	if ch := apply(thing("a", now.Add(-time.Hour))); len(ch) != 0 {
 		t.Fatal("the same move changed the item")
@@ -115,9 +82,9 @@ func TestConnectorOlderMoveDoesNotRewind(t *testing.T) {
 		return th
 	}
 	apply := func(things ...connector.InboxThing) []*InboxItem {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
-		return h.inbox.applyConnector("example", "Example", things, now)
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		return h.Service.inbox.applyConnector("example", "Example", things, now)
 	}
 
 	apply(ci(day.Add(15*time.Hour + 11*time.Minute)))
@@ -148,21 +115,21 @@ func TestConnectorMoveOfAHandledItemDoesNotReplaceIt(t *testing.T) {
 	now := time.Now()
 	newer, older := now.Add(-2*time.Hour), now.Add(-3*time.Hour)
 	moveAt := func(at time.Time) connector.InboxThing { return thing(at.Format(time.RFC3339), at) }
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now)
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now)
 	var it *InboxItem
-	for _, x := range h.inbox.items {
+	for _, x := range h.Service.inbox.items {
 		it = x
 	}
 	it.Count, it.Last, it.UpdatedAt = 2, older.Format(time.RFC3339), older // wound back by an older build
 	it.done(now, "read")
 
-	if ch := h.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now); len(ch) != 0 {
+	if ch := h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{moveAt(newer)}, now); len(ch) != 0 {
 		t.Fatalf("the handled item's own move changed the inbox: %+v", ch[0])
 	}
-	if len(h.inbox.items) != 1 || h.inbox.items[it.ID] != it || it.open() || it.Count != 2 {
-		t.Fatalf("the handled item was replaced or reopened: %d items, open %v, count %d", len(h.inbox.items), it.open(), it.Count)
+	if len(h.Service.inbox.items) != 1 || h.Service.inbox.items[it.ID] != it || it.open() || it.Count != 2 {
+		t.Fatalf("the handled item was replaced or reopened: %d items, open %v, count %d", len(h.Service.inbox.items), it.open(), it.Count)
 	}
 }
 
@@ -170,15 +137,15 @@ func TestConnectorMoveOfAHandledItemDoesNotReplaceIt(t *testing.T) {
 func TestConnectorThingReadElsewhere(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	fyi := thing("a", now)
 	fyi.Tier = TierFYI // the rules make it FYI
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{fyi}, now)
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fyi}, now)
 	it := openItems(h)[0]
 	read := fyi
 	read.Read = true
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{read}, now)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{read}, now)
+	h.Service.inbox.mu.Unlock()
 	if it.open() || it.DoneBy != "read" {
 		t.Fatalf("an FYI read on GitHub is still open: %+v", it)
 	}
@@ -199,19 +166,19 @@ func TestConnectorOlderThingReadLeavesTheNewerMoveUnread(t *testing.T) {
 				th.Thread, th.Kind, th.Tier, th.Read = "ci:example-org/example-repo@main", "ci_failed", tier, read
 				return th
 			}
-			h.inbox.mu.Lock()
-			defer h.inbox.mu.Unlock()
-			h.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, false)}, now)
-			h.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, false)}, now) // the follow-up folded a later run
+			h.Service.inbox.mu.Lock()
+			defer h.Service.inbox.mu.Unlock()
+			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, false)}, now)
+			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, false)}, now) // the follow-up folded a later run
 			it := openItems(h)[0]
 			if it.Last != ci(later, false).Last || it.Read {
 				t.Fatalf("setup: %+v", it)
 			}
-			h.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, true)}, now) // after a restart
+			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(notified, true)}, now) // after a restart
 			if it.Read || !it.open() {
 				t.Fatalf("the item at the later run (Last %s) is read %v, open %v: an older thing read on GitHub marked it", it.Last, it.Read, it.open())
 			}
-			h.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, true)}, now)
+			h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{ci(later, true)}, now)
 			if !it.Read || it.open() != (tier == TierAction) {
 				t.Fatalf("the later run itself read on GitHub: read %v, open %v", it.Read, it.open())
 			}
@@ -225,30 +192,30 @@ func TestConnectorNewMoveIsUnreadAfterReadElsewhere(t *testing.T) {
 	h.in.model, _ = captureModel(t, `{"tier":"fyi","summary":"A new update","reason":"FYI"}`)
 	now := time.Now()
 	first := thing("a", now.Add(-time.Minute))
-	h.inbox.mu.Lock()
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
 	it := openItems(h)[0]
 	first.Read = true
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{first}, now)
 	if !it.Read || !it.open() {
-		h.inbox.mu.Unlock()
+		h.Service.inbox.mu.Unlock()
 		t.Fatal("an action read elsewhere should stay open")
 	}
 	fresh := thing("b", now)
 	fresh.Tier = "" // An ordinary comment leaves its tier to the model.
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
+	h.Service.inbox.mu.Unlock()
 
-	if !h.triageOne(context.Background(), it) {
+	if !h.Service.triageOne(context.Background(), it) {
 		t.Fatal("the new move was not triaged")
 	}
 	if it.Read || !it.open() || it.Tier != TierFYI {
 		t.Fatalf("new unread content was treated as read: read=%v done_by=%q tier=%q", it.Read, it.DoneBy, it.Tier)
 	}
 	fresh.Read = true
-	h.inbox.mu.Lock()
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{fresh}, now)
+	h.Service.inbox.mu.Unlock()
 	if !it.Read || it.open() || it.DoneBy != "read" {
 		t.Fatalf("the new move read elsewhere stayed open: %+v", it)
 	}
@@ -260,10 +227,10 @@ func TestConnectorItemsListAndReply(t *testing.T) {
 	h := newInboxHub(t)
 	c := &inboxConnector{things: []connector.InboxThing{thing("a", time.Now())}}
 	h.addConnector(c, false)
-	h.inboxReady(context.Background())
-	h.inbox.mu.Lock()
-	h.inbox.items["mail:1"] = &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, UpdatedAt: time.Now()}
-	h.inbox.mu.Unlock()
+	h.Service.inboxReady(context.Background())
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items["mail:1"] = &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, UpdatedAt: time.Now()}
+	h.Service.inbox.mu.Unlock()
 	h.collectInbox(context.Background(), roundPoll)
 	if n := len(openItems(h)); n != 2 {
 		t.Fatalf("collected %d", n-1)
@@ -320,9 +287,9 @@ func TestConnectorRulesSettleAndTier(t *testing.T) {
 	h.addConnector(c, false)
 	old := thing("a", now)
 	old.Thread, old.Tier = "old:1", ""
-	h.inbox.mu.Lock()
-	h.inbox.applyConnector("example", "Example", []connector.InboxThing{old}, now)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.applyConnector("example", "Example", []connector.InboxThing{old}, now)
+	h.Service.inbox.mu.Unlock()
 	modelTiered := openItems(h)[0]
 	modelTiered.Tier, modelTiered.TriagedAt = TierAction, "a" // what the model said before
 
@@ -332,7 +299,7 @@ func TestConnectorRulesSettleAndTier(t *testing.T) {
 	if modelTiered.open() || modelTiered.DoneBy != "read" || modelTiered.Reason != "示例：按新规则合并" {
 		t.Fatalf("old item: %+v", modelTiered)
 	}
-	if _, ok := h.inbox.items[modelTiered.ID]; !ok {
+	if _, ok := h.Service.inbox.items[modelTiered.ID]; !ok {
 		t.Fatal("the old item was deleted")
 	}
 	var fresh *InboxItem
@@ -358,14 +325,14 @@ func TestMigratedThingsWithoutABlockAreGeneric(t *testing.T) {
 	gh := thing("a", time.Now().Add(-time.Hour))
 	gh.Tier = ""
 	gh.Extra = &connector.ThingExtra{RuleTier: string(TierAction)}
-	h.collectSource(context.Background(), assistantwire.InboxSource{ID: "github", Name: "GitHub", Migrated: true, Extension: true,
+	h.Service.collectSource(context.Background(), assistantwire.InboxSource{ID: "github", Name: "GitHub", Migrated: true, Extension: true,
 		Things: []connector.InboxThing{gh}})
 	items := openItems(h)
 	if len(items) != 1 || items[0].Source != "github" || items[0].Connector == nil || items[0].Connector.Label != "请你 review" {
 		t.Fatalf("%d items: %+v", len(items), items)
 	}
-	if h.inbox.ruleTier(items[0]) != TierAction {
-		t.Fatalf("rule tier %s", h.inbox.ruleTier(items[0]))
+	if h.Service.inbox.ruleTier(items[0]) != TierAction {
+		t.Fatalf("rule tier %s", h.Service.inbox.ruleTier(items[0]))
 	}
 }
 
@@ -373,9 +340,9 @@ func TestRenamedConnectorRenamesItsItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
 	apply := func(name string, things ...connector.InboxThing) []*InboxItem {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
-		return h.inbox.applyConnector("example", name, things, now)
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		return h.Service.inbox.applyConnector("example", name, things, now)
 	}
 	other := thing("b1", now.Add(-time.Hour))
 	other.Thread = "example-org/example-repo#13"
@@ -386,13 +353,13 @@ func TestRenamedConnectorRenamesItsItems(t *testing.T) {
 	if len(ch) != 2 {
 		t.Fatalf("changed %d, want both items once", len(ch))
 	}
-	h.inbox.mu.Lock()
-	for _, it := range h.inbox.items {
+	h.Service.inbox.mu.Lock()
+	for _, it := range h.Service.inbox.items {
 		if it.Source == "example" && it.AccountName != "New name" {
 			t.Errorf("%s keeps account name %q", it.ID, it.AccountName)
 		}
 	}
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if ch := apply("New name"); len(ch) != 0 {
 		t.Fatalf("an unchanged name changed %d items", len(ch))
 	}
@@ -405,9 +372,9 @@ func TestConnectorThingsPictureIsTheOpenItems(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
 	apply := func(things ...connector.InboxThing) []*InboxItem {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
-		return h.inbox.applyConnector("example", "Example", things, now)
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		return h.Service.inbox.applyConnector("example", "Example", things, now)
 	}
 	pictured := func(last, avatar string, at time.Time) connector.InboxThing {
 		th := thing(last, at)
@@ -415,8 +382,8 @@ func TestConnectorThingsPictureIsTheOpenItems(t *testing.T) {
 		return th
 	}
 	avatar := func() (string, int) {
-		h.inbox.mu.Lock()
-		defer h.inbox.mu.Unlock()
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
 		items := openItems(h)
 		if len(items) != 1 || items[0].Connector == nil {
 			t.Fatalf("open items %d", len(items))
@@ -460,12 +427,12 @@ func TestConnectorThingsPictureIsTheOpenItems(t *testing.T) {
 	}
 	// A connector that sends none (older ones) leaves the block without one: listed with no "avatar" key.
 	apply(pictured("b", "a.c2.900", now))
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	var listed InboxItem
 	for _, it := range openItems(h) {
 		listed = it.listed()
 	}
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	b, err := json.Marshal(listed)
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +475,7 @@ func TestAMoveCountsWhatItBringsWhereTheSourceSaysSo(t *testing.T) {
 	for _, counts := range []bool{true, false} {
 		h := newInboxHub(t)
 		collect := func(th connector.InboxThing) {
-			h.collectSource(context.Background(), assistantwire.InboxSource{ID: "sub_a", Name: "Notices", Extension: true, Counts: counts,
+			h.Service.collectSource(context.Background(), assistantwire.InboxSource{ID: "sub_a", Name: "Notices", Extension: true, Counts: counts,
 				Things: []connector.InboxThing{th}})
 		}
 		collect(move("a", now.Add(-time.Hour), 3))
@@ -532,5 +499,36 @@ func TestAMoveCountsWhatItBringsWhereTheSourceSaysSo(t *testing.T) {
 				t.Fatalf("the merged received entry: %+v", last)
 			}
 		}
+	}
+}
+
+// A source's rows are moves, not the list of what exists: a thread a round does not hand keeps its item as it was, open
+// and unchanged (#13637: a switched source hands its connector's latest answer, which a thread can fall out of, and a
+// batch it related no longer comes). Only a row that says it is done closes an item.
+func TestAThreadARoundDoesNotHandKeepsItsItem(t *testing.T) {
+	h := newInboxHub(t)
+	ctx, now := context.Background(), time.Now()
+	row := func(thread, last string) connector.InboxThing {
+		th := thing(last, now.Add(-time.Hour))
+		th.Thread = thread
+		return th
+	}
+	src := assistantwire.InboxSource{ID: "example", Name: "Example", Things: []connector.InboxThing{row("x", "1"), row("y", "1")}}
+	h.Service.collectSource(ctx, src)
+	var y *InboxItem
+	for _, it := range openItems(h) {
+		if it.Connector.Thread == "y" {
+			y = it
+		}
+	}
+	if len(openItems(h)) != 2 || y == nil {
+		t.Fatalf("open items: %+v", openItems(h))
+	}
+	src.Things = []connector.InboxThing{row("x", "2")}
+	h.Service.collectSource(ctx, src)
+	src.Things = nil
+	h.Service.collectSource(ctx, src)
+	if !y.open() || y.Last != "1" || y.Count != 1 || len(openItems(h)) != 2 {
+		t.Fatalf("y after rounds without it: open %v last %s count %d; %d open", y.open(), y.Last, y.Count, len(openItems(h)))
 	}
 }

@@ -6,9 +6,14 @@
 mod apple_text;
 mod compat;
 
+// Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
+#[rustfmt::skip]
+pub mod agent_view_wire;
 pub mod answer;
 pub mod continuity;
 pub mod item;
+#[cfg(feature = "markdown")]
+pub mod markdown;
 pub mod recents;
 pub mod sort;
 pub mod state;

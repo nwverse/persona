@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +24,9 @@ const (
 	spawnNoticeTool = "spawn_notice"
 	// taskEndTool is the relay kind of a task's end told to the conversation that planned it (taskEndedNotice).
 	taskEndTool = "task_end"
+	// prFollowupTool is the relay kind of a post-closure delivery-PR event told to the closed to-do's original
+	// supervisor conversation (pr_followup.go). Like task_end it is a record, not a push of its own and no hop.
+	prFollowupTool = "pr_followup"
 	// spawnedKeep is how long a spawned conversation is followed: one that has not ended a turn by then is the
 	// user's own conversation by now.
 	spawnedKeep = 7 * 24 * time.Hour
@@ -30,10 +35,47 @@ const (
 // spawnedConv is a conversation conversation_new opened: by which conversation and when; whether it reported back
 // with conversation_send, and whether its parent was told it did not (or that it failed).
 type spawnedConv struct {
-	Parent   string    `json:"parent"`
-	At       time.Time `json:"at"`
-	Reported bool      `json:"reported,omitempty"`
-	Noticed  bool      `json:"noticed,omitempty"`
+	Parent     string    `json:"parent"`
+	PinMachine string    `json:"pin_machine,omitempty"` // request owner approval once the first turn ends
+	At         time.Time `json:"at"`
+	Reported   bool      `json:"reported,omitempty"`
+	Noticed    bool      `json:"noticed,omitempty"`
+}
+
+// spawnPinAfterTurn consumes the request once. Waiting for the owner must not block turn-end processing.
+func (s *Service) spawnPinAfterTurn(ctx context.Context, machine, sid string) {
+	b := &s.relays
+	b.mu.Lock()
+	if !s.relayLocked(ctx) {
+		b.mu.Unlock()
+		return
+	}
+	c := b.st.Spawned[sid]
+	if c.PinMachine == "" || c.PinMachine != machine {
+		b.mu.Unlock()
+		return
+	}
+	c.PinMachine = ""
+	b.st.Spawned[sid] = c
+	if err := s.saveRelayLocked(); err != nil {
+		c.PinMachine = machine
+		b.st.Spawned[sid] = c
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+
+	go func() {
+		ctx := context.WithoutCancel(ctx)
+		// Build both sides of the approval from the same settings revision. An intervening pin makes the card stale.
+		setting := ownSetting{Setting: Setting{Key: "assistant.leaders"}, set: func(ctx context.Context, _ json.RawMessage) (*ownChange, error) {
+			cfg := s.settings(ctx)
+			return s.leadersChange(ctx, cfg, append(slices.Clone(cfg.Leaders), sid))
+		}}
+		if _, err := s.ownSettingAction(ctx, ToolCall{MachineID: machine, SessionID: c.Parent}, setting, "set", nil); err != nil {
+			s.logf("request pin for conversation %s: %v", short(sid), err)
+		}
+	}()
 }
 
 // spawnReported: conversation from sent a message to to; when from is a conversation to opened, it reported back.
@@ -50,7 +92,7 @@ func (s *Service) spawnReported(from, to string) {
 	}
 	c.Reported = true
 	b.st.Spawned[from] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // assistantTurnSettled: a turn of machine's session sid ended and stayed still. For an assistant conversation, a
@@ -73,6 +115,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 			cmp.Or(sess.TurnErrorKind, "-"), cmp.Or(sess.TurnErrorCode, turnErrorCode(sess.TurnError), "-"))
 	}
 	s.spawnedTurnSettled(ctx, sess, failed)
+	s.recoverCardWakes(ctx, machine, sess)
 	s.recoverMissingReply(ctx, machine, sess)
 	if !failed {
 		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
@@ -101,7 +144,7 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 	}
 	c.Noticed = true // one notice, whatever comes of it
 	b.st.Spawned[sid] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 	b.mu.Unlock()
 	hop, answer := 0, false
 	name, err := s.relayFrom(ctx, sid)
@@ -129,13 +172,24 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 
 // relayOrQueue puts msg into assistant conversation to: now, or queued behind its turn (drainRelays sends it then).
 func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
-	machine := s.settings(ctx).MachineID
+	s.relayOrQueueOn(ctx, s.directionMachine(ctx, s.settings(ctx), to), to, msg)
+}
+
+// relayOrQueueOn is relayOrQueue targeting an explicit machine (falling back to directionMachine when empty).
+func (s *Service) relayOrQueueOn(ctx context.Context, machine, to string, msg relayMsg) {
+	if machine == "" {
+		machine = s.directionMachine(ctx, s.settings(ctx), to)
+	}
 	c, ok := s.session(ctx, machine, to)
 	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx) // shown waiting above its composer
-			if ok && c.Status != proto.StatusWorking && !c.Starting {
-				s.drainRelays(machine, []proto.Session{c})
+			if ok {
+				if c.Status != proto.StatusWorking && !c.Starting {
+					s.drainRelays(machine, []proto.Session{c})
+				} else {
+					s.drainIfIdle(ctx, machine, to)
+				}
 			}
 		}
 		return
@@ -147,23 +201,27 @@ func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
 		s.logf("relay %s to %s: %v; queued", msg.Tool, short(to), err)
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx)
+			s.scheduleQueuedRetry(machine, to, err)
 		}
 	}
 }
 
-// taskEndedNotice tells the conversation that planned task t, when the main conversation supervised it for that
-// conversation (a side conversation's task_plan, #4669), that t ended: accepted or cancelled, with its link. The main
-// conversation reviewed it; this is the planning conversation's record, so it is no hop and is not pushed.
+// taskEndedNotice tells the conversation that planned task t, when another conversation supervised it (#4669; a
+// conversation that supervises its own work gets none), that t ended: accepted or cancelled, with its link and who
+// reviewed it. This is the planning conversation's record, so it is no hop and is not pushed.
 func (s *Service) taskEndedNotice(ctx context.Context, t Todo, accepted bool, note string) {
 	v := t.Supervision
 	if t.Origin == "" || v == nil || v.Supervisor == "" || v.Supervisor == t.Origin || s.isMain(ctx, t.Origin) {
 		return
 	}
-	verdict := reviewCancelled
+	verdict, by := reviewCancelled, ""
 	if accepted {
 		verdict = reviewAccepted
 	}
+	if !s.isMain(ctx, v.Supervisor) {
+		by = cmp.Or(s.conversationTitle(ctx, s.directionMachine(ctx, s.settings(ctx), v.Supervisor), v.Supervisor), short(v.Supervisor))
+	}
 	text := prompts.RenderTaskEnded(prompts.TaskEnded{ID: t.ID, Title: t.Title, Link: todoLink(s.webBase(ctx), t.ID), Verdict: verdict,
-		Note: clip(oneLine(note), 200)})
+		Note: clip(oneLine(note), 200), Supervisor: by, Language: answerLanguage(s.hello(ctx).Locale)})
 	s.relayOrQueue(ctx, t.Origin, relayMsg{From: t.ID, FromTitle: "任务「" + t.Title + "」", Tool: taskEndTool, Text: text, At: time.Now().UTC()}) // i18n-ignore: the queue's label, as the task notices'
 }

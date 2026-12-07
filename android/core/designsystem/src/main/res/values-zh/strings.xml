@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">未知</string>
     <string name="designsystem_status_waiting">待唤醒</string>
     <string name="designsystem_status_muted">已屏蔽</string>
+    <string name="designsystem_status_error">出错</string>
     <string name="designsystem_density_standard">标准</string>
     <string name="designsystem_density_compact">紧凑</string>
     <string name="designsystem_style_glass">玻璃</string>
@@ -274,6 +275,8 @@
     <string name="designsystem_model_none_detail">换个名称或 ID 试试。</string>
     <string name="designsystem_model_use">使用「%1$s」</string>
     <string name="designsystem_model_use_detail">列表里没有，按这个 ID 保存</string>
+    <string name="designsystem_model_invalid_id">请填模型 ID，不能包含空格或特殊标点。</string>
+    <string name="designsystem_model_suggestion_detail">改用这个模型 ID？</string>
     <string name="designsystem_selected">已选</string>
     <string name="designsystem_greeting_summary">%1$s，%2$s</string>
     <string name="designsystem_greeting_morning">早上好</string>
@@ -395,4 +398,6 @@
     <string name="designsystem_shortcuts_terminal">终端优先接收</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、方向键</string>
     <string name="designsystem_load_image">加载图片</string>
+    <string name="designsystem_show_full_text">展开全文</string>
+    <string name="designsystem_show_less">收起</string>
 </resources>

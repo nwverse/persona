@@ -70,7 +70,7 @@ github:nwverse/persona-extensions
 
 ## 怎么工作
 
-在一台常开的机器上跑一个小小的 hub，你的设备只连它，它再连到你的每台电脑。Agent 跑在那里的 herdr、Orca、Herdr App、Paseo 或 Cindy 里，也可以通过运行时集成接入。各引擎和运行时的能力不同；Cindy 的数据库回退模式只读，发送和中断需要 host API。数据留在你自己的机器上。
+在一台常开的机器上跑一个小小的 hub，你的设备只连它，它再连到你的每台电脑。Agent 跑在那里的 herdr、Orca、Herdr App、Paseo、Cindy 或 T3 Code 里，也可以通过运行时集成接入。各引擎和运行时的能力不同；Cindy 的数据库回退模式只读，发送和中断需要 host API。数据留在你自己的机器上。
 [架构](docs/server/architecture.md) · [网络与安全](docs/operations/network.md)
 
 ## 开始使用
@@ -82,7 +82,7 @@ github:nwverse/persona-extensions
 
 ## 文档
 
-[开始使用](docs/operations/getting-started.md) · [架构](docs/server/architecture.md) · [协议](docs/protocol/protocol.md) · [Docker](docs/operations/docker.md) · [iPhone / iPad / Watch](docs/apple/ios.md) · [网页](docs/web/web.md) · [Android](docs/android/android.md) · [HarmonyOS](docs/harmony/harmony.md) · [Vision Pro](docs/apple/vision.md) · [桌面](docs/desktop/desktop.md) · [CarPlay 语音](docs/apple/carplay.md) · [引擎](docs/integrations/engines.md) · [Agent 运行时](docs/integrations/runtimes.md) · [全部文档](CLAUDE.md#docs-index)
+[开始使用](docs/operations/getting-started.md) · [架构](docs/server/architecture.md) · [协议](docs/protocol/protocol.md) · [Docker](docs/operations/docker.md) · [iPhone / iPad / Watch](docs/apple/ios.md) · [网页](docs/web/web.md) · [Android](docs/android/android.md) · [HarmonyOS](docs/harmony/harmony.md) · [Vision Pro](docs/apple/vision.md) · [桌面](docs/desktop/desktop.md) · [CarPlay 语音](docs/apple/carplay.md) · [引擎](docs/integrations/engines.md) · [Agent 运行时](docs/integrations/runtimes.md) · [全部文档](docs/README.md#docs-index)
 
 ## Star History
 

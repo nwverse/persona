@@ -24,6 +24,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request as HTTPRequest, build_opener
 
@@ -41,9 +42,11 @@ class FakeHandler:
 
     def __init__(self, path, down=False):
         self.path, self.sent, self.down, self.network_checks = path, [], down, 0
+        self.response_headers = {}
 
-    def send_json(self, obj, status=200):
+    def send_json(self, obj, status=200, headers=None):
         self.sent.append((status, obj))
+        self.response_headers = headers or {}
 
     def bad_network(self):
         self.network_checks += 1
@@ -56,6 +59,154 @@ def registry(namespace=None):
 
 
 class RegistryTests(unittest.TestCase):
+    def test_starred_backup_preview_tracks_legacy_saves_and_reimport_is_idempotent(self):
+        import starred_mock
+
+        timestamp = "2026-11-20T00:00:00Z"
+        events = []
+        r, d = registry({
+            "MANAGERS": {"default": "assistant"},
+            "other_manager": lambda h: ("m-work", None) if "manager=m-work" in h.path else None,
+            "is_read_only": lambda _h: False,
+            "broadcast": events.append,
+            "ago": lambda: timestamp,
+        })
+        with patch.dict(os.environ, {"MOCK_STARRED": "1", "MOCK_STARRED_BACKUP": "1"}):
+            starred_mock.register(d)
+
+        def send(method, suffix="", body=None, status=200):
+            h = FakeHandler(starred_mock.BASE + suffix)
+            payload = b"" if body is None else json.dumps(body).encode()
+            self.assertTrue(r.http(h, method, h.path.partition("?")[0], payload))
+            got, result = h.sent.pop()
+            self.assertEqual(got, status, result)
+            return result
+
+        message = {"key": "sm" + "a" * 32, "conversation": "agent", "role": "assistant",
+                   "title": "Old conversation", "speaker": "Agent", "text": "Saved words", "starred_at": timestamp}
+        bundle = {"format": "persona.starred", "version": 1, "messages": [message]}
+        self.assertEqual(send("GET", "/import"), {"can_import": True})
+        first = send("POST", "/import/preview", bundle)
+        self.assertEqual(first, {"revision": 0, "total": 1, "to_add": 1, "already_saved": 0, "available": 300})
+        old_message = dict(message, title="a" * 199 + " ", text=" " * 4000,
+                           omitted_chars=1, written_at="0001-01-01T00:00:00Z")
+        self.assertEqual(send("POST", "/import/preview", dict(bundle, messages=[old_message])), first)
+        self.assertEqual(send("GET")["stars"], [])
+        self.assertEqual(events, [])
+        send("POST", "/import/preview", dict(bundle, messages=[message, message]), status=400)
+        item = {"machine_id": "box", "session_id": "example", "item_id": "example-message",
+                "conversation": "agent", "role": "user", "text": "Newer saved words", "seq": 17}
+        created = send("POST", body=item)["star"]
+        self.assertEqual(created["seq"], 17)
+        refs = send("GET", "?index=1")["refs"]
+        self.assertEqual(refs[0]["seq"], 17)
+        send("POST", body=dict(item, item_id="bad-seq", seq=-1), status=400)
+        send("POST", "/import", dict(bundle, revision=first["revision"]), status=409)
+
+        fresh = send("POST", "/import/preview", bundle)
+        imported = send("POST", "/import", dict(bundle, revision=fresh["revision"]))
+        self.assertEqual(imported, {"revision": 2, "added": 1, "already_saved": 0})
+        archive = next(star for star in send("GET")["stars"] if star["machine_id"] == starred_mock.BACKUP_MACHINE)
+        self.assertEqual(archive["text"], message["text"])
+        self.assertEqual(archive["starred_at"], timestamp)
+        self.assertEqual(archive["session_id"], "backup." + message["key"])
+        self.assertEqual(archive["item_id"], "line0#0")
+        self.assertNotIn("source_fingerprint", archive)
+        self.assertNotIn("source_manager", archive)
+        retry = send("POST", "/import", dict(bundle, revision=imported["revision"]))
+        self.assertEqual(retry, {"revision": 2, "added": 0, "already_saved": 1})
+        other = send("POST", "/import/preview?manager=m-work", bundle)
+        self.assertEqual(other, first)
+        self.assertEqual(events, [{"type": "assistant_starred"}] * 2)
+
+    def test_starred_backup_discovery_preserves_the_old_snapshot_routes(self):
+        import starred_mock
+
+        r, d = registry({"MANAGERS": {"default": "assistant"}, "other_manager": lambda _h: None})
+        with patch.dict(os.environ, {"MOCK_STARRED": "1", "MOCK_STARRED_BACKUP": "old"}):
+            starred_mock.register(d)
+        for method, path, want in (
+            ("GET", starred_mock.BASE, 200), ("GET", starred_mock.BACKUP, 405),
+            ("POST", starred_mock.BACKUP, 405), ("POST", starred_mock.BACKUP + "/preview", 404),
+        ):
+            h = FakeHandler(path)
+            self.assertTrue(r.http(h, method, path))
+            self.assertEqual(h.sent[0][0], want)
+            self.assertEqual(h.response_headers.get("Allow"), "DELETE" if want == 405 else None)
+
+    def test_extension_map_mock_serves_page_card_downgrade_and_tool_views(self):
+        import extension_map_mock
+
+        seq = [0]
+
+        def fake_it(role, kind, ts_min, **kw):
+            seq[0] += 1
+            return {"id": f"m{seq[0]}", "seq": seq[0], "ts": ts_min, "role": role, "kind": kind, **kw}
+
+        def fake_tool(name, inp, result, ts_min):
+            tid = f"call_{seq[0] + 1}"
+            return [fake_it("assistant", "tool_use", ts_min, tool_use_id=tid, tool_name=name, tool_input=inp),
+                    fake_it("user", "tool_result", ts_min, tool_use_id=tid, text=result)]
+
+        def fake_fold(items):
+            run = items[1:-1]
+            return [items[0], {"id": "fold:m2", "seq": run[0]["seq"], "role": "assistant", "kind": "fold",
+                                "fold": {"items": len(run), "through_seq": run[-1]["seq"]}}, items[-1]]
+
+        ns = {
+            "PLUGINS_MODE": "1",
+            "EXTENSION_UI_EXTRA": [],
+            "ITEMS": {},
+            "TASK_FEED": {},
+            "ASSISTANT": [],
+            "it": fake_it,
+            "tool": fake_tool,
+            "assistant_sess": lambda sid, title, minutes, last: {"session_id": sid, "title": title, "last_text": last},
+            "fold_work": fake_fold,
+        }
+        r, d = registry(ns)
+        with patch.dict(os.environ, {"MOCK_EXTENSION_MAP": "1"}):
+            importlib.reload(extension_map_mock)
+            extension_map_mock.register(d)
+        try:
+            self.assertIn("tool_views", r.features([]))
+            self.assertEqual([u["id"] for u in ns["EXTENSION_UI_EXTRA"]], ["route-planner", "route-planner-card"])
+            h = FakeHandler(extension_map_mock.PAGE)
+            self.assertTrue(r.http(h, "POST", extension_map_mock.PAGE, json.dumps({"context": {"ui_version": 12}}).encode()))
+            view = h.sent.pop()[1]["view"]
+            comp = next(item for item in view["sections"][0]["items"] if item["type"] == "map")
+            self.assertEqual([rt["id"] for rt in comp["routes"]], ["r-fastest", "r-alt"])
+
+            hc = FakeHandler(extension_map_mock.PAGE + "-card")
+            self.assertTrue(r.http(hc, "POST", extension_map_mock.PAGE + "-card", json.dumps({"context": {"ui_version": 12}}).encode()))
+            card_item = hc.sent.pop()[1]["view"]["sections"][0]["items"][0]
+            self.assertEqual(card_item["aspect"], "wide")
+
+            hp = FakeHandler(extension_map_mock.PAGE)
+            self.assertTrue(r.http(hp, "POST", extension_map_mock.PAGE,
+                                   json.dumps({"action": "open-stop", "values": {"id": "waypoint"}}).encode()))
+            self.assertEqual(hp.sent.pop()[1]["view"]["title"], "Coffee Stop")
+
+            for payload in ({"context": {"ui_version": 11}}, {"context": {"ui_version": 12, "unsupported": ["map"]}}):
+                hd = FakeHandler(extension_map_mock.PAGE)
+                self.assertTrue(r.http(hd, "POST", extension_map_mock.PAGE, json.dumps(payload).encode()))
+                items = hd.sent.pop()[1]["view"]["sections"][0]["items"]
+                self.assertFalse(any(i.get("type") == "map" for i in items))
+
+            ht = FakeHandler(extension_map_mock.TILES)
+            self.assertTrue(r.http(ht, "GET", extension_map_mock.TILES))
+            tiles = ht.sent.pop()[1]
+            self.assertEqual((tiles["tiles"], tiles["coords"]), ("/api/v1/map-tiles/{z}/{x}/{y}?v=mock", "wgs84"))
+            hz = FakeHandler(extension_map_mock.TILES + "/2/0/0")
+            self.assertTrue(r.http(hz, "GET", extension_map_mock.TILES + "/2/0/0"))
+            self.assertEqual(hz.sent.pop()[0], 404)
+
+            folded = ns["fold_work"](ns["ITEMS"][extension_map_mock.ASK_MAP])
+            fold_row = next(row for row in folded if row.get("kind") == "fold")
+            self.assertEqual(fold_row["fold"]["tool_views"][0]["tool"], "mcp__amap__maps_direction_driving")
+        finally:
+            importlib.reload(extension_map_mock)
+
     def test_route_matches_method_and_whole_path(self):
         r, d = registry()
         seen = []
@@ -187,6 +338,8 @@ class RegistryTests(unittest.TestCase):
                     mock_domains.load({}, ["domain_bad"])
                 # A second load runs the module again, as a second run of mock_hub.py makes its globals anew (runpy).
                 Path(tmp, "domain_state.py").write_text("SEEN = []\n\ndef register(d):\n    SEEN.append(d.name)\n")
+                # Earlier imports may have cached this directory before the new module existed.
+                importlib.invalidate_caches()
                 mock_domains.load({}, ["domain_state"])
                 mock_domains.load({}, ["domain_state"])
                 self.assertEqual(sys.modules["domain_state"].SEEN, ["domain_state"])
@@ -198,12 +351,94 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(callable(getattr(importlib.import_module(name), "register", None)), name)
         self.assertEqual(len(set(mock_domains.DOMAINS)), len(mock_domains.DOMAINS))
 
+    def test_feishu_group_access_mock_modes_conflict_and_reset(self):
+        import feishu_group_access_mock
+
+        def mount(mode):
+            r, d = registry({"FEISHU_BOT": {"owner": {"name": "Owner"}}})
+            env = {} if mode is None else {"MOCK_BOT_GROUP": mode}
+            with patch.dict(os.environ, env, clear=False):
+                if mode is None:
+                    os.environ.pop("MOCK_BOT_GROUP", None)
+                feishu_group_access_mock.register(d)
+            return r
+
+        def send(r, method, body=None, want=200):
+            h = FakeHandler(feishu_group_access_mock.ROUTE)
+            payload = b"" if body is None else json.dumps(body).encode()
+            self.assertTrue(r.http(h, method, feishu_group_access_mock.ROUTE, payload))
+            status, out = h.sent.pop()
+            self.assertEqual(status, want, out)
+            return out
+
+        r = mount(None)
+        doc = send(r, "GET")
+        self.assertEqual((doc["revision"], doc["paired"], doc["policy"]["mode"]), (3, True, "owner_only"))
+        send(r, "PUT", {"revision": 2, "policy": {"mode": "allowlist"}}, want=409)
+        updated = send(r, "PUT", {"revision": 3, "policy": {"mode": "allowlist"}})
+        self.assertEqual((updated["revision"], updated["policy"]["mode"], updated["policy"]["guest_tools"]), (4, "allowlist", []))
+        r.reset()
+        self.assertEqual(send(r, "GET")["revision"], 3)
+        self.assertEqual(send(r, "GET")["policy"]["mode"], "owner_only")
+
+        r_allow = mount("allowlist")
+        allow_doc = send(r_allow, "GET")
+        self.assertEqual(allow_doc["policy"]["mode"], "allowlist")
+        self.assertEqual(allow_doc["policy"]["guest_tools"], ["wiki_search"])
+        self.assertEqual(len(allow_doc["recent_requests"]), 1)
+
+        r_absent = mount("absent")
+        send(r_absent, "GET", want=404)
+        send(r_absent, "PUT", {"revision": 3, "policy": {"mode": "owner_only"}}, want=404)
+
+    def test_sent_and_viewer_shapes_mocks(self):
+        import plan_start_mock
+        import sent_shapes_mock
+        import viewer_shapes_mock
+
+        r_plan, d_plan = registry({"PLAN_START_REASON": "start_authorization"})
+        with patch.dict(os.environ, {"MOCK_PLAN_START_REASON": "owner_step"}):
+            plan_start_mock.register(d_plan)
+        self.assertEqual(d_plan.hub.PLAN_START_REASON, "owner_step")
+
+        for mod, env_key, added in ((sent_shapes_mock, "MOCK_SENT_SHAPES", 7),
+                                    (viewer_shapes_mock, "MOCK_VIEWER_SHAPES", 11)):
+            with self.subTest(mod=mod.__name__):
+                seq = [0]
+
+                def fake_it(role, kind, ts_min, **kw):
+                    seq[0] += 1
+                    return {"id": f"m{seq[0]}", "seq": seq[0], "ts": ts_min, "role": role, "kind": kind, **kw}
+
+                def fake_looked(name, inp, result, ts_min, *pictures):
+                    tid = f"call_{seq[0] + 1}"
+                    out = [fake_it("assistant", "tool_use", ts_min, tool_use_id=tid, tool_name=name, tool_input=inp),
+                           fake_it("user", "tool_result", ts_min, tool_use_id=tid, text=result)]
+                    return out + [fake_it("user", "image", ts_min, tool_use_id=tid,
+                                          image={"mime": "image/png", "data": p[0], "width": p[1], "height": p[2]}) for p in pictures]
+
+                ns = {"BLOG": "blog-1", "ITEMS": {"blog-1": []}, "it": fake_it, "looked": fake_looked,
+                      "mock_shot": lambda w, h, bg, bar, blocks, bar_h=0.12: f"{w}x{h}", "_cards": lambda *a, **kw: []}
+                r_off, d_off = registry(ns)
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop(env_key, None)
+                    mod.register(d_off)
+                self.assertEqual(len(ns["ITEMS"]["blog-1"]), 0)
+
+                r_on, d_on = registry(ns)
+                with patch.dict(os.environ, {env_key: "1"}):
+                    mod.register(d_on)
+                self.assertEqual(len(ns["ITEMS"]["blog-1"]), added)
+
 
 # What each domain module took out of mock_hub.py, by name, with the issue of the move. A branch written before a move
 # that edited the old block can resolve its modify/delete or content conflict by keeping it (#11476, the MCP tool
 # goldens): mock_hub.py then has the domain a second time, the module's routes answer first, the old copy's state goes
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
+    "quiet_run_mock": ("#21047", ()),  # MOCK_QUIET_RUN: its help line stays out of mock_hub.py
+    "health_intake_mock": ("#13176", ("HEALTH_INTAKE_ENABLED", "HEALTH_INTAKE_LOCK", "HEALTH_INTAKE_ENTRIES",
+                                      "health_intake_seed", "health_intake_snapshot", "health_intake_route")),
     "desktops_mock": ("#11053", ("DESKTOPS", "DESKTOP_LOG", "DESKTOP_LOCK", "desktop_registration", "desktops_state",
                                  "_features_without_desktops")),
     "github_mock": ("#11543", ("GITHUB_DEVICE", "GH_FULL", "GH_MISSING", "GH_NARROW", "GH_MACHINES", "GITHUB_AUTH",
@@ -218,6 +453,38 @@ MOVED = {
     "imessage_mock": ("#11649", ("_imessage_status", "_im_person", "IMESSAGE_CHATS", "IMESSAGE_MESSAGES")),
     "saved_prompts_mock": ("#11649", ("SAVED_PROMPTS", "saved_prompt_name_ok", "push_saved_prompts", "save_saved_prompt",
                                       "saved_prompts_route")),
+    "page_counts_mock": ("#12929", ("PAGE_COUNTS", "_paged_sessions_alone", "_features_without_page_counts")),
+    "dock_mock": ("#12831", ("DOCK_INTERACTIONS",)),
+    "side_unread_mock": ("#13496", ("MOCK_SIDE_UNREAD",)),
+    "bg_stalled_mock": ("#13744", ()),
+    "meeting_finishing_mock": ("#13537", ("MEETING_FINISHING",)),
+    "extension_scene_mock": ("#12544", ("SCENE_MODE", "_HOME_DRAWS", "_home_scene_component", "_home_scene_downgrade",
+                                        "_home_scene_view", "mock_home_scene")),
+    "todo_calendar_mock": ("#18961", ("_CALENDAR_TODOS", "_todo_calendar_fixture")),
+    "todo_wait_reasons_mock": ("#16168", ("_wr_work_sid", "_wr_todo")),
+    "command_input_mock": ("#14527", ("COMMAND_INPUT", "COMMAND_INPUT_PROMPT", "COMMAND_INPUT_CARD", "MOCK_COMMAND_INPUT")),
+    "plan_start_mock": ("#18546", ()),
+    "feishu_group_access_mock": ("#18546", ("FEISHU_GROUP_ACCESS",)),
+    "sent_shapes_mock": ("#18546", ("SENT_SHAPE_COLORS",)),
+    "viewer_shapes_mock": ("#18546", ("_viewer_shape",)),
+    "guard_switches_mock": ("#19405", ("SPACE_CLOSE_DIRTY", "SPACE_CLOSE_PLANS", "SPACE_CLOSE_UNDOS",
+                                       "space_close_route")),
+    "everyday_screens_mock": ("#19554", ("_follow_todo",)),
+    "feishu_chat_mock": ("MOCK_LARK", (
+        "MOCK_LARK", "FS_LOG", "FS_EMOJI_KEYS", "FS_EMOJI_LABELS", "_fs_png", "fs_media", "FS_USERS",
+        "_fsm", "_fst", "_fsblk", "_fsmd", "_fscol", "FS_CARD", "FS_TABLE_CARD", "FS_FORWARD",
+        "FS_MEETING", "FS_MOMENTS_LINK", "FS_MESSAGES", "FS_THREADS", "FS_CONVS",
+        "fs_page", "fs_push", "fs_find", "fs_convs", "fs_thread", "fs_get", "fs_post",
+    )),
+    "add_computer_mock": ("#287", (
+        "ADD_COMPUTER", "ADD_COMPUTER_PENDING_TEXT", "ADD_COMPUTER_ERRORS", "ADD_MANAGER_ERRORS",
+        "ADD_COMPUTER_UNLISTED", "_add_computer_push", "_add_computer_listed", "_add_computer_all",
+        "_manager_online", "_features_without_add_computer", "_add_computer_join",
+        "_add_computer_route", "_plugins_route_without_add_computer",
+    )),
+    "usage_models_mock": ("#23284", ("MOCK_USAGE_MODELS",)),  # the env read; USAGE_MODELS stays in mock_hub.py
+    "usage_today_mock": ("#23628", ("MOCK_PACE", "MOCK_USAGE_HOUR")),  # the env reads; USAGE_PACE / USAGE_HOUR stay in mock_hub.py
+    "answered_via_mock": ("#22663", ()),  # MOCK_ANSWERED_VIA: its records and help line stay out of mock_hub.py
 }
 
 

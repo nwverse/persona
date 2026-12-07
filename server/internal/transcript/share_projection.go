@@ -102,14 +102,30 @@ func shareHuman(e entry) bool {
 // ProjectShareBytes bypasses the ordinary Item cache and all parser clipping.
 // Unknown provenance is omitted, never authorized from role=user or text matching.
 func ProjectShareBytes(ctx context.Context, data []byte, source, incarnation string, previous *devicewire.ShareFrontier) (devicewire.ShareProjection, error) {
-	first := data
-	if end := bytes.IndexByte(data, '\n'); end >= 0 {
-		first = data[:end]
-	}
+	first := firstNonEmptyLine(data)
 	if isCodexLine(first) {
 		return projectCodexShare(ctx, data, source, incarnation, previous)
 	}
+	if isAgyShareLine(first) {
+		return ProjectAgyShareBytes(ctx, data, source, incarnation, previous)
+	}
 	return projectShareBytes(ctx, data, source, incarnation, previous)
+}
+
+func firstNonEmptyLine(data []byte) []byte {
+	for len(data) > 0 {
+		line := data
+		if end := bytes.IndexByte(data, '\n'); end >= 0 {
+			line = data[:end]
+			data = data[end+1:]
+		} else {
+			data = nil
+		}
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			return trimmed
+		}
+	}
+	return nil
 }
 func projectShareBytes(ctx context.Context, data []byte, source, incarnation string, previous *devicewire.ShareFrontier) (devicewire.ShareProjection, error) {
 	out := devicewire.ShareProjection{Messages: []devicewire.ShareProjectionMessage{}, Omissions: []string{}}
@@ -152,7 +168,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 		if json.Unmarshal(raw, &e) != nil {
 			return deny("source_incomplete")
 		}
-		if e.Type == "session_meta" || e.Type == "response_item" || e.Type == "event_msg" || e.Type == "history_mutation" {
+		if e.Type == "session_meta" || e.Type == "response_item" || e.Type == "event_msg" || e.Type == "history_mutation" || isAgyStepType(e.Type) {
 			return deny("source_unsupported")
 		}
 		id := e.UUID
@@ -256,9 +272,9 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 		}
 		final := segments[len(segments)-1]
 		for _, clean := range segments[:len(segments)-1] {
-			current.execution = append(current.execution, devicewire.ShareExecution{Kind: "text", Text: ShareDisplayText(clean)})
+			current.execution = append(current.execution, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindText, Text: ShareDisplayText(clean)})
 		}
-		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: "assistant", Text: ShareDisplayText(final), Execution: current.execution})
+		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleAssistant, Text: ShareDisplayText(final), Execution: current.execution})
 	}
 	for _, r := range records {
 		if tree.hidden[r.id] || r.entry.IsSidechain {
@@ -276,7 +292,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 			if err != nil {
 				omission("component_limit")
 			} else if text != "" {
-				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: "user", Text: ShareDisplayText(text)}) {
+				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleUser, Text: ShareDisplayText(text)}) {
 					return deny("source_limit")
 				}
 			}
@@ -317,7 +333,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 						continue
 					}
 					current.tools[b.ID] = len(current.execution)
-					current.execution = append(current.execution, devicewire.ShareExecution{Kind: "tool", ToolID: shareDigest([]byte(b.ID)), Name: ShareDisplayText(name), Arguments: ShareDisplayText(args), Results: []devicewire.ShareResult{}})
+					current.execution = append(current.execution, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindTool, ToolID: devicewire.ShareToolID(shareDigest([]byte(b.ID))), Name: ShareDisplayText(name), Arguments: ShareDisplayText(args), Results: []devicewire.ShareResult{}})
 				}
 			}
 		}

@@ -1,3 +1,4 @@
+import Vision
 import XCTest
 
 /// The screenshot banner (#9508, docs/apple/ios.md 「Screenshot banner」) against scripts/mock/mock_hub.py
@@ -7,12 +8,15 @@ import XCTest
 /// and dark; and the switch in Settings › Appearance & Display. TEST_RUNNER_PERSONA_SHOTS=<dir> keeps
 /// `screenshot-banner-<assistant|agent>-<on|off>-<light|dark>.png` and `screenshot-banner-settings-<light|dark>.png`,
 /// and `testLooks` (only then) the banner at the default and the largest bar text size with a long name too (#10172).
-///   PORT=18793 python3 scripts/mock/mock_hub.py &
+/// `MOCK_WORKFLOWS=1` gives an Agent chat a workflow section for `testAgentChatKeepsItsWorkflowSection` (the rest pass either way).
+///   PORT=18793 MOCK_WORKFLOWS=1 python3 scripts/mock/mock_hub.py &
 ///   TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:18793 xcodebuild test … -only-testing:PersonaUITests/ScreenshotBannerUITests
 final class ScreenshotBannerUITests: XCTestCase {
     private var hub = ""
     private static let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private static let agent = "macbook/a1f3c2d4-0000-4000-8000-000000000002"
+    /// The widget agent: with the mock's `MOCK_WORKFLOWS=1` its header has a running workflow's section.
+    private static let workflowAgent = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
 
     override func setUpWithError() throws {
         guard let h = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
@@ -41,6 +45,64 @@ final class ScreenshotBannerUITests: XCTestCase {
         }
     }
 
+    /// An Agent chat whose open header shows a background workflow's section (#21246): only the header's bar goes into
+    /// the capture layer, so a system screenshot has the banner where the bar is and the workflow section under it as
+    /// the screen has it. Before, the whole open header did: the screenshot showed a blank block as tall as the header,
+    /// the banner in its middle, and no workflow. Folded, the slim bar's banner. Needs the mock's `MOCK_WORKFLOWS=1`
+    /// (the widget agent's running workflow-audit run); skips without it. It follows the simulator's look (the app's own
+    /// Light / Dark switches its icon, and the system's alert would cover the section): `xcrun simctl ui <udid>
+    /// appearance light|dark` before the run, TEST_RUNNER_PERSONA_LOOKS naming it. TEST_RUNNER_PERSONA_SHOTS keeps
+    /// `screenshot-banner-workflow-<open|folded>-<look>.png`.
+    @MainActor func testAgentChatKeepsItsWorkflowSection() throws {
+        let look = ProcessInfo.processInfo.environment["PERSONA_LOOKS"] ?? "system"
+        let app = launch(["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "YES"], banner: true)
+        XCTAssertTrue(app.descendants(matching: .any)["chat.more"].firstMatch.waitForExistence(timeout: 30), "no header")
+        let section = app.descendants(matching: .any)["workflow.section"].firstMatch
+        guard section.waitForExistence(timeout: 15) else {
+            app.terminate()
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_WORKFLOWS=1")
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        let box = section.frame
+        let shot = Self.screenshot(of: app)
+        save(shot, "screenshot-banner-workflow-open-\(look)")
+        app.terminate()
+        // The section as on screen: its run's name, not the banner's blank backdrop.
+        XCTAssertGreaterThan(try Self.crop(shot, box.insetBy(dx: 4, dy: 4)).spread, 40, "the workflow section is blank in the screenshot")
+        let inSection = try Self.text(in: shot, box).map(\.text)
+        XCTAssertTrue(inSection.contains { $0.contains("widget-audit") }, "no workflow in the screenshot: \(inSection)")
+        XCTAssertFalse(inSection.contains { $0.contains(Self.repository) }, "the banner is over the workflow section")
+        // The banner above it, where the bar is.
+        let above = try Self.text(in: shot, CGRect(x: 0, y: 0, width: 10_000, height: box.minY)).map(\.text)
+        XCTAssertTrue(above.contains { $0.contains(Self.repository) }, "no banner above the workflow section: \(above)")
+
+        // Folded by itself after its idle seconds: the slim bar's banner, the section gone with the open header.
+        let folded = launch(["-ui.scheme", "system", "-openSession", Self.workflowAgent, "-holdChromeOpen", "NO"], banner: true)
+        defer { folded.terminate() }
+        let slim = folded.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "显示标题和标签")).firstMatch
+        XCTAssertTrue(slim.waitForExistence(timeout: 30), "the header did not fold")
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        XCTAssertFalse(folded.descendants(matching: .any)["workflow.section"].firstMatch.exists, "the folded header keeps its section")
+        let slimShot = Self.screenshot(of: folded)
+        save(slimShot, "screenshot-banner-workflow-folded-\(look)")
+        let bar = try Self.text(in: slimShot, CGRect(x: 0, y: 0, width: 10_000, height: slim.frame.maxY + 4)).map(\.text)
+        XCTAssertTrue(bar.contains { $0.contains(Self.repository) }, "no banner on the folded bar: \(bar)")
+
+        // Opened again from the slim bar (its bar built anew): the section is back in the screenshot, the banner above it.
+        slim.tap()
+        let again = folded.descendants(matching: .any)["workflow.section"].firstMatch
+        XCTAssertTrue(again.waitForExistence(timeout: 10), "the header did not open again")
+        // Quickly: it folds by itself again 3 s after opening.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let box2 = again.frame
+        let reopened = Self.screenshot(of: folded)
+        save(reopened, "screenshot-banner-workflow-reopened-\(look)")
+        let inSection2 = try Self.text(in: reopened, box2).map(\.text)
+        XCTAssertTrue(inSection2.contains { $0.contains("widget-audit") }, "no workflow in the screenshot once reopened: \(inSection2)")
+        let above2 = try Self.text(in: reopened, CGRect(x: 0, y: 0, width: 10_000, height: box2.minY)).map(\.text)
+        XCTAssertTrue(above2.contains { $0.contains(Self.repository) }, "no banner above the section once reopened: \(above2)")
+    }
+
     /// The iPad's bar (`classicBar`: the face over the name in the middle, New Chat beside the sidebar): on screen and
     /// for VoiceOver with the switch on, and the screenshots kept for a look (the lockup can reach the middle of a
     /// narrow page, so no pixel check here). Skips on a phone.
@@ -53,15 +115,96 @@ final class ScreenshotBannerUITests: XCTestCase {
         }
     }
 
-    /// Settings › Appearance & Display has the switch (on: the UI tests pass it, a fresh install's default is
+    /// The banner names the assistant as the bar does (#12243). Against a mock with one assistant
+    /// (`MOCK_MANAGERS=1 PORT=… python3 scripts/mock/mock_hub.py`), the Sidebar layout's Assistant chat (the drawer row
+    /// at compact width, the bar beside the column where it stands beside the page): the bar's name pill says the
+    /// current assistant's name, and the system screenshot's banner, read with Vision, says the same name, never the
+    /// persona's ("Persona", "Pers…"), which it said before. TEST_RUNNER_PERSONA_SHOTS keeps
+    /// `screenshot-banner-name-<off|on>-<light|dark>.png` (off: what the screen shows; on: what a screenshot shows).
+    @MainActor func testTheBannerSaysTheBarsName() throws {
+        for scheme in ["light", "dark"] {
+            let args = ["-openAssistant", Self.main, "-app.navigation", "sidebar"]
+            try look(banner: false, scheme: scheme, page: "name", args, control: "persona-avatar", measure: false)
+            let app = launch(["-ui.scheme", scheme] + args, banner: true)
+            defer { app.terminate() }
+            let pill = app.descendants(matching: .any)["persona-avatar"].firstMatch
+            XCTAssertTrue(pill.waitForExistence(timeout: 30), "\(scheme): no name pill")
+            // "<name>" online, "<name>, Connecting…" while it connects (a full-width comma in Chinese).
+            let name = String(pill.label.split(whereSeparator: { $0 == "," || $0 == "\u{FF0C}" }).first ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            XCTAssertFalse(name.isEmpty, "\(scheme): the pill has no name")
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+            let shot = Self.screenshot(of: app)
+            save(shot, "screenshot-banner-name-on-\(scheme)")
+            // The banner's strip: the screenshot's whole width (on its side wider than the app's frame says), down past
+            // the bar.
+            let strip = CGRect(x: 0, y: 0, width: 10_000, height: max(pill.frame.maxY + 16, 110))
+            let lines = try Self.text(in: shot, strip)
+            let words = lines.map(\.text)
+            let said = try XCTUnwrap(Self.bannerName(lines), "\(scheme): no banner in the screenshot: \(words)")
+            XCTAssertTrue(said.contains(name), "\(scheme): the banner says \(said), the bar \(name): \(words)")
+            if name != "Persona" {
+                XCTAssertFalse(said.contains("Pers"), "\(scheme): the banner says the persona's name: \(words)")
+            }
+        }
+    }
+
+    /// A system screenshot of the display the app is on: on iPhone Duo `XCUIScreen.main` is the outer display, black
+    /// while the Duo is open, so the screen as large as the app's window (the open one's inner display).
+    @MainActor private static func screenshot(of app: XCUIApplication) -> XCUIScreenshot {
+        let size = app.frame.size
+        let shots = XCUIScreen.screens.map { $0.screenshot() }
+        func fits(_ s: XCUIScreenshot) -> Bool {
+            let i = s.image.size
+            return (abs(i.width - size.width) < 2 && abs(i.height - size.height) < 2)
+                || (abs(i.width - size.height) < 2 && abs(i.height - size.width) < 2)
+        }
+        return shots.first(where: fits) ?? XCUIScreen.main.screenshot()
+    }
+
+    /// What the banner's name reads: the text before the repository on its row (Vision may read the two as one line),
+    /// else the nearest line to the repository's left on that row. Beside the iPad's or the open Duo's column the
+    /// column's head says the assistant's name in the same row, further left: not the banner's.
+    private static func bannerName(_ lines: [(text: String, box: CGRect)]) -> String? {
+        guard let repo = lines.first(where: { $0.text.contains(repository) }),
+              let at = repo.text.range(of: repository) else { return nil }
+        let before = repo.text[..<at.lowerBound].trimmingCharacters(in: .whitespaces)
+        if before.count > 2 { return before }
+        // GitHub's mark alone may read as a letter: not a name.
+        return lines.filter { abs($0.box.midY - repo.box.midY) < repo.box.height && $0.box.maxX <= repo.box.minX + 0.01
+            && $0.text.trimmingCharacters(in: .whitespaces).count > 1 }
+            .max { $0.box.maxX < $1.box.maxX }?.text
+    }
+
+    /// The lines Vision reads in `rect` (points) of a screenshot, Chinese and English, each with its box (Vision's:
+    /// normalized, from the bottom left).
+    private static func text(in shot: XCUIScreenshot, _ rect: CGRect) throws -> [(text: String, box: CGRect)] {
+        // Upright first: a screenshot of a display on its side (the open Duo's) keeps its pixels as they were and says
+        // how to turn them.
+        let raw = shot.image
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = raw.scale
+        let image = UIGraphicsImageRenderer(size: raw.size, format: format).image { _ in raw.draw(at: .zero) }
+        let cg = try XCTUnwrap(image.cgImage)
+        let scale = CGFloat(cg.width) / image.size.width
+        let r = CGRect(x: rect.minX * scale, y: rect.minY * scale, width: rect.width * scale, height: rect.height * scale).integral
+        let crop = try XCTUnwrap(cg.cropping(to: r.intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))))
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: crop).perform([request])
+        return (request.results ?? []).compactMap { o in o.topCandidates(1).first.map { ($0.string, o.boundingBox) } }
+    }
+
+    /// Settings › Advanced › Appearance & Display has the switch (on: the UI tests pass it, a fresh install's default is
     /// `ScreenshotBannerPrefs.enabledByDefault`, ScreenshotBannerTests).
     @MainActor func testTheSwitch() throws {
         for scheme in ["light", "dark"] {
             let app = launch(["-ui.scheme", scheme, "-tab", "settings", "-app.tab", "settings"], banner: true)
             defer { app.terminate() }
-            let appearance = app.descendants(matching: .any)["settings-appearance"].firstMatch
-            XCTAssertTrue(app.descendants(matching: .any)["settings-list"].firstMatch.waitForExistence(timeout: 30), "no Settings")
-            for _ in 0..<8 where !appearance.isHittable { app.swipeUp() }
+            XCTAssertTrue(app.openSettingsAdvancedPage(), "no Settings › Advanced")
+            let appearance = app.settingsAdvancedRow("settings-appearance")
             appearance.tap()
             let toggle = app.switches["settings-screenshot-banner"].firstMatch
             XCTAssertTrue(app.descendants(matching: .any)["settings-style"].firstMatch.waitForExistence(timeout: 15), "no Appearance & Display")
@@ -157,7 +300,7 @@ final class ScreenshotBannerUITests: XCTestCase {
         if measure { XCTAssertTrue(el.isHittable, "\(page): \(id) is on screen") }
         XCTAssertFalse(app.staticTexts[Self.repository].exists, "\(page): the banner is out of VoiceOver's reach")
         RunLoop.current.run(until: Date().addingTimeInterval(2))
-        let shot = XCUIScreen.main.screenshot()
+        let shot = Self.screenshot(of: app)
         save(shot, name ?? "screenshot-banner-\(page)-\(banner ? "on" : "off")-\(scheme)")
         guard measure else { return Crop(luma: []) }
         let crop = try Self.crop(shot, el.frame.insetBy(dx: 4, dy: 4))
@@ -179,8 +322,12 @@ final class ScreenshotBannerUITests: XCTestCase {
         let ctx = try XCTUnwrap(CGContext(data: &px, width: crop.width, height: crop.height, bitsPerComponent: 8, bytesPerRow: crop.width * 4,
                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
-        return Crop(luma: stride(from: 0, to: px.count, by: 4).map { i in
-            (Int(px[i]) * 299 + Int(px[i + 1]) * 587 + Int(px[i + 2]) * 114) / 1000
+        // Typed parts: with Vision imported, the one-line sum timed out Xcode 26's type-checker (#13374).
+        return Crop(luma: stride(from: 0, to: px.count, by: 4).map { (i: Int) -> Int in
+            let r: Int = Int(px[i]) * 299
+            let g: Int = Int(px[i + 1]) * 587
+            let b: Int = Int(px[i + 2]) * 114
+            return (r + g + b) / 1000
         })
     }
 

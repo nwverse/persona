@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // todoWakeSetup links one todo with an agent on box whose turn has a due wake and a still-open work card.
@@ -23,7 +26,7 @@ func todoWakeSetup(t *testing.T, s *Service) (todoID, cardID string) {
 	due := time.Now().Add(-time.Minute)
 	cardID = "work_s1"
 	s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "s1", TurnAt: turnEnd, WakeAt: &due, InteractionID: cardID,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &due, InteractionID: cardID}})
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: due, InteractionID: wireids.InteractionID(cardID)}})
 	s.work.mu.Lock()
 	s.work.cards[cardID] = proto.Interaction{ID: cardID, MachineID: "box", SessionID: "s1"}
 	s.work.mu.Unlock()
@@ -33,7 +36,7 @@ func todoWakeSetup(t *testing.T, s *Service) (todoID, cardID string) {
 func assertRetired(t *testing.T, s *Service, cardID string) {
 	t.Helper()
 	e := entryOf(t, s, "s1")
-	if e.WakeAt != nil || e.Work.WakeAt != nil || e.InteractionID != "" || e.Work.InteractionID != "" {
+	if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.InteractionID != "" || e.Work.InteractionID != "" {
 		t.Fatalf("follow-up not retired: %+v", e)
 	}
 	s.work.mu.Lock()
@@ -109,14 +112,15 @@ func TestFailTodoRetiresTheWake(t *testing.T) {
 
 // Reopening the todo leaves a newly scheduled follow-up alone: only the open to done transition retires (#4489).
 func TestReopenDoesNotRetireANewWake(t *testing.T) {
-	s, _ := workService(t)
+	s, f := workService(t)
+	f.setSessions("box", stopped("s1", "我两分钟后再查一下"))
 	id, cardID := todoWakeSetup(t, s)
 	done := time.Now()
 	s.applyTodoRow(context.Background(), id, db.TodoRow{ID: id, Title: "发 1.3 版", DoneAt: &done, UpdatedAt: done}, nil)
 	assertRetired(t, s, cardID)
 	next := time.Now().Add(time.Minute)
 	s.putWork(context.Background(), db.SessionWork{MachineID: "box", SessionID: "s1", TurnAt: turnEnd.Add(time.Minute),
-		WakeAt: &next, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &next}})
+		WakeAt: &next, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: next}})
 	reopened := time.Now()
 	s.applyTodoRow(context.Background(), id, db.TodoRow{ID: id, Title: "发 1.3 版", ReopenedAt: &reopened, UpdatedAt: reopened}, nil)
 	if e := entryOf(t, s, "s1"); e.WakeAt == nil {

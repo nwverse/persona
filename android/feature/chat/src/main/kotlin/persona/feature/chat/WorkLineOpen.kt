@@ -1,5 +1,8 @@
 package persona.feature.chat
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import persona.core.contracts.Item
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.LiveWorkId
@@ -40,3 +43,24 @@ internal fun openFoldsToFetch(lines: List<ChatLine>, folding: Set<String>, faile
             (step as? WorkItem.Folded)?.item?.item?.takeIf { it.id !in folding && it.id !in failed }
         }
     }
+
+/** Outcome of one fold-range read: valid non-fold steps, or failure (including empty/timed-out reads) to stop spinning. */
+internal sealed interface FoldExpandOutcome {
+    data class Loaded(val items: List<Item>) : FoldExpandOutcome
+    data object Failed : FoldExpandOutcome
+}
+
+/**
+ * Run one fold-range fetch and normalize empty/placeholder pages and child timeouts into [FoldExpandOutcome.Failed].
+ * Rethrows structured cancellation when the caller coroutine itself is no longer active.
+ */
+internal suspend fun fetchFoldItems(fetch: suspend () -> List<Item>): FoldExpandOutcome = try {
+    val page = fetch()
+    if (page.isNotEmpty() && page.none { it.kind == "fold" }) FoldExpandOutcome.Loaded(page)
+    else FoldExpandOutcome.Failed
+} catch (cancelled: CancellationException) {
+    if (!currentCoroutineContext().isActive) throw cancelled
+    FoldExpandOutcome.Failed
+} catch (_: Exception) {
+    FoldExpandOutcome.Failed
+}

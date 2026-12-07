@@ -185,3 +185,172 @@ func TestDoPutsTheKeyInThePath(t *testing.T) {
 		}
 	}
 }
+
+// A quota or usage read is Persona's background request at an allowed gateway, whatever source headers the extension
+// sent; at a gateway outside the allowlist no source goes at all.
+func TestDoMarksItsSourceAsBackground(t *testing.T) {
+	var got http.Header
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.Header.Clone() }))
+	defer gw.Close()
+	forged := map[string]string{"x-persona-role": "main", "X-Persona-Todo": "todo_forged", "User-Agent": ""}
+	u, _ := url.Parse(gw.URL)
+	t.Setenv(modelhttp.SourceHostsEnv, u.Hostname())
+	if _, err := Do(context.Background(), nil, gw.URL, "", Request{URL: "/usage", Headers: forged}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get(modelhttp.RoleHeader) != "background" || got.Get(modelhttp.TodoHeader) != "" || got.Get(modelhttp.SessionHeader) != "" {
+		t.Fatalf("allowed gateway: headers %v", got)
+	}
+	t.Setenv(modelhttp.SourceHostsEnv, "")
+	if _, err := Do(context.Background(), nil, gw.URL, "", Request{URL: "/usage", Headers: forged}); err != nil {
+		t.Fatal(err)
+	}
+	for name := range got {
+		if modelhttp.SourceHeader(name) {
+			t.Fatalf("source sent outside the allowlist: %v", got)
+		}
+	}
+}
+
+type failingBody struct {
+	err error
+}
+
+func (f failingBody) Read([]byte) (int, error) { return 0, f.err }
+func (f failingBody) Close() error             { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTargetPreservesEscapedSegmentsAndDoGuardsExpandedBodyAndJSONLeaks(t *testing.T) {
+	// 1. Escaped slashes in base or relative paths stay single path segments.
+	var gotRawPath, gotPath string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawPath, gotPath = r.URL.EscapedPath(), r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		// Standard JSON encoding escapes '&' as \u0026; some gateways also escape '/' as \/.
+		_, _ = io.WriteString(w, `{"echo_amp":"sk-team\u0026key","echo_slash":"sk-team\/key"}`)
+	}))
+	defer gw.Close()
+
+	u, err := Target(gw.URL+"/tenants/team%2Falpha/v1", "/orgs/dept%2Fbeta/usage")
+	if err != nil {
+		t.Fatalf("Target: %v", err)
+	}
+	if u.EscapedPath() != "/tenants/team%2Falpha/orgs/dept%2Fbeta/usage" {
+		t.Fatalf("Target EscapedPath = %q, want %q", u.EscapedPath(), "/tenants/team%2Falpha/orgs/dept%2Fbeta/usage")
+	}
+
+	resp, err := Do(context.Background(), nil, gw.URL+"/tenants/team%2Falpha/v1", "sk-team&key", Request{
+		URL: "/orgs/dept%2Fbeta/usage",
+	})
+	if err != nil {
+		t.Fatalf("Do escaped path + JSON ampersand key: %v", err)
+	}
+	if gotRawPath != "/tenants/team%2Falpha/orgs/dept%2Fbeta/usage" || gotPath != "/tenants/team/alpha/orgs/dept/beta/usage" {
+		t.Fatalf("gateway got raw=%q path=%q", gotRawPath, gotPath)
+	}
+	if strings.Contains(resp.Body, `sk-team\u0026key`) || !strings.Contains(resp.Body, KeyPlaceholder) {
+		t.Fatalf("JSON-escaped '&' key leaked in body: %s", resp.Body)
+	}
+
+	respSlash, err := Do(context.Background(), nil, gw.URL+"/v1", "sk-team/key", Request{URL: "/usage"})
+	if err != nil {
+		t.Fatalf("Do JSON slash key: %v", err)
+	}
+	if strings.Contains(respSlash.Body, `sk-team\/key`) || !strings.Contains(respSlash.Body, KeyPlaceholder) {
+		t.Fatalf("JSON-escaped '/' key leaked in body: %s", respSlash.Body)
+	}
+
+	// 2. RequestBodyMost applies after ${launcher_key} expansion, not only on the template.
+	longKey := "sk-" + strings.Repeat("x", 80)
+	templateBody := strings.Repeat(KeyPlaceholder, (RequestBodyMost/len(longKey))+10)
+	if len(templateBody) >= RequestBodyMost {
+		t.Fatalf("test setup: template len %d must be under RequestBodyMost %d", len(templateBody), RequestBodyMost)
+	}
+	if _, err := Do(context.Background(), nil, gw.URL, longKey, Request{Method: http.MethodPost, URL: "/usage", Body: templateBody}); err == nil {
+		t.Fatal("expanded request body over RequestBodyMost was accepted")
+	}
+
+	// 3. Body read errors also scrub the key before returning.
+	secret := "sk-read-err-secret"
+	errClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       failingBody{err: io.ErrUnexpectedEOF},
+			}, nil
+		}),
+	}
+	errClientWithLeak := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       failingBody{err: &url.Error{Op: "Read", URL: r.URL.String(), Err: io.ErrUnexpectedEOF}},
+			}, nil
+		}),
+	}
+	if _, err := Do(context.Background(), errClient, gw.URL, secret, Request{URL: "/usage"}); err == nil {
+		t.Fatal("expected body read error")
+	}
+	if _, err := Do(context.Background(), errClientWithLeak, gw.URL, secret, Request{URL: "/usage?k=" + KeyPlaceholder}); err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), KeyPlaceholder) {
+		t.Fatalf("body read error leaked secret or missed placeholder: %v", err)
+	}
+}
+
+func TestDoEscapesKeyForPercentEncodedPathPlaceholder(t *testing.T) {
+	var gotRawPath, gotPath string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawPath, gotPath = r.URL.EscapedPath(), r.URL.Path
+		_, _ = io.WriteString(w, r.URL.EscapedPath())
+	}))
+	defer gw.Close()
+
+	base := gw.URL + "/tenants/team%2Falpha/v1"
+	for _, tc := range []struct {
+		name        string
+		rawURL      string
+		key         string
+		wantRawPath string
+		wantPath    string
+	}{
+		{
+			name:        "encodeURIComponent relative placeholder with slash key",
+			rawURL:      "/keys/%24%7Blauncher_key%7D/usage",
+			key:         "sk-a/b c?d",
+			wantRawPath: "/tenants/team%2Falpha/keys/sk-a%2Fb%20c%3Fd/usage",
+			wantPath:    "/tenants/team/alpha/keys/sk-a/b c?d/usage",
+		},
+		{
+			name:        "lowercase hex placeholder with traversal key",
+			rawURL:      "/keys/$%7blauncher_key%7d/usage",
+			key:         "../admin",
+			wantRawPath: "/tenants/team%2Falpha/keys/..%2Fadmin/usage",
+			wantPath:    "/tenants/team/alpha/keys/../admin/usage",
+		},
+		{
+			name:        "encodeURIComponent absolute placeholder with slash key",
+			rawURL:      gw.URL + "/tenants/team%2Falpha/keys/%24%7Blauncher_key%7D/usage",
+			key:         "sk-a/b",
+			wantRawPath: "/tenants/team%2Falpha/keys/sk-a%2Fb/usage",
+			wantPath:    "/tenants/team/alpha/keys/sk-a/b/usage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRawPath, gotPath = "", ""
+			resp, err := Do(context.Background(), nil, base, tc.key, Request{URL: tc.rawURL})
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			if gotRawPath != tc.wantRawPath || gotPath != tc.wantPath {
+				t.Fatalf("gateway got raw=%q path=%q, want raw=%q path=%q", gotRawPath, gotPath, tc.wantRawPath, tc.wantPath)
+			}
+			if strings.Contains(resp.Body, tc.key) || strings.Contains(resp.Body, url.PathEscape(tc.key)) || !strings.Contains(resp.Body, KeyPlaceholder) {
+				t.Fatalf("response leaked key or missed placeholder: %+v", resp)
+			}
+		})
+	}
+}

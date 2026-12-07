@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "../../lib/types";
-import { arrange, conversationTitle, filterConversations, groupByDay, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, TAG_MAX_LENGTH, TAGS_MAX, type Conversation } from "./conversations";
+import { arrange, conversationTitle, filterConversations, groupByDay, hasTopicsNeedsAction, inUseTags, mergeConversations, normalizeTags, splitTitle, withTag, withTopicsNeedsAction, TAG_MAX_LENGTH, TAGS_MAX, type Conversation } from "./conversations";
 
 const now = new Date(2026, 10, 2, 10, 0);
 const at = (d: number, h = 9) => new Date(2026, 10, d, h).toISOString();
@@ -88,6 +88,16 @@ describe("arrange", () => {
     expect(arrange(list, undefined, now).main).toBeUndefined();
   });
 
+  it("uses a saved order without moving the main chat or hiding new and archived rows", () => {
+    const list = [conv("main", { updated_at: at(2) }), conv("a", { updated_at: at(2) }), conv("b", { updated_at: at(1) }), conv("new", { updated_at: at(2, 10) }), conv("old", { archived: true })];
+    const a = arrange(list, "main", now, ["b", "a", "not-loaded", "old"]);
+    expect(a.main?.session_id).toBe("main");
+    expect(a.days).toHaveLength(1);
+    expect(a.days[0].title).toBe("");
+    expect(a.days[0].items.map((s) => s.session_id)).toEqual(["b", "a", "new"]);
+    expect(a.archived.map((s) => s.session_id)).toEqual(["old"]);
+  });
+
   it("merges what was fetched with the store and the live sessions", () => {
     const fetched = [conv("a", { archived: true, title: "旧标题" }), conv("b")];
     const listed: Session[] = [conv("b", { title: "新的 b" }), conv("n", { title: "刚开的" })];
@@ -128,5 +138,42 @@ describe("arrange", () => {
       ["gone", true],
     ]);
     expect(arrange(m, undefined, now).archived.map((s) => s.session_id)).toEqual(["gone"]);
+  });
+
+  it("reconciles topic_summary by highest version and preserves it across live WS rows", () => {
+    const fetched = [
+      conv("newer-fetched", { topic_summary: { needs_action: 2, total: 3, freshness: "fresh", version: 5 } }),
+      conv("newer-listed", { topic_summary: { needs_action: 1, total: 2, freshness: "stale", version: 2 } }),
+      conv("no-board"),
+    ];
+    const listed: Session[] = [
+      conv("newer-fetched", { topic_summary: { needs_action: 1, total: 2, freshness: "fresh", version: 3 } }),
+      conv("newer-listed", { topic_summary: { needs_action: 0, resolved: 2, total: 2, freshness: "fresh", version: 4 } }),
+    ];
+    const live: Session[] = [
+      conv("newer-fetched", { state: "unread" }),
+      conv("newer-listed", { state: "idle" }),
+      conv("no-board", { state: "idle" }),
+    ];
+    const merged = mergeConversations(fetched, listed, live);
+    const byId = Object.fromEntries(merged.map((c) => [c.session_id, c]));
+    expect(byId["newer-fetched"].topic_summary).toEqual({ needs_action: 2, total: 3, freshness: "fresh", version: 5 });
+    expect(byId["newer-listed"].topic_summary).toEqual({ needs_action: 0, resolved: 2, total: 2, freshness: "fresh", version: 4 });
+    expect(byId["no-board"].topic_summary).toBeUndefined();
+  });
+});
+
+describe("Conversation Topics needs_action list filter", () => {
+  it("matches only conversations whose server-reported needs_action count is positive", () => {
+    const list = [
+      conv("pending", { topic_summary: { needs_action: 2, resolved: 1, total: 3, freshness: "fresh", version: 2 } }),
+      conv("resolved", { topic_summary: { needs_action: 0, resolved: 2, total: 2, freshness: "fresh", version: 1 } }),
+      conv("no-board"),
+    ];
+    expect(hasTopicsNeedsAction(list[0])).toBe(true);
+    expect(hasTopicsNeedsAction(list[1])).toBe(false);
+    expect(hasTopicsNeedsAction(list[2])).toBe(false);
+    expect(withTopicsNeedsAction(list, false).map((s) => s.session_id)).toEqual(["pending", "resolved", "no-board"]);
+    expect(withTopicsNeedsAction(list, true).map((s) => s.session_id)).toEqual(["pending"]);
   });
 });

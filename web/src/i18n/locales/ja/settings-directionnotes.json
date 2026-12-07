@@ -1,5 +1,7 @@
 {
   "title": "方向のメモ",
+  "permissions": "方向と新しいチャットの権限",
+  "permissions_hint": "方向のチャットと新しいアシスタントチャットで共有するデフォルトです。",
   "footer": "ここに書いた内容は、その方向のリーダーチャット（自身の指示として）と、その方向で新しく開始される Agent にだけ渡されます。ほかのチャットには影響しません。保存すると、そのリーダーチャットは次のメッセージで再起動します。",
   "empty": "まだ方向がありません。チャットのメニューから常駐に設定してから、ここでメモを書いてください。",
   "load_failed": "方向を読み込めませんでした：{error}",
@@ -8,5 +10,12 @@
   "saved": "「{name}」のメモを保存しました",
   "save_failed": "メモを保存できませんでした：{error}",
   "count": "{count}/{max}",
-  "edited": "{when}に編集"
+  "edited": "{when}に編集",
+  "auto_review_policy": "自動コードレビュー",
+  "policy_inherit": "全体の既定に従う",
+  "policy_off": "オフ",
+  "policy_on_demand": "手動のみ",
+  "policy_before_leader": "リーダー確認前に自動レビュー",
+  "policy_saved": "「{name}」の自動レビュー方針を保存しました",
+  "policy_save_failed": "自動レビュー方針を保存できませんでした：{error}"
 }

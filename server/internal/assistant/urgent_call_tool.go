@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Why a call rings (urgent_call's why).
@@ -65,6 +66,9 @@ type urgentAsk struct {
 	Rule          string `json:"rule"`
 	Happening     string `json:"happening"`
 	InteractionID string `json:"interaction_id"`
+	// matter is the matter's key kept from its own title when only its words, not its track, redacted it: redacted
+	// titles all read alike and would make unrelated matters one (urgentMatter).
+	matter string
 }
 
 // toolUrgentCall is urgent_call: ring the owner's phone about a matter, when the gates let it; otherwise the matter
@@ -87,8 +91,12 @@ func (s *Service) toolUrgentCall(ctx context.Context, machine, self string, args
 	if s.justMeNow(machine, self) {
 		return justMeNotice(s.lang(ctx)), nil
 	}
-	if s.inHealth(ctx, self) { // the lock screen hears there is news, not what it is (health.go)
-		a.Title, a.Body = healthNotice(s.lang(ctx))
+	// The lock screen hears there is news, not what it is, when what it would say is redacted (health.go).
+	if space, _ := s.selfSpace(ctx, self); s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
+		if !s.trackPolicy(ctx, space).Redact {
+			a.matter = urgentMatter(a)
+		}
+		a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
 	}
 	a.Title = clipRunesTo(a.Title, urgentTitleMax)
 	st := s.urgentStore()
@@ -128,6 +136,9 @@ func (s *Service) toolUrgentCall(ctx context.Context, machine, self string, args
 func urgentMatter(a urgentAsk) string {
 	if a.InteractionID != "" {
 		return "ix:" + a.InteractionID
+	}
+	if a.matter != "" {
+		return a.matter
 	}
 	return "title:" + strings.ToLower(a.Title)
 }
@@ -188,19 +199,19 @@ func (s *Service) urgentGate(ctx context.Context, st urgentStore, machine, self 
 		return rule, skipCap, nil
 	}
 	for _, c := range calls {
-		if c.Why != urgentWhyTest && c.State != callFailed && now.Sub(c.CreatedAt) < urgentSpacing {
+		if urgentCounted(c) && now.Sub(c.CreatedAt) < urgentSpacing {
 			return rule, skipSpacing, nil
 		}
 	}
 	return rule, "", nil
 }
 
-// countedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call and one
-// that could not ring aside. A matter's retry is the same row, so it is never counted again.
+// countedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call, a review
+// meeting's call and one that could not ring aside. A matter's retry is the same row, so it is never counted again.
 func countedMatters(calls []db.UrgentCall) int {
 	n := 0
 	for _, c := range calls {
-		if c.Why != urgentWhyTest && c.State != callFailed {
+		if urgentCounted(c) {
 			n++
 		}
 	}
@@ -248,15 +259,21 @@ func (s *Service) urgentFallback(ctx context.Context, machine, self string, a ur
 	if body == "" {
 		body = a.Happening
 	}
-	res, err := s.pushResult(ctx, Notification{Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: body,
+	res, err := s.pushResult(withCard(ctx, cardUrgentCall), Notification{Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: body,
 		Asked: true, Level: assistantwire.LevelP0, RelatedKey: "urgent:" + urgentMatter(a)})
 	if err != nil {
 		return "", err
 	}
-	if !res.Held {
+	if notifySuppressesCopies(res) {
+		s.logf("assistant: urgent_call fallback suppressed (%s): no copy to the chat channels", res.Reason)
+	} else {
 		s.channelsCopied(machine, self, a.Title, body)
 	}
 	s.recordNotify(ctx, machine, self, notifyMissed(res))
+	if notifySuppressesCopies(res) {
+		return fmt.Sprintf("Did not ring the owner's phone (%s: %s). %s",
+			reason, skipReasonText(reason), notifyDevicesText(i18n.En, res)), nil
+	}
 	return fmt.Sprintf("Did not ring the owner's phone (%s: %s). Sent it as a P0 notification instead; don't send it again.",
 		reason, skipReasonText(reason)), nil
 }
@@ -309,16 +326,29 @@ func (s *Service) ringNew(ctx context.Context, st urgentStore, c *db.UrgentCall,
 	return res, nil
 }
 
-// ring has the hub ring the owner's phones once for c.
+// ring has the hub ring the owner's phones once for c, and the computers unless the owner turned that off. A ring that
+// reached a device is told to the apps (urgent_call, state ringing): an open page that rings shows the call from it.
 func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallRingResult {
 	r, ok := s.hub.(callRinger)
 	if !ok {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
-	res, err := r.CallRing(ctx, assistantwire.CallRing{ID: c.ID, Title: c.Title, ConversationID: c.Conversation, Attempt: c.Attempt, TTL: urgentRingTTL})
+	set, _ := s.urgentSettings(ctx)
+	ring := assistantwire.CallRing{
+		ID: assistantwire.UrgentCallID(c.ID), Title: c.Title,
+		ConversationID: wireids.ConversationID(c.Conversation), Attempt: c.Attempt, TTL: urgentRingTTL,
+		Computers: set.ringsComputers(),
+	}
+	if c.Why == urgentWhyReview {
+		ring.Kind = assistantwire.UrgentCallKindReview
+	}
+	res, err := r.CallRing(ctx, ring)
 	if err != nil {
 		s.logf("assistant: urgent call %s: ring: %v", c.ID, err)
 		return assistantwire.CallRingResult{Reason: assistantwire.CallRefused}
+	}
+	if res.Devices > 0 {
+		s.urgentBroadcast(ctx, c)
 	}
 	return res
 }
@@ -326,7 +356,7 @@ func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallR
 // urgentPush pushes a call's matter at P0 (a missed call, a declined one, a reminder, one that could not ring), to
 // the phone and the Feishu bot and channels, opening the conversation.
 func (s *Service) urgentPush(ctx context.Context, c db.UrgentCall, title, body string) {
-	s.push(ctx, Notification{Subtitle: "Persona", DeviceID: c.MachineID, SessionID: c.Conversation, Title: title, Body: body,
+	s.push(withCard(ctx, cardUrgentCall), Notification{Subtitle: "Persona", DeviceID: c.MachineID, SessionID: c.Conversation, Title: title, Body: body,
 		Level: assistantwire.LevelP0, RelatedKey: "urgent:" + c.ID + ":" + randomHex(2)})
 	s.channelsPushed(c.MachineID, c.Conversation, title, body)
 }

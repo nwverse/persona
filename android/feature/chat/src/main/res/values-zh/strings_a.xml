@@ -24,7 +24,6 @@
     <string name="chat_delivery_invalid">消息内容不符合要求</string>
     <string name="chat_delivery_out_of_scope">这个模型供应商没有设为在这台电脑上用。可以在 设置 › 模型供应商 里改它在哪些电脑上用。</string>
     <string name="chat_delivery_refused">电脑未接受这条消息</string>
-    <string name="chat_delivery_delivered_waiting">已送达，等待对话记录</string>
     <string name="chat_delivery_cancel">取消发送</string>
     <string name="chat_delivery_edit">撤回编辑</string>
     <string name="chat_delivery_retry">重试</string>
@@ -122,6 +121,7 @@
     <string name="chat_source_no_phone_approval">这个会话不允许在手机上审批，请到电脑上处理。</string>
     <string name="chat_source_read_only_reason">仅查看：%1$s</string>
     <string name="chat_starting_failed">没有启动起来：%1$s</string>
+    <string name="chat_start_failed_title">启动失败</string>
     <string name="chat_starting">正在启动 %1$s，消息会在它就绪后发出</string>
     <string name="chat_tabs_tab_description">%1$s，%2$s</string>
     <string name="chat_tabs_launcher_chip">%1$s 发起</string>
@@ -141,6 +141,7 @@
     <string name="chat_refusal_draft_terminal">电脑上有未发送的草稿，请先到终端处理。手机输入已保留。</string>
     <string name="chat_refusal_draft_clearable">电脑上有未发送的草稿，可以确认后清空并发送。</string>
     <string name="chat_refusal_dialog_open">电脑上的对话框挡住了输入，请先处理下方交互面板或打开终端。</string>
+    <string name="chat_refusal_dialog_open_named">电脑上的对话框「%1$s」挡住了输入，请先处理下方交互面板或打开终端。</string>
     <string name="chat_refusal_clear_and_send">清空并发送</string>
     <string name="chat_refusal_open_terminal">打开终端</string>
     <string name="chat_refusal_edit">编辑</string>
@@ -437,6 +438,9 @@
     <string name="chat_work_thoughts">思考 %1$d</string>
     <string name="chat_work_replies">回复 %1$d</string>
     <string name="chat_work_reading_files">正在读取 %1$d 个文件</string>
+    <plurals name="chat_work_subagents_working">
+        <item quantity="other">%1$d 个子 Agent 正在工作</item>
+    </plurals>
     <plurals name="chat_work_done_steps">
         <item quantity="other">做了 %1$d 步</item>
     </plurals>
@@ -491,6 +495,7 @@
     <string name="chat_review_pending">待验收</string>
     <string name="chat_review_rework">返工第 %1$d 轮</string>
     <string name="chat_review_needs_user">等你决定</string>
+    <string name="chat_review_user_check">待你验收</string>
     <string name="chat_review_accepted">已验收</string>
     <string name="chat_review_cancelled">已取消</string>
     <string name="chat_review_line">验收</string>

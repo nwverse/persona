@@ -23,7 +23,7 @@ describe("agentName", () => {
   it("names the known agents by their product", () => {
     expect(["claude", "codex", "opencode", "pi", "gemini", "cursor", "trae"].map((a) => agentName(a)))
       .toEqual(["Claude Code", "Codex", "opencode", "pi", "Gemini CLI", "Cursor", "TRAE"]);
-    expect(agentName("traex")).toBe("TRAEX");
+    expect(["traex", "traecli", "TRAE CLI"].map((a) => agentName(a))).toEqual(Array(3).fill("TRAE CLI"));
     expect(agentName("")).toBe("Claude Code");
   });
 
@@ -57,7 +57,7 @@ describe("sessionAgent", () => {
 
   it("names a session's agent by its product, its provider's label, never the engine's id", () => {
     expect(sessionAgentName({ source_kind: "runtime", agent: "paseo", agent_label: "Grok", launcher: "grok" })).toBe("Grok");
-    expect(sessionAgentName({ source_kind: "runtime", agent: "paseo", agent_label: "TRAE CLI", launcher: "traecli" })).toBe("TRAE");
+    expect(sessionAgentName({ source_kind: "runtime", agent: "paseo", agent_label: "TRAE CLI", launcher: "traecli" })).toBe("TRAE CLI");
     expect(sessionAgentName({ source_kind: "runtime", agent: "paseo", launcher: "kimi" })).toBe("kimi");
     expect(sessionAgentName({ source_kind: "runtime", agent: "claude", launcher: "my-claude" })).toBe("Claude Code");
   });
@@ -80,6 +80,7 @@ describe("markId", () => {
     expect(markId("paseo", "Grok · Official")).toBe("grok");
     expect(["grok-chat", "grok-cli", "Grok Build", "Google Antigravity", "DeepSeek Harness", "Kimi CLI", "GitHub Copilot CLI"]
       .map((name) => markId(name))).toEqual(["grok", "grok", "grok", "agy", "dsh", "kimi", "copilot"]);
+    expect(markId("deepseek")).toBe("dsh");
     expect(markId("paseo", "Oh My Pi")).toBe("paseo");
     expect(markId("paseo", "  ")).toBe("paseo");
     expect(markId("paseo", "· Official")).toBe("paseo");
@@ -87,6 +88,9 @@ describe("markId", () => {
     // an agent with a mark of its own keeps it, whatever its label says
     expect(markId("codex", "Cursor")).toBe("codex");
     expect(markId("dsh", "DSH")).toBe("dsh");
+    // built-in traex keeps its traex agentId while drawing the TRAE brand mark
+    expect(agentId("traex")).toBe("traex");
+    expect(markId("traex")).toBe("trae");
   });
 });
 

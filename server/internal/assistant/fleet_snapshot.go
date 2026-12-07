@@ -19,8 +19,20 @@ func (s *Service) fleetTakeSnapshot(snap Snapshot) {
 	}
 	r := &s.fleet.rep
 	r.mu.Lock()
+	// Sequenced snapshots come from publish(), which releases pubMu before entering here.
+	// Ignore any snapshot superseded by a newer sequence number so an older publisher cannot
+	// revert rep state, falsely drop linked tasks, or trigger stale sessionsChanged/screen syncs.
+	// Unsequenced direct applications (Seq == 0) remain authoritative.
+	if snap.Seq > 0 {
+		if snap.Seq <= r.seq {
+			r.mu.Unlock()
+			return
+		}
+		r.seq = snap.Seq
+	}
 	oldSessions, oldWork, oldOn, oldLinks, oldQuiet, oldMarks := r.sessions, r.work, r.workOn, r.links, r.quiet, r.marks
 	oldCompleted := r.completed
+	oldSupervisedQuiet := r.profile != nil && r.profile.SupervisedTasksQuietUnread
 	views := make(map[string]SessionView, len(snap.Sessions))
 	for _, v := range snap.Sessions {
 		views[v.SessionID] = v
@@ -75,7 +87,8 @@ func (s *Service) fleetTakeSnapshot(snap Snapshot) {
 			changed = append(changed, mid)
 		}
 	}
-	if oldOn != r.workOn {
+	newSupervisedQuiet := r.profile != nil && r.profile.SupervisedTasksQuietUnread
+	if oldOn != r.workOn || oldSupervisedQuiet != newSupervisedQuiet {
 		for _, m := range s.fleetMachines() {
 			add(m.ID)
 		}
@@ -205,8 +218,9 @@ func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	if ok && l.Task {
 		ix.TaskTitle = l.Title
 	}
-	ix.FoldedUnder, ix.FoldedAs, ix.FoldedSide = s.foldedUnder(ix.MachineID, ix.SessionID)
-	return ix
+	ix = s.resolveInteractionSessionTitleCached(ix)
+	ix.FoldedUnderMachineID, ix.FoldedUnder, ix.FoldedAs, ix.FoldedSide = s.foldedUnderWithMachine(ix.MachineID, ix.SessionID)
+	return s.withPreparedStaleness(ix)
 }
 
 // isInboxAgent: the conversation is an inbox agent's (no "finished" push for it: the draft in the inbox is the result).

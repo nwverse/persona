@@ -415,6 +415,9 @@ class AgentsTreeTest {
 
     @Test fun aTabOfSeveralAgentsIsOneGroupTheLauncherOnTopItsBranchesUnderIt() {
         val entries = agentTreeEntries(buildAgentList(panes, machines, settings = MachineSpaceTree), "mac", tabs = true)
+        // The tabs and rows follow the manager's rank contract (#15397, reworked to strict hub view.rank ->
+        // latest activity -> session id by #19734): the t1 tab (needs-you lead) and the unread/idle t3 tab
+        // rank ahead of the singleton working t2 row `deps`; inside each tab panes stay in PaneOrder.
         assertEquals(listOf("group:mac/w1", "tab:mac/:w1/t1", "session:mac/lead", "session:mac/review", "session:mac/tests",
             "tab:mac/:w1/t3", "session:mac/peerA", "session:mac/peerB", "session:mac/deps"), entries.map { it.key })
         val tab = entries.filterIsInstance<TreeTabEntry>().first()
@@ -432,6 +435,8 @@ class AgentsTreeTest {
         assertEquals(listOf(1, 1), listOf("peerA", "peerB").map { rows.getValue(it).depth })
         // the idle peer is shown with its tab, so nothing is left for "N more idle"
         assertTrue(entries.none { it is TreeIdleEntry })
+        // Under the #19734 rank order the singleton working row `deps` ranks after both tabs and is the
+        // group's last drawn line (the `last` divider flag follows the actual position, not the old slot order).
         assertTrue(rows.getValue("deps").last)
         assertEquals(0, rows.getValue("deps").depth)
     }
@@ -440,7 +445,9 @@ class AgentsTreeTest {
         val list = buildAgentList(panes, machines, settings = MachineSpaceTree)
         val tab = agentTreeEntries(list, "mac", tabs = true).filterIsInstance<TreeTabEntry>().first().tab
         val folded = agentTreeEntries(list, "mac", tabs = true, foldedTabs = setOf(tab.foldKey))
-        assertEquals(listOf("group:mac/w1", "tab:mac/:w1/t1", "tab:mac/:w1/t3"), folded.take(3).map { it.key })
+        // The folded t1 tab stays a single row; the t3 tab is unfolded and its first member follows it;
+        // the singleton t2 row `deps` ranks last under the #19734 rank order.
+        assertEquals(listOf("group:mac/w1", "tab:mac/:w1/t1", "tab:mac/:w1/t3", "session:mac/peerA"), folded.take(4).map { it.key })
         assertTrue(folded.filterIsInstance<TreeTabEntry>().first().folded)
         // without tabs ("By repository", "By status", "By to-do", the way the web lists them too) every agent is a row of its own
         val flat = agentTreeEntries(list, "mac")

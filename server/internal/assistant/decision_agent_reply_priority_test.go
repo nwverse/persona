@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -8,85 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func dispatchSupervisionNow(t *testing.T, s *Service, signals ...superviseSignal) {
-	t.Helper()
-	// pendingDecisionReply keeps automatic delivery asleep; this explicit dispatch uses an expired gather window.
-	s.superviseTimes.gather = time.Millisecond
-	b := &s.supervise
-	pending := make(map[string]superviseSignal, len(signals))
-	for _, signal := range signals {
-		pending[signal.id()] = superviseSignal{Todo: signal.Todo, Kind: signal.Kind, Key: signal.Key,
-			At: time.Now().Add(-time.Minute), Machine: signal.Machine, Session: signal.Session, Detail: signal.Detail}
-	}
-	b.dedupMu.Lock()
-	b.mu.Lock()
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-	b.timerAt = time.Time{}
-	b.pending = pending
-	b.sent = map[string]string{}
-	b.last = time.Time{}
-	b.mu.Unlock()
-	b.dedupMu.Unlock()
-	t.Cleanup(func() {
-		b.dedupMu.Lock()
-		b.mu.Lock()
-		if b.timer != nil {
-			b.timer.Stop()
-			b.timer = nil
-		}
-		b.mu.Unlock()
-		b.dedupMu.Unlock()
-	})
-	s.sendDigest(context.Background())
-}
-
-func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
-	t.Helper()
-	a := askOf(s, todo.ID)
-	if a == nil {
-		t.Fatal("decision ask is missing")
-	}
-	// Keep this fixture's signal pending until dispatchSupervisionNow explicitly releases it. Acquire the same lock
-	// order as sendDigest so an already scheduled digest cannot race the metadata-only owner event.
-	s.superviseTimes.gather = time.Hour
-	b := &s.supervise
-	b.dedupMu.Lock()
-	b.mu.Lock()
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-	b.timerAt = time.Time{}
-	b.pending = map[string]superviseSignal{}
-	b.mu.Unlock()
-	b.dedupMu.Unlock()
-	s.UserSpoke(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
-	waitFor(t, "pending decision reply", func() bool {
-		return strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply)
-	})
-	s.supervise.mu.Lock()
-	if s.supervise.timer != nil {
-		s.supervise.timer.Stop()
-		s.supervise.timer = nil
-	}
-	s.supervise.timerAt = time.Time{}
-	g := s.supervise.pending[todo.ID+"|"+sigDecisionReply]
-	s.supervise.mu.Unlock()
-	if g.Kind != sigDecisionReply {
-		t.Fatalf("pending signal = %+v", g)
-	}
-	return g
-}
-
-func setSupervisorWorking(f *fakeHub) {
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
-}
 
 func TestDecisionReplyInterjectsIntoWorkingSupervisor(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
@@ -137,7 +61,12 @@ func TestMixedDecisionDigestInterjectsWithOnlyCurrentEntries(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	g := pendingDecisionReply(t, s, todo)
 	setSupervisorWorking(f)
-	ordinary := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "fresh-stall", Detail: "no recent progress"}
+	active, err := s.createTodo(t.Context(), "Active task", "Check the example", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTodo(t.Context(), active.ID, "conv1", []string{"Verified"}, 0)
+	ordinary := superviseSignal{Todo: active.ID, Kind: sigStalled, Key: "fresh-stall", Detail: "no recent progress"}
 	before := f.sent()
 	dispatchSupervisionNow(t, s, g, ordinary)
 	if f.sent() != before+1 {
@@ -195,7 +124,7 @@ func TestDecisionReplyInterjectRefusalRemainsRecoverable(t *testing.T) {
 }
 
 func TestNonDecisionSupervisionStillQueuesBehindWorkingSupervisor(t *testing.T) {
-	s, f, todo := decisionAgentReplyService(t)
+	s, f, todo := newSupervisedService(t)
 	setSupervisorWorking(f)
 	g := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "ordinary-stall", Detail: "no recent progress"}
 	before := f.sent()

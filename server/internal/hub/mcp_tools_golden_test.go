@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/mcptoolgolden"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +20,12 @@ import (
 // file. docs/assistant/prompts.md: regenerate with UPDATE_GOLDEN=1, which also deletes the goldens of removed tools.
 // The connectors', Cua's and ego's are the manager's (extmgr's connector_tools goldens, its answer to
 // extensions.hub_call connector_tools); the hub lists them with its own and the assistant's, in the same order.
+// This is the list with built-in modules at their defaults. Core-only keeps its separate contract in the assistant's
+// module tests.
 func TestGoldenMCPTools(t *testing.T) {
+	if !knowledgeuihost.InBuild(moduleswitch.Set{}) {
+		t.Skip("the complete MCP goldens need the built-in knowledge UI and Health modules")
+	}
 	checked := func(tools []proto.Tool) []proto.Tool {
 		assertNoEmptyToolEnums(t, tools)
 		assertToolSchemaTypes(t, tools)
@@ -46,7 +54,7 @@ func TestGoldenMCPTools(t *testing.T) {
 		})
 	}
 	manager("assistant")
-	connectAssistant(t, h) // its tools are its to list (assistant.tools)
+	connectAssistantWithModulesOff(t, h, assistant.ReadModuleSwitch(t.Context(), nil, t.Logf))
 	assistantTools := checked(h.mcpTools(true))
 	mcptoolgolden.CheckList(t, dir, "assistant", assistantTools)
 	mcptoolgolden.CheckList(t, dir, "agent", checked(h.mcpTools(false)))

@@ -2,18 +2,24 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+const mockStore = vi.hoisted(() => ({ features: [] as string[] }));
 vi.hoisted(() => { window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia; });
 vi.mock("../../ui/Markdown", () => ({ Markdown: () => null }));
 vi.mock("../../lib/managers", () => ({
-  useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }] }),
+  useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn() }));
+vi.mock("../../lib/store", () => ({
+  useStore: (select?: (s: { machines: unknown[]; features: string[] }) => unknown) =>
+    select ? select({ machines: [], features: mockStore.features }) : [],
+  refreshAssistant: vi.fn(),
+  onHubEvent: () => () => {},
+}));
 vi.mock("../../ui/atoms", async (original) => ({ ...await original<typeof import("../../ui/atoms")>(), toast: vi.fn() }));
 import { initI18n, t } from "../../i18n";
-import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { toast } from "../../ui/atoms";
 import { AssistantSettings } from "./AssistantSettings";
 
@@ -34,6 +40,7 @@ beforeEach(async () => {
   await initI18n("en");
   history.replaceState(null, "", "/settings?tab=persona");
   resetManagerChoice(); setRosterDefault("assistant");
+  mockStore.features = [];
   vi.mocked(toast).mockClear();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   stored = { manager: "assistant", notes: "", agent_tasks: false, inbox_signals: false, archive_closed_days: 3 }; writes = []; answer = undefined;
@@ -61,7 +68,7 @@ it("shows the hub's value, off by default, beside the other follow-up switches",
   const row = signals()!;
   expect(row.getAttribute("aria-checked")).toBe("false");
   expect(host.textContent).toContain("Agent follow-up");
-  expect(host.textContent).toContain("Needs the AI twin");
+  expect(host.textContent).toContain(t("settings-assistantsettings.inbox_signals_hint"));
 });
 
 it("saves only its own field and shows what the hub saved", async () => {
@@ -88,4 +95,50 @@ it("has no row on a hub before it", async () => {
   await render();
   expect(signals()).toBeNull();
   expect(host.textContent).toContain("Agent follow-up"); // the group's other rows stay
+});
+
+it("links to Data flow rules when the source feature is available on an older hub", async () => {
+  mockStore.features = ["inbox_sources"];
+  stored = { ...stored, integrations_v2: false, inbox_todo_forward: true };
+  await render();
+
+  const row = host.querySelector<HTMLAnchorElement>('a[data-settings-row="inbox-todo-forward"]');
+  expect(row).not.toBeNull();
+  expect(host.querySelector(`[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`)).toBeNull();
+  expect(row!.textContent).toContain(t("settings-assistantsettings.inbox_todo_forward"));
+  expect(row!.textContent).toContain(t("settings-assistantsettings.inbox_todo_forward_on"));
+  expect(row!.getAttribute("href")).toBe("/settings?tab=integrations&manager=assistant&integration=-sources%40assistant&flow=rules#inbox-todo-forward");
+
+  await click(row!);
+  expect(location.pathname + location.search + location.hash).toBe("/settings?tab=integrations&manager=assistant&integration=-sources%40assistant&flow=rules#inbox-todo-forward");
+
+  // Off state reflects accurately too.
+  stored = { ...stored, inbox_todo_forward: false };
+  act(() => root.render(null));
+  await render();
+  const offRow = host.querySelector<HTMLAnchorElement>('a[data-settings-row="inbox-todo-forward"]')!;
+  expect(offRow.textContent).toContain(t("settings-assistantsettings.inbox_todo_forward_off"));
+});
+
+it("carries the manager parameter and legacy owner on a non-default assistant's Data flow link", async () => {
+  mockStore.features = ["inbox_sources"];
+  chooseManager("work");
+  stored = { ...stored, manager: "work", integrations_v2: true, inbox_todo_forward: false };
+  await render();
+
+  const row = host.querySelector<HTMLAnchorElement>('a[data-settings-row="inbox-todo-forward"]');
+  expect(row).not.toBeNull();
+  expect(row!.getAttribute("href")).toBe("/settings?tab=integrations&manager=work&integration=-sources%40work&flow=rules#inbox-todo-forward");
+  await click(row!);
+  expect(location.pathname + location.search + location.hash).toBe("/settings?tab=integrations&manager=work&integration=-sources%40work&flow=rules#inbox-todo-forward");
+});
+
+it("keeps the inline forwarding switch when the hub has no sources entry", async () => {
+  stored = { ...stored, inbox_todo_forward: false };
+  await render();
+  expect(host.querySelector('a[data-settings-row="inbox-todo-forward"]')).toBeNull();
+  const toggle = host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-assistantsettings.inbox_todo_forward")}"]`)!;
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  await click(toggle);
+  expect(writes).toEqual([{ inbox_todo_forward: true }]);
 });

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -14,80 +16,81 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const handoffCheck = "Verify the release candidate"
-
-func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, Todo, Todo, Todo) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, store)
-	presenceTimes(t, 0, 0)
-	ownerTurnTimes(t, 0, 0)
-	ctx := context.Background()
-	var runs []proto.Session
-	add := func(title, sid string) Todo {
-		task, err := s.createTodo(ctx, title, "", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.superviseTodo(ctx, task.ID, "conv1", []string{handoffCheck}, 120)
-		if err = s.linkTodoAgent(ctx, task.ID, "box", sid, title, "/code/app", "codex"); err != nil {
-			t.Fatal(err)
-		}
-		runs = append(runs, proto.Session{MachineID: "box", SessionID: sid, Status: proto.StatusIdle, State: proto.StateIdle,
-			Agent: "codex", UpdatedAt: time.Now()})
-		return todoNow(s, task.ID)
-	}
-	a, b, receiving := add("Candidate A", "origin-a"), add("Candidate B", "origin-b"), add("Release verification", "receiver")
-	f.setSessions("box", runs...)
-	f.mu.Lock()
-	f.nodes = map[string]nodeAnswer{
-		DeviceSessionSend: func(_ string, raw json.RawMessage) (any, error) {
-			var params map[string]any
-			if err := json.Unmarshal(raw, &params); err != nil {
-				return nil, err
-			}
-			f.agentSent = append(f.agentSent, params)
-			return map[string]bool{"ok": true, "queued": true}, nil
-		},
-	}
-	f.mu.Unlock()
-	return s, f, a, b, receiving
-}
-
-func sendHandoffTest(t *testing.T, s *Service, f *fakeHub, self, origin, receiving, head string) (map[string]string, error) {
-	t.Helper()
-	args, _ := json.Marshal(map[string]any{
-		"machine": "box", "session_id": "receiver", "text": "Please run the release check.",
-		"handoff": map[string]string{
-			"todo_id": origin, "receiving_todo_id": receiving, "head": head, "check": handoffCheck, "until": "2h",
-		},
-	})
-	_, err := s.runTool(context.Background(), "server", self, "agent_send", args)
-	if err != nil {
-		return nil, err
-	}
-	var receipt map[string]string
-	for _, line := range strings.Split(strings.Join(sentToAgent(f), "\n"), "\n") {
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var fields map[string]string
-		if json.Unmarshal([]byte(line), &fields) == nil && fields["todo_id"] == origin {
-			// The latest request for this origin is the one its Agent just received.
-			receipt = fields
-		}
-	}
-	return receipt, nil
-}
-
 func reportHandoffTest(s *Service, session, kind string, receipt map[string]string) (string, error) {
 	args, _ := json.Marshal(map[string]any{"kind": kind, "text": "The release check ran.",
 		"evidence": []string{"check-release: 4 passed"}, "handoff_receipt": receipt})
 	return s.reportToSupervisor(context.Background(), "box", session, args, time.Now())
 }
 
+func TestTaskHandoffInboxStaysWithOrigin(t *testing.T) {
+	for _, mode := range []string{"omitted", "explicit", "already linked to origin", "already linked to receiver", "unassigned receiver"} {
+		t.Run(mode, func(t *testing.T) {
+			d := todoTestDB(t)
+			s, f, origin, _, receiving := handoffTestTodos(t, d)
+			it := taskInboxItem(t, s, "example:release-check", "server", "conv1")
+			session := "receiver"
+			if mode == "unassigned receiver" {
+				session = "unassigned"
+				f.setSessions("box",
+					proto.Session{MachineID: "box", SessionID: "origin-a", Status: proto.StatusIdle, Agent: "codex"},
+					proto.Session{MachineID: "box", SessionID: session, Status: proto.StatusIdle, Agent: "codex"})
+			}
+			if mode == "already linked to origin" || mode == "already linked to receiver" {
+				id := origin.ID
+				if mode == "already linked to receiver" {
+					id = receiving.ID
+				}
+				source := PlanTask{InboxItem: it.ID}
+				if err := s.planInboxSource(t.Context(), "server", "conv1", &source); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.linkExistingTaskInbox(t.Context(), "conv1", source, id, id, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := map[string]any{"machine": "box", "session_id": session, "text": "Please run the release check.",
+				"handoff": map[string]string{"todo_id": origin.ID, "receiving_todo_id": receiving.ID, "head": strings.Repeat("a", 40),
+					"check": handoffCheck, "until": "2h"}}
+			if mode != "omitted" {
+				args["inbox_item"] = it.ID
+			}
+			got, err := existingInboxCall(t, s, "agent_send", args)
+			if mode == "unassigned receiver" || mode == "already linked to receiver" {
+				if err == nil || len(sentToAgent(f)) != 0 {
+					t.Fatalf("invalid handoff sent a message: %s, %v", got, err)
+				}
+				return
+			}
+			if err != nil || len(sentToAgent(f)) != 1 {
+				t.Fatalf("handoff did not send exactly once: %s, %v", got, err)
+			}
+			next, _ := newQuietServiceOn(t, d)
+			if err := next.inboxReady(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "omitted" {
+				next.inbox.mu.Lock()
+				saved := next.inbox.items[it.ID]
+				unlinked := saved != nil && saved.Agent == nil
+				next.inbox.mu.Unlock()
+				if !unlinked {
+					t.Fatal("omitting inbox_item changed the saved Inbox assignment")
+				}
+			} else {
+				// The explicit backlink belongs to the origin. The chain points to the receiver.
+				origin.Agents = receiving.Agents
+				assertExistingInboxLink(t, next, it.ID, origin)
+			}
+			if current, ok := s.openTodoOfAgent("box", session); !ok || current.ID != receiving.ID {
+				t.Fatal("handoff changed the receiver's owning task", current.ID)
+			}
+		})
+	}
+}
+
 func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 	ctx := context.Background()
-	d, err := db.Open(ctx, newDatabase(t), db.AllSets)
+	d, err := db.Open(ctx, newMigratedDatabase(t, db.AllSets), db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +257,7 @@ func TestTaskHandoffRespectsNewWorkAndOwnerDecision(t *testing.T) {
 		t.Fatal("an unrelated conversation may not send a handoff for the originating to-do")
 	}
 	f.mu.Lock()
-	f.beforeSend = func() { s.taskWorking(context.Background(), "box", "origin-a") }
+	f.beforeSend = func() { s.taskWorking(context.Background(), "box", "origin-a", startRow{}) }
 	f.mu.Unlock()
 	if _, err := sendHandoffTest(t, s, f, "conv1", a.ID, receiving.ID, head); err == nil || todoNow(s, a.ID).Supervision.State == reviewParked {
 		t.Fatal("a node acknowledgement parked a work round that had already changed")
@@ -263,7 +266,7 @@ func TestTaskHandoffRespectsNewWorkAndOwnerDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.taskWorking(context.Background(), "box", "origin-a")
+	s.taskWorking(context.Background(), "box", "origin-a", startRow{})
 	second, err := sendHandoffTest(t, s, f, "conv1", a.ID, receiving.ID, strings.Repeat("b", 40))
 	if err != nil {
 		t.Fatal(err)

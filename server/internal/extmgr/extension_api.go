@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // The api extension point (docs/extensions/extensions.md "App endpoints"): a plugin serves a part of the app's API under
@@ -26,7 +27,7 @@ func (ps *extensions) apiRoute(path string) (*hubExtension, extension.APIItem) {
 		return nil, extension.APIItem{}
 	}
 	seg, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/"), "/")
-	for _, p := range ps.reg.List() {
+	for _, p := range ps.reg.Snapshots() {
 		if !p.Record.Enabled || p.Problem != "" {
 			continue
 		}
@@ -55,6 +56,9 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 			next.ServeHTTP(w, r) // the hub's (and the manager's) own API is not a plugin's to take, any of it
 			return
 		}
+		if item.Prefix == "lark" && refuseMessagingWrite(w, r) { // the old Lark API's sends: the user's own device only
+			return
+		}
 		end, err := hp.proc.BeginHTTP(r.Context())
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
@@ -80,6 +84,9 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 // features includes manager-owned transports and the running extensions' API features.
 func (h *Manager) features() []string {
 	var out []string
+	if h.larkDocsOn() {
+		out = append(out, larkDocsFeature) // the native document reader through lark-cli (lark_docs.go)
+	}
 	if h.extensions == nil {
 		return out
 	}
@@ -100,7 +107,7 @@ func (h *Manager) features() []string {
 	if on {
 		out = append(out, errorReportsFeature) // the apps and the hub send their errors (error_reports.go)
 	}
-	for _, p := range h.extensions.reg.List() {
+	for _, p := range h.extensions.reg.Snapshots() {
 		if !p.Record.Enabled || p.Problem != "" {
 			continue
 		}
@@ -110,6 +117,10 @@ func (h *Manager) features() []string {
 		}
 		for _, a := range p.Manifest.APIs() {
 			for _, f := range a.Features {
+				if reservedModuleFeature(f) {
+					h.reservedFeatureDropped(p.Record.ID, f)
+					continue
+				}
 				if !slices.Contains(out, f) {
 					out = append(out, f)
 				}
@@ -119,12 +130,27 @@ func (h *Manager) features() []string {
 	return out
 }
 
+// reservedModuleFeature: f is the modules marker or a module's flag, which only the host announces (the built-in
+// modules in the hello, the approved installed ones through Report.Modules: module_providers.go). An extension's
+// api.features never carry them.
+func reservedModuleFeature(f string) bool {
+	return f == moduleswitch.Marker || strings.HasPrefix(f, moduleswitch.FlagPrefix)
+}
+
+// reservedFeatureDropped logs, once per extension and feature, that an extension's reserved feature was left out.
+func (h *Manager) reservedFeatureDropped(id, f string) {
+	if _, seen := h.reservedLogged.LoadOrStore(id+" "+f, true); seen {
+		return
+	}
+	h.logf("extensions: %s publishes the reserved feature %q in api.features; only the host announces module flags, so it is left out", id, f)
+}
+
 // apiBroadcast passes a plugin's event to the apps: only of a type its api contributions declare.
 func (ps *extensions) apiBroadcast(id string, params json.RawMessage) {
 	if ps == nil || ps.h == nil {
 		return
 	}
-	p := ps.reg.Get(id)
+	p := ps.reg.Snapshot(id)
 	if p == nil {
 		return
 	}
@@ -140,7 +166,8 @@ func (ps *extensions) apiBroadcast(id string, params json.RawMessage) {
 			return
 		}
 	}
-	ps.logf("plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
+	ps.logDrop(dropLogKey{extension: id, kind: dropLogAPIBroadcast, target: typ},
+		"plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
 }
 
 // hubOwns says whether the hub has any route under /api/v1/<prefix>: probed once per prefix.

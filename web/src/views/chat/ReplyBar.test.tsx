@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// cindy's bar under a turn's last reply (#5314): shown by the pointer or keyboard focus, lingering after the pointer
-// leaves, kept by an open ⋯; Copy message turns into ✓ until the next hover; the time only ticks under the pointer.
+// The latest finished reply keeps its full bar. Earlier bars appear on hover or keyboard focus, linger on exit and
+// stay with an open ⋯. Copy message turns into ✓ until the next hover.
 // SegmentView gives it to a finished turn's last reply only: never narration in a work summary, nor words still coming.
 // After the time, what the exchange cost or its tokens (#5426), with cindy's usage card or tooltip.
 import { act } from "react";
@@ -15,14 +15,14 @@ import type { ModelTokens } from "../../lib/turn-cost";
 import { REPLY_BAR_LINGER_MS } from "../../ui/motion";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { MessageActions } from "./MessageActions";
-import { ReplyBar } from "./ReplyBar";
+import { LatestReplyId } from "./latest-message-time";
 import { forgetPrices } from "../../lib/turn-cost";
 import { Answer, SegmentView } from "./SegmentView";
 import { StepView, type WorkProps } from "./WorkGroup";
 
 const copied = vi.hoisted(() => vi.fn(async (..._: unknown[]) => true));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), copyText: copied }));
-// the hub's catalog: Opus and Sonnet have prices, Haiku none (server/internal/assistant/models_catalog.json)
+// the hub's catalog: Opus and Sonnet have prices, Haiku none (server/internal/assistant/models/models_catalog.json)
 const PRICES: Record<string, object> = {
   "claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2, cache_write: 5, cache_write_1h: 8 },
   "claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 },
@@ -33,6 +33,7 @@ vi.mock("../../lib/api", async (original) => ({ ...(await original<typeof import
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const chat: ChatActions = { draftKey: "m/s", canCompose: true, speaker: "Agent", title: "Fix login", forward: () => {}, fork: () => {}, images: () => [] };
+const replyTime = "2026-11-12T09:59:01Z";
 let host: HTMLDivElement;
 let root: Root;
 
@@ -55,12 +56,14 @@ afterEach(() => {
 });
 
 /** The reply with the bar, once its code is in (it loads after the first screen). */
-async function draw({ actions = chat, itemId = "r1#0" as string | null, usage = undefined as string | undefined, usageMs = undefined as number | undefined } = {}) {
+async function draw({ actions = chat, itemId = "r1#0" as string | null, pinned = false, usage = undefined as string | undefined, usageMs = undefined as number | undefined, ttftMs = undefined as number | undefined } = {}) {
   await act(async () => root.render(
     <ChatActionsContext.Provider value={actions}>
-      <MessageActions text="All done." ts="2026-11-12T09:59:01Z" itemId={itemId ?? undefined} bar usage={usage} usageMs={usageMs}>
-        <p data-message>All done.</p>
-      </MessageActions>
+      <LatestReplyId.Provider value={pinned ? itemId ?? undefined : undefined}>
+        <MessageActions text="All done." ts={replyTime} itemId={itemId ?? undefined} bar usage={usage} usageMs={usageMs} ttftMs={ttftMs}>
+          <p data-message>All done.</p>
+        </MessageActions>
+      </LatestReplyId.Provider>
     </ChatActionsContext.Provider>,
   ));
   // React tries the lazy bar again on a timer, which the fake clock holds: let it run
@@ -81,15 +84,19 @@ const leave = () => act(() => void bar().parentElement!.dispatchEvent(new MouseE
 const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
 
 describe("the reply bar", () => {
-  it("keeps the reply actions together: Copy, Start a new session, Translate, More, then the time", async () => {
-    await draw();
-    expect(labels()).toEqual(["复制消息", "开启一个新会话", "翻译", "更多消息操作"]);
+  it("shows Copy, Start a new session, Translate, More and the time at rest on the latest reply", async () => {
+    await draw({ pinned: true });
+    expect(labels()).toEqual(["复制消息", "开启新会话", "翻译", "更多消息操作"]);
     expect(bar().lastElementChild?.tagName).toBe("TIME");
+    expect(bar().querySelector("time")?.textContent).toBe("刚刚");
+    for (const control of bar().querySelectorAll("button, time")) {
+      expect(control.closest(".opacity-0, .pointer-events-none")).toBeNull();
+    }
   });
 
   it("says chat, not session, in a Persona conversation", async () => {
     await draw({ actions: { ...chat, assistant: true } });
-    expect(labels()).toEqual(["复制消息", "开启一个新对话", "翻译", "更多消息操作"]);
+    expect(labels()).toEqual(["复制消息", "开启新对话", "翻译", "更多消息操作"]);
   });
 
   it("has no Start a new session where the session cannot branch, or for words that are not a line of their own", async () => {
@@ -104,9 +111,10 @@ describe("the reply bar", () => {
     expect(labels()).toEqual(["复制消息", "翻译"]);
   });
 
-  it("shows on hover, stays a moment after the pointer leaves, and a quick way back keeps it", async () => {
+  it("hides earlier replies' actions and time until hover or keyboard focus, then lingers on pointer exit", async () => {
     await draw();
     expect(shown()).toBe(false);
+    expect(bar().querySelector("time")?.closest(".opacity-0")).toBe(bar());
     expect(bar().className).toContain("has-[:focus-visible]:opacity-100");
     enter();
     expect(shown()).toBe(true);
@@ -193,6 +201,8 @@ const pointer = (type: string, el: Element, pointerType = "mouse") => act(() => 
 const usageText = () => host.querySelector<HTMLButtonElement>("[data-reply-bar] [data-turn-usage]");
 const card = () => document.querySelector<HTMLElement>("[data-usage-card]");
 const cardLines = () => card()?.textContent?.split("\n");
+// a priced Agent exchange's card is structured (TurnUsageDetails, 2026-12-02): its parts by their data attributes
+const part = (name: string) => card()?.querySelector(`[data-usage-${name}]`)?.textContent ?? "";
 
 describe("what the exchange cost, after the time", () => {
   it("says what it is worth, after the time, and opens cindy's card 250 ms into a hover", async () => {
@@ -209,7 +219,12 @@ describe("what the exchange cost, after the time", () => {
     wait(10);
     expect(card()?.dataset.usageCard).toBe("hover");
     expect(card()?.getAttribute("role")).toBe("dialog");
-    expect(cardLines()).toEqual(["本轮明细", "本轮 token 价值：$0.35", "Tokens：共 1.2M · 输入 2 · 输出 3.4k", "缓存拆分：读取 1.2M · 写入 9.0k · 命中率 99.3%", "耗时 1m 5s", "模型：Opus 5.5"]);
+    expect(card()?.textContent).toContain("本轮明细");
+    expect(part("value")).toBe("$0.35");
+    expect(part("tokens")).toContain("Tokens · 共 1.21M");
+    expect(part("hit")).toBe("缓存命中 99.3%");
+    for (const [label, value] of [["缓存读取", "1.2M"], ["缓存写入", "9K"], ["输入", "2"], ["输出", "3.4K"]]) expect(part("tokens")).toContain(`${label}${value}`);
+    expect(part("facts")).toBe("耗时 1 分 5 秒Opus 5.5");
     // the pointer crosses to the card and stays: open; it leaves the card: gone 220 ms later
     pointer("pointerout", usageText()!);
     pointer("pointerover", card()!);
@@ -222,19 +237,16 @@ describe("what the exchange cost, after the time", () => {
     expect(card()).toBeNull();
   });
 
-  it("on the chat's last reply, whose time stays (#5285), comes with the pointer like the buttons", async () => {
-    await act(async () => root.render(<div><ReplyBar text="All done." ts="2026-11-12T09:59:01Z" more={[]} pinned usage={OPUS_TURN} /></div>));
-    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
-    const fade = () => host.querySelector<HTMLElement>("[data-usage-fade]")!;
+  it("shows the latest reply's usage in the row after the time, including after the pointer leaves", async () => {
+    await draw({ pinned: true, usage: OPUS_TURN });
     expect(usageText()?.textContent).toBe("价值 $0.35");
-    expect(fade().previousElementSibling?.tagName).toBe("TIME");
-    expect(fade().className).toContain("opacity-0");
-    expect(bar().className).not.toContain("opacity-0"); // the time stays
+    expect(usageText()?.closest(".opacity-0")).toBeNull();
+    expect(usageText()?.previousElementSibling?.tagName).toBe("TIME");
     enter();
-    expect(fade().className).toContain("opacity-100");
     leave();
     wait(REPLY_BAR_LINGER_MS);
-    expect(fade().className).toContain("opacity-0");
+    expect(usageText()?.closest(".opacity-0")).toBeNull();
+    expect(card()).toBeNull();
   });
 
   it("keeps the bar while its card is open, pins it with a click, and Esc or a click elsewhere closes it", async () => {
@@ -268,13 +280,14 @@ describe("what the exchange cost, after the time", () => {
     await draw({ usage: usageKey({ entries: [tokens({ out: 5000 }), tokens({ model: "claude-sonnet-5-5", out: 2000 })] }) });
     expect(usageText()?.textContent).toBe("价值 $0.12");
     act(() => usageText()!.click());
-    expect(cardLines()?.slice(0, 5)).toEqual(["本轮明细", "本轮 token 价值：$0.12", "按模型拆分：", "· Opus 5.5 $0.10", "· Sonnet 5.5 $0.02"]);
-    expect(cardLines()?.some((l) => l.startsWith("模型："))).toBe(false);
+    expect(part("value")).toBe("$0.12");
+    expect([...card()!.querySelectorAll("[data-usage-models] li")].map((li) => li.textContent)).toEqual(["Opus 5.5$0.10", "Sonnet 5.5$0.02"]);
+    expect(part("facts")).toContain("2 个模型");
   });
 
   it("without a price for every model, says the tokens, their lines in a tooltip that cannot be pinned", async () => {
     await draw({ usage: usageKey({ entries: [tokens({ in: 100, out: 23_300 }), tokens({ model: "claude-haiku-5-5", out: 10 })] }) });
-    expect(usageText()?.textContent).toBe("23.4k tokens");
+    expect(usageText()?.textContent).toBe("23.4K tokens");
     expect(usageText()?.dataset.turnUsage).toBe("tokens");
     enter();
     pointer("pointerover", usageText()!);
@@ -283,7 +296,7 @@ describe("what the exchange cost, after the time", () => {
     wait(10);
     expect(card()?.getAttribute("role")).toBe("tooltip");
     expect(usageText()?.getAttribute("aria-describedby")).toBe(card()?.id);
-    expect(cardLines()).toEqual(["Tokens：共 23.4k · 输入 100 · 输出 23.3k", "缓存拆分：读取 0 · 写入 0 · 命中率 0%", "模型：2 个模型", "本轮费用暂不可用，仅显示用量"]);
+    expect(cardLines()).toEqual(["Tokens：共 23.4K · 输入 100 · 输出 23.3K", "缓存拆分：读取 0 · 写入 0 · 命中率 0%", "模型：2 个模型", "本轮暂无法计算费用，仅显示用量。"]);
     pointer("pointerout", usageText()!);
     expect(card()).toBeNull();
     // a click closes a tooltip rather than pinning it
@@ -296,17 +309,37 @@ describe("what the exchange cost, after the time", () => {
   it("says the tokens when the catalog cannot be asked, and nothing at all without usage", async () => {
     catalog.mockRejectedValue(new Error("offline"));
     await draw({ usage: OPUS_TURN });
-    expect(usageText()?.textContent).toBe("1.2M tokens");
+    expect(usageText()?.textContent).toBe("1.21M tokens");
     await draw();
     expect(usageText()).toBeNull();
   });
 
-  it("in a Persona conversation: only the cost in plain words, nothing about tokens, and nothing without a cost", async () => {
-    await draw({ actions: { ...chat, assistant: true }, usage: OPUS_TURN, usageMs: 65_000 });
+  // #22903: one card in both chats (the owner, 2026-12-05): a Persona reply's is an Agent's, its value marked as an
+  // estimate at list prices; its chip stays "约 $x", and says nothing without a cost
+  it("in a Persona conversation: the Agent's card, the value marked as estimated, and nothing without a cost", async () => {
+    await draw({ actions: { ...chat, assistant: true }, usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
     expect(usageText()?.textContent).toBe("约 $0.35");
     act(() => usageText()!.click());
-    expect(card()?.getAttribute("aria-label")).toBe("这条回复的估算费用");
-    expect(cardLines()).toEqual(["这条回复约 $0.35，按公开价格估算"]);
+    expect(card()?.getAttribute("aria-label")).toBe("本轮明细");
+    const details = card()!.querySelector("[data-usage-details]")!;
+    expect(details.getAttribute("data-usage-details")).not.toBe("persona");
+    expect(details.querySelector("[data-usage-value]")?.textContent).toBe("$0.35");
+    expect(details.textContent).toContain("按公开价格估算");
+    expect(details.textContent).not.toContain("本轮 token 价值");
+    expect(card()!.querySelector("[data-usage-tokens]")).not.toBeNull();
+    expect(part("facts")).toContain("首字延迟 420 ms");
+    expect(card()!.style.width).toBe("320px");
+    act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+
+    // the Agent's: the same card, its value the turn's token value
+    await draw({ usage: OPUS_TURN, usageMs: 65_000, ttftMs: 420 });
+    act(() => usageText()!.click());
+    expect(card()?.getAttribute("aria-label")).toBe("本轮明细");
+    expect(card()!.querySelector("[data-usage-details]")!.textContent).toContain("本轮 token 价值");
+    expect(card()!.querySelector("[data-usage-details]")!.textContent).not.toContain("按公开价格估算");
+    expect(part("facts")).toContain("首字延迟 420 ms");
+    act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+
     await draw({ actions: { ...chat, assistant: true }, usage: usageKey({ entries: [tokens({ model: "claude-haiku-5-5", out: 10 })] }) });
     expect(usageText()).toBeNull();
   });
@@ -353,7 +386,7 @@ describe("on a touch screen", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     const row = [...host.querySelectorAll<HTMLElement>("[data-turn-usage]")].find((el) => !el.closest("[data-reply-bar]"));
-    expect(row?.textContent).toBe("1.2k tokens");
+    expect(row?.textContent).toBe("1.2K tokens");
     act(() => row!.click());
     expect(card()?.getAttribute("role")).toBe("tooltip");
     act(() => row!.click());

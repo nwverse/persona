@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -8,25 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-const quotedWords = "please ship the export fix before Friday, and keep the old format working"
-
-var quotedAt = time.Date(2026, 11, 17, 4, 52, 0, 0, time.UTC)
-
-// ownerItem is a message the owner sent from the app (it has a client message id).
-func ownerItem(id, text string) proto.Item {
-	return proto.Item{ID: id, Seq: 1, TS: quotedAt, Role: "user", Kind: proto.KindText, Text: text, ClientMsgID: "c-" + id}
-}
-
-// received is the item a relay leaves in the receiving conversation: the text the hub sent, from conversation from.
-func received(t *testing.T, f *fakeHub, from string) proto.Item {
-	t.Helper()
-	text, _ := f.lastSend(t)["text"].(string)
-	return proto.Item{ID: "r1", Seq: 2, TS: quotedAt.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: text,
-		Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: from}}
-}
 
 // planBrief is who started work session hands out now, as task_plan, agent_start and the others record it.
 func planBrief(t *testing.T, d *dispatchPolicyHarness, session string) briefRecord {
@@ -46,6 +34,11 @@ func TestQuotedRequestReachesTheLeadersBrief(t *testing.T) {
 	text, _ := d.f.lastSend(t)["text"].(string)
 	if !strings.Contains(text, `kind="owner-request" message_id="m-owner"`) || !strings.Contains(text, quotedWords) {
 		t.Fatalf("the leader did not get the owner's words:\n%s", text)
+	}
+	// Whoever reads the leader's chat reads this block: it names the conversation the owner wrote in, in the owner's
+	// own language (this harness's owner reads English), and never by id (#24746).
+	if said := quoteSentence(text); !strings.Contains(said, "said in the main chat") || strings.Contains(said, d.mainID) {
+		t.Fatalf("where the owner wrote it, as the leader's chat says it: %q", said)
 	}
 
 	d.f.setItems(received(t, d.f, d.mainID))
@@ -117,8 +110,11 @@ func TestQuoteIsPassedOn(t *testing.T) {
 		t.Fatalf("leader: %s", res.Content[0].Text)
 	}
 	text, _ := d.f.lastSend(t)["text"].(string)
-	if !strings.Contains(text, "经 "+d.leaderID+" 转来") {
-		t.Fatalf("the relay does not say who passed it on:\n%s", text)
+	// The words reach the third conversation as the owner's own, said where the owner said them. Who passed them
+	// along is in the brief's via below, not in what that chat shows a person (#24746).
+	if !strings.Contains(text, quotedWords) || !strings.Contains(quoteSentence(text), "said in the main chat") ||
+		strings.Contains(quoteSentence(text), d.leaderID) {
+		t.Fatalf("the owner's words did not reach the third conversation as their own:\n%s", text)
 	}
 	d.f.setItems(received(t, d.f, d.leaderID))
 	r := planBrief(t, d, d.sideID).Request
@@ -146,7 +142,118 @@ func TestRelayedWordsAreNoApproval(t *testing.T) {
 	}
 }
 
-func jsonString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
+func TestQuoteLatestPreservesUserWordsAfterQuotedContextTags(t *testing.T) {
+	legacy := compat.ContextNames()[0]
+	snapshot := "<persona-context>\n- 现在：2026-11-27 12:29\n</persona-context>\n\n"
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "historical unclosed legacy tag inside legacy quote",
+			raw:  snapshot + "<" + legacy + ` kind="quote" title="Persona" url="" msg="m0">` + "\n正文含 <" + legacy + "> 标签\n</" + legacy + ">\n\n修",
+			want: "修",
+		},
+		{
+			name: "historical unclosed canonical tag inside canonical quote",
+			raw:  snapshot + `<persona-context kind="quote" title="Persona" url="" msg="m0">` + "\n正文含 <persona-context> 标签\n</persona-context>\n\n修",
+			want: "修",
+		},
+		{
+			name: "historical paired literal tags inside quote",
+			raw:  snapshot + `<persona-context kind="quote" title="Persona" url="" msg="m0">` + "\n前 <persona-context>中</persona-context> 后\n</persona-context>\n\n修",
+			want: "修",
+		},
+		{
+			name: "mixed prefixes in quote",
+			raw:  snapshot + "<" + legacy + ` kind="quote" title="Persona" url="" msg="m0">` + "\n前 <persona-context> 和 </persona-context> 后\n</" + legacy + ">\n\n修",
+			want: "修",
+		},
+		{
+			name: "escaped literal open and close tags in quote",
+			raw:  snapshot + `<persona-context kind="quote" title="Persona" url="" msg="m0">` + "\n前 &lt;persona-context> 和 &lt;/persona-context> 后\n</persona-context>\n\n修",
+			want: "修",
+		},
+		{
+			name: "plain user message mentioning literal opening tag",
+			raw:  snapshot + "请修 <persona-context> 导致的吞字问题",
+			want: "请修 <persona-context> 导致的吞字问题",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			quotedJSON, err := json.Marshal(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed := transcript.ParseLine(1, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":`+string(quotedJSON)+`}}`), &transcript.Meta{})
+			if len(parsed) != 1 {
+				t.Fatalf("ParseLine produced %d items, want 1", len(parsed))
+			}
+			item := ownerItem("m-owner", parsed[0].Text)
+			d := newDispatchPolicyHarness(t)
+			d.f.setItems(item)
+			res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"请排查修复","quote":"latest"}`)
+			if res.IsError {
+				t.Fatalf("conversation_send(quote=latest) failed: %s (item.Text=%q)", res.Content[0].Text, item.Text)
+			}
+			d.f.setItems(received(t, d.f, d.mainID))
+			b := planBrief(t, d, d.leaderID)
+			if b.Request == nil || b.Request.Text != tc.want {
+				t.Fatalf("brief request = %+v, want text %q", b.Request, tc.want)
+			}
+		})
+	}
+}
+
+// quoteSentence is the line the quote block opens with: the one whoever reads the chat reads before the owner's words.
+func quoteSentence(text string) string {
+	_, rest, ok := strings.Cut(text, `kind="owner-request"`)
+	if !ok {
+		return ""
+	}
+	_, body, _ := strings.Cut(rest, "\n")
+	said, _, _ := strings.Cut(body, "\n")
+	return said
+}
+
+// The line above a relayed quote says when and where the owner wrote it in words a person reads: their own clock,
+// the conversation by name, no ids and no tool names (the card audit's P6 K27, #24746).
+func TestRelayedQuoteSaysWhenAndWhereInPlainWords(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := &relayRequest{BriefRequest: BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
+		Conversation: "conv-owner", MessageID: "m-owner"}}
+	msg := relayMsg{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
+	for _, tc := range []struct {
+		name string
+		w    quoteWords
+		want string
+	}{
+		{"the main conversation", quoteWords{main: "conv-owner", zone: shanghai}, "（12月5日 19:40，在主对话里说的）"},
+		{"a conversation with a name of its own", quoteWords{titles: map[string]shownTitle{"conv-owner": {title: "1205 | 研究 | 导出"}}, zone: shanghai},
+			"（12月5日 19:40，在「1205 | 研究 | 导出」里说的）"},
+		{"no name for it: the place goes unsaid rather than as an id", quoteWords{zone: shanghai}, "（12月5日 19:40）"},
+		{"the owner reads English", quoteWords{main: "conv-owner", zone: shanghai, lang: "English"}, "(December 5, 19:40, said in the main chat)"},
+		{"the owner reads Japanese", quoteWords{main: "conv-owner", zone: shanghai, lang: "日本語"}, "（12月5日 19:40、メインチャットでの発言）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := relayText(msg, tc.w)
+			said := quoteSentence(text)
+			if !strings.Contains(said, tc.want) {
+				t.Fatalf("the quote block says %q, want %q in it", said, tc.want)
+			}
+			for _, machine := range []string{"conv-owner", "m-owner", "UTC", "hub", "task_plan", "agent_start", "conversation_send", "quote="} {
+				if strings.Contains(said, machine) {
+					t.Fatalf("%q is in the words a person reads: %q", machine, said)
+				}
+			}
+			if id := prompts.ParseRelayQuoteID(text); id != "m-owner" { // the hub still reads the id back
+				t.Fatalf("the quote's id in the block = %q", id)
+			}
+		})
+	}
 }

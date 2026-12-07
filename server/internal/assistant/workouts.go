@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -97,7 +99,7 @@ func (v WorkoutReport) validate(now time.Time) error {
 	}
 	return nil
 }
-func (s *Service) keepWorkoutReceipt(ctx context.Context, t Task) error {
+func (s *Service) keepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
 	if t.WorkoutID == "" {
 		return nil
 	}
@@ -111,11 +113,11 @@ func (s *Service) keepWorkoutReceipt(ctx context.Context, t Task) error {
 // The task and receipt are written before acknowledgment. A failed receipt write leaves the durable task
 // as a second deduplication key; pruning and deletion must preserve its receipt first.
 func (s *Service) acceptWorkout(ctx context.Context, v WorkoutReport) error {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return err
 	}
-	defer sc.mu.Unlock()
+	defer sc.Mu.Unlock()
 	st := s.store()
 	if st == nil {
 		return errors.New("workout storage unavailable")
@@ -129,19 +131,39 @@ func (s *Service) acceptWorkout(ctx context.Context, v WorkoutReport) error {
 		return nil
 	}
 	id := "workout-" + v.ID
-	if i := sc.indexLocked(id); i >= 0 {
-		return s.keepWorkoutReceipt(ctx, sc.tasks[i])
+	if i := sc.IndexLocked(id); i >= 0 {
+		return s.keepWorkoutReceipt(ctx, sc.Tasks[i])
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	if v.Activity == assistantwire.WorkoutActivityStrength {
+		if err := s.healthWorkoutReceived(ctx, assistantwire.StrengthWorkout{ID: v.ID, Start: v.Start, End: v.End, Report: data}); err != nil {
+			return err
+		}
+	}
 	now := time.Now().UTC()
-	task := Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(string(data)), Repeat: repeatOnce, At: now, Enabled: true, Space: SpaceHealth, CreatedBy: "device", CreatedAt: now}
-	if err := s.saveLocked(sc, append(slices.Clone(sc.tasks), task)); err != nil {
+	task := schedule.Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: string(data)}), Repeat: schedule.RepeatOnce, At: now, Enabled: true, Space: SpaceHealth, CreatedBy: "device", CreatedAt: now}
+	if err := s.schedule().SaveLocked(sc, append(slices.Clone(sc.Tasks), task)); err != nil {
 		return err
 	}
 	return s.keepWorkoutReceipt(ctx, task)
+}
+
+func (s *Service) workoutPromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
+	if t.WorkoutID == "" || t.Space != SpaceHealth {
+		return t, ""
+	}
+	p, ok, err := s.healthWorkoutReport(ctx, t.WorkoutID, answerLanguage(s.hello(ctx).Locale))
+	if err != nil {
+		s.logf("workout report %s: assembled prompt unavailable, using the stored one: %v", t.WorkoutID, err)
+	}
+	if ok && err == nil {
+		t.Prompt, t.PromptSelections = p.Prompt, false
+		return t, p.Start.In(s.location(ctx)).Format("2006-01-02")
+	}
+	return t, ""
 }
 func (s *Service) workoutRoutes() {
 	s.handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {

@@ -12,6 +12,48 @@ import (
 
 const maxSupervisionBatchMinutes = 1440
 
+// syncBatchInterval releases optional deadlines when batching is switched off. The next routing pass applies the
+// ordinary recipient cooldown instead; a disabled hour-long batch must not survive as a routine cooldown. b.mu is held.
+func (b *superviseBook) syncBatchInterval(interval time.Duration) {
+	if b.batchInterval > 0 && interval <= 0 {
+		clear(b.batch)
+		for id, g := range b.pending {
+			g.batchTo, g.batchUntil = "", time.Time{}
+			b.pending[id] = g
+		}
+	}
+	b.batchInterval = interval
+}
+
+// superviseRoutineCooldown is how long notices for a conversation wait after a supervision message went to it, so that
+// several tasks' progress, no-progress and routine signals arriving one after another make one wake, not one each
+// (#11614). Every wake re-reads the supervisor's whole context, which is what costs. Work handed back and decisions
+// (custodyClass: Return and Decision) never wait for it and take the held notices with
+// them (#22427).
+var superviseRoutineCooldown = 10 * time.Minute
+
+// routineCooldown is p's cooldown, or superviseRoutineCooldown bounded by five times the shortest spacing: the hub's
+// tests that shorten the spacing get a cooldown as short, production gets the full ten minutes.
+func (p superviseTimings) routineCooldown() time.Duration {
+	if p.cooldown > 0 {
+		return p.cooldown
+	}
+	return min(superviseRoutineCooldown, 5*min(p.urgent, p.every))
+}
+
+// toldRecipient notes that a supervision message went in or queued for conversation to at now.
+func (s *Service) toldRecipient(to string, now time.Time) {
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.told == nil {
+		b.told = map[string]time.Time{}
+	}
+	if now.After(b.told[to]) {
+		b.told[to] = now
+	}
+}
+
 // supervisionBatchMinutesOf is the additional per-recipient routine batching interval. Zero keeps the legacy shared
 // gather and spacing exactly as they were. Invalid saved values fail back to that behavior.
 func supervisionBatchMinutesOf(v Settings) int {
@@ -25,18 +67,6 @@ func (s *Service) supervisionBatchInterval(ctx context.Context) time.Duration {
 	return time.Duration(supervisionBatchMinutesOf(s.settings(ctx))) * time.Minute
 }
 
-// supervisionBatchImmediate bypasses only the optional per-recipient batch. The legacy 15-second gather still applies.
-// A recipient's whole digest goes together when any signal in it is immediate.
-func supervisionBatchImmediate(g superviseSignal) bool {
-	switch g.Kind {
-	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigFailed:
-		return true
-	case sigCheck: // the owner's answer to a check's decision; the check's own news can wait for the batch
-		return g.Report == checkDecidedReport
-	}
-	return false
-}
-
 // digestWaitWithBatch is digestWait while optional batching is off. With it on, recipient batch deadlines replace the
 // legacy shared last-message gap, so one recipient cannot hold up another. New routine signals make one scheduling pass
 // after the ordinary gather, where gateDigestBatches assigns their recipient's deadline.
@@ -46,11 +76,11 @@ func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p super
 	}
 	var due time.Time
 	for _, g := range pending {
-		at := g.At.Add(p.gather)
+		at := superviseGatherAt(g, p.gather)
 		if g.NotBefore.After(at) {
 			at = g.NotBefore
 		}
-		if batch > 0 && !supervisionBatchImmediate(g) && g.batchUntil.After(at) {
+		if batch > 0 && !g.immediate() && g.batchUntil.After(at) {
 			at = g.batchUntil
 		}
 		if due.IsZero() || at.Before(due) {
@@ -65,26 +95,31 @@ func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p super
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 func supervisionBatchDeferred(g superviseSignal, now time.Time) bool {
-	return !supervisionBatchImmediate(g) && g.batchUntil.After(now.Add(time.Second))
+	return !g.immediate() && g.batchUntil.After(now.Add(time.Second))
 }
 
-// gateDigestBatches holds routine groups until their own recipient's deadline. An immediate group also releases that
-// recipient's previously held routine signals, so a mixed digest is delivered whole. Returned groups still use the
-// existing deliverDigest path, including its busy-recipient relay queue.
-func (s *Service) gateDigestBatches(order []string, groups map[string][]superviseSignal, now time.Time, interval time.Duration) []string {
-	if interval <= 0 {
+// gateDigestBatches holds routine groups until their own recipient's deadline: with a batch interval, that interval
+// after the first routine signal; without one, the routine cooldown after the last supervision message that went to
+// the recipient (none recently: no wait). An immediate group also releases that recipient's previously held routine
+// signals, so a mixed digest is delivered whole. Returned groups still use the existing deliverDigest path, including
+// its busy-recipient relay queue.
+func (s *Service) gateDigestBatches(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
+	if interval <= 0 && cooldown <= 0 {
 		return order
 	}
 	out := make([]string, 0, len(order))
 	for _, to := range order {
 		list := groups[to]
-		immediate := slices.ContainsFunc(list, supervisionBatchImmediate)
+		immediate := slices.ContainsFunc(list, superviseSignal.immediate)
 		b := &s.supervise
 		b.mu.Lock()
-		deadline := b.batch[to]
+		deadline, told := b.batch[to], b.told[to]
 		b.mu.Unlock()
 		if !immediate {
-			if deadline.IsZero() {
+			if deadline.IsZero() && interval <= 0 && !told.IsZero() {
+				deadline = told.Add(cooldown)
+			}
+			if deadline.IsZero() && interval > 0 {
 				anchor := now
 				for _, g := range list {
 					if !g.At.IsZero() && g.At.Before(anchor) {
@@ -158,6 +193,17 @@ func (s *Service) rescheduleSupervision() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.pending) > 0 {
+		s.scheduleDigestLocked(time.Now())
+	}
+}
+
+// schedulePendingSupervision arms a batch stranded by an early screening return. Delivery failures already set a
+// retry timer: preserve that backoff instead of making an old pending signal immediately due again.
+func (s *Service) schedulePendingSupervision() {
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timer == nil && len(b.pending) > 0 {
 		s.scheduleDigestLocked(time.Now())
 	}
 }

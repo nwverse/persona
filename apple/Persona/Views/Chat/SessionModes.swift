@@ -243,7 +243,7 @@ nonisolated enum SessionModes {
 
     /// The header shows an agent's mode when there is one to see or to change: Claude Code's, before its first prompt
     /// too (it can be set), and the modes an agent lists (#8261), on its own approval too. Not an assistant conversation
-    /// (its page has its own bar), nor an agent whose mode can be neither read nor changed (Codex, TRAEX, runtimes
+    /// (its page has its own bar), nor an agent whose mode can be neither read nor changed (Codex, TRAE CLI, runtimes
     /// without modes).
     static func showsInHeader(_ s: Session) -> Bool {
         !s.assistant && (s.permissionMode != nil || s.canChangeModes || s.listedModes != nil)
@@ -331,7 +331,7 @@ nonisolated enum SessionModes {
     }
 
     /// The model can be switched on the running session (#3119): Claude Code in a herdr pane, which takes `/model`, or a
-    /// session whose node takes a model (`Session.switchesModel`, #6294). Codex and TRAEX in a terminal pick theirs in a
+    /// session whose node takes a model (`Session.switchesModel`, #6294). Codex and TRAE CLI in a terminal pick theirs in a
     /// full-screen menu the phone cannot drive; the assistant's has its own chip.
     static func switchesModel(_ s: Session?) -> Bool { s?.switchesModel == true }
 
@@ -352,11 +352,11 @@ nonisolated enum SessionModes {
         }
     }
 
-    /// The launcher whose /model list and typed IDs a session's switch offers: the session's own, plain claude when it
-    /// started without one (the web's `sessionLauncher`).
+    /// Use a named launcher's own catalog. A manually started Codex may report only its engine and surface.
     static func launcher(_ s: Session?) -> String {
-        guard let l = s?.launcher, !l.isEmpty else { return "claude" }
-        return l
+        if let launcher = s?.launcher, !launcher.isEmpty { return launcher }
+        guard let s, s.isCodex else { return "claude" }
+        return s.spaceKind == Launcher.codexAppSource || s.agentSurface == "desktop" ? "codex-app" : "codex"
     }
 
     /// What applying a model pick sends: the alias, unless the session already runs it (Default too, while it runs a
@@ -425,24 +425,36 @@ nonisolated enum SessionModes {
         }
     }
 
-    /// GPT display names only: keep the version and every variant, without changing the id used by the agent.
+    /// GPT display names only: preserve the GPT- prefix, version, and every variant without changing the agent wire id.
     static func gptModelName(_ model: String?) -> String? {
         guard let raw = Fmt.model(model)?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.lowercased().hasPrefix("gpt-") else { return nil }
         let parts = raw.dropFirst(4).split(separator: "-", omittingEmptySubsequences: false)
         guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
-        return parts.map { part in
+        return "GPT-" + parts.map { part in
             guard let first = part.first, first.isLetter else { return String(part) }
             return String(first).uppercased() + part.dropFirst().lowercased()
         }.joined(separator: " ")
     }
 
-    /// A model's short name for that button: "claude-opus-5-5-20260101" → "Opus 5.5", "opus" / "opus[1m]" → "Opus",
-    /// "gpt-6.1-sol" → "6.1 Sol"; other names retain the existing `Fmt.model` behavior.
+    /// The composer displays effort separately from Gemini's family and variant.
+    private static func geminiModelName(_ raw: String) -> String? {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard id.hasPrefix("gemini-") else { return nil }
+        var parts = id.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.allSatisfy({ !$0.isEmpty && !$0.contains(where: \.isWhitespace) }) else { return nil }
+        if parts.count > 2, let suffix = parts.last, ["low", "medium", "high", "xhigh", "max"].contains(String(suffix)) {
+            parts.removeLast()
+        }
+        return parts.map { $0.capitalized }.joined(separator: " ")
+    }
+
+    /// Model display names for the composer. The session keeps its original model ID.
     static func modelName(_ model: String?) -> String? {
         guard let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let raw = Fmt.model(model) else { return nil }
         if let gpt = gptModelName(raw) { return gpt }
+        if let gemini = geminiModelName(raw) { return gemini }
         // A context-window suffix ("[1m]") is not part of the version; the name keeps no 1M marker.
         let lower = raw.lowercased().replacingOccurrences(of: #"\[[^\]]*\]$"#, with: "", options: .regularExpression)
         for family in ["fable", "opus", "sonnet", "haiku"] {
@@ -466,9 +478,14 @@ struct SessionModeBar: View {
     /// A mode picked here goes through the page's `requestMode` (which asks first where `SessionModes.confirmation`
     /// says so); nil applies it at once.
     var pick: ((String) -> Void)? = nil
+    /// Opens the running Agent engine switch sheet (Claude Code ↔ Codex) when eligible via `SwitchAccess`.
+    var switchAgent: (() -> Void)? = nil
     @State private var changing = false
     /// "Other Model…": a model ID typed by hand (#1644).
     @State private var typingModel = false
+    #if canImport(PersonaAgentSwitch)
+    @State private var switchingAgent = false
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -534,6 +551,27 @@ struct SessionModeBar: View {
                         Text(busy ?? String(localized: "The model you pick also becomes the default for new sessions"))
                     }
                 }
+                #if canImport(PersonaAgentSwitch)
+                let offersSwitch = switchAgent != nil || AgentSwitchAdapter.isEligible(session, hubFeatures: model.features(key.group))
+                if offersSwitch {
+                    Section("Agent Engine") {
+                        Button {
+                            if let switchAgent { switchAgent() } else { switchingAgent = true }
+                        } label: {
+                            Label { Text("Switch Agent…") } icon: { ThemedIcon(Theme.Icon.switchAgents) }
+                        }
+                        .accessibilityIdentifier("sessionModes.switchAgent")
+                        if model.agentSwitch.viewState(for: key)?.canCancel == true {
+                            Button(role: .destructive) {
+                                Task { await model.cancelAgentSwitch(key) }
+                            } label: {
+                                Label { Text("Cancel Switch") } icon: { ThemedIcon(Theme.Icon.close) }
+                            }
+                            .accessibilityIdentifier("sessionModes.cancelSwitch")
+                        }
+                    }
+                }
+                #endif
             } label: {
                 ModeChip(symbol: SessionModes.effort(effort)?.symbol ?? Theme.Icon.effort,
                          text: effort.map { String(localized: "Thinking \(SessionModes.effortLabel($0) ?? $0) [Session Modes e77236]") } ?? String(localized: "Thinking Effort"), tint: .secondary, known: effort != nil,
@@ -547,6 +585,9 @@ struct SessionModeBar: View {
         .disabled(changing)
         .animation(Theme.Motion.standard, value: changing)
         .sheet(isPresented: $typingModel) { SessionTypedModelSheet(key: key, session: session) }
+        #if canImport(PersonaAgentSwitch)
+        .sheet(isPresented: $switchingAgent) { AgentEngineSwitchSheet(key: key) }
+        #endif
     }
 
     /// The effort chip read out, with ", ultracode on" while it carries the mark (#1307).
@@ -572,6 +613,11 @@ struct SessionModeBar: View {
         guard modeChanged || effortChanged || newModel != nil, !changing else { return }
         changing = true
         Task {
+            #if canImport(PersonaAgentSwitch)
+            if newModel != nil, model.agentSwitch.viewState(for: key)?.canCancel == true {
+                _ = await model.cancelAgentSwitch(key)
+            }
+            #endif
             await model.setModes(key, permissionMode: mode, effort: effort, model: newModel)
             changing = false
         }
@@ -588,7 +634,7 @@ struct SessionModesMenu: View {
     /// Claude Code in a herdr pane: picking a model sends `/model <alias>`; a session whose node takes the model (#6294,
     /// `Session.picksModelByModes`) gets the pick through POST …/modes.
     var picksModel = false
-    /// Effort and permission mode can change (Claude Code, the assistant; not Codex or TRAEX).
+    /// Effort and permission mode can change (Claude Code, the assistant; not Codex or TRAE CLI).
     var setsModes = true
     /// Only the effort can change, among the session's own levels (a Codex thread on its app-server, `Session.setsEffortOnly`).
     var setsEffortOnly = false
@@ -596,19 +642,22 @@ struct SessionModesMenu: View {
     var mainConversation = false
     /// "Other Model…" where a model can be picked: the composer opens `SessionTypedModelSheet` (#1644).
     var otherModel: (() -> Void)? = nil
-    /// The main Persona chat: opens its conversation model sheet (#6542, the per-conversation pick, #5033). Nil on
+    /// An Assistant conversation: opens its own model sheet (#6542, the per-conversation pick, #5033). Nil on
     /// older hubs, which keep the row read-only.
     var assistantPick: (() -> Void)? = nil
-    /// What the main chat's next message runs on, from the same effective setup as the composer title (#6911 M7): the
-    /// menu row names this, not the process's last model. Nil on every other conversation, whose row names what it runs.
+    /// What this conversation's next message runs on, from the same effective setup as the composer title (#6911 M7):
+    /// the menu row names this, not the process's last model. Nil when the conversation picker is unavailable.
     var assistantModelName: String? = nil
     /// A mode picked here goes through the page's `requestMode` (`SessionModeBar.pick`); nil applies it at once.
     var pick: ((String) -> Void)? = nil
+    /// Opens the running Agent engine switch sheet (Claude Code ↔ Codex) when eligible via `SwitchAccess`.
+    var switchAgent: (() -> Void)? = nil
 
     /// The button's title for this conversation; the effort carries the workflow mark while ultracode is on (#1307).
     static func title(_ session: Session?, setsModes: Bool) -> SessionModes.ComposerTitle? {
+        let showsEffort = setsModes || session?.sourceKind == Launcher.claudeDesktopSource
         var title = SessionModes.composerTitle(model: SessionModes.modelName(session?.model),
-                                               effort: setsModes ? SessionModes.effortLabel(session?.effort) : nil)
+                                               effort: showsEffort ? SessionModes.effortLabel(session?.effort) : nil)
         if setsModes {
             title?.mark = Ultracode.chipMark(session)
             title?.effortChange = SessionModes.effortChange(session)
@@ -649,15 +698,25 @@ struct SessionModesMenu: View {
                 ForEach(PromptItems.runningModels(session?.model, list: list), id: \.id) { m in
                     MenuChoice(id: m.id, selected: running, pick: { id in
                         guard case .send(let text) = PromptItems.modelPick(id, running: session?.model, list: list) else { return }
-                        // A session whose node takes the model (#6294) gets it through POST …/modes, never as a message.
-                        if session?.picksModelByModes == true { Task { await model.setModes(key, model: id) }; return }
-                        model.sendNow(key, text: text, images: []) // photos and quotes stay for the message
+                        Task {
+                            #if canImport(PersonaAgentSwitch)
+                            if model.agentSwitch.viewState(for: key)?.canCancel == true {
+                                _ = await model.cancelAgentSwitch(key)
+                            }
+                            #endif
+                            // A session whose node takes the model (#6294) gets it through POST …/modes, never as a message.
+                            if session?.picksModelByModes == true {
+                                await model.setModes(key, model: id)
+                            } else {
+                                model.sendNow(key, text: text, images: []) // photos and quotes stay for the message
+                            }
+                        }
                     }) {
                         Text(m.name)
                     }
                 }
             } else if let assistantPick {
-                // The main Persona chat (#6542): the row opens its conversation model sheet (pick kept on the hub, #5033).
+                // The current Assistant conversation (#6542): this row opens its own model sheet (#5033).
                 // It names the next message's effective model, the one source the composer title uses (#6911 M7).
                 Button(action: assistantPick) {
                     Label {
@@ -679,6 +738,24 @@ struct SessionModesMenu: View {
                 Text(SessionModes.modelName(session?.model) ?? String(localized: "Unknown model")) // what it runs; changed where it was started
             }
         }
+        #if canImport(PersonaAgentSwitch)
+        if let switchAgent {
+            Section("Agent Engine") {
+                Button(action: switchAgent) {
+                    Label { Text("Switch Agent…") } icon: { ThemedIcon(Theme.Icon.switchAgents) }
+                }
+                .accessibilityIdentifier("sessionModes.switchAgent")
+                if model.agentSwitch.viewState(for: key)?.canCancel == true {
+                    Button(role: .destructive) {
+                        Task { await model.cancelAgentSwitch(key) }
+                    } label: {
+                        Label { Text("Cancel Switch") } icon: { ThemedIcon(Theme.Icon.close) }
+                    }
+                    .accessibilityIdentifier("sessionModes.cancelSwitch")
+                }
+            }
+        }
+        #endif
         if !speedOptions.isEmpty {
             let unavailable = session.flatMap { SessionModes.speedUnavailable($0) }
             Section {
@@ -718,6 +795,10 @@ struct SessionModesMenu: View {
                 }
             }
             if !UltracodeMenuSection.leadsEffort { UltracodeMenuSection(key: key, session: session) }
+        } else if session?.sourceKind == Launcher.claudeDesktopSource {
+            Section("Thinking Effort") {
+                Text(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]"))
+            }
         }
         if setsModes {
             // A restart into Allow Everything waits for the turn to end (#6513): said by the mode's row, which keeps the
@@ -1035,12 +1116,8 @@ struct PermissionModeSheet: View {
                 SheetClose(id: "permissions.close") { dismiss() }
             }
         }
-        #if os(macOS)
-        .macSheet()
-        #else
         // Tall enough for Allow Everything and its note at every language's line breaks (medium cut them off in English).
         .presentationDetents([.large])
-        #endif
         .accessibilityIdentifier("permissions.sheet")
     }
 }

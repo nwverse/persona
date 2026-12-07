@@ -31,6 +31,25 @@ of the app on its main thread: 55–70 ms each with the `assistant` perf suite's
 app switching on a cue (`FrameProbe.switchPages`, `testTabSwitchAssistantAgentsByCue`) and the test only sleeping; keep
 the tapping test for the tap's own path.
 
+## An inactive scene opens no hub socket, so no hello arrives (2026-11-24, #13849)
+
+A simulator app driven by `personactl` with a system prompt up (Photos, notifications) or no visible Simulator window
+stays `inactive` (`personactl state` shows `appState`). It reads the hub over HTTP, so pages fill in and the runtime CLI
+says `online`, but it never opens its WebSocket, so no hello arrives and nothing gated on hello features changes:
+the mock's log has no `GET /api/v1/ws` from the app. Answer the prompts (or grant them with `simctl privacy` before the
+launch) and check `appState` is `active` before taking a screenshot of hello-gated UI, such as a module the hub turns
+off (`MOCK_HUB_MODULES`).
+
+## CI's temporary distribution keychain must be in Xcode's search domain (#14263)
+
+`security find-identity <temporary-keychain>` proves only that the protected identity imported into that file. It does
+not make it visible to `xcodebuild -exportArchive`, which searches the default keychain domain. A candidate reached
+`** ARCHIVE SUCCEEDED **` and then failed export with `No signing certificate "iOS Distribution" found` even though the
+export options correctly selected `Apple Distribution`. Add the temporary keychain with `security list-keychains -s`
+while retaining every existing path; pass each printed path as one argument, not a whitespace-split list, so paths with
+spaces cannot select another identity. Never fall back to an ad-hoc, Debug or alternate certificate. Verify the formal
+archive **and** export, then entitlements, and keep TestFlight processing as a separate result.
+
 ## What a development build redid with nothing changed (2026-11-19, #10713)
 
 `scripts/app/sim.sh` rebuilt more than the change it was run for (`docs/operations/testing.md`, "Development builds"):
@@ -62,6 +81,12 @@ the tapping test for the tap's own path.
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
   a simulator-only framework now says to run it with no flag first, and the docs that send people to Xcode say the same.
+
+## One recorded seen does not mean every paged list has read it (#12770)
+
+The open chat's exact read can prove a seen mark before the Agents window reads again. Dropping the mark there lets the window's older row flash Unread. Keep the recorded mark for 15 seconds, hold only rows with the pre-open `seen_at`, and end it at once on new activity. Retry filters are not enough: the ordinary chat-visibility path also sends, so it must skip a recorded mark while preserving the direct send of an already-seen chat with no settling mark.
+
+Page-carried counts need the same boundary. Publish `SessionListPage.counts` with the IDs of the rows in that answer, adjust Unread / Just finished only for held rows in that set, and leave standalone counts alone. Ask `with_counts` only on first / initial `since` reads; a cursor continuation keeps the first answer's counts. A filtered root cannot adopt the page's state-filtered counts without shrinking the other quick filters, so it keeps the separate all-state count read; filtered sections use their coupled counts. Invalid optional counts must fall back to that separate read without discarding valid rows.
 
 ## A machine's heartbeat used to tell every reader of `machines` (2026-11-18, #10231)
 
@@ -100,6 +125,15 @@ of a lazy list's scroll without an app frame, and the SwiftUI instrument does no
 with a switch per suspect part, measured alternately, attributes the cost instead. Builds or CI on the same Mac during a
 run move the numbers more than most fixes; log the load average with each run.
 
+## A lazy chat list needs geometry-driven XCUITest scrolling (#17853)
+
+At accessibility text sizes, `exists` can be true while the plan is still outside the lazy list's rendered viewport, and
+`isHittable` can become true during a scroll animation whose captured frame is already different. Full swipes in one
+direction can also skip the card completely. Bring the title into view, then use bounded short drags in the direction
+given by the control's actual `frame` until it sits in a safe part of the viewport; wait for the scroll to settle and
+check the title, every required control and the action again before capture. An XCUITest exit of zero is not a substitute
+for looking at the resulting light/dark and default/largest-text images.
+
 ## A reversed range traps on the audio tap's thread (#7740)
 
 A TestFlight iPhone crashed with `EXC_BREAKPOINT` (`brk 1`) on the recorder's input-tap queue, an `NSLock` and a
@@ -129,6 +163,32 @@ function before trusting it.
 - A killed app can't end its Live Activity, so a running recording's activity has to be told it is still running.
 - The system's CPU and memory kills leave no `Persona-…` crash log: ask for the `cpu_resource` or `JetsamEvent` entry
   under Analytics Data instead.
+
+## A freeze only the device has: sample it on the device (2026-11-22, #12318)
+
+An iPhone Duo froze, then was killed (`0x8BADF00D`, scene-update), when Persona was dragged from split screen to full
+screen while an Agent's reply streamed. The report's one main-thread stack was SwiftUI layout under the live resize
+(`_computeMetricsAndCrossFadeInLiveResize` → the transition's alongside block → `layoutBelowIfNeeded`), with no app frame.
+
+- **Hours on simulators did not reproduce it.** Duo fold / unfold / turn and an iPad's windowed live resize all
+  finished; no simulator has both the phone idiom and an in-place live resize.
+- **Measure main-thread CPU, not wall time, on a loaded Mac.** At load ~130 the watchdog's "blocks" of several seconds
+  were the thread waiting for a core. `ps -M -p <pid>`: the first row is the main thread; its STIME and UTIME are the
+  7th and 8th columns (reading the 6th and 7th dropped the user time and made every change look free).
+- **The report's CPU line says loop or wait.** "Elapsed application CPU time" close to the 10 s window means the main
+  thread spun; it did here.
+- **What found it:** a Debug build whose main-thread watchdog keeps sampling while blocked and appends the stacks to
+  Documents (they survive the kill), pulled with `devicectl device copy from --domain-type appDataContainer`. A
+  second build logged each `UICollectionView` layout pass and each cell's self-sizing while blocked (swizzled, never
+  committed). The block lasted 88 s, then a CPU-limit kill. The log showed the sidebar's Agents `List` given a
+  different frame on every pass (331.67 / 72.3 pt left safe area, then 322.67 / 81.7, a three-pass cycle), cell heights
+  unchanged, `AssistantSidebar` re-rendering each time: a value written from layout moving the layout (P7).
+- **The fix, checked the same way.** The line the rows stand on (`rowsLeading`) is measured inside the list and pads the
+  head and the main row above it; under the Duo's side safe area it briefly read 89.67 pt. The head and main row now
+  take the column's width and no more, and the write is guarded against echoes (`LayoutEchoGuard`). On the device the
+  drag no longer blocked, and the guard never had to refuse a write: the cap is what broke the loop.
+- Symbolicate system frames from Xcode's DeviceSupport copy (`…/iOS DeviceSupport/<device> <os>/…/Symbols`) with
+  `atos -l <__TEXT vmaddr>` and `vmaddr + offset`; Objective-C UIKit methods resolve, Swift internals of SwiftUI do not.
 
 ## A device's freeze report names its build: check it before reproducing (#9173)
 
@@ -181,6 +241,29 @@ the fix and 448 KB after; the Assistant page went from 906 to 573 KB and a conve
   `AnyView` at its stage boundaries, and lift heavy members (a big struct, a binding to a big value) out of the chain
   into a view or modifier of their own. Lower the ceiling or the baseline in the same change when a page or function
   improves; never raise one.
+
+## A closure as a lock's whole state grows on every read (2026-11-22, #12624)
+
+A TestFlight iPhone with Developing Persona on crashed in the stack guard of a URLSession delegate-queue thread: ICU and
+Foundation frames on top, under `DevRecorder`, under two reabstraction thunks for
+`(NSURLSessionTask, NSURLSessionTaskMetrics) -> ()` that alternated down to `@objc HubRedirects.urlSession(_:task:didFinishCollecting:)`.
+`HubRedirects.finished` kept its closure as the bare state of `OSAllocatedUnfairLock<(@Sendable (…) -> Void)?>`.
+`withLock` passes the state `inout`, and a function type in a generic's storage sits at the most general abstraction.
+So Swift copies it into a concrete temporary and writes it back on return, wrapped in two more thunks, on a read
+(`withLock { $0 }`) too. Each finished request read it once, so each request made the next call two frames deeper.
+A few thousand requests in one launch made a call deeper than the thread's 512 KB, and the crash landed wherever the
+stack ran out.
+
+- Never make a function type (or an optional, or a tuple holding one) the whole state of `OSAllocatedUnfairLock`,
+  `Mutex` or any other generic `inout` container that is read often: put it in a struct
+  (`struct Observer { var finished: … }`) and read the field. Measured with Xcode 27.2: bare state, 1,000 reads add
+  ~80 KB to one call, at `-Onone` and `-O` alike; in a struct, nothing. `HubRedirectsObserverTests` checks it.
+- MetricKit's call stacks drop the repeating middle of a deep stack. Two frames alternating with nothing between them,
+  under an `@objc` delegate thunk, can be a chain of closures rather than recursion in the code.
+- No dSYM for the build (the archive was not kept): a Release rebuild of the same commit gets another UUID, and its
+  addresses drift by tens of KB, so `atos` gives plausible wrong names. Use it to find the neighborhood, then match the
+  structure: which module's code is there, functions that sit next to each other, the calls each return address
+  follows. Then prove the mechanism by disassembling the rebuild and with a standalone repro.
 
 ## Keep a control's accessibility identifier off its surrounding container (#7033)
 
@@ -472,9 +555,17 @@ pushing on that stack. Mac also needs an attached presenter for `detailTask`, no
 full task cards with compact dispatch links, stop filtering hand-offs as though the removed card still drew its
 instruction list, or Persona's messages silently disappear. Keep those messages as folded feed lines.
 
+## A fallback response can arrive after the authoritative one (#8236)
+
+Two endpoints that describe the same object need an arrival-order rule, not last-response-wins for the merged object. The
+flat `/assistant/leaders` answer supplies outside-direction names and targets but no counts; a slower flat answer landing
+after `/assistant/directions/tree` replaced the tree entry and intermittently removed the row's counts and running mark.
+Merge newly announced fallback rows with the held tree rows, and let the tree win per direction. Test the inverted order
+with a gated FakeHub response: a fixed sleep makes this race look random and misses the actual state transition.
+
 ## Example-domain labels must be generic too (#3593)
 
-An `example.com` suffix does not make its hostname label anonymous: the label can still match a configured private machine value and block both app and web prebuild privacy scans. Use neutral fixture labels and change the expected route together, preserving trimming, encoding and forwarding assertions. Do not exempt a private value just because it appears in test data.
+An `example.com` suffix does not make its hostname label anonymous: `scripts/privacy_check.py` still blocks a label that matches a private machine value. Use neutral fixture labels; never exempt it.
 
 ## Binary-plist reference bytes are not text (#3166)
 
@@ -490,6 +581,21 @@ this by changing a locale, allowing an address or rearranging the generated plis
 - Set `--remap-path-prefix=$HOME=/build/home --remap-path-prefix=$ROOT=/build/persona` in `native/app-core/scripts/build-apple.sh` for every Apple target. This changes only debug/panic paths, not the runtime code or the privacy scanner's exemptions; verify the actual exported archive with `check_bundle_privacy.py`.
 - A successful archive does not prove the package can ship: the bundle privacy scan runs after it, before export and upload. Keep that gate.
 
+## The Rust core's XCFramework on Linux (2026-11-27, #16944)
+
+- `cargo build -p persona-core-ffi` for an Apple target also links the crate's `cdylib`, which needs an Apple linker
+  that Linux does not have. Leave out only the cdylib (`cargo rustc --lib --crate-type staticlib,rlib`): a staticlib
+  alone gets the release profile's fat LTO, one merged object and a library unlike the Mac's, while with an rlib among
+  the crate types cargo runs no LTO, as on a Mac. The Rust dependencies compile no C, so neither needs an SDK or clang.
+- A home reached through a symbolic link (a devbox's home on another disk) leaks past
+  `--remap-path-prefix=$HOME=…`: rustup and cargo hand rustc the real path of the registry and the checkout. Remap the
+  real paths too.
+- A Linux host is not a Mac with another `uname -m`: a Linux Apple toolchain builds the arm64 simulator on an x86_64
+  machine too, and the framework has no macOS slice. Its cache key names the system, or a cache both could reach would
+  hand a Mac a full entry with no macOS slice.
+- `xcrun --show-sdk-build-version` reports the SDK's `System/Library/CoreServices/SystemVersion.plist`
+  `ProductBuildVersion`; a copy of the Xcode SDKs on Linux holds the same file, so both key the same SDK the same way.
+
 ## Resuming an interrupted TestFlight archive (#8890)
 
 A retained release worktree is not clean just because its source is unchanged: `release.sh` generates
@@ -503,6 +609,16 @@ wrapper before doing any work. An `upload_started` checkpoint with no remote bui
 or is not visible yet: retry that same commit and build number. An already visible build is only processed and checked,
 never uploaded a second time. A locked login screen can leave extension `codesign` waiting indefinitely for keychain
 authorization; that is not archive success or a TestFlight upload.
+
+## App Review wants HealthKit named Apple Health where it is used (2026-11-22, #13118)
+
+Guideline 2.5.1 rejected 1.0.0: "The app uses the HealthKit or CareKit APIs but does not clearly identify the HealthKit
+and CareKit functionality in the app's user interface." The app called the source only "Health" in Settings › Connectors
+› This iPhone and said "Apple Health" in Health's Data Sources, below the chats and memory; the reviewer, on an iPad in
+Demo Mode, found neither. Name it **Apple Health** with the Health app's icon (`Theme.Brand.iosHealth`) wherever the
+data is read or saved, near the top of the page that uses it, and tell App Review in the review notes where to look (the
+Health page's Works with Apple Health row, then the switch it opens). The rejection itself is readable only in App Store
+Connect's Resolution Center (the web, or `asc web review show` with a web session), not through the API key.
 
 ## Device names in Siri intent descriptions (#3113)
 
@@ -602,6 +718,12 @@ from colliding with its buttons.
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
   point short. Size em values with `ReplyMetrics.points`.
+- **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style
+  arrives at, scales that with the text size, and sets it in points (scale back to 1), after its theme's `text`. A reply's
+  translation under each block (#20951) set `FontSize(.em(0.94))` in `text` and drew at the reply's full size, a table cell's
+  0.88 em around it too, and past the default text size the reply's already scaled size was scaled again. Give the inner theme's
+  `text` the unscaled base in points, as `persona` does, and put the em on its blocks (`markdownTextStyle` around the paragraph's
+  label and its line spacing). Found when Select Text's overlay, laid out at 0.94 em, missed the chat's lines (#21598).
 - **Laid out in Chinese, TextKit 1 handles a CJK closing bracket at a line's end differently from SwiftUI.** In a zh-Hans app both compress
   CJK punctuation, and TextKit 2 matches SwiftUI glyph for glyph. TextKit 1 draws a line-ending 」 or ） about 3 pt narrower and starts the next
   line half an em in (a little in, before an opening bracket). Lines ending in ，。、”： match. `LiftUITextView.wrappedStart` measures how
@@ -629,7 +751,8 @@ from colliding with its buttons.
   down (`LiftLayout.handle`), and it scrolls once it has moved (`LiftLayout.moved`), not as soon as it is touched at an edge.
 - **XCUITest sees no child of a `.combine` element.** A lifted message combined into one element has no static texts to find; the long
   one is `.contain` (VoiceOver can then go through its parts, which scrolls it), and `isHittable` on its first line is what tells whether
-  something else is drawn over it.
+  something else is drawn over it. Not every `.combine` element hides them: BeautifulUI's start error line (an icon and a `Text`) is
+  listed with its parts under it, its `Text` with the same label (testing.md, #19633).
 
 ## Fog under the chat's footer (#3696)
 
@@ -646,6 +769,24 @@ page and the newest message stays over the composer. A fade drawn by the footer 
   footer's measured height: margins that track the footer would move the list on every card, tray and line of text.
 - **Whatever is drawn after the fade covers what is drawn before it.** The footer's gradient also dimmed Jump to Latest, which is
   an overlay of the list. The fog is now the list's first overlay; the navigator and the arrow come after it.
+
+## One piece too wide widens the whole stack (2026-11-29, #18438)
+
+- **A stack lays every flexible child out at its widest child's width.** `VStack` sizes itself to its widest child, then places
+  each child with that width, so the children that fill what they are offered take it too (the trick behind equal-width
+  buttons). The chat's pane is the transcript over the footer in one `VStack` (`ChatView.chatPane`): one footer piece wider than
+  the page made the transcript, the composer and, over the page, the top bar all that wide, and the page centred it.
+- **Where the page sits beside a column it then runs under the column.** On the open iPhone Duo on its side the In Progress
+  tray's waiting row, its whole wait line in its fixed-size status words, laid the conversation out about 700 pt wide in the
+  about 546 pt between the 320 pt sidebar column and the side bars: about 77 pt of it lay under the opaque column and as much
+  under the side bars, and nothing was dimmed, so it read as the column covering the page. On an iPhone the same fault ran the
+  page off both edges (#5702, the action bar's chips at the accessibility sizes; #13656, that status line).
+- **Fix the piece, then bound the container.** Shorten or truncate the piece (#13680 caps the status words). A container whose
+  width must never follow its content takes both bounds, `frame(minWidth: .zero, maxWidth: .infinity)`: it is then exactly as
+  wide as it is offered, and a piece too wide overflows only itself. `frame(maxWidth: .infinity)` alone still grows with a
+  wider child.
+- **Read the geometry off the screenshot.** An over-wide page is centred on its room: both edges overflow by the same amount and
+  the page is not dimmed. A column laid over the page instead leaves the page in place and dims it (`Theme.Split.overDim`).
 
 ## A blurred footer over a list beside the iPad's sidebar (2026-11-16, #9008)
 
@@ -1139,6 +1280,10 @@ Use an invalidation revision as the task key and handle the flag after completio
 - Within one NavigationStack, pushing view-based `NavigationLink { destination }` then value-based `NavigationLink(value:)` inserts the new page **underneath**:
   taps look ineffective until Back (Settings › Machines › card, machine detail › session; Knowledge search entries also reveal a yellow warning on return, 2026-10-31). Use an entirely value-based chain (`MachineListRoute`,
   `MachineDetailRoute` + `navigationDestination(for:)`) or entirely view-based. `navigationDestination(isPresented:)` is view-based too.
+- A page pushed by view is outside the stack's path, so anything that moves the page by setting the path leaves it in front (2026-11-23, #13156).
+  In the Sidebar layout a pick in the sidebar replaces the root and the path (`SidebarPageRoots`). A task's page pushed from the conversation by
+  `detailPresentation` stayed over the Agent picked next, with the selected row already moved. `probe.sidebar-page` read `path 0, depth 2`:
+  the depth counted the page, the path did not. On a stack whose roots the sidebar swaps, push values only (`TaskDetailRoute`, `TasksStore.takeDetail`).
 - Several `NavigationLink(value:)` in one `List` row all fire on one tap, each pushing its page (an extension's machine list, a Set Up per Mac in one field row, #2446:
   Back from Mac Studio's page landed on MacBook's). `.buttonStyle(.borderless)` keeps a `Button`'s tap its own but does not stop this; push one value from a `Button`
   (`splitPush`), or give each link its own row.
@@ -1174,6 +1319,11 @@ Use an invalidation revision as the task key and handle the flag after completio
   `.contentShape(.rect)` on its square (`AttachPhotoCell`). Squares alone never show it: test with wide screenshots, panoramas and tall
   phone screenshots, all over each cell, not only its middle (`AttachGridTests`, `AttachGridTapTests`). The simulator has no camera, so
   its grid starts without the camera cell; on a phone the two-by-two beside it is built from the same stacks and overlaps the same way.
+- `.contentShape(.rect)` bounds the taps only: the button's accessibility frame (VoiceOver's cursor, an XCUITest element's `frame`)
+  stays the whole filled picture, 140 × 672 pt for a 1000 × 4800 photo in a 140 pt square. Write
+  `.contentShape([.interaction, .accessibility], .rect)` and both match the square. A chat thumbnail (`ChatThumbnail`) is laid out
+  the same way, and the photos you sent took taps over the messages next to them: the tall one's over the message under it, the
+  wide one's over the empty side of its row, and one sitting under another's reach opened nothing (#18234, `SentPhotoHitAreaTests`).
 - Under iPhone Duo's vertical bars the system draws the navigation bar's title as a row over the content, not in the side column with the buttons: a page that draws its own title shows the name twice. Remove the system's with `.toolbar(removing: .title)` while yours is on screen (`ChatView`, 2026-11-08).
 - A `GeometryReader` that ignores the safe area on an edge reports no inset of its own there (`safeAreaInsets.trailing` was 0 on iPhone Duo's outer display, where the system's bars take the right-hand column): a rail meant for that column came out 59 pt wide against the screen edge, half off it. Measure the column as a reader inside the safe area less one that ignores it (`ShellSideRail`, 2026-11-07).
 - Every page on the shell's strip draws its own bar, so each one has to switch to `ShellSideRail` on `\.shellRailEdge`; the moving bar only stands in while the strip slides. The optional Messages page was missed and put its bar back across the top whenever it was in front (#2318); `ShellSideRailTests` checks the pages' rails on an iPhone Duo.
@@ -1238,8 +1388,7 @@ Use an invalidation revision as the task key and handle the flag after completio
   combined with `simctl io recordVideo` and `log stream --predicate 'eventMessage CONTAINS "POPF"'`. UIKit transitions change presentation layers; logs show model end values,
   while SwiftUI frame animations update model values each frame.
 
-- Never wrap system button styles with `Button(configuration).buttonStyle(.glass)` in PrimitiveButtonStyle: glass recurses to stack overflow,
-  crashing chat opening with runtime type-resolution frames and no business code. Select styles directly through View extensions (`.themedButton()`).
+- `Button(configuration).buttonStyle(.glass)` in a PrimitiveButtonStyle recursed to a stack overflow when a chat opened (banned by `scripts/test/test_apple_compiler_traps.py`).
 - Two-axis monospaced scrolling: SwiftUI `ScrollView(.horizontal)` + LazyVStack cannot determine width and only scrolls vertically; self-scrolling UITextView
   wraps in TextKit 2 regardless of container width. Use UIScrollView around a non-scrolling UITextView measured by longest line (`MonoTextView`).
 - `ScrollViewReader.scrollTo` also scrolls outer containers: initial scrollTo in a top horizontal strip pushed the whole region into the navigation bar.
@@ -1260,12 +1409,28 @@ Use an invalidation revision as the task key and handle the flag after completio
 - Link endings have one rule (`Links`): stop at whitespace or any non-ASCII (Chinese / fullwidth punctuation), strip trailing `.,;:!?` and unmatched `)` / `]`.
   MarkdownUI cmark-gfm autolinks stop only at whitespace, swallowing Chinese paragraphs after URLs (2026-10-30). Run all MarkdownUI text through
   `Links.markdown` (bare links become `<url>`): replies, plans, files, Lark messages, knowledge. `FilePaths` also stops at non-ASCII.
-- Reply tables must not grow by content (MarkdownUI Grid uses widest cells, sending long Chinese columns offscreen): `FittedTable` allocates available widths,
-  preserves short columns and wraps long ones, scrolling horizontally only `if` minimum widths do not fit; right-edge fade hints at scrolling (`TablePlan`).
-  - A fitted cell is framed to its column's whole planned width, so the `gridColumnAlignment` MarkdownUI sets from the delimiter row no longer moves
+- Reply tables must not grow by content (MarkdownUI Grid uses widest cells, sending long Chinese columns offscreen): `FittedTable` keeps each column
+  between a narrowest and its one-line width and lets the Grid share the width it is offered, so short columns keep theirs and long ones wrap. Where
+  there is room the narrowest keeps figures (`6,120 / 14,800`) and short lines whole and gives sentences five ems, so the sentences wrap and the
+  numbers do not (#21184: split at their spaces they read worse than the words); without it only the longest word stays whole, and only when even
+  that does not fit does it scroll horizontally, each column then fixed; right-edge fade hints at scrolling (`TablePlan`).
+  - Never make a sideways `ScrollView`'s content depend on the scroll view's own width (#21184). The scroll view measures its content once per
+    change of the content's inputs and keeps that size: content sized from state an `onGeometryChange` wrote, or by `containerRelativeFrame`, is
+    measured at the previous width and settles only if another layout comes (a swiftc probe: the width went from 800 to 80 pt and the content kept
+    its 33 pt height). The table's columns used to wait for its width that way: on a phone a table ran off the right edge with no fade and was cut
+    under a row, the heading after it drawn on its lower edge. MarkdownUI also makes a block anew whenever its words change (`BlockSequence` keys
+    blocks by index and value), so a streamed table started from its first layout every few characters. Now a table that fits is in no scroll view
+    (its Grid shares the width in the same layout), and a table that scrolls has fixed columns that depend only on its words. A view drawn as a
+    fitting table before it is known not to fit must report the width it was offered, not its own: a Grid wider than that, reported through
+    `frame(maxWidth: .infinity)`, made MarkdownUI's stack and the whole reply as wide, and the table then fitted the reply it had widened and never
+    scrolled (`RichReplyTests` caught it; `OfferedWidth`). Check a sizing
+    question with a swiftc probe (`NSHostingView`, a custom `Layout` that prints) before a build ticket; `ReplyBlockHeightTests` compares a
+    table's height after one layout with its settled height.
+  - A fitted cell is framed to its column's whole width, so the `gridColumnAlignment` MarkdownUI sets from the delimiter row no longer moves
     anything and `| --: |` drew leading (#3863). The cell aligns itself (`MarkdownTableText.alignments`, passed through the environment like the
-    widths; the frame's alignment and `multilineTextAlignment`). Measure in the font the cells draw: tabular digits (`monospacedDigitSystemFont`
-    with `FontDigitVariant(.monospaced)`), or a number measured in proportional digits can wrap at its last digit.
+    columns; the frame's alignment and `multilineTextAlignment`). Measure in the font the cells draw: tabular digits (`monospacedDigitSystemFont`
+    with `FontDigitVariant(.monospaced)`), or a number measured in proportional digits can wrap at its last digit; MarkdownUI draws `<br>` as a
+    line break, so a cell is measured by its widest line.
   - A sideways `ScrollView` takes less height when it is offered less, a stack's paragraphs do not: the theme fixes them to their height
     (`.paragraph`'s `fixedSize(horizontal: false, vertical: true)`), so a reply offered less than it needs gave the whole shortfall to the
     table, cut under a row with the next paragraph drawn whole right under the cut (#10012). Fix every sideways scroll view in a reply
@@ -1345,7 +1510,7 @@ Use an invalidation revision as the task key and handle the flag after completio
   (`DrawerPan.Recognizer`, 2026-10-31 "swiping does nothing"). Outer pan races the `ScrollView`: at 40° its vertical component crosses the scroll threshold first,
   so the outer recognizer is never asked (no logs, intermittent tests); horizontal code blocks also steal edge drags for bounce. Require scroll pans to await the outer decision
   (`gestureRecognizer(_:shouldBeRequiredToFailBy:)`); the outer decides within the same few points, without delaying scrolling.
-- Do not toggle `.toolbarVisibility(_, for: .tabBar)` during finger-following drag: safe-area changes relayout the whole page (navigation, composer, UITextFields) on the first frame
+- Toggling `.toolbarVisibility(_, for: .tabBar)` (banned by `scripts/test/test_apple_compiler_traps.py`) during a finger-following drag relaid out the whole page on its first frame
   (Persona sidebar 20–40 ms). Fade instead: SwiftUI refresh makes UIKit reset `tabBar.alpha` to 1,
   so fade the wrapper containing only the tab bar (`AssistantDrawer.applyToUIKit`).
 - SwiftUI `.accessibilityHidden(true)` and `opacity(0)` do not hide UIKit TextFields, ScrollViews or rows from XCUITest / VoiceOver.
@@ -1463,7 +1628,7 @@ Use an invalidation revision as the task key and handle the flag after completio
   Three failures: #216 `isDynamicIslandLimitedInWidth` (iOS 27 SDK, fixed #217), `toolbarVerticalEdge` (iOS 27.1 SDK), #164 `ShowsSnippetView` / `view:` (fixed #430).
 - **Xcode 27.1 crashes on a nonisolated async Objective-C method that takes a bridged Foundation struct** (2026-11-08, #1378): under the project's `NonisolatedNonsendingByDefault` (`SWIFT_APPROACHABLE_CONCURRENCY`), Swift 6.4's SILGen crashes emitting the Objective-C thunk when a parameter is `URLRequest`, `URL`, `Date`, `UUID`, `IndexPath`… (an async `urlSession(_:task:willPerformHTTPRedirection:newRequest:)` or `willBeginDelayedRequest`). `String` / `Data` parameters, `@MainActor` and `@concurrent` methods compile, and 26.0 compiles all of it: CI stayed green while 27.1 could not build main, twice (`PushRelay`, then `LocalProxies`). Use the completion-handler form; `scripts/test/test_apple_compiler_traps.py` fails on the crashing ones.
 - **Members of an extension of a nonisolated type in a main-actor-default file** (#1378): Swift 6.2 makes them nonisolated, 6.4 the main actor's, so a call from nonisolated code (a test's `#expect`) compiles in CI and fails on 27.1. Mark them `nonisolated`.
-- Guard new-SDK symbols with `#if compiler(>=6.4)` (27.1 is 6.4.0;26.4–26.6 has Swift 6.3 but still iOS 26 SDK, so 6.3 guards fail there, #453), with old behavior under `#else`, not empty functionality. `#available` / `@available` checks only govern runtime and cannot resolve missing compile-time symbols.
+- New-SDK symbols take `#if compiler(>=6.4)` with the old behavior under `#else` (26.4–26.6 ship Swift 6.3 with the iOS 26 SDK, #453; lower guards: `scripts/test/test_apple_compiler_traps.py`). `#available` / `@available` checks only govern runtime and cannot resolve missing compile-time symbols.
 - `#if compiler(>=6.4)` identifies only the iOS 27 SDK. **It cannot guard symbols introduced in 26.x minor SDK releases such as 26.1–26.4**: doing so disables the feature in every Xcode 26 build (CarPlay voice UI `CPVoiceControlState.actionButtons` comes from the 26.4 SDK; this guard once left Xcode 26 builds without buttons in the car).
   Access Objective-C properties / methods at runtime instead: check `responds(to: NSSelectorFromString("setXxx:"))`, then use `setValue(_:forKey:)`; add a source-scanning regression test (`CarPlayVoiceButtonsTests`).
 - For new APIs, build with 26.0 before merge when available (`eval "$(python3 scripts/persona_config.py env)"` for `DEVELOPER_DIR`). **Without that environment, no mandatory build or merge / release blockage** (explicitly requested 2026-11-03): build / test with available tools, `state` actual version and "26.0 not verified" in PR without repeated exemptions; retain compatibility targets and compile guards.
@@ -1564,7 +1729,7 @@ Use an invalidation revision as the task key and handle the flag after completio
 
 - HealthKit entitlement requires `NSHealthUpdateUsageDescription` even for read-only access, or upload fails 90683.
 - WatchConnectivity updateApplicationContext before activation completion is discarded; push pairing after activationDidComplete.
-- Avoid async `UNUserNotificationCenterDelegate` didReceive / willPresent: completion returns on background executor and UIKit crashes on notification entry. Use completion-handler variants and finish inside `DispatchQueue.main.async`.
+- Async `UNUserNotificationCenterDelegate` didReceive / willPresent returned on a background executor and UIKit crashed on a notification tap; use the completion-handler forms with `DispatchQueue.main.async` (banned by `scripts/test/test_apple_compiler_traps.py`).
 - App startup setNotificationCategories(static set) must not overwrite dynamic categories. Register before NSE delivery and foreground presentation, merging static / registered extension categories by identifier.
   Copy notification content into read-only snapshots before async registration; obtain SDK center inside the registration actor, create static categories with a Sendable factory there, never transfer non-Sendable center / category sets from caller.
   NSE normal completion and expiry claim the same completion through a lock, preventing duplicate delivery (#1862).
@@ -1574,16 +1739,9 @@ Use an invalidation revision as the task key and handle the flag after completio
   SpringBoard accessibility labels may combine title / body; match titles with `CONTAINS`, not whole-label equality.
   New system reply editors are `TextView`, as is notification body; wait for Send then choose the lowest editor, not a fixed `TextField` query (#1862).
 - Root swapping to a full extension page dismantles `ShellWindowHooks` and closes its toast window; enable `ToastOverlay` in RootView during system extension pages. Writing `AppModel.toast` alone does not prove visibility; foreground-action regression asserts the toast actually appears (#1862).
-- DEBUG argument names must not match Swift identifiers: enum cases enter Release reflection `strings` and trigger `release.sh` false positives
-  (`Tab.workbench` collided with `-workbench`, renamed `-openWorkbench`). Use `open…` / `show…` names unlike type members and add them to `scripts/release/debug_switches.txt`.
-  Stored properties also collide (2026-10-31, `AgentsListMenu.Actions`.openMonitor vs `-openMonitor` stopped TestFlight 50). For new properties,
-  first build locally `xcodebuild build -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO` and run `python3 scripts/release/debug_switches.py check` on `Release-iphoneos/Persona.app/Persona`.
-  It happened again with `WorkspaceSidebarCard.openAgent` vs `-openAgent` (2026-11-09, #1675 stopped TestFlight 214, renamed `selectAgent` in #2179):
-  name closure properties `select…` / `on…`, not `open…` / `show…`. `@State` / `@Binding` / `@Environment` properties are stored as `_name` and never collide.
-  And again on 2026-11-15 with `openAgent` (two views) and `openMachines` (#8306), so it is now a check:
-  `python3 scripts/test/test_apple_release_switch_names.py` reads the app's sources outside `#if DEBUG` (the conditions as a
-  device Release archive sees them) for stored properties, enum cases, `@objc` names and string literals equal to a name in
-  `scripts/release/debug_switches.txt`. It runs with the other `scripts/test/test_apple*.py` checks before merge.
+- DEBUG argument names must not match Swift identifiers (stored properties, enum cases, `@objc` names): Release reflection
+  `strings` makes `release.sh` refuse the build (`openAgent`, `openMonitor`, `openMachines` stopped TestFlight; #2179, #8306).
+  `scripts/test/test_apple_release_switch_names.py` now fails the collision before merge; name closure properties `select…` / `on…`.
 - Launch-argument defaults are `strings` (`-dev.compact YES` is "YES"). Read booleans / numbers with `bool(forKey:)` / `integer(forKey:)` / `double(forKey:)` like AppStorage,
   not `object(forKey:) as? Bool`, which silently falls back (#1473 `StoredValue` broke `-dev.compact YES`; `CompactListShots` showed cards instead of compact rows, #2147).
 - Live Activities (`docs/apple/live-activity.md`): ActivityKit uses default JSONDecoder for `content-state`; `Date` values start 2001; pass Unix-second numbers.
@@ -2049,7 +2207,7 @@ Formulas / diagrams (`MarkdownRenderer`, `docs/apple/ios.md` ("Math and diagrams
   Earlier SSH pairing worked because navigation pushed another page while the field remained; here it leaves the hierarchy.
 - What works: **the field is empty when it leaves**. Design-system `SecretField` (`DesignSystem/SecretEntry.swift`) is `UITextField` on iOS and clears itself before
   `resignFirstResponder` or leaving its window, retaining the bound value and showing Entered… . SwiftUI `.onChange(of: focus)` clearing is too late when Back is tapped with keyboard open.
-- All tokens, API keys and other-service secrets (not app login passwords) use `SecretField`, never direct `SecureField`.
+- All tokens, API keys and other-service secrets (not app login passwords) use `SecretField` (`SecureField` count: `scripts/test/test_apple_design_rules.py`).
   `ExtensionMarketTests.testASecretFieldIsNotAPassword` / `testManageMarkets` use `PasswordPrompt.assertNone` for system Save Password? (title `保存密码？`, "Save Password?"; button `以后`, "Later").
 - #1598 replaced remaining pairing tokens, provider API keys (manual / extension), Lark bot App Secret, connector hidden login fields (Telegram api_hash / two-factor password, channel tokens),
   permission hidden fields, terminal sudo passwords and email passwords / authorization codes. Email passwords belong to servers, entered once and encrypted by hub;
@@ -2125,6 +2283,12 @@ Screenshots miss user-reported instability and probes can report false jumps; fr
 - Sidebar `NavigationLink(value:)` does not populate bound `path` on iOS 26: when `NavigationSplitView` pushes into detail, `NavigationColumnState.ejectAll` clears `path`,
   leaving the opened page absent. `RootView` width-switching between shell and tabs cannot restore from `path`;
   reopen from separately recorded `dev.openChat`. Shared model paths also fail because the incoming split tree clears them too.
+- The page such a link opens cannot push either (#12035): on the iPad's Settings sheet Appearance & Display opened, `settingsPath` stayed empty, and none of its
+  rows opened anything (the iPhone's one stack was fine). A list in a split opens its pages through `path` (`splitOpen`) with buttons, as the Agents list does
+  (`SettingsListLink`). Two ways of keeping the system's highlight on the open row failed: plain rows with a `tag` in a `List(selection:)` were not
+  selectable in the sheet's list column (VoiceOver read them as text); links of `AnyHashable(page)` in a `List(selection: AnyHashable?)` selected natively,
+  but then the split cleared every path a link or a launch switch set, so those pages opened and went at once (`testLegacySettingsPathsStillOpen` on an
+  iPad). Pushed onto the path, a first page inherits the root's title mode: Settings' root asks for large titles.
 
 ## PiP sources must survive their window, be normally sized, and start on user taps (2026-11-05, #1839)
 
@@ -2375,9 +2539,7 @@ but UIKit still had a page with only Agents Back and empty content.
 - #5743 and #5757 each added `"Run"` to `Localizable.xcstrings`. Each passed `apple_l10n.py check` against its own base, and git merged them
   without a conflict, because the two entries sat at different places in the file. Master then had a duplicate JSON key: `check` failed,
   and Xcode rejects such a catalog.
-- After every merge of `main` into a branch, run `python3 scripts/i18n/apple_l10n.py check`, even when git reported no conflict in the catalog.
-  PR runs (scripts-tests.yml) each see their own base, so only a run on `main` itself catches two PRs that merged close together:
-  run `check` on `main` right after your PR merges, too.
+- `apple_l10n.py check` rejects the duplicate key (CI "Apple catalogs and localization source"): run it after every merge of `main`.
 
 ### An interpolated String looks up a `%@` key the catalog doesn't have (#5544)
 - `String(localized: "Exit code \(code)")` with `code` a `String` (or a regex match's `Substring`) asks for `"Exit code %@"`. The catalog had
@@ -2752,7 +2914,7 @@ The watch only prunes by age. Segments the phone has not confirmed stay up to `u
   `setDeactivatedKeyboard … reason: setDisableBecomeFirstResponder`). The page got taller, the rail's `ViewThatFits` picked a roomier
   child, and since each child is its own subtree, the `Menu`'s button was replaced while the menu morphed out of it.
 - Anything that picks views by the space the keyboard leaves (`ViewThatFits` by height, `if` on a measured height, a size class) must not
-  hold a `Menu`, or must keep it the same view. The VNC rails (`fittingRail` in `apple/Persona/Screen/VNCPage.swift`) measure hidden copies
+  hold a `Menu`, or must keep it the same view. The VNC rails (`fittingRail` in `apple/Modules/ScreenShare/VNCPage.swift`) measure hidden copies
   of their ways in a `ViewThatFits`. The copy shown says which one it is (`onAppear`), and the visible rail is one set of views that only
   changes its spacing, which buttons it shows and whether it scrolls (a `ScrollView` always there, `scrollDisabled` when it fits).
 - The crash needs the menu's morph (iOS 26 and later) and a layout that changes when the keyboard goes. Upright, the VNC top row's
@@ -3110,6 +3272,8 @@ The screenshot banner hides the chats' bars from captures with a secure text fie
 - The view comes out of a `UITextField` with `isSecureTextEntry` (its first subview; iOS 17 renamed its class, so never match the name). Keep the field: setting `isSecureTextEntry` back and forth turns the view's exclusion off and on, measured in place.
 - A view in a second hosting controller inside it takes every touch in its frame: overriding `hitTest` to pass the hosting view's own hits through also dropped the bar's SwiftUI buttons (they hit-test as the hosting view). `accessibilityHidden` on the banner's SwiftUI view left its text in the tree; `accessibilityElementsHidden` on its hosting view removes it.
 - The bar's and the banner's hosting controllers are the same trap as the drawer's sidebar (#4496, above): a copied `colorScheme` is only as new as SwiftUI's last update, and SwiftUI puts the same stale look into the controller's traits. On a phone, the first Agent chat opened drew its header and banner light above the dark chat (2026-11-17, #9829). In a system screenshot that shows as a white banner, and the status bar's text turns dark over it although the app is dark: forcing both hosts light in the simulator gave the same picture. No simulator flow reproduced the stale update (pushes from the list, links, `-showLookBlink`, Home and back, light or dark against the system), so `ScreenshotBannerTests.theBarAndTheBannerFollowTheirWindow` holds a stale page look against the window's. Any view hosted on its own takes its look from its window.
+- Only the bar goes into the layer, never a container that also holds content (2026-12-03, #21246). The Agent header's swap wrapped the whole open header, so a screenshot lost its workflow section (and goal, closeout card, ports, subagents' line) behind a blank block as tall as the header, with the banner in its middle; on screen all was well, so nobody saw it until a user shared one. Everything in the layer is gone from a capture: wrap the fixed rows of the bar (`ChromeBar`), leave rows that grow with content outside, and read the content back from an `XCUIScreen` screenshot with Vision (`ScreenshotBannerUITests.testAgentChatKeepsItsWorkflowSection`).
+- Never fade the capture host itself. SwiftUI's `.opacity` on the representable (a fold, an insertion or removal transition) does not composite it as a group: its opaque backdrop fades with the bar and the banner under it shows through on screen. With the whole header in one host the fold faded the views inside it and the backdrop stayed opaque; once the bar had a host of its own inside the folding header, a screen recording showed a ghost of the face and `nwverse/persona` in the bar on every fold (2026-12-03, #21246). The banner is drawn only at rest (`ChatChrome.moving`). `simctl io recordVideo` frames at 25 fps around the fold show it; screenshots at rest do not.
 
 ## An animation timed by the wall clock jumps over the frame its own tap held up (2026-11-18, #10270)
 
@@ -3165,3 +3329,181 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   thousands of methods (1,883 locations for every `_UIContextMenu*` method) slows the app until the test's own steps time out.
 - In a UI test, a held drag that starts on a menu item is the menu's slide-to-choose on a phone: letting go chose the item under
   the finger and closed the menu. Swipe the menu's own list (`app.collectionViews.containing(.button, identifier: <an item>)`).
+
+
+## Foreground SSH recovery owns its route and pending work (#11671)
+
+- Closing an authenticated SSH session is not enough: a pre-authentication TCP channel has not yet become the saved
+  session. Retain and close that channel too, fail the handshake wait immediately, and leave the final phase idle.
+- An unfinished app-level start must be retired by attempt identity. Removing only the tunnel lets the next foreground
+  caller join the old start; clearing an old task unconditionally can erase its replacement. In-app relay cleanup needs
+  the same ownership: one lease per attempt, retained through pairing adoption.
+- A local HTTP refresh can start before foreground route selection installs the tunnel. Resolve the route before
+  building the request URL and authorization; include conditional reads, which drive Inbox and To-dos, and preserve
+  each request's manager, account and operation id. Wait per hub group, not for every group or for a WebSocket hello.
+- Race the last working SSH route only while restoring a closed tunnel. Racing an already-routed tunnel on every
+  attempt lets a fast SSH path always beat a recovered direct address and defeats the periodic return to direct.
+  Cancel the loser by its owner, so a late completion cannot install a route or close the next recovery's tunnel.
+- Test a server that accepts TCP but never sends its SSH greeting, and use controlled route continuations. Killing
+  an established test sshd session alone does not exercise pending-dial cancellation or foreground request ordering.
+
+## The To-dos foot toolbar and its list (2026-11-22, #10465)
+
+- **A list row's traits belong on its outermost view.** The To-dos rows set `listRowInsets` inside their cell view,
+  under `.swipeActions` and `.contextMenu`, with `.onAppear`, `.onGeometryChange` and `.id` added outside it by the list.
+  The list never read them: every row kept the system's margins on every side, 20 to 30 pt taller than drawn on paper
+  and, on iOS 18 and 27, 20 pt inside the card instead of 16 (iOS 26.3's own 16 hid it sideways). Set last, after the
+  `.id`, the rows came out at the spec's height (a two-line row 101 → 71 pt). The fold line, a `Button` with the
+  modifier on it directly, had honored it all along, which is how the difference showed: measure a row against a
+  line whose insets are known. `TodosV1ListTests.testTheRowsAreCompact` checks the cell's height against its words.
+- **A bottom-bar item whose label changes kind can draw empty.** One `ToolbarItem(placement: .bottomBar)` whose label
+  switched from a `Label` (the Filter at rest) to an `HStack` of the glyph and a `Text` (a choice on) was drawn empty on
+  iOS 26.3. Two items, one per form, chosen on the view, draw both.
+- **A list row does not say it went under a bar.** `onScrollVisibilityChange` never reported the guard line as gone
+  while the navigation bar covered it. Compare the row's `frame(in: .scrollView)` with the list's top inset from
+  `onScrollGeometryChange` instead; a reused cell reports nothing more once off screen, so the last value stands.
+- **Menus on iOS 26 and later carry no accessibility identifiers on their items.** A UI test finds an item of a menu
+  with a fixed order (`.menuOrder(.fixed)`) by its place in the menu's collection view, its identifier first where the
+  OS keeps it.
+- **iOS 18 sets a row's insets only all four at once** (`listRowInsets(.horizontal, …)` is iOS 26):
+  `SystemCompat.listRowHorizontalInsets` leaves iOS 18's headers at the system's.
+- **Back from a page without the foot toolbar, a list at its very end sat lower** (iOS 27.2, 52 pt in the UI test):
+  while the pushed page is in front the list's foot inset loses the toolbar, the list is held to that shorter end, and
+  the toolbar's inset comes back without moving it up again. `TodoListView.backToTheEnd` scrolls a list that rested at
+  its end to its last row's top for a second after the pop, which the list cannot reach, so it stops at its end;
+  `testTheListStaysWhereItRested` swipes to the end and fails without it. Where the list rested is read when a scroll
+  phase ends; a move the page makes itself (`scrollTo`, a search narrowing the list) ends none, so it clears the value
+  (`TodoListSight.moved`), or Back would pull a list the page had moved to its end.
+- **A section header's id scrolls its rows to the top, not the header.** `ScrollViewProxy.scrollTo(<header id>,
+  anchor: .top)` in an inset grouped `List` left the header under the navigation bar. To put a list at its top, scroll
+  its first row to the foot of what is in sight (`anchor: .bottom`): the list cannot go that far up and stops at its top.
+- **Under an inline title, iOS 18's search drawer starts hidden** until a pull (the placement `pageSearchable` picks),
+  so a calm list showed no way to search. `.navigationBarDrawer(displayMode: .always)` keeps it shown.
+
+## Deleting a never-compiled branch moves the source-reading tests (2026-11-23, #13399)
+
+- The tests and scripts that read Swift source as text count lines inside every `#if` branch, compiled or not:
+  `TokenRatchetTests` (literal design values), `ContinuousMotionTests` (its loop registry) and the perf and isolation
+  baselines. So deleting dead `os(macOS)` branches lowered a file's `rawSymbol` count and left a registry entry whose
+  only loop was the Mac's: both tests fail until the baseline or registry is lowered in the same PR. `SheetCloseTests`
+  is the one that already skipped Mac-only branches (`iPhoneSource`).
+- A mechanical deletion can still leave a compiler warning behind: a `var` that only the removed branch mutated
+  (`ExtensionPageView.updateVisibility`). Read the build's warnings for the changed files, not only its errors.
+- `scripts/test/test_apple_no_macos_branches.py` keeps new `os(macOS)` and `canImport(AppKit)` branches and
+  `import AppKit` out of the app targets, `Shared/` and the tests. Packages whose `Package.swift` declares a macOS
+  platform are left out: the Persona Link helper builds `PersonaScreenCore` for macOS, so a branch there is live.
+- A condition is decided by the platforms its folder builds for, not by the platforms Apple has: `apple/Persona/` builds
+  for iOS and visionOS only (the Vision app compiles it too), `Shared/` for those and watchOS, the tests for iOS. So
+  `#if os(iOS) || os(visionOS)` in `apple/Persona/` is always true and its `#else` never compiles, and
+  `canImport(UIKit)` is true everywhere; write no such branch. Check a folder's platforms in `apple/project.yml`
+  (every target's `sources`) before assuming: `LiveActivity/`, `PersonaShare/` and `PersonaNotify/` build for visionOS
+  too.
+- Members a deletion leaves constant (a `Bool { false }`, a modifier that returns `self`, a parameter only ever passed
+  its default) go with it, or the next reader keeps working around a Mac that is not there (#13399's last PR removed
+  `MacHover`, `MacSelectingList`, `DeferredDefaults`, `StyleSpec.MacChrome` and `kbOpenEntry`, which nothing set).
+
+## An App Shortcut inside `#if` is never registered (#17789, 2026-11-28)
+
+The App Intents metadata extractor reads `AppShortcutsProvider.appShortcuts` from the compiler's constant values and
+drops every `AppShortcut` wrapped in `#if` inside the builder, whichever branch is active, with no warning. The Swift
+list still had ten entries (`appShortcuts.count == 10` passed), but `Persona.app/Metadata.appintents/extract.actionsdata`
+held seven: Call Persona and Start Meeting had never reached the iPhone's Spotlight, Siri or Settings › Action Button.
+Put the `#if` around the whole provider (one list per platform) and check the built metadata, not the Swift list:
+`MessagePersonaIntentTests.theBuiltMetadataListsEveryAppShortcut` reads the hosting app's own `extract.actionsdata`.
+
+## A page's `.statusBarHidden` goes nowhere under an always-shown window (#18225, 2026-11-29)
+
+The image viewer hid its bars and said `.statusBarHidden(true)`, its cover's controller answered
+`prefersStatusBarHidden == true`, and the status bar stayed. The status bar belongs to the topmost shown window's
+controller: the toasts' window (`ToastWindow`, level normal + 1) is always shown, and its plain hosting controller said
+no. A cover presented over full screen also leaves the status bar to the page under it unless it captures it
+(`modalPresentationCapturesStatusBarAppearance`). The toasts' controller now decides as UIKit would in the shell's
+window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their
+`childForStatusBar…`), and the page asks every window of its scene again once its cover's answer has changed: SwiftUI
+gives the cover its new answer a moment late, and windows asked before that kept the old one
+(`PagerScrollView.followStatusBar`). To see who decides, list the scene's windows with
+their level, `isHidden` and root controller's answer (the runtime CLI's `viewerStatusBar`): a hand-made UIKit cover with the
+zoom transition hid the status bar fine, which pointed away from SwiftUI.
+
+## A frame read after `ignoresSafeArea` is the safe part (#18225, 2026-11-29)
+
+`onGeometryChange` put after `.ignoresSafeArea()` on the image viewer's pager reported the frame inside the safe area
+(778 pt of an 874 pt screen), not the full screen it draws on, with the safe area in its proxy's `safeAreaInsets`;
+the bars' cover computed from it came out short by the status bar. Add the insets back (`ImageViewer.obscured`), and
+read the measured numbers through a debug probe before guessing (a named coordinate space changed nothing).
+
+## Extension refreshes must not undo navigation
+
+A background extension-page read can finish after a user selects a different space. Fence page reads, action answers,
+and their fallback reads with the foreground generation before replacing the view or presenting a link. An older
+completion must neither clear a newer action's busy state nor roll back its tab highlight. Restore authoritative tab
+selection after failure, cancellation or an answer that did not switch tabs, so the same choice remains retryable.
+Native space navigation follows track data; an optional extension navigation contribution is not a data capability.
+
+Tab highlighting needs its own monotonically increasing selection identity, captured synchronously on tap. Equality of
+values does not establish ownership when a user chooses B, A, then B again. Use the same model-owned preparation path
+for HTTP and displayed stream tabs so obsolete completions cannot restore a newer highlight or present their effects.
+
+## `JSONSerialization` overflows a 512 KB worker stack on deep MetricKit call stacks (#18817, 2026-11-30)
+
+`DevMetrics.scrubbed(_:)` previously parsed MetricKit diagnostic JSON with `JSONSerialization.jsonObject(with:)`, walked
+it recursively in Swift, and re-serialized it with `JSONSerialization.data(withJSONObject:options: [.sortedKeys,
+.prettyPrinted, .withoutEscapingSlashes])` on MetricKit's 512 KB background delivery queue. Each frame in a MetricKit
+`callStackTree` adds two JSON containers (the frame object and its `subFrames` array):
+
+- With `.sortedKeys`, Foundation's `_writeJSONObject` / `_writeJSONArray` sorts keys at every level through
+  `CFSortIndexes` → `CFStringCompareWithOptionsAndLocale` → `ucol_strcoll`, using ~4.3 KB of stack per call-stack frame
+  and hitting the stack guard (`SIGBUS`) around **118 call-stack frames** — routine for SwiftUI stacks.
+- Even without `.sortedKeys`, recursive `JSONSerialization.data` still overflows a 512 KB stack around 250–600 frames,
+  and `JSONSerialization.jsonObject` throws at Foundation's 512-container limit (~253 frames), silently discarding valid
+  deep crash stacks to `{}`.
+- Never round-trip arbitrary nested system trees (like `MXDiagnosticPayload`) through recursive `JSONSerialization` on a
+  512 KB worker thread. Scrub them with an iterative heap-backed JSON scanner (`DevMetrics.scrubbed(_:)`), skip payloads
+  already on disk before scrubbing, and run `jsonRepresentation()` on a larger-stack worker thread (`DevModeTests` tests
+  a 600-frame `callStackTree` on a 512 KB `pthread`).
+
+## A bar under a list loses height to it when the keyboard is up (2026-12-01, #19500)
+
+In a `VStack` holding a `List` and a bar under it (a space's composer, its failed first message and privacy line), the
+stack offers the less flexible bar only part of the height first; with the keyboard up the page is short, and the bar's
+text was cut to one line with an ellipsis (the Liquid Glass start error, then the privacy line). Give the bar
+`.layoutPriority(1)`, so the list, which scrolls, gives up the height, and keep a reason that must be read whole with
+`.fixedSize(horizontal: false, vertical: true)`, as the BeautifulUI note already did.
+
+## A filtered list landing keeps a held chat, and must keep what that chat shows (2026-12-03, #21412)
+
+On a hub with several assistants the Agents list is the current assistant's (`RuntimeSessionLists.managed`), and its
+complete landing (`landCompleteSessionList`) clears every row it does not list. `retainHeldSessionRows` (#8766) kept an
+open chat of another manager, but only its own row: a launch onto such a chat, a notification or `-openSession`, lost
+its space's other tabs as soon as the current assistant's list landed, and the strip showed one tab. It went unnoticed
+because the order hid it. While the Agents list was built at launch its own load came before the hub's roster, so it
+was unfiltered. #8581 left the list unbuilt until seen, and the filtered landing came after the socket's lists.
+A filtered landing now keeps the held chat's space-mates of its manager too (`keepSpaceMates`). When something is kept
+across a filtered landing for a view, keep everything that view reads around it, and test the landing itself
+(`SessionListTests.aFilteredCompleteLandingKeepsTheOpenChatsSpaceMates`), not only the order it happened to come in.
+
+## A held list row drags only with the menu's own preview (2026-12-06, #23285)
+
+A SwiftUI `List` row with `.onMove` drags on a long press outside edit mode (iOS 18), and its `.contextMenu` can share
+that press: the menu opens, and a finger that moves on drags the row instead. That handoff holds only when the menu
+lifts the row itself. With a custom `preview:` (the sidebar's last-message card), a move after the menu opened stayed in
+the menu, the release left it open and the row never moved; a probe of four setups at two hold times showed it
+(`SidebarRowMenu` drops the preview on rows the user can arrange). Two traps in the UI tests that check it: XCUITest's
+`press(forDuration:thenDragTo:)` at `.slow` moves once and then holds still, and when that move falls inside the menu's
+opening animation it is swallowed (4 of 4 failed at one hold time, the same tries passed in another run); a steady
+80 pt/s drag, which keeps moving as a finger does, moved the row 9 of 9 times at every hold. And a drag towards an open
+menu (a row high on the screen opens its menu below it) slides over the menu's items, as any iOS menu does: drag away
+from the menu. To see what a drag did, record it (`simctl io recordVideo` from a marker file the test writes, frames
+with ffmpeg) or export the failing test's screen recording from its `.xcresult`.
+
+## A `TimelineView(.explicit)` starts at its first date, not at now (#18249)
+
+The expired prompt cache line over an Agent's composer was drawn in `TimelineView(.explicit([expiry])) { context in
+if context.date >= expiry { … } }`, and showed right after a reply although the cache had an hour left. The first
+`context.date` an explicit schedule hands its content is the schedule's first date, even one an hour ahead, so the
+comparison was true from the first frame. Comparing the real clock instead (`Date() >= expiry`), or putting
+`Date.distantPast` first in the schedule, drew nothing at first, but in a hosted probe on the iOS 26.0 simulator neither
+was drawn again at the expiry, so the line never came. A `.task(id: expiry)` that sleeps until the expiry and then sets
+state (as the web's timer does) shows it on time, and a later expiry restarts the task; `PersonaTests/PromptCacheNoteTests`
+hosts the note in a window and checks all three. A view that must change at a moment in time: sleep to it in a task
+keyed by that moment, and test the hosted view, since a check of the expiry logic alone passed throughout.

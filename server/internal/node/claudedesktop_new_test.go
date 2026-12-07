@@ -1,18 +1,19 @@
-//go:build !windows
-
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -48,8 +49,8 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 		a.seeds = append(a.seeds, fakeSeed{claude, dir, id, title})
 		a.mu.Unlock()
 		writeTranscript(t, home, dir, id, time.Now(),
-			`{"type":"custom-title","customTitle":"`+title+`","sessionId":"`+id+`"}`,
-			`{"type":"user","uuid":"u1","timestamp":"2026-11-12T09:00:00Z","cwd":"`+dir+`","sessionId":"`+id+`","message":{"role":"user","content":"<command-name>/rename</command-name>"}}`)
+			fmt.Sprintf(`{"type":"custom-title","customTitle":%q,"sessionId":%q}`, title, id),
+			fmt.Sprintf(`{"type":"user","uuid":"u1","timestamp":"2026-11-12T09:00:00Z","cwd":%q,"sessionId":%q,"message":{"role":"user","content":"<command-name>/rename</command-name>"}}`, dir, id))
 		return nil
 	}
 	openDesktopLink = func(_ context.Context, link string) error {
@@ -65,7 +66,7 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 			a.modes[id] = mode
 			a.mu.Unlock()
 			if !noImport {
-				writeDesktopEntry(t, a.index, id, id, false, nil, `,"cwd":"`+a.dirOf(id)+`"`)
+				writeDesktopEntry(t, a.index, id, id, false, nil, fmt.Sprintf(`,"cwd":%q`, a.dirOf(id)))
 			}
 		case strings.HasPrefix(link, "claude://claude.ai/epitaxy/local_"):
 			id := strings.TrimPrefix(link, "claude://claude.ai/epitaxy/local_")
@@ -154,6 +155,9 @@ func fakeClaudeOnPath(t *testing.T) string {
 	t.Helper()
 	bin := t.TempDir()
 	p := filepath.Join(bin, "claude")
+	if runtime.GOOS == "windows" {
+		p += ".exe"
+	}
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +183,8 @@ func startDesktop(t *testing.T, n *Node, params map[string]any) (proto.Session, 
 }
 
 // New Agent with the desktop app's launcher starts the session in the app: the CLI writes it with a local command only
-// (named after the first message), the app imports it at its resume link, and the first message goes to the inbox of
-// the claude the app starts for it. No terminal is asked for anything.
+// (named after its folder, not the first message), the app imports it at its resume link, and the first message goes
+// to the inbox of the claude the app starts for it. No terminal is asked for anything.
 func TestNewAgentWithTheDesktopLauncherStartsTheSessionInTheApp(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
@@ -225,11 +229,11 @@ func TestNewAgentWithTheDesktopLauncherStartsTheSessionInTheApp(t *testing.T) {
 			return ok
 		})
 	}()
-	if !validID(s.SessionID) || s.Cwd != dir || s.Title != "整理 本周的" || s.SourceKind != proto.SourceClaudeDesktop || s.Launcher != "" {
+	if !validID(s.SessionID) || s.Cwd != dir || s.Title != "report" || s.SourceKind != proto.SourceClaudeDesktop || s.Launcher != "" {
 		t.Fatalf("session: %+v", s)
 	}
 	seeds := app.seeded()
-	if len(seeds) != 1 || seeds[0] != (fakeSeed{claude, dir, s.SessionID, "整理 本周的"}) {
+	if len(seeds) != 1 || seeds[0] != (fakeSeed{claude, dir, s.SessionID, "report"}) {
 		t.Fatalf("seeded: %+v (claude %s)", seeds, claude)
 	}
 	if links := app.opened(); len(links) == 0 || links[0] != "claude://resume?session="+s.SessionID {
@@ -240,8 +244,10 @@ func TestNewAgentWithTheDesktopLauncherStartsTheSessionInTheApp(t *testing.T) {
 	if content, _ := users[0]["message"].(map[string]any)["content"].(string); !strings.Contains(content, "整理  本周的\n周报") {
 		t.Fatalf("first message: %v", users[0])
 	}
-	if c := herdrAsked(f); c != "" {
-		t.Fatalf("herdr was asked to start or type something: %s", c)
+	for _, c := range f.trace() {
+		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
+			t.Fatalf("herdr was asked to start or type something: %s", c)
+		}
 	}
 }
 
@@ -262,8 +268,8 @@ func TestADesktopStartMakesANewFolder(t *testing.T) {
 	}
 }
 
-// The apps start with no first message and send it after (async): the session is named after the start's name hint,
-// and the message, sent as any message, goes to the inbox of the claude the app starts for it.
+// The apps start with no first message and send it after (async): the session is seeded under its folder's name, not
+// the start's name hint, and the message, sent as any message, goes to the inbox of the claude the app starts for it.
 func TestADesktopStartNamedAfterItsHintTakesTheFirstMessageAfter(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
@@ -277,13 +283,16 @@ func TestADesktopStartNamedAfterItsHintTakesTheFirstMessageAfter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Title != "周报" || len(app.seeded()) != 1 || app.seeded()[0].title != "周报" {
+	if s.Title != filepath.Base(dir) || len(app.seeded()) != 1 || app.seeded()[0].title != filepath.Base(dir) {
 		t.Fatalf("session %+v, seeded %v", s, app.seeded())
 	}
 	if links := app.opened(); len(links) != 1 {
 		t.Fatalf("a message was sent with no first message: %v", links)
 	}
-	if err := waitSend(t, sendWithin(context.Background(), n, s.SessionID, "周报\n整理")); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	params, _ := json.Marshal(map[string]any{"session_id": s.SessionID, "text": "周报\n整理", "client_msg_id": newUUID()})
+	if _, err := n.handle(ctx, "session.send", params); err != nil {
 		t.Fatalf("first message: %v", err)
 	}
 	if in := app.inbox(s.SessionID); in == nil || len(in.users()) != 1 {
@@ -299,7 +308,7 @@ func TestTheDesktopLauncherNeedsNoTerminalEngine(t *testing.T) {
 	fakeClaudeOnPath(t)
 	shellLaunchers(t)
 	dir := t.TempDir()
-	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": "claude-desktop"})
+	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": "claude-desktop", "task_instructions": "Keep the task scope."})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -325,14 +334,14 @@ func TestTheDesktopLauncherIsOfferedWhereTheAppKeepsSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, added := n.withDesktopLauncher([]proto.Launcher{{Name: "claude"}})
-	if !added || len(list) != 2 || list[1] != (proto.Launcher{Name: "claude-desktop", Source: "claude_desktop", Agent: "claude"}) {
+	if !added || len(list) != 2 || list[1] != (proto.Launcher{Name: "claude-desktop", Source: "claude_desktop", Agent: "claude", DisplayName: "Claude Desktop"}) {
 		t.Fatalf("list %+v", list)
 	}
 	if !n.knownLauncher(context.Background(), "claude-desktop") {
 		t.Fatal("not known")
 	}
 	models, err := n.launcherModels(context.Background(), "claude-desktop", "", false)
-	if err != nil || models.Agent != "claude" || len(models.Models) != 0 || models.Locked == "" {
+	if err != nil || models.Agent != "claude" || len(models.Models) != 0 || models.Locked != "" {
 		t.Fatalf("models %+v, %v", models, err)
 	}
 	if c := n.launcherCheck(context.Background(), "claude-desktop"); c.Error != desktopCheckMsg {
@@ -342,7 +351,7 @@ func TestTheDesktopLauncherIsOfferedWhereTheAppKeepsSessions(t *testing.T) {
 	// No claude where the node looks: not offered (a machine-wide one, outside the test's home, skips this part).
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", home)
-	if _, err := claudeExecutable(); err == nil {
+	if _, err := desktopClaudeCLI(); err == nil {
 		t.Log("a claude is installed machine-wide: the no-claude case is not checked here")
 	} else if _, added := n.withDesktopLauncher(nil); added {
 		t.Fatal("offered without a claude")
@@ -367,7 +376,7 @@ func TestADesktopStartWithNoFolderRunsInTheScratchFolder(t *testing.T) {
 	// Code holds a project and the scratch folder, Elsewhere one project: Code is where the projects are.
 	for i, cwd := range []string{filepath.Join(projects, "a"), filepath.Join(other, "c"), filepath.Join(projects, desktopScratchName)} {
 		id := strings.Replace("ffffffff-0000-4000-8000-00000000000x", "x", string(rune('1'+i)), 1)
-		writeDesktopEntry(t, app.index, id, id, false, nil, `,"cwd":"`+cwd+`"`)
+		writeDesktopEntry(t, app.index, id, id, false, nil, fmt.Sprintf(`,"cwd":%q`, cwd))
 	}
 	if got, want := n.desktopScratchDir(), filepath.Join(projects, desktopScratchName); got != want {
 		t.Fatalf("scratch %s, want %s", got, want)
@@ -442,7 +451,7 @@ func TestADesktopStartRefusesWhatTheAppCannotRun(t *testing.T) {
 	t.Cleanup(func() { desktopImportWait = old })
 	_, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi"})
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != desktopOpenFailed {
+	if !errors.As(err, &re) || re.Code != "desktop_start_incomplete" || !strings.Contains(string(re.Data), `"cause_code":"`+desktopOpenFailed+`"`) {
 		t.Fatalf("not imported: %v", err)
 	}
 	if links := app.opened(); len(links) != 1 { // nothing sent to a session the app does not have
@@ -453,6 +462,9 @@ func TestADesktopStartRefusesWhatTheAppCannotRun(t *testing.T) {
 // The CLI writes the new session with a local command only, in its folder, without what would make it another
 // claude's (a running Claude Code's variables, the assistant's) or put it where the app does not look.
 func TestTheDesktopSeedRunsALocalCommandOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the native Windows seed is covered by TestWindowsDesktopSeedArguments")
+	}
 	bin, out := t.TempDir(), filepath.Join(t.TempDir(), "seen")
 	claude := filepath.Join(bin, "claude")
 	script := "#!/bin/sh\n{ pwd; for a in \"$@\"; do echo \"arg:$a\"; done; env; } > " + out + "\n"
@@ -501,6 +513,124 @@ func TestTheDesktopSeedRunsALocalCommandOnly(t *testing.T) {
 // The app lowers bypassPermissions to acceptEdits for a session it imports and keeps auto (#9350), so a start with no
 // mode, or bypassPermissions, is imported in auto; default, acceptEdits and auto are imported as asked. The mode is on
 // the transcript before the app is asked to import it.
+func TestClaudeDesktopNewPlanMode(t *testing.T) {
+	for _, tc := range []struct{ name, version, state string }{
+		{"missing", "", proto.ClaudePluginNotInstalled},
+		{"outdated", "0.2.0", proto.ClaudePluginOutdated},
+		{"disabled", "0.3.0", proto.ClaudePluginDisabled},
+		{"installed", "0.3.0", proto.ClaudePluginInstalled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, home := testNode(t)
+			n.dir = t.TempDir()
+			app := newFakeDesktopApp(t, home)
+			fakeClaudeOnPath(t)
+			shellLaunchers(t)
+			st := proto.ClaudePlugin{State: tc.state, Bundled: "0.3.0", Version: tc.version,
+				ConfigDirs: []proto.ClaudePluginDir{{Path: filepath.Join(home, ".claude"), State: tc.state}}}
+			b, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(n.dir, claudeplugin.StatusFile), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := startDesktop(t, n, map[string]any{"cwd": home, "launcher": "claude-desktop", "permission_mode": "plan", "plan_then": "acceptEdits"})
+			if tc.state != proto.ClaudePluginInstalled {
+				if !isRefusal(err, "readonly_unsupported") || len(app.seeded()) != 0 {
+					t.Fatalf("unsupported plan start: session=%+v, err=%v", s, err)
+				}
+				return
+			}
+			if err != nil || app.importedMode(s.SessionID) != "plan" {
+				t.Fatalf("plan import: mode=%q, err=%v", app.importedMode(s.SessionID), err)
+			}
+			if got := n.planThen(s.SessionID); got != "acceptEdits" {
+				t.Fatalf("plan approval will use %q, want acceptEdits", got)
+			}
+			resumed, err := n.resumeDesktopSession(context.Background(), runtimeStartParams{Resume: s.SessionID, PermissionMode: "plan"})
+			if err != nil || resumed.SessionID != s.SessionID {
+				t.Fatalf("plan resume: session=%+v, err=%v", resumed, err)
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopPlanStampFailurePreventsImport(t *testing.T) {
+	n, home := testNode(t)
+	n.dir = t.TempDir()
+	app := newFakeDesktopApp(t, home)
+	fakeClaudeOnPath(t)
+	st := proto.ClaudePlugin{Version: "0.3.4", Bundled: "0.3.4",
+		ConfigDirs: []proto.ClaudePluginDir{{Path: filepath.Join(home, ".claude"), State: proto.ClaudePluginInstalled}}}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(n.dir, claudeplugin.StatusFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedDesktopSession = func(_ context.Context, _, dir, id, _ string) error {
+		writeTranscript(t, home, dir, id, time.Now(), `{"type":"custom-title","customTitle":"Plan"}`)
+		return nil
+	}
+	ctx := context.Background()
+	params := runtimeStartParams{Cwd: home, PermissionMode: proto.ModePlan}
+	s, err := n.newDesktopSession(ctx, params)
+	if s == nil {
+		t.Fatalf("start lost its seeded session: %v", err)
+	}
+	checkDesktopCreationError(t, err, s.SessionID)
+	params.Resume = s.SessionID
+	_, err = n.resumeDesktopSession(ctx, params)
+	checkDesktopCreationError(t, err, s.SessionID)
+	if handled, err := n.sendThroughDesktopApp(ctx, s.SessionID, "continue", nil); !handled || err == nil {
+		t.Fatalf("send to pending plan: handled=%v, err=%v", handled, err)
+	}
+	if links := app.opened(); len(links) != 0 {
+		t.Fatalf("opened Desktop after a failed stamp: %v", links)
+	}
+	writeTranscript(t, home, home, s.SessionID, time.Now(), `{"type":"user","permissionMode":"plan"}`)
+	if _, err := n.resumeDesktopSession(ctx, params); err != nil || app.importedMode(s.SessionID) != proto.ModePlan {
+		t.Fatalf("retry with an already stamped transcript: mode=%q, err=%v", app.importedMode(s.SessionID), err)
+	}
+}
+
+func TestClaudeDesktopNewPlanLiveCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, entrypoint           string
+		capable, authorized, stale bool
+		want                       bool
+	}{
+		{"capable", "claude-desktop", true, true, false, true},
+		{"third party", "claude-desktop-3p", true, true, false, true},
+		{"legacy", "claude-desktop", false, true, false, false},
+		{"unauthorized", "claude-desktop", true, false, false, false},
+		{"stale", "claude-desktop", true, true, true, false},
+		{"terminal", "cli", true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, home := testNode(t)
+			n.dir = t.TempDir()
+			writeClaudeProc(t, home, os.Getpid(), map[string]any{"sessionId": sidA, "cwd": home,
+				"kind": "interactive", "entrypoint": tc.entrypoint, "status": "idle"})
+			n.ccPlugins.polled(sidA, os.Getpid(), "0.3.0", "", ccPluginCaps{permissions: tc.capable}, tc.authorized, false, ccPluginEffort{})
+			if tc.stale {
+				n.ccPlugins.mu.Lock()
+				n.ccPlugins.sessions[sidA].poll = nil
+				n.ccPlugins.sessions[sidA].seen = time.Now().Add(-2 * ccPluginStale)
+				n.ccPlugins.mu.Unlock()
+			}
+			if got := n.desktopPlanReady(""); got != tc.want {
+				t.Fatalf("new plan readiness=%v, want %v", got, tc.want)
+			}
+			if got := n.desktopPlanReady(sidA); got != tc.want {
+				t.Fatalf("resume plan readiness=%v, want %v", got, tc.want)
+			}
+			if n.desktopPlanReady(sidB) {
+				t.Fatal("another session's plugin authorized a resume")
+			}
+		})
+	}
+}
+
 func TestADesktopStartIsImportedInAutoMode(t *testing.T) {
 	n, home := testNode(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
@@ -541,6 +671,10 @@ func TestStampDesktopModeKeepsTheRestOfTheTranscript(t *testing.T) {
 	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	beforeStat, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := stampDesktopMode(path, "auto"); err != nil {
 		t.Fatal(err)
 	}
@@ -551,8 +685,8 @@ func TestStampDesktopModeKeepsTheRestOfTheTranscript(t *testing.T) {
 	if string(b) != want {
 		t.Fatalf("stamped:\n%s\nwant:\n%s", b, want)
 	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
-		t.Errorf("mode %v", st.Mode().Perm())
+	if st, _ := os.Stat(path); st.Mode().Perm() != beforeStat.Mode().Perm() {
+		t.Errorf("mode %v, want original %v", st.Mode().Perm(), beforeStat.Mode().Perm())
 	}
 
 	if err := os.WriteFile(path, []byte(`{"type":"custom-title","customTitle":"x"}`+"\n"), 0o600); err != nil {
@@ -560,6 +694,34 @@ func TestStampDesktopModeKeepsTheRestOfTheTranscript(t *testing.T) {
 	}
 	if err := stampDesktopMode(path, "auto"); err == nil {
 		t.Fatal("a transcript with no user line was stamped")
+	}
+}
+
+// A new session of the app is written under its folder's name, never its first message or the start's name hint: the
+// transcript's title is the one the app and the lists show, and a long instruction made an unreadable one. The manager
+// names it from that message with the model once the start has ended (assistant/desktop_start_naming.go, #13728). The
+// first message itself is TestNewAgentWithTheDesktopLauncherStartsTheSessionInTheApp's.
+func TestADesktopStartIsSeededUnderItsFolderNotItsFirstMessage(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	app := newFakeDesktopApp(t, home)
+	fakeClaudeOnPath(t)
+	shellLaunchers(t)
+	dir := filepath.Join(t.TempDir(), "export-fix")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const hint = "用中文工作，最后用中文汇报。帮我把 PDF 导出时丢失图片的问题修一下"
+	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": "claude-desktop", "name_hint": hint})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	seeds := app.seeded()
+	if len(seeds) != 1 || seeds[0].title != "export-fix" || s.Title != "export-fix" {
+		t.Fatalf("seeded %+v, session title %q: want the folder's name", seeds, s.Title)
+	}
+	if b, err := os.ReadFile(findTranscript(t, home, s.SessionID)); err != nil || strings.Contains(string(b), "PDF") {
+		t.Fatalf("the first message is in the seeded transcript (%v):\n%s", err, b)
 	}
 }
 

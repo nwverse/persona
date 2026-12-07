@@ -23,7 +23,7 @@ type MachineTrust interface {
 }
 
 // pendingAssistantMachine names a computer to confirm when the main conversation has no confirmed computer.
-// The pending list can include other managers' computers: only offer one of our own, excluding work computers.
+// The pending list can include other managers' computers: only offer one of our own.
 // Read it fresh so confirmation or deletion is reflected without waiting for the authorization cache to expire.
 func (s *Service) pendingAssistantMachine(ctx context.Context) (Device, bool) {
 	if s.trustSrc == nil || s.devs == nil {
@@ -35,7 +35,7 @@ func (s *Service) pendingAssistantMachine(ctx context.Context) (Device, bool) {
 	}
 	var chosen Device
 	for _, d := range s.devs.List() {
-		if d.ID == "" || d.Trust == "work" || !slices.Contains(pending, d.ID) {
+		if d.ID == "" || !slices.Contains(pending, d.ID) {
 			continue
 		}
 		if chosen.ID == "" || d.ID < chosen.ID {
@@ -161,7 +161,7 @@ func (s *Service) trustChanged(ctx context.Context, before, now []string) {
 	go func() { // off the hub's event loop: a node's answer can take seconds
 		ctx := context.WithoutCancel(ctx)
 		for _, id := range added {
-			s.pushManaged(ctx, id)
+			s.models().PushManaged(ctx, id)
 		}
 	}()
 }

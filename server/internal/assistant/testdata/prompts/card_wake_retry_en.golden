@@ -1,0 +1,11 @@
+The previous turn left this card unhandled. Take action in this turn. Check whether the user's choice was already carried out before proceeding, and tell the user the result.
+
+The owner chose A.
+
+The previous turn left this card unhandled. Take action in this turn. Answer with interaction_answer. If the user must decide, call ask_escalate with this card's interaction_id.
+
+interaction_id=ix_example
+
+The previous turn left this card unhandled. Take action in this turn. Answer with interaction_answer. If the user must decide, call ask_escalate with todo_id=todo_example.
+
+interaction_id=ix_example

@@ -57,6 +57,13 @@ import PersonaWire
         patrol.effort = nil
         let saved = try await api.saveTask(patrol)
         #expect(!saved.enabled && saved.effort == nil && saved.nextRun == nil)
+
+        let createdAsked = try await api.saveTask(APIClient.ScheduledTask(title: "巡检", prompt: "看看", repeats: .interval, everyMinutes: 30))
+        #expect(createdAsked.pushesOnlyAsked)
+        let createdEvery = try await api.saveTask(APIClient.ScheduledTask(title: "早报", prompt: "写早报", repeats: .daily, push: ""))
+        #expect(!createdEvery.pushesOnlyAsked)
+        let createdOnce = try await api.saveTask(APIClient.ScheduledTask(title: "", prompt: "提醒我", repeats: .once, at: .now.addingTimeInterval(600)))
+        #expect(!createdOnce.pushesOnlyAsked)
         #expect(!(try await api.scheduleRuns()).isEmpty)
         #expect(!(try await api.assistantMemory()).isEmpty)
         #expect(!(try await api.todos()).isEmpty, "task samples are bundled, not just scheduled routines")
@@ -85,7 +92,66 @@ import PersonaWire
         _ = try await api.mailAccounts()
     }
 
+    @Test func healthIntakeLoadsRecordsAndUndoesWithoutResurrectingARetry() async throws {
+        let before = try await api.healthIntake()
+        #expect(before.water.today == 750)
+        #expect(before.protein.today == 36)
+        let draft = HealthIntake.Draft(kind: .water)
+        let logged = try await api.recordHealthIntake(draft)
+        #expect(logged.today.water == 1000)
+        #expect(logged.entry?.amount == 250)
+        let repeated = try await api.recordHealthIntake(draft)
+        #expect(repeated.today.water == 1000)
+        #expect(repeated.entry?.id == draft.id)
+        let undone = try await api.undoHealthIntake(draft.id)
+        #expect(undone.today.water == 750)
+        #expect(try await api.undoHealthIntake(draft.id).today.water == 750)
+        let tombstone = try await api.recordHealthIntake(draft)
+        #expect(tombstone.entry?.deletedAt != nil)
+        #expect(tombstone.today.water == 750)
+        let final = try await api.healthIntake()
+        #expect(final.water.entries.count == before.water.entries.count)
+        #expect(final.days.last?.water == final.water.today)
+    }
+
+    @Test func intakeDetailsOpenBothKindsAndSettingsFromTheBundledPages() async throws {
+        for kind in [HealthIntake.Kind.water, .protein] {
+            let first = try await api.pluginUI(HealthIntakeUI.id, HealthIntakeUI.page, context: .here().forPage(),
+                                               state: HealthIntakeUI.state(kind))
+            let view = try #require(first.view)
+            #expect(view.title?.isEmpty == false)
+            #expect(!view.sections.isEmpty)
+            let settings = try await api.pluginUI(HealthIntakeUI.id, HealthIntakeUI.page, context: .here().forPage(),
+                                                  state: view.state, action: "settings")
+            let state = try JSON.decoder.decode(JSONValue.self, from: Data(#require(settings.view?.state).utf8))
+            #expect(state["kind"]?.string == kind.rawValue)
+            #expect(state["edit"]?.bool == true)
+            let action = try await api.pluginUI(HealthIntakeUI.id, HealthIntakeUI.page, context: .here().forPage(),
+                                                state: view.state, action: "log", values: ["amount": "10"])
+            #expect(action.view == view)
+            #expect(action.toast?.isEmpty == false)
+        }
+    }
+
     /// Times are moved to now: the demo never looks days old.
+    /// Today's tokens are one sum wherever the demo says them (#23628), as a hub's are: the calendar's today, today's hours
+    /// added up and the pace's today; the hour under way counts only as far as it has got, so the Resources curve's last
+    /// stretch is a slope, not a step.
+    @Test func todaysTokensAgreeAcrossTheUsageRoutes() async throws {
+        let hours = try await api.usageHours(7)
+        let days = try await api.usageDays(7)
+        let last = try #require(hours.hours.last)
+        let fromHours = hours.hours.filter { $0.date == last.date }.reduce(Int64(0)) { $0 + $1.tokens.total }
+        let pace = try #require(hours.pace)
+        #expect(pace.today == fromHours)
+        let today = try #require(days.days.last).tokens.total
+        // The two requests a moment apart: the hour under way has grown by that moment's share of it.
+        #expect(abs(today - fromHours) <= max(1, fromHours / 100), "days \(today), hours \(fromHours)")
+        // The last hour is the one under way: it started within the hour, by this clock.
+        let elapsed = Date.now.timeIntervalSince1970 - Double(last.t)
+        #expect(elapsed >= 0 && elapsed <= 3600)
+    }
+
     @Test func timesAreCurrent() async throws {
         let sessions = try await api.sessions()
         let newest = sessions.compactMap(\.updatedAt).max()
@@ -107,11 +173,29 @@ import PersonaWire
         }
     }
 
+    /// The demo accepts the new sparse permission write, but does not turn other or mixed assistant writes into false successes.
+    @Test func assistantPermissionWritesDoNotSwallowOtherSettings() async throws {
+        var permission = APIClient.AssistantConfigBody()
+        permission.defaultPermissionMode = "bypassPermissions"
+        let saved = try await api.setAssistant(permission)
+        #expect(saved.defaultPermissionMode == "bypassPermissions")
+
+        var other = APIClient.AssistantConfigBody()
+        other.startRequestedTasks = false
+        await #expect(throws: APIError.self) { _ = try await api.setAssistant(other) }
+
+        var mixed = APIClient.AssistantConfigBody()
+        mixed.defaultPermissionMode = "acceptEdits"
+        mixed.startRequestedTasks = false
+        await #expect(throws: APIError.self) { _ = try await api.setAssistant(mixed) }
+        #expect(try await api.assistant().defaultPermissionMode == "bypassPermissions", "a refused mixed write changes nothing")
+    }
+
     /// A message to an agent is echoed, and the demo answers it.
     @Test func aMessageGetsTheDemosAnswer() async throws {
         let k = try #require(try await api.sessions().first { $0.assistant != true }).key
         let before = try await api.items(k, beforeSeq: nil).items.count
-        try await api.send(k, text: "看一下进度")
+        try await api.send(k, text: "看一下进度", clientMsgID: UUID().uuidString)
         let mine = try await api.items(k, beforeSeq: nil).items
         #expect(mine.count == before + 1)
         #expect(mine.last?.text == "看一下进度")

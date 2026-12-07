@@ -100,20 +100,27 @@ func (s *heldMem) HoldOperation(_ context.Context, op db.HeldOperation) (db.Held
 // heldShownOf is op with what its row shows of its call (as db.DB reads it in the database).
 func heldShownOf(op db.HeldOperation) db.HeldOperation {
 	var c struct {
-		Caller *devicewire.Caller `json:"caller"`
-		Params struct {
+		Caller    *devicewire.Caller             `json:"caller"`
+		Principal *devicewire.HeldStartPrincipal `json:"principal"`
+		Meta      json.RawMessage                `json:"meta"`
+		Params    struct {
 			Text   string `json:"text"`
+			Prompt string `json:"prompt"`
 			Images any    `json:"images"`
 		} `json:"params"`
 	}
 	_ = json.Unmarshal(op.Call, &c)
-	if c.Caller != nil {
-		op.CredentialID = c.Caller.CredentialID
+	if c.Caller != nil && c.Caller.CredentialID != "" {
+		op.CredentialID = string(c.Caller.CredentialID)
+	} else if c.Principal != nil {
+		op.CredentialID = c.Principal.ID
 	}
-	op.Text, op.Images = c.Params.Text, 0
+	op.Text = cmp.Or(c.Params.Text, c.Params.Prompt)
+	op.Images = 0
 	if list, ok := c.Params.Images.([]any); ok {
 		op.Images = len(list)
 	}
+	op.Meta = slices.Clone(c.Meta)
 	return op
 }
 
@@ -656,7 +663,7 @@ func heldSend(machine, sid, id, text string) devicewire.NodeCall {
 	params, _ := json.Marshal(map[string]any{"session_id": sid, "client_msg_id": id, "text": text})
 	return devicewire.NodeCall{MachineID: machine, Method: "session.send", Params: params, TimeoutMS: 2000, Request: "r-" + id,
 		Caller:     &devicewire.Caller{Kind: "device", CredentialID: "phone"},
-		Submission: &devicewire.Submission{ID: "sub-" + id, Kind: "human_input", OriginalText: text},
+		Submission: &devicewire.Submission{ID: devicewire.SubmissionID("sub-" + id), Kind: devicewire.SubmissionKindHumanInput, OriginalText: text},
 		Authority:  &devicewire.ShareAuthority{Issuer: "hub", Machine: machine, Generation: "g1"},
 		Hold:       &devicewire.Hold{Lang: "en"}}
 }
@@ -816,7 +823,7 @@ func TestHeldMessagesFromSignedOutDeviceAreDeleteOnly(t *testing.T) {
 
 			for _, id := range []string{"signed-out", "other-device"} {
 				p := heldSend("mac", "s1", id, id)
-				p.Caller.CredentialID = id
+				p.Caller.CredentialID = devicewire.CredentialID(id)
 				out, err := d.Call(ctx, p)
 				if row := heldAnswerOf(t, out, err); row.State != proto.UndeliveredWaiting {
 					t.Fatalf("initial row: %+v", row)
@@ -1217,6 +1224,31 @@ func TestHeldLinesInEveryLanguage(t *testing.T) {
 			if wantFailed := r.State == db.HeldFailed; (m.State == proto.UndeliveredFailed) != wantFailed {
 				t.Errorf("%s %+v: state %s", l, r.HeldOperation, m.State)
 			}
+		}
+		for _, key := range []string{"rpc-errors.not_delivered", "rpc-errors.not_delivered_finished"} {
+			r := heldRow{HeldOperation: db.HeldOperation{State: db.HeldFailed, Failure: db.HeldRefused, Error: i18n.T(i18n.Default, key)}}
+			m := r.wire(l, "NAME", false)
+			want := i18n.T(l, key)
+			if !strings.Contains(m.Error, want) {
+				t.Errorf("%s %s: %q does not contain %q", l, key, m.Error, want)
+			}
+		}
+		bareDialog := heldRow{HeldOperation: db.HeldOperation{State: db.HeldFailed, Failure: db.HeldRefused,
+			Error: "电脑上的终端正开着一个对话框（确认、选择列表等），这条消息没有发出去：先回答或关掉它再发。"}}
+		if got := bareDialog.wire(l, "NAME", false).Error; l != i18n.ZhHans && !strings.Contains(got, i18n.T(l, "rpc-errors.dialog_open")) {
+			t.Errorf("%s bare dialog: %q", l, got)
+		}
+		titledDialog := heldRow{HeldOperation: db.HeldOperation{State: db.HeldFailed, Failure: db.HeldRefused,
+			Error: "电脑上的终端正开着一个对话框（「Allow command?」），这条消息没有发出去：先回答或关掉它再发。"}}
+		if got := titledDialog.wire(l, "NAME", false).Error; !strings.Contains(got, "Allow command?") ||
+			(l != i18n.ZhHans && !strings.Contains(got, i18n.T(l, "rpc-errors.dialog_open"))) {
+			t.Errorf("%s titled dialog: %q", l, got)
+		}
+		noticeDialog := heldRow{HeldOperation: db.HeldOperation{State: db.HeldFailed, Failure: db.HeldRefused,
+			Error: "电脑上的终端正开着一个对话框（「Session updated」），这条消息没有发出去：它只是一条通知，按回车就关掉，可以让发送先关掉它再发。"}}
+		if got := noticeDialog.wire(l, "NAME", false).Error; !strings.Contains(got, "Session updated") ||
+			(l != i18n.ZhHans && (!strings.Contains(got, i18n.T(l, "rpc-errors.dialog_open_notice")) || strings.Contains(got, i18n.T(l, "rpc-errors.dialog_open")))) {
+			t.Errorf("%s notice dialog: %q", l, got)
 		}
 	}
 }
@@ -1977,7 +2009,8 @@ func TestHeldRepairHoldsOffTheOwner(t *testing.T) {
 	if r := st.all()[0]; r.State != db.HeldFailed || r.Failure != db.HeldRefused {
 		t.Fatalf("repaired %+v", r)
 	}
-	eventually(t, 5*time.Second, "b sent", func() bool { return slices.Equal(n.sent(), []string{"a", "b"}) })
+	// The node has b before the manager hears back and deletes its row: wait for that too, so only a is left.
+	eventually(t, 5*time.Second, "b sent and settled", func() bool { return slices.Equal(n.sent(), []string{"a", "b"}) && len(st.all()) == 1 })
 	if code, body := personCall(t, mux, "DELETE", "/api/v1/sessions/mac/s1/held/a"); code != http.StatusOK || len(st.all()) != 0 {
 		t.Fatalf("delete after: %d %v, %d left", code, body, len(st.all()))
 	}

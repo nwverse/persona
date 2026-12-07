@@ -62,6 +62,9 @@ type Machine struct {
 	// iphone, iphoneAt: the same for the iPhones it reaches (iphone.status, the extension iphone; iphone.go).
 	iphone   *proto.IPhone
 	iphoneAt time.Time
+	// desktop, desktopAt: the same for a Linux computer's VNC (desktop.status, the screen-share module; desktop.go).
+	desktop   *proto.Desktop
+	desktopAt time.Time
 	// streams are the manager's streams to its node (portStreams).
 	streams *streams.Mux
 	// noLockMu and cursorMu send computer.nolock and computer.cursor to the node one at a time (tellNoLock,
@@ -196,19 +199,23 @@ func (h *Manager) machinesNow() []*Machine {
 			m.listed.Store(&cfg)
 		}
 		m.mu.Lock()
-		m.info, m.online = d.Info, d.Online
+		m.info, m.online = h.switchedInfo(d.Info), d.Online
 		if d.Reachable {
 			m.peer = devicesPeer{d: h.opts.Devices, id: d.ID}
 		} else {
 			m.peer = nil
 		}
 		m.mu.Unlock()
+		if !d.Online {
+			h.cancelIPhoneFollowup(d.ID)
+		}
 		order = append(order, m)
 		seen[d.ID] = true
 	}
 	for id := range h.byID {
 		if !seen[id] {
 			delete(h.byID, id)
+			h.cancelIPhoneFollowup(id)
 		}
 	}
 	h.machines = order

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,11 +19,11 @@ type readinessSuccess struct {
 }
 
 func (s *Service) readinessModelScope(ctx context.Context, launcher string) (ModelBinding, string) {
-	binding, err := s.resolveModel(ctx, "assistant")
-	if err != nil || binding.Provider != launcherProvider(launcher) {
+	binding, err := s.models().ResolveModel(ctx, models.PurposeMain)
+	if err != nil || binding.Provider != models.LauncherProvider(launcher) {
 		return ModelBinding{}, ""
 	}
-	return binding, s.modelBindingFingerprint(ctx, binding)
+	return binding, s.models().ModelBindingFingerprint(ctx, binding)
 }
 
 func readinessSucceeded(sess proto.Session, binding ModelBinding, fingerprint string, previous *readinessSuccess) bool {
@@ -53,7 +54,7 @@ func (s *Service) readinessReplySucceeded(ctx context.Context, machine, launcher
 	if sess.Model == "" {
 		return true
 	}
-	aliases, defaultModel := s.launcherModelResolution(withLauncherPurpose(ctx, "assistant"), machine, launcher)
+	aliases, defaultModel := s.models().LauncherModelResolution(models.WithLauncherPurpose(ctx, "assistant"), machine, launcher)
 	want := binding.Model
 	if want == "" {
 		if defaultModel == "" {
@@ -83,7 +84,7 @@ func (s *Service) rememberMainReadinessSuccess(ctx context.Context, machine stri
 	if machine != v.MachineID || sess.SessionID == "" || sess.SessionID != v.Main {
 		return
 	}
-	launcher := s.launcherNow(ctx)
+	launcher := s.mainLauncherNow(ctx)
 	binding, fingerprint := s.readinessModelScope(ctx, launcher)
 	if s.readinessReplySucceeded(ctx, machine, launcher, sess, binding, fingerprint, s.readinessRecordNow(ctx).Success) {
 		s.keepReadinessSuccess(ctx, readinessSuccess{Machine: machine, Launcher: launcher,

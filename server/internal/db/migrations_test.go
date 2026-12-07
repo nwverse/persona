@@ -2,8 +2,6 @@ package db
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -53,7 +51,7 @@ var migrationName = regexp.MustCompile(`^([0-9]{4}|[0-9]{14})_[a-z0-9_]+\.sql$`)
 // sharedTables are the tables both sets make (a database the hub and the default manager share has one of each).
 var sharedTables = []string{"sent_messages"}
 
-var createTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)`)
+var createTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?([a-z_][a-z0-9_]*)`)
 
 // setFiles are each part's migration names, sorted.
 func setFiles(t *testing.T) map[string][]string {
@@ -296,9 +294,7 @@ func freshDatabase(t *testing.T) string {
 	if base == "" {
 		t.Skip(dbtest.Env + " not set")
 	}
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	name := "persona_split_t_" + hex.EncodeToString(b)
+	name := dbtest.Scratch(base) // under the run's name: swept with it when the run is killed (#18958)
 	url, err := WithDatabase(base, name)
 	if err != nil {
 		t.Fatal(err)
@@ -490,6 +486,9 @@ func TestOpenUpToDateOnlyReadsSchemaMigrations(t *testing.T) {
 		d.Close()
 		traced, log := tracedDB(t, url)
 		traced.sets = s
+		if s&HubSet != 0 {
+			traced.compatibility = CurrentCompatibility(HubMigrationTrack())
+		}
 		if err := traced.migrate(ctx); err != nil {
 			t.Fatal(err)
 		}

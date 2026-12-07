@@ -16,7 +16,7 @@ import (
 // barrierSearchStore makes two managers read the same persisted revision before
 // either submits its SQL CAS. A process-local mutex cannot make this test pass.
 type barrierSearchStore struct {
-	*db.DB
+	DB      *db.DB
 	ready   chan struct{}
 	release chan struct{}
 }
@@ -42,8 +42,8 @@ func TestSavedAgentSearchRealDatabaseCASAndRestart(t *testing.T) {
 		t.Fatal(initial)
 	}
 	barrier := &barrierSearchStore{DB: database, ready: make(chan struct{}, 2), release: make(chan struct{})}
-	a, ah := savedSearchService(barrier)
-	b, bh := savedSearchService(barrier)
+	a, ah := savedSearchService(overrideDB(barrier.DB, barrier))
+	b, bh := savedSearchService(overrideDB(barrier.DB, barrier))
 	results := make(chan int, 2)
 	var wg sync.WaitGroup
 	for i, service := range []*Service{a, b} {
@@ -86,8 +86,8 @@ func TestSavedAgentSearchRealDatabaseCASAndRestart(t *testing.T) {
 	// Exercise the UPDATE branch of CompareSetting too, after the collection has
 	// already been created, deleted and restored. Both managers read revision 3.
 	updateBarrier := &barrierSearchStore{DB: database, ready: make(chan struct{}, 2), release: make(chan struct{})}
-	left, leftHub := savedSearchService(updateBarrier)
-	right, rightHub := savedSearchService(updateBarrier)
+	left, leftHub := savedSearchService(overrideDB(updateBarrier.DB, updateBarrier))
+	right, rightHub := savedSearchService(overrideDB(updateBarrier.DB, updateBarrier))
 	type updateResult struct {
 		code int
 		name string
@@ -134,10 +134,11 @@ func TestSavedAgentSearchRealDatabaseCASAndRestart(t *testing.T) {
 // PostgreSQL trigger errors prove that an HTTP failure leaves both INSERT and
 // UPDATE paths unchanged. These triggers exist only in this test's own database.
 func TestSavedAgentSearchRealDatabaseWriteFailure(t *testing.T) {
+	freshDatabases(t) // adds a trigger that refuses a write
 	for _, stage := range []string{"INSERT", "UPDATE"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx := context.Background()
-			dsn := newDatabase(t)
+			dsn := newMigratedDatabase(t, db.ManagerSet)
 			database, err := db.Open(ctx, dsn, db.ManagerSet)
 			if err != nil {
 				t.Fatal(err)

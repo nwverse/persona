@@ -1,4 +1,5 @@
-import { LEAD_CONTEXT_RE, CONTEXT_RE } from "./compatibility";
+import { findLeadingContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
 import { contextXML } from "./context-xml";
 import type { ContextRef } from "./links";
 import { tagAttrs, type Context } from "./turns";
@@ -23,6 +24,8 @@ export interface SkillSource {
   launcher?: string;
   environment: string;
   agent?: boolean;
+  /** Scheduled tasks resolve discovery against their unsaved execution settings. */
+  catalog?: (signal: AbortSignal) => Promise<SkillCatalog>;
 }
 
 export function matchingSkills(skills: MentionSkill[], query: string): MentionSkill[] {
@@ -46,24 +49,41 @@ export function skillEditText(contexts: Context[], text: string): string {
   })), text);
 }
 
+const scheduledSeparator = /^[ \t\r]*\n[ \t\r]*\n/;
+const asciiSpaceOnly = /^[ \t\r\n\f]*$/;
+
 /** Pull only leading explicit selections back into removable chips. Keep existing non-skill context bytes. */
-export function splitSkillDraft(raw: string): { text: string; skills: ContextRef[] } {
+export function splitSkillDraft(raw: string, includeFiles = false): { text: string; skills: ContextRef[] } {
   const skills: ContextRef[] = [];
   const kept: string[] = [];
-  let rest = raw;
-  for (;;) {
-    const m = LEAD_CONTEXT_RE.exec(rest);
-    if (!m) break;
-    const tag = new RegExp(CONTEXT_RE.source).exec(m[0]);
-    if (!tag) break;
-    const { kind, title, url, ...attrs } = tagAttrs(tag[1]);
-    if (kind === "skill" && attrs.ref) {
-      if (!skills.some((s) => s.attrs?.ref === attrs.ref)) skills.push({ id: `skill:${attrs.ref}`, kind, title: title ?? "", url: url ?? "", text: tag[2].trim(), attrs });
-    } else if (kind !== "skill-instructions") {
-      kept.push(m[0].trim());
+  const { blocks } = findLeadingContextBlocks(raw);
+  let pos = 0;
+  for (const block of blocks) {
+    const gap = raw.slice(pos, block.start);
+    if (includeFiles && !asciiSpaceOnly.test(gap)) break;
+    if (includeFiles && pos > 0) {
+      // Match promptcontent.Split: two line breaks in leading spaces, tabs, CRs and LFs end the selections.
+      const separator = scheduledSeparator.exec(gap);
+      if (separator) {
+        pos += separator[0].length;
+        break;
+      }
     }
-    rest = rest.slice(m[0].length);
+    const { kind, title, url, ...attrs } = tagAttrs(block.attrs);
+    if ((kind === "skill" && attrs.ref) || (includeFiles && kind === "file" && attrs.path)) {
+      const id = `${kind}:${kind === "file" ? attrs.path : attrs.ref}`;
+      if (!skills.some((s) => s.id === id)) skills.push({ id, kind, title: title ?? "", url: url ?? "", text: unescapeContextBody(block.body).trim(), attrs });
+    } else if (kind !== "skill-instructions") {
+      kept.push(raw.slice(block.start, block.end).trim());
+    }
+    pos = block.end;
+  }
+  let rest = raw.slice(pos);
+  if (includeFiles && pos > 0) {
+    const separator = scheduledSeparator.exec(rest);
+    if (separator) rest = rest.slice(separator[0].length);
   }
   if (!skills.length && !raw.includes('kind="skill-instructions"')) return { text: raw, skills };
-  return { text: [...kept, rest.trimStart()].filter(Boolean).join("\n\n"), skills };
+  const body = includeFiles ? rest : rest.trimStart();
+  return { text: [...kept, body].filter(Boolean).join("\n\n"), skills };
 }

@@ -12,7 +12,7 @@ import PersonaWire
 
 /// What the user has allowed for one group of phone data.
 enum PhoneAuthStatus: String, Sendable {
-    case notDetermined, granted, denied, limited, notNeeded
+    case notDetermined, granted, denied, limited, notNeeded, unavailable
 
     var isUsable: Bool { self == .granted || self == .limited || self == .notNeeded }
 
@@ -23,6 +23,7 @@ enum PhoneAuthStatus: String, Sendable {
         case .denied: String(localized: "Denied")
         case .limited: String(localized: "Limited [Phone Tool Registry 027f40]")
         case .notNeeded: String(localized: "Not Needed")
+        case .unavailable: String(localized: "Unavailable")
         }
     }
 }
@@ -86,7 +87,10 @@ enum PhoneToolRegistry {
 
     /// A Mac has HealthKit's API but no health data: no health tools there.
     private static var healthTools: [PhoneTool] {
-        #if os(iOS) || os(visionOS)
+        #if os(iOS)
+        // The generic type, sample, source, access and watch tools (#13740) are iPhone only.
+        HealthTool.tools + WorkoutTool.tools + HealthRecords.tools
+        #elseif os(visionOS)
         HealthTool.tools + WorkoutTool.tools
         #else
         []

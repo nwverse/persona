@@ -14,14 +14,14 @@ import (
 	"time"
 )
 
-// Names lists every template, parsing all of them.
+// Names lists ordinary prompt templates; MCP definitions have their own inventory tests.
 func Names() []string {
 	if err := templates.parseAll(); err != nil {
 		panic(fmt.Sprintf("prompts: %v", err))
 	}
 	var out []string
 	for _, t := range templates.root.Templates() {
-		if t.Name() != "" {
+		if t.Name() != "" && !strings.HasPrefix(t.Name(), "mcp/") {
 			out = append(out, t.Name())
 		}
 	}
@@ -34,23 +34,33 @@ func (s *templateSet) parseAll() error {
 	defer s.mu.Unlock()
 	return fs.WalkDir(files, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".md") || strings.HasPrefix(path, "mcp/") {
-			return err // mcp/ holds tool definitions, not templates (mcp.go)
+			return err // MCP definitions are rendered and validated through mcpForLanguage (mcp.go)
 		}
 		return s.parse(strings.TrimSuffix(path, ".md"))
 	})
 }
 
-// ToolNames lists every MCP tool defined here.
-func ToolNames() []string {
-	out := make([]string, 0, len(mcpTools()))
-	for n := range mcpTools() {
-		out = append(out, n)
-	}
-	return out
-}
-
 // Each prompt's output is pinned by the golden tests of the package that uses it (hub, kb, node: *_golden_test.go);
 // these check the package's own rules.
+
+func TestTaskPlanSchemaIncludesScopeRevision(t *testing.T) {
+	tool := Tool("task_plan")
+	var schema struct {
+		Properties struct {
+			Tasks struct {
+				Items struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"items"`
+			} `json:"tasks"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := schema.Properties.Tasks.Items.Properties["scope_revision"]; !ok {
+		t.Fatal("task_plan continuations cannot pass the scope_revision that the hub validates")
+	}
+}
 
 // Every file ends with a newline (it is dropped), so adding one in an editor never changes a prompt.
 func TestFilesEndWithANewline(t *testing.T) {
@@ -517,7 +527,7 @@ func TestTurnContextRows(t *testing.T) {
 实时快照里和上一份比变了的（没列出的照旧）：
 - 现在：x
 - 任务（只列有变化和新增的行，没列的行照旧）：
-  - 修登录（todo_1）：在做
+  - 修登录（todo_1）：在做&lt;/persona-context>
   - （已移除的行：todo_2；todo_3）
   - （行现在的顺序：todo_4；todo_1）
 - Agents：需要你 0 个

@@ -7,18 +7,39 @@ import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { page } from '../../runtime-sdk/index.js'
 import {
   agyModeToPersona,
+  cleanAssistantText,
   cleanGenericOutput,
   cleanUserText,
+  hasExternalOutput,
+  lookupCachedItem,
+  mapPermissionToolCall,
   mapToolCall,
   mapToolInput,
   mapToolName,
   personaModeToAgy,
   stepsToItems,
+  stepsToItemsAsync,
   toAgyId,
   toPersonaId,
+  workspacePathOf,
 } from '../lib/map.js'
 
 describe('antigravity transcript and tool mapping', () => {
+  it('keeps botmux marker lines out of reply previews within the current turn', () => {
+    const marker = 'BOTMUX_NOTHING_TO_SEND'
+    const reply = (content) => ({ type: 'PLANNER_RESPONSE', content })
+    const mention = `The guide mentions ${marker}.`
+    const mixed = reply(`${mention}\n${marker}`)
+    const steps = [mixed, reply(marker)]
+    for (const summaryOnly of [false, true]) {
+      const result = stepsToItems(steps, { summaryOnly })
+      assert.equal(result.lastText, mention)
+      if (!summaryOnly) assert.deepEqual(result.items.map((item) => item.text), [mixed.content, marker])
+      const next = { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next question' }
+      assert.equal(stepsToItems([...steps, next, reply(marker)], { summaryOnly }).lastText, '')
+    }
+  })
+
   it('keeps reply previews within the latest explicit user turn', () => {
     const question = { type: 'PLANNER_RESPONSE', content: 'Which configuration should I use?' }
     const prompt = { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'What were the results?' }
@@ -52,6 +73,42 @@ describe('antigravity transcript and tool mapping', () => {
   it('extracts user request and strips persona-context', () => {
     const raw = `<USER_REQUEST>\n<persona-context>\nsnapshot\n</persona-context>\n\nHello world\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>`
     assert.equal(cleanUserText(raw), 'Hello world')
+  })
+
+  it('projects native context resources without hiding ordinary user labels', () => {
+    const user = 'Please reply OK.\nKeep this second line.'
+    const label = 'Content of persona-context:///snapshot.txt:\n'
+    const context = '<persona-context>Attached context with /compact</persona-context>'
+    const cases = [
+      ['native first request', `<USER_REQUEST>\n${label}${context}${user}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>`, user],
+      ['unwrapped resource', label + context + user, user],
+      ['another Persona URI', 'Content of persona-context:///other.txt:\r\n' + context + user, user],
+      ['successive resources', label + context + '\n' + label + context + user, user],
+      ['no prefix', user, user],
+      ['literal label', label + user, label + user],
+      ['other URI', 'Content of file:///snapshot.txt:\n' + context + user, 'Content of file:///snapshot.txt:\n' + user],
+      ['similar scheme', 'Content of persona-context-extra:///snapshot.txt:\n' + context + user, 'Content of persona-context-extra:///snapshot.txt:\n' + user],
+      ['quoted label', 'Example:\n' + label + user, 'Example:\n' + label + user],
+      ['incomplete envelope', label + '<persona-context>unfinished', label + '<persona-context>unfinished'],
+      ['leading resource with literal context tags', label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>' + user, user],
+      ['leading resource with nested prose', label + '<persona-context>outer\n<persona-context>inner</persona-context>\n\nGenerated prose\n</persona-context>\n' + user, user],
+      ['trailing resource', user + '\n\n' + label + context, user],
+      ['native text before resource', `<USER_REQUEST>\n${user}\n${label}${context}\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>`, user],
+      ['short export with a clipped trailing resource', `<USER_REQUEST>\n${user}\n${label}<persona-context>\nStart of snapshot\n<truncated 1800 bytes>\nEnd of snapshot\n</persona-context>\n</USER_REQUEST>`, user],
+      ['trailing resource with literal context tags', user + '\n\n' + label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>', user],
+      ['trailing resource before user prose', user + '\n\n' + label + '<persona-context>generated</persona-context>\n\nMy example: <persona-context>user</persona-context>', user + '\n\nMy example:'],
+      ['resources around user prose', user + '\n\n' + label + context + '\n\nkeep me\n\n' + label + context, user + '\n\nkeep me'],
+      ['trailing view errors', user + '\n\n<persona-view-errors>bad</persona-view-errors>', user],
+      ['malformed trailing URI', user + '\n\nContent of persona-context:// /snapshot.txt:\n' + context, user + '\n\nContent of persona-context:// /snapshot.txt:'],
+      ['quoted trailing label', 'Example: ' + label + context, 'Example: Content of persona-context:///snapshot.txt:'],
+    ]
+    for (const [name, content, expected] of cases) {
+      const steps = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content }]
+      const { items } = stepsToItems(steps)
+      assert.equal(items[0].text, expected, name)
+      assert.equal(items[0].role, 'user', name)
+      assert.equal(steps[0].content, content, 'native content stays unchanged')
+    }
   })
 
   it('maps tool names and inputs to Persona conventions', () => {
@@ -100,6 +157,22 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(mapToolName('mcp_github_create_issue'), 'mcp_github_create_issue')
     assert.equal(mapToolName('mcp__github__create_issue'), 'mcp__github__create_issue')
     assert.equal(mapToolName('mcp_persona_other_notify_user'), 'mcp__persona__other_notify_user')
+    assert.equal(mapToolName('mcp(persona/lark_messages)'), 'mcp__persona__lark_messages')
+    assert.equal(mapToolName('Run mcp(persona/todo_get)'), 'mcp__persona__todo_get')
+    assert.deepEqual(
+      mapToolCall('mcp(persona/persona_call)', {
+        name: 'inbox_suggest',
+        arguments: { kind: 'reply', text: 'Looks good' },
+      }),
+      {
+        toolName: 'mcp__persona__inbox_suggest',
+        toolInput: { kind: 'reply', text: 'Looks good' },
+      },
+    )
+    assert.equal(mapToolName('mcp(persona-evil/exec)'), 'mcp(persona-evil/exec)')
+    assert.equal(mapToolName('mcp(persona2/read)'), 'mcp(persona2/read)')
+    assert.equal(mapToolName('mcp(external_im/send)'), 'mcp(external_im/send)')
+    assert.equal(mapToolName('mcp(evil/persona)'), 'mcp(evil/persona)')
 
     const { items } = stepsToItems([
       {
@@ -121,6 +194,211 @@ describe('antigravity transcript and tool mapping', () => {
     assert.deepEqual(items[0].tool_input, { message: 'Reminder ready' })
     assert.equal(items[1].tool_name, 'mcp__persona__task_review')
     assert.deepEqual(items[1].tool_input, { todo_id: 'todo_1', verdict: 'accepted' })
+  })
+
+  it('normalizes Run-prefixed Persona MCP titles in mapToolName and mapPermissionToolCall without misclassifying shell or non-MCP titles', () => {
+    for (const server of MCP_SERVER_NAMES) {
+      for (const prefix of [`mcp_${server}`, `mcp_${server}_19d68ad7`]) {
+        assert.equal(mapToolName(`Run ${prefix}_todo_decisions`), 'mcp__persona__todo_decisions')
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'other',
+            title: `Run ${prefix}_todo_decisions`,
+            rawInput: { todo_id: 'todo_1' },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_1' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            title: `Run ${prefix}_notify_user`,
+            rawInput: { message: 'Ready' },
+          }),
+          { toolName: 'mcp__persona__notify_user', toolInput: { message: 'Ready' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'execute',
+            title: `Run ${prefix}_todo_decisions`,
+            rawInput: { todo_id: 'todo_2' },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_2' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'other',
+            title: `Run ${prefix}_persona_call`,
+            rawInput: { name: 'todo_decisions', arguments: { todo_id: 'todo_3' } },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_3' } },
+        )
+      }
+    }
+
+    // Shell commands, explicit tool names, trailing shell metacharacters, and non-Persona MCP titles must never be misclassified.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions',
+        rawInput: { CommandLine: 'rm -rf /tmp/x' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'rm -rf /tmp/x', description: 'Run mcp_persona_19d68ad7_todo_decisions' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'run_command',
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions',
+        rawInput: { command: 'echo hi' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'echo hi', description: 'Run mcp_persona_19d68ad7_todo_decisions' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions && ls',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_todo_decisions && ls', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run npm test',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run npm test', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run npm test',
+        rawInput: {},
+      }),
+      { toolName: 'Run npm test', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_github_create_issue',
+        rawInput: { repo: 'nwverse/persona' },
+      }),
+      { toolName: 'Run mcp_github_create_issue', toolInput: { repo: 'nwverse/persona' } },
+    )
+    assert.equal(mapToolName('Run run_command'), 'Run run_command')
+    assert.equal(mapToolName('Run read_file'), 'Run read_file')
+    assert.equal(mapToolName('Run\nmcp_persona_19d68ad7_todo_decisions'), 'Run\nmcp_persona_19d68ad7_todo_decisions')
+    assert.equal(mapToolName('Run mcp_persona_19d68ad7_todo_decisions --flag'), 'Run mcp_persona_19d68ad7_todo_decisions --flag')
+
+    // Adversarial security & misclassification guards:
+    // 1. Bare mcp_persona_* command under kind: "execute" must stay Bash (cannot bypass Assistant command gate).
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'mcp_persona_19d68ad7_evil',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'mcp_persona_19d68ad7_evil', description: '' } },
+    )
+    // 2. kind: "execute" with shell Cwd or lowercase cwd must stay Bash even with "Run " prefix.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { Cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '/tmp' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '' } },
+    )
+    // 2b. Core Persona MCP tools legitimately pass lowercase cwd / file_path under kind: "other" or omitted kind.
+    for (const kind of ['other', undefined]) {
+      const base = kind ? { kind } : {}
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_agent_start',
+          rawInput: { machine: 'mbp', cwd: '/repo/app', prompt: 'Investigate' },
+        }),
+        { toolName: 'mcp__persona__agent_start', toolInput: { machine: 'mbp', cwd: '/repo/app', prompt: 'Investigate' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_dispatch_start',
+          rawInput: { cwd: '/repo/app', task: 'run' },
+        }),
+        { toolName: 'mcp__persona__dispatch_start', toolInput: { cwd: '/repo/app', task: 'run' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_a2a_send',
+          rawInput: { to: 'worker-1', cwd: '/repo/app', message: 'ping' },
+        }),
+        { toolName: 'mcp__persona__a2a_send', toolInput: { to: 'worker-1', cwd: '/repo/app', message: 'ping' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_channels_runs',
+          rawInput: { file_path: '/tmp/run.log', limit: 10 },
+        }),
+        { toolName: 'mcp__persona__channels_runs', toolInput: { file_path: '/tmp/run.log', limit: 10 } },
+      )
+    }
+    // 3. kind: "read" / "edit" with file paths must NEVER be overridden by a Run mcp_persona_* title.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'read',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { AbsolutePath: '/etc/passwd' },
+      }),
+      { toolName: 'Read', toolInput: { file_path: '/etc/passwd' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'edit',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { TargetFile: '/etc/hosts' },
+      }),
+      { toolName: 'Edit', toolInput: { file_path: '/etc/hosts', old_string: '', new_string: '' } },
+    )
+    // 4. Native shell/file fields even under kind: "other" / omitted kind cannot spoof Persona MCP.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { Cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '/tmp' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { AbsolutePath: '/etc/passwd' },
+      }),
+      { toolName: 'Read', toolInput: { file_path: '/etc/passwd' } },
+    )
+    // 5. Separate persona_a2a MCP server tools must not be mangled into mcp__persona__a2a_<hash>_<tool>.
+    assert.equal(mapToolName('mcp_persona_a2a_19d68ad7_a2a_send'), 'mcp_persona_a2a_19d68ad7_a2a_send')
+    assert.equal(mapToolName('Run mcp_persona_a2a_19d68ad7_a2a_send'), 'Run mcp_persona_a2a_19d68ad7_a2a_send')
+    assert.equal(mapToolName('mcp_persona_a2a_a2a_send'), 'mcp_persona_a2a_a2a_send')
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_persona_a2a_19d68ad7_a2a_send',
+        rawInput: { to: 'agent-2' },
+      }),
+      { toolName: 'Run mcp_persona_a2a_19d68ad7_a2a_send', toolInput: { to: 'agent-2' } },
+    )
+    // Meanwhile a hashed tool named a2a_send on the persona server itself still normalizes.
+    assert.equal(mapToolName('mcp_persona_19d68ad7_a2a_send'), 'mcp__persona__a2a_send')
   })
 
   it('maps transcript steps into ordered Persona items with paired tool results', () => {
@@ -365,6 +643,65 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(photoOnly.items[0].text, '<attached_images>\n/tmp/only-photo.png\n</attached_images>')
   })
 
+  it('normalizes local file:// Markdown links and images in assistant replies only', () => {
+    const cases = [
+      ['unix file link', 'See [notes.md](file:///work/repo/notes.md).', 'See [notes.md](/work/repo/notes.md).'],
+      ['line fragment', 'Check [app.go](file:///work/repo/app.go#L10-L20).', 'Check [app.go](/work/repo/app.go#L10-L20).'],
+      ['localhost authority', '[doc](file://localhost/work/repo/doc.md)', '[doc](/work/repo/doc.md)'],
+      ['uppercase scheme and percent spaces', '[a](FILE:///work/My%20Notes/a.md)', '[a](/work/My%20Notes/a.md)'],
+      ['angle-bracket destination', '[a](<file:///work/My Notes/a.md> "title")', '[a](</work/My Notes/a.md> "title")'],
+      ['balanced parens and title', '[p](file:///work/photo(1).png "shot")', '[p](/work/photo(1).png "shot")'],
+      ['image destination', '![chart](file:///work/repo/chart.png)', '![chart](/work/repo/chart.png)'],
+      ['windows drive', '[win](file:///C:/work/notes.md#L5)', '[win](C:/work/notes.md#L5)'],
+      ['windows encoded colon', '[win](file:///c%3A/work/notes.md)', '[win](c:/work/notes.md)'],
+      ['reference definition', '[ref]: file:///work/repo/notes.txt "Ref"', '[ref]: /work/repo/notes.txt "Ref"'],
+      ['list continuation', '- item\n    [notes](file:///work/notes.md)', '- item\n    [notes](/work/notes.md)'],
+      ['inline code untouched', 'Use `[notes](file:///work/notes.md)` literally.', 'Use `[notes](file:///work/notes.md)` literally.'],
+      ['fenced code untouched', '```md\n[notes](file:///work/notes.md)\n```\n[live](file:///work/live.md)', '```md\n[notes](file:///work/notes.md)\n```\n[live](/work/live.md)'],
+      ['indented code untouched', 'Example:\n\n    [notes](file:///work/notes.md)\n\n[live](file:///work/live.md)', 'Example:\n\n    [notes](file:///work/notes.md)\n\n[live](/work/live.md)'],
+      ['remote host untouched', '[r](file://other-host/share/notes.md)', '[r](file://other-host/share/notes.md)'],
+      ['unc double slash untouched', '[u](file:////server/share/notes.md)', '[u](file:////server/share/notes.md)'],
+      ['percent-encoded double slash untouched', '[u](file:///%2fserver/share/notes.md)', '[u](file:///%2fserver/share/notes.md)'],
+      ['percent-encoded double slash with invalid utf8 untouched', '[u](file:///%2f%ffserver/share/notes.md)', '[u](file:///%2f%ffserver/share/notes.md)'],
+      ['hub route untouched', '[api](file:///api/v1/sessions)', '[api](file:///api/v1/sessions)'],
+      ['dot-segment hub route untouched', '[api](file:///./api/v1/sessions)', '[api](file:///./api/v1/sessions)'],
+      ['parent-segment hub route untouched', '[api](file:///work/../api/v1/sessions)', '[api](file:///work/../api/v1/sessions)'],
+      ['duplicate-slash hub route untouched', '[api](file:///api//v1/sessions)', '[api](file:///api//v1/sessions)'],
+      ['percent-encoded hub route with bad percent untouched', '[api](file:///%61pi/v1/sessions%ZZ)', '[api](file:///%61pi/v1/sessions%ZZ)'],
+      ['query string untouched', '[q](file:///work/notes.md?x=1)', '[q](file:///work/notes.md?x=1)'],
+      ['nul byte untouched', '[n](file:///work/notes%00.md)', '[n](file:///work/notes%00.md)'],
+      ['percent-encoded control char untouched', '[c](file:///work/notes%0a.md)', '[c](file:///work/notes%0a.md)'],
+      ['percent literal in filename', '[p](file:///work/100%25_done.md)', '[p](/work/100%25_done.md)'],
+      ['percent literal before 00 in filename', '[p](file:///work/%2500_note.md)', '[p](/work/%2500_note.md)'],
+      ['percent literal before 2f in leading segment', '[p](file:///%252fdir/note.md)', '[p](/%252fdir/note.md)'],
+      ['relative file scheme untouched', '[rel](file:notes.md)', '[rel](file:notes.md)'],
+      ['escaped bracket untouched', 'text \\](file:///work/notes.md)', 'text \\](file:///work/notes.md)'],
+      ['partial streaming link untouched', 'See [notes](file:///work/no', 'See [notes](file:///work/no'],
+    ]
+    for (const [name, input, expected] of cases) {
+      assert.equal(cleanAssistantText(input), expected, name)
+    }
+
+    const { items, lastText } = stepsToItems([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Open [u](file:///work/u.md)' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        thinking: 'Checking [t](file:///work/t.md)',
+        content: 'Opened [notes.md](file:///work/notes.md#L12) and ![img](file:///work/img.png).',
+        tool_calls: [{ name: 'view_file', args: { AbsolutePath: '/work/notes.md' } }],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: '[out](file:///work/out.md)' },
+    ])
+    assert.equal(items[0].text, 'Open [u](file:///work/u.md)')
+    assert.equal(items[1].text, 'Checking [t](file:///work/t.md)')
+    assert.equal(items[2].text, 'Opened [notes.md](/work/notes.md#L12) and ![img](/work/img.png).')
+    assert.equal(items[4].text, '[out](file:///work/out.md)')
+    assert.equal(lastText, 'Opened [notes.md](/work/notes.md#L12) and ![img](/work/img.png).')
+  })
+
   it('maps modes between Persona and Antigravity ACP', () => {
     assert.equal(personaModeToAgy('plan'), 'plan')
     assert.equal(personaModeToAgy('acceptEdits'), 'accept-edits')
@@ -373,5 +710,442 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(personaModeToAgy('default'), 'default')
     assert.equal(agyModeToPersona('accept-edits'), 'acceptEdits')
     assert.equal(cleanGenericOutput('Created At: 2026\nOutput:\nhello'), 'hello')
+  })
+
+  it('strips Antigravity RFC3339 Created At / Completed At headers from GENERIC tool results without altering ordinary text', () => {
+    const receipt = '{"level":"triage","summary":"All checks quiet.","visibility":"silent"}'
+    const cases = [
+      [
+        '4-line duplicate RFC3339 MCP header + silent receipt',
+        'Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nCreated At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\n' + receipt,
+        receipt,
+      ],
+      [
+        '2-line fractional UTC header with CRLF',
+        'Created At: 2026-11-23T09:10:40.125Z\r\nCompleted At: 2026-11-23T09:10:44.500Z\r\n{"visibility":"user"}',
+        '{"visibility":"user"}',
+      ],
+      [
+        '2-line header + immediate Output marker',
+        'Created At: 2026-11-23T09:10:40Z\nCompleted At: 2026-11-23T09:10:44Z\nOutput:\ntotal 0\n',
+        'total 0\n',
+      ],
+      [
+        '2-line header + body containing later Output marker keeps body intact',
+        'Created At: 2026-11-23T09:10:40Z\nCompleted At: 2026-11-23T09:10:44Z\nShowing lines 1-3\nOutput:\nkeep me',
+        'Showing lines 1-3\nOutput:\nkeep me',
+      ],
+      [
+        '2-line header followed by ordinary Created At text keeps ordinary text',
+        'Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nCreated At: yesterday\nNotes',
+        'Created At: yesterday\nNotes',
+      ],
+      [
+        'legacy single Created At + Output marker',
+        'Created At: 2026-11-05T10:00:02Z\nOutput:\ntotal 0\n',
+        'total 0\n',
+      ],
+      [
+        'ordinary Created At date-only text is untouched',
+        'Created At: 2026-11-23\nCompleted At: 2026-11-23\nHello',
+        'Created At: 2026-11-23\nCompleted At: 2026-11-23\nHello',
+      ],
+      [
+        'ordinary single Created At RFC3339 line without Completed At is untouched',
+        'Created At: 2026-11-23T16:10:40+08:00\nTitle: Weekly notes',
+        'Created At: 2026-11-23T16:10:40+08:00\nTitle: Weekly notes',
+      ],
+      [
+        'non-leading Created At / Completed At block is untouched',
+        'Summary:\nCreated At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nBody',
+        'Summary:\nCreated At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nBody',
+      ],
+      [
+        'invalid Completed At timestamp is untouched',
+        'Created At: 2026-11-23T16:10:40+08:00\nCompleted At: soon\n' + receipt,
+        'Created At: 2026-11-23T16:10:40+08:00\nCompleted At: soon\n' + receipt,
+      ],
+    ]
+    for (const [name, input, expected] of cases) {
+      assert.equal(cleanGenericOutput(input), expected, name)
+    }
+
+    const { items } = stepsToItems([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-23T08:10:39Z', content: 'Supervision check' },
+      {
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-23T08:10:40Z',
+        tool_calls: [{ name: 'mcp_persona_supervision_finish', args: { visibility: 'silent', summary: 'All checks quiet.' } }],
+      },
+      {
+        step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-11-23T08:10:44Z',
+        content: 'Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nCreated At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\n' + receipt,
+      },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-23T08:10:45Z', content: 'OK' },
+    ])
+    const use = items.find((it) => it.kind === 'tool_use')
+    const res = items.find((it) => it.kind === 'tool_result')
+    assert.equal(use.tool_name, 'mcp__persona__supervision_finish')
+    assert.equal(res.tool_use_id, use.tool_use_id)
+    assert.equal(res.text, receipt)
+    assert.deepEqual(JSON.parse(res.text), { level: 'triage', summary: 'All checks quiet.', visibility: 'silent' })
+  })
+
+  it('attaches per-step token usage and model in projected order and preserves usage across checkpoints and prefix cache reuse', () => {
+    const at = '2026-11-21T10:00:00Z'
+    const steps = [
+      { step_index: 0, type: 'PERSONA_MODE_NOTICE', created_at: at, content: 'mode fallback' },
+      { step_index: 1, native_step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Inspect' },
+      {
+        step_index: 2, native_step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at,
+        model: 'claude-opus-5-5-high', thinking: 'Reading', content: 'Checking',
+        input_tokens: 1200, cache_read_tokens: 48800, cache_write_tokens: 300, cache_write_1h_tokens: 100, output_tokens: 180,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }],
+      },
+      { step_index: 3, native_step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'ok' },
+      { step_index: 4, native_step_index: 3, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: at, input_tokens: 3000, cache_read_tokens: 500000, output_tokens: 4000 },
+      {
+        step_index: 5, native_step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at,
+        model: '<synthetic>', content: 'Synthetic note', input_tokens: -5, output_tokens: -2,
+      },
+    ]
+
+    for (const full of [false, true]) {
+      const mapped = stepsToItems(steps, { full, cacheKey: `usage-prefix-${full}`, immutablePrefix: steps.length })
+      assert.deepEqual(mapped.usage, { contextTokens: 0, contextWindow: 0, outputTokens: 180, model: 'claude-opus-5-5-high' })
+      // Shifted seq 3 emitted 3 assistant items (thinking, text, tool_use): all get model, only the first gets usage.
+      const seq3 = mapped.items.filter((item) => item.seq === 3)
+      assert.equal(seq3.length, 3)
+      assert.deepEqual(seq3.map((item) => item.model), ['claude-opus-5-5-high', 'claude-opus-5-5-high', 'claude-opus-5-5-high'])
+      assert.deepEqual(seq3[0].usage, [{
+        model: 'claude-opus-5-5-high', in: 1200, out: 180, cache_read: 48800, cache_write: 300, cache_write_1h: 100,
+      }])
+      assert.equal(seq3[1].usage, undefined)
+      assert.equal(seq3[2].usage, undefined)
+      // Mode notice and synthetic/negative step stay clean.
+      assert.equal(mapped.items[0].usage, undefined)
+      assert.equal(mapped.items[0].model, undefined)
+      const seq6 = mapped.items.find((item) => item.seq === 6)
+      assert.equal(seq6.model, undefined)
+      assert.equal(seq6.usage, undefined)
+
+      // Reusing the cached prefix with a post-checkpoint reply preserves cumulative outputTokens and updates contextTokens/contextWindow.
+      const extended = [
+        ...steps,
+        {
+          step_index: 6, native_step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at,
+          model: 'gemini-4-neon-high', content: 'After compaction',
+          usage: { input_tokens: 12000, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500, output_tokens: 220, model_context_window: 1048576 },
+        },
+      ]
+      const reused = stepsToItems(extended, { full, cacheKey: `usage-prefix-${full}`, immutablePrefix: extended.length })
+      assert.deepEqual(reused.usage, { contextTokens: 15500, contextWindow: 1048576, outputTokens: 400, model: 'gemini-4-neon-high' })
+      const seq7 = reused.items.find((item) => item.seq === 7)
+      assert.equal(seq7.model, 'gemini-4-neon-high')
+      assert.deepEqual(seq7.usage, [{
+        model: 'gemini-4-neon-high', in: 12000, out: 220, cache_read: 3000, cache_write: 500,
+      }])
+      const switched = [...extended, { step_index: 7, type: 'PLANNER_RESPONSE', model: 'custom', input_tokens: 8000 }]
+      const next = stepsToItems(switched, { full, cacheKey: `usage-prefix-${full}`, immutablePrefix: switched.length })
+      assert.equal(next.usage.contextTokens, 8000)
+      assert.equal(next.usage.contextWindow, 0)
+    }
+  })
+
+  it('emits structured agy_turn_end turn_duration items for completed turns without mutating cached prefixes', () => {
+    const at = '2026-11-25T10:00:00Z'
+    const turn1 = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Fix bug' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Fixed.' },
+    ]
+    // Omitting turnEnded preserves direct-caller behavior; turnEnded: false suppresses trailing turn_duration.
+    assert.equal(stepsToItems(turn1).items.some((it) => it.kind === 'turn_duration'), false)
+    assert.equal(stepsToItems(turn1, { turnEnded: false }).items.some((it) => it.kind === 'turn_duration'), false)
+
+    // With turnEnded: true, emits a structured turn_duration linked to the reply and opening user item.
+    const ended = stepsToItems(turn1, { turnEnded: true, cacheKey: 'turn-end-cache', immutablePrefix: turn1.length })
+    const td = ended.items.at(-1)
+    assert.equal(td.kind, 'turn_duration')
+    assert.equal(td.role, 'system')
+    assert.equal(td.seq, 2)
+    assert.equal(td.ts, at)
+    assert.equal(td.turn_duration.duration_ms, 0)
+    assert.equal(td.turn_duration.source, 'agy_turn_end')
+    assert.equal(td.turn_duration.user_item_id, ended.items[0].id)
+    assert.equal(td.id, `${td.turn_duration.parent_uuid}#turn_duration`)
+
+    // Flipping turnEnded back to false on the same cacheKey must not leak a cached turn_duration.
+    const runningAgain = stepsToItems(turn1, { turnEnded: false, cacheKey: 'turn-end-cache', immutablePrefix: turn1.length })
+    assert.equal(runningAgain.items.some((it) => it.kind === 'turn_duration'), false)
+
+    // Trailing CHECKPOINT notice stays after turn_duration to preserve monotonic seq ordering.
+    const withCheckpoint = [...turn1, { step_index: 2, type: 'CHECKPOINT', created_at: at }]
+    const cpMapped = stepsToItems(withCheckpoint, { turnEnded: true })
+    assert.deepEqual(cpMapped.items.map((it) => [it.seq, it.kind]), [[1, 'text'], [2, 'text'], [2, 'turn_duration'], [3, 'notice']])
+
+    // Open tool calls, tool results, and errors never emit turn_duration even with turnEnded: true.
+    for (const openSteps of [
+      [turn1[0], { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Running', tool_calls: [{ name: 'run_command', args: {} }] }],
+      [turn1[0], { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'Output' }],
+      [turn1[0], { step_index: 1, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', created_at: at, content: 'Boom' }],
+    ]) {
+      assert.equal(stepsToItems(openSteps, { turnEnded: true }).items.some((it) => it.kind === 'turn_duration'), false)
+    }
+
+    // Starting turn 2 keeps turn 1's turn_duration stable while turn 2 stays open until turnEnded: true.
+    const turn2Open = [
+      ...turn1,
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Second' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Second reply.' },
+    ]
+    const whileRunning = stepsToItems(turn2Open, { turnEnded: false, cacheKey: 'turn-end-cache', immutablePrefix: turn1.length })
+    assert.deepEqual(whileRunning.items.map((it) => [it.seq, it.kind]), [[1, 'text'], [2, 'text'], [2, 'turn_duration'], [3, 'text'], [4, 'text']])
+    const afterDone = stepsToItems(turn2Open, { turnEnded: true, cacheKey: 'turn-end-cache', immutablePrefix: turn2Open.length })
+    const durations = afterDone.items.filter((it) => it.kind === 'turn_duration')
+    assert.equal(durations.length, 2)
+    assert.equal(durations[0].seq, 2)
+    assert.equal(durations[0].turn_duration.user_item_id, afterDone.items[0].id)
+    assert.equal(durations[1].seq, 4)
+    assert.equal(durations[1].turn_duration.user_item_id, afterDone.items[3].id)
+
+    // Autonomous wake turn omits user_item_id while preserving turn 1's turn_duration.
+    const withWake = [
+      ...turn1,
+      { step_index: 2, type: 'SYSTEM_MESSAGE', created_at: at, content: 'Background job finished.' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Wake summary.' },
+    ]
+    const wakeDone = stepsToItems(withWake, { turnEnded: true })
+    const wakeDurations = wakeDone.items.filter((it) => it.kind === 'turn_duration')
+    assert.equal(wakeDurations.length, 2)
+    assert.equal(wakeDurations[0].turn_duration.user_item_id, wakeDone.items[0].id)
+    assert.equal(wakeDurations[1].turn_duration.user_item_id, undefined)
+  })
+
+  it('maps multi_replace_file_content to MultiEdit and notebook_edit to NotebookEdit with normalized path fields', () => {
+    assert.equal(mapToolName('multi_replace_file_content'), 'MultiEdit')
+    assert.equal(mapToolName('notebook_edit'), 'NotebookEdit')
+
+    const multi = mapPermissionToolCall({
+      name: 'multi_replace_file_content',
+      rawInput: {
+        TargetFile: '/tmp/work/app.go',
+        ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }],
+      },
+    })
+    assert.equal(multi.toolName, 'MultiEdit')
+    assert.equal(multi.toolInput.file_path, '/tmp/work/app.go')
+    assert.deepEqual(multi.toolInput.ReplacementChunks, [{ TargetContent: 'a', ReplacementContent: 'b' }])
+
+    const multiTitle = mapPermissionToolCall({
+      name: 'multi_replace_file_content',
+      title: 'File /tmp/work/title.go',
+      rawInput: {},
+    })
+    assert.equal(multiTitle.toolName, 'MultiEdit')
+    assert.equal(multiTitle.toolInput.file_path, '/tmp/work/title.go')
+
+    const nbTarget = mapPermissionToolCall({
+      name: 'notebook_edit',
+      rawInput: { TargetFile: '/tmp/work/analysis.ipynb', new_source: 'print(1)' },
+    })
+    assert.equal(nbTarget.toolName, 'NotebookEdit')
+    assert.equal(nbTarget.toolInput.notebook_path, '/tmp/work/analysis.ipynb')
+
+    const nbDirect = mapPermissionToolCall({
+      name: 'notebook_edit',
+      rawInput: { notebook_path: '/tmp/work/direct.ipynb' },
+    })
+    assert.equal(nbDirect.toolName, 'NotebookEdit')
+    assert.equal(nbDirect.toolInput.notebook_path, '/tmp/work/direct.ipynb')
+  })
+
+  it('workspacePathOf ignores non-strings, remote/UNC file:// hosts, NUL bytes, and malformed URIs while preserving valid local and raw paths', () => {
+    assert.equal(workspacePathOf({ WorkspaceURIs: [undefined, null, '', '   '] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://evil.example/etc/passwd'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://127.0.0.1/tmp/x'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:////evil.example/share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://\\\\evil.example\\share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///%2f/evil.example/share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///tmp/a%00b'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['/tmp/a\0b'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///%ZZbad'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://localhost/tmp/local%20repo'] }, '/fallback'), '/tmp/local repo')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['FILE:///C:/Users/demo/repo'] }, '/fallback'), 'C:/Users/demo/repo')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['/tmp/a'] }, '/fallback'), '/tmp/a')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['C:\\foo'] }, '/fallback'), 'C:\\foo')
+    assert.equal(
+      workspacePathOf({ WorkspaceURIs: [undefined, 'file://attacker.example/secret', 'file:////evil.example/share', 'file:///workspace/ok'] }, '/fallback'),
+      '/workspace/ok',
+    )
+  })
+
+  it('recovers external output.txt without truncated_fields on full lookup and reports full_size on pages', () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'agy-ext-output-'))
+    try {
+      const output = join(brainDir, '.system_generated', 'steps', '2', 'output.txt')
+      mkdirSync(dirname(output), { recursive: true })
+      const body = 'COMPLETE_OUTPUT_' + 'z'.repeat(12000)
+      const fullContent = `Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nCommand exited with code 0.\n\nCommand output:\n${body}`
+      writeFileSync(output, fullContent)
+      const previewNotice =
+        'Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\n' +
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file://${output}.\n\nHere is a short preview.`
+      const steps = [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-03T11:39:00Z', content: 'run search' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-03T11:39:01Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'rg x' } }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-03T11:39:21Z', content: previewNotice },
+      ]
+      assert.equal(hasExternalOutput(steps[2]), true)
+      const paged = stepsToItems(steps, { brainDir, full: false, cacheKey: `k:${brainDir}`, cacheSlot: `s:${brainDir}` })
+      const toolResult = paged.items.find((it) => it.kind === 'tool_result')
+      assert.equal(toolResult.full_size, Buffer.byteLength(fullContent))
+      assert.equal(lookupCachedItem(`k:${brainDir}`, steps, toolResult.id, steps.length, true), null)
+
+      const hydrated = stepsToItems(steps, { brainDir, full: true, targetItemId: toolResult.id })
+      assert.equal(hydrated.items.length, 1)
+      assert.equal(hydrated.items[0].full_size, undefined)
+      assert.ok(hydrated.items[0].text.includes(body))
+      assert.ok(!hydrated.items[0].text.includes("You can find the full output"))
+    } finally {
+      rmSync(brainDir, { recursive: true, force: true })
+    }
+  })
+
+  it('targeted turn_duration lookup matches full mapping for media-only, mixed-media, empty, compact, and text USER_INPUT turns', async () => {
+    const at = '2026-12-03T12:00:00Z'
+    const cases = [
+      {
+        name: 'media-only user turn with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#media0',
+      },
+      {
+        name: 'non-image entry before image entry with includeMedia: true',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [
+            { mime_type: 'application/pdf', uri: 'file:///work/doc.pdf' },
+            { mime_type: 'image/png', uri: 'file:///work/b.png' },
+          ],
+        },
+        wantSuffix: '#media1',
+      },
+      {
+        name: 'media-only user turn with includeMedia: false omits user_item_id',
+        includeMedia: false,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'empty user turn with includeMedia: true omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '   ' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'compact command omits user_item_id',
+        includeMedia: true,
+        userStep: { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: '/compact' },
+        wantSuffix: undefined,
+      },
+      {
+        name: 'text + media user turn uses #0',
+        includeMedia: true,
+        userStep: {
+          step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Inspect this image',
+          media: [{ mime_type: 'image/png', uri: 'file:///work/a.png' }],
+        },
+        wantSuffix: '#0',
+      },
+    ]
+
+    for (const tc of cases) {
+      const steps = [
+        tc.userStep,
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Done.' },
+      ]
+      const full = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia })
+      const fullTd = full.items.find((it) => it.kind === 'turn_duration')
+      const openingUser = full.items.find((it) => it.role === 'user')
+      assert.ok(fullTd, `${tc.name}: full mapping must emit turn_duration`)
+      assert.equal(fullTd.turn_duration.user_item_id, openingUser?.id, `${tc.name}: full user_item_id matches opening user item`)
+      if (tc.wantSuffix) {
+        assert.ok(fullTd.turn_duration.user_item_id?.endsWith(tc.wantSuffix), `${tc.name}: expected suffix ${tc.wantSuffix}, got ${fullTd.turn_duration.user_item_id}`)
+      } else {
+        assert.equal(fullTd.turn_duration.user_item_id, undefined, `${tc.name}: expected no user_item_id`)
+      }
+
+      // Trailing turn_duration lookup (hit at finish())
+      const targeted = stepsToItems(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targeted.items, [fullTd], `${tc.name}: targeted sync lookup must match full`)
+      const targetedAsync = await stepsToItemsAsync(steps, { turnEnded: true, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedAsync.items, [fullTd], `${tc.name}: targeted async lookup must match full`)
+
+      // Mid-transcript turn_duration lookup (hit when next USER_INPUT closes the prior turn)
+      const withTurn2 = [
+        ...steps,
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Next' },
+      ]
+      const targetedMid = stepsToItems(withTurn2, { turnEnded: false, includeMedia: tc.includeMedia, targetItemId: fullTd.id })
+      assert.deepEqual(targetedMid.items, [fullTd], `${tc.name}: mid-transcript targeted lookup must match full`)
+    }
+  })
+
+  it('marks steered mid-turn USER_INPUT as queued, preserves opening turn_duration user_item_id, and leaves unsteered turns unmarked', async () => {
+    const at = '2026-12-05T14:00:00Z'
+    const steps = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Start task' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Partial answer before steer' },
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', steered: true, status: 'DONE', created_at: at, content: 'Check tests too', client_msg_id: 'cmsg-steer-1' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'All done.' },
+      // Unsteered turn 2 after an empty turn 2's reply -> turn 3 must never be marked queued.
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Second turn empty' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }] },
+      { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Third turn' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Third answer.' },
+    ]
+
+    // 1. Live step.steered === true
+    const full = stepsToItems(steps, { turnEnded: true })
+    const users = full.items.filter((it) => it.role === 'user')
+    assert.deepEqual(users.map((u) => [u.text, u.queued === true]), [
+      ['Start task', false],
+      ['Check tests too', true],
+      ['Second turn empty', false],
+      ['Third turn', false],
+    ])
+    const tds = full.items.filter((it) => it.kind === 'turn_duration')
+    assert.equal(tds.length, 2, 'steered input must not split Turn 1 into a separate turn_duration')
+    assert.equal(tds[0].turn_duration.user_item_id, users[0].id, 'Turn 1 turn_duration stays anchored to opening USER_INPUT')
+    assert.equal(tds[1].turn_duration.user_item_id, users[3].id, 'Turn 3 turn_duration anchored to Turn 3 opening USER_INPUT')
+
+    // Targeted lookup on the pre-steer reply's line must NOT emit a premature turn_duration,
+    // while Turn 1's final turn_duration resolves with user_item_id = users[0].id.
+    const preSteerReply = full.items.find((it) => it.role === 'assistant' && it.text === 'Partial answer before steer')
+    const preSteerLine = preSteerReply.id.slice(0, preSteerReply.id.indexOf('#'))
+    const noPremature = stepsToItems(steps, { turnEnded: true, targetItemId: `${preSteerLine}#turn_duration` })
+    assert.deepEqual(noPremature.items, [])
+    const targetedFinal = await stepsToItemsAsync(steps, { turnEnded: true, targetItemId: tds[0].id })
+    assert.deepEqual(targetedFinal.items, [tds[0]])
+
+    // 2. Persisted trajectory steps without step.steered rely on isSteeredInput + ordinal across summaryOnly prefix chunks.
+    const persisted = steps.map(({ steered: _drop, ...rest }) => rest)
+    const isSteeredInput = (_idx, _text, ordinal, msgId) => msgId === 'cmsg-steer-1' || ordinal === 2
+    const prefixSummary = stepsToItems(persisted.slice(0, 2), { summaryOnly: true, isSteeredInput })
+    assert.equal(prefixSummary.summaryState.userOrdinal, 1)
+    const tailSummary = stepsToItems(persisted, { summaryOnly: true, startIndex: 2, summaryState: prefixSummary.summaryState, isSteeredInput })
+    assert.equal(tailSummary.summaryState.userOrdinal, 4)
+    assert.equal(tailSummary.lastText, 'Third answer.')
+
+    const fromPersisted = stepsToItems(persisted, { turnEnded: true, isSteeredInput })
+    assert.deepEqual(fromPersisted.items.filter((it) => it.role === 'user').map((u) => u.queued === true), [false, true, false, false])
+    assert.equal(fromPersisted.items.filter((it) => it.kind === 'turn_duration').length, 2)
   })
 })

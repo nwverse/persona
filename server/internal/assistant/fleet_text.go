@@ -1,10 +1,14 @@
 package assistant
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -72,10 +76,12 @@ func runtimeFailureText(l i18n.Lang, s string) string {
 	return s
 }
 
-// localizeSession rewrites s's node-written lines in l: its activity, a runtime bridge's last words for a failure, a
+// localizeSession sets s's activity summary and original and rewrites s's node-written lines in l: its activity, a runtime bridge's last words for a failure, a
 // background command's stand-in description, the sender of a queued message, what its workflow agents' and subagents'
 // latest tool calls do. The node's slices are shared: changed ones are copied.
 func localizeSession(l i18n.Lang, s *proto.Session) {
+	summary, original := transcript.ActivityParts(s.Activity) // the owner's words apart from the Agent's (#24549)
+	s.SetActivityParts(activityText(l, summary), original)
 	if l == i18n.ZhHans || !i18n.Valid(l) {
 		return
 	}
@@ -85,8 +91,8 @@ func localizeSession(l i18n.Lang, s *proto.Session) {
 	}
 	localizeWorkflows(l, s)
 	localizeSubagents(l, s)
-	s.ReadOnlyReason = claudeLiveText(l, s.ReadOnlyReason)
-	s.AttentionReason = claudeLiveText(l, s.AttentionReason)
+	s.ReadOnlyReason = localizeReadOnlyReason(l, s.ReadOnlyReason)
+	s.AttentionReason = localizeAttentionReason(l, s.AttentionReason)
 	copied := false
 	for i, b := range s.Background {
 		if b.Description == "超时转到后台的命令" {
@@ -184,13 +190,18 @@ func workLogLine(sess proto.Session) string {
 }
 
 // claudeLiveTexts are what the node says about a Claude session outside Persona's terminals (proto/claudelive.go),
-// with their keys. The pre-#5965 attention sentence stays as an alias so an older node is still localized (#5965).
+// with their keys. The pre-#5965 attention sentence and the pre-#22853 agy terminal sentence stay as aliases so an older
+// node is still localized.
 var claudeLiveTexts = map[string]string{
 	proto.ReadOnlyClaudeBg:                  "read_only_claude_bg",
 	proto.ReadOnlyClaudeNoInbox:             "read_only_claude_no_inbox",
 	proto.ReadOnlyClaudeInbox:               "read_only_claude_inbox",
+	proto.ReadOnlyAgyTerminal:               "read_only_agy_terminal",
+	proto.ReadOnlyAgyTerminalBefore22853:    "read_only_agy_terminal",
 	proto.AttentionClaudeComputer:           "attention_claude_computer",
 	proto.AttentionClaudeComputerBefore5965: "attention_claude_computer",
+	proto.AttentionClaudeDesktopComputer:    "attention_claude_desktop_computer",
+	proto.AttentionClaudePluginPassedOver:   "attention_claude_plugin_passed_over",
 	proto.AttentionClaudeAnswer:             "attention_claude_answer",
 }
 
@@ -202,19 +213,73 @@ func claudeLiveText(l i18n.Lang, s string) string {
 	return s
 }
 
-// startErrorText is a failed start's start_error in l: for a start the node refused with a code the hub words itself
-// (a launcher or claude the new tab's shell does not have, node/shellmiss.go, #1642) that sentence, naming machine,
-// for every app in the user's language; else the node's text as it is. The code and its details stay on the session.
-func startErrorText(l i18n.Lang, machine string, s proto.Session) string {
-	if s.StartErrorCode == "" {
-		return s.StartError
+func localizeAttentionReason(l i18n.Lang, s string) string {
+	if got := claudeLiveText(l, s); got != s {
+		return got
 	}
-	data := map[string]any{"machine_name": machine}
-	for k, v := range s.StartErrorArgs {
-		data[k] = v
+	if s == tt(i18n.Default, "work_agent_first_dialog") {
+		return tt(l, "work_agent_first_dialog")
 	}
-	if text := apierr.Sentence(l, s.StartErrorCode, data); text != "" {
-		return text
+	return s
+}
+
+type localizedKeyArgs struct {
+	key  string
+	args i18n.Args
+}
+
+var codexHistoryReadOnlyTexts = sync.OnceValue(buildCodexHistoryReadOnlyTexts)
+
+func buildCodexHistoryReadOnlyTexts() map[string]localizedKeyArgs {
+	out := map[string]localizedKeyArgs{}
+	add := func(key string, args i18n.Args) {
+		out[i18n.T(i18n.Default, key, args)] = localizedKeyArgs{key: key, args: args}
 	}
-	return s.StartError
+	for _, holder := range []string{"Codex", "app-server"} {
+		add("codex-history.stalled_turn", i18n.Args{"holder": holder})
+	}
+	for _, key := range []string{
+		"codex-history.shared_socket_gone",
+		"codex-history.shared_endpoint_invalid",
+		"codex-history.shared_unreachable",
+		"codex-history.shared_home_mismatch",
+		"codex-history.shared_not_loaded",
+	} {
+		add(key, nil)
+	}
+	return out
+}
+
+func localizeReadOnlyReason(l i18n.Lang, s string) string {
+	if got := claudeLiveText(l, s); got != s {
+		return got
+	}
+	if match, ok := codexHistoryReadOnlyTexts()[s]; ok {
+		return i18n.T(l, match.key, match.args)
+	}
+	return s
+}
+
+// startFailureText is why an agent did not start on machine with launcher, for the task it was for: the hub's
+// sentence in the user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642) or for words
+// that name one (a missing directory, Claude Code's sign-in screen: startfailure.WordsText, #24265), else err's text.
+func (s *Service) startFailureText(ctx context.Context, machine, launcher string, err error) string {
+	code, args := models.CodedStartRefusal(err)
+	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
+		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
+	}
+	var checkout taskCheckoutRefusal
+	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+		return checkout.Text(s.lang(ctx))
+	}
+	if code == "" {
+		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
+			return text
+		}
+		if text := startfailure.WordsText(s.lang(ctx), s.machineName(machine), launcher, err.Error()); text != "" {
+			return text
+		}
+		return err.Error()
+	}
+	return startfailure.Text(s.lang(ctx), s.machineName(machine), proto.Session{StartError: err.Error(), StartErrorCode: code, StartErrorArgs: args})
 }

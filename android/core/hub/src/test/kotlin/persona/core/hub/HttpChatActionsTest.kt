@@ -61,6 +61,49 @@ class HttpChatActionsTest {
         }
     }
 
+    @Test fun continueStartUsesSlowLaneEscapesChoiceAndRequiresTheReturnedSession() = runBlocking {
+        MockWebServer().use { server ->
+            val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+            val slow = mutableListOf<String>()
+            val actions = HttpChatActions({ path, method, body ->
+                slow += path
+                http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
+            }) { _, _, _ -> error("a session start answer must use the slow lane") }
+            val session = Session(machineId = "machine/one#", sessionId = "session/one #2")
+            val answer = "Resume \"kept\"\nnow\\terminal"
+            val path = "/api/v1/sessions/machine%2Fone%23/session%2Fone%20%232/start/continue"
+            server.enqueue(MockResponse().setBody("""{"session":{"machine_id":"machine/one#","session_id":"session/one #2","title":"Kept terminal","status":"working","model":"returned-model"}}"""))
+            val continued = actions.continueStart(session, answer)
+            assertEquals(session.key, continued.key)
+            assertEquals("Kept terminal", continued.title)
+            assertEquals("working", continued.status)
+            assertEquals("returned-model", continued.model)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals(path, request.path)
+            val body = request.body.readUtf8()
+            assertEquals("""{"choice":"Resume \"kept\"\nnow\\terminal"}""", body)
+            assertNull(JsonCodec.parseToJsonElement(body).jsonObject["model"])
+            assertEquals(listOf(path), slow)
+
+            // A successful response without the kept session is not a successful continuation.
+            server.enqueue(MockResponse().setBody("{}"))
+            val missing = runCatching { actions.continueStart(session, answer) }.exceptionOrNull()
+            assertTrue(missing is IllegalStateException)
+            assertEquals("no session in the answer", missing?.message)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"The start answer was refused","code":"start_answer_refused"}"""))
+            val failure = runCatching { actions.continueStart(session, answer) }.exceptionOrNull() as HubFailure
+            assertEquals(409, failure.status)
+            assertEquals("start_answer_refused", failure.code)
+            assertEquals("The start answer was refused", failure.message)
+            server.takeRequest()
+            assertEquals(listOf(path, path, path), slow)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
     @Test fun ultracodeGoesAloneAndAQueuedSwitchVerifies() = runBlocking {
         MockWebServer().use { server ->
             val actions = actions(server)
@@ -101,6 +144,10 @@ class HttpChatActionsTest {
             "pending_switch":{"launcher":"work","model":"glm-5.3","effort":"high","at":"2026-11-12T10:00:00Z"}}""")
         assertTrue("the switch waits: its model and effort are the switch's", modesApplied(waiting, ChatAction.Modes(launcher = "work", from = "example", model = "glm-5.3", effort = "high")))
         assertFalse(modesApplied(waiting, ChatAction.Modes(launcher = "other", from = "example")))
+        assertFalse("a newer pick on the same launcher is not our pick",
+            modesApplied(waiting, ChatAction.Modes(launcher = "work", from = "example", model = "different", effort = "high")))
+        assertFalse("a canceled Codex handoff still waits",
+            modesApplied(waiting.copy(agent = "codex", launcher = null), ChatAction.Modes(launcher = "codex", from = "codex")))
         assertTrue("carried out by now", modesApplied(waiting.copy(launcher = "work", pendingSwitch = null), ChatAction.Modes(launcher = "work", from = "example")))
         assertFalse("its own launcher drops it", modesApplied(waiting, ChatAction.Modes(launcher = "example", from = "example")))
         assertTrue(modesApplied(waiting.copy(pendingSwitch = null), ChatAction.Modes(launcher = "example", from = "example")))
@@ -178,6 +225,92 @@ class HttpChatActionsTest {
             val refused = failure(409, """{"error":"the message is not in /rewind","code":"rewind_mismatch"}""")
             assertEquals(RewindFailure.Reason.Refused, refused?.reason)
             assertEquals("the message is not in /rewind", refused?.hubMessage)
+            assertEquals("rewind_mismatch", refused?.code)
+        }
+    }
+
+    @Test fun inPlaceEditRewindSendAndBranchReadFollowWireContract() = runBlocking {
+        MockWebServer().use { server ->
+            val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+            val sentHeaders = mutableListOf<Map<String, String>>()
+            val actions = HttpChatActions(
+                slowRequest = { path, method, body ->
+                    http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
+                },
+                request = { path, method, body ->
+                    http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
+                },
+                requestWithHeaders = { path, method, body, headers ->
+                    sentHeaders += headers
+                    val builder = Request.Builder().url(server.url(path)).method(method, body)
+                    headers.forEach { (k, v) -> builder.header(k, v) }
+                    http.newCall(builder.build()).execute()
+                },
+            )
+            val session = Session(machineId = "m/1", sessionId = "s/2", assistant = true)
+            val target = RewindTarget(
+                prompt = "Plan a 2-day Osaka trip",
+                occurrence = 1,
+                promptsAfter = 1,
+                targetItemId = "u2_v1#0",
+                expectedHistory = "hist_1",
+                reason = RewindReason.Edit,
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"prompt":"Plan a 2-day Osaka trip","restore":"conversation","code_restored":false,"input_cleared":true,"branch_id":"br_1","branch_group_id":"bg_1","history":"hist_2"}""",
+                ),
+            )
+            val rewind = actions.rewind(session, target, RewindRestore.Conversation)
+            assertEquals("br_1", rewind.branchId)
+            assertEquals("bg_1", rewind.branchGroupId)
+            assertEquals("hist_2", rewind.history)
+            val rewindReq = server.takeRequest()
+            assertEquals("/api/v1/sessions/m%2F1/s%2F2/rewind", rewindReq.path)
+            val rewindBody = JsonCodec.parseToJsonElement(rewindReq.body.readUtf8()).jsonObject
+            assertEquals("u2_v1#0", rewindBody["target_item_id"]?.jsonPrimitive?.content)
+            assertEquals("hist_1", rewindBody["expected_history"]?.jsonPrimitive?.content)
+            assertEquals("edit", rewindBody["reason"]?.jsonPrimitive?.content)
+            assertEquals("conversation", rewindBody["restore"]?.jsonPrimitive?.content)
+
+            val opId = "44444444-4444-4444-8444-444444444444"
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            actions.sendEditedMessage(
+                session = session,
+                text = "Plan a 3-day Kyoto trip",
+                clientMessageId = opId,
+                editGroupId = "bg_1",
+                reuseImagesFromItemId = "u2_v1#0",
+                clearDraft = "Plan a 2-day Osaka trip",
+            )
+            val sendReq = server.takeRequest()
+            assertEquals("POST", sendReq.method)
+            assertEquals("/api/v1/sessions/m%2F1/s%2F2/messages", sendReq.path)
+            assertEquals(opId, sendReq.getHeader(HubChatTransport.OP_ID_HEADER))
+            val sendBody = JsonCodec.parseToJsonElement(sendReq.body.readUtf8()).jsonObject
+            assertEquals("Plan a 3-day Kyoto trip", sendBody["text"]?.jsonPrimitive?.content)
+            assertEquals(opId, sendBody["client_msg_id"]?.jsonPrimitive?.content)
+            assertEquals("bg_1", sendBody["edit_group_id"]?.jsonPrimitive?.content)
+            assertEquals("u2_v1#0", sendBody["reuse_images_from_item_id"]?.jsonPrimitive?.content)
+            assertEquals("Plan a 2-day Osaka trip", sendBody["clear_draft"]?.jsonPrimitive?.content)
+
+            val transport = HubChatTransport(send = { path, method, body, headers ->
+                val builder = Request.Builder().url(server.url(path)).method(method, body)
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                http.newCall(builder.build()).execute()
+            })
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"branch_id":"br_1","group_id":"bg_1","anchor_item_id":"a1#0","replaced_item_id":"u2_v1#0","version_index":1,"kind":"edit","source":"hub","read_only":true,"items":[{"id":"u2_v1#0","seq":3,"role":"user","kind":"text","text":"Plan a 2-day Osaka trip"}],"feed":[]}""",
+                ),
+            )
+            val branch = transport.branch(SessionKey("m/1", "s/2"), "br_1")
+            assertEquals("br_1", branch.branchId)
+            assertEquals("u2_v1#0", branch.items.single().id)
+            val branchReq = server.takeRequest()
+            assertEquals("GET", branchReq.method)
+            assertEquals("/api/v1/assistant/conversations/m%2F1/s%2F2/branches/br_1?fold_work=1&lazy_images=1", branchReq.path)
+            assertTrue(branchReq.getHeader("X-Persona-Features").orEmpty().contains("tool_views"))
         }
     }
 
@@ -375,6 +508,169 @@ class HttpChatActionsTest {
             assertTrue(prices.containsKey("claude-haiku-5-5"))
             assertNull(prices["claude-haiku-5-5"])
             assertFalse(prices.containsKey("left-out"))
+        }
+    }
+
+    @Test fun codexTakeoverEndpointsEncodePathsUseSlowPostAndPreserve409Code(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+            val slow = mutableListOf<String>()
+            val fast = mutableListOf<String>()
+            val sentHeaders = mutableListOf<Map<String, String>>()
+            val actions = HttpChatActions(
+                slowRequest = { path, method, body ->
+                    slow += "$method $path"
+                    http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
+                },
+                request = { path, method, body ->
+                    fast += "$method $path"
+                    http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute()
+                },
+                slowRequestWithHeaders = { path, method, body, headers ->
+                    slow += "$method $path"
+                    sentHeaders += headers
+                    val builder = Request.Builder().url(server.url(path)).method(method, body)
+                    headers.forEach { (k, v) -> builder.header(k, v) }
+                    http.newCall(builder.build()).execute()
+                },
+            )
+            val session = Session(
+                machineId = "mac one",
+                sessionId = "thread/1",
+                todo = SessionTodo(id = "todo-9", title = "Task"),
+            )
+            val expectedPath = "/api/v1/machines/mac%20one/codex/thread%2F1/takeover"
+            server.enqueue(MockResponse().setBody("""{"running":false,"can_resume":true,"token":"tok-1","cwd":"/work","transcript_path":"/tmp/t","continuation_prompt":"Continue here"}"""))
+            val info = actions.codexTakeoverInfo(session)
+            assertFalse(info.running)
+            assertTrue(info.canResume)
+            assertEquals("tok-1", info.token)
+            assertEquals("/work", info.cwd)
+            assertEquals("Continue here", info.continuationPrompt)
+            val getReq = server.takeRequest()
+            assertEquals("GET", getReq.method)
+            assertEquals(expectedPath, getReq.path)
+            assertEquals(listOf("GET $expectedPath"), fast)
+
+            server.enqueue(MockResponse().setBody("""{"session":{"machine_id":"","session_id":"thread/1","title":"Codex","status":"working"}}"""))
+            val adopted = actions.codexTakeover(session, info.token, confirmStop = true)
+            assertEquals(SessionKey("mac one", "thread/1"), adopted.key)
+            val postReq = server.takeRequest()
+            assertEquals("POST", postReq.method)
+            assertEquals(expectedPath, postReq.path)
+            val postJson = JsonCodec.parseToJsonElement(postReq.body.readUtf8()).jsonObject
+            assertEquals("tok-1", postJson["token"]?.jsonPrimitive?.content)
+            assertEquals(true, postJson["confirm_stop"]?.jsonPrimitive?.boolean)
+
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"continue only","code":"codex_takeover_continue_only"}"""))
+            val conflict = runCatching { actions.codexTakeover(session, info.token, confirmStop = false) }.exceptionOrNull() as HubFailure
+            assertEquals(409, conflict.status)
+            assertEquals(CODEX_TAKEOVER_CONTINUE_ONLY, conflict.code)
+            server.takeRequest()
+
+            // Continuation posts to /api/v1/sessions with X-Persona-Op-Id, launcher=codex, async=false, and original todo_id.
+            val opId = "11111111-1111-4111-8111-111111111111"
+            server.enqueue(MockResponse().setBody("""{"session":{"machine_id":"mac one","session_id":"new-thread","status":"working"}}"""))
+            val continued = actions.startCodexContinuation(session, info, opId) as AgentStartResult.Created
+            assertEquals(SessionKey("mac one", "new-thread"), continued.session.key)
+            val startReq = server.takeRequest()
+            assertEquals("POST", startReq.method)
+            assertEquals("/api/v1/sessions", startReq.path)
+            assertTrue(sentHeaders.last().values.contains(opId))
+            val startJson = JsonCodec.parseToJsonElement(startReq.body.readUtf8()).jsonObject
+            assertEquals("codex", startJson["launcher"]?.jsonPrimitive?.content)
+            assertEquals("Continue here", startJson["prompt"]?.jsonPrimitive?.content)
+            assertEquals(false, startJson["async"]?.jsonPrimitive?.boolean)
+            assertEquals("todo-9", startJson["todo_id"]?.jsonPrimitive?.content)
+            assertTrue(slow.contains("POST $expectedPath"))
+            assertTrue(slow.contains("POST /api/v1/sessions"))
+
+            // Lost POST response reconciles against GET /api/v1/ops/{opId} without returning a false rejection on 404.
+            val lostOpId = "22222222-2222-4222-8222-222222222222"
+            val encodedSession = java.util.Base64.getEncoder().encodeToString(
+                """{"session":{"machine_id":"","session_id":"reconciled-1","status":"working"}}""".toByteArray(),
+            )
+            server.enqueue(MockResponse().setResponseCode(502).setBody("""{"error":"gateway lost"}"""))
+            server.enqueue(MockResponse().setBody("""{"kind":"start","state":"done","result":{"status":200,"body":"$encodedSession"}}"""))
+            val reconciled = actions.startCodexContinuation(session, info, lostOpId) as AgentStartResult.Created
+            assertEquals(SessionKey("mac one", "reconciled-1"), reconciled.session.key)
+            assertEquals("/api/v1/sessions", server.takeRequest().path)
+            assertEquals("/api/v1/ops/$lostOpId", server.takeRequest().path)
+
+            // 404 on /ops/{id} after an uncertain 502 stays Unknown (never Rejected).
+            val unknownOpId = "33333333-3333-4333-8333-333333333333"
+            server.enqueue(MockResponse().setResponseCode(502).setBody("""{"error":"lost"}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"missing"}"""))
+            assertEquals(AgentStartResult.Unknown, actions.startCodexContinuation(session, info, unknownOpId))
+            server.takeRequest(); server.takeRequest()
+
+            // Ambiguous 503 assistant_offline (no delivered="none", or receipt state="unknown") stays Unknown so the
+            // receipt is preserved per docs/protocol/protocol.md (manager may have forwarded session.start before bus drop).
+            val offlineOpId = "66666666-6666-4666-8666-666666666666"
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"assistant is offline","code":"assistant_offline"}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"missing"}"""))
+            assertEquals(AgentStartResult.Unknown, actions.startCodexContinuation(session, info, offlineOpId))
+            server.takeRequest(); server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"manager offline","code":"assistant_offline"}"""))
+            val opsFailure = runCatching { actions.codexContinuationOperation(session, offlineOpId) }.exceptionOrNull() as HubFailure
+            assertEquals(503, opsFailure.status)
+            assertEquals("assistant_offline", opsFailure.code)
+            server.takeRequest()
+
+            val encodedOffline = java.util.Base64.getEncoder().encodeToString("""{"error":"recorded offline","code":"assistant_offline"}""".toByteArray())
+            server.enqueue(MockResponse().setBody("""{"kind":"start","state":"unknown","result":{"status":503,"body":"$encodedOffline"}}"""))
+            assertEquals(AgentStartResult.Unknown, actions.codexContinuationOperation(session, offlineOpId))
+            server.takeRequest()
+
+            // Only explicit hub-confirmed non-start (delivered="none" or receipt state="failed") returns Rejected.
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"not forwarded","code":"assistant_offline","delivered":"none"}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"missing"}"""))
+            val definiteRefusal = actions.startCodexContinuation(session, info, offlineOpId) as AgentStartResult.Rejected
+            assertEquals("not forwarded", definiteRefusal.message.shown)
+            server.takeRequest(); server.takeRequest()
+
+            server.enqueue(MockResponse().setBody("""{"kind":"start","state":"failed","result":{"status":503,"body":"$encodedOffline"}}"""))
+            val failedReceipt = actions.codexContinuationOperation(session, offlineOpId) as AgentStartResult.Rejected
+            assertEquals("recorded offline", failedReceipt.message.shown)
+            server.takeRequest()
+            Unit
+        }
+    }
+
+    @Test fun serviceTierTravelsStandaloneAndModesAppliedMatchesAliases() = runBlocking {
+        MockWebServer().use { server ->
+            val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+            val actions = HttpChatActions { path, method, body ->
+                http.newCall(Request.Builder().url(server.url(path)).method(method, body).build()).execute().also {
+                    if (!it.isSuccessful) throw it.use { response -> HubFailure.from(response) }
+                }
+            }
+            val session = Session(machineId = "box", sessionId = "s-speed", agent = "codex")
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(ChatActionResult.Done, actions.execute(session, ChatAction.Modes(serviceTier = "priority")))
+            val speedReq = server.takeRequest()
+            assertEquals("/api/v1/sessions/box/s-speed/modes", speedReq.path)
+            val speedJson = JsonCodec.parseToJsonElement(speedReq.body.readUtf8()).jsonObject
+            assertEquals(setOf("service_tier"), speedJson.keys)
+            assertEquals("priority", speedJson["service_tier"]!!.jsonPrimitive.content)
+
+            // Standard/older-hub mode changes omit service_tier completely.
+            server.enqueue(MockResponse().setBody("{}"))
+            assertEquals(ChatActionResult.Done, actions.execute(session, ChatAction.Modes(effort = "high")))
+            val effortJson = JsonCodec.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(setOf("effort"), effortJson.keys)
+            assertFalse("service_tier" in effortJson)
+
+            // modesApplied confirms canonical aliases (priority <-> fast, default <-> standard/empty).
+            assertTrue(modesApplied(session.copy(serviceTier = "priority"), ChatAction.Modes(serviceTier = "priority")))
+            assertTrue(modesApplied(session.copy(serviceTier = "fast"), ChatAction.Modes(serviceTier = "priority")))
+            assertFalse(modesApplied(session.copy(serviceTier = null), ChatAction.Modes(serviceTier = "priority")))
+            assertTrue(modesApplied(session.copy(serviceTier = "default"), ChatAction.Modes(serviceTier = "default")))
+            assertTrue(modesApplied(session.copy(serviceTier = null), ChatAction.Modes(serviceTier = "default")))
+            assertTrue(modesApplied(session.copy(serviceTier = "ultrafast"), ChatAction.Modes(serviceTier = "ultrafast")))
+            assertFalse(modesApplied(session.copy(serviceTier = "priority"), ChatAction.Modes(serviceTier = "ultrafast")))
+            Unit
         }
     }
 }

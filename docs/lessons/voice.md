@@ -1,6 +1,6 @@
 # Lessons: real-time voice (GPT-Live upstream, `personad voice`)
 
-Read before changing `server/internal/voice`, `server/internal/prompts/voice/`, or voice-mode timing constants (`docs/assistant/voice.md` 4.5 / 4.9).
+Read before changing `server/internal/modules/voice`, `server/internal/prompts/voice/`, or voice-mode timing constants (`docs/assistant/voice.md` 4.5 / 4.9).
 Current protocol: `docs/extensions/extensions.md`, "Voice" and "Built-in voice extension". Voice-mode design: `docs/assistant/voice.md` (#3496).
 
 ## How we tested (2026-11-06)
@@ -485,17 +485,18 @@ Other values: allowing 450 tokens per append (500-token limit, rejection observe
   connected in about 0.2 s and its TLS handshake never got an answer; the IPv6 address finished TLS in about 0.4 s.
 - **Why Go never tried the other address**: Go orders addresses by RFC 6724, which ranks ULA IPv6 below IPv4, and `net.Dialer` moves on to
   the next address only when TCP fails. TCP to the IPv4 address succeeded, so every attempt sat out the handshake timeout there.
-- **Fix**: providers without `ssh` dial through `dialTLS` (`server/internal/voice/dial.go`), the `DialTLSContext` of the client used for
+- **Fix**: providers without `ssh` dial through `dialTLS` (`server/internal/modules/voice/dial.go`), the `DialTLSContext` of the client used for
   `GET /models`, `GET /voices` and the session WebSocket. It resolves the host, keeps the resolver's order and tries one address at a time
   at the TLS level: 4 s for TCP plus the handshake (the last address 15 s, so a slow host with one address is not cut short), the first
   completed handshake wins, and that address is tried first next time, so only the first connection after a restart waits on the dead one.
   When every address fails, the error names each address and why. ALPN offers only `http/1.1`: the WebSocket upgrade needs HTTP/1.1.
   Providers with `ssh` still dial through that machine.
-- **Checking it**: `server/internal/voice/dial_test.go` points a name at a local listener that accepts TCP and never speaks, then a working
+- **Checking it**: `server/internal/modules/voice/dial_test.go` points a name at a local listener that accepts TCP and never speaks, then a working
   TLS server, for both `GET /models` and the session dial.
 
 - **Opaque CONNECT tunnels** (#2745): the egress proxy can replay a bounded, complete ClientHello while no server byte has arrived; TCP success alone is insufficient. Preserve record/TCP fragments and stop before early application data. Observe both directions so server-first protocols are not delayed, and resume ordinary relay when the client sniff window expires.
   After HTTP Hijack, detach already-buffered bytes from the returned reader before applying probe deadlines: that reader still uses `net/http`'s connection reader, which cancels the request on a read timeout even after hijacking. Probe the raw connection and preserve the detached bytes instead; otherwise a banner or an idle client closes the entire tunnel. Real CONNECT banner tests catch this even when direct connection-helper tests pass.
+- **CONNECT through an upstream proxy** (#17802): an upstream 200 confirms the tunnel opened. Wait for the destination's first byte on the same terms as a direct connection. Reuse the selected route and checked numeric addresses on every TLS retry. Include the upstream handshake in the retry deadline and scope preferred addresses to the proxy endpoint.
 
 ## The realtime dialect against a Realtime endpoint (#4011, 2026-11-10)
 
@@ -529,6 +530,40 @@ Measured against a gateway's `/v1/realtime` (`gpt-realtime-1.5`, the GA Realtime
 - iOS holds the voice while nothing is playing until 200 ms has gathered, or the first piece has waited 300 ms, then
   plays it all at once (`VoicePlayout`); a player that runs dry mid-reply gathers again. A service that sends faster
   than it plays fills the lead almost at once, so this adds next to no latency there.
+- **A fixed lead shorter than one piece is no cushion** (#12922, 2026-11-22). The measured service sends a reply about
+  four times faster than it plays, but in 384 ms pieces (12,288 bytes at 16 kHz). One piece always met the 200 ms lead,
+  and a player that ran dry gathered only one piece again. So once the phone's link carried a little less than the
+  voice (a mobile network, a tunnel), the first second or two played smoothly and then every piece played on its own
+  with a gap after it: a syllable or two at a time. Replaying recorded arrival times through the playout gave one gap
+  per piece at 94 % of the voice's rate. Now a player that runs dry mid-reply (the next piece comes within 1.5 s of the
+  last one finishing) raises the lead for the rest of the call, to 0.6, 1.2 and then 2.0 s. The wait scales with it,
+  and while a raised lead gathers, what is held plays once nothing more has come for 1 s. The same replay gives 2
+  pauses at 94 % and 4 at 60 %. Each stall and the call's total are logged (`voice` category). Size the lead in
+  pieces as the service actually sends them, not in milliseconds picked for 40 ms deltas.
+- **A player's completions are an output latency late** (#13963, 2026-11-24). #12923 judged "the player ran dry" by
+  `.dataPlayedBack`, which comes once the buffer has gone out of the device, then hops to the main actor. A link at 90–94 %
+  of the voice leaves a 25–43 ms gap after each 384 ms piece, shorter than a phone's output latency, so every piece came
+  while the last one's completion was still on its way: it went straight to a player that was already silent, the gap
+  was heard, and no stall was counted. With 50 ms of latency or more the lead never left 200 ms (replay: a 30 s reply
+  at 90 % had 77 gaps of 43 ms and no stall counted). The replay tests passed because they gave the playout the exact
+  play end. Read the player's render position instead (`VoicePlayerClock`: `playerTime(forNodeTime: lastRenderTime)`
+  against where what was scheduled ends), and count less than 50 ms left as run dry: the render position is a render
+  cycle old, and the piece still has to be scheduled. A replay of a player has to model what the code can observe and
+  when (output latency, render cycles), not the truth.
+- Before blaming the link, measure the upstream on its own. A probe call over the extension's unix socket gives each
+  binary frame's arrival time and size: the service's speed and its piece size. The hub forwards bytes as they come,
+  so whatever is left between the hub and the player is the phone's link or the app.
+- **Silence timers cannot tell a slow voice's pause from the end of its reply** (#14933, 2026-11-25). Voices that make
+  their audio slower than they play, or a sentence at a time, broke both guesses the playout made from the silences: a
+  pause over `quiet` (1 s) played a raised lead half-gathered, and one over the stall window (1.5 s) split the reply in
+  two, so the lead never grew past it. Under 0.67× a fixed wait of 1.5× the lead ran out before the lead could gather at
+  all. The extension knows where each reply begins and ends (`reply` frames, #14932): inside a marked reply every dry
+  player is a stall and the end plays what is held at once. Deeper leads only help there: without the frames the tail of
+  every reply waits `quiet` for the lead, and a replay of 1.2 s sentences with 1.2 s pauses kept its 3 gaps but gained
+  1.2 s of silence with a 3.5 s step, so the old 2 s top stays for extensions that send no edges. Replays (0.60× for
+  23 s: 7 gaps before, 6 without the frames, 4 with; three such replies: 11, 11, 5; 2 s pauses between sentences: 5,
+  5, 3) judge a change by gaps and by total silence: fewer, longer pauses can add up to more silence on a single long
+  reply.
 
 ## Meeting transcription against the real service (#3862, 2026-11-13)
 
@@ -557,3 +592,30 @@ same audio (a two-minute meeting of 24 sentences in Chinese, English and both mi
 - **A short reference hid the opening**: in the final pass the first window's reference was the live caption, 22
   characters over 14 s of speech, while the sessions heard 164–204; checked against it, both were dropped and the
   first 18 s were lost. A reference much shorter than the sessions' text no longer counts.
+
+## Volcengine (#1229)
+
+The `volc` dialect was written from Volcengine's documentation of its realtime dialogue (the full-duplex end-to-end realtime speech
+page, updated 2026-12-04, and its "must read" page), without a key: its tests replay frames written from those pages
+(`server/internal/modules/voice/testdata/volc`).
+
+- **Documented**: the endpoint and `X-Api-Key`; `session.create` with model `1.2.6.1`, input PCM at 16 kHz only, output
+  `pcm_s16le` at 24 kHz and a required voice; `input_audio_buffer.append` in Base64; tool results as `conversation.item.create`
+  items with `call_id`, `role: tool` and `input_text` content; the server events the dialect reads; `session.close` before closing
+  the socket (else error 55000001); 10 minutes without interaction ends the session (45000003); audio in 20 ms packets at real-time
+  pace (faster or slower is an error); `input_audio_mute.commit` / `input_audio_unmute.commit` around a microphone that stops sending.
+- **Assumed, to check on a real key**:
+  1. A typed line (`conversation.item.create` alone) gets an answer; if not, the dialect adds `input_audio_buffer.commit` as `say` does.
+  2. The up to 3 s of audio buffered before `ready` (voice.md 1.2, sent faster than real time) is taken; if the service refuses it,
+     the dialect paces it.
+  3. The four `*_jupiter_bigtts` voices are accepted for this model.
+  4. A refused key fails the WebSocket handshake (401/403, `upstream_forbidden`) rather than an `error` frame after it.
+  5. A held call or a paused upstream that stops sending audio needs `input_audio_mute.commit`.
+- **Real-key check, after a hub deploy with #1229** (no key is read by whoever runs it; it stays in Volcengine Speech):
+  1. Settings › Extensions › Volcengine Speech: on, the key saved (the connection test passes).
+  2. The voice extension's page shows no "Still needed"; `GET /api/v1/extensions/voice/info` has no `setup`.
+  3. On the iPhone, call the main chat: speak a line, hear the answer, see both captions; interrupt it while it speaks; ask it to
+     hand something to an agent and hear the result; type a line; put the call on hold for a minute and take it back; end it.
+  4. On the hub machine, `journalctl --user -u personad -o cat | grep "plugin voice"` for the call's lines: the upstream `volc`, no
+     `error` codes (note any with its code and the step), never the key.
+  5. Record the outcome of each assumption above here, and replace `testdata/volc` with the frames the call logged if they differ.

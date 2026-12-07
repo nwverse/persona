@@ -18,11 +18,14 @@ fun Session.keepingDetails(old: Session?): Session {
         bypassAvailable = if (permissionMode == null) old.bypassAvailable else bypassAvailable,
         effort = effort ?: old.effort,
         efforts = efforts.ifEmpty { old.efforts },
+        serviceTier = serviceTier ?: old.serviceTier,
+        serviceTiers = serviceTiers.ifEmpty { old.serviceTiers },
         ultracode = ultracode ?: old.ultracode,
         background = background ?: old.background,
         subagents = subagents ?: old.subagents,
         workflows = workflows ?: old.workflows,
         queued = queued ?: old.queued,
+        queuedRelayed = if (queued == null) old.queuedRelayed else queuedRelayed,
         ports = ports ?: old.ports,
         suggestion = suggestion ?: old.suggestion,
         suggestionRisky = if (suggestion == null) old.suggestionRisky else suggestionRisky,
@@ -35,7 +38,10 @@ fun Session.keepingDetails(old: Session?): Session {
         compaction = compaction ?: old.compaction,
         asks = asks ?: old.asks,
         pendingSwitch = pendingSwitch ?: old.pendingSwitch,
-        // A summary omits this detail; a complete row with an empty list clears it by returning above.
+        // Summary rows omit the coded start details. Keep the pair only while the failure they explain is unchanged;
+        // a row carrying a new code must never inherit the previous code's arguments.
+        startErrorCode = startErrorCode ?: old.startErrorCode.takeIf { startError == old.startError },
+        startErrorArgs = if (startErrorCode != null) startErrorArgs else old.startErrorArgs.takeIf { startError == old.startError },
         undelivered = undelivered ?: old.undelivered,
     )
 }

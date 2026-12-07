@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -33,6 +35,7 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 
 			var handleValid, applyRequests, executions atomic.Int32
 			handleValid.Store(1)
+			discarded := make(chan json.RawMessage, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ws, err := websocket.Accept(w, r, nil)
 				if err != nil {
@@ -60,6 +63,10 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 						return assistantwire.FleetApprovalApplyResult{Text: "applied"}, nil
 					case assistantwire.MethodFleetApprovalDiscard:
 						handleValid.Store(0)
+						select {
+						case discarded <- raw:
+						default:
+						}
 						return map[string]any{"ok": true}, nil
 					default:
 						return map[string]any{}, nil
@@ -110,7 +117,7 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 				t.Fatal(err)
 			}
 			result := waitApprovalResult(t, ft, id)
-			for _, want := range []string{id, "stale and cancelled", "Nothing was applied", "fresh approval"} {
+			for _, want := range []string{id, "Change the example setting", "stale and cancelled", "Nothing was applied", "fresh approval"} {
 				if !strings.Contains(result, want) {
 					t.Errorf("terminal result = %q, want %q", result, want)
 				}
@@ -120,6 +127,15 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 			}
 			if applyRequests.Load() != 1 || executions.Load() != 0 {
 				t.Fatalf("apply requests=%d executions=%d, want one refused request and no execution", applyRequests.Load(), executions.Load())
+			}
+			select {
+			case raw := <-discarded:
+				var discard assistantwire.FleetApprovalDiscard
+				if err := json.Unmarshal(raw, &discard); err != nil || string(discard.InteractionID) != id || discard.Status != "stale" {
+					t.Fatalf("discard request = %s, %v", raw, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("discard request did not reach the hub")
 			}
 
 			// Repeating the owner answer and draining the durable journal cannot

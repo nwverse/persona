@@ -110,12 +110,12 @@ func spliceRead(ctx context.Context, h host.Host, ref host.PaneRef, source strin
 // wide pane full of CJK text is past 8192 bytes in 30 plain rows): the most rows that fit, colored where spliceRead can
 // splice them on, else plain (#6308). It is used only when those rows show Claude's input box or a dialog, which sit at
 // the bottom: Claude draws no box while a dialog has the keyboard, and a dialog's keys and footer end it. Without
-// either nothing is known of what is above (ok false), and the caller refuses as before. What is above stays unseen:
+// either nothing is known of what is above (empty screen), and the caller refuses as before. What is above stays unseen:
 // a dialog's head among it, so whether it is a notice that Enter closes is not known either.
-func (n *Node) bottomRead(ctx context.Context, pane string) (s string, colored, ok bool) {
+func (n *Node) bottomRead(ctx context.Context, pane string) (s string, colored bool, err error) {
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return "", false, false
+		return "", false, err
 	}
 	shows := func(s string) bool { return screen.ClaudeInput(s).Box || screen.Choosing(screen.Plain(s)) }
 	for _, lines := range []int{40, 30, 24, 16, 12} {
@@ -124,21 +124,21 @@ func (n *Node) bottomRead(ctx context.Context, pane string) (s string, colored, 
 			continue
 		}
 		if err != nil || !shows(plain) {
-			return "", false, false
+			return "", false, err
 		}
 		// The splice reads again, and the screen it gives is the one judged: a newer read that lines up and shows
 		// neither says they left these rows. When no colors line up, a fresh plain read stands for it, judged the same.
 		c, err := spliceRead(ctx, h, ref, "visible", lines)
 		spliced := err == nil
-		if err != nil {
+		if err != nil && !errors.Is(err, errTerminalFinished) {
 			c, err = h.Read(ctx, ref, host.ReadOpts{Source: "visible", Lines: lines})
 		}
 		if err != nil || !shows(c) {
-			return "", false, false
+			return "", false, err
 		}
-		return c, spliced, true
+		return c, spliced, nil
 	}
-	return "", false, false
+	return "", false, herdr.ErrTruncated
 }
 
 // dialogScreen is the plain screen a dialog is read from, screen.DialogLines rows: the same read for its card
@@ -161,6 +161,43 @@ func (n *Node) dialogScreen(ctx context.Context, pane string) (string, error) {
 		}
 	}
 	return text, err
+}
+
+// cardScreen is the screen a newer hub makes a screen card from (session.screen's "dialog"): dialogScreen's bottom
+// rows, unless they start inside a permission prompt's command and the pane shows the whole prompt (wholePrompt):
+// then the prompt from its top rule, so the card shows the whole command and its revision covers it (#23323). Only
+// such a prompt costs the second read.
+func (n *Node) cardScreen(ctx context.Context, pane string) (string, error) {
+	text, err := n.dialogScreen(ctx, pane)
+	if err != nil {
+		return text, err
+	}
+	if d := screen.ParseDialog(text); d != nil && d.CommandCut {
+		if whole, ok := n.wholePrompt(ctx, pane); ok {
+			return whole, nil
+		}
+	}
+	return text, nil
+}
+
+// dialogRead is the read a screen card is made from: cardScreen for a newer hub's card, dialogScreen for an older
+// hub's (its card holds the bottom rows' revision, which the answer checks as before).
+func (n *Node) dialogRead(card bool) func(context.Context, string) (string, error) {
+	if card {
+		return n.cardScreen
+	}
+	return n.dialogScreen
+}
+
+// wholePrompt is the permission prompt on pane read from its top rule (screen.DialogRead), when the whole visible
+// pane shows all of it; ok is false when it does not (a prompt taller than the pane) or the pane cannot be read whole
+// (herdr's 8 KB, #6039): the bottom rows stand, as before.
+func (n *Node) wholePrompt(ctx context.Context, pane string) (string, bool) {
+	text, err := n.readPane(ctx, pane, "visible", screen.DialogPaneLines)
+	if err != nil {
+		return "", false
+	}
+	return screen.DialogRead(text)
 }
 
 // errDialogCut: dialogScreen sees a dialog at the bottom of the screen but cannot read all of it (#6318). It is
@@ -331,7 +368,10 @@ func renameSlot(ctx context.Context, launch host.Launcher, slot, name string) er
 	return org.RenameSlot(ctx, slot, name)
 }
 
-// unsupported: the host lacks the capability asked for ("unsupported: …", errors.Is host.ErrUnsupported).
+// unsupported: the host lacks the capability asked for ("unsupported: …", errors.Is host.ErrUnsupported). The words
+// stay what they were, for the clients and the hub that tell it by its "unsupported" prefix; the code and the data
+// (reason engine_unsupported, the engine) are for the hub to word it in the reader's language (#17057).
 func unsupported(h host.Host) error {
-	return fmt.Errorf("%w: %s cannot do this", host.ErrUnsupported, h.Kind())
+	return host.Mark(failure("unsupported", fmt.Sprintf("%v: %s cannot do this", host.ErrUnsupported, h.Kind()),
+		map[string]any{"reason": "engine_unsupported", "engine": h.Kind()}), host.ErrUnsupported)
 }

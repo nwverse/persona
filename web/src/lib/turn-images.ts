@@ -24,7 +24,7 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif|tiff?|svg)$/i;
 
 function inputPath(use: Item): string | undefined {
   const i = use.tool_input ?? {};
-  for (const k of ["file_path", "path", "image_path", "filepath"]) {
+  for (const k of ["file_path", "path", "Path", "image_path", "filepath"]) {
     const v = i[k];
     if (typeof v === "string" && v.trim()) return v.trim();
   }
@@ -42,7 +42,7 @@ export function sourceOf(tool: string): TurnImage["source"] {
 }
 
 function labelOf(source: TurnImage["source"], tool: string, path: string | undefined, machine: string | undefined): string {
-  if (path) return path.split("/").pop() || path;
+  if (path) return path.split(/[\\/]/).pop() || path;
   const where = machine ? ` · ${machine}` : "";
   if (source === "screenshot") return t("lib-turn-images.screenshot") + where;
   if (source === "browser") return t("lib-turn-images.browser_screenshot") + where;
@@ -54,7 +54,7 @@ function labelOf(source: TurnImage["source"], tool: string, path: string | undef
 function fromFold(f: FoldImage, machine?: string): TurnImage {
   const where = f.machine || machine;
   const item: Item | undefined = f.item_id
-    ? { id: f.item_id, seq: 0, role: "user", kind: "image", tool_use_id: f.tool_use_id, image: { mime: f.mime ?? "image/png", lazy: true, size: f.size, width: f.width, height: f.height } }
+    ? { id: f.item_id, seq: 0, role: "user", kind: "image", tool_use_id: f.tool_use_id, image: { mime: f.mime ?? "image/png", lazy: true, size: f.size, width: f.width, height: f.height, version: f.version, source_machine: f.source_machine } }
     : undefined;
   return { key: f.item_id ? `i:${f.item_id}` : `r:${f.tool_use_id}:${f.path ?? ""}`, item, path: f.path, source: f.source, label: labelOf(f.source, f.tool, f.path, where), width: f.width, height: f.height };
 }

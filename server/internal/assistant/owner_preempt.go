@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,8 +40,8 @@ const backgroundRoundKeep = 24 * time.Hour
 // taken for a round that never ran, or ran and ended between two lists.
 const backgroundRoundStartWait = time.Minute
 
-// roundNotice is the mark's kind for a task's notice, which carries no message source of its own.
-const roundNotice = "notice"
+// roundNotice is the mark's kind for a task's notice.
+const roundNotice = proto.SourceNotice
 
 // backgroundRound is one conversation's mark.
 type backgroundRound struct {
@@ -56,28 +55,6 @@ type backgroundRound struct {
 type preemptBook struct {
 	mu     sync.Mutex
 	rounds map[string]backgroundRound // by conversation id
-}
-
-// backgroundRoundKind is the kind of round text with source starts when it is one the owner did not start, else "".
-// Persona continuing the owner's own work (a usage limit that reset, a wake for what it waits on) is not one, as it
-// is no background round in the apps ("Background rounds").
-func backgroundRoundKind(text string, source *proto.MessageSource) string {
-	if source == nil {
-		if in := prompts.ParseInjected(text); in != nil && in.Kind == proto.InjectedTaskNotice {
-			return roundNotice
-		}
-		return ""
-	}
-	switch source.Kind {
-	case proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol:
-		return source.Kind
-	case proto.SourceFollowup:
-		if in := prompts.ParseInjected(text); in != nil && (in.State == "limit_continue" || in.State == "wake") {
-			return ""
-		}
-		return source.Kind
-	}
-	return ""
 }
 
 // roundStart is an assistant.send read before it is sent: of kind ("" when it is no background message) to
@@ -170,9 +147,14 @@ func (s *Service) roundsSeen(list []proto.Session) {
 	}
 }
 
-// ownerPreempts: the owner's message is about to go to conversation id; whether the round there is one the owner did
-// not start, so the message carries interject_background. Read only: the mark stands for the owner's later messages
-// in the same round, and for this one sent again.
+func (s *Service) isBackgroundRound(id string) bool {
+	b := &s.preempt
+	b.mu.Lock()
+	m, ok := b.rounds[id]
+	b.mu.Unlock()
+	return ok && m.kind != "" && (m.running || time.Since(m.at) <= backgroundRoundStartWait)
+}
+
 func (s *Service) ownerPreempts(id string) bool {
 	b := &s.preempt
 	b.mu.Lock()

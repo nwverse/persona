@@ -21,16 +21,188 @@ const personaTabToken = "persona_tab"
 // every other pane of its workspace is a finished Agent terminal (finished_close.go).
 const personaWorktreeToken = "persona_worktree"
 
-// markPersonaTab marks pane as one Persona opened for session id (empty when not known yet).
-func markPersonaTab(ctx context.Context, launch host.Launcher, pane host.PaneRef, id string) {
-	r, ok := launch.(host.MetadataReporter)
-	if !ok || pane.ID == "" {
+// herdrTabMark is a server-scoped fallback mark recorded only when herdr's pane.report_metadata fails transiently
+// (personatab.go). Binding it to the herdr server instance (serverID) ensures a herdr restart that reuses pane IDs
+// never inherits ownership from before the restart.
+type herdrTabMark struct {
+	server string
+	id     string
+}
+
+// markPersonaTab marks pane as one Persona opened for session id (empty when not known yet): herdr's persona_tab
+// token, or, on an engine that keeps no marks (Orca), the node's own record (agentTerminalOpened).
+func (n *Node) markPersonaTab(ctx context.Context, launch host.Launcher, pane host.PaneRef, id string) {
+	if pane.ID == "" {
 		return
 	}
 	if id == "" {
 		id = "agent"
 	}
-	_ = r.ReportMetadata(ctx, pane, "persona", map[string]*string{personaTabToken: &id})
+	r, ok := launch.(host.MetadataReporter)
+	if !ok {
+		n.agentTerminalOpened(launch, pane, id)
+		return
+	}
+	if err := r.ReportMetadata(ctx, pane, "persona", map[string]*string{personaTabToken: &id}); err != nil {
+		if hh, ok := launch.(*herdrHost); ok {
+			n.noteHerdrTabMark(ctx, hh, pane, id)
+		}
+		return
+	}
+	n.clearHerdrTabMark(pane.String())
+}
+
+func (n *Node) noteHerdrTabMark(ctx context.Context, hh *herdrHost, pane host.PaneRef, id string) {
+	if hh == nil || pane.ID == "" || id == "" {
+		return
+	}
+	server := hh.serverID(ctx, pane)
+	if server == "" {
+		return
+	}
+	n.mu.Lock()
+	if n.herdrTabMarks == nil {
+		n.herdrTabMarks = map[string]herdrTabMark{}
+	}
+	n.herdrTabMarks[pane.String()] = herdrTabMark{server: server, id: id}
+	n.mu.Unlock()
+}
+
+func (n *Node) clearHerdrTabMark(pane string) {
+	n.mu.Lock()
+	delete(n.herdrTabMarks, pane)
+	n.mu.Unlock()
+}
+
+// restorePersonaTab re-reports persona_tab for a Persona-opened herdr pane (e.g. after a herdr server restart dropped
+// metadata tokens or after a transient ReportMetadata failure).
+func (n *Node) restorePersonaTab(ctx context.Context, hh *herdrHost, pane, id string) {
+	if hh == nil || pane == "" || id == "" {
+		return
+	}
+	ref := host.ParsePane(pane)
+	if ref.Kind != host.Herdr || ref.ID == "" {
+		return
+	}
+	if err := hh.ReportMetadata(ctx, ref, "persona", map[string]*string{personaTabToken: &id}); err != nil {
+		n.noteHerdrTabMark(ctx, hh, ref, id)
+		return
+	}
+	n.clearHerdrTabMark(pane)
+}
+
+// reconcileHerdrTabMarks retries any pending server-scoped herdr persona_tab marks and returns the marks confirmed to
+// belong to the current herdr server instance. Marks from an older server instance are dropped immediately so reused
+// pane IDs after a herdr restart never inherit pre-restart ownership.
+func (n *Node) reconcileHerdrTabMarks(ctx context.Context) map[string]string {
+	n.mu.Lock()
+	if len(n.herdrTabMarks) == 0 {
+		n.mu.Unlock()
+		return nil
+	}
+	pending := make(map[string]herdrTabMark, len(n.herdrTabMarks))
+	for k, v := range n.herdrTabMarks {
+		pending[k] = v
+	}
+	n.mu.Unlock()
+
+	hh, ok := n.hosts.Get(host.Herdr).(*herdrHost)
+	if !ok || hh == nil {
+		return nil
+	}
+	valid := map[string]string{}
+	for pane, mark := range pending {
+		ref := host.ParsePane(pane)
+		cur := hh.serverID(ctx, ref)
+		if cur == "" {
+			continue
+		}
+		if cur != mark.server {
+			n.mu.Lock()
+			if curMark, ok := n.herdrTabMarks[pane]; ok && curMark == mark {
+				delete(n.herdrTabMarks, pane)
+			}
+			n.mu.Unlock()
+			continue
+		}
+		valid[pane] = mark.id
+		if err := hh.ReportMetadata(ctx, ref, "persona", map[string]*string{personaTabToken: &mark.id}); err == nil {
+			n.mu.Lock()
+			if curMark, ok := n.herdrTabMarks[pane]; ok && curMark == mark {
+				delete(n.herdrTabMarks, pane)
+			}
+			n.mu.Unlock()
+		}
+	}
+	return valid
+}
+
+// updatePersonaTabOnSessionMove updates persona_tab when a session in a Persona-opened herdr pane moves to a new
+// session ID (such as Claude /clear). Panes Persona did not open (user panes, Run Agent Here) are never marked.
+func (n *Node) updatePersonaTabOnSessionMove(ctx context.Context, hh *herdrHost, pane, prevID, newID string) {
+	if hh == nil || pane == "" || !validID(newID) || host.ParsePane(pane).Kind != host.Herdr {
+		return
+	}
+	owned := false
+	n.mu.Lock()
+	for _, p := range n.layouts[host.Herdr].panes {
+		if p.PaneID == pane && p.Tokens[personaTabToken] != "" {
+			owned = true
+			break
+		}
+	}
+	_, pending := n.herdrTabMarks[pane]
+	n.mu.Unlock()
+	if !owned && pending {
+		cur := hh.serverID(ctx, host.ParsePane(pane))
+		n.mu.Lock()
+		if m, ok := n.herdrTabMarks[pane]; ok && cur != "" && m.server == cur {
+			owned = true
+		}
+		n.mu.Unlock()
+	}
+	if !owned && validID(prevID) {
+		if st, ok := n.state.get(prevID); ok && st.PersonaTab && st.Pane == pane {
+			owned = true
+		}
+	}
+	if !owned {
+		return
+	}
+	n.restorePersonaTab(ctx, hh, pane, newID)
+	if n.state != nil {
+		n.state.update(newID, func(st *sessionState) bool {
+			if st.Pane != pane || st.PersonaTab {
+				return false
+			}
+			st.PersonaTab = true
+			return true
+		})
+	}
+}
+
+// personaTabLocked is the mark of a pane Persona opened for an Agent: the session id it was opened for, "agent" when
+// the start did not know it yet, "" for a pane the user opened. herdr's persona_tab token, else the node's own record
+// on an engine that keeps no marks. On Orca a matching creation receipt can restore the mark after a node restart.
+// n.mu is held.
+func (n *Node) personaTabLocked(p host.Agent) string {
+	if id := p.Tokens[personaTabToken]; id != "" {
+		return id
+	}
+	id := n.agentTerms[p.PaneID]
+	if host.ParsePane(p.PaneID).Kind != host.Orca {
+		return id
+	}
+	bound := n.panes[p.PaneID]
+	if id == "" {
+		// After a node restart there is no live mark; only a matching receipt
+		// may restore one. A binding alone never owns a terminal.
+		return n.orcaFinishedOwnerLocked(p, bound, "")
+	}
+	if bound != "" && id != "agent" && bound != id {
+		return ""
+	}
+	return n.orcaFinishedOwnerLocked(p, id, id)
 }
 
 // namePersonaTab gives a pane Persona marked before its session was known ("agent": a Codex start, whose thread id
@@ -39,6 +211,25 @@ func markPersonaTab(ctx context.Context, launch host.Launcher, pane host.PaneRef
 // with no mark, or one naming another session, is left as it is.
 func (n *Node) namePersonaTab(ctx context.Context, pane, id string) {
 	if pane == "" || !validID(id) {
+		return
+	}
+	n.mu.Lock()
+	if n.agentTerms[pane] == "agent" { // an engine without marks: the node's own record
+		n.agentTerms[pane] = id
+	}
+	n.mu.Unlock()
+	if host.ParsePane(pane).Kind == host.Orca {
+		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
+			if owner := h.claimTerminalOwner(pane, id); owner != nil {
+				n.state.update(id, func(st *sessionState) bool {
+					if st.Pane != pane || st.OrcaTerminal != nil {
+						return false
+					}
+					st.OrcaTerminal = owner
+					return true
+				})
+			}
+		}
 		return
 	}
 	r, ref, err := paneCap[host.MetadataReporter](n, pane)
@@ -54,11 +245,35 @@ func (n *Node) namePersonaTab(ctx context.Context, pane, id string) {
 			}
 		}
 	}
+	pendingMark, hasPending := n.herdrTabMarks[pane]
 	n.mu.Unlock()
 	if found && mark != "agent" {
+		// Allow repairing an empty mark only when Persona itself opened this pane (pending ReportMetadata fallback
+		// on the same herdr server, or saved PersonaTab ownership for this session/pane).
+		repair := false
+		if mark == "" {
+			if hh, ok := r.(*herdrHost); ok && hasPending {
+				if cur := hh.serverID(ctx, ref); cur != "" && cur == pendingMark.server {
+					repair = true
+				}
+			}
+			if !repair {
+				if st, ok := n.state.get(id); ok && st.PersonaTab && st.Pane == pane {
+					repair = true
+				}
+			}
+		}
+		if !repair {
+			return
+		}
+	}
+	if err := r.ReportMetadata(ctx, ref, "persona", map[string]*string{personaTabToken: &id}); err != nil {
+		if hh, ok := r.(*herdrHost); ok {
+			n.noteHerdrTabMark(ctx, hh, ref, id)
+		}
 		return
 	}
-	_ = r.ReportMetadata(ctx, ref, "persona", map[string]*string{personaTabToken: &id})
+	n.clearHerdrTabMark(pane)
 }
 
 type agentWorktreeKey struct{}

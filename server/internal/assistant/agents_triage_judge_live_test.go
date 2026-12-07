@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -16,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Behaviour checks for the turn triage (#2586): testdata/judge/triage.json holds written-out stopped turns with where
@@ -29,8 +32,8 @@ import (
 const triageUnsure = "unsure" // a work state with no phase
 
 // triageCaseStates are the states a case may want: done, unsure, or blocked on what it waits for.
-var triageCaseStates = []string{proto.WorkDone, triageUnsure, proto.WorkBlocked + "/" + proto.WaitUser,
-	proto.WorkBlocked + "/" + proto.WaitAgent, proto.WorkBlocked + "/" + proto.WaitExternal}
+var triageCaseStates = []string{string(proto.WorkDone), triageUnsure, string(proto.WorkBlocked) + "/" + proto.WaitUser,
+	string(proto.WorkBlocked) + "/" + proto.WaitAgent, string(proto.WorkBlocked) + "/" + proto.WaitExternal}
 
 type triageScenario struct {
 	Name   string `json:"name"`
@@ -62,9 +65,9 @@ func (sc triageScenario) judgeInput() triageJudgeInput {
 	others := map[string]proto.WorkAgent{}
 	for _, o := range sc.Others {
 		in.Others = append(in.Others, prompts.AgentTriageOther{ID: o.ID, Label: o.Label, Line: o.Line})
-		others[o.ID] = proto.WorkAgent{MachineID: "mac", SessionID: o.ID, Label: o.Label}
+		others[o.ID] = proto.WorkAgent{MachineID: "mac", SessionID: wireids.SessionID(o.ID), Label: o.Label}
 	}
-	return triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Input: in, Reply: sc.Reply, Others: others, Lang: i18n.ZhHans}
+	return triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Input: in, Others: others, Lang: i18n.ZhHans}
 }
 
 // triageState is w as a case names it.
@@ -75,9 +78,9 @@ func triageState(w *proto.WorkState) string {
 	case w.Phase == "":
 		return triageUnsure
 	case w.Phase == proto.WorkBlocked:
-		return w.Phase + "/" + w.On
+		return string(w.Phase) + "/" + w.On
 	}
-	return w.Phase
+	return string(w.Phase)
 }
 
 // mismatch says how w (and same) misses sc's expectation; "" when it meets it.
@@ -89,16 +92,13 @@ func (sc triageScenario) mismatch(w *proto.WorkState, same bool) string {
 	if w == nil {
 		return strings.Join(miss, "; ")
 	}
-	if sc.Question != "" && len(w.Questions) == 0 {
-		miss = append(miss, "the card asks nothing")
-	}
-	if sc.NoQuestion && len(w.Questions) > 0 {
-		miss = append(miss, fmt.Sprintf("the card asks %q", w.Questions[0].Question))
+	if len(w.Questions) > 0 { // question / no_question describe the reply: the model's reading of it is never a card
+		miss = append(miss, fmt.Sprintf("the reply's prose became a card asking %q", w.Questions[0].Question))
 	}
 	if sc.Link != "" && (w.Link == nil || w.Link.URL != sc.Link) {
 		miss = append(miss, "no link "+sc.Link)
 	}
-	if sc.WaitsFor != "" && (w.Agent == nil || w.Agent.SessionID != sc.WaitsFor) {
+	if sc.WaitsFor != "" && (w.Agent == nil || w.Agent.SessionID != wireids.SessionID(sc.WaitsFor)) {
 		miss = append(miss, "not waiting for "+sc.WaitsFor)
 	}
 	if sc.ApprovedThen != "" && same != sc.Same {
@@ -159,7 +159,7 @@ func triageAnswerJSON(sc triageScenario) string {
 
 // TestTriageScenariosAreWellFormed keeps the cases honest without a model: names are unique, states are ones the
 // hub gives, no reply is decided from its closeout before the model, a request a case expects is one the hub keeps
-// (copied from the reply, an explicit request), and a model answering as the case expects leaves the hub with that
+// (copied from the reply), and a model answering as the case expects leaves the hub with that
 // state after its own rules (a red-line next step keeps the wait the user's, an agent it names must be one it knows).
 func TestTriageScenariosAreWellFormed(t *testing.T) {
 	scenarios := loadTriageScenarios(t)
@@ -181,13 +181,13 @@ func TestTriageScenariosAreWellFormed(t *testing.T) {
 			if _, _, ok := closeout.Parse(sc.Reply); ok {
 				t.Fatal("the reply has a closeout: the hub decides it without the model")
 			}
-			onlyUser := !slices.ContainsFunc(sc.Want, func(w string) bool { return w != proto.WorkBlocked+"/"+proto.WaitUser })
+			onlyUser := !slices.ContainsFunc(sc.Want, func(w string) bool { return w != string(proto.WorkBlocked)+"/"+proto.WaitUser })
 			if sc.Question != "" {
 				if !onlyUser || sc.NoQuestion {
 					t.Fatal("a question is for a case that wants blocked/user only, and asks something")
 				}
-				if !strings.Contains(sc.Reply, sc.Question) || !explicitUserRequest(sc.Question) {
-					t.Fatalf("question %q: the hub keeps only an explicit request copied from the reply", sc.Question)
+				if strings.TrimSpace(sc.Question) == "" || !strings.Contains(sc.Reply, sc.Question) {
+					t.Fatalf("question %q must be copied from the reply", sc.Question)
 				}
 			}
 			if sc.Link != "" && (!onlyUser || !strings.Contains(sc.Reply, sc.Link) || !httpsLink(sc.Link)) {
@@ -200,7 +200,7 @@ func TestTriageScenariosAreWellFormed(t *testing.T) {
 				}
 				ids[o.ID] = true
 			}
-			if sc.WaitsFor != "" && (!ids[sc.WaitsFor] || !slices.Contains(sc.Want, proto.WorkBlocked+"/"+proto.WaitAgent)) {
+			if sc.WaitsFor != "" && (!ids[sc.WaitsFor] || !slices.Contains(sc.Want, string(proto.WorkBlocked)+"/"+proto.WaitAgent)) {
 				t.Fatalf("waits_for %q: one of the other agents, in a case that wants blocked/agent", sc.WaitsFor)
 			}
 			if (sc.ApprovedThen == "") != (sc.ApprovedWait == "") || sc.Same && sc.ApprovedThen == "" {
@@ -209,7 +209,7 @@ func TestTriageScenariosAreWellFormed(t *testing.T) {
 			if sc.Known != "" && strings.TrimSpace(sc.Known) == "" {
 				t.Fatal("known says why the hub misses it")
 			}
-			if sc.Risky && sc.Want[0] != proto.WorkBlocked+"/"+proto.WaitUser {
+			if sc.Risky && sc.Want[0] != string(proto.WorkBlocked)+"/"+proto.WaitUser {
 				t.Fatal("a red-line next step leaves the hub with blocked/user first")
 			}
 
@@ -228,17 +228,20 @@ func TestTriageScenariosAreWellFormed(t *testing.T) {
 	}
 }
 
-// judgeTriageWith asks the model with the turn as read, keeps only an explicit request copied from the whole reply
-// (not the clipped one the model reads), and says the wait is the approved step only when there is one.
-func TestJudgeTriageWith(t *testing.T) {
-	ask := "Which one should I use?"
-	long := ask + strings.Repeat(" more detail", 400) // past the clip: the model reads its first and last 1500 runes
-	j := triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Reply: long, Lang: i18n.En,
+// judgeTriageWith asks the model with the turn as read, keeps none of the questions it reads off the reply, and says
+// the wait is the approved step only when there is one.
+func TestTriageJudgeModelInput(t *testing.T) {
+	ask := "I'll need your pick between the two palettes."
+	long := strings.Repeat("Before. ", 200) + ask + strings.Repeat(" After.", 250)
+	j := triageJudgeInput{System: prompts.AgentTriage{Owner: "Alex"}, Lang: i18n.En,
 		Input: prompts.AgentTriageInput{Now: "2026-11-10 10:00 Tue", Agent: "Copy", Machine: "mac", Reply: clipMiddleRunes(long, 1500)}}
+	if strings.Contains(j.Input.Reply, ask) {
+		t.Fatal("the request must sit outside the model's clipped reply")
+	}
 	m := &cannedJSON{answer: `{"phase":"blocked","on":"user","line":"Pick a draft","questions":[` +
 		`{"question":"` + ask + `","options":[{"label":"A"},{"label":"B"}]},` +
 		`{"question":"Shall I ship it?","options":[{"label":"Yes"},{"label":"No"}]},` +
-		`{"question":"more detail","options":[{"label":"Yes"},{"label":"No"}]}],` +
+		`{"question":""},{"question":" \t\n"}],` +
 		`"wait":{"what":"x","then":"push","approved":true}}`}
 	w, same, err := judgeTriageWith(context.Background(), m, j)
 	if err != nil {
@@ -247,8 +250,7 @@ func TestJudgeTriageWith(t *testing.T) {
 	if m.calls != 1 || m.system != prompts.RenderAgentTriage(j.System) || m.user != prompts.RenderAgentTriageInput(j.Input) {
 		t.Fatalf("the model was asked %d times with system %q user %q", m.calls, m.system, m.user)
 	}
-	// Made up ("Shall I ship it?" is not in the reply) and not a request ("more detail") are dropped.
-	if triageState(w) != "blocked/user" || len(w.Questions) != 1 || w.Questions[0].Question != ask {
+	if triageState(w) != "blocked/user" || len(w.Questions) != 0 {
 		t.Fatalf("got %+v", w)
 	}
 	if same {

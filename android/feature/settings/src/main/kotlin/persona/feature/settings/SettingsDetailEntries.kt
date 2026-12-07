@@ -23,12 +23,13 @@ import persona.core.navigation.ExtensionUiRoute
 
 /**
  * Settings pages opened by key rather than from the settings list: a machine's engine (from its page in Agents) and
- * one AI use of "Model configuration" (from that list, or from the voice page for its extension's model), one extension of "Extensions" and the
+ * one AI use of "Model configuration" (from that list, or from a module's page for its extension's model), one extension of "Extensions" and the
  * pages it draws, "Extension market" with its extensions and markets, a launcher of a machine (from the machine's page), and one channel
  * of "Channels".
  */
 fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, services: SettingsServices,
-    askPersona: ((Navigator, String) -> Unit)? = null) {
+    askPersona: ((Navigator, String) -> Unit)? = null,
+    composePersona: ((Navigator, String, String?) -> Unit)? = null) {
     val demo = services.demo
     entry<EngineRoute> { route ->
         EngineSelectionScreen(route.machineId, services.sessions, services.machines.takeUnless { demo }, pairing = false,
@@ -37,7 +38,19 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     entry<ModelPurposeRoute> { route ->
         val machines by services.sessions.machines.collectAsState()
         ModelPurposePage(services.models.takeUnless { demo }, route.purposeId, onBack = navigator::back,
-            providers = services.providers.takeUnless { demo }, manager = route.manager, machines = machines)
+            providers = services.providers.takeUnless { demo }, manager = route.manager, machines = machines,
+            onOpenOrigin = { target ->
+                when (val parsed = parseOriginJumpTarget(target)) {
+                    is OriginJumpTarget.Purpose -> navigator.navigate(ModelPurposeRoute(parsed.id, route.manager))
+                    is OriginJumpTarget.Agent -> when (parsed.tab) {
+                        "claude" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.ClaudeCode))
+                        "codex" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Codex))
+                        "agy" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Agy))
+                    }
+                    OriginJumpTarget.Providers -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Providers))
+                    null -> Unit
+                }
+            })
     }
     entry<ExtensionRoute> { route ->
         val manager = remember(route) { ExtensionOwners.of(route.manager) }
@@ -49,21 +62,40 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             launchers = services.providers.takeUnless { demo }?.let { p -> { p.launchers() } },
             onUpgrade = { market, id -> navigator.navigate(ExtensionCatalogRoute(market, id, manager = manager)) },
             connectors = services.connectors.takeUnless { demo }, onConnector = { navigator.navigate(ConnectorRoute(it, manager)) },
-            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, extension = route.extensionId)) })
+            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, extension = route.extensionId)) },
+            trust = services.extensionTrust.takeUnless { demo })
     }
     entry<ConnectorRoute> { route ->
         val subscriptionsTitle = stringResource(R.string.settings_subscriptions_title)
+        val extSources = rememberExternalSourcesApi(services)?.let { api ->
+            if (!route.manager.isNullOrBlank()) api.forManager(route.manager) else api
+        }
         HubConnectorPage(services.connectors.takeUnless { demo }, route.connectorId, onBack = navigator::back, manager = route.manager,
             extensions = services.extensions.takeUnless { demo },
-            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, connector = route.connectorId)) })
+            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, connector = route.connectorId)) },
+            externalSources = extSources,
+            onOpenTodo = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     entry<ExtensionUiRoute> { route ->
+        val groups by (services.hubs?.groups ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+        val groupKey = if (groups.isNotEmpty()) groups.firstOrNull { it.selected }?.namespace else persona.core.designsystem.LocalManagerGroup.current
         ExtensionUiPage(services.extensions.takeUnless { demo }, route.extensionId, route.uiId, route.title, onBack = navigator::back,
             initialState = route.state, depth = route.depth,
             shown = LocalExtensionPageVisible.current && (persona.core.navigation.LocalDetailKey.current == null || persona.core.navigation.LocalDetailKey.current == route),
             onPush = { navigator.navigate(it.copy(manager = it.manager ?: route.manager)) }, manager = route.manager,
             notificationActionToken = route.notificationActionToken,
-            onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null)
+            onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
+            onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
+            onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
+            onConversation = { machine, session ->
+                val targetMachine = if (!groupKey.isNullOrEmpty() && persona.core.contracts.GroupKeys.namespaceOf(machine) == null) {
+                    persona.core.contracts.GroupKeys.machine(machine, groupKey)
+                } else {
+                    machine
+                }
+                navigator.navigate(persona.core.navigation.ChatRoute(targetMachine, session))
+            },
+            onOpenTask = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     // The market of the current assistant's Extensions (docs/assistant/managers.md "Clients"): what it installs is that one's.
     entry<ExtensionMarketRoute> {
@@ -87,11 +119,26 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     }
     // One of the current assistant's channels and model providers (its Settings, docs/assistant/managers.md "Clients").
     entry<ChannelRoute> { route ->
-        ChannelPage(services.forCurrentAssistant().channels.takeUnless { demo }, route.channelId, onBack = navigator::back, onOpen = navigator::navigate)
+        val mine = services.forCurrentAssistant()
+        ChannelPage(mine.channels.takeUnless { demo }, route.channelId, onBack = navigator::back, onOpen = navigator::navigate,
+            larkBot = rememberLarkBotEntry(),
+            externalSources = rememberExternalSourcesApi(mine),
+            onOpenTodo = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     entry<persona.core.navigation.ModelProviderRoute> { route ->
         val machines by services.sessions.machines.collectAsState()
-        ProviderDetailPage(services.forCurrentAssistant().providers.takeUnless { demo }, route.name, machines, onBack = navigator::back)
+        ProviderDetailPage(
+            services.forCurrentAssistant().providers.takeUnless { demo },
+            route.name,
+            machines,
+            onBack = navigator::back,
+            onEditInChannels = services.execution.takeUnless { demo }?.let {
+                { channelName ->
+                    ExecutionChannelNavigation.requestOpen(channelName)
+                    navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.ModelConfig))
+                }
+            },
+        )
     }
     entry<LauncherRoute> { route ->
         // Only the machines' names (for "Quota"'s footer): their live metrics change all the time and would redraw the page.

@@ -18,6 +18,15 @@ nonisolated struct PersonalAgentSession: Codable, Identifiable, Hashable, Sendab
     var parentSessionKey: String?
     var hasAvatar: Bool?
     var avatarVersion: String?
+    /// The latest message as the source lists it, and whether the user sent it; nil from a source that sends neither.
+    var previewText: String?
+    var previewIsMine: Bool?
+    /// When the user pinned it at the source; nil or 0: not pinned there.
+    var onTopRankTimeMs: Int64?
+    /// What is left of the account's allowance at its service (`PersonalAgentCharge` draws it); nil from a source without.
+    var quota: PersonalAgentQuota?
+    /// The model the conversation last used, as its source saw it; nil from a source that does not say.
+    var model: String?
 
     var rankTime: Date { Date(timeIntervalSince1970: Double(rankTimeMs) / 1000) }
 }
@@ -39,6 +48,9 @@ nonisolated struct PersonalAgentAccount: Codable, Hashable, Sendable {
 
 nonisolated struct PersonalAgentSourceStatus: Codable, Hashable, Sendable {
     var source: String
+    /// The extension contributing the source (its account pages open from a conversation's settings); nil from an
+    /// older hub or for a bot endpoint.
+    var `extension`: String?
     var enabled: Bool
     var error: String?
     /// Why a reachable source has nothing to list yet: "missing" / "disabled" / "no_accounts" (agents.Setup*).

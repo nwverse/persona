@@ -48,6 +48,12 @@ emulator table's serial column still names the device expected by the test.
 Use an owned application directory for local Codex/Agent validation. Removing its node-session-directory override
 can cause the node to scan normal personal Agent histories. Keep the override through service rebuilds and restarts.
 
+Register host fixture teardown in the owning Node test as soon as it acquires a workspace, client or timer.
+An assertion can fail during setup or before the last line that hides a page. A missing replay helper can also
+leave a test waiting for a request that its action already refused. Check the prerequisite before starting tests,
+and wait for either the expected request or the action's completion. To check teardown, fail an assertion with a
+real screen poll armed and run the file directly. The process should report the assertion and exit on its own.
+
 ## System icon resources may be transformed
 
 The approved source layers are 1024-square. API 26 may encode packaged layers as 512-square RGBA even when the source
@@ -108,3 +114,46 @@ Replacing a transcript file can reuse the same session and sequence numbers. The
 on paged items. If an earlier-page read first sees the change, discard the old snapshot before requesting the
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
+
+## Size socket limits per stream, not per read
+
+The Hub's session list on `/api/v1/ws` grows with the fleet and can pass 1 MiB in one event; a client-wide 1 MiB
+frame cap turned it into a `frame_too_large` reconnect loop with an empty Agents list (#14371). Bound each stream by
+the largest message it legitimately carries (Hub events 64 MiB, port relays 1 MiB), check frames and fragments
+against that, and feed each TLS read into the buffer in pieces: one read can hold the tail of one frame and several
+whole ones. Keep the failure reason on the state callback so tests can tell a size limit from a broken socket.
+
+## The core's counts are not the chips' counts
+
+The shared core's `counts` keep a muted unread or working row in the total, matching the iOS shadow comparison
+(`sort/mod.rs` `counts`). The Unread and Working filters themselves leave muted rows out, as iOS's `filterCounts` does.
+Showing the core's number on a chip then promises rows its filter never lists, and Mark all as read cannot empty it.
+Read the core's `filter_counts` for these chips. The core already applies the active search, machine and mute predicates in the same projection. Test each chip against the rows its filter shows.
+
+## Keep the reader's row yourself in a Repeat list
+
+`List.maintainVisibleContentPosition(true)` did not hold the visible content when rows were inserted above it through
+`Repeat` with `virtualScroll` (API 26, on a phone): the list kept its first visible index, so a page of earlier turns
+replaced the rows under the reader, and a session that opened at its latest rows could show an earlier window. Record
+the first visible row and its offset before changing the rows and put it back with `scrollToIndex` in the same pass when
+its index moved. Keep leading rows (notices, Load more) in the list even when empty, so their coming and going never
+shifts indices, and hold a change that arrives during a gesture until the gesture settles. On a device, check the row
+ID and its offset before and after an insert, not only that the list still scrolls.
+
+## Rebuild a segment button when its segments change
+
+`CapsuleSegmentButtonV2` (API 26, on a phone) throws `Cannot read property position of undefined` in
+`getBackplatePosition` when its items change in the same update as a selection it has not laid out yet, and the app
+exits at launch. The Agents list's quick filters list only states that have sessions, so a count reaching or leaving zero
+changes the set while the chosen filter keeps its key at a new position. Give the button a key made of its segments
+(a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
+need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
+
+## Bound every value the relational store must read back
+
+The relational store writes a value it cannot read back: past about 2 MB the insert succeeds and the read fails. The
+launch snapshot (`snapshot:<scope>`) stored whole session rows, and a Hub with hundreds of sessions whose titles held pasted
+prompts produced a value cut at 8 MiB. Every launch failed to restore it, so the
+Agents list started empty until the Hub answered, with no visible cause. Bound anything that grows with Hub data before
+writing it (`core/SessionSnapshot.ts`: short display text, then a byte budget), and treat an unreadable value as absent
+so the next write replaces it. Measure on the device: `hdc file recv -b <bundle>` copies a debug build's database.

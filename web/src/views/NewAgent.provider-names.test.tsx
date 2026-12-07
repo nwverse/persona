@@ -56,6 +56,7 @@ const row = (key: string) => rows().find((r) => r.dataset.panelRow === key)!;
 const group = (name: string) => [...document.body.querySelectorAll<HTMLElement>("[data-panel-section]")].find((g) => g.getAttribute("aria-label") === name);
 async function openPanel() {
   act(() => pill().click());
+  await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
   await act(async () => vi.dynamicImportSettled());
   await flush();
   // These caller tests inspect model actions; disclose the catalog first.
@@ -112,7 +113,7 @@ describe("New agent: provider display names (#5029)", () => {
       ["team-relay", "Team relay"],
     ]);
     // the startup ID is secondary text (#5029): the rail cell's tooltip, small and monospace in the group's header
-    expect(cells.map((c) => c.title)).toEqual(["我的中转 站 (relay-example-com)", "cc_glm", "Team relay (team-relay)"]);
+    expect(cells.map((c) => c.title)).toEqual(["我的中转 站 (relay-example-com)", "cc_glm", "Team relay (team-relay): 无法在该电脑的终端中使用"]);
     expect(group("我的中转 站")).toBeDefined();
     expect(group("cc_glm")).toBeDefined();
     expect(group("relay-example-com")).toBeUndefined();
@@ -133,8 +134,8 @@ describe("New agent: provider display names (#5029)", () => {
     await flush();
     await openPanel();
     const blocked = group("Team relay")!;
-    expect(blocked.textContent).toContain("这台电脑的终端里用不了");
-    act(() => [...blocked.querySelectorAll("button")].find((b) => b.textContent === "怎么修好")!.click());
+    expect(blocked.textContent).toContain("无法在该电脑的终端中使用");
+    act(() => [...blocked.querySelectorAll("button")].find((b) => b.textContent === "如何修复")!.click());
     const help = q('[data-testid="launcher-blocked-help"]')!;
     expect(help.textContent).toContain("Team relay");
     expect(help.textContent).toContain("team-relay");
@@ -146,7 +147,7 @@ describe("New agent: provider display names (#5029)", () => {
     const [title, id] = [span("Team relay"), span("team-relay")];
     expect([title.textContent, title.className.includes("font-mono")]).toEqual(["Team relay", false]);
     expect([id.textContent, id.className.includes("font-mono")]).toEqual(["team-relay", true]);
-    expect(note.querySelector("button")!.getAttribute("aria-label")).toBe("怎么修好 Team relay");
+    expect(note.querySelector("button")!.getAttribute("aria-label")).toBe("如何修复 Team relay");
   });
 
   // The preset chips' "Title (id)" tooltip is gone: a preset row says its launcher by its title (as every panel row

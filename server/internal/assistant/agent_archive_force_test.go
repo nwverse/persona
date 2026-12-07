@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -16,12 +18,13 @@ import (
 
 func TestForceArchiveConfirmationDatabase(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
 	ft := newFleetTestOn(t, database)
+	setSettings(t, ft.s, func(v *Settings) { v.Main = "conv1" })
 	ft.f.sessions["mac"] = nil
 	row := proto.Session{MachineID: "mac", SessionID: "blocked-agent", Agent: "claude", Status: proto.StatusBlocked, State: proto.StateNeedsYou, UpdatedAt: time.Now().Add(-time.Hour)}
 	ft.d.setSessions("mac", []proto.Session{row})
@@ -166,7 +169,7 @@ func TestForceArchiveCloseFailureAndHTTPRole(t *testing.T) {
 // Observe the durable record between the archive write and the final ClosedAt write.
 // A fresh manager has no in-memory fence to mask an unsafe persisted record.
 type forceArchiveWindowStore struct {
-	*db.DB
+	DB             *db.DB
 	afterArchive   func()
 	beforeFinalize func()
 }
@@ -190,12 +193,13 @@ func (s *forceArchiveWindowStore) PutSetting(ctx context.Context, key string, va
 
 func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
 	ft := newFleetTestOn(t, database)
+	setSettings(t, ft.s, func(v *Settings) { v.Main = "conv1" })
 	ft.f.sessions["mac"] = nil
 	row := proto.Session{MachineID: "mac", SessionID: "window-agent", Agent: "claude", Status: proto.StatusBlocked, State: proto.StateNeedsYou, UpdatedAt: time.Now().Add(-time.Hour)}
 	ft.d.setSessions("mac", []proto.Session{row})
@@ -220,7 +224,7 @@ func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 		t.Log("close succeeded and all three cards cancelled; reading stale blocked snapshot before final ClosedAt write")
 		checkRestart("restart after close before final ClosedAt write")
 	}
-	ft.s.store = func() Store { return window }
+	ft.s.setStore(func() Store { return overrideDB(window.DB, window) })
 	ft.d.machines["mac"].call = func(method string, raw json.RawMessage) (any, error) {
 		if method == "session.close" {
 			var records map[string]agentArchive
@@ -281,12 +285,13 @@ func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 func TestForceArchiveCloseFailureClearsFenceDatabase(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	database, err := db.Open(context.Background(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
 	ft := newFleetTestOn(t, database)
+	setSettings(t, ft.s, func(v *Settings) { v.Main = "conv1" })
 	ft.f.sessions["mac"] = nil
 	row := proto.Session{MachineID: "mac", SessionID: "failed-close", Agent: "claude", Status: proto.StatusBlocked, State: proto.StateNeedsYou, UpdatedAt: time.Now().Add(-time.Hour)}
 	ft.d.setSessions("mac", []proto.Session{row})
@@ -317,8 +322,9 @@ func TestForceArchiveCloseFailureClearsFenceDatabase(t *testing.T) {
 	if _, err := database.Setting(context.Background(), agentArchivesKey, &records); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := records[runtimeListID("mac", row.SessionID)]; ok {
-		t.Fatal("failed close left a durable fence")
+	rec, ok := records[runtimeListID("mac", row.SessionID)]
+	if !ok || rec.Archived || !rec.ClosedAt.IsZero() {
+		t.Fatalf("failed close did not leave a restored generation without a fence: %+v present=%v", rec, ok)
 	}
 	if len(ft.s.pendingInteractions()) != 3 {
 		t.Fatal("failed close removed cards")
@@ -344,7 +350,7 @@ func TestForceArchiveCloseFailureClearsFenceDatabase(t *testing.T) {
 func TestForceArchiveFenceWriteFailureKeepsAgent(t *testing.T) {
 	ft, row := closeTestService(t, func(s *proto.Session) { s.Status = proto.StatusBlocked; s.State = proto.StateNeedsYou })
 	store := &archiveFailStore{fleetMem: ft.st, failWrite: true}
-	ft.s.store = func() Store { return store }
+	ft.s.setStore(func() Store { return store })
 	ix := proto.Interaction{ID: "keep-card", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxScreen}
 	ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix}
 	if err := ft.s.forceArchiveConfirmation(context.Background(), "mac", row.SessionID); err == nil {
@@ -366,6 +372,7 @@ func TestForceArchiveCardOutcomes(t *testing.T) {
 					s.State = proto.StateWorking
 				}
 			})
+			setSettings(t, ft.s, func(v *Settings) { v.Main = "conv1" })
 			got := map[string]proto.Resolution{}
 			for _, kind := range []string{proto.IxPermission, proto.IxPlan, proto.IxScreen} {
 				ix := proto.Interaction{ID: "card-" + kind, MachineID: "mac", SessionID: row.SessionID, Kind: kind, ExpiresAt: time.Now().Add(time.Hour)}

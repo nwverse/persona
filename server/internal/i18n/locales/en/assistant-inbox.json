@@ -1,12 +1,22 @@
 {
+  "reply_target_changed": "New messages arrived in this conversation. Review them and update the draft before sending.",
   "by_rules": "By rules",
   "muted": "Muted: {name}",
   "source_lark": "Lark",
   "source_mail": "Mail",
+  "entity_pull_request": "Pull request #{number}",
+  "entity_merge_request": "Merge request !{number}",
+  "entity_issue": "Issue #{number}",
+  "entity_chat_thread": "Chat thread",
+  "entity_chat": "Chat",
+  "entity_email_thread": "Email thread",
   "mail_target_changed": "The email you’re replying to has changed. Check the latest message, then confirm sending.",
   "item_done": "This was already dealt with, so the reply wasn’t sent. To reply, move it back to the inbox first.",
   "suggestion_stale": "The suggestion was updated",
   "by_policy": "Your rule: {name}",
   "refresh_failed": "The sources couldn’t be read just now, so the list wasn’t updated. Try again in a moment.",
-  "draft_no_model": "No model can be called directly to draft a reply: add a provider with a key in Settings › Model providers, then pick it in Settings › Model configuration"
+  "draft_no_model": "No model can be called directly to draft a reply: add a provider with a key in Settings › Model providers, then pick it in Settings › Model configuration",
+  "reply_policy_blocked": "Reply policy blocked this owner draft, so nothing was sent.",
+  "scope_not_found": "This Inbox view is no longer available. Showing everything instead.",
+  "scope_unavailable": "Could not load this Inbox view right now. Try again, or show everything."
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -123,12 +126,6 @@ func TestGoldenAgentLanguageDeliveries(t *testing.T) {
 	}
 }
 
-func setAgentLanguage(f *fakeHub, locale string) {
-	f.mu.Lock()
-	f.hello.Locale = locale
-	f.mu.Unlock()
-}
-
 func TestAgentLanguageReanswerIdentity(t *testing.T) {
 	for _, first := range []string{"en", "ja", "zh-Hans"} {
 		t.Run(first, func(t *testing.T) {
@@ -173,7 +170,7 @@ func TestAgentLanguageJudgeBoundaries(t *testing.T) {
 		out := map[string]any{"phase": "blocked", "on": "user", "line": "Choose", "questions": []map[string]any{{"question": "Invented question?", "header": "Choice", "options": []map[string]string{{"label": "A"}, {"label": "B"}}}}}
 		raw, _ := json.Marshal(out)
 		m = &cannedJSON{answer: string(raw)}
-		w, _, err := judgeTriageWith(context.Background(), m, triageJudgeInput{System: prompts.AgentTriage{Language: lang}, Input: prompts.AgentTriageInput{Language: "wrong", Reply: reply, Answered: []prompts.AgentAnswerItem{{Question: "Original question 原文", Answer: "Original answer 原文"}}}, Reply: reply})
+		w, _, err := judgeTriageWith(context.Background(), m, triageJudgeInput{System: prompts.AgentTriage{Language: lang}, Input: prompts.AgentTriageInput{Language: "wrong", Reply: reply, Answered: []prompts.AgentAnswerItem{{Question: "Original question 原文", Answer: "Original answer 原文"}}}})
 		if err != nil || w == nil || len(w.Questions) != 0 {
 			t.Fatalf("invented question survived: %+v %v", w, err)
 		}
@@ -189,9 +186,10 @@ func TestGoldenAgentLanguageAnswersAndCloseout(t *testing.T) {
 			t.Run(locale+map[bool]string{false: "/owner", true: "/assistant"}[delegated], func(t *testing.T) {
 				s, f := workService(t)
 				setAgentLanguage(f, locale)
-				f.triage = `{"phase":"blocked","on":"user","line":"Choose","questions":[{"question":"用哪个方案？","header":"Choice","options":[{"label":"用 D4"},{"label":"用 D2"}]}]}`
 				f.setSessions("box", stopped("s1", "用哪个方案？"))
-				triage(t, s, "s1")
+				q := choice("用哪个方案？", "用 D4", "用 D2")
+				q.Header = "Choice"
+				ruleCard(t, s, "s1", "Choose", q)
 				cards := s.workCards()
 				if len(cards) != 1 {
 					t.Fatalf("cards: %+v", cards)
@@ -223,10 +221,10 @@ func TestGoldenAgentLanguageAnswersAndCloseout(t *testing.T) {
 			if after {
 				name = "brief_delivery"
 			}
-			golden(t, "agent_language.closeout."+name+"."+locale, s.closeoutBrief(context.Background(), after))
+			golden(t, "agent_language.closeout."+name+"."+locale, s.closeoutBrief(context.Background(), "box", after))
 		}
-		golden(t, "agent_language.closeout.ask."+locale, renderCloseoutAsk(answerLanguage(locale)))
-		golden(t, "agent_language.closeout.required."+locale, renderCloseoutRequired(answerLanguage(locale)))
+		golden(t, "agent_language.closeout.ask."+locale, renderCloseoutAsk(answerLanguage(locale), closeout.Example))
+		golden(t, "agent_language.closeout.required."+locale, renderCloseoutRequired(answerLanguage(locale), closeout.Example))
 		// Review data and the machine-readable final-line contract remain verbatim.
 		golden(t, "agent_language.review."+locale, prompts.RenderAgentReview(prompts.AgentReview{Language: answerLanguage(locale), Title: "Task 原文", Ask: "Original requirement 原文", DoneWhen: []string{"Original criterion 原文"}, Scope: "base..head", Diff: "+ source 原文", Omitted: 2}))
 		golden(t, "agent_language.triage_records."+locale, prompts.RenderAgentTriageInput(prompts.AgentTriageInput{Language: answerLanguage(locale), Now: "TIME", Agent: "Example agent", Machine: "Example computer", Reply: "Source reply 原文", Answered: []prompts.AgentAnswerItem{{Question: "Original question 原文", Answer: "Original answer 原文"}}, ApprovedWait: "CI #7", ApprovedThen: "push branch/source", ApprovedByTask: true}))
@@ -275,7 +273,7 @@ func TestGoldenAgentLanguageLegacyAll(t *testing.T) {
 			"review": prompts.RenderAgentReview(review), "readonly": prompts.RenderReadonlyTaskConstraint(""),
 			"limit": prompts.RenderAgentLimitContinue(""), "peer": prompts.RenderPeerMessage(prompts.PeerMessage{Text: "Source 原文"}),
 			"reanswer": prompts.RenderAgentReanswer(reanswer), "closeout_brief": prompts.RenderAgentCloseoutBrief(brief),
-			"closeout_ask": renderCloseoutAsk(""), "closeout_required": renderCloseoutRequired(""),
+			"closeout_ask": renderCloseoutAsk("", closeout.Example), "closeout_required": renderCloseoutRequired("", closeout.Example),
 		}
 		for name, text := range values {
 			// Framing preserves exact final newlines without trailing blank lines in fixture files.

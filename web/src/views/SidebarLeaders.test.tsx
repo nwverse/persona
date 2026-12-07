@@ -13,7 +13,9 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { t } from "../i18n";
+import { setToken } from "../lib/api";
 import { resetDirectionNames } from "../lib/direction-names";
+import { chooseManager, resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { connect, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
@@ -33,7 +35,22 @@ const base = [
 ];
 let conversations: Session[];
 let leaders: string[] | undefined;
-let named: unknown;
+let assistantManager: string | undefined;
+type LeaderFixture = {
+  id: string;
+  title?: string;
+  name?: string;
+  ended?: boolean;
+  counts?: { working?: number; needs_you?: number };
+  running?: boolean;
+  external?: boolean;
+  machine_id?: string;
+  session_id?: string;
+  tasks?: { id: string; title: string; state: string; agents?: [] }[];
+};
+let named: { leaders: LeaderFixture[] } | undefined;
+let treeMissing = false;
+let assistantReads = 0;
 let posts: string[] = [];
 
 let host: HTMLDivElement;
@@ -45,11 +62,18 @@ const rowIds = () => [...host.querySelectorAll<HTMLAnchorElement>('a[href^="/per
 const headings = () => [...host.querySelectorAll('[role="heading"]')].map((h) => h.textContent);
 const newChat = () => host.querySelector<HTMLAnchorElement>(`a[href="/persona/new"][aria-label="${t("sidebar.new_chat")}"]`);
 const row = (sid: string) => host.querySelector<HTMLAnchorElement>(`a[href="/persona/${sid}"]`)!;
+const directionRow = (id: string) => host.querySelector<HTMLElement>(`[data-direction="${id}"]`)!;
+const historyLink = () => host.querySelector<HTMLAnchorElement>('a[href="/history"]:not([inert] *)');
+const recentHeading = () => [...host.querySelectorAll<HTMLButtonElement>('[role="heading"] button')].find((b) => b.textContent === t("sidebar.recent_chats"))!;
+const recentHelp = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-atoms.about", { name: t("sidebar.recent_chats") })}"]`);
 
 beforeEach(() => {
   localStorage.clear();
   conversations = base;
   leaders = ["lead-a", "lead-b"];
+  treeMissing = false;
+  assistantReads = 0;
+  assistantManager = undefined;
   posts = [];
   named = { leaders: [
     // lead-b has a task in the working state whose Agents all stopped: nothing runs under it (#6626)
@@ -63,13 +87,15 @@ beforeEach(() => {
       posts.push(path);
       return Promise.resolve(new Response(String(init.body), { headers: { "Content-Type": "application/json" } }));
     }
-    if ((path === "/api/v1/assistant/leaders" || path === "/api/v1/assistant/directions/tree") && named === undefined) return Promise.resolve(new Response("{}", { status: 404 }));
+    if (path === "/api/v1/assistant") assistantReads++;
+    if (path === "/api/v1/assistant/directions/tree" && (named === undefined || treeMissing)) return Promise.resolve(new Response("{}", { status: 404 }));
+    if (path === "/api/v1/assistant/leaders" && named === undefined) return Promise.resolve(new Response("{}", { status: 404 }));
     if (path === "/api/v1/assistant/directions/tree") {
-      const list = (named as { leaders: { id: string; name?: string; ended?: boolean; counts?: unknown; running?: boolean }[] }).leaders.filter((l) => !l.ended);
+      const list = (named?.leaders ?? []).filter((l) => !l.ended);
       // `running` only where a case gives it: without it the tree is an older hub's
-      return Promise.resolve(new Response(JSON.stringify({ directions: [...list.map((l) => ({ id: l.id, name: l.name, counts: { stuck: 0, review: 0, ...(l.counts as object) }, ...(l.running === undefined ? {} : { running: l.running }), tasks: [] })), { id: "main", name: "", secretary: true, counts: { working: 9, needs_you: 9, stuck: 0, review: 0 }, tasks: [] }] }), { headers: { "Content-Type": "application/json" } }));
+      return Promise.resolve(new Response(JSON.stringify({ directions: [...list.map((l) => ({ id: l.id, name: l.name, external: l.external, machine_id: l.machine_id, session_id: l.session_id, counts: { stuck: 0, review: 0, ...(l.counts ?? {}) }, ...(l.running === undefined ? {} : { running: l.running }), tasks: l.tasks ?? [] })), { id: "main", name: "", secretary: true, counts: { working: 9, needs_you: 9, stuck: 0, review: 0 }, tasks: [] }] }), { headers: { "Content-Type": "application/json" } }));
     }
-    const body = path === "/api/v1/assistant" ? { machine_id: "hub", main: "main", leaders, conversations } : path === "/api/v1/assistant/leaders" ? named : path === "/api/v1/machines" ? { machines: [{ id: "hub", name: "Hub", online: true }] } : {};
+    const body = path === "/api/v1/assistant" ? { manager: assistantManager, machine_id: "hub", main: "main", leaders, conversations } : path === "/api/v1/assistant/leaders" ? named : path === "/api/v1/machines" ? { machines: [{ id: "hub", name: "Hub", online: true }] } : {};
     return Promise.resolve(new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } }));
   }));
   history.replaceState(null, "", "/overview");
@@ -83,12 +109,13 @@ afterEach(() => {
   host.remove();
   reset();
   resetDirectionNames();
+  resetManagerChoice();
   vi.unstubAllGlobals();
 });
 
-async function renderSidebar() {
+async function renderSidebar(route: Parameters<typeof Sidebar>[0]["route"] = { name: "home" }) {
   await act(() => refresh());
-  act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+  act(() => root.render(<Sidebar route={route} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
 }
 
@@ -104,28 +131,41 @@ class FakeSocket {
 const push = (msg: unknown) => act(() => FakeSocket.last!.onmessage?.({ data: JSON.stringify(msg) }));
 
 describe("the leader conversations in the sidebar", () => {
-  it("are 常驻, in the hub's order, under their names with what they have open; then 最近, then 全部对话", async () => {
+  it("shows pinned directions in hub order, followed by Recent and its history footer", async () => {
     await renderSidebar();
     expect(rowIds()).toEqual(["lead-a", "lead-b", "newest", "mine"]);
     expect(headings()).toEqual([t("sidebar.directions"), t("sidebar.recent_chats")]);
-    expect(t("sidebar.directions")).toBe("常驻");
+    expect(t("sidebar.directions")).toBe("置顶");
     expect(t("sidebar.recent_chats")).toBe("最近");
     expect(row("lead-a").textContent).toContain("Product");
     // what it has waiting on you in words; what runs under it is the arc alone, never "在做 N" as well (#6626)
-    expect(row("lead-a").textContent).toContain("等你 1");
-    expect(row("lead-a").textContent).not.toContain("在做");
+    expect(row("lead-a").textContent).toContain("待处理 1");
+    expect(row("lead-a").textContent).not.toContain("进行中");
     expect(row("lead-b").textContent).toContain("Infrastructure");
-    expect(row("lead-b").textContent).not.toContain("在做");
-    // 常驻 is marked only by its heading and counts (#6214): a lead with nothing running draws the ordinary chat icon,
-    // the same one a 最近 row draws — no pin glyph that could read as a tappable button. (lead-a has Agents working, so
-    // it carries the working arc instead, asserted in the spin test below.)
-    const leadIcon = row("lead-b").querySelector("svg")!.outerHTML;
-    const recentIcon = row("newest").querySelector("svg")!.outerHTML;
-    expect(leadIcon).toBe(recentIcon);
+    expect(row("lead-b").textContent).not.toContain("进行中");
+    // 常驻 is marked only by its heading and counts (#6214): a lead with nothing running starts with the same quiet mark
+    // a 最近 row does (a Persona chat's row leads with its state, the grey dot when nothing happens) — no pin glyph that
+    // could read as a tappable button, and no chat icon repeated on every row. (lead-a has Agents working, so it carries
+    // the working arc instead, asserted in the spin test below.)
+    const leadMark = row("lead-b").querySelector(".status-mark")!;
+    const recentMark = row("newest").querySelector(".status-mark")!;
+    expect(leadMark.getAttribute("data-state")).toBe("idle");
+    expect(leadMark.outerHTML).toBe(recentMark.outerHTML);
+    expect(row("lead-b").firstElementChild!.contains(leadMark)).toBe(true);
+    for (const id of ["lead-b", "newest"]) expect(row(id).querySelector("svg"), id).toBeNull();
     // 常驻 is marked only by its heading and counts (#6214): no pin glyph on the row that could read as a button
-    const allChats = host.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
-    expect(allChats.textContent).toContain(t("sidebar.all_chats"));
-    expect(headings().join()).not.toMatch(/置顶|其他对话|方向/);
+    const allChats = historyLink()!;
+    expect(allChats.textContent).toContain("查看全部对话");
+    expect(allChats.parentElement).toBe(row("mine").closest(".sidebar-indent"));
+    expect(allChats.parentElement!.lastElementChild).toBe(allChats);
+    expect(recentHeading().hasAttribute("title")).toBe(false);
+    const help = recentHelp()!;
+    await act(async () => {
+      help.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(document.getElementById(help.getAttribute("aria-describedby")!)?.textContent).toContain("置顶对话");
+    expect(recentHeading().getAttribute("aria-expanded")).toBe("true");
   });
 
   it("spin the one working mark while anything under them runs, even when their own conversation is idle (#6230, #6626)", async () => {
@@ -145,9 +185,9 @@ describe("the leader conversations in the sidebar", () => {
     ] };
     await renderSidebar();
     expect(row("lead-a").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
-    expect(row("lead-a").textContent).toContain("等你 1");
+    expect(row("lead-a").textContent).toContain("待处理 1");
     expect(row("lead-b").querySelector('[data-shape="arc"]')).toBeNull();
-    expect(row("lead-b").textContent).not.toMatch(/在做|等你/);
+    expect(row("lead-b").textContent).not.toMatch(/进行中|待处理/);
   });
 
   it("spin on a working task from an older hub whose tree has no running", async () => {
@@ -157,7 +197,7 @@ describe("the leader conversations in the sidebar", () => {
     ] };
     await renderSidebar();
     expect(row("lead-a").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
-    expect(row("lead-a").textContent).not.toContain("在做");
+    expect(row("lead-a").textContent).not.toContain("进行中");
     expect(row("lead-b").querySelector('[data-shape="arc"]')).toBeNull();
   });
 
@@ -166,7 +206,7 @@ describe("the leader conversations in the sidebar", () => {
     await renderSidebar();
     const tally = host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]");
     expect(tally).not.toBeNull();
-    expect(tally!.textContent).toBe("等你 1");
+    expect(tally!.textContent).toBe("待处理 1");
     expect(tally!.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
   });
 
@@ -178,8 +218,78 @@ describe("the leader conversations in the sidebar", () => {
     ] };
     await renderSidebar();
     const tally = host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]");
-    expect(tally!.textContent).toBe("等你 3");
+    expect(tally!.textContent).toBe("待处理 3");
     expect(tally!.querySelector('[data-shape="arc"]')).toBeNull();
+  });
+
+  it("keeps mixed conversation and external rows, opens only a complete outside pair, and folds by direction id", async () => {
+    leaders = ["lead-a", "direction-outside", "direction-targetless", "lead-b"];
+    named = { leaders: [
+      { id: "lead-a", name: "Product", counts: { working: 0, needs_you: 1 }, running: false },
+      { id: "direction-outside", name: "Outside release", external: true, machine_id: "mac", session_id: "agent-7", counts: { working: 1, needs_you: 2 }, running: true,
+        tasks: [{ id: "todo-outside", title: "Check the outside work", state: "needs_you", agents: [] }] },
+      { id: "direction-targetless", name: "Outside without a target", external: true, counts: { working: 0, needs_you: 0 }, running: false },
+      { id: "lead-b", name: "Infrastructure", counts: { working: 0, needs_you: 0 }, running: false },
+    ] };
+    await renderSidebar();
+    // The existing conversation row, route and menu are unchanged.
+    expect(row("lead-a").getAttribute("href")).toBe("/persona/lead-a");
+    expect(row("lead-a").textContent).toContain("Product");
+    expect(directionRow("lead-a").querySelector('[aria-haspopup="menu"]')).not.toBeNull();
+    const outside = directionRow("direction-outside");
+    const outsideLink = outside.querySelector<HTMLAnchorElement>('a[href="/s/mac/agent-7"]')!;
+    expect(outsideLink.textContent).toContain("Outside release");
+    expect(outsideLink.textContent).toContain("待处理 2");
+    expect(outside.textContent).not.toContain("agent-7");
+    expect(outside.querySelector('a[href^="/persona/"]')).toBeNull();
+    expect(outside.querySelector('[aria-haspopup="menu"]')).toBeNull();
+    const targetless = directionRow("direction-targetless");
+    expect(targetless.textContent).toContain("Outside without a target");
+    expect(targetless.querySelector("a")).toBeNull();
+    expect(targetless.querySelector('[aria-haspopup="menu"]')).toBeNull();
+    expect(host.querySelector('a[href="/persona/direction-targetless"]')).toBeNull();
+    // The disclosure and its persisted state use the opaque direction id, not the outside Agent's session id.
+    const disclosure = outside.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    act(() => disclosure.click());
+    await flush();
+    expect(localStorage.getItem("fold:direction:direction-outside")).toBe("0");
+    expect(localStorage.getItem("fold:direction:agent-7")).toBeNull();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(outside.querySelector('a[href="/todos?id=todo-outside"]')).not.toBeNull();
+    act(() => outsideLink.click());
+    await flush();
+    expect(location.pathname).toBe("/s/mac/agent-7");
+  });
+
+  it("includes conversationless directions in the folded section's counts", async () => {
+    localStorage.setItem("fold:persona", "1");
+    conversations = [base[0]];
+    leaders = ["direction-outside", "direction-targetless"];
+    named = { leaders: [
+      { id: "direction-outside", name: "Outside release", external: true, machine_id: "mac", session_id: "agent-7", counts: { working: 1, needs_you: 2 }, running: true },
+      { id: "direction-targetless", name: "Outside without a target", external: true, counts: { working: 0, needs_you: 1 }, running: false },
+    ] };
+    await renderSidebar();
+    const tally = host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]")!;
+    expect(tally.textContent).toBe("待处理 3");
+    expect(tally.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+  });
+
+  it("shows only conversationless directions through the leaders fallback when the tree is 404", async () => {
+    treeMissing = true;
+    conversations = [base[0]];
+    leaders = ["direction-outside", "direction-targetless"];
+    named = { leaders: [
+      { id: "direction-outside", name: "Outside release", external: true, machine_id: "mac", session_id: "agent-7" },
+      { id: "direction-targetless", name: "Outside without a target", external: true },
+    ] };
+    await renderSidebar();
+    const outsideLink = host.querySelector<HTMLAnchorElement>('a[href="/s/mac/agent-7"]')!;
+    expect(outsideLink.textContent).toContain("Outside release");
+    const targetless = [...host.querySelectorAll<HTMLElement>(".sidebar-row")].find((el) => el.textContent?.includes("Outside without a target"))!;
+    expect(targetless.tagName).toBe("DIV");
+    expect(targetless.querySelector("a")).toBeNull();
+    expect(host.querySelector('a[href^="/persona/direction-"]')).toBeNull();
   });
 
   it("show their titles on a hub without the leaders list", async () => {
@@ -189,19 +299,56 @@ describe("the leader conversations in the sidebar", () => {
     expect(row("lead-a").textContent).toContain("Growth");
   });
 
-  it("leave 最近 and 全部对话 when the hub has none", async () => {
+  it("leave one list of chats ending in 全部对话 when the hub has none", async () => {
     leaders = undefined;
     await renderSidebar();
     expect(rowIds()).toEqual(["newest", "lead-a", "lead-b", "mine"]);
-    expect(headings()).toEqual([t("sidebar.recent_chats")]);
-    expect(host.querySelector('a[href="/history"]')).not.toBeNull();
+    // with no 常驻 there is no 最近 heading to tell the two apart: the chats sit on one group's fill, All chats its last row
+    expect(headings()).toEqual([]);
+    const allChats = host.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
+    expect(allChats).not.toBeNull();
+    const fill = allChats.closest<HTMLElement>(".bg-surface")!;
+    expect(fill).not.toBeNull();
+    const links = [...fill.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(links).toEqual([...["newest", "lead-a", "lead-b", "mine"].map((id) => `/persona/${id}`), "/history"]);
   });
 
-  it("leave 最近 out when every other chat is 常驻", async () => {
+  it("keeps history accessible inside Recent when every other chat is pinned", async () => {
     conversations = base.filter((c) => c.session_id === "main" || c.session_id.startsWith("lead-"));
+    localStorage.setItem("fold:recent-chats", "1");
     await renderSidebar();
     expect(rowIds()).toEqual(["lead-a", "lead-b"]);
-    expect(headings()).toEqual([t("sidebar.directions")]);
+    expect(recentHeading().getAttribute("aria-expanded")).toBe("false");
+    expect(historyLink()).toBeNull();
+    act(() => recentHeading().click());
+    expect(historyLink()?.textContent).toContain(t("sidebar.view_all_chats"));
+    await act(async () => {
+      historyLink()!.click();
+      await vi.dynamicImportSettled();
+    });
+    const popover = document.querySelector('[data-all-chats][role="dialog"]');
+    expect(popover?.getAttribute("aria-label")).toBe(t("sidebar.all_chats"));
+    expect(popover?.querySelector('a[href="/history"]')).not.toBeNull();
+    expect(historyLink()?.getAttribute("aria-current")).toBe("page");
+    act(() => recentHeading().click());
+    expect(document.querySelector("[data-all-chats]")).toBeNull();
+  });
+
+  it("keeps the flat history footer available when only archived chats remain", async () => {
+    leaders = [];
+    conversations = [{ ...base[1]!, archived: true }];
+    await renderSidebar();
+    expect(rowIds()).toEqual([]);
+    expect(headings()).toEqual([]);
+    expect(historyLink()?.textContent).toBe(t("sidebar.view_all_chats"));
+  });
+
+  it("reveals and highlights the history footer on a direct visit without changing the saved fold", async () => {
+    localStorage.setItem("fold:recent-chats", "1");
+    await renderSidebar({ name: "history" });
+    expect(recentHeading().getAttribute("aria-expanded")).toBe("true");
+    expect(historyLink()?.getAttribute("aria-current")).toBe("page");
+    expect(localStorage.getItem("fold:recent-chats")).toBe("1");
   });
 
   describe("最近 (#5146, #6228)", () => {
@@ -212,7 +359,6 @@ describe("the leader conversations in the sidebar", () => {
     const own = ["twin", "newest", "wx", "mine", ...older.map((c) => c.session_id).reverse()];
     const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text);
     const showMore = () => button(t("sidebar.show_more", { count: 5 }));
-    const recentHeading = () => [...host.querySelectorAll<HTMLElement>('[role="heading"] button')].find((b) => b.textContent?.includes(t("sidebar.recent_chats")));
     beforeEach(() => {
       conversations = [
         ...base,
@@ -233,29 +379,26 @@ describe("the leader conversations in the sidebar", () => {
       for (const id of ["newest", "wx", "mine"]) expect(mark(id), id).toBeNull();
     });
 
-    it("shows 5 more for each Show more until none are left, Show less goes back, and a reload keeps what was open", async () => {
+    it("has no Show more or Show less: the rest are one click away under All chats, which counts every chat", async () => {
       await renderSidebar();
+      expect(showMore()).toBeUndefined();
       expect(button(t("sidebar.show_less"))).toBeUndefined();
-      act(() => showMore()!.click());
-      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10)]);
-      act(() => button(t("sidebar.show_more", { count: 5 }))!.click());
-      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 15)]);
-      // a reload keeps Show more's state
+      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
+      const allChats = host.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
+      expect(allChats.textContent).toContain(t("sidebar.view_all_chats"));
+      expect(allChats.textContent).toContain(String(conversations.length));
+      // a reload lists the same newest few
       act(() => root.unmount());
       root = createRoot(host);
       await renderSidebar();
-      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 15)]);
-      act(() => button(t("sidebar.show_less"))!.click());
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
-      expect(button(t("sidebar.show_less"))).toBeUndefined();
     });
 
-    it("lists as many as the setting says, and Show more adds as many again", async () => {
+    it("lists as many as the setting says", async () => {
       setRecentCount(10);
       await renderSidebar();
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10)]);
-      act(() => button(t("sidebar.show_more", { count: 10 }))!.click());
-      expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 20)]);
+      expect(button(t("sidebar.show_more", { count: 10 }))).toBeUndefined();
     });
 
     it("has no Show more when the count covers every Recent chat", async () => {
@@ -269,7 +412,7 @@ describe("the leader conversations in the sidebar", () => {
 
     it("folds 最近 and keeps it folded after a reload; the open chat's row opens it by itself", async () => {
       await renderSidebar();
-      const heading = recentHeading()!;
+      const heading = recentHeading();
       // the box that clips the recent rows: its grid row goes to 0fr at once when folded (the Collapse's inert follows the animation)
       const recentBox = () => row("twin").closest(".grid") as HTMLElement;
       expect(heading.getAttribute("aria-expanded")).toBe("true");
@@ -278,15 +421,22 @@ describe("the leader conversations in the sidebar", () => {
       expect(heading.getAttribute("aria-expanded")).toBe("false");
       expect(localStorage.getItem("fold:recent-chats")).toBe("1");
       expect(recentBox().style.gridTemplateRows).toBe("0fr");
+      expect(historyLink()).toBeNull();
+      expect(recentHelp()).toBeNull();
+      const countLabel = t("sidebar.unarchived_chat_count", { count: conversations.length });
+      expect(heading.parentElement!.parentElement!.querySelector(`[title="${countLabel}"]`)).toBeNull();
       act(() => root.unmount());
       root = createRoot(host);
       await renderSidebar();
-      expect(recentHeading()!.getAttribute("aria-expanded")).toBe("false");
+      expect(recentHeading().getAttribute("aria-expanded")).toBe("false");
+      expect(recentHelp()).toBeNull();
       // folded from the start, its rows are not drawn at all (a folded group mounts no rows)
       expect(rowIds()).toEqual(["lead-a", "lead-b"]);
       // unfold again
-      act(() => recentHeading()!.click());
+      act(() => recentHeading().click());
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
+      expect(historyLink()).not.toBeNull();
+      expect(recentHelp()).not.toBeNull();
       expect(localStorage.getItem("fold:recent-chats")).toBe("0");
     });
   });
@@ -306,6 +456,8 @@ describe("the leader conversations in the sidebar", () => {
     await flush();
     const unpin = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
       .find((el) => el.textContent?.includes("取消常驻"));
+    // The row menu is lazy; wait for its module before exercising the same two-step action.
+    await vi.waitFor(() => expect(unpin()).toBeDefined());
     expect([...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
       .some((el) => el.textContent?.includes("置顶"))).toBe(false);
     // the first tap only arms the row and says what moves; nothing has reached the hub
@@ -320,6 +472,28 @@ describe("the leader conversations in the sidebar", () => {
     act(() => asking!.click());
     await flush();
     expect(posts).toEqual(["/api/v1/assistant/directions/lead-a/end"]);
+  });
+
+  it("does not reread the assistant solely for a permanent external direction id", async () => {
+    conversations = [base[0]];
+    leaders = ["direction-outside"];
+    named = { leaders: [{ id: "direction-outside", name: "Outside release", external: true, machine_id: "mac", session_id: "agent-7", counts: { working: 0, needs_you: 0 }, running: false }] };
+    await renderSidebar();
+    vi.stubGlobal("WebSocket", FakeSocket);
+    act(() => {
+      connect();
+      FakeSocket.last!.readyState = 1;
+      FakeSocket.last!.onopen?.();
+    });
+    push({ type: "hello", features: [] });
+    await flush();
+    const reads = assistantReads;
+    push({ type: "directions" });
+    await flush();
+    expect(assistantReads).toBe(reads);
+    push({ type: "directions" });
+    await flush();
+    expect(assistantReads).toBe(reads);
   });
 
   it("follow the hub's directions message at once: a new one shows, an ended one goes, counts change", async () => {
@@ -343,13 +517,165 @@ describe("the leader conversations in the sidebar", () => {
     expect(rowIds()).toEqual(["lead-a", "lead-b", "mine", "newest"]);
     expect(row("mine").textContent).toContain("Docs sync");
     expect(row("mine").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
-    expect(row("lead-a").textContent).toContain("等你 3");
+    expect(row("lead-a").textContent).toContain("待处理 3");
     // the secretary group's counts are never a lead's
-    expect(host.querySelector("[data-sidebar-rows]")!.textContent).not.toContain("等你 9");
+    expect(host.querySelector("[data-sidebar-rows]")!.textContent).not.toContain("待处理 9");
     named = { leaders: [{ id: "mine", name: "Docs sync", counts: { working: 1, needs_you: 0 }, running: true }] };
     push({ type: "directions" });
     await flush();
     // the ended ones leave 常驻 and are back among 最近 by their time
     expect(rowIds()).toEqual(["mine", "newest", "lead-a", "lead-b"]);
+  });
+});
+
+describe("cold full-page reloads (#12231)", () => {
+  /** A warm answer may have persisted a snapshot; a query-shaped lightweight read is also allowed to answer early. */
+  async function coldReload(early: unknown, authoritative: unknown, beforeRead?: () => void) {
+    const ordinary = fetch;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    act(() => root.unmount());
+    reset();
+    resetDirectionNames();
+    root = createRoot(host);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      if (url.pathname === "/api/v1/assistant") {
+        if (url.search) return Promise.resolve(Response.json(early));
+        return held.then(() => Response.json(authoritative));
+      }
+      return ordinary(input, init);
+    }));
+    act(() => beforeRead?.());
+    let loading!: Promise<void>;
+    act(() => {
+      loading = refresh();
+      root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await flush();
+    return async () => {
+      release();
+      await act(async () => { await loading; });
+      await flush();
+    };
+  }
+
+  it("draws directions, recent chats and All chats before the full assistant answer, then reconciles them", async () => {
+    setToken("first-credential");
+    await renderSidebar();
+    expect(rowIds()).toEqual(["lead-a", "lead-b", "newest", "mine"]);
+    const early = { machine_id: "hub", main: "main", leaders, conversations: base };
+    const fresh = conversation("fresh", "Fresh authoritative chat", "2026-11-11T09:00:00Z");
+    const full = { ...early, conversations: [...base, fresh] };
+    const finish = await coldReload(early, full);
+
+    expect(rowIds()).toEqual(["lead-a", "lead-b", "newest", "mine"]);
+    expect(headings()).toEqual([t("sidebar.directions"), t("sidebar.recent_chats")]);
+    const allChats = host.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
+    expect(allChats).not.toBeNull();
+    expect(allChats.textContent).toContain(String(base.length));
+
+    await finish();
+    expect(rowIds()).toEqual(["lead-a", "lead-b", "fresh", "newest", "mine"]);
+    expect(row("fresh").getAttribute("href")).toBe("/persona/fresh");
+    expect(row("lead-a").getAttribute("href")).toBe("/persona/lead-a");
+    expect(host.querySelector<HTMLAnchorElement>('a[href="/history"]')!.textContent).toContain(String(base.length + 1));
+  });
+
+  it.each(["credential", "manager", "default manager"])("never draws the warm sidebar for a different %s", async (change) => {
+    setToken("first-credential");
+    setRosterDefault("first-manager");
+    await renderSidebar();
+    expect(row("newest").textContent).toContain("Trip plan");
+    const other = {
+      machine_id: "hub", main: "main", leaders: [], conversations: [
+        conversation("main", "Other main", "2026-11-10T09:00:00Z"),
+        conversation("other-chat", "Other owner's chat", "2026-11-10T08:00:00Z"),
+      ],
+    };
+    const finish = await coldReload(other, other, () => {
+      if (change === "credential") setToken("second-credential");
+      else if (change === "manager") chooseManager("other-manager");
+      else setRosterDefault("other-manager");
+    });
+
+    expect(host.textContent).not.toContain("Trip plan");
+    expect(host.textContent).not.toContain("Release notes");
+    await finish();
+    expect(row("other-chat").getAttribute("href")).toBe("/persona/other-chat");
+    expect(host.textContent).not.toContain("Trip plan");
+  });
+
+  it("retires a pre-roster answer and its read when the roster names another default", async () => {
+    setToken("first-credential");
+    const ordinary = fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input), "http://x").pathname === "/api/v1/managers") return new Promise<Response>(() => {});
+      return ordinary(input, init);
+    }));
+    assistantManager = "first-manager";
+    await renderSidebar();
+    expect(row("newest").textContent).toContain("Trip plan");
+
+    assistantManager = "other-manager";
+    conversations = [
+      conversation("main", "Other main", "2026-11-10T09:00:00Z"),
+      conversation("other-chat", "Other default's chat", "2026-11-10T08:00:00Z"),
+    ];
+    act(() => setRosterDefault("other-manager"));
+    await flush();
+
+    expect(host.textContent).not.toContain("Trip plan");
+    expect(row("other-chat").getAttribute("href")).toBe("/persona/other-chat");
+  });
+
+  it("does not let an older default answer overtake its replacement", async () => {
+    setToken("first-credential");
+    assistantManager = "first-manager";
+    const ordinary = fetch;
+    const pending: (() => void)[] = [];
+    let holdAnswers = false;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      if (url.pathname === "/api/v1/managers") return new Promise<Response>(() => {});
+      if (url.pathname === "/api/v1/assistant") {
+        const body = { manager: assistantManager, machine_id: "hub", main: "main", leaders, conversations };
+        if (holdAnswers) return new Promise<Response>((resolve) => pending.push(() => resolve(Response.json(body))));
+        return Promise.resolve(Response.json(body));
+      }
+      return ordinary(input, init);
+    }));
+    await renderSidebar();
+
+    holdAnswers = true;
+    act(() => root.unmount());
+    reset();
+    root = createRoot(host);
+    let loading!: Promise<void>;
+    act(() => {
+      loading = refresh();
+      root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await flush();
+    expect(row("newest").textContent).toContain("Trip plan");
+    expect(pending).toHaveLength(1);
+
+    assistantManager = "other-manager";
+    conversations = [
+      conversation("main", "Other main", "2026-11-10T09:00:00Z"),
+      conversation("other-chat", "Other default's chat", "2026-11-10T08:00:00Z"),
+    ];
+    act(() => setRosterDefault("other-manager"));
+    await flush();
+    expect(pending).toHaveLength(2);
+    expect(host.textContent).not.toContain("Trip plan");
+
+    pending[0]();
+    await act(async () => { await loading; });
+    await flush();
+    expect(host.textContent).not.toContain("Trip plan");
+    pending[1]();
+    await flush();
+    expect(row("other-chat").getAttribute("href")).toBe("/persona/other-chat");
   });
 });

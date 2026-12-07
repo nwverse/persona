@@ -1,35 +1,23 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// runTool runs one of the assistant's tools for conversation self on machine mac: its text, or the error it said.
-func runTool(s *Service, self, name string, args any) (string, error) {
-	raw, _ := json.Marshal(args)
-	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: "mac", SessionID: self})
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-	}
-	if r.IsError {
-		return "", errors.New(b.String())
-	}
-	return b.String(), nil
-}
 
 // ---- kb_* ----
 
@@ -239,47 +227,19 @@ func TestKBToolsEmptyAnswersAreLocalizedAndPathFree(t *testing.T) {
 func TestKBToolsKnowledgeBaseOff(t *testing.T) {
 	f := newFakeHub()
 	f.hello.KB = &KBSettings{Off: true}
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
 	for _, name := range []string{"kb_search", "kb_list", "kb_get", "kb_update"} {
 		if _, err := runTool(s, "c1", name, map[string]any{"kind": "projects", "id": "x", "query": "x"}); err == nil ||
 			err.Error() != "the knowledge base is off (manager.json kb.enabled)" {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	if s.kbReady(context.Background()) || s.kb.dir == "" {
+	if s.kbReady(context.Background()) || s.knowledge.Dir() == "" {
 		t.Fatal("off, yet ready; or its directory forgotten (CLAUDE.md names it)")
 	}
 }
 
 // ---- interaction_answer ----
-
-// answerService is an assistant whose hub has machine mac with an agent (abcdef12-agent) whose question "Send?" waits,
-// and the assistant's own conversation conv-assistant there.
-func answerService(t *testing.T) (*Service, *fakeHub, *fakeQueue, proto.Interaction) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["mac"] = []proto.Session{
-		{SessionID: "abcdef12-agent", MachineID: "mac", Title: "修登录", Cwd: "/code/app", Status: proto.StatusWorking, UpdatedAt: time.Now().UTC()},
-		{SessionID: "conv-assistant", MachineID: "mac", Title: "Persona", Assistant: true, UpdatedAt: time.Now().UTC()},
-	}
-	ix := askOn("ix_ask1", "发吗？", false, "发", "不发")
-	q := f.withQueue(ix)
-	return newTestService(t, f), f, q, ix
-}
-
-// askOn is abcdef12-agent's question on mac, waiting for an hour.
-func askOn(id, text string, multi bool, options ...string) proto.Interaction {
-	q := proto.Question{Question: text, MultiSelect: multi}
-	for _, o := range options {
-		q.Options = append(q.Options, proto.QuestionOption{Label: o})
-	}
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "abcdef12-agent", Kind: proto.IxQuestion, Questions: []proto.Question{q},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func answerArgs(id string, answers any) map[string]any {
-	return map[string]any{"machine": "mac", "session_id": "abcdef12", "interaction_id": id, "answers": answers}
-}
 
 // A question another agent asks is answered for the user: the hub gets the answers by the question's wording.
 func TestInteractionAnswerAnswersAQuestion(t *testing.T) {
@@ -297,7 +257,8 @@ func TestInteractionAnswerAnswersAQuestion(t *testing.T) {
 	}
 }
 
-// Only questions may be answered for the user; an approval is theirs alone.
+// Only questions may be answered for the user; an approval not handed to this conversation as its task's supervisor is
+// theirs alone.
 func TestInteractionAnswerRefusesApprovals(t *testing.T) {
 	for _, ix := range []proto.Interaction{
 		{Kind: proto.IxPermission, ToolName: "Bash", Summary: "rm -rf"},
@@ -453,10 +414,10 @@ func TestInboxDraftRules(t *testing.T) {
 	doc := &InboxItem{ID: "doc:1", Source: "lark", Kind: KindDoc, Last: "1", UpdatedAt: time.Now(),
 		Doc:   &InboxDoc{NoticeID: "n1", Rows: []DocRow{{Ref: "r1", Status: []DocStatus{{Field: "状态", Options: []DocOption{{Name: "完成"}}}}}}},
 		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1"}}
-	h.inboxReady(context.Background())
-	h.inbox.mu.Lock()
-	h.inbox.items[doc.ID] = doc
-	h.inbox.mu.Unlock()
+	h.Service.inboxReady(context.Background())
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items[doc.ID] = doc
+	h.Service.inbox.mu.Unlock()
 	s := h.Service
 
 	for _, args := range []map[string]any{{"text": "  "}, {"note": "n"}, {"text": "hi", "changes": "x"}} {

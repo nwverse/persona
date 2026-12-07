@@ -40,6 +40,7 @@ const agent: Session = { machine_id: "mac", session_id: "agent", title: "Build",
 const hubAgent: Session = { machine_id: "hub", session_id: "hub-agent", title: "Deploy", cwd: "/srv", status: "working", state: "working" };
 const answers: Record<string, unknown> = {
   "/api/v1/assistant": { machine_id: "hub", online: true, main: "main", leaders: ["pinned", "recent"], conversations: [main, pinned, recent] },
+  "/api/v1/agents/display-settings": { show_botmux: true, configured: true, use_herdr_tab_name: false },
   "/api/v1/sessions": { sessions: [main, pinned, recent, agent, hubAgent] },
   "/api/v1/machines": { machines: [{ id: "hub", name: "Hub", online: true }, { id: "mac", name: "MacBook", online: true }] },
 };
@@ -50,7 +51,7 @@ const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
 const reads = (key: string) => draftReads.get(key) ?? 0;
-const mainRow = () => host.querySelector<HTMLAnchorElement>(`a[title="${t("sidebar.persona_main")}"]`)!;
+const mainRow = () => host.querySelector<HTMLAnchorElement>(`a[aria-description="${t("sidebar.persona_main")}"]`)!;
 const row = (sid: string) => host.querySelector<HTMLAnchorElement>(`a[href="/persona/${sid}"]`)!;
 const menu = () => document.querySelector('[role="menu"]');
 const push = (mid: string, sid: string, change: Partial<Session>) => {
@@ -161,9 +162,11 @@ describe("the Persona conversation rows", () => {
     expect(reads("hub/pinned")).toBe(0);
     expect(reads("hub/recent")).toBe(0);
 
+    const beforeSnapshot = getState().assistant?.conversations;
     // the machine's full list, every session in it parsed anew
     hubPush({ type: "sessions", machine_id: "hub", sessions: [main, pinned, recent, { ...hubAgent, title: "Deploy 4" }] });
     await flush();
+    expect(getState().assistant?.conversations).toBe(beforeSnapshot);
     expect(host.textContent).toContain("Deploy 4");
     expect(reads("hub/main")).toBe(0);
     expect(reads("hub/pinned")).toBe(0);
@@ -177,18 +180,22 @@ describe("the Persona conversation rows", () => {
     expect(reads("hub/recent")).toBe(0);
   });
 
-  it("open the menu on the conversation as it is now, from the ⋯ and on a right click", async () => {
+  it("open the menu on the conversation as it is now, from the keyboard and on a right click", async () => {
     await renderSidebar();
-    const more = () => mainRow().parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${t("conversation-menu.actions")}"]`)!;
+    // the main chat is the home icon beside the assistant's head, with no ⋯ of its own: its menu opens from the menu key
+    // or Shift+F10 on it (and a right click), as every row's does
+    expect(mainRow().parentElement!.querySelector(`button[aria-label="${t("conversation-menu.actions")}"]`)).toBeNull();
+    const shiftF10 = () => void mainRow().dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }));
     const close = async () => {
       act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
       await flush();
       expect(menu()).toBeNull();
     };
 
-    // the main row's ⋯: the main conversation's menu (no pin, rename or archive), with End while it is live
-    act(() => more().click());
+    // Shift+F10 on the main chat: the main conversation's menu (no pin, rename or archive), with End while it is live
+    act(shiftF10);
     await flush();
+    await vi.waitFor(() => expect(menu()).not.toBeNull());
     expect(menu()?.textContent).toContain(t("conversation-menu.copy_id"));
     expect(menu()?.textContent).not.toContain(t("conversation-menu.make_leader"));
     expect(menu()?.textContent).toContain(t("conversation-menu.end"));
@@ -199,8 +206,10 @@ describe("the Persona conversation rows", () => {
     push("hub", "main", { status: "offline", state: "offline" });
     push("hub", "pinned", { status: "offline", state: "offline" });
     await flush();
-    act(() => more().click());
+    // this time a right click on it
+    act(() => void mainRow().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
     await flush();
+    await vi.waitFor(() => expect(menu()).not.toBeNull());
     expect(menu()?.textContent).toContain(t("conversation-menu.copy_id"));
     expect(menu()?.textContent).not.toContain(t("conversation-menu.end"));
     await close();
@@ -208,6 +217,7 @@ describe("the Persona conversation rows", () => {
     // a right click on the pinned row: that conversation's menu (pinned), as it is now
     act(() => row("pinned").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
     await flush();
+    await vi.waitFor(() => expect(menu()).not.toBeNull());
     expect(menu()?.textContent).toContain(t("conversation-menu.end_leader"));
     expect(menu()?.textContent).toContain(t("conversation-menu.rename"));
     expect(menu()?.textContent).not.toContain(t("conversation-menu.end"));

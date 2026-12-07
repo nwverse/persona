@@ -7,7 +7,7 @@ import persona.core.contracts.SecretRunRequest
 
 enum class AnswerAction(val wire: String) {
     ApproveAll("approve_all"), ApproveEdits("approve_edits"), ApproveStepwise("approve_stepwise"), Reject("reject"), Allow("allow"),
-    Deny("deny"), Always("always"), CancelQuestion("cancel_question"), Dismiss("dismiss"), PickOption("pick_option"),
+    Deny("deny"), Always("always"), OwnerReply("owner_reply"), CancelQuestion("cancel_question"), Dismiss("dismiss"), PickOption("pick_option"),
     Advance("advance"), Submit("submit"), ScreenOption("screen_option"), ScreenSubmit("screen_submit"),
     TerminalText("terminal_text"), TerminalKeys("terminal_keys"), SubmitElicitation("submit_elicitation"),
     DeclineElicitation("decline_elicitation"), CancelElicitation("cancel_elicitation"),
@@ -45,6 +45,10 @@ data class AnswerDraft(
      * written to the draft journal (some are secrets).
      */
     val values: Map<String, String> = emptyMap(),
+    /** Selected outbound identity key for permission cards with [Interaction.senderOptions]. */
+    val selectedSender: String? = null,
+    /** Edited outbound text for permission cards with [Interaction.editableText]; null means unchanged. */
+    val editedText: String? = null,
 )
 
 data class AnswerResult(
@@ -66,7 +70,8 @@ object AnswerBuilder {
         action: AnswerAction,
         draft: AnswerDraft = AnswerDraft(),
         context: AnswerContext = AnswerContext(),
-    ): AnswerResult = AnswerAdapters.current().build(interaction, action, draft, context)
+    ): AnswerResult = if (interaction.answerLocked) AnswerResult(allowed = false, draft = draft)
+        else AnswerAdapters.current().build(interaction, action, draft, context)
 }
 
 /** The unmodified production behavior behind [AnswerAdapter]. */
@@ -91,12 +96,26 @@ internal object KotlinAnswerBuilder {
         fun blocked() = AnswerResult(false, draft = draft)
         fun resolved(resolution: Resolution) = AnswerResult(true, resolution, draft)
         if (context.state != "pending" || context.sending) return blocked()
+        if (interaction.isSecretHandoff) {
+            when (action) {
+                AnswerAction.Allow, AnswerAction.Always -> {
+                    if (context.entry != AnswerEntry.Conversation || context.locked || draft != AnswerDraft() ||
+                        interaction.secretHandoff?.variables?.isNotEmpty() != true ||
+                        (action == AnswerAction.Always && interaction.alwaysLabel.isNullOrBlank())) return blocked()
+                    return resolved(Resolution(allow = true, always = if (action == AnswerAction.Always) true else null))
+                }
+                AnswerAction.Deny -> if (draft != AnswerDraft(message = draft.message) || draft.message.length > 4000) return blocked()
+                else -> return blocked()
+            }
+        }
         // A password card takes only its own two answers (#1581); no other card's answer carries a typed password.
         val passwordRulesMet = if (interaction.isSecretRun) secretRunAnswer(action, draft, context) else draft.password.isEmpty()
         if (!passwordRulesMet) return blocked()
-        // A fields card's values go only with its own Allow in the conversation; no other answer carries any.
-        if (draft.values.isNotEmpty() && !(interaction.hasFieldsForm && action == AnswerAction.Allow &&
-                context.entry == AnswerEntry.Conversation)) return blocked()
+        // A fields card's values, or a command-input card's line, go only with its own Allow in the conversation; no
+        // other answer carries any. A command-input card may arrive without declared fields (#14527), so it is
+        // recognized by its tool, not only by hasFieldsForm.
+        if (draft.values.isNotEmpty() && !((interaction.hasFieldsForm || interaction.isCommandInput) &&
+                action == AnswerAction.Allow && context.entry == AnswerEntry.Conversation)) return blocked()
         if (action in setOf(AnswerAction.SubmitElicitation, AnswerAction.DeclineElicitation, AnswerAction.CancelElicitation)) {
             if (interaction.kind != "elicitation" || context.entry != AnswerEntry.Conversation || context.locked) return blocked()
             return when (action) {
@@ -114,6 +133,22 @@ internal object KotlinAnswerBuilder {
                 }
             }
         }
+        if (action == AnswerAction.OwnerReply) {
+            val phrase = interaction.ownerApprovalPhrase
+            val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
+            if (context.entry != AnswerEntry.Conversation || context.locked || phrase == null ||
+                draft.feedback.isNotEmpty() || draft.message.isNotEmpty() || draft.password.isNotEmpty() || draft.values.isNotEmpty() ||
+                textEdited || (!interaction.hasEditableText && draft.editedText != null)) return blocked()
+            if (interaction.hasSenderOptions) {
+                val options = interaction.senderOptions.orEmpty()
+                val candidateKey = draft.selectedSender ?: interaction.defaultSender
+                val match = candidateKey?.takeIf(String::isNotBlank)?.let { key -> options.firstOrNull { it.key == key } }
+                if (match == null || match.disabled || match.key != interaction.defaultSender) return blocked()
+            } else if (!draft.selectedSender.isNullOrBlank()) {
+                return blocked()
+            }
+            return resolved(Resolution(allow = true, ownerApprovalPhrase = phrase))
+        }
         if (action == AnswerAction.CancelQuestion) {
             if (interaction.kind != "question" || interaction.canCancel != true ||
                 context.entry != AnswerEntry.Conversation || context.locked) return blocked()
@@ -124,7 +159,7 @@ internal object KotlinAnswerBuilder {
                 if (context.entry == AnswerEntry.Notification) ApprovalAction.ChooseOption else ApprovalAction.Answer
             AnswerAction.ScreenOption, AnswerAction.ScreenSubmit, AnswerAction.TerminalText, AnswerAction.TerminalKeys ->
                 if (context.entry == AnswerEntry.Notification) ApprovalAction.ChooseOption else ApprovalAction.ScreenAnswer
-            AnswerAction.SubmitElicitation, AnswerAction.DeclineElicitation, AnswerAction.CancelElicitation -> return blocked()
+            AnswerAction.SubmitElicitation, AnswerAction.DeclineElicitation, AnswerAction.CancelElicitation, AnswerAction.OwnerReply -> return blocked()
             else -> ApprovalAction.entries.single { it.wire == action.wire }
         }
         val policy = ApprovalPolicy.actions(context.entry, interaction.kind, context.locked)
@@ -153,7 +188,45 @@ internal object KotlinAnswerBuilder {
         // other's Fill In & Allow every required field (#4641). Such a card is never allowed for good: no Always.
         if (action in listOf(AnswerAction.Allow, AnswerAction.Always) && (draft.message.isNotEmpty() ||
                 (interaction.isSecretRun && draft.password.isEmpty()) ||
+                (interaction.isCommandInput && (action == AnswerAction.Always || draft.values["input"].isNullOrEmpty())) ||
                 (interaction.hasFieldsForm && (action == AnswerAction.Always || !fieldsFilled(interaction, draft))))) return blocked()
+        // Cards with sender_options never allow blind quick-allow outside the conversation, never allow Always, and
+        // enforce strict Non-Auto-Promotion (default_sender empty/disabled requires an explicit enabled pick).
+        val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
+        if (action == AnswerAction.Always) {
+            if (interaction.hasSenderOptions || textEdited || !draft.selectedSender.isNullOrBlank() ||
+                (!interaction.hasEditableText && draft.editedText != null)) return blocked()
+        }
+        val resolvedSelectedSender: String? = if (action == AnswerAction.Allow) {
+            if (interaction.hasSenderOptions) {
+                if (context.entry != AnswerEntry.Conversation) return blocked()
+                val options = interaction.senderOptions.orEmpty()
+                val candidateKey = if (draft.selectedSender != null) {
+                    draft.selectedSender.takeIf { it.isNotBlank() } ?: return blocked()
+                } else {
+                    interaction.defaultSender?.takeIf { it.isNotBlank() } ?: return blocked()
+                }
+                val match = options.firstOrNull { it.key == candidateKey } ?: return blocked()
+                if (match.disabled) return blocked()
+                match.key
+            } else {
+                if (!draft.selectedSender.isNullOrBlank()) return blocked()
+                null
+            }
+        } else null
+        val resolvedEditedText: String? = if (action == AnswerAction.Allow) {
+            if (interaction.hasEditableText) {
+                if (textEdited) {
+                    if (!interaction.fields.isNullOrEmpty()) return blocked()
+                    val candidate = draft.editedText ?: return blocked()
+                    if (candidate.isBlank()) return blocked()
+                    candidate
+                } else null
+            } else {
+                if (draft.editedText != null) return blocked()
+                null
+            }
+        } else null
         if (action == AnswerAction.Deny && draft.message.length > 4000) return blocked()
         if (context.entry == AnswerEntry.Notification && policyId == ApprovalAction.ChooseOption) {
             val validOption = when (action) {
@@ -171,16 +244,21 @@ internal object KotlinAnswerBuilder {
                 approve = true, mode = interaction.recordedPlanThen ?: policy.mode))
             AnswerAction.Reject -> resolved(Resolution(approve = false, feedback =
                 if (context.entry == AnswerEntry.Notification) draft.feedback.trim() else draft.feedback))
-            AnswerAction.Allow -> resolved(Resolution(allow = true,
+            AnswerAction.Allow -> resolved(Resolution(
+                allow = true,
                 values = draft.password.takeIf { it.isNotEmpty() }?.let { mapOf(SecretRunRequest.PASSWORD to it) }
-                    ?: draft.values.filterValues(String::isNotEmpty).takeIf { it.isNotEmpty() }))
+                    ?: draft.values.filterValues(String::isNotEmpty).takeIf { it.isNotEmpty() },
+                selectedSender = resolvedSelectedSender,
+                editedText = resolvedEditedText,
+            ))
             AnswerAction.Always -> resolved(Resolution(allow = true, always = true))
             AnswerAction.Deny -> {
                 if (policy.input == "none" && draft.message.isNotEmpty()) return blocked()
+                // Deny MUST NEVER transmit selected_sender or edited_text even if the UI draft retained them.
                 resolved(Resolution(allow = false, message = draft.message.takeIf { it.isNotEmpty() }))
             }
-            AnswerAction.CancelQuestion -> blocked() // handled before the answer policy
-            AnswerAction.Dismiss -> resolved(Resolution(dismiss = true))
+            AnswerAction.CancelQuestion, AnswerAction.OwnerReply -> blocked() // handled before the answer policy
+            AnswerAction.Dismiss -> if (interaction.noHandBack) blocked() else resolved(Resolution(dismiss = true))
             AnswerAction.PickOption, AnswerAction.Advance, AnswerAction.Submit -> question(interaction.questions.orEmpty(), action, draft)
             AnswerAction.ScreenOption -> {
                 val option = screenOptions(interaction).firstOrNull { it.key == draft.option } ?: return blocked()

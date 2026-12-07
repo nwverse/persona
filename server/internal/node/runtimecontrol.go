@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -179,9 +180,12 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 type runtimeStartParams struct {
 	Cwd, Prompt, Launcher         string
 	Model, PermissionMode, Effort string
+	PlanThen                      string // mode after approval for a Claude Desktop plan start
+	Orchestrator                  *proto.OrchestratorConfig
 	ClientMsgID                   string
 	Images                        []proto.Image
 	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
+	DesktopProjectID              string // the exact native desktop project selected in the project board
 	Resume                        string // the Claude session to take over and continue (caps.resume)
 	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
 	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
@@ -189,15 +193,21 @@ type runtimeStartParams struct {
 	SessionID string
 	// AgentType: the kind of agent Launcher starts (claude, codex…), for a runtime that runs only its own launchers
 	// (caps.same_kind) and does not have it: it starts one of its own of that kind, or refuses.
-	AgentType     string
+	AgentType       string
+	RequireLauncher bool // the start carries context to a fresh session on its old launcher
+	// DeferMCP asks an Antigravity Companion to return its real session id before attaching MCP or sending the first
+	// prompt. The manager activates that starting row with an ordinary send after linking the task role. Older nodes and
+	// Companions ignore the field; only an answer that actually says Starting is activated again.
+	DeferMCP      bool `json:"defer_mcp"`
 	Shell         bool // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
 	OpenElsewhere bool // a running claude has Resume open: only a runtime running it may take it
 }
 
 // engineRuntimes maps the engines that are a runtime to that runtime's id (engine.go).
 var engineRuntimes = map[string]string{
-	proto.EnginePaseo: proto.EnginePaseo,
-	proto.EngineCindy: proto.EngineCindy,
+	proto.EnginePaseo:  proto.EnginePaseo,
+	proto.EngineCindy:  proto.EngineCindy,
+	proto.EngineT3Code: proto.EngineT3Code,
 }
 
 // engineRuntime is the runtime that is the host of a start in ctx (Paseo: the one the start named, else the machine's
@@ -230,6 +240,23 @@ func (n *Node) engineRuntimeAway(ctx context.Context) error {
 		"在电脑上打开 %s 后再试。", name, name, name), nil)
 }
 
+// resumeHostRefusal is why no resume could go on in the host a start names (host; "" the machine's default),
+// whatever the id: a host this computer does not enable (checkStartHost), or an engine runtime that is not connected
+// (engineRuntimeAway, Paseo restarting its bridge included). An extension's resume the computer does not know
+// (resumeOutsideHealth) is told this before resume_unknown, as the owner's resume of any id is: the engine may have the
+// session (Paseo keeps its Agents, and lists an archived one only for a while), and the refusal says nothing of the id
+// (#10941). A host a record of the session picks (withResumeHost) is not asked: that would depend on the id.
+func (n *Node) resumeHostRefusal(ctx context.Context, host string) error {
+	if err := n.checkStartHost(host); err != nil {
+		return err
+	}
+	ctx = withStartHost(ctx, host)
+	if _, runtime := engineRuntimes[n.startKind(ctx)]; runtime && n.engineRuntime(ctx) == nil {
+		return n.engineRuntimeAway(ctx)
+	}
+	return nil
+}
+
 // startOnEngineRuntime starts a session on the machine's engine runtime: a launcher of the login shell's, or a session
 // to continue (resume), go there too — on such a machine there is no terminal to start them in.
 func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error) {
@@ -248,23 +275,34 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 	// default (shell_launcher). A managed launcher's own settings apply only where personad launch runs it
 	// (runtimeStart), never inside the engine.
 	if _, own := h.launcherNamed(p.Launcher); !own && p.Launcher != "" {
+		if p.RequireLauncher {
+			return nil, nil, refusal("launcher_missing", i18n.T(i18n.From(ctx), "hub-context_handoff.launcher_missing"), nil)
+		}
 		if sameKind(h) {
 			p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
 		} else {
 			p.Shell = true
+			if h.id() == t3codeRuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
+				p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
+			}
 		}
 	}
 	return n.runtimeStartOn(ctx, h, p)
 }
 
 // takeOverInRuntime has the engine runtime take a Claude session over (session.start with resume): it continues it
-// under the same id, its transcript the conversation. Refused when the runtime cannot (no caps.resume) or a running
-// claude has the session open elsewhere (a second writer of the transcript).
+// under the same id, its transcript the conversation. A runtime that cannot (no caps.resume) continues only a session
+// it runs as one of its own, under that one's id: its row names the transcript (T3 Code's thread,
+// t3codebridge_transcripts.go), and nothing is taken over. Refused otherwise, and when a running claude has the session
+// open elsewhere (a second writer of the transcript).
 func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeStartParams) (*proto.Session, error) {
 	h.mu.Lock()
 	resume := h.hello.Caps.Resume
 	h.mu.Unlock()
 	if !resume {
+		if s, ok := h.runsTranscript(p.Resume); ok {
+			return &s, nil
+		}
 		return nil, refusal(notRunning, fmt.Sprintf("%s 不能接着这台电脑上没在运行的会话，这次没有发送。", h.label()), nil)
 	}
 	// A running claude has it open: the runtime's own (an agent of its it does not list) is taken as it is; anyone
@@ -284,8 +322,10 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 			}
 		}
 	}
-	if p.PermissionMode == "" && p.Effort == "" {
-		p.PermissionMode, p.Effort = n.modesOf(p.Resume)
+	if p.PermissionMode == "" || p.Effort == "" {
+		mode, effort := n.modesOf(p.Resume)
+		p.PermissionMode = cmp.Or(p.PermissionMode, mode)
+		p.Effort = cmp.Or(p.Effort, effort)
 	}
 	s, _, err := n.runtimeStartOn(ctx, h, p)
 	if elsewhere != nil && rpcCode(err) == openElsewhere {
@@ -321,27 +361,49 @@ func (n *Node) watchTakenOver(h *runtimeConn, id string) {
 }
 
 // continueInRuntime is a message to a Claude session not running anywhere on a machine whose engine is a runtime: the
-// runtime takes the session over, and the message goes to it there (the caller keeps the echo, as for any send).
+// runtime takes the session over, and the message goes to it there (the caller keeps the echo, as for any send); to the
+// runtime's own session that runs it, when the runtime continues it under that one's id (takeOverInRuntime).
 func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []proto.Image, clientMsgID string) error {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		if isRoom {
+			return errRoomRecord
+		}
+		return errGuestAgent
+	}
 	h := n.engineRuntime(ctx)
 	if h == nil {
 		return n.engineRuntimeAway(ctx)
 	}
-	if _, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id}); err != nil {
+	s, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id})
+	if err != nil {
 		return err
+	}
+	to := id
+	if s != nil && s.SessionID != "" {
+		to = s.SessionID
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	err := h.peer.Call(cctx, "session.send", map[string]any{"session_id": id, "text": text, "images": images, "client_msg_id": clientMsgID}, nil)
-	if err != nil && !isRPCError(err) {
-		err = fmt.Errorf("%s: %w", h.label(), err)
+	sendParams := map[string]any{"session_id": to, "text": text, "client_msg_id": clientMsgID}
+	if len(images) > 0 {
+		sendParams["images"] = images
+	}
+	err = h.peer.Call(cctx, "session.send", sendParams, nil)
+	if err != nil {
+		if !isRPCError(err) {
+			err = fmt.Errorf("%s: %w", h.label(), err)
+		}
+		n.logRuntimeSendErr(h, "session.send", to, err)
 	}
 	return err
 }
 
 // liveRuntimeModels asks runtime h, the one offering launcher name to the start in question (runtimeOfIn), for its
 // current native catalog when it opts in. Older runtimes keep their advertised list.
-func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name string, refresh bool, fallback proto.LauncherModels) (proto.LauncherModels, error) {
+func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requestedLauncher string, refresh bool, fallback proto.LauncherModels) (proto.LauncherModels, error) {
 	if h == nil {
 		return fallback, nil
 	}
@@ -351,15 +413,26 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name strin
 	if !supported {
 		return fallback, nil
 	}
+	params := map[string]any{"launcher": name, "refresh": refresh}
+	if h.agent() == agyAgent {
+		ch, err := n.agyChannelForRuntime(ctx, h, cmp.Or(requestedLauncher, name))
+		if err != nil {
+			return proto.LauncherModels{}, err
+		}
+		if ch != nil {
+			params["channel"] = ch
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out proto.LauncherModels
-	if err := h.peer.Call(ctx, "launchers.models", map[string]any{"launcher": name, "refresh": refresh}, &out); err != nil {
+	if err := h.peer.Call(ctx, "launchers.models", params, &out); err != nil {
 		return proto.LauncherModels{}, err
 	}
 	// Apply the same bounds as runtime.launchers before exposing a native response.
 	clean := cleanLaunchers([]runtimeLauncher{{Name: name, Agent: fallback.Agent, Models: out.Models}})
 	out.Agent, out.Models = fallback.Agent, clean[0].Models
+	out.SupportsStartModel = false // only the node's native omp start can advertise this.
 	if out.Models == nil {
 		out.Models = []proto.AgentModel{}
 	}
@@ -369,7 +442,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name strin
 // runtimeLauncherCheck opts into the authenticated availability probe of runtime h, the one offering launcher name to
 // the start in question (runtimeOfIn). A refused probe never falls back to the login shell, whose credentials may be
 // different. Older runtimes keep the existing shell check.
-func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, cwd, prompt, model string) (proto.LauncherCheck, bool) {
+func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, cwd, prompt, model string, refreshQuota ...bool) (proto.LauncherCheck, bool) {
 	if h == nil {
 		return proto.LauncherCheck{}, false
 	}
@@ -384,8 +457,21 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 	start := time.Now()
 	var result proto.LauncherCheck
 	params := map[string]any{"launcher": name, "cwd": cwd, "prompt": prompt}
+	if len(refreshQuota) > 0 && refreshQuota[0] {
+		params["refresh_quota"] = true
+	}
 	if model != "" {
 		params["model"] = model
+	}
+	if h.agent() == agyAgent {
+		ch, err := n.agyChannelForRuntime(ctx, h, name)
+		if err != nil {
+			result = proto.LauncherCheck{Agent: agyAgent, Error: textfmt.LauncherErrorSummary(err.Error(), 400), Millis: int(time.Since(start).Milliseconds())}
+			return result, true
+		}
+		if ch != nil {
+			params["channel"] = ch
+		}
 	}
 	if err := h.peer.Call(ctx, "launchers.check", params, &result); err != nil {
 		result = proto.LauncherCheck{Error: err.Error()}

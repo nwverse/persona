@@ -4,9 +4,103 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestReviewTodoCommitsLedgerAndClosureTogether(t *testing.T) {
+	for _, accepted := range []bool{true, false} {
+		for _, ledger := range []bool{true, false} {
+			name := "cancelled"
+			if accepted {
+				name = "accepted"
+			}
+			if ledger {
+				name += "/supervised"
+			} else {
+				name += "/no ledger"
+			}
+			t.Run(name, func(t *testing.T) {
+				d, ctx := open(t), context.Background()
+				at := time.Now().UTC().Truncate(time.Microsecond)
+				before := TodoRow{ID: "review", Title: "Check the change", Origin: "main", CreatedAt: at, UpdatedAt: at}
+				if err := d.CreateTodo(ctx, before); err != nil {
+					t.Fatal(err)
+				}
+				var next *TodoSupervisionRow
+				if ledger {
+					current := TodoSupervisionRow{
+						TodoID: before.ID, Supervisor: "main", SupervisorSource: "explicit",
+						State: "pending_review", UpdatedAt: at, CardlessToldAt: &at,
+					}
+					if err := d.PutTodoSupervision(ctx, current); err != nil {
+						t.Fatal(err)
+					}
+					current.State, current.Reviews = "accepted", json.RawMessage(`[{"verdict":"accepted"}]`)
+					if !accepted {
+						current.State, current.Reviews = "cancelled", json.RawMessage(`[{"verdict":"cancelled"}]`)
+					}
+					current.CardlessToldAt = nil // a terminal review clears the pending round's hand-back receipt
+					next = &current
+				}
+				ledgerBefore, err := d.ListTodoSupervision(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ledger && (len(ledgerBefore) != 1 || ledgerBefore[0].SupervisorSource != "explicit" || ledgerBefore[0].CardlessToldAt == nil || !ledgerBefore[0].CardlessToldAt.Equal(at)) {
+					t.Fatalf("pending review lost its supervisor source or hand-back receipt: %+v", ledgerBefore)
+				}
+				refused := errors.New("owner became active before commit")
+				checked := false
+				var notice *FeedRow
+				if accepted {
+					notice = &FeedRow{ID: "result", Conversation: before.Origin, At: at.Add(time.Second), Kind: "notice", Ref: before.ID,
+						Body: json.RawMessage(`{"text":"The two samples match."}`)}
+				}
+				row, closed, err := d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(time.Second), next, notice, TodoReviewGuard{}, func() error {
+					checked = true
+					return refused
+				})
+				if !checked || !errors.Is(err, refused) || closed || row != nil {
+					t.Fatalf("refused commit = %+v %v %v, checked=%v", row, closed, err, checked)
+				}
+				stored, err := d.GetTodo(ctx, before.ID)
+				if err != nil || stored.DoneAt != nil || stored.DoneBy != "" {
+					t.Fatalf("closure escaped rollback: %+v %v", stored, err)
+				}
+				ledgerAfter, err := d.ListTodoSupervision(ctx)
+				if err != nil || !reflect.DeepEqual(ledgerBefore, ledgerAfter) {
+					t.Fatalf("ledger escaped rollback: before=%+v after=%+v err=%v", ledgerBefore, ledgerAfter, err)
+				}
+				if accepted {
+					if result, err := d.FeedItem(ctx, notice.ID); err != nil || result != nil {
+						t.Fatalf("result notice escaped rollback: %+v, %v", result, err)
+					}
+				}
+				row, closed, err = d.ReviewTodo(ctx, before.ID, "Reviewed", accepted, at.Add(2*time.Second), next, notice, TodoReviewGuard{}, func() error { return nil })
+				want := DoneByCancelled
+				if accepted {
+					want = DoneByReview
+				}
+				if err != nil || !closed || row == nil || row.DoneAt == nil || row.DoneBy != want {
+					t.Fatalf("successful commit = %+v %v %v", row, closed, err)
+				}
+				ledgerAfter, err = d.ListTodoSupervision(ctx)
+				if err != nil || ledger && (len(ledgerAfter) != 1 || ledgerAfter[0].State != next.State ||
+					ledgerAfter[0].SupervisorSource != next.SupervisorSource || ledgerAfter[0].CardlessToldAt != nil) ||
+					!ledger && len(ledgerAfter) != 0 {
+					t.Fatalf("successful commit lost the ledger: %+v %v", ledgerAfter, err)
+				}
+				if accepted {
+					if result, err := d.FeedItem(ctx, notice.ID); err != nil || result == nil || result.Ref != before.ID {
+						t.Fatalf("successful commit lost the result notice: %+v, %v", result, err)
+					}
+				}
+			})
+		}
+	}
+}
 
 // A supervised task's ledger is written whole, read back, and goes with its todo.
 func TestTodoSupervision(t *testing.T) {
@@ -19,6 +113,7 @@ func TestTodoSupervision(t *testing.T) {
 	if err := d.PutTodoSupervision(ctx, r); err != nil {
 		t.Fatal(err)
 	}
+	r.SupervisorSource = "explicit"
 	r.State, r.Round, r.Reviews = "rework", 1, json.RawMessage(`[{"verdict":"rework"}]`)
 	if err := d.PutTodoSupervision(ctx, r); err != nil {
 		t.Fatal(err)
@@ -28,7 +123,7 @@ func TestTodoSupervision(t *testing.T) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 	got := list[0]
-	if got.Supervisor != "main" || len(got.DoneWhen) != 2 || got.DoneWhen[1] != "线上验证" || got.ExpectMinutes != 30 ||
+	if got.SupervisorSource != "explicit" || got.Supervisor != "main" || len(got.DoneWhen) != 2 || got.DoneWhen[1] != "线上验证" || got.ExpectMinutes != 30 ||
 		got.State != "rework" || got.Round != 1 || !json.Valid(got.Reviews) || !got.UpdatedAt.Equal(now) {
 		t.Fatalf("row = %+v (%s)", got, got.Reviews)
 	}
@@ -200,5 +295,100 @@ func TestReviewDoneTodoDoesNotReplaceAnOrdinaryClose(t *testing.T) {
 	stored, err := d.GetTodo(ctx, "ordinary_close")
 	if err != nil || stored.DoneBy != DoneByReview || stored.DoneReason != "accepted first" || stored.DoneAt == nil || !stored.DoneAt.Equal(now) {
 		t.Fatalf("late reviews replaced the first close: %+v, %v", stored, err)
+	}
+}
+
+func TestReviewTodoOwnerPassChecksAsk(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "owner-pass"
+	createTodoState(t, d, id, at)
+	current := at.Add(time.Second)
+	if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		id: map[string]time.Time{"asked_at": current, "accepted_at": current},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Passed", true, at.Add(time.Minute), nil, nil, TodoReviewGuard{OwnerPassAt: &at}, nil); closed || !errors.Is(err, ErrTodoStateConflict) {
+		t.Fatalf("stale Pass closed the task: closed=%v, err=%v", closed, err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Passed", true, at.Add(time.Minute), nil, nil, TodoReviewGuard{OwnerPassAt: &current}, nil); !closed || err != nil {
+		t.Fatalf("current Pass = %v, %v", closed, err)
+	}
+	got := readTodoState(t, d, id)
+	if got.State.Lifecycle != "closed" || got.State.CloseReason != "accepted" || !sameMoment(got.Legacy.SeenAt, got.Legacy.DoneAt) {
+		t.Fatalf("Pass left an unacknowledged delivery: %+v", got)
+	}
+}
+
+func TestReviewTodoOwnerPassCannotCloseAReopenedRound(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "owner-pass-reopened"
+	createTodoState(t, d, id, at)
+	if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		id: map[string]time.Time{"asked_at": at, "accepted_at": at},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := true
+	if _, err := d.EditTodo(ctx, id, TodoEdit{Done: &done}, at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	done = false
+	reopenedAt := at.Add(2 * time.Minute)
+	if _, err := d.EditTodo(ctx, id, TodoEdit{Done: &done}, reopenedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Stale Pass", true, reopenedAt.Add(time.Minute), nil, nil,
+		TodoReviewGuard{OwnerPassAt: &at}, nil); closed || !errors.Is(err, ErrTodoStateConflict) {
+		t.Fatalf("a Pass from before close and reopen closed the new round: closed=%v err=%v", closed, err)
+	}
+	got, err := d.GetTodo(ctx, id)
+	if err != nil || got.DoneAt != nil || got.ReopenedAt == nil || !got.ReopenedAt.Equal(reopenedAt) {
+		t.Fatalf("the reopened round changed after stale Pass: %+v err=%v", got, err)
+	}
+
+	fresh := reopenedAt.Add(time.Second)
+	if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		id: map[string]time.Time{"asked_at": fresh, "accepted_at": fresh},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, err := d.ReviewTodo(ctx, id, "Fresh Pass", true, fresh.Add(time.Minute), nil, nil,
+		TodoReviewGuard{OwnerPassAt: &fresh}, nil); !closed || err != nil {
+		t.Fatalf("a Pass from the reopened round did not close it: closed=%v err=%v", closed, err)
+	}
+}
+
+func TestReviewTodoOwnerPassComparesInstants(t *testing.T) {
+	for _, tc := range []struct {
+		name, asked, accepted string
+		ok                    bool
+	}{
+		{"offset", "2026-12-02T01:17:00.1234+08:00", "2026-12-02T01:18:00+08:00", true},
+		{"fraction", "2026-12-01T17:17:00.123400000Z", "2026-12-01T17:18:00Z", true},
+		{"different nanosecond", "2026-12-01T17:17:00.123400001Z", "2026-12-01T17:18:00Z", false},
+		{"not approved", "2026-12-01T17:17:00.1234Z", "0001-01-01T00:00:00Z", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := open(t)
+			ctx := t.Context()
+			at := time.Date(2026, 12, 1, 17, 17, 0, 123400000, time.UTC)
+			const id = "owner-pass-instant"
+			createTodoState(t, d, id, at)
+			if err := d.PutSetting(ctx, "assistant.acceptance", map[string]any{id: map[string]string{"asked_at": tc.asked, "accepted_at": tc.accepted}}); err != nil {
+				t.Fatal(err)
+			}
+			_, closed, err := d.ReviewTodo(ctx, id, "Passed", true, at.Add(time.Hour), nil, nil, TodoReviewGuard{OwnerPassAt: &at}, nil)
+			if tc.ok && (err != nil || !closed) {
+				t.Fatalf("same instant rejected: closed=%v err=%v", closed, err)
+			}
+			if !tc.ok && (closed || !errors.Is(err, ErrTodoStateConflict)) {
+				t.Fatalf("invalid round accepted: closed=%v err=%v", closed, err)
+			}
+		})
 	}
 }

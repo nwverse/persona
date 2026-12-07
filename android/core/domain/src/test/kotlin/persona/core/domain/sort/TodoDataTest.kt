@@ -153,7 +153,8 @@ class TodoDataTest {
         assertEquals("todo/t1", (nonPinnedGroups[1].id).zhAny())
         assertEquals(TodoNoneGroup, (nonPinnedGroups[2].id).zhAny())
 
-        // In section t2: a2 (unread) vs mute1 (muted working). Rank: Unread < Muted -> a2 first
+        // In section t2: a2 (unread, Done rank 20) vs mute1 (working rank 30; the mute transform keeps its band,
+        // 30 -> 39, #19635 rank bands). Done's band now sorts before Working.
         assertEquals(listOf("a2", "mute1"), (nonPinnedGroups[0].rows.map { it.session.sessionId }).zhAny())
 
         // In section t1: a1 (idle) -> sPin1 is in the pinned group
@@ -161,6 +162,19 @@ class TodoDataTest {
 
         // In the "No to-do" section: sFree (needs_you) vs sDone (seen). NeedsYou < Seen -> free first
         assertEquals(listOf("free", "a_done"), (nonPinnedGroups[2].rows.map { it.session.sessionId }).zhAny())
+    }
+
+    // #17054: an Agent opened by hand in Orca (a terminal or one of Orca's chats) is opened by hand like herdr's.
+    @Test
+    fun agentsOpenedByHandInOrcaJoinTheOpenedByHandSection() {
+        val terminal = AgentSession(s("orca-tab", "idle").copy(spaceKind = "orca", paneId = "orca:tab1:leaf1"))
+        val chat = AgentSession(s("orca-chat", "idle").copy(spaceKind = "orca", sourceKind = "runtime", sourceInstanceId = "orca"))
+        val started = AgentSession(s("orca-started", "idle").copy(spaceKind = "orca", paneId = "orca:tab2:leaf1", startedByPersona = true))
+        val groups = buildAgentList(sessions = listOf(terminal, chat, started), pins = AgentPreferences(), mutes = AgentPreferences(),
+            settings = AgentListSettings(grouping = AgentGrouping.Todo), todos = emptyList()).groups
+        assertEquals(listOf(TodoManualGroup, TodoNoneGroup), groups.map { it.id })
+        assertEquals(setOf("orca-tab", "orca-chat"), groups.single { it.id == TodoManualGroup }.rows.map { it.session.sessionId }.toSet())
+        assertEquals(listOf("orca-started"), groups.single { it.id == TodoNoneGroup }.rows.map { it.session.sessionId })
     }
 
     @Test

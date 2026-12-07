@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +24,31 @@ type langWriter struct {
 }
 
 func (w langWriter) Lang() i18n.Lang { return w.lang }
+
+// The 499 client-close decision lives in the hub layer (callErr), which inspects the *request* context; apierr.Call
+// itself only maps the error. A bare context.Canceled error with no request-context signal therefore still follows the
+// generic 502 mapping here — the hub must not misreport hub-internal cancellations as a client close (#19729 review).
+func TestCallCanceledErrorStillMapsViaGenericPath(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Call(rec, context.Canceled)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("canceled error without a request-context signal status = %d, want 502", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["code"] != "internal" {
+		t.Fatalf("body code = %v, want internal", body["code"])
+	}
+
+	// The hub own deadline is a server-side timeout, not a client close.
+	rec3 := httptest.NewRecorder()
+	Call(rec3, context.DeadlineExceeded)
+	if rec3.Code != http.StatusBadGateway {
+		t.Fatalf("deadline status = %d, want 502", rec3.Code)
+	}
+}
 
 // A session or file the node says is not there is 404 not_found, never the 502 internal of a failed call: a request
 // for a session id its machine has no transcript for (#9551) is the client's, and nothing is retried. The summary is
@@ -56,10 +83,11 @@ func TestCallNotFoundIs404(t *testing.T) {
 func TestCallNotFoundReason(t *testing.T) {
 	const words = "transcript for session 11111111-2222-3333-4444-555555555555 not found"
 	for reason, key := range map[string]string{
-		proto.NotFoundNoTranscript:   "apierr-apierr.session_no_transcript",
-		proto.NotFoundUnknownSession: "apierr-apierr.session_unknown",
-		"":                           "http-status.not_found",
-		"gone_elsewhere":             "http-status.not_found",
+		proto.NotFoundNoTranscript:      "apierr-apierr.session_no_transcript",
+		proto.NotFoundUnknownSession:    "apierr-apierr.session_unknown",
+		proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
+		"":                              "http-status.not_found",
+		"gone_elsewhere":                "http-status.not_found",
 	} {
 		var data json.RawMessage
 		if reason != "" {
@@ -96,10 +124,13 @@ func TestCallNotFoundReason(t *testing.T) {
 	}
 }
 
-// A start the node refused on its request, with nothing to name: a launcher that cannot be read-only, a directory whose
-// name cannot be typed into a terminal. The hub words both, for a session's start_error and an HTTP answer.
+// The hub localizes start refusals with no parameters for both a session's start_error and the HTTP response.
 func TestPlainStartRefusalLocalization(t *testing.T) {
-	for _, code := range []string{"readonly_unsupported", "directory_untypable"} {
+	for _, code := range []string{
+		"readonly_unsupported", "directory_untypable", "omp_options", proto.CodeAgyCompanionOffline,
+		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive,
+	} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			want := i18n.T(lang, "rpc-errors."+code)
 			if got := Sentence(lang, code, nil); got != want || got == "" || got == "rpc-errors."+code {
@@ -109,6 +140,37 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 			if body["error"] != want {
 				t.Fatalf("%s %s HTTP refusal = %v, want %q", lang, code, body, want)
 			}
+		}
+	}
+}
+
+func TestAgyCompanionLauncherRefusalLocalization(t *testing.T) {
+	const reason = "agy_companion_launcher_unsupported"
+	refusal := &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "node diagnostic",
+		Data: json.RawMessage(`{"reason":"agy_companion_launcher_unsupported","delivered":"none"}`)}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors."+reason)
+		body := CallStatusBody(langWriter{httptest.NewRecorder(), lang}, http.StatusConflict, refusal)
+		if want == "" || want == "rpc-errors."+reason || body["error"] != want || body["reason"] != reason || body["delivered"] != "none" {
+			t.Errorf("%s companion refusal = %v, want %q", lang, body, want)
+		}
+	}
+}
+
+// TestAgyStartTimeoutSentence covers the post-dispatch agy timeout (#24107): with no bridge reason it uses the plain
+// sentence (which says a tab was opened and the command typed, not that nothing ran), and with last_error it uses the
+// reason template in every language so the deterministic diagnostic is rendered instead of being dropped.
+func TestAgyStartTimeoutSentence(t *testing.T) {
+	code := proto.CodeAgyStartTimeout
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		if got := Sentence(lang, code, nil); got != i18n.T(lang, "rpc-errors."+code) {
+			t.Fatalf("%s plain sentence = %q, want %q", lang, got, i18n.T(lang, "rpc-errors."+code))
+		}
+		reason := "this personad carries no Antigravity runtime package"
+		got := Sentence(lang, code, map[string]any{"last_error": reason})
+		want := i18n.T(lang, "rpc-errors."+code+"_reason", i18n.Args{"last_error": reason})
+		if got != want || !strings.Contains(got, reason) {
+			t.Fatalf("%s reason sentence = %q, want %q", lang, got, want)
 		}
 	}
 }
@@ -202,6 +264,15 @@ func TestCallTerminalNotReadyIsRetryable(t *testing.T) {
 		Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	if rec.Code != http.StatusServiceUnavailable || body["code"] != "terminal_not_ready" || body["retryable"] != true || body["delivered"] != "none" {
 		t.Errorf("%d %v", rec.Code, body)
+	}
+}
+
+func TestBodySessionLaneRefusals(t *testing.T) {
+	for _, code := range []string{proto.CodeDuplicateOp, proto.CodeStaleInteraction} {
+		body := Body(http.StatusConflict, code, errors.New("refused"))
+		if body["code"] != code || body["retryable"] != false || body["delivered"] != "none" {
+			t.Errorf("%s: got %v, want retryable=false delivered=none", code, body)
+		}
 	}
 }
 
@@ -390,6 +461,7 @@ func TestRPCFailureLocalePreservesOutcomeAndDiagnostics(t *testing.T) {
 		{"held ahead", &rpc.Error{Code: "held_ahead", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_ahead"},
 		{"held not kept", &rpc.Error{Code: "held_not_kept", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_not_kept"},
 		{"held full", &rpc.Error{Code: "held_full", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_full"},
+		{"held start full", &rpc.Error{Code: "held_start_full", Message: "the manager's own words"}, "rpc-errors.held_start_full"},
 	}
 	for _, tc := range cases {
 		legacy := httptest.NewRecorder()
@@ -449,6 +521,58 @@ func TestOpenElsewhereSpeaksTheClientsLanguage(t *testing.T) {
 		rec := httptest.NewRecorder()
 		if body := call(t, langWriter{rec, i18n.En}, rec, err); body["error"] != words {
 			t.Fatalf("%s: %v", data, body)
+		}
+	}
+}
+
+// The node's refusals of a resume or a message it cannot carry out on its engine (#17044) are said in the request's
+// language: orca_resume, work_agent_resume and agent_not_in_front by their code; not_running only when it names the
+// engine (data reason and engine). A not_running with other words (a runtime's own, an older node's) keeps them.
+func TestResumeRefusalsSpeakTheClientsLanguage(t *testing.T) {
+	const words = "node's own words"
+	for _, code := range []string{"orca_resume", "work_agent_resume", "agent_not_in_front"} {
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: code, Message: words, Data: json.RawMessage(`{"delivered":"none"}`)})
+			want := i18n.T(lang, "rpc-errors."+code)
+			if want == "rpc-errors."+code || body["error"] != want || body["code"] != code || body["delivered"] != "none" || body["detail"] != words {
+				t.Fatalf("%s %s: %v", code, lang, body)
+			}
+		}
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		rec := httptest.NewRecorder()
+		err := &rpc.Error{Code: "not_running", Message: words,
+			Data: json.RawMessage(`{"delivered":"none","reason":"` + proto.NotRunningEngine + `","engine":"Orca"}`)}
+		body := call(t, langWriter{rec, lang}, rec, err)
+		want := i18n.T(lang, "rpc-errors.not_running_engine", i18n.Args{"engine": "Orca"})
+		if !strings.Contains(want, "Orca") || body["error"] != want || body["engine"] != "Orca" || body["detail"] != words {
+			t.Fatalf("not_running %s: %v", lang, body)
+		}
+	}
+	for _, data := range []string{`{"delivered":"none"}`, `{"reason":"` + proto.NotRunningEngine + `"}`, `{"reason":"other","engine":"Orca"}`} {
+		rec := httptest.NewRecorder()
+		if body := call(t, langWriter{rec, i18n.En}, rec, &rpc.Error{Code: "not_running", Message: words, Data: json.RawMessage(data)}); body["error"] != words {
+			t.Fatalf("not_running %s: %v", data, body)
+		}
+	}
+}
+
+func TestCodexComposerTimeoutUsesNodeWait(t *testing.T) {
+	for _, code := range []string{"codex_no_box", "codex_no_box_here"} {
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			rec := httptest.NewRecorder()
+			err := &rpc.Error{Code: code, Message: "node diagnostic", Data: json.RawMessage(`{"seconds":181.5}`)}
+			body := call(t, langWriter{rec, lang}, rec, err)
+			summary, _ := body["error"].(string)
+			if !strings.Contains(summary, "181.5") || body["seconds"] != 181.5 || body["code"] != code {
+				t.Fatalf("%s %s: %v", code, lang, body)
+			}
+		}
+		rec := httptest.NewRecorder()
+		old := call(t, langWriter{rec, i18n.En}, rec, &rpc.Error{Code: code, Message: "old node diagnostic"})
+		if summary, _ := old["error"].(string); !strings.Contains(summary, "a minute") {
+			t.Fatalf("%s without a duration: %v", code, old)
 		}
 	}
 }
@@ -587,6 +711,131 @@ func TestStartTabRefusalsAreWorded(t *testing.T) {
 	}
 }
 
+// A Codex start that met its sign-in screen (node/codex_start.go): the hub words it with the machine (or "this
+// computer") and the fix, in every language, as a task's start_error and an HTTP refusal.
+func TestCodexNotLoggedInIsWorded(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		on := Sentence(lang, proto.CodeCodexNotLoggedIn, map[string]any{"machine_name": "Studio"})
+		here := Sentence(lang, proto.CodeCodexNotLoggedIn, nil)
+		for _, got := range []string{on, here} {
+			if !strings.Contains(got, "codex login") || strings.Contains(got, "{") {
+				t.Errorf("%s: %q", lang, got)
+			}
+		}
+		if !strings.Contains(on, "Studio") || strings.Contains(here, "Studio") {
+			t.Errorf("%s: %q / %q", lang, on, here)
+		}
+		body := LocalizedBody(http.StatusConflict, proto.CodeCodexNotLoggedIn, errors.New("node text"), lang)
+		if body["error"] != i18n.T(lang, "rpc-errors.codex_not_logged_in") || !strings.Contains(body["error"].(string), "codex login") {
+			t.Errorf("%s HTTP: %v", lang, body)
+		}
+	}
+}
+
+// The node's refusal as an HTTP answer (CallStatus): nothing was typed, so delivered "none" and not retryable, and the
+// hub's sentence names the machine OnMachine adds (else "this computer"), the node's words kept as the detail. There is
+// no action: the fix is a sign-in on that computer.
+func TestCallWordsCodexNotLoggedIn(t *testing.T) {
+	const raw = "Codex 停在登录界面"
+	refusal := &rpc.Error{Code: proto.CodeCodexNotLoggedIn, Message: raw}
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.Ja} {
+		for _, tc := range []struct {
+			err     error
+			machine string
+		}{{refusal, ""}, {OnMachine(fmt.Errorf("session.start: %w", refusal), "Studio"), "Studio"}} {
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, lang}, rec, tc.err)
+			want := Sentence(lang, proto.CodeCodexNotLoggedIn, map[string]any{"machine_name": tc.machine})
+			if rec.Code != http.StatusConflict || body["code"] != proto.CodeCodexNotLoggedIn || body["error"] != want ||
+				body["detail"] != raw || body["delivered"] != "none" || body["retryable"] != false {
+				t.Errorf("%q %q: %d %v", lang, tc.machine, rec.Code, body)
+			}
+			if _, has := body["action"]; has {
+				t.Errorf("%q %q: action %v", lang, tc.machine, body["action"])
+			}
+		}
+	}
+}
+
+func TestClaudeNotLoggedInIsWorded(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		on := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"machine_name": "Studio", "launcher": "claude"})
+		here := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"launcher": "claude"})
+		for _, got := range []string{on, here} {
+			if !strings.Contains(got, "claude auth login") || !strings.Contains(got, "claude") || strings.Contains(got, "{") {
+				t.Errorf("%s: %q", lang, got)
+			}
+		}
+		if !strings.Contains(on, "Studio") || strings.Contains(here, "Studio") {
+			t.Errorf("%s: %q / %q", lang, on, here)
+		}
+		body := LocalizedBody(http.StatusConflict, proto.CodeClaudeNotLoggedIn, errors.New("node text"), lang)
+		if body["error"] != i18n.T(lang, "rpc-errors.claude_not_logged_in") || !strings.Contains(body["error"].(string), "claude auth login") {
+			t.Errorf("%s HTTP: %v", lang, body)
+		}
+	}
+}
+
+// The node's pre-start Claude sign-in refusal is a 409 with delivered "none" and no client action:
+// the fix is signing in on that computer or choosing another signed-in launcher.
+func TestCallWordsClaudeNotLoggedIn(t *testing.T) {
+	const raw = `Claude Code for launcher "claude" is not signed in on this computer; run ` + "`claude auth login`" + ` in a terminal using that launcher/profile, then start the agent again. Nothing was started.`
+	data, _ := json.Marshal(map[string]any{"launcher": "claude", "retryable": false})
+	refusal := &rpc.Error{Code: proto.CodeClaudeNotLoggedIn, Message: raw, Data: data}
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, tc := range []struct {
+			err     error
+			machine string
+		}{{refusal, ""}, {OnMachine(fmt.Errorf("session.start: %w", refusal), "Studio"), "Studio"}} {
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, lang}, rec, tc.err)
+			want := Sentence(lang, proto.CodeClaudeNotLoggedIn, map[string]any{"machine_name": tc.machine, "launcher": "claude"})
+			if rec.Code != http.StatusConflict || body["code"] != proto.CodeClaudeNotLoggedIn || body["error"] != want ||
+				body["detail"] != raw || body["delivered"] != "none" || body["retryable"] != false {
+				t.Errorf("%q %q: %d %v", lang, tc.machine, rec.Code, body)
+			}
+			if _, has := body["action"]; has {
+				t.Errorf("%q %q: action %v", lang, tc.machine, body["action"])
+			}
+		}
+	}
+}
+
+func TestCodexInvalidConfigModelIsWorded(t *testing.T) {
+	const rawDetail = `Codex config.toml sets invalid model "GPT-6.2 Sol"`
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		dataWithSug := map[string]any{"model": "GPT-6.2 Sol", "suggestion": "gpt-6.2-sol"}
+		rawJSON, _ := json.Marshal(dataWithSug)
+		refusal := &rpc.Error{Code: proto.CodeCodexInvalidConfigModel, Message: rawDetail, Data: rawJSON}
+		rec := httptest.NewRecorder()
+		body := call(t, langWriter{rec, lang}, rec, refusal)
+		want := Sentence(lang, proto.CodeCodexInvalidConfigModel, dataWithSug)
+		if rec.Code != http.StatusConflict || body["code"] != proto.CodeCodexInvalidConfigModel || body["error"] != want ||
+			!strings.Contains(want, "gpt-6.2-sol") || body["detail"] != rawDetail ||
+			body["delivered"] != "none" || body["retryable"] != false {
+			t.Fatalf("%q with suggestion: status=%d body=%v", lang, rec.Code, body)
+		}
+		if _, has := body["action"]; has {
+			t.Fatalf("%q: unexpected action %v", lang, body["action"])
+		}
+
+		noSug := Sentence(lang, proto.CodeCodexInvalidConfigModel, map[string]any{"model": "Bad Model"})
+		if !strings.Contains(noSug, "Bad Model") || strings.Contains(noSug, "{") {
+			t.Fatalf("%q without suggestion: %q", lang, noSug)
+		}
+		fallback := Sentence(lang, proto.CodeCodexInvalidConfigModel, nil)
+		if fallback == "" || strings.Contains(fallback, "{") {
+			t.Fatalf("%q without data: %q", lang, fallback)
+		}
+		if lang != "" {
+			localized := LocalizedBody(http.StatusConflict, proto.CodeCodexInvalidConfigModel, errors.New(rawDetail), lang)
+			if localized["error"] != fallback {
+				t.Fatalf("%q LocalizedBody: got %v, want %q", lang, localized, fallback)
+			}
+		}
+	}
+}
+
 // shell_waiting is a session's start_error, a planned task's start failure and a refused message's 409 on every app
 // (#10365): only the web lists the question's answers, and only from a computer that offers them (not an older one,
 // nor a start that took a hand-off's values), so its words never say an answer is picked "here" or "in the chat".
@@ -622,4 +871,203 @@ func TestStartContinueRefusalsAreWorded(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSupervisionRefusalsSpeakTheClientsLanguage(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, code := range []string{"assistant_supervision_runtime", "assistant_supervision_account"} {
+			rec := httptest.NewRecorder()
+			data := json.RawMessage(`{"delivered":"none","launchers":["OpenCode","agy"]}`)
+			body := call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: code, Message: "runtime diagnostic", Data: data})
+			want := i18n.T(lang, "rpc-errors."+code, i18n.Args{"launchers": "OpenCode, agy"})
+			if rec.Code != http.StatusConflict || body["code"] != code || body["error"] != want || body["delivered"] != "none" {
+				t.Fatalf("%s %s: %d %v", lang, code, rec.Code, body)
+			}
+		}
+		rec := httptest.NewRecorder()
+		body := call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: "assistant_supervision_runtime", Message: "legacy refusal"})
+		want := i18n.T(lang, "rpc-errors.assistant_supervision_runtime", i18n.Args{"launchers": i18n.T(lang, "rpc-errors.assistant_supervision_none")})
+		if body["error"] != want {
+			t.Fatalf("legacy %s: %v", lang, body)
+		}
+	}
+}
+
+// notingWriter takes note of the errors written to it (ErrorNoter), as the hub's request logger does; passing hides it
+// one Unwrap down, as the hub's other writers do.
+type notingWriter struct {
+	*httptest.ResponseRecorder
+	status int
+	body   map[string]any
+}
+
+func (w *notingWriter) NoteError(status int, body map[string]any) { w.status, w.body = status, body }
+
+type passing struct{ http.ResponseWriter }
+
+func (w passing) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// What WriteBody writes is noted on the first writer down the chain that takes note; bytes written another way never
+// are, and a chain without one only gets the body (#14490).
+func TestWriteBodyNotesItsError(t *testing.T) {
+	w := &notingWriter{ResponseRecorder: httptest.NewRecorder()}
+	Call(passing{w}, errors.New("the node went away"))
+	if w.status != http.StatusBadGateway || w.body["code"] != "internal" || !strings.Contains(w.Body.String(), `"code":"internal"`) {
+		t.Fatalf("noted %d %v, wrote %d %s", w.status, w.body, w.Code, w.Body.String())
+	}
+	other := &notingWriter{ResponseRecorder: httptest.NewRecorder()}
+	other.WriteHeader(http.StatusBadGateway)
+	_, _ = passing{other}.Write([]byte(`{"code":"internal","error":"passed on"}`))
+	if other.body != nil {
+		t.Fatalf("bytes were noted: %v", other.body)
+	}
+	plain := httptest.NewRecorder()
+	WriteCode(passing{plain}, http.StatusServiceUnavailable, "assistant_offline", errors.New("not connected"))
+	if plain.Code != http.StatusServiceUnavailable || !strings.Contains(plain.Body.String(), "assistant_offline") {
+		t.Fatalf("without a noter: %d %s", plain.Code, plain.Body.String())
+	}
+}
+
+func TestUnresolvedModelRefusalSpeaksTheClientsLanguage(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		rec := httptest.NewRecorder()
+		data := json.RawMessage(`{"delivered":"none","retryable":false,"launcher":"gw","model":"opus"}`)
+		body := call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: "assistant_model_unresolved", Message: "native diagnostic", Data: data})
+		want := i18n.T(lang, "rpc-errors.assistant_model_unresolved", i18n.Args{"launcher": "gw", "model": "opus"})
+		if rec.Code != http.StatusConflict || body["code"] != "assistant_model_unresolved" || body["error"] != want ||
+			body["delivered"] != "none" || body["retryable"] != false || body["detail"] != nil {
+			t.Fatalf("%s: %d %v", lang, rec.Code, body)
+		}
+		// Missing metadata keeps the original message rather than leaking unexpanded placeholders.
+		rec = httptest.NewRecorder()
+		body = call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: "assistant_model_unresolved", Message: "explicit fallback"})
+		if body["error"] != "explicit fallback" || strings.Contains(body["error"].(string), "{") {
+			t.Fatalf("fallback %s: %v", lang, body)
+		}
+	}
+}
+
+type fakeNetErr struct {
+	msg     string
+	timeout bool
+}
+
+func (e fakeNetErr) Error() string   { return e.msg }
+func (e fakeNetErr) Timeout() bool   { return e.timeout }
+func (e fakeNetErr) Temporary() bool { return false }
+
+func TestNodeSendErrorMapping(t *testing.T) {
+	t.Run("busy refusals map to 409 retryable with localized error", func(t *testing.T) {
+		for _, tc := range []struct {
+			code, data, key string
+			wantDelivered   string
+			wantRetryable   bool
+		}{
+			{"busy", `{"delivered":"none"}`, "assistant-conversation_segments.busy", "none", true},
+			{"busy", `{"delivered":"none","reason":"switching","retryable":true}`, "assistant-conversation_segments.switching", "none", true},
+			{"busy", `{"delivered":"none","retryable":false}`, "assistant-conversation_segments.busy", "none", false},
+			{"busy", `{"delivered":"unknown"}`, "assistant-conversation_segments.busy", "unknown", false},
+			{"conversation_busy", "", "assistant-conversation_segments.busy", "none", true},
+			{"compacting", "", "assistant-start.compacting", "none", true},
+			{"adapter_busy", "", "external-adapter.busy", "none", true},
+			{"runtime_away", "", "assistant-conversation_segments.unavailable", "none", true},
+			{"runtime_away", `{"reason":"orca_away","delivered":"none"}`, "rpc-errors.orca_away", "none", true},
+			{"handover", "", "assistant-conversation_segments.unavailable", "none", true},
+			{"node_restarting", "", "assistant-conversation_segments.unavailable", "none", true},
+		} {
+			for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+				rec := httptest.NewRecorder()
+				var w http.ResponseWriter = rec
+				if lang != "" {
+					w = langWriter{rec, lang}
+				}
+				if !IsNodeBusyRefusal(tc.code) {
+					t.Fatalf("IsNodeBusyRefusal(%q) = false", tc.code)
+				}
+				status, body := NodeSendError(w, &rpc.Error{Code: tc.code, Message: "raw busy", Data: json.RawMessage(tc.data)})
+				wantErr := i18n.T(lang, tc.key)
+				if status != http.StatusConflict || body["code"] != tc.code || body["delivered"] != tc.wantDelivered ||
+					body["retryable"] != tc.wantRetryable || body["error"] != wantErr {
+					t.Fatalf("%s/%s: status=%d body=%v want err=%q", tc.code, lang, status, body, wantErr)
+				}
+			}
+		}
+	})
+
+	t.Run("transport and lifecycle errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			err           error
+			wantStatus    int
+			wantCode      string
+			wantDelivered string
+			wantRetryable bool
+			wantKey       string
+		}{
+			{"ErrReconnecting", ErrReconnecting, http.StatusServiceUnavailable, "node_reconnecting", "none", true, "rpc-errors.reconnecting"},
+			{"ErrSuspended", rpc.ErrSuspended, http.StatusServiceUnavailable, "node_reconnecting", "none", true, "rpc-errors.reconnecting"},
+			{"node_reconnecting rpc", &rpc.Error{Code: "node_reconnecting", Message: "reconnecting"}, http.StatusServiceUnavailable, "node_reconnecting", "none", true, "rpc-errors.reconnecting"},
+			{"ErrOffline", ErrOffline, http.StatusServiceUnavailable, "node_unreachable", "none", true, "rpc-errors.offline"},
+			{"machine_offline rpc", &rpc.Error{Code: "machine_offline", Message: "offline"}, http.StatusServiceUnavailable, "node_unreachable", "none", true, "rpc-errors.offline"},
+			{"no_device rpc", &rpc.Error{Code: "no_device", Message: "missing computer"}, http.StatusServiceUnavailable, "node_unreachable", "none", true, "rpc-errors.offline"},
+			{"not_sent eof", rpc.NotSent(io.EOF), http.StatusServiceUnavailable, "node_unreachable", "none", true, "rpc-errors.offline"},
+			{"not_found rpc", &rpc.Error{Code: proto.CodeNotFound, Message: "missing session"}, http.StatusNotFound, proto.CodeNotFound, "none", false, "http-status.not_found"},
+			{"not_found reason", &rpc.Error{Code: proto.CodeNotFound, Message: "missing", Data: json.RawMessage(`{"reason":"unknown_session"}`)}, http.StatusNotFound, proto.CodeNotFound, "none", false, "apierr-apierr.session_unknown"},
+			{"conversation_deleted rpc", &rpc.Error{Code: "conversation_deleted", Message: "deleted"}, http.StatusGone, "conversation_deleted", "none", false, "http-status.gone"},
+			{"ErrClosed", rpc.ErrClosed, http.StatusBadGateway, "node_unreachable", "unknown", false, "rpc-errors.unreachable"},
+			{"io.EOF", io.EOF, http.StatusBadGateway, "node_unreachable", "unknown", false, "rpc-errors.unreachable"},
+			{"io.ErrUnexpectedEOF", io.ErrUnexpectedEOF, http.StatusBadGateway, "node_unreachable", "unknown", false, "rpc-errors.unreachable"},
+			{"non-timeout net.Error", fakeNetErr{msg: "connection reset", timeout: false}, http.StatusBadGateway, "node_unreachable", "unknown", false, "rpc-errors.unreachable"},
+			{"node_closed rpc", &rpc.Error{Code: "node_closed", Message: "closed"}, http.StatusBadGateway, "node_unreachable", "unknown", false, "rpc-errors.unreachable"},
+		} {
+			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+				rec := httptest.NewRecorder()
+				status, body := NodeSendError(langWriter{rec, lang}, tc.err)
+				wantErr := i18n.T(lang, tc.wantKey)
+				if status != tc.wantStatus || body["code"] != tc.wantCode || body["delivered"] != tc.wantDelivered ||
+					body["retryable"] != tc.wantRetryable || body["error"] != wantErr {
+					t.Fatalf("%s/%s: status=%d body=%v want status=%d code=%s del=%s retry=%v err=%q",
+						tc.name, lang, status, body, tc.wantStatus, tc.wantCode, tc.wantDelivered, tc.wantRetryable, wantErr)
+				}
+			}
+		}
+	})
+
+	t.Run("other coded rpc errors reuse Call rules and untyped errors stay 502 internal", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		status, body := NodeSendError(langWriter{rec, i18n.En}, &rpc.Error{
+			Code:    proto.CodeTerminalNotReady,
+			Message: "not ready",
+			Data:    json.RawMessage(`{"delivered":"none","retryable":true}`),
+		})
+		if status != http.StatusServiceUnavailable || body["code"] != proto.CodeTerminalNotReady ||
+			body["delivered"] != "none" || body["retryable"] != true || body["error"] != i18n.T(i18n.En, "rpc-errors.terminal_not_ready") {
+			t.Fatalf("terminal_not_ready: %d %v", status, body)
+		}
+
+		rec = httptest.NewRecorder()
+		status, body = NodeSendError(langWriter{rec, i18n.En}, &rpc.Error{
+			Code:    proto.CodeClaudeMissing,
+			Message: "claude not found",
+			Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+		})
+		if status != http.StatusConflict || body["code"] != proto.CodeClaudeMissing ||
+			body["delivered"] != "none" || body["retryable"] != false || body["action"] != "install_claude" {
+			t.Fatalf("claude_missing: %d %v", status, body)
+		}
+
+		// Untyped error preserves 502 internal compatibility.
+		rec = httptest.NewRecorder()
+		status, body = NodeSendError(rec, errors.New("node offline"))
+		if status != http.StatusBadGateway || body["code"] != "internal" || body["error"] != "node offline" {
+			t.Fatalf("untyped fallback: %d %v", status, body)
+		}
+		// Timeout net.Error is not treated as mid-flight disconnect; maps via default timeout code.
+		rec = httptest.NewRecorder()
+		status, body = NodeSendError(langWriter{rec, i18n.En}, fakeNetErr{msg: "i/o timeout", timeout: true})
+		if status != http.StatusBadGateway || body["code"] != "timeout" {
+			t.Fatalf("timeout net.Error: %d %v", status, body)
+		}
+		var _ net.Error = fakeNetErr{}
+	})
 }

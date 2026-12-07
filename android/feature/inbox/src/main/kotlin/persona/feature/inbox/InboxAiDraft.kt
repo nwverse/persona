@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import persona.core.inbox.*
 
 /**
  * What "AI draft" / "AI revise" asks the hub for (the old app's wording): the user's request, then "Revise this version: <current draft>"
@@ -82,10 +83,17 @@ internal fun InboxDraftSheet(
     onDismiss: () -> Unit,
 ) {
     val state by composer.state.collectAsStateWithLifecycle()
+    val senders = rememberInboxSenders(repository, record.item.id, version = null, enabled = record.isEligibleForInboxSenders)
+    val senderSelection = senders.selection
     var confirming by remember { mutableStateOf(false) }
     val palette = PersonaTheme.palette
     val agent = record.agent
     val dismiss by rememberUpdatedState(onDismiss)
+    val chosenSender = senderSelection.effectiveKey.takeIf { senderSelection.hasOptions }
+    fun submit() {
+        if (!senderSelection.canSend) return
+        composer.send(selectedSender = chosenSender, onSenderInvalidated = senders::refreshAfterInvalidation)
+    }
     // Close once this sheet's reply has gone (not because an earlier one had when it opened).
     LaunchedEffect(composer) { composer.state.map { it.sent }.distinctUntilChanged().drop(1).collect { if (it) dismiss() } }
     JSheet(onDismiss = onDismiss, title = stringResource(if (record.isLark) R.string.inbox_reply_sheet_lark else R.string.inbox_reply_to_mail, record.item.title),
@@ -99,17 +107,18 @@ internal fun InboxDraftSheet(
             if (agent?.machineId != null && agent.sessionId != null) {
                 JButton(stringResource(R.string.inbox_reply_view_process), {
                     onDismiss()
-                    navigator?.navigate(inboxConversationRoute(agent.machineId, agent.sessionId, record.item.id))
+                    navigator?.navigate(inboxConversationRoute(agent.machineId!!, agent.sessionId!!, record.item.id))
                 },
                     kind = JButtonKind.Secondary, size = JButtonSize.Small, icon = PhIcons.ListChecks)
             }
+            if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = state.canEdit)
             ReplyComposerField(state, composer::update, onSend = {
-                if (!state.checksResult && state.draft.ai) confirming = true else composer.send()
-            }, placeholder = stringResource(R.string.inbox_reply_placeholder), probePage = record.item.title)
+                if (!state.checksResult && state.draft.ai) confirming = true else submit()
+            }, placeholder = stringResource(R.string.inbox_reply_placeholder), sendEnabled = senderSelection.canSend, probePage = record.item.title)
             InboxAiDraftRow(repository, record.item.id, composer)
         }
         }
     }
     if (confirming) SendAsYouDialog(sendConfirmation(record, state.draft.text),
-        onSend = { confirming = false; composer.send() }, onDismiss = { confirming = false }, enabled = !state.sending)
+        onSend = { confirming = false; submit() }, onDismiss = { confirming = false }, enabled = !state.sending && senderSelection.canSend)
 }

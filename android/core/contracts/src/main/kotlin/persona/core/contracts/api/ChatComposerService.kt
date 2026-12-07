@@ -13,6 +13,7 @@ data class ComposerRefusal(
     val code: String,
     val draft: String? = null,
     val clearable: String? = null,
+    val dialog: String? = null,
 )
 
 data class ComposerDelivery(val state: DeliveryState, val refusal: ComposerRefusal? = null)

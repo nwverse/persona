@@ -1,6 +1,10 @@
 package assistantwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/buswire"
+)
 
 // Model calls by extensions (#6102, docs/extensions/extensions.md "Model calls"): an extension granted the models scope calls
 // model.complete; the manager hands it to the assistant with the extension's id (ExtensionComplete), and the
@@ -23,6 +27,17 @@ const (
 	// scope: each has a purpose extension.<id> in Settings › Models.
 	PluginsModels = "plugins.models"
 )
+
+var (
+	ExtensionIdentityMethod       = buswire.Method[buswire.None, ExtensionIdentityResult]{Name: MethodExtensionIdentity}
+	ModelsExtensionCompleteMethod = buswire.Method[ExtensionComplete, ModelCompleteResult]{Name: MethodModelsExtensionComplete}
+	ModelsPurposeCompleteMethod   = buswire.Method[PurposeComplete, ModelCompleteResult]{Name: MethodModelsPurposeComplete}
+)
+
+// ExtensionIdentityResult reports support for stable extension ownership.
+type ExtensionIdentityResult struct {
+	Supported bool `json:"supported"`
+}
 
 // Error codes of model.complete besides permission_denied, invalid_params and assistant_offline.
 const (
@@ -54,6 +69,18 @@ const ModelCandidatesMost = 8
 // PurposeSubscriptionRecipe drafts a source subscription's recipe (#2040, docs/extensions/subscriptions.md "Drafting
 // with a model"): an API purpose under Information processing (kb), following it until the user picks another.
 const PurposeSubscriptionRecipe = "subscription.recipe"
+
+// PurposeOwnerWordsTriage sorts the owner's own words into their tasks (docs/assistant/owner-utterances.md "Triage",
+// #22829): an API purpose under Sorting (inbox.triage), following its model until it is given its own.
+const PurposeOwnerWordsTriage = "owner_words.triage"
+
+// PurposeOwnerWordsProgress is the progress conversation (docs/assistant/owner-utterances.md "Progress", #22923): a
+// launcher purpose under the main chat (assistant), on its model until it is given its own.
+const PurposeOwnerWordsProgress = "owner_words.progress"
+
+// PurposeOwnerWordsProgressRead reads one task's Agent sessions for a progress run (#22923): an API purpose under
+// Information processing (kb), a mid-tier model, following it until it is given its own.
+const PurposeOwnerWordsProgressRead = "owner_words.progress_read"
 
 // PurposeComplete is a model call the manager makes itself, on a built-in purpose.
 type PurposeComplete struct {

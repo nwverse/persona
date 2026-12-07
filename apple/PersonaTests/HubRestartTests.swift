@@ -20,7 +20,7 @@ import Testing
         #expect(c == EventCursor(stream: "s1", seq: 41))
         #expect(c.queryItems == [URLQueryItem(name: "event_stream", value: "s1"), URLQueryItem(name: "event_seq", value: "41")])
         #expect(LiveConnection.queryItems(c).map(\.name) == ["features", "event_stream", "event_seq"])
-        #expect(LiveConnection.queryItems(EventCursor()) == [URLQueryItem(name: "features", value: "sessions_delta,extension_operations,managers,desktops_link," + HubNaming.feature)])
+        #expect(LiveConnection.queryItems(EventCursor()) == [URLQueryItem(name: "features", value: "sessions_delta,extension_operations,managers,desktops_link," + HubNaming.feature + ",approval_mirrors")])
     }
 
     @Test func aResumedHelloLeavesTheCursorToTheReplay() {
@@ -114,13 +114,16 @@ import Testing
             }
         }
         let api = hub.client, op = UUID()
+        let occurrence = "2026-11-24T01:02:03.123456789Z"
         var waits: [TimeInterval] = []
         let res = try await OpRetry.untilDelivered(wait: { s, _ in waits.append(s) }) {
-            try await api.resolve("ix1", Resolution(allow: true), opID: op)
+            try await api.resolve("ix1", Resolution(allow: true), opID: op, occurrence: occurrence)
         }
         #expect(res.ok == true)
-        let ids = hub.sent("POST", "/api/v1/interactions/ix1/resolve").map { $0.headers[OpRetry.header] }
+        let requests = hub.sent("POST", "/api/v1/interactions/ix1/resolve")
+        let ids = requests.map { $0.headers[OpRetry.header] }
         #expect(ids == Array(repeating: op.uuidString.lowercased(), count: 4))
+        #expect(requests.map { $0.headers["X-Persona-Interaction-Created-At"] } == Array(repeating: occurrence, count: 4))
         #expect(waits == [0.5, 1, 2])
     }
 
@@ -208,6 +211,22 @@ import Testing
 
     // MARK: The socket through a restart
 
+    @Test(.timeLimit(.minutes(1))) func clientHelloSendsProtocolVersions() async throws {
+        let hub = try LoopbackHub()
+        defer { hub.stop() }
+        try await hub.ready()
+        let live = LiveConnection()
+        defer { live.disconnect() }
+        live.connect(ServerConfig(url: URL(string: "http://127.0.0.1:\(hub.port)")!, token: "t"))
+
+        try await until { hub.firstClientFrame != nil }
+        let data = try #require(hub.firstClientFrame)
+        let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(frame?["type"] as? String == "client_hello")
+        #expect(frame?["client_protocol"] as? Int == 1)
+        #expect(frame?["min_hub_protocol"] as? Int == 1)
+    }
+
     /// A real socket on the loopback: the hub says hub_restarting and closes with 1001; the app drops into the
     /// restart's grace (still looking connected), comes back in well under a second, and takes the resumed hello.
     @Test(.timeLimit(.minutes(1))) func aPlannedRestartIsRiddenOut() async throws {
@@ -252,6 +271,7 @@ private final class LoopbackHub: @unchecked Sendable {
     private let queue = DispatchQueue(label: "loopback-hub")
     private var connections: [NWConnection] = []
     private var count = 0
+    private var firstReceivedFrame: Data?
 
     init() throws {
         let params = NWParameters.tcp
@@ -262,6 +282,7 @@ private final class LoopbackHub: @unchecked Sendable {
     }
 
     var port: UInt16 { listener.port?.rawValue ?? 0 }
+    var firstClientFrame: Data? { queue.sync { firstReceivedFrame } }
 
     func ready() async throws {
         listener.start(queue: queue)
@@ -294,7 +315,11 @@ private final class LoopbackHub: @unchecked Sendable {
     }
 
     private func read(_ c: NWConnection) {
-        c.receiveMessage { [weak self] _, _, _, error in if error == nil { self?.read(c) } }
+        c.receiveMessage { [weak self] data, _, _, error in
+            guard error == nil, let self else { return }
+            if self.firstReceivedFrame == nil { self.firstReceivedFrame = data }
+            self.read(c)
+        }
     }
 
     private func send(_ c: NWConnection, _ text: String) {

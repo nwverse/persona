@@ -38,6 +38,10 @@ func paneAddressFullOnly(next http.HandlerFunc) http.HandlerFunc {
 // request still cannot run a command. A node without the pane_cwd capability gets no cwd: 409 node_outdated instead.
 // new_space (#6362: New Terminal on a computer with no workspace yet) asks the node to open a workspace in cwd; a node
 // without pane_new_space would answer "no workspace", so it gets the same 409.
+// home (#24420) asks for a shell in the computer's home space instead (node panes.home, docs/integrations/terminal.md
+// "Home space"): reuse for its newest plain shell, else a new tab, in cwd when given. It names no workspace and makes
+// none of its own, so workspace_id and new_space with it are a 400; a node without pane_home_space (or without pane_cwd,
+// for cwd) gets the 409, and only reuse and cwd reach the node.
 func (h *Hub) newShell(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if principalOf(r.Context()).Role != roleFull {
 		writeErr(w, http.StatusForbidden, errors.New("opening a terminal needs a full device"))
@@ -48,16 +52,32 @@ func (h *Hub) newShell(w http.ResponseWriter, r *http.Request, m *Machine) {
 		WorkspaceID string `json:"workspace_id,omitempty"`
 		Cwd         string `json:"cwd,omitempty"`
 		NewSpace    bool   `json:"new_space,omitempty"`
+		Home        bool   `json:"home,omitempty"`
+		Reuse       bool   `json:"reuse,omitempty"`
 	}
-	if err := decodeJSONBody(w, r, &body, 4<<10); err != nil || (body.WorkspaceID == "" && body.Cwd == "") {
+	err := decodeJSONBody(w, r, &body, 4<<10)
+	if err == nil && body.Home && (body.WorkspaceID != "" || body.NewSpace) {
+		writeErr(w, http.StatusBadRequest, errors.New("home names no workspace: send it without workspace_id and new_space"))
+		return
+	}
+	if err != nil || (!body.Home && body.WorkspaceID == "" && body.Cwd == "") {
 		writeBodyErr(w, err, errors.New("workspace_id is required"))
 		return
 	}
-	if (body.Cwd != "" && !m.hasCapability(nodeproto.PaneCwd)) || (body.NewSpace && !m.hasCapability(nodeproto.PaneNewSpace)) {
+	if (body.Cwd != "" && !m.hasCapability(nodeproto.PaneCwd)) || (body.NewSpace && !m.hasCapability(nodeproto.PaneNewSpace)) ||
+		(body.Home && !m.hasCapability(nodeproto.PaneHomeSpace)) {
 		writeCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.T(h.requestLang(r), "hub-fileedit.outdated_feature", i18n.Args{"name": m.cfg.Name}), nil)
 		return
 	}
-	out, ok := h.callNode(w, r, m, "panes.new", body, 30*time.Second, "", nil)
+	method, params := nodeproto.MethodPanesHome, any(nodeproto.PanesHomeRequest{Reuse: body.Reuse, Cwd: body.Cwd})
+	// A node the hub has not heard from yet counts as having the capability (hasCapability): an older one's "unknown
+	// method" is still the 409.
+	outdated, args := "hub-fileedit.outdated_feature", i18n.Args{"name": m.cfg.Name}
+	if !body.Home {
+		body.Reuse = false // panes.home's alone: panes.new gets the body it always did
+		method, params, outdated, args = "panes.new", body, "", nil
+	}
+	out, ok := h.callNode(w, r, m, method, params, 30*time.Second, outdated, args)
 	if !ok {
 		return
 	}
@@ -143,6 +163,18 @@ func (h *Hub) nodeAction(a nodeAction) http.HandlerFunc {
 				}
 			}
 		}
+		if params["revoke_preview"] == true && (params["kind"] != "herdr" || params["reconcile"] != true || params["preview_token"] == nil ||
+			params["preview"] == true || params["force"] == true || params["delete_branch"] == true || params["close_only"] == true) {
+			// Earlier nodes ignore revoke_preview. Only forward a request they will interpret as a read-only check.
+			writeErr(w, http.StatusBadRequest, i18n.Err("worktree-composer.mode_invalid"))
+			return
+		}
+		if a.method == "worktree.delete" && params["kind"] == "herdr" && params["close_only"] != true {
+			// The phone cannot assert another device's identity in the request body.
+			if p := principalOf(r.Context()); p.registeredDevice && p.Role == roleFull && p.ID != "" {
+				params["preview_device"] = p.ID
+			}
+		}
 		out, ok := h.callNode(w, r, m, a.method, params, a.timeout, "", nil)
 		if !ok {
 			return
@@ -183,7 +215,7 @@ var nodeActions = map[string]nodeAction{
 		requiredUnless: map[string][]string{"auto_name": {"branch", "path"}}},
 	"worktree/source": {method: "worktree.source", timeout: 35 * time.Second, required: []string{"workspace_id", "kind"}, optional: []string{"query", "locale"}},
 	"worktree/preset": {method: "worktree.preset", timeout: 30 * time.Second, required: []string{"workspace_id", "kind", "name", "directories"}, optional: []string{"locale"}},
-	"worktree/delete": {method: "worktree.delete", timeout: 150 * time.Second, required: []string{"workspace_id", "kind"}, optional: []string{"preview_token", "locale"}, flags: []string{"preview", "reconcile", "force", "delete_branch", "close_only"}, strictFlags: []string{"preview", "reconcile", "force", "delete_branch", "close_only"}},
+	"worktree/delete": {method: "worktree.delete", timeout: 150 * time.Second, required: []string{"workspace_id", "kind"}, optional: []string{"preview_token", "locale"}, flags: []string{"preview", "reconcile", "revoke_preview", "force", "delete_branch", "close_only"}, strictFlags: []string{"preview", "reconcile", "revoke_preview", "force", "delete_branch", "close_only"}},
 	// #6115 a new agent in a worktree of its own: made from its folder, told apart, removed when it is closed and the
 	// user says so (the node refuses uncommitted work and unmerged branches unless force, which the user confirms).
 	"worktree/add":    {method: "worktree.add", timeout: 150 * time.Second, required: []string{"cwd"}, optional: []string{"branch", "name_hint", "kind", "locale"}},

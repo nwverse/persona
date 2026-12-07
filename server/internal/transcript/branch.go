@@ -1,9 +1,12 @@
 package transcript
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode"
@@ -22,9 +25,9 @@ import (
 // same parent, the earlier one having been answered (an assistant line grew from it). That one, and everything that
 // grew from it, is an abandoned branch and is left out of the items (the later one may itself be abandoned by a
 // third). An earlier message nothing answered is not one: pressing Esc on a message that has no reply yet and sending
-// it again (or another) writes the same two siblings, and there is nothing that was gone back over — hiding it made the
-// history token move for no reason and cut the interrupted turn from the chat (#3036); the terminal shows it, so
-// does the chat. Other forks are ordinary — parallel tool results, an attachment beside a reply, a hook's line — and a
+// it again (or another) writes the same two siblings, and there is nothing that was gone back over — hiding it cut the
+// interrupted turn from the chat (#3036). Claude took that message back: it stays, marked withdrawn (withdrawn.go,
+// #24231). Other forks are ordinary — parallel tool results, an attachment beside a reply, a hook's line — and a
 // compaction starts a new chain (parentUuid null) on purpose, so the walk back from the last line, which is what a
 // resume does, would lose them: it is not used.
 //
@@ -48,9 +51,12 @@ type treeLine struct {
 	uuid, parent string
 	sidechain    bool
 	assistant    bool // the line is the assistant's (a reply, a tool call): the message it grew from was answered
+	user         bool // any non-meta user line (including compact summary, usable as --resume-session-at anchor)
 	system       bool // a system line (a recap, a turn's duration, a notice)
 	turnEnd      bool
+	compact      bool // compact_boundary system line
 	turnStart    bool // an image-only or task-notification skipped prompt opened a model turn
+	ts           time.Time
 	raw          []byte
 	// said / saidAt: the agent's words on this line (Meta.LastText / LastTextAt as it set them); spoke says it wrote
 	// text at all (said is "" for botmux's sentinel alone).
@@ -60,27 +66,35 @@ type treeLine struct {
 }
 
 // treeRec is a line with a uuid, as the tree keeps it: prompt says it is one of the user's own messages, reply that it
-// is the assistant's, system that it is a system line and turnEnd a turn_duration one. raw is the parsed record to
-// replay when it remains visible; hasOutcome is false for a structural-only skipped tool result or compact summary.
+// is the assistant's, system that it is a system line and turnEnd a turn_duration one. Only Tail keeps raw for
+// visible-record replay; hasOutcome is false for a structural-only skipped tool result or compact summary.
 // round: it is a supervision message sent as a round of the background supervisor (prompts.IsSuperviseRound, #7315).
 type treeRec struct {
 	uuid, parent string
 	prompt       bool
 	reply        bool
+	user         bool
 	system       bool
 	turnEnd      bool
+	compact      bool
 	turnStart    bool
 	wake         bool
 	raw          []byte
 	errorLine    string
 	hasOutcome   bool
 	round        bool
+	preview      string
+	itemID       string
+	ts           time.Time
 }
 
 // branchTree tracks the lines read so far (file order) and which of them lie on abandoned branches.
 type branchTree struct {
 	recs    []treeRec
 	replies map[string]bool     // lines that are the assistant's
+	users   map[string]bool     // non-meta user lines (including compact summary)
+	prompts map[string]bool     // user prompt lines
+	compact map[string]bool     // compact_boundary lines
 	rounds  map[string]bool     // the background supervisor's rounds (treeRec.round)
 	ends    map[string]bool     // turn_duration lines
 	kids    map[string][]string // parent → the lines hanging from it
@@ -96,12 +110,23 @@ type branchTree struct {
 	// revoked: manual roots Claude went on from (a message or a reply of its written under them after they were set,
 	// not one of marked): they were not gone back over after all. The File reads itself again without them (RefreshSpan).
 	revoked []string
+	// systems: system lines (a recap, a notice, an API error); withdrawn: messages Claude Code took back before
+	// answering them (withdrawn.go); told: the ones the node told the file of (File.Withdraw), which survive a
+	// rebuild; flips: lines whose mark changed since their items were last flagged.
+	systems   map[string]bool
+	withdrawn map[string]bool
+	told      map[string]bool
+	flips     []string
+	lastRoot  string         // the latest message of the user's with no parent
+	index     map[string]int // line → where it is in recs
 }
 
 func (t *branchTree) init() {
 	if t.kids == nil {
 		t.kids, t.last, t.hidden, t.roots = map[string][]string{}, map[string]string{}, map[string]bool{}, map[string]bool{}
-		t.replies, t.ends, t.up, t.rounds = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]bool{}
+		t.replies, t.users, t.prompts, t.compact = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+		t.ends, t.up, t.rounds = map[string]bool{}, map[string]string{}, map[string]bool{}
+		t.systems, t.index = map[string]bool{}, map[string]int{}
 	}
 }
 
@@ -111,6 +136,9 @@ func (t *branchTree) init() {
 func (t *branchTree) add(r treeRec) (drop bool, newly []string) {
 	t.init()
 	t.recs = append(t.recs, r)
+	if _, ok := t.index[r.uuid]; !ok {
+		t.index[r.uuid] = len(t.recs) - 1
+	}
 	t.kids[r.parent] = append(t.kids[r.parent], r.uuid)
 	if _, ok := t.up[r.uuid]; !ok {
 		t.up[r.uuid] = r.parent
@@ -118,14 +146,30 @@ func (t *branchTree) add(r treeRec) (drop bool, newly []string) {
 	if r.reply {
 		t.replies[r.uuid] = true
 	}
+	if r.user {
+		t.users[r.uuid] = true
+	}
+	if r.prompt {
+		t.prompts[r.uuid] = true
+	}
+	if r.compact {
+		t.compact[r.uuid] = true
+	}
 	if r.turnEnd {
 		t.ends[r.uuid] = true
 	}
 	if r.round {
 		t.rounds[r.uuid] = true
 	}
+	if r.system {
+		t.systems[r.uuid] = true
+	}
 	if t.hidden[r.uuid] {
 		return true, nil // a line repeated in the file (a resume copies lines)
+	}
+	t.goesOnFrom(r) // a withdrawn message Claude went on from after all is not withdrawn
+	if r.prompt && t.told[r.uuid] {
+		t.withdraw(r.uuid) // read again (a rebuild): it stays withdrawn until something grows from it
 	}
 	if r.parent != "" && t.hidden[r.parent] {
 		if root := t.manualRootOf(r.parent); root != "" && (r.prompt || r.reply) && !t.marked[r.uuid] {
@@ -139,10 +183,24 @@ func (t *branchTree) add(r treeRec) (drop bool, newly []string) {
 		t.hidden[r.uuid] = true
 		return true, nil
 	}
+	if r.prompt && r.parent == "" {
+		// A conversation's first message has no parent, and so has the one sent again after it was taken back (and
+		// every message after that, measured on 2.1.337): one with nothing under it and a later one beside it at the
+		// root was withdrawn (withdrawn.go). Nothing else is worked out for the root: a compaction starts a chain there.
+		if prev := t.lastRoot; prev != "" && prev != r.uuid && !t.hidden[prev] && t.takenBack(prev) {
+			t.withdraw(prev)
+		}
+		t.lastRoot = r.uuid
+	}
 	if !(r.prompt || r.system) || r.parent == "" {
 		return false, nil
 	}
 	prev := t.last[r.parent]
+	if prev == "" && r.prompt {
+		// Headless --resume-session-at <assistant_uuid> attaches the new prompt directly under the assistant
+		// reply while the earlier prompt hung under a turn_duration/hook metadata line below that same reply.
+		prev = t.earlierPromptUnder(r.parent, r.uuid)
+	}
 	if r.prompt {
 		t.last[r.parent] = r.uuid
 	}
@@ -155,11 +213,43 @@ func (t *branchTree) add(r treeRec) (drop bool, newly []string) {
 		// (a later round, a recap written there) takes the one before for abandoned.
 		return false, nil
 	}
+	if r.prompt && t.takenBack(prev) {
+		// The earlier message had nothing under it when this one was written beside it: Claude took it back before
+		// answering it (withdrawn.go, #24231). It stays, marked; nothing was gone back over.
+		t.withdraw(prev)
+		return false, nil
+	}
 	if answered, ended := t.answered(prev); !answered || !r.prompt && !ended {
 		return false, nil
 	}
 	t.roots[prev] = true
 	return false, t.hideFrom(prev)
+}
+
+// earlierPromptUnder finds the latest non-hidden user prompt descending from parent strictly through non-message
+// metadata lines (such as turn_duration or hook attachments), excluding excludeUUID.
+func (t *branchTree) earlierPromptUnder(parent, excludeUUID string) string {
+	var found string
+	seen := map[string]bool{parent: true, excludeUUID: true}
+	queue := append([]string(nil), t.kids[parent]...)
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		if seen[u] || t.hidden[u] {
+			continue
+		}
+		seen[u] = true
+		if t.prompts[u] {
+			found = u
+			continue
+		}
+		// Never cross a conversation reply, user line, or compaction boundary.
+		if t.replies[u] || t.users[u] || t.compact[u] {
+			continue
+		}
+		queue = append(queue, t.kids[u]...)
+	}
+	return found
 }
 
 // manualRootOf is the manual root an abandoned line lies under, "" when it lies under another.
@@ -252,7 +342,9 @@ func (t *branchTree) prepend(older []treeRec) []string {
 }
 
 // kept is a new tree with what survives a rebuild: the roots the node set, and the lines that were under them then.
-func (t *branchTree) kept() branchTree { return branchTree{manual: t.manual, marked: t.marked} }
+func (t *branchTree) kept() branchTree {
+	return branchTree{manual: t.manual, marked: t.marked, told: t.told}
+}
 
 // subtree is a line and everything that grew from it, abandoned or not.
 func (t *branchTree) subtree(uuid string) []string {
@@ -339,13 +431,87 @@ func trackLine(t *branchTree, meta *Meta, items []proto.Item, kept, sent *[]prot
 			*sent = withoutLines(*sent, gone)
 		}
 	}
+	// A message marked or unmarked withdrawn (withdrawn.go): its items, kept and in this batch, and the line's own.
+	if len(t.flips) > 0 {
+		var k, s []proto.Item
+		if kept != nil {
+			k = *kept
+		}
+		if sent != nil {
+			s = *sent
+		}
+		t.drainFlips(k, s, items)
+	}
+	if !drop && t.withdrawn[tl.uuid] {
+		for i := range items {
+			items[i].Withdrawn = true
+		}
+	}
 	return drop
+}
+
+// primaryPromptItemID returns the item ID of the primary visible user text block on a parsed line,
+// skipping leading stripped or context-only blocks (such as <persona-context> snapshots, selected-skill
+// instructions, or images) when a visible user text block follows.
+func primaryPromptItemID(items []proto.Item) string {
+	var fallback string
+	for _, it := range items {
+		if userMessage(it) {
+			if fallback == "" {
+				fallback = it.ID
+			}
+			if strings.TrimSpace(StripInjected(it.Text)) != "" {
+				return it.ID
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	if len(items) > 0 {
+		return items[0].ID
+	}
+	return ""
 }
 
 func (tl treeLine) rec(items []proto.Item) treeRec {
 	prompt := isMessage(items)
-	return treeRec{uuid: tl.uuid, parent: tl.parent, prompt: prompt, reply: tl.assistant, system: tl.system, turnEnd: tl.turnEnd, raw: tl.raw,
-		round: prompt && isSuperviseRound(items)}
+	var preview string
+	if prompt {
+		for _, it := range items {
+			if userMessage(it) {
+				if clean := strings.TrimSpace(StripInjected(it.Text)); clean != "" {
+					preview = clipRunes(clean, 160)
+					break
+				}
+			}
+		}
+	}
+	return treeRec{
+		uuid:    tl.uuid,
+		parent:  tl.parent,
+		prompt:  prompt,
+		reply:   tl.assistant,
+		user:    tl.user,
+		system:  tl.system,
+		turnEnd: tl.turnEnd,
+		compact: tl.compact,
+		round:   prompt && isSuperviseRound(items),
+		preview: preview,
+		itemID:  primaryPromptItemID(items),
+		ts:      tl.ts,
+	}
+}
+
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return strings.Clone(s)
+	}
+	return string(runes[:maxRunes])
 }
 
 // isSuperviseRound says the items of a message are a supervision message sent as a round of the background supervisor
@@ -411,6 +577,7 @@ func (t *Tail) line(meta *Meta, items []proto.Item, recordOutcome bool, skippedS
 		return
 	}
 	rec := tl.rec(items)
+	rec.raw = tl.raw
 	// A parsed record is replayable. A skipped large prompt is replayable too (its quick-tail transition is real),
 	// while a skipped tool result or compact summary is tree shape only.
 	rec.hasOutcome = recordOutcome || rec.prompt || len(skippedStart) > 0 && skippedStart[0]
@@ -558,6 +725,8 @@ func (t *Tail) Settle(meta *Meta) bool {
 	meta.localTurn, meta.beforeLocal = replay.localTurn, replay.beforeLocal
 	meta.LastTurnWake, meta.ModelFallback = replay.LastTurnWake, replay.ModelFallback
 	meta.turnWorked, meta.turnSucceeded = replay.turnWorked, replay.turnSucceeded
+	meta.turnErrorCounted, meta.upstreamStreakReset = replay.turnErrorCounted, replay.upstreamStreakReset
+	meta.UpstreamErrorStreak, meta.upstreamErrorLines = replay.UpstreamErrorStreak, replay.upstreamErrorLines
 	meta.TurnError, meta.TurnErrorKind, meta.TurnErrorCode = replay.TurnError, replay.TurnErrorKind, replay.TurnErrorCode
 	meta.TurnErrorResetsAt, meta.TurnErrorResumes, meta.TurnErrorAfterWork = replay.TurnErrorResetsAt, replay.TurnErrorResumes, replay.TurnErrorAfterWork
 	meta.turnErrorLine, meta.resumesSaid = replay.turnErrorLine, replay.resumesSaid
@@ -619,6 +788,11 @@ func (f *File) RewoundAt(uuid string) (Span, bool) {
 	defer f.mu.Unlock()
 	if f.tree == nil || uuid == "" || f.tree.hidden[uuid] {
 		return Span{}, false
+	}
+	for !f.tree.hasRec(uuid) && f.base > 0 {
+		if f.loadOlder() == 0 {
+			break
+		}
 	}
 	return f.rewoundAt(uuid)
 }
@@ -735,8 +909,370 @@ func (f *File) RewoundLines() []string {
 
 // branchToken is the part of the history token that says how many abandoned branches the file has.
 func (f *File) branchToken() string {
-	if f.tree == nil || len(f.tree.roots) == 0 {
+	if f.tree == nil {
 		return ""
 	}
-	return fmt.Sprintf(".r%d", len(f.tree.roots))
+	token := ""
+	if len(f.tree.roots) > 0 {
+		token = fmt.Sprintf(".r%d", len(f.tree.roots))
+	}
+	return token + f.tree.withdrawnToken()
+}
+
+// MaxBranchItems bounds a single exported historical branch subtree (#18238).
+const MaxBranchItems = 2000
+
+// BranchPoints returns read-only summaries of every abandoned branch root currently recorded in f's tree,
+// ordered in file appearance order (oldest first). Supervision rounds (#7315) and unanswered siblings (#3036)
+// are never roots and therefore never appear here.
+func (f *File) BranchPoints() []proto.BranchPoint {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tree == nil || len(f.tree.roots) == 0 {
+		return nil
+	}
+	out := make([]proto.BranchPoint, 0, len(f.tree.roots))
+	for _, r := range f.tree.recs {
+		if !f.tree.roots[r.uuid] {
+			continue
+		}
+		anchor := f.tree.conversationAnchor(r.uuid)
+		superseded := f.tree.activeSiblingPrompt(r.parent, anchor, r.uuid)
+		replacedID := r.itemID
+		if replacedID == "" {
+			replacedID = r.uuid + "#0"
+		}
+		out = append(out, proto.BranchPoint{
+			RootUUID:       proto.LineUUID(r.uuid),
+			AnchorUUID:     proto.LineUUID(anchor),
+			SupersededUUID: proto.LineUUID(superseded),
+			ReplacedItemID: proto.ItemID(replacedID),
+			Preview:        r.preview,
+			ItemCount:      len(f.tree.subtree(r.uuid)),
+			Manual:         f.tree.manual[r.uuid],
+			CreatedAt:      r.ts.UTC(),
+		})
+	}
+	return out
+}
+
+// conversationAnchor walks upward from uuid skipping non-message metadata lines (turn_duration, hooks) to find
+// the nearest conversation line (assistant reply, user/compact summary, or compact_boundary) that serves as a
+// valid --resume-session-at anchor. Returns "" when uuid has no predecessor anchor (first user message).
+func (t *branchTree) conversationAnchor(uuid string) string {
+	seen := map[string]bool{uuid: true}
+	compactFallback := ""
+	for u := t.up[uuid]; u != "" && !seen[u]; u = t.up[u] {
+		seen[u] = true
+		if t.replies[u] || t.users[u] {
+			return u
+		}
+		if t.compact[u] && compactFallback == "" {
+			compactFallback = u
+		}
+	}
+	return compactFallback
+}
+
+// activeSiblingPrompt finds the active (non-hidden) user prompt that superseded an abandoned branch hanging under
+// directParent or conversationAnchor. Returns "" if no replacement prompt exists yet (pure rewind).
+func (t *branchTree) activeSiblingPrompt(directParent, anchor, rootUUID string) string {
+	check := func(parent string) string {
+		if parent == "" {
+			return ""
+		}
+		if last := t.last[parent]; last != "" && last != rootUUID && !t.hidden[last] && !t.rounds[last] {
+			return last
+		}
+		for _, k := range t.kids[parent] {
+			if k != rootUUID && !t.hidden[k] && t.prompts[k] && !t.rounds[k] {
+				return k
+			}
+		}
+		return ""
+	}
+	if s := check(directParent); s != "" {
+		return s
+	}
+	if anchor != "" && anchor != directParent {
+		return check(anchor)
+	}
+	return ""
+}
+
+// BranchSubtree reads and parses the items belonging to the abandoned subtree rooted at rootUUID from f.Path.
+// When foldWork is true, intermediate tool calls are collapsed with FoldWork (Super Rule 2). At most MaxBranchItems
+// items are returned; when exceeded, head and tail halves are kept and partial is true.
+func (f *File) BranchSubtree(rootUUID string, foldWork bool) (items []proto.Item, partial bool, err error) {
+	f.mu.Lock()
+	if f.tree == nil || rootUUID == "" || !f.tree.roots[rootUUID] {
+		f.mu.Unlock()
+		return nil, false, fmt.Errorf("branch %s not found", rootUUID)
+	}
+	for f.base > 0 {
+		if f.loadOlder() == 0 {
+			break
+		}
+	}
+	want := setOf(f.tree.subtree(rootUUID))
+	path := f.Path
+	sidechain := f.meta.Sidechain
+	codex := f.meta.Codex
+	f.mu.Unlock()
+
+	fh, err := openTranscript(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer fh.Close()
+
+	var all []proto.Item
+	meta := Meta{Sidechain: sidechain, Codex: codex}
+	r := bufio.NewReaderSize(fh, 64<<10)
+	seq := 0
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			seq++
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				parsed := ParseLine(seq, trimmed, &meta)
+				tl := meta.tree
+				meta.tree = treeLine{}
+				if tl.uuid != "" && !tl.sidechain && want[tl.uuid] {
+					for _, it := range parsed {
+						kept, _ := light(it, false)
+						all = append(all, kept)
+					}
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, false, readErr
+		}
+	}
+	if foldWork {
+		all = f.FoldPage(all, false)
+	}
+	if len(all) > MaxBranchItems {
+		half := MaxBranchItems / 2
+		bounded := make([]proto.Item, 0, MaxBranchItems)
+		bounded = append(bounded, all[:half]...)
+		bounded = append(bounded, all[len(all)-half:]...)
+		return bounded, true, nil
+	}
+	return all, false, nil
+}
+
+// RewindPlan is the resolved Claude headless assistant rewind target and anchor (#18238).
+type RewindPlan struct {
+	targetUUID    string
+	targetItemID  string
+	prompt        string
+	anchorUUID    string
+	firstMessage  bool
+	beforeCompact bool
+	nonUser       bool
+	found         bool
+	history       string
+}
+
+func (p RewindPlan) TargetUUID() string   { return p.targetUUID }
+func (p RewindPlan) TargetItemID() string { return p.targetItemID }
+func (p RewindPlan) Prompt() string       { return p.prompt }
+func (p RewindPlan) AnchorUUID() string   { return p.anchorUUID }
+func (p RewindPlan) FirstMessage() bool   { return p.firstMessage }
+func (p RewindPlan) BeforeCompact() bool  { return p.beforeCompact }
+func (p RewindPlan) NonUser() bool        { return p.nonUser }
+func (p RewindPlan) Found() bool          { return p.found }
+func (p RewindPlan) History() string      { return p.history }
+
+// authoredUserLine reports whether items on one transcript line constitute an editable/rewindable authored user turn.
+func authoredUserLine(items []proto.Item) (raw string, authored bool, imageOnly bool) {
+	hasText := false
+	hasImage := false
+	for _, it := range items {
+		if it.Role != "user" || it.Queued || it.Wake || it.From != "" || it.Injected != nil || it.Source != nil {
+			return "", false, false
+		}
+		switch it.Kind {
+		case proto.KindText:
+			if prompts.IsSuperviseRound(it.Text) {
+				return "", false, false
+			}
+			if it.ClientMsgID == "" && prompts.ParseInjected(it.Text) != nil {
+				return "", false, false
+			}
+			if raw != "" && it.Text != "" {
+				raw += "\n"
+			}
+			raw += it.Text
+			hasText = true
+		case proto.KindImage:
+			if it.ToolUseID != "" {
+				return "", false, false
+			}
+			hasImage = true
+		default:
+			return "", false, false
+		}
+	}
+	if !hasText && !hasImage {
+		return "", false, false
+	}
+	return raw, true, !hasText && hasImage
+}
+
+// PlanRewind resolves a Claude assistant rewind target by exact targetItemID (preferred) or legacy prompt/occurrence.
+// It inspects active (non-abandoned) items only, rejects non-user lines and messages before the latest active
+// compact_boundary, and computes the --resume-session-at anchor UUID (or FirstMessage when no predecessor exists).
+func (f *File) PlanRewind(targetItemID, prompt string, occurrence int, promptsAfter *int) RewindPlan {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for f.base > 0 {
+		if f.loadOlder() == 0 {
+			break
+		}
+	}
+	plan := RewindPlan{history: f.history()}
+	if f.tree == nil || len(f.items) == 0 {
+		return plan
+	}
+	compactSeq := f.latestCompactSeqLocked()
+
+	type lineGroup struct {
+		uuid    string
+		firstID string
+		seq     int
+		items   []proto.Item
+	}
+	var groups []lineGroup
+	byUUID := map[string]int{}
+	for _, it := range f.items {
+		u := uuidOf(it.ID)
+		if idx, ok := byUUID[u]; ok {
+			groups[idx].items = append(groups[idx].items, it)
+			continue
+		}
+		byUUID[u] = len(groups)
+		groups = append(groups, lineGroup{uuid: u, firstID: it.ID, seq: it.Seq, items: []proto.Item{it}})
+	}
+
+	var chosen *lineGroup
+	var chosenRaw string
+
+	if targetItemID != "" {
+		wantUUID := uuidOf(targetItemID)
+		idx, ok := byUUID[wantUUID]
+		if !ok {
+			return plan
+		}
+		g := &groups[idx]
+		raw, authored, _ := authoredUserLine(g.items)
+		plan.found = true
+		plan.targetUUID = g.uuid
+		plan.targetItemID = primaryPromptItemID(g.items)
+		if plan.targetItemID == "" {
+			plan.targetItemID = g.firstID
+		}
+		if !authored {
+			plan.nonUser = true
+			return plan
+		}
+		chosen, chosenRaw = g, raw
+	} else {
+		want := squash(prompt)
+		if want == "" || occurrence < 1 {
+			return plan
+		}
+		type userPrompt struct {
+			g   *lineGroup
+			raw string
+		}
+		var promptsList []userPrompt
+		for i := range groups {
+			raw, authored, _ := authoredUserLine(groups[i].items)
+			if !authored {
+				continue
+			}
+			promptsList = append(promptsList, userPrompt{g: &groups[i], raw: raw})
+		}
+		seen := 0
+		for i := len(promptsList) - 1; i >= 0; i-- {
+			raw := promptsList[i].raw
+			if squash(raw) != want && squash(StripInjected(raw)) != want {
+				continue
+			}
+			seen++
+			if seen != occurrence {
+				continue
+			}
+			if promptsAfter != nil && len(promptsList)-1-i != *promptsAfter {
+				return plan
+			}
+			chosen, chosenRaw = promptsList[i].g, raw
+			plan.found = true
+			plan.targetUUID = chosen.uuid
+			plan.targetItemID = primaryPromptItemID(chosen.items)
+			if plan.targetItemID == "" {
+				plan.targetItemID = chosen.firstID
+			}
+			break
+		}
+		if chosen == nil {
+			return plan
+		}
+	}
+
+	plan.prompt = chosenRaw
+	if compactSeq > 0 && chosen.seq < compactSeq {
+		plan.beforeCompact = true
+		return plan
+	}
+	anchor := f.tree.conversationAnchor(chosen.uuid)
+	if anchor == "" {
+		plan.firstMessage = true
+	} else {
+		plan.anchorUUID = anchor
+	}
+	return plan
+}
+
+// LatestCompactSeq returns the seq of the newest active compact_boundary item currently loaded in f (0 if none).
+func (f *File) LatestCompactSeq() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.latestCompactSeqLocked()
+}
+
+// MarkBeforeCompact sets BeforeCompact on any item in items whose Seq precedes f's latest active compact_boundary.
+// Applied on read responses (session.items / session.item) rather than inside File.Page so File's streaming invariant
+// (items returned by Refresh equal items held in Page) stays exact when a compaction line arrives later.
+func (f *File) MarkBeforeCompact(items []proto.Item) {
+	if len(items) == 0 {
+		return
+	}
+	compactSeq := f.LatestCompactSeq()
+	if compactSeq <= 0 {
+		return
+	}
+	for i := range items {
+		if items[i].Seq < compactSeq {
+			items[i].BeforeCompact = true
+		}
+	}
+}
+
+// latestCompactSeqLocked returns the seq of the newest active compact_boundary item in f.items (0 if none).
+// Callers hold f.mu.
+func (f *File) latestCompactSeqLocked() int {
+	for i := len(f.items) - 1; i >= 0; i-- {
+		if f.items[i].Compact != nil {
+			return f.items[i].Seq
+		}
+	}
+	return 0
 }

@@ -8,6 +8,9 @@ MOCK_MACHINE_ALERTS=1 turns the mock's computers into a fleet with one of each a
   Cloud Runner    a launcher at its usage limit and one whose key was rejected (Test again fixes the second)
   Office Mini     healthy
 and adds GET /api/v1/launchers/health, POST /api/v1/launchers/health/check and the `launcher_health` event.
+MOCK_MACHINE_PROBLEMS=1 also gives Office Mini the node's machine problems (#20496): its processes at their limit (a
+helper holding ended ones), its open files near theirs and its disk nearly full, so the fleet's order is unchanged
+without it.
 
 In every mode: GET /api/v1/machines/{mid}/diagnosis?sections= and POST /api/v1/machines/{mid}/cleanup {ids}, with
 MOCK_DIAGNOSIS=ok (default) | outdated (the node predates it: 409 node_outdated) | hub_outdated (404 without a code, as
@@ -20,6 +23,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
+
+from machine_load_mock import LOAD_QUEUE
 
 GB = 1 << 30
 MB = 1 << 20
@@ -46,6 +51,16 @@ METRICS = {
     "office-mini": {"cpu": 9.0, "mem": 0.29, "disk": 0.33},
 }
 
+# The machine problems a computer's latest sample carries (docs/server/machines.md "Health problems"), opt-in.
+PROBLEMS = {
+    "office-mini": [
+        {"kind": "processes", "severity": "critical", "used": 2666, "limit": 2666, "culprit": "ExampleHelper", "culprit_count": 912},
+        {"kind": "open_files", "severity": "warning", "used": 9310, "limit": 10240},
+        {"kind": "disk", "severity": "warning", "used": 459 * GB, "limit": 460 * GB, "mount": "/System/Volumes/Data",
+         "holds": ["persona", "home", "temp"]},
+    ],
+} if ON and os.environ.get("MOCK_MACHINE_PROBLEMS") == "1" else {}
+
 _NAMES = {"macbook": "Travel Laptop", "server": "Build Box", "studio": "Studio Mac", "nas": "Garage NAS"}
 
 _EXTRA = [
@@ -58,6 +73,13 @@ _EXTRA = [
      {"os": "darwin", "distro": "macos", "name": "macOS 26.1", "version": "26.1", "build": "25B78", "kernel": "Darwin 25.1.0",
       "arch": "arm64", "model": "Mac mini", "cpu": "Apple M4", "cores": 10, "memory": 32 * GB}),
 ]
+
+
+def queued(mid, cpu, load, cores, jitter):
+    """The selected machines' load and CPU: work queues on some cores, it is not a CPU percentage (#12519)."""
+    if mid in LOAD_QUEUE:
+        return 38 + 6 * jitter, cores * (1.36 + 0.08 * jitter)
+    return cpu, load
 
 
 def install_machines(machines, systems):
@@ -89,6 +111,67 @@ def install_sessions(sessions, sess):
                          "idle", "idle", "site", 4, "t1", 1, 240, "All 14 screenshots are 1280 wide now.", state_since=_ago(hours=4)))
     sessions.append(sess("studio", "c8e1a7b2-0000-4000-8000-000000008039", "Render the product video", "/Users/me/code/video",
                          "working", "working", "video", 5, "t1", 1, 2, "Rendering frame 1200 of 3600."))
+
+    for key, title in (("notes", "Prepare the release notes"), ("queue", "Review the support queue")):
+        sessions.append(sess("nas", "handoff-" + key, title, "/home/me/work/" + key,
+                             "offline", "offline", key, 1, "t1", 1, 180, "",
+                             todo={"id": "todo_handoff_" + key, "title": title}))
+
+
+def install_todos(todos, sessions, conversation):
+    """Keep the to-do links when the mock decorates fresh session rows."""
+    for row in sessions:
+        link = row.get("todo", {})
+        if link.get("id") not in {"todo_onboarding", "todo_handoff_notes", "todo_handoff_queue"}:
+            continue
+        at = _ago(hours=3)
+        todos.append({
+            **link, "notes": "", "origin": conversation, "done_at": None, "created_at": at, "updated_at": at, "spaces": [],
+            "agents": [{**{key: row[key] for key in ("machine_id", "session_id", "title", "cwd", "agent")}, "linked_at": at}],
+        })
+
+
+def handoff_route(h, method, path, machines, sessions, conversation, feed, push):
+    """The alert fixture saves a queued row and lets a test finish it on demand."""
+    if not ON or method != "POST":
+        return False
+    if path == "/api/v1/assistant/machine-handoffs":
+        req = json.loads(h.last_body or b"{}")
+        source = next(m for m in machines if m["id"] == req["source_machine_id"])
+        target = next(m for m in machines if m["id"] == req["target_machine_id"])
+        status = "queued" if source["online"] else "waiting_for_source"
+        items = [
+            {"session_id": row["session_id"], "title": row["title"], "state": status}
+            for row in sessions if row["machine_id"] == source["id"] and row["session_id"] in req["session_ids"]
+        ]
+        item = {"id": "machine_handoff_" + req["request_id"], "kind": "machine_handoff", "at": _ago(),
+                "conversation": conversation, "body": {
+                    "source_machine_id": source["id"], "target_machine_id": target["id"],
+                    "source_name": source["name"], "target_name": target["name"], "state": "pending",
+                    "total": len(items), "moved": 0, "failed": 0, "unconfirmed": 0, "items": items,
+                }}
+        rows = feed.setdefault(conversation, [])
+        existing = next((row for row in rows if row["id"] == item["id"]), None)
+        if existing is None:
+            rows.append(item)
+            push({"type": "assistant_feed", "conversation": conversation, "item": item})
+        h.send_json(existing or item, 202)
+        return True
+    if path == "/mock/machine-handoffs/finish":
+        for item in feed.get(conversation, []):
+            if item["kind"] != "machine_handoff" or item["body"]["state"] == "finished":
+                continue
+            job = item["body"]
+            for index, row in enumerate(job["items"]):
+                if index == 0:
+                    row.update(state="moved", target_session_id="handoff-replacement")
+                else:
+                    row.update(state="failed", reason="workspace_unavailable")
+            job.update(state="finished", moved=1, failed=len(job["items"]) - 1)
+            push({"type": "assistant_feed", "conversation": conversation, "item": item})
+        h.send_json({"ok": True})
+        return True
+    return False
 
 
 # ── deploys: the phases a real hub pushes ──

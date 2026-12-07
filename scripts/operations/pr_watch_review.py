@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from pr_watch_common import WatchError, bounded, checked, run
+from pr_watch_common import CLAUDE_NON_VERBOSE_SETTINGS, WatchError, bounded, checked, parse_json_object, run
 
 
 def argv_with_prefix(command, arguments):
@@ -75,11 +75,8 @@ def changed_lines(worktree, base, head):
 def parse_result(text, anchors):
     if len(text) > 2_000_000:
         raise WatchError("reviewer output exceeds its size bound")
-    try:
-        envelope = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise WatchError("reviewer did not return its JSON envelope: %s" % exc)
-    if not isinstance(envelope, dict) or envelope.get("is_error") or envelope.get("subtype") != "success":
+    envelope = parse_json_object(text, "reviewer")
+    if envelope.get("is_error") or envelope.get("subtype") != "success":
         raise WatchError("reviewer did not complete successfully")
     result = envelope.get("structured_output")
     if not isinstance(result, dict) or set(result) != {"findings"} or not isinstance(result["findings"], list):
@@ -118,8 +115,10 @@ def split_hunk_header(line, old_offset, new_offset, old_count, new_count):
     match = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*\n?)", line)
     if match is None:
         raise WatchError("malformed text diff hunk header; review this file manually")
-    old_start = int(match.group(1)) + old_offset - int(old_count == 0)
-    new_start = int(match.group(3)) + new_offset - int(new_count == 0)
+    orig_old_count = int(match.group(2)) if match.group(2) is not None else 1
+    orig_new_count = int(match.group(4)) if match.group(4) is not None else 1
+    old_start = int(match.group(1)) + old_offset - int(old_count == 0 and orig_old_count > 0)
+    new_start = int(match.group(3)) + new_offset - int(new_count == 0 and orig_new_count > 0)
     return "@@ -%d,%d +%d,%d @@%s" % (old_start, old_count, new_start, new_count, match.group(5))
 
 
@@ -253,6 +252,7 @@ def review(repo, pr, worktree, config):
         config.get("command", "claude"),
         ["-p", "--output-format", "json", "--json-schema", json.dumps(SCHEMA, separators=(",", ":")),
          "--no-session-persistence", "--tools", "Read", "--safe-mode", "--setting-sources", "",
+         "--settings", CLAUDE_NON_VERBOSE_SETTINGS,
          "--strict-mcp-config", "--permission-mode", "plan", "--disable-slash-commands"],
     )
     if model:
@@ -287,8 +287,3 @@ def review(repo, pr, worktree, config):
     if len(unique) > 20:
         raise WatchError("aggregated semantic review exceeds the 20-finding publication bound")
     return list(unique.values())
-
-
-def blocking_review(repo, pr, worktree):
-    """Small real-reviewer smoke check, without any GitHub writes."""
-    return review(repo, pr, worktree, {})

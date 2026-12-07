@@ -5,6 +5,8 @@
 // (apple/Shared/HubPageLink.swift) and Android read the same table; spec/fixtures/deep-links/cases.json is what every
 // client checks (lib/deep-links.test.ts for both kinds of link here). Only the keys a page lists are read: a link only
 // opens a page, it never signs in or acts.
+import { decodeURIComponentSafe } from "./uri";
+import { machineLocation, machinePath, type MachineLocation } from "./machine-route";
 import { APP_SCHEMES, assistantPath } from "./compatibility";
 
 
@@ -21,8 +23,8 @@ export type DeepPage =
   | { page: "knowledge"; kind?: string }
   | { page: "knowledge-entry"; kind: string; id: string }
   | { page: "machines" }
-  | { page: "machine"; id: string; range?: string }
-  | { page: "settings"; tab?: string; item?: string; manager?: string }
+  | ({ page: "machine"; id: string } & MachineLocation)
+  | { page: "settings"; tab?: string; item?: string; manager?: string; otherManager?: string; filter?: string; flow?: string; prefill?: string; integration?: string; hash?: string }
   | { page: "extension"; extension: string; ui: string; state?: string };
 
 /** The knowledge base's kinds (lib/kb.ts KB_KINDS; a test keeps the two the same). */
@@ -31,17 +33,70 @@ export const DEEP_KB_KINDS = ["projects", "topics", "chats", "people", "docs", "
 /** Settings tabs and the query key that names an item of the ones that have one (views/settings/nav.ts; a test keeps
  *  the two the same). */
 export const DEEP_SETTINGS_TABS: Record<string, string | null> = {
-  general: null, persona: null, prompts: null, notifications: null, models: "purpose", agents: null, channels: "channel",
-  connectors: "connector", sources: null, extensions: "extension", shortcuts: null, devices: null, hub: null,
-  managers: null, knowledge: null, avatar: null, labs: null,
+  general: null, appearance: null, persona: null, prompts: null, notifications: null, models: "purpose", agents: null, channels: "channel",
+  connectors: "connector", sources: "state", extensions: "extension", integrations: "integration", shortcuts: null, advanced: null, devices: null, hub: null,
+  managers: null, messaging: null, knowledge: null, avatar: null, labs: null,
 };
+
+export type LegacyIntegrationTab = "channels" | "connectors" | "extensions" | "sources";
+
+export function isLegacyIntegrationTab(tab: string | null | undefined): tab is LegacyIntegrationTab {
+  return tab === "channels" || tab === "connectors" || tab === "extensions" || tab === "sources";
+}
+
+export function splitSettingsOwner(raw: string): { id: string; manager?: string } {
+  const at = raw.indexOf("@");
+  if (at <= 0) return { id: raw };
+  const manager = raw.slice(at + 1);
+  return manager ? { id: raw.slice(0, at), manager } : { id: raw.slice(0, at) };
+}
+
+/**
+ * Parses path-based Settings URLs such as `/settings/connectors/github@work`,
+ * `/settings/channels/feishu`, `/settings/extensions/larkx@work/ui/board`,
+ * `/settings/sources`, `/settings/sources/<state>`, `/settings/sources@work/<state>`,
+ * `/settings/plugins/larkx`, `/settings/integrations/builtin:mail`, or `/settings/sent`.
+ */
+export function parseSettingsPath(path: string): { tab: string; sub: string | null; manager?: string } | null {
+  if (!path.startsWith("/settings/")) return null;
+  const rest = path.slice("/settings/".length);
+  if (!rest) return null;
+  const slash = rest.indexOf("/");
+  const head = decodeURIComponentSafe(slash >= 0 ? rest.slice(0, slash) : rest);
+  const { id: tab, manager } = splitSettingsOwner(head);
+  if (head === "sent") return { tab: "sent", sub: null };
+  if (head !== "plugins" && tab !== "integrations" && !isLegacyIntegrationTab(tab)) return null;
+
+  const tail = slash >= 0 ? rest.slice(slash + 1) : "";
+  const parts = tail.split("/");
+  const first = decodeURIComponentSafe(parts[0] ?? "");
+  const firstId = splitSettingsOwner(first).id;
+  // The integration sub-codec owns the escaping inside a sources route. Other settings
+  // items (including legacy sources state) use decoded path components.
+  let sub = tab === "integrations" && (firstId === "-sources" || firstId.startsWith("-sources:"))
+    ? [first, ...parts.slice(1)].join("/")
+    : (tab === "sources" ? parts : tail.replace(/\/+$/, "").split("/")).map(decodeURIComponentSafe).join("/");
+
+  if (manager && sub && tab !== "sources") {
+    // Detail views read ownership from the item. Keep list ownership in the manager
+    // parameter and let an explicitly owned item override its tab's default owner.
+    const segments = sub.split("/");
+    const ownerIndex = segments[0] === "-market" ? 2 : segments[0] === "-channels" ? 1 : 0;
+    const item = segments[ownerIndex];
+    if (item && (!item.startsWith("-") || item === "-sources" || item === "-sent" || item.startsWith("-sources:")) && !splitSettingsOwner(item).manager) {
+      segments[ownerIndex] = `${item}@${manager}`;
+      sub = segments.join("/");
+    }
+  }
+  return { tab: head === "plugins" ? "extensions" : tab, sub: sub || null, ...(manager ? { manager } : {}) };
+}
 
 /** Sent records: an item of the connectors tab (views/settings/nav.ts SENT_SUB). */
 const SENT = "-sent";
 
 /** The page without its undefined values, so two pages compare by what they say. */
 function clean(o: DeepPage): DeepPage {
-  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== "")) as DeepPage;
+  return Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== undefined && (v !== "" || k === "prefill"))) as DeepPage;
 }
 
 function segments(path: string): string[] | null {
@@ -52,18 +107,26 @@ function segments(path: string): string[] | null {
   }
 }
 
-function settingsPage(q: URLSearchParams): DeepPage {
-  const tab = q.get("tab") ?? "";
-  const manager = q.get("manager") ?? undefined;
-  if (tab === "sent") return clean({ page: "settings", tab: "connectors", item: SENT, manager });
-  if (!(tab in DEEP_SETTINGS_TABS)) return clean({ page: "settings", manager });
+function settingsPage(q: URLSearchParams, route: ReturnType<typeof parseSettingsPath>, hash: string): DeepPage {
+  const rawTab = route?.tab ?? q.get("tab") ?? "";
+  const tab = rawTab === "plugins" ? "extensions" : rawTab === "sent" ? "connectors" : rawTab;
+  const managers = [...new Set([...q.getAll("manager"), route?.manager].filter(Boolean))];
+  const [manager, otherManager] = managers;
+  if (!Object.hasOwn(DEEP_SETTINGS_TABS, tab)) return clean({ page: "settings", manager, hash });
   const key = DEEP_SETTINGS_TABS[tab];
-  return clean({ page: "settings", tab, item: key ? q.get(key) ?? undefined : undefined, manager });
+  const item = rawTab === "sent" ? SENT : route?.sub ?? (key ? q.get(key) ?? (tab === "extensions" ? q.get("plugin") : null) : null);
+  if (tab === "integrations" || isLegacyIntegrationTab(tab)) {
+    const set = q.getAll("set");
+    const prefill = set.length === 1 ? set[0] : undefined;
+    const integration = tab === "integrations" ? undefined : q.get("integration") ?? undefined;
+    return clean({ page: "settings", tab, item: item ?? undefined, manager, otherManager, filter: q.get("filter") ?? undefined, flow: q.get("flow") ?? undefined, prefill, integration, hash });
+  }
+  return clean({ page: "settings", tab, item: item ?? undefined, manager, hash });
 }
 
 /** The page a path of the hub's web app is (without the sub-path), with its query; null for a path the table does not
  *  have (the web's other pages, /admin, /share/…). */
-export function pageOfPath(path: string, search = ""): DeepPage | null {
+export function pageOfPath(path: string, search = "", hash = ""): DeepPage | null {
   const p = segments(path);
   if (!p) return null;
   const q = new URLSearchParams(search);
@@ -95,12 +158,17 @@ export function pageOfPath(path: string, search = ""): DeepPage | null {
       if (!DEEP_KB_KINDS.includes(p[1]!)) return null;
       if (p.length === 2) return { page: "knowledge", kind: p[1]! };
       return p.length === 3 ? { page: "knowledge-entry", kind: p[1]!, id: p[2]! } : null;
-    case "machines":
+    case "machines": {
       if (p.length === 1) return { page: "machines" };
-      return p.length === 2 ? clean({ page: "machine", id: p[1]!, range: v("range") }) : null;
-    case "settings":
-      if (p.length === 2 && p[1] === "sent") return { page: "settings", tab: "connectors", item: SENT };
-      return p.length === 1 ? settingsPage(q) : null;
+      const location = machineLocation(p, search);
+      return location ? { page: "machine", id: p[1]!, ...location } : null;
+    }
+    case "settings": {
+      if (p.length === 1) return settingsPage(q, null, hash);
+      const route = parseSettingsPath(path);
+      if (!route || (route.tab === "sent" && p.length !== 2)) return null;
+      return settingsPage(q, route, hash);
+    }
     case "extension":
     case "plugin":
       return p.length === 3 ? clean({ page: "extension", extension: p[1]!, ui: p[2]!, state: v("state") }) : null;
@@ -123,7 +191,7 @@ function routePage(route: string): DeepPage | null {
   } catch {
     return null;
   }
-  return r.origin === "https://route.invalid" ? pageOfPath(r.pathname, r.search) : null;
+  return r.origin === "https://route.invalid" ? pageOfPath(r.pathname, r.search, r.hash) : null;
 }
 
 /** The page an app link opens, with the hub its `hub=` names (none: the hub this page is on); null for any other link,
@@ -141,7 +209,7 @@ export function appPage(u: URL): { page: DeepPage; hub?: string } | null {
       const route = u.searchParams.get("route");
       const machine = u.searchParams.get("machine");
       const session = u.searchParams.get("session");
-      if (parts.length) page = pageOfPath(u.pathname, u.search);
+      if (parts.length) page = pageOfPath(u.pathname, u.search, u.hash);
       else if (route) page = routePage(route);
       else if (machine && session) page = { page: "session", machine, session }; // the iPhone's Live Activity rows
       break;
@@ -156,8 +224,7 @@ export function appPage(u: URL): { page: DeepPage; hub?: string } | null {
       if (parts.length >= 2 && DEEP_KB_KINDS.includes(parts[0]!)) page = { page: "knowledge-entry", kind: parts[0]!, id: parts.slice(1).join("/") };
       break;
     case "settings":
-      if (parts.length === 1 && parts[0] === "sent") page = { page: "settings", tab: "connectors", item: SENT };
-      else if (parts.length === 2 && parts[0] === "extensions") page = { page: "settings", tab: "extensions", item: parts[1]! };
+      if (parts.length) page = pageOfPath(`/settings${u.pathname}`, u.search, u.hash);
       break;
     case "extension":
       if (parts.length === 2) page = clean({ page: "extension", extension: parts[0]!, ui: parts[1]!, state: u.searchParams.get("state") || undefined });
@@ -178,7 +245,7 @@ export function appLinkPage(url: string): DeepPage | null {
 const enc = encodeURIComponent;
 
 function withQuery(path: string, pairs: [string, string | undefined][]): string {
-  const q = pairs.filter(([, v]) => v).map(([k, v]) => `${k}=${enc(v!)}`).join("&");
+  const q = pairs.filter(([k, v]) => v || (k === "set" && v === "")).map(([k, v]) => `${k}=${enc(v!)}`).join("&");
   return q ? `${path}?${q}` : path;
 }
 
@@ -210,10 +277,11 @@ export function pagePath(p: DeepPage): string {
     case "machines":
       return "/machines";
     case "machine":
-      return withQuery(`/machines/${enc(p.id)}`, [["range", p.range]]);
+      return machinePath(p.id, p);
     case "settings": {
       const key = p.tab ? DEEP_SETTINGS_TABS[p.tab] : null;
-      return withQuery("/settings", [["tab", p.tab], [key ?? "", key ? p.item : undefined], ["manager", p.manager]]);
+      return withQuery("/settings", [["tab", p.tab], [key ?? "", key ? p.item : undefined],
+        ["manager", p.manager], ["manager", p.otherManager], ["filter", p.filter], ["flow", p.flow], ["set", p.prefill], ["integration", p.integration]]) + (p.hash ?? "");
     }
     case "extension":
       return withQuery(`/extension/${enc(p.extension)}/${enc(p.ui)}`, [["state", p.state]]);

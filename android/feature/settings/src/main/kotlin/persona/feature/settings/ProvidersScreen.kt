@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -13,10 +14,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.launch
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.Machine
+import persona.core.contracts.TraeCliDisplayName
 import persona.core.contracts.api.HubLauncher
 import persona.core.contracts.api.LauncherCheck
 import persona.core.contracts.api.LauncherImportResult
 import persona.core.contracts.api.ProviderSetup
+import persona.core.contracts.isTraeCliId
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 
@@ -126,15 +129,15 @@ internal fun ProvidersPage(
         JAction(stringResource(R.string.settings_providers_add), PhIcons.Plus) { onAdd() },
         JAction(stringResource(R.string.settings_providers_import), PhIcons.TerminalWindow) { onImport() },
     ), { adding = false })
-    menu?.let { l ->
+    menu?.takeUnless { it.isChannelAlias }?.let { l ->
         JActionSheet(listOf(when {
             l.managed -> JAction(stringResource(R.string.settings_providers_delete), PhIcons.Trash, destructive = true) { deleting = l }
             l.hidden -> JAction(stringResource(R.string.settings_providers_restore), PhIcons.Eye) { scope.launch { model.setHidden(l, false) } }
             else -> JAction(stringResource(R.string.settings_providers_hide), PhIcons.Prohibit) { scope.launch { model.setHidden(l, true) } }
-        }), { menu = null }, title = l.name)
+        }), { menu = null }, title = l.settingsTitle)
     }
     deleting?.let { l ->
-        JDialog(onDismiss = { deleting = null }, title = stringResource(R.string.settings_providers_delete_title, l.name),
+        JDialog(onDismiss = { deleting = null }, title = stringResource(R.string.settings_providers_delete_title, l.settingsTitle),
             text = stringResource(R.string.settings_providers_delete_text), destructive = true,
             confirm = stringResource(R.string.settings_providers_delete) to { deleting = null; scope.launch { model.delete(l) }; Unit })
     }
@@ -156,13 +159,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.launcherRows(
 private fun LauncherRow(l: HubLauncher, machineName: (String) -> String, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
     val palette = PersonaTheme.palette
     val machines = l.machines.joinToString(stringResource(R.string.settings_providers_list_sep), transform = machineName)
-    JRow(selected = selected, onClick = onClick, onLongClick = onLongClick, onClickLabel = l.name) {
+    JRow(selected = selected, onClick = onClick, onLongClick = onLongClick, onClickLabel = l.settingsTitle) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                Text(l.name, Modifier.weight(1f, fill = false), style = PersonaTheme.type.code, color = if (l.hidden) palette.ink3 else palette.ink,
+                Text(l.settingsTitle, Modifier.weight(1f, fill = false), style = PersonaTheme.type.code, color = if (l.hidden) palette.ink3 else palette.ink,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (l.managed) JTag("Persona", status = Status.Working)
                 if (l.isApi) JTag(stringResource(R.string.settings_providers_api_tag))
+                l.channel?.takeIf(String::isNotBlank)?.let { channelName ->
+                    JTag(stringResource(R.string.settings_execution_alias_readonly, channelName))
+                }
             }
             val detail = listOfNotNull(l.model?.takeIf { it.isNotBlank() }, providerHost(l.baseUrl)).joinToString(" · ")
             if (detail.isNotEmpty()) Text(detail, style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -176,9 +182,16 @@ private fun LauncherRow(l: HubLauncher, machineName: (String) -> String, selecte
  * and a direct API on the hub's), a ~/.zshrc one's function on each machine (keys masked), and hide / restore / delete.
  */
 @Composable
-internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machines: List<Machine>, onBack: () -> Unit) {
+internal fun ProviderDetailPage(
+    providers: ProviderSetup?,
+    name: String,
+    machines: List<Machine>,
+    onBack: () -> Unit,
+    onEditInChannels: ((String) -> Unit)? = null,
+) {
+    val fallbackTitle = if (isTraeCliId(name)) TraeCliDisplayName else name
     if (providers == null) {
-        JListPage(title = name, onBack = onBack) { item { JNotice(stringResource(R.string.settings_providers_demo)) } }
+        JListPage(title = fallbackTitle, onBack = onBack) { item { JNotice(stringResource(R.string.settings_providers_demo)) } }
         return
     }
     val model = remember(providers, name) { ProviderDetailModel(providers, name) }
@@ -191,14 +204,17 @@ internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machine
     LaunchedEffect(state.gone) { if (state.gone) onBack() }
     val label = { id: String -> machineLabel(machines, id) }
     val stored = state.launcher
-    if (editing != null && stored != null && stored.managed) {
+    if (editing != null && stored != null && stored.managed && !stored.isChannelAlias) {
         NewProviderPage(providers, onBack = { editing = null }, onSaved = { editing = null; scope.launch { model.load() } },
             existing = stored, machines = machines, startAtComputers = editing == "computers")
         return
     }
     val facts = state.launcher?.let { providerFacts(it, label) }.orEmpty()
-    JListPage(title = name, onBack = onBack, actions = {
-        if (stored?.managed == true) JIconButton(PhIcons.PencilSimple, stringResource(R.string.settings_pedit_edit), { editing = "form" })
+    val title = stored?.settingsTitle ?: fallbackTitle
+    JListPage(title = title, onBack = onBack, actions = {
+        if (stored?.managed == true && !stored.isChannelAlias) {
+            JIconButton(PhIcons.PencilSimple, stringResource(R.string.settings_pedit_edit), { editing = "form" })
+        }
     }) {
         val l = state.launcher
         when {
@@ -227,7 +243,7 @@ internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machine
                     item("scope") {
                         JGroupItem(GroupPosition.of(0, rows)) {
                             JRow(stringResource(R.string.settings_pscope_share), leadingIcon = PhIcons.Laptop, subtitle = scopeSummaryText(l, machines),
-                                subtitleLines = 3, onClick = { editing = "computers" })
+                                subtitleLines = 3, chevron = !l.isChannelAlias, onClick = if (l.isChannelAlias) null else ({ editing = "computers" }))
                         }
                     }
                     if (keyed.isNotEmpty()) item("scope-keys") {
@@ -235,11 +251,21 @@ internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machine
                             JRow(stringResource(R.string.settings_pscope_machine_keys), leadingIcon = PhIcons.Key,
                                 subtitle = keyed.joinToString(stringResource(R.string.settings_providers_list_sep), transform = label),
                                 value = pluralStringResource(R.plurals.settings_pscope_machine_keys_count, keyed.size, keyed.size),
-                                onClick = { editing = "computers" })
+                                chevron = !l.isChannelAlias, onClick = if (l.isChannelAlias) null else ({ editing = "computers" }))
                         }
                     }
                 }
-                if (l.managed) item("managed-note") {
+                l.channel?.takeIf(String::isNotBlank)?.let { channelName ->
+                    item("channel-alias-note") {
+                        JNotice(
+                            stringResource(R.string.settings_execution_alias_readonly_detail, channelName),
+                            Modifier.padding(top = Tokens.Space.m).testTag("provider-channel-alias-note"),
+                            actionLabel = onEditInChannels?.let { stringResource(R.string.settings_execution_alias_edit_in_channels) },
+                            onAction = onEditInChannels?.let { openChannel -> { openChannel(channelName) } },
+                        )
+                    }
+                }
+                if (l.managed && !l.isChannelAlias) item("managed-note") {
                     SettingsCaption(if (l.isApi) stringResource(R.string.settings_providers_api_note) else stringResource(R.string.settings_providers_launch_note, l.name),
                         Modifier.padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.s))
                 }
@@ -275,7 +301,7 @@ internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machine
                     item("defs-note") { SettingsCaption(stringResource(R.string.settings_providers_definition_note), Modifier.padding(horizontal = Tokens.Space.xs)) }
                 }
                 state.notice?.let { notice -> item("notice") { JNotice(notice.text(), Modifier.padding(top = Tokens.Space.m), status = Status.NeedsYou) } }
-                item("action") {
+                if (!l.isChannelAlias) item("action") {
                     Box(Modifier.padding(top = Tokens.Space.section)) {
                         if (l.hidden) JButton(stringResource(R.string.settings_providers_restore), { scope.launch { model.restore() } }, Modifier.fillMaxWidth(),
                             kind = JButtonKind.Secondary, enabled = !state.busy, loading = state.busy)
@@ -288,7 +314,7 @@ internal fun ProviderDetailPage(providers: ProviderSetup?, name: String, machine
     }
     val l = state.launcher
     if (confirm && l != null) JDialog(onDismiss = { confirm = false },
-        title = stringResource(if (l.managed) R.string.settings_providers_delete_title else R.string.settings_providers_hide_title, l.name),
+        title = stringResource(if (l.managed) R.string.settings_providers_delete_title else R.string.settings_providers_hide_title, l.settingsTitle),
         text = stringResource(if (l.managed) R.string.settings_providers_delete_text else R.string.settings_providers_hidden_note), destructive = l.managed,
         confirm = stringResource(if (l.managed) R.string.settings_providers_delete else R.string.settings_providers_hide) to { confirm = false; scope.launch { model.remove() }; Unit })
 }
@@ -311,7 +337,8 @@ private fun providerFacts(l: HubLauncher, machineName: (String) -> String): List
     if (l.models.size > 1) add(stringResource(R.string.settings_providers_models) to l.models.joinToString(stringResource(R.string.settings_providers_list_sep)) { it.id })
     if (l.hasHeaders) add(stringResource(R.string.settings_providers_headers) to stringResource(R.string.settings_providers_set_hidden))
     if (l.hasEnv) add(stringResource(R.string.settings_providers_env) to stringResource(R.string.settings_providers_set_hidden))
-    if (l.managed) add("API Key" to stringResource(if (l.hasKey) R.string.settings_providers_set_hidden else R.string.settings_providers_unset))
+    if (l.managed) add("API Key" to (l.keyReference?.let { providerReferenceState(LocalResources.current, it) }
+        ?: stringResource(if (l.hasKey) R.string.settings_providers_set_hidden else R.string.settings_providers_unset)))
     if (l.managed && l.api != "responses") add(stringResource(R.string.settings_providers_auth) to if (l.auth == "bearer") "Bearer" else "x-api-key")
     if (l.args.isNotEmpty()) add(stringResource(R.string.settings_providers_args) to l.args.joinToString(" "))
     if (l.machines.isNotEmpty()) add(stringResource(R.string.settings_providers_machines) to l.machines.joinToString(stringResource(R.string.settings_providers_list_sep), transform = machineName))

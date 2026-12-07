@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { deflateSync, crc32 } from 'node:zlib';
+import { waitForRequest } from './support/test-resources.mjs';
 
 const files = new Map();
 const directories = new Set(['/']);
@@ -33,6 +34,7 @@ globalThis.deviceLookBoundary = {
   putGate: undefined,
   getGate: undefined,
   decodeCalls: 0,
+  hapticsEnabled: true,
   io: {
     OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
     statSync(path) {
@@ -62,11 +64,14 @@ globalThis.deviceLookBoundary = {
   },
   async requestBytes(path) {
     calls.push(['bytes', path]);
-    if (imageGate) return imageGate.promise;
+    if (imageGate) { imageGate.started.resolve(); return imageGate.response; }
     return { data: png().buffer, contentType: 'image/png' };
   },
   reset() { files.clear(); directories.clear(); directories.add('/'); saved.clear(); calls.length = 0; imageGate = undefined; this.putError = false; this.putGate = undefined; this.getGate = undefined; this.decodeCalls = 0; },
-  gateImages(gate) { imageGate = gate; }
+  gateImages(gate) {
+    imageGate = { started: Promise.withResolvers(), response: gate.promise };
+    return imageGate.started.promise;
+  }
 };
 
 registerHooks({
@@ -74,7 +79,7 @@ registerHooks({
     const parentURL = context.parentURL || '';
     if (parentURL.endsWith('/DeviceLook.ets')) {
       if (specifier === '@kit.ImageKit' || specifier === '@kit.AbilityKit' || specifier === '@kit.BasicServicesKit' || specifier === '@kit.CoreFileKit' ||
-        specifier === '../platform/HubTransport' || specifier === '../platform/LocalStore')
+        specifier === '../platform/HubTransport' || specifier === '../platform/LocalStore' || specifier === '../platform/Haptics')
         return { url: 'device-look-boundary:' + specifier, shortCircuit: true };
       if (specifier === './Wire') return { url: new URL('./Wire.ets', parentURL).href, shortCircuit: true };
       if (specifier === '../core/DeviceLook') return { url: new URL('../core/DeviceLook.ts', parentURL).href, shortCircuit: true };
@@ -90,7 +95,8 @@ registerHooks({
         '@kit.BasicServicesKit': 'export class BusinessError extends Error {}',
         '@kit.CoreFileKit': 'export const fileIo = globalThis.deviceLookBoundary.io;export const fileUri={getUriFromPath:path=>"file://app"+path};',
         '../platform/HubTransport': 'export class HttpFailure extends Error { constructor(status, code = "") { super(code); this.status = status; this.code = code; } }; globalThis.deviceLookBoundary.HttpFailure = HttpFailure;',
-        '../platform/LocalStore': 'export class LocalStore { async open(_context) {} async get(key) { const b=globalThis.deviceLookBoundary;if(b.getGate)await b.getGate();return b.saved.get(key) || ""; } async close() {} async put(key, value) { const b=globalThis.deviceLookBoundary; if(b.putError)throw Error("disk unavailable"); if(b.putGate)await b.putGate(key,value); b.saved.set(key,value); } }'
+        '../platform/LocalStore': 'export class LocalStore { async open(_context) {} async get(key) { const b=globalThis.deviceLookBoundary;if(b.getGate)await b.getGate();return b.saved.get(key) || ""; } async close() {} async put(key, value) { const b=globalThis.deviceLookBoundary; if(b.putError)throw Error("disk unavailable"); if(b.putGate)await b.putGate(key,value); b.saved.set(key,value); } }',
+        '../platform/Haptics': 'export class Haptics { static setEnabled(on) { globalThis.deviceLookBoundary.hapticsEnabled = on; } }'
       }[specifier];
       return { format: 'module', shortCircuit: true, source };
     }
@@ -228,12 +234,12 @@ test('forget purges unselected Hub copies, retains the selected image and device
 test('forget invalidates an image response already in flight before it can recreate a cache copy', async () => {
   deviceLookBoundary.reset();
   const gate = deferred();
-  deviceLookBoundary.gateImages(gate);
+  const started = deviceLookBoundary.gateImages(gate);
   const client = makeClient();
   const model = new DeviceLook();
   await model.initialize({ filesDir: '/private/app' });
   const pending = model.bind(client);
-  while (!calls.some((call) => call[0] === 'bytes')) await new Promise((resolve) => setImmediate(resolve));
+  await waitForRequest(started, pending);
   await model.forgetHub('profile-1', 'hub-1');
   gate.resolve({ data: png().buffer, contentType: 'image/png' });
   await pending;
@@ -279,8 +285,8 @@ test('identical package IDs and revisions from different Hubs remain independent
 });
 
 test('a late image response from a replaced repository cannot install a private copy',async()=>{
- deviceLookBoundary.reset();const gate=deferred();deviceLookBoundary.gateImages(gate);const client=makeClient(),model=new DeviceLook();await model.initialize({filesDir:'/private/app'});const pending=model.bind(client);
- while(!calls.some(call=>call[0]==='bytes'))await new Promise(resolve=>setImmediate(resolve));client.generation++;client.repository={transport:{}};gate.resolve({data:png().buffer,contentType:'image/png'});await pending;
+ deviceLookBoundary.reset();const gate=deferred();const started = deviceLookBoundary.gateImages(gate);const client=makeClient(),model=new DeviceLook();await model.initialize({filesDir:'/private/app'});const pending=model.bind(client);
+ await waitForRequest(started, pending);client.generation++;client.repository={transport:{}};gate.resolve({data:png().buffer,contentType:'image/png'});await pending;
  assert.equal(model.avatars.length,1);assert.equal([...files.keys()].some(path=>path.endsWith('.png')),false);assert.equal(model.avatarId,'persona');
 });
 
@@ -317,4 +323,77 @@ test('a failed initialization keeps selection closed throughout a gated retry',a
  assert.equal(restored.ready,false);assert.equal(await restored.setAvatar('builtin:persona'),false);assert.equal(await restored.setAccent('blue'),false);
  gate.resolve();await retry;deviceLookBoundary.getGate=undefined;assert.equal(restored.ready,true);assert.equal(restored.avatarKey,choice.optionKey());assert.equal(restored.accentId,'avatar');
  const reopened=new DeviceLook();await reopened.initialize({filesDir:'/private/app'});assert.equal(reopened.avatarKey,choice.optionKey());assert.equal(reopened.accentId,'avatar');
+});
+
+test('compact navigation layout survives relaunch and composes with simultaneous density changes',async()=>{
+ const look=await openModel(makeClient());
+ assert.equal(look.phoneNavigation,'separate');
+ const [mode,density]=await Promise.all([look.setPhoneNavigation('merged'),look.setDensity('compact')]);
+ assert.equal(mode,true);assert.equal(density,true);
+ const restored=new DeviceLook();await restored.initialize({filesDir:'/private/app'});
+ assert.equal(restored.phoneNavigation,'merged');assert.equal(restored.density,'compact');
+ assert.equal(await restored.setPhoneNavigation('removed-option'),false);
+ await restored.setPhoneNavigation('separate');
+ const again=new DeviceLook();await again.initialize({filesDir:'/private/app'});assert.equal(again.phoneNavigation,'separate');
+});
+
+test('Agents row style and Compact List survive relaunch alongside existing density, accent, and navigation',async()=>{
+  deviceLookBoundary.reset();
+  deviceLookBoundary.saved.set('device-look',JSON.stringify({version:1,avatarId:'builtin',accentId:'coral',density:'compact',phoneNavigation:'merged'}));
+  const client=makeClient(),look=await openModel(client);
+  assert.equal(look.agentDisplay,'avatar');assert.equal(look.density,'compact');
+  assert.equal(await look.setAgentDisplay('compact'),true);assert.equal(look.agentDisplay,'compact');
+  assert.equal(await look.setAgentDisplay('list'),true);
+  const value=JSON.parse(deviceLookBoundary.saved.get('device-look'));
+  assert.equal(value['agents.rowStyle'],'compact');assert.equal(value['dev.compact'],true);
+  assert.equal(value.density,'compact');assert.equal(value.accentId,'coral');assert.equal(value.phoneNavigation,'merged');
+  const next=await openModel(client);assert.equal(next.agentDisplay,'list');
+  assert.equal(await next.setAgentDisplay('cards'),true);
+  assert.equal((await openModel(client)).agentDisplay,'cards');
+  assert.equal(await next.setAgentDisplay('unknown'),false);assert.equal(next.agentDisplay,'cards');
+  deviceLookBoundary.putError=true;
+  assert.equal(await next.setAgentDisplay('avatar'),false);assert.equal(next.agentDisplay,'cards');
+});
+
+test('concurrent Agents layout and other device settings commit without overwriting each other',async()=>{
+  deviceLookBoundary.reset();const look=await openModel(makeClient());
+  await Promise.all([look.setAgentDisplay('cards'),look.setDensity('compact'),look.setPhoneNavigation('merged'),look.setAgentDisplay('list')]);
+  const record=JSON.parse(deviceLookBoundary.saved.get('device-look'));
+  assert.equal(record['agents.rowStyle'],'cards');assert.equal(record['dev.compact'],true);
+  assert.equal(record.density,'compact');assert.equal(record.phoneNavigation,'merged');
+});
+
+test('chat appearance options default off, persist apart from the Hub, and restore the visible choice if storage rejects a change', async () => {
+  deviceLookBoundary.reset();
+  const first = await openModel();
+  assert.equal(first.composerGlow, false);
+  assert.equal(first.returnSends, false);
+  assert.equal(first.hapticsEnabled, true);
+  assert.equal(deviceLookBoundary.hapticsEnabled, true);
+  const writes = await Promise.all([
+    first.setChatInteraction('ui.composerGlow', true),
+    first.setChatInteraction('ui.returnSends', true),
+    first.setHapticsEnabled(false)
+  ]);
+  assert.deepEqual(writes, [true, true, true]);
+  assert.equal(deviceLookBoundary.hapticsEnabled, false);
+  const next = await openModel();
+  assert.equal(next.composerGlow, true);
+  assert.equal(next.returnSends, true);
+  assert.equal(next.hapticsEnabled, false);
+  assert.equal(deviceLookBoundary.hapticsEnabled, false);
+  deviceLookBoundary.putError = true;
+  assert.equal(await next.setChatInteraction('ui.composerGlow', false), false);
+  assert.equal(next.composerGlow, true);
+  assert.equal(await next.setHapticsEnabled(true), false);
+  assert.equal(next.hapticsEnabled, false);
+  assert.equal(deviceLookBoundary.hapticsEnabled, false);
+  assert.equal(await next.setChatInteraction('unsupported', false), false);
+  deviceLookBoundary.putError = false;
+  assert.equal(await next.setChatInteraction('ui.returnSends', false), true);
+  assert.equal(await next.setHapticsEnabled(true), true);
+  assert.equal((await openModel()).returnSends, false);
+  assert.equal((await openModel()).hapticsEnabled, true);
+  assert.equal(deviceLookBoundary.hapticsEnabled, true);
+  assert.deepEqual(deviceLookBoundary.calls, []);
 });

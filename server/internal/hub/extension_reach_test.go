@@ -124,11 +124,16 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"A's card choice", "POST", "/api/v1/interactions/ix_a/choose", `{"option":0,"rev":"old"}`, nil},
 		{"A's conversation's feed", "GET", "/api/v1/assistant/conversations/conv-a/feed", "", nil},
 		{"A's conversation's stop", "POST", "/api/v1/assistant/conversations/conv-a/stop", "", nil},
+		{"A's conversation's quiet-messages", "POST", "/api/v1/assistant/conversations/conv-a/quiet-messages", `{"text":"note"}`, nil},
 		{"an agent on A's machine (body)", "POST", "/api/v1/sessions", `{"machine_id":"ma","cwd":"/tmp","prompt":"B's prompt"}`, nil},
 		{"A's session resumed (body)", "POST", "/api/v1/sessions", `{"machine_id":"ma","resume_session_id":"s3","cwd":"/tmp"}`, nil},
 		{"the sessions of ma (query)", "GET", "/api/v1/sessions?machine_id=ma", "", nil},
 		{"the paged sessions of ma (query)", "GET", "/api/v1/sessions?limit=10&machine_id=ma", "", nil},
 		{"a notification on A's session (body)", "POST", "/api/v1/notify", `{"title":"t","body":"b","machine_id":"ma","session_id":"s3"}`, nil},
+		{"names A: push grading layer GET", "GET", "/api/v1/push/grading/layer", "", namesA},
+		{"names A by query: push grading layer PUT", "PUT", "/api/v1/push/grading/layer?manager=assistant", `{"grading_enabled":true}`, nil},
+		{"names A: push grading layer DELETE", "DELETE", "/api/v1/push/grading/layer", "", namesA},
+		{"names A: push grading preview", "POST", "/api/v1/push/grading/preview", `{"notification":{"level":"P1"}}`, namesA},
 	}
 	for _, c := range refused {
 		before := len(reached(a))
@@ -160,6 +165,8 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"POST", "/api/v1/assistant/workspace-naming/preview?manager=m-0b0b0b", `{"machine_id":"mb","layout":"root"}`},
 		{"GET", "/api/v1/inbox/done", ""},
 		{"POST", "/api/v1/notify", `{"title":"t","body":"b","machine_id":"mb","session_id":"b1"}`},
+		{"GET", "/api/v1/push/grading/layer", ""},
+		{"POST", "/api/v1/push/grading/preview", `{"notification":{"kind":"assistant","level":"P1"}}`},
 	} {
 		if code, out := extDo(t, url, c.method, c.path, c.body, nil); code != http.StatusOK {
 			t.Errorf("%s %s: %d %s", c.method, c.path, code, clip(out, 200))
@@ -220,6 +227,36 @@ func TestTodoRepositoryRoutesStayOnTheirManager(t *testing.T) {
 	}
 }
 
+func TestAssistantEntriesStayOnTokenManager(t *testing.T) {
+	_, url, a, b := reachHub(t)
+	const path = "/api/v1/assistant/entries"
+	beforeA, beforeB := len(reached(a)), len(reached(b))
+	for _, request := range []struct {
+		path   string
+		header map[string]string
+	}{
+		{path, map[string]string{ManagerHeader: assistantwire.AssistantID}},
+		{path + "?manager=assistant&by=user", nil},
+	} {
+		if code, out := extDo(t, url, "GET", request.path, "", request.header); code != http.StatusForbidden || !strings.Contains(out, codeOtherManager) {
+			t.Errorf("another manager's ledger: %d %s", code, out)
+		}
+	}
+	if len(reached(a)) != beforeA || len(reached(b)) != beforeB {
+		t.Fatal("a refused ledger selector reached a manager")
+	}
+	if code, out := extDo(t, url, "GET", path+"?by=user", "", nil); code != http.StatusOK || !strings.Contains(out, `"who":"b"`) {
+		t.Fatalf("the token manager's ledger: %d %s", code, out)
+	}
+	if len(reached(a)) != beforeA {
+		t.Fatal("the ledger read reached another manager")
+	}
+	calls := reached(b)[beforeB:]
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], assistantwire.MethodHTTP+" ") || !strings.Contains(calls[0], path) {
+		t.Fatalf("ledger read did not reach only the token manager: %v", calls)
+	}
+}
+
 // The To-dos view's reads (todo_view.go): one to-do and its timeline go to its own manager (byTodo), another manager's
 // are refused; the places are asked of the extension's own manager alone (mergedAsk), and naming another is refused.
 func TestTodoViewRoutesStayOnTheirManager(t *testing.T) {
@@ -252,6 +289,68 @@ func TestTodoViewRoutesStayOnTheirManager(t *testing.T) {
 	for i, path := range paths {
 		if !strings.Contains(calls[i], path) {
 			t.Errorf("B's call %d is %s, want %s", i, calls[i], path)
+		}
+	}
+}
+
+func TestSpacesRoutesStayOnTheirManager(t *testing.T) {
+	h, url, a, b := reachHub(t)
+	var snapshot assistantwire.SnapshotResult
+	if err := b.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "b", Seq: 1,
+		Sessions: []assistantwire.SessionView{{MachineID: "mb", SessionID: "conv-b"}}}, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "the two conversation owners", func() bool {
+		return h.conversationOwner("conv-a") == assistantwire.AssistantID && h.conversationOwner("conv-b") == "m-0b0b0b"
+	})
+	for _, route := range []struct{ method, path, body string }{
+		{"GET", "/api/v1/assistant/tracks", ""},
+		{"POST", "/api/v1/assistant/tracks", `{}`},
+		{"PUT", "/api/v1/assistant/tracks/example", `{}`},
+		{"GET", "/api/v1/assistant/track-kinds", ""},
+		{"GET", "/api/v1/assistant/tracks/example/space-md", ""},
+		{"GET", "/api/v1/assistant/tracks/example/conversations", ""},
+		{"PUT", "/api/v1/assistant/tracks/example/space-md", `{}`},
+		{"GET", "/api/v1/assistant/conversations/conv-b/categories", ""},
+		{"PUT", "/api/v1/assistant/conversations/conv-b/categories", `{}`},
+	} {
+		beforeA, beforeB := len(reached(a)), len(reached(b))
+		// Track and kind routes go to the token's manager. The category route additionally checks its conversation's
+		// owner, so the same request against A's conversation is refused before any manager sees it.
+		crossPath := route.path
+		if strings.Contains(crossPath, "/conversations/") {
+			crossPath = "/api/v1/assistant/conversations/conv-a/categories"
+		}
+		for _, request := range []struct {
+			path   string
+			header map[string]string
+		}{
+			{route.path, map[string]string{ManagerHeader: assistantwire.AssistantID}},
+			{route.path + "?manager=assistant", nil},
+			{crossPath, nil},
+		} {
+			if crossPath == route.path && request.header == nil {
+				continue // the token manager's own request is the successful case below
+			}
+			if code, out := extDo(t, url, route.method, request.path, route.body, request.header); code != http.StatusForbidden || !strings.Contains(out, codeOtherManager) {
+				t.Errorf("%s %s: another manager: %d %s", route.method, request.path, code, clip(out, 200))
+			}
+		}
+		if got := len(reached(a)); got != beforeA {
+			t.Errorf("%s %s: A was reached: %v", route.method, route.path, reached(a)[beforeA:])
+		}
+		if got := len(reached(b)); got != beforeB {
+			t.Errorf("%s %s: a refused request reached B: %v", route.method, route.path, reached(b)[beforeB:])
+		}
+		if code, out := extDo(t, url, route.method, route.path, route.body, nil); code != http.StatusOK {
+			t.Errorf("%s %s: own manager: %d %s", route.method, route.path, code, clip(out, 200))
+		}
+		calls := reached(b)[beforeB:]
+		if len(calls) != 1 || !strings.HasPrefix(calls[0], assistantwire.MethodHTTP+" ") || !strings.Contains(calls[0], route.path) {
+			t.Errorf("%s %s: did not reach only the token manager: %v", route.method, route.path, calls)
+		}
+		if got := len(reached(a)); got != beforeA {
+			t.Errorf("%s %s: own request reached A: %v", route.method, route.path, reached(a)[beforeA:])
 		}
 	}
 }
@@ -317,8 +416,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	bounded := map[string]string{
 		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager",
 		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager",
-		"PUT /api/v1/kb/{kind}/{id}": "manager",
-		"GET /api/v1/inbox":          "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
+		"PUT /api/v1/kb/{kind}/{id}": "manager", "PUT /api/v1/kb/docs/{id}/content": "manager",
+		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
 		"GET /api/v1/inbox/policies": "manager", "POST /api/v1/inbox/done": "manager", "POST /api/v1/inbox/bulk": "manager",
 		"POST /api/v1/inbox/merge": "manager", "POST /api/v1/inbox/merge/undo": "manager", "POST /api/v1/inbox/todo": "manager", "POST /api/v1/inbox/todo/undo": "manager",
 		"POST /api/v1/inbox/{id}/done": "manager", "POST /api/v1/inbox/{id}/draft": "manager", "POST /api/v1/inbox/{id}/reply": "manager",
@@ -326,6 +425,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/inbox/{id}/task-link/recheck": "manager", "POST /api/v1/inbox/{id}/retry": "manager", // relayed like done (inboxRoutesRelayed)
 		"PUT /api/v1/inbox/{id}/parent": "manager", "GET /api/v1/inbox/tree/{kind}/{id...}": "manager",
 		"PUT /api/v1/inbox/{id}/folder": "manager", "GET /api/v1/inbox/folders": "manager", "PUT /api/v1/inbox/folders": "manager",
+		"GET /api/v1/inbox/groups": "manager",
 		"POST /api/v1/inbox/mutes": "manager", "DELETE /api/v1/inbox/mutes/{id}": "manager", "POST /api/v1/inbox/policies": "manager",
 		"PATCH /api/v1/inbox/policies/{id}": "manager", "DELETE /api/v1/inbox/policies/{id}": "manager", "POST /api/v1/inbox/refresh": "manager",
 		"GET /api/v1/sessions/archived":                              "own+body",
@@ -339,7 +439,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/interactions":                                   "own",
 		"GET /api/v1/interactions/history":                           "manager",
 		"GET /api/v1/agents":                                         "manager", "GET /api/v1/agents/sessions": "manager",
-		"GET /api/v1/agents/sessions/{id}": "manager", "GET /api/v1/agents/sessions/{id}/messages": "manager",
+		"GET /api/v1/agents/accounts/{source}/{accountId}/avatar": "manager",
+		"GET /api/v1/agents/sessions/{id}":                        "manager", "GET /api/v1/agents/sessions/{id}/messages": "manager",
 		"GET /api/v1/agents/sessions/{id}/avatar": "manager",
 		"GET /api/v1/saved-agent-searches":        "manager",
 		"GET /api/v1/workspaces":                  "manager", "GET /api/v1/workspace-board": "manager",
@@ -351,6 +452,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/sessions/{mid}/{sid}/queue/send-now": "path",
 		"POST /api/v1/sessions/{mid}/{sid}/seen":           "path",
 		"POST /api/v1/sessions/{mid}/{sid}/rename":         "path",
+		"POST /api/v1/sessions/{mid}/{sid}/archive-idle":   "path",
+		"GET /api/v1/sessions/archive-idle/audit":          "manager",
 		"POST /api/v1/sessions/{mid}/{sid}/modes":          "path", // and only of a conversation its extension opened (extensionModeRefused)
 		"POST /api/v1/interactions/{id}/choose":            "path",
 		"POST /api/v1/interactions/{id}/resolve":           "path",
@@ -358,30 +461,90 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/agents/sessions/{id}/messages":       "manager",
 		"POST /api/v1/agents/sessions/{id}/read":           "manager",
 		"GET /api/v1/machines":                             "own",
-		"GET /api/v1/machines/{id}/metrics":                "path",
-		"GET /api/v1/machines/{id}/usage":                  "path",
-		"GET /api/v1/machines/{mid}/stat":                  "path",
-		"POST /api/v1/notify":                              "body",    // machine_id, session_id: its manager's (ownsRef)
-		"GET /api/v1/push/intercepts":                      "manager", // only entries with its manager (lnRoutes, TestLnInterceptsHeldToManager)
-		"GET /api/v1/push/ln-mode":                         "own",     // the hub-wide switch state, no manager's data in the answer
-		"GET /api/v1/push/stats/daily":                     "manager", // only its manager's counts (lnRoutes, TestPushDailyStatsHeldToManager)
-		"GET /api/v1/assistant":                            "manager",
-		"GET /api/v1/assistant/capabilities":               "manager",
-		"POST /api/v1/assistant/conversations":             "manager",
-		"GET /api/v1/assistant/conversations/{id}/feed":    "path",
-		"POST /api/v1/assistant/conversations/{id}/stop":   "path",
-		"GET /api/v1/assistant/reporters":                  "manager",
-		"GET /api/v1/assistant/leaders":                    "manager",
-		"GET /api/v1/assistant/dispatch-policy":            "manager",
-		"PUT /api/v1/assistant/dispatch-policy":            "manager",
-		"GET /api/v1/assistant/dispatch-guard":             "manager",
-		"PUT /api/v1/assistant/dispatch-guard":             "manager",
-		"GET /api/v1/assistant/worker-presets":             "manager",
-		"GET /api/v1/assistant/start-defaults":             "manager",
-		"PUT /api/v1/assistant/start-defaults":             "manager",
-		"GET /api/v1/todos":                                "manager", "GET /api/v1/todos/{id}/decisions": "manager",
+		// The launcher list names nothing in the path: the relay's requestManager holds the extension to its own
+		// manager, whose manager answers for its own machines, and the manager redacts the extension's answer.
+		"GET /api/v1/launchers":              "manager",
+		"GET /api/v1/machines/{id}/metrics":  "path",
+		"GET /api/v1/machines/{id}/usage":    "path",
+		"GET /api/v1/machines/{mid}/stat":    "path",
+		"POST /api/v1/notify":                "body",    // machine_id, session_id: its manager's (ownsRef)
+		"GET /api/v1/push/intercepts":        "manager", // only entries with its manager (pushGradingRoutes, TestPushGradingInterceptsHeldToManager)
+		"GET /api/v1/push/ln-mode":           "own",     // the hub-wide switch state, no manager's data in the answer
+		"GET /api/v1/push/grading":           "own",     // alias of the hub-wide switch state, same answer and authorization
+		"GET /api/v1/push/grading/layer":     "manager", // only the calling extension's own layer on its manager (pushGradingLayerRoutes)
+		"PUT /api/v1/push/grading/layer":     "manager", // writes only the calling extension's own layer on its manager (pushGradingLayerRoutes)
+		"DELETE /api/v1/push/grading/layer":  "manager", // deletes only the calling extension's own layer on its manager (pushGradingLayerRoutes)
+		"POST /api/v1/push/grading/preview":  "manager", // read-only preview bounded to the calling extension's manager (pushGradingLayerRoutes)
+		"GET /api/v1/push/stats/daily":       "manager", // only its manager's counts (pushGradingRoutes, TestPushDailyStatsHeldToManager)
+		"GET /api/v1/agents/triage":          "manager", // the token's manager's switches (byRequest; TestVoiceProgramOnAnExtensionsToken)
+		"GET /api/v1/assistant":              "manager",
+		"GET /api/v1/assistant/capabilities": "manager",
+		"GET /api/v1/assistant/entries":      "manager", // TestAssistantEntriesStayOnTokenManager
+		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every
+		// assistant route; no selector reaches another manager's.
+		"GET /api/v1/assistant/health/archive/changes":             "manager",
+		"GET /api/v1/assistant/health/archive/samples":             "manager",
+		"GET /api/v1/assistant/health/archive/status":              "manager",
+		"GET /api/v1/assistant/health/archive/settings":            "manager",
+		"GET /api/v1/assistant/health/archive/batches/{id}":        "manager",
+		"POST /api/v1/assistant/conversations":                     "manager",
+		"GET /api/v1/assistant/conversations/{id}/feed":            "path",
+		"POST /api/v1/assistant/conversations/{id}/stop":           "path",
+		"POST /api/v1/assistant/conversations/{id}/quiet-messages": "path",
+		// The token manager owns the Spaces routes; category routes additionally follow the conversation in their path.
+		"GET /api/v1/assistant/tracks": "manager", "POST /api/v1/assistant/tracks": "manager",
+		"PUT /api/v1/assistant/tracks/{slug}": "manager", "GET /api/v1/assistant/track-kinds": "manager",
+		"GET /api/v1/assistant/tracks/{slug}/space-md": "manager", "PUT /api/v1/assistant/tracks/{slug}/space-md": "manager",
+		"GET /api/v1/assistant/tracks/{slug}/conversations":                "manager",
+		"GET /api/v1/assistant/tracks/{slug}/conversations/{id}/messages":  "manager",
+		"POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages": "manager",
+		"GET /api/v1/assistant/tracks/launchers":                           "manager",
+		"GET /api/v1/assistant/conversations/{id}/categories":              "path",
+		"PUT /api/v1/assistant/conversations/{id}/categories":              "path",
+		"GET /api/v1/assistant/reporters":                                  "manager",
+		"GET /api/v1/assistant/leaders":                                    "manager",
+		"POST /api/v1/assistant/directions":                                "manager", // create validates an optional body Agent against this manager
+		"POST /api/v1/assistant/directions/{id}/progress":                  "manager", // current-direction membership is manager-owned
+		"GET /api/v1/assistant/directions/{id}":                            "manager", // single-direction read stays on the extension's manager
+		"PUT /api/v1/assistant/sessions/{mid}/{sid}/direction":             "path",    // filing names mid in the path (extensionReach) and stays on the extension's manager
+		"GET /api/v1/assistant/dispatch-policy":                            "manager",
+		"PUT /api/v1/assistant/dispatch-policy":                            "manager",
+		"GET /api/v1/assistant/dispatch-guard":                             "manager",
+		"PUT /api/v1/assistant/dispatch-guard":                             "manager",
+		"GET /api/v1/assistant/worker-presets":                             "manager",
+		"GET /api/v1/execution/pools":                                      "manager",
+		"GET /api/v1/execution/pools/{id}":                                 "manager",
+		"GET /api/v1/execution/topology":                                   "manager",
+		"POST /api/v1/execution/pools/resolve":                             "manager",
+		"GET /api/v1/entities/resources":                                   "manager",
+		"PUT /api/v1/entities/resources/{id}":                              "manager",
+		"DELETE /api/v1/entities/resources/{id}":                           "manager",
+		"GET /api/v1/entities/links":                                       "manager",
+		"PUT /api/v1/entities/links/{id}":                                  "manager",
+		"DELETE /api/v1/entities/links/{id}":                               "manager",
+		"GET /api/v1/assistant/start-defaults":                             "manager",
+		"PUT /api/v1/assistant/start-defaults":                             "manager",
+		"POST /api/v1/assistant/start-defaults/preview":                    "manager",
+		"GET /api/v1/assistant/machine-resources":                          "manager",
+		"GET /api/v1/assistant/placement/pending":                          "manager",
+		"PUT /api/v1/assistant/placement/machine-verdicts":                 "manager",
+		"GET /api/v1/assistant/placement/audit":                            "manager",
+		"POST /api/v1/assistant/placement/{todo_id}/assign":                "manager",
+		"POST /api/v1/assistant/placement/{todo_id}/defer":                 "manager",
+		"GET /api/v1/todos":                                                "manager", "GET /api/v1/todos/{id}/decisions": "manager",
 		"GET /api/v1/todos/{id}": "manager", "GET /api/v1/todos/places": "manager", // TestTodoViewRoutesStayOnTheirManager
 		"GET /api/v1/todos/{id}/timeline":                     "manager", // TestTodoViewRoutesStayOnTheirManager
+		assistantwire.RouteTaskList:                           "manager", // TestCoreTaskReadsRouteAndMergeByManager
+		assistantwire.RouteTaskDetail:                         "manager",
+		assistantwire.RouteTaskTimeline:                       "manager",
+		assistantwire.RouteTaskListDecisions:                  "manager",
+		assistantwire.RouteTaskCreate:                         "manager",
+		assistantwire.RouteTaskEdit:                           "manager",
+		assistantwire.RouteTaskRecordDecision:                 "manager",
+		assistantwire.RouteTaskBindAgent:                      "path",
+		assistantwire.RouteTaskUnbindAgent:                    "path",
+		assistantwire.RouteTaskPutExternalRun:                 "manager",
+		assistantwire.RouteTaskClearExternalRun:               "manager",
 		"GET /api/v1/todos/{id}/repositories":                 "manager", // associations stay with the todo's manager
 		"PUT /api/v1/todos/{id}/repositories":                 "manager",
 		"PUT /api/v1/todos/{id}/repositories/{repo_id}/links": "manager",
@@ -394,9 +557,17 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/todos/{id}/workspace-naming/plans/{operation_id}": "manager",
 		"POST /api/v1/assistant/workspace-naming/preview":              "manager",
 		"POST /api/v1/todos":                                           "manager", "PATCH /api/v1/todos/{id}": "manager",
+		// The paired bot is the owner's; the manager reads its public identity and bounds every handoff (bots_handoff.go).
+		"GET /api/v1/bots/feishu/identity":                  "manager",
+		"POST /api/v1/bots/feishu/handoffs":                 "manager",
+		"POST /api/v1/decisions":                            "manager",
+		"GET /api/v1/decisions/{id}":                        "manager",
+		"POST /api/v1/decisions/{id}/withdraw":              "manager",
 		"POST /api/v1/todos/{id}/decisions":                 "manager",
 		"PUT /api/v1/todos/{id}/agents/{mid}/{sid}":         "path",
 		"DELETE /api/v1/todos/{id}/agents/{mid}/{sid}":      "path",
+		"PUT /api/v1/todos/{id}/external-run":               "manager",
+		"DELETE /api/v1/todos/{id}/external-run":            "manager",
 		"PUT /api/v1/todos/{id}/spaces/{mid}/{space...}":    "path",
 		"DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}": "path",
 		"POST /api/v1/extensions/-/self/market/refresh":     "manager",

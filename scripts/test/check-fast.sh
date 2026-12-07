@@ -15,6 +15,15 @@
 #   scripts/check-fast.sh --dry-run --changed-from <file|-> --each
 #                                         # the plan of each listed path on its own, after a "== <path>" line;
 #                                         # scripts/ci/affected_drift.py compares them with the CI lanes (#11026)
+#   scripts/check-fast.sh --compare-main  # after the run, rerun only what failed at the merge base and say, for each
+#                                         # failure, whether the base fails it too (scripts/ci/check_fast_compare.py)
+#   scripts/check-fast.sh --compare-tip   # --compare-main, and the failures the base has too also at the base ref's tip
+#   scripts/check-fast.sh --no-server-go  # plan as usual, but leave the server module's go test, go build, repo-wide guard
+#                                         # and go vet steps to the caller (scripts/ci/affected.sh tests the affected
+#                                         # packages against Postgres itself); gofmt, sdk/go and the rest still run
+#   scripts/check-fast.sh --assistant-root-tests
+#                                         # run the assistant root package's tests for a change that only touches its
+#                                         # component packages too (as CHECK_FAST_ASSISTANT_ROOT_TESTS=1 does; #22548)
 #   scripts/check-fast.sh -h|--help
 #
 # Path mapping (diff mode): the table in scripts/ci/check_fast_map.py maps each changed path to its checks, and a new
@@ -39,6 +48,18 @@
 #                              edited, deleted or renamed; comment- and whitespace-only edits pass; a new file may be
 #                              added, named YYYYMMDDHHMMSS_<name>.sql by the UTC second it was written). A rename out of
 #                              the directory counts too. --all runs it when the script is present.
+#   server/internal/assistant/<component>/**, and no other server/ or sdk/go/ path (no file of the root package
+#   server/internal/assistant itself)
+#                              the component rule (#22548): go test on each changed component package's subtree and on
+#                              the packages under internal/assistant whose tests link it (they import it directly or
+#                              through other packages of the module, not through the root package), then go build
+#                              ./internal/assistant, instead of ./internal/assistant/...; the root package's tests,
+#                              its guard tests in the repo-wide guard job included, are left to the PR gate
+#                              (scripts/ci/affected.sh) and CI on main. A gone component directory is not tested.
+#                              A file of the root package (testdata and directories without Go files count as the
+#                              package above them), another server/ or sdk/go/ path in the diff, a root test that
+#                              reads a changed input, or CHECK_FAST_ASSISTANT_ROOT_TESTS=1 / --assistant-root-tests
+#                              keeps the whole subtree. An INFO line names the rule that applied.
 #   server/**/*_test.go, sdk/go/**/*_test.go, scripts/ci/sleep_ratchet.py, scripts/ci/sleep_baseline.json
 #                              python3 scripts/ci/sleep_ratchet.py (each Go test file's time.Sleep count may stay or
 #                              fall, never rise; comments, strings and a // sleep-ok: reason line do not count; a new
@@ -56,12 +77,24 @@
 #                              directory as CI does (#3968), and every scripts/**/test_*.py that imports a changed
 #                              <name>.py from its own directory or from one it names, found at run time (a suite a
 #                              dedicated check runs schedules that check; #11026); then the table's suites
+# A change under server/ or sdk/go/ also runs the repo-wide guard step (job_go_guards: GO_GUARD_PKGS, GO_GUARD_TEST_PKGS
+# and GO_GUARD_TESTS below), the guards and cross-package contract tests that fail on code outside the touched group:
+# the architecture and link guards, the i18n and prompts packages, and the hub's and the assistant's goldens, wire
+# samples, route scopes and size budgets (#12842).
+# It also runs go vet, in a job of its own (job_go_vet, #12894): go vet -ldflags= ./... over the whole server module,
+# then GOOS=windows GOARCH=amd64 go vet -ldflags= on each changed package group, or on ./... for a change outside every
+# group (go.mod, a file directly in server/plugins/, sdk/go), as CI's server lane vets for Linux and Windows. A group
+# with no package that builds for Windows (scripts/fleetsoak, cmd/password-wasm) is left out of the Windows step, as
+# CI's ./... passes over it, and the PASS line names it. Being its own job, a vet that runs past its timeout on a cold
+# build cache is that job's TIMEOUT and cannot hide a FAIL of the guard job's contract tests. A changed .go file under server/ or sdk/go/ runs scripts/ci/gofmt.py on the changed .go
+# files (job_go_fmt; --all checks both trees whole, as CI's Go formatting step does), a job that takes no go slot: it
+# compiles nothing, so it reports in seconds even while every go slot is busy.
 # scripts/privacy_check.py runs on every invocation that has changes (it is a seconds-long local scan, no network).
 # The plan ends with an INFO line naming the CI lanes the change selects (python3 scripts/ci/paths.py --lanes-for, the
 # selection CI and the PR watcher read) that it runs no part of, such as android, core or desktop (#11026).
 #
 # Independent checks run in parallel; each command gets a GNU timeout (override with the CHECK_FAST_TIMEOUT_*
-# variables below). The go test / go build and vitest commands first take a machine-wide slot of their kind
+# variables below). The go test / go build / go vet and vitest commands first take a machine-wide slot of their kind
 # (scripts/heavy_slot.py; docs/operations/testing.md "Heavy build slots"), so parallel worktrees queue instead of
 # thrashing; the wait comes before the timeout, and a wait past PERSONA_HEAVY_SLOT_TIMEOUT is a TIMEOUT.
 # While a step waits for a slot, the helper's "waiting for a <kind> slot" line, and the one when it gets the slot,
@@ -69,6 +102,18 @@
 # Every check prints one PASS / FAIL / TIMEOUT / SKIP line with its duration, followed by a summary; a check that
 # waited for a slot names the wait apart from its own time: "PASS     server go test ./... (95s, plus 140s waiting for a
 # go slot)". The temp log directory is kept when a check fails or times out and removed on a fully clean run.
+# Each failed or timed-out check ends with a "rerun:" line per failure, the command that reruns just that: the failing
+# Go tests of each package (go test -count=1 -run '^(A|B)$' ./pkg), the failing unittest ids, or the step's own
+# command. step() records each failed step for them (record_step); scripts/ci/check_fast_compare.py narrows it.
+#
+# --compare-main (#12733): when a check failed, rerun only the failures, in a detached worktree of the merge base
+# (<log dir>/compare/base, removed afterwards by that path; a signal removes it too), and print one line for each:
+# ALREADY (also fails at the base), NEW (passes there and fails again rerun here on its own, so likely this change),
+# FLAKY (passes there and rerun here on its own), EDITED (not attributable: the change edits that test's files) or
+# UNKNOWN (not compared, and why). The rules are the PR watcher's: named tests only, no attribution when the change
+# edits the test. --compare-tip also reruns the ALREADY ones at the base ref's tip
+# (TIP-PASS: main fixed it since; TIP-FAIL: it still fails; TIP-?: no answer there). The exit code stays the run's: a failure main already has
+# is still a failure here. With --all the merge base and the change's files are found as in diff mode.
 #
 # Exit codes: 0 all checks passed, skipped or not needed; 1 one or more checks FAILED; 124 no failure but at least
 # one check TIMEOUT (a timeout is reported, not silently treated as success; run the full suite when that happens).
@@ -90,6 +135,7 @@ set -uo pipefail
 
 CALLER_DIR=$PWD  # a relative --changed-from file is read from here
 cd "$(dirname "$0")/../.."
+ROOT=$PWD  # the directory each failed step ran in is recorded relative to it (record_step)
 
 # Per-command timeouts in seconds (CLAUDE.md: every background step carries a timeout). Override for slow machines.
 TIMEOUT_NPM_CI="${CHECK_FAST_TIMEOUT_NPM_CI:-600}"
@@ -103,9 +149,13 @@ usage() {
 
 ALL=0
 BASE_REF=""
+COMPARE=0  # 1: --compare-main, 2: --compare-tip
 DRY_RUN=0
 CHANGED_FROM=""
 EACH=0
+NO_SERVER_GO=0
+# The assistant component rule (#22548) is off when this is set to anything but 0 or empty, or with --assistant-root-tests.
+case "${CHECK_FAST_ASSISTANT_ROOT_TESTS:-0}" in 0|"") ASSISTANT_ROOT_TESTS=0 ;; *) ASSISTANT_ROOT_TESTS=1 ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --all) ALL=1 ;;
@@ -124,6 +174,10 @@ while [ $# -gt 0 ]; do
       CHANGED_FROM=${1#*=}
       [ -n "$CHANGED_FROM" ] || { echo "check-fast: --changed-from needs a file (- for stdin)" >&2; exit 2; } ;;
     --each) EACH=1 ;;
+    --no-server-go) NO_SERVER_GO=1 ;;
+    --assistant-root-tests) ASSISTANT_ROOT_TESTS=1 ;;
+    --compare-main) [ "$COMPARE" -eq 2 ] || COMPARE=1 ;;
+    --compare-tip) COMPARE=2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "check-fast: unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -136,6 +190,9 @@ if [ -n "$CHANGED_FROM" ] && { [ "$DRY_RUN" -eq 0 ] || [ "$ALL" -eq 1 ] || [ -n 
 fi
 if [ "$EACH" -eq 1 ] && [ -z "$CHANGED_FROM" ]; then
   echo "check-fast: --each needs --dry-run --changed-from <file>" >&2; exit 2
+fi
+if [ "$COMPARE" -gt 0 ] && [ "$DRY_RUN" -eq 1 ]; then
+  echo "check-fast: --compare-main and --compare-tip rerun failures, which a dry run has none of" >&2; exit 2
 fi
 case "$CHANGED_FROM" in ""|-|/*) ;; *) CHANGED_FROM="$CALLER_DIR/$CHANGED_FROM" ;; esac
 if [ -n "$CHANGED_FROM" ] && [ "$CHANGED_FROM" != "-" ] && [ ! -f "$CHANGED_FROM" ]; then
@@ -173,6 +230,10 @@ fi
 HEAVY_SLOT="$PWD/scripts/heavy_slot.py"
 # The per-path table: the checks each changed path selects (plan_changes reads it once a run).
 CHECK_FAST_MAP=scripts/ci/check_fast_map.py
+# The assistant root package, whose tests a change in its component packages only leaves to CI (assistant_plan, #22548).
+ASSISTANT_ROOT=internal/assistant
+# What a failed step's rerun line is, and --compare-main's reruns at the merge base (#12733).
+COMPARE_HELPER=scripts/ci/check_fast_compare.py
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/check-fast.XXXXXX")
 # Keep WORK after a failure or timeout (its logs are the trail to read); a clean run removes it on exit.
@@ -245,6 +306,10 @@ on_signal() {  # on_signal <signal name> <exit code>
   fi
   wait
   exec 2>&3 3>&-
+  # --compare-main's checkouts: the helper removes them itself, but it was just killed with the rest. By their paths.
+  for _p in "$WORK/compare/base" "$WORK/compare/tip"; do
+    [ -d "$_p" ] && "$TIMEOUT_BIN" -k 5s 120 git worktree remove --force "$_p" >/dev/null 2>&1
+  done
   KEEP_WORK=1
   echo >&2
   echo "check-fast: interrupted (SIG$_sig); stopped the running checks; logs in $WORK" >&2
@@ -268,7 +333,8 @@ arr_has() {
 }
 
 # step runs one command under a timeout; a timeout classifies the whole job and stops it.
-# JOB_HINT (set by the job body) is appended to the TIMEOUT detail; each job appends its steps to one log.
+# JOB_HINT (set by the job body) is appended to the TIMEOUT detail; each job appends its steps to one log. JOB_NOTE (set
+# by the job body, outside in_dir's subshell) is shown on the job's PASS line: what a passing job left out, and why.
 step() {
   local _seconds=$1 _desc=$2
   shift 2
@@ -280,7 +346,8 @@ step() {
   #   go test panics "panic: test timed out after …" when ITS suite deadline kills the run;
   #   node's TAP reporter emits "failureType: 'testTimeoutFailure'". A node per-test timeout under the default
   #   reporter is a clean exit 1 naming the test, so it rightly stays a FAIL, not a whole-job TIMEOUT.
-  local _out="$WORK/job.${JOB_I:-x}.steps.log" _rc
+  local _out="$WORK/job.${JOB_I:-x}.steps.log" _rc _from=0
+  [ -f "$_out" ] && _from=$(wc -c < "$_out")
   # The slot comes before the timeout, so waiting in its queue is not counted as a hung step. The helper's lines come
   # before the command's first output: slot_lines shows them live on fd 4 (launch_all's stderr) and records the wait.
   # fd 4 is closed for the command and tee, so nothing a check leaves running holds the caller's stderr open.
@@ -297,19 +364,41 @@ step() {
     # The helper's own 124: no slot came free in time, so the command never ran (not a hung check).
     [ -n "${JOB_SLOT:-}" ] && grep -q '^heavy_slot: timed out' "$_out" 2>/dev/null &&
       _hint=" (no ${JOB_SLOT:-} slot came free; it did not run)$_hint"
+    record_step TIMEOUT "$_rc" "$_from" "$_desc" "$@"
     printf 'TIMEOUT\t%s\t%s\t%s%s\n' "$_rc" "$SECONDS" "$_desc" "$_hint" > "$JOB_STATUS"
     exit 0
   fi
   if [ "$_rc" -eq 137 ]; then
     # SIGKILL: timeout -k's kill after a command that ignored TERM, or the OOM killer — both mean "did not finish".
+    record_step TIMEOUT "$_rc" "$_from" "$_desc" "$@"
     printf 'TIMEOUT\t%s\t%s\t%s (killed: timeout SIGKILL or OOM)%s\n' "$_rc" "$SECONDS" "$_desc" "$_hint" > "$JOB_STATUS"
     exit 0
   fi
   if [ "$_rc" -ne 0 ] && grep -qE "panic: test timed out after [0-9]|failureType: '?testTimeoutFailure'?" "$_out" 2>/dev/null; then
+    record_step TIMEOUT "$_rc" "$_from" "$_desc" "$@"
     printf 'TIMEOUT\t%s\t%s\t%s (test suite self-timed out)%s\n' "$_rc" "$SECONDS" "$_desc" "$_hint" > "$JOB_STATUS"
     exit 0
   fi
+  [ "$_rc" -eq 0 ] || record_step FAIL "$_rc" "$_from" "$_desc" "$@"
   return "$_rc"
+}
+
+# record_step <FAIL|TIMEOUT> <exit code> <offset> <description> <command...> records a step that did not pass, for the
+# summary's rerun lines and --compare-main (scripts/ci/check_fast_compare.py reads it): job.<n>.step.<m> in the log
+# directory, NUL-separated fields: the status, the exit code, the directory it ran in (relative to the repository), the
+# byte range of its output in job.<n>.steps.log (from <offset>, the log's size when the step started, to its size now),
+# the description, then the command. A job's steps run one after another, so a counter file numbers them; in_dir's
+# subshell would lose a variable.
+record_step() {
+  local _status=$1 _rc=$2 _from=$3 _desc=$4 _to=0 _n=0 _dir
+  local _out="$WORK/job.${JOB_I:-x}.steps.log" _count="$WORK/job.${JOB_I:-x}.nsteps"
+  shift 4
+  [ -f "$_out" ] && _to=$(wc -c < "$_out")
+  [ -f "$_count" ] && read -r _n < "$_count"
+  _n=$((_n + 1))
+  echo "$_n" > "$_count"
+  _dir=${PWD#"$ROOT"}; _dir=${_dir#/}
+  printf '%s\0' "$_status" "$_rc" "${_dir:-.}" "$((_from))" "$((_to))" "$_desc" "$@" > "$WORK/job.${JOB_I:-x}.step.$_n"
 }
 
 # slot_lines <step> passes a slot step's output through. The helper's lines about a wait come before the command's
@@ -390,7 +479,7 @@ launch_all() {
       _rc=$?
       if [ ! -s "$JOB_STATUS" ]; then
         if [ "$_rc" -eq 0 ]; then
-          printf 'PASS\t0\t%s\t\n' "$SECONDS" > "$JOB_STATUS"
+          printf 'PASS\t0\t%s\t%s\n' "$SECONDS" "${JOB_NOTE:-}" > "$JOB_STATUS"
         else
           printf 'FAIL\t%s\t%s\texit %s\n' "$_rc" "$SECONDS" "$_rc" > "$JOB_STATUS"
         fi
@@ -424,6 +513,7 @@ job_web() {  # $1 = ci when npm ci must run first; WEB_MODE (full or related) an
     local _files=() _f
     while IFS= read -r _f; do [ -n "$_f" ] && _files+=("$_f"); done < <(tail -n +2 "$WEB_PLAN")
     in_dir web step "$TIMEOUT_WEB_TEST" "web: vitest related ($WEB_REASON)" \
+      node scripts/process-group.mjs --timeout-ms "$((TIMEOUT_WEB_TEST * 1000))" -- \
       npx --no -- vitest related --run --passWithNoTests ${_files[@]+"${_files[@]}"}
   else
     in_dir web step "$TIMEOUT_WEB_TEST" "web: vitest run" npm test
@@ -453,43 +543,144 @@ job_sdk_ts() {
   in_dir sdk/ts step "$TIMEOUT_OTHER" "sdk/ts: bun test" bun test
 }
 
+# Every Go group runs through the partitioned runner, inside the same timeout (#12765). For a ./<dir>/... that covers
+# internal/assistant, whose serial run alone outgrew the budget, it runs that package's tests in go_partitions.py's
+# partitions beside the other packages, and for ./... both partitioned packages' as test-server.sh does; any other
+# group it execs exactly as given (internal/node/... too: its TestMain splits it). Without python3 (an --all run,
+# already failing for it) go test runs directly.
+GO_RUNNER=../scripts/test/go_test_partitioned.py  # from server/
 job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for ./...
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
-  local _pattern _label _inner
+  local _pattern _label _inner _go=(go)
   if [ "$1" = ALL ]; then _pattern=./...; _label="go test ./..."; else _pattern="./$1/..."; _label="go test ./$1/..."; fi
   _inner=$((TIMEOUT_GO_TEST - 10)); [ "$_inner" -lt 5 ] && _inner=5
-  in_dir server step "$TIMEOUT_GO_TEST" "$_label" go test -count=1 -timeout "${_inner}s" "$_pattern"
+  [ "$HAVE_PY" -eq 1 ] && _go=(python3 -B "$GO_RUNNER" go)
+  in_dir server step "$TIMEOUT_GO_TEST" "$_label" "${_go[@]}" test -count=1 -timeout "${_inner}s" "$_pattern"
 }
 
-# The server's repo-wide guards: tests that read other packages' source, go list output, the migrations or sdk/go, so
-# a change anywhere under server/ or sdk/go/ can fail them while go test on the touched packages passes (#1936 broke
-# the lazyre guard on main that way). The list is curated, not every *guard*_test.go: internal/node's pathguard and
-# writeguard tests and internal/hub's ownership_guard_test.go test their own package's behaviour. GO_GUARD_PKGS run
-# whole; GO_GUARD_TESTS names the guard tests of GO_GUARD_TEST_PKGS, whose other tests are slow or need Postgres.
-GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins)
-GO_GUARD_TEST_PKGS=(./internal/hub ./internal/assistant)
+# The server's repo-wide guards: tests that read other packages' source, go list output, the migrations or sdk/go, or
+# that pin what other packages render, so a change anywhere under server/ or sdk/go/ can fail them while go test on the
+# touched packages passes (#1936 broke the lazyre guard on main that way). A server change tests only its own group's
+# subtree (./internal/<x>/...), so these run for every one of them (#12842, #10615):
+#   - lazyre, archguard, tzguard and plugins, and the hub's and the assistant's architecture tests, which read source,
+#     go list output, the migrations or sdk/go;
+#   - internal/i18n (its tests walk the whole module for hard-coded text and for keys its call sites use) and
+#     internal/prompts (its tests walk the other packages for the code that offers each MCP tool, and read
+#     docs/assistant/prompts.md);
+#   - TestOneBuild (internal/update: no file builds differently with the release tags) and each program's link guard
+#     (cmd/persona-hub, cmd/persona-manager, cmd/persona-node: go list -deps on every platform they ship for);
+#   - the hub's and the assistant's cross-package contract tests: the prompt and MCP tool goldens (TestGolden.*), the
+#     wire samples, the route scopes and extension route bounds, the prompt and instruction size budgets, and the
+#     contracts of the model purposes, repository guidance and start paths. Their packages render, route or start what
+#     other packages define, so a change there fails them.
+# The list is curated, not every *guard*_test.go: internal/node's pathguard and writeguard tests and internal/hub's
+# ownership_guard_test.go test their own package's behaviour. GO_GUARD_PKGS run whole; GO_GUARD_TESTS names the tests of
+# GO_GUARD_TEST_PKGS that run, since their other tests are slow or need Postgres. go test -run silently matches nothing
+# once a listed test is renamed, so scripts/test/test_check_fast_guards.py fails when an entry names no func Test... of
+# those packages, or a listed package directory is gone. Every test runs with -count=1, as the other go steps do.
+GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts)
+GO_GUARD_TEST_PKGS=(./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update ./cmd/persona-hub
+  ./cmd/persona-manager ./cmd/persona-node)
 GO_GUARD_TESTS='^(TestHubAnswersOnlyItsOwnRoutes|TestHubDoesNotImportTheManager|TestHubCallsNoModel|TestHubStoreStaysSmall'\
 '|TestTheHubOpensNoneOfTheManagersFiles|TestStoresTouchTheirOwnTables|TestSettingsKeysAreOneSidesOwn'\
-'|TestTheLaunchersSealedFieldsAreReSealed|TestPlacesThatSealAreKnown)$'
+'|TestTheLaunchersSealedFieldsAreReSealed'\
+'|TestOneBuild|TestPersonaHubDoesNotLinkTheManager|TestPersonaManagerDoesNotLinkTheHub'\
+'|TestPersonaNodeDoesNotLinkTheHubOrTheManager'\
+'|TestGolden.*|TestNoWholeListMCPToolGoldens|TestWireSamples|TestRouteScopes|TestEveryExtensionRouteIsBounded'\
+'|TestPromptSizeRatchet|TestSupervisionPolicySizeBudget|TestModelPurposesDescribeThemselves'\
+'|TestRepositoryRetrievalGuidanceContract|TestEveryStartPathIsSupervisedOrOptedOut)$'
 
 # job_go_guards runs both guard commands, the second one also when the first failed, so one run names every failure.
+# In diff mode the first runs with CI_BASE_SHA set to the merge-base check-fast resolved, so archguard's
+# TestDomainLayers holds each domain count to the lower of its baseline and its count there, as the sleep ratchet's
+# --base does; --all is a full-tree run, held to the baseline only.
+# Under the assistant component rule (assistant_plan, #22548) the second command leaves out the assistant root package:
+# its guard tests are root package tests, and compiling them is the cost the rule saves.
 job_go_guards() {
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
-  local _inner=$((TIMEOUT_GO_TEST - 10)) _rc=0
+  local _inner=$((TIMEOUT_GO_TEST - 10)) _rc=0 _base="" _pkgs=() _p
   [ "$_inner" -lt 5 ] && _inner=5
-  in_dir server step "$TIMEOUT_GO_TEST" "go test ${GO_GUARD_PKGS[*]}" \
-    go test -count=1 -timeout "${_inner}s" "${GO_GUARD_PKGS[@]}" || _rc=$?
-  in_dir server step "$TIMEOUT_GO_TEST" "go test -run <guard tests> ${GO_GUARD_TEST_PKGS[*]}" \
-    go test -count=1 -timeout "${_inner}s" -run "$GO_GUARD_TESTS" "${GO_GUARD_TEST_PKGS[@]}" || _rc=$?
+  [ "$ALL" -eq 1 ] || _base=$MB
+  for _p in "${GO_GUARD_TEST_PKGS[@]}"; do
+    [ "$ASSISTANT_RULE" = components ] && [ "$_p" = "./$ASSISTANT_ROOT" ] && continue
+    _pkgs+=("$_p")
+  done
+  in_dir server step "$TIMEOUT_GO_TEST" "CI_BASE_SHA=$_base go test ${GO_GUARD_PKGS[*]}" \
+    env "CI_BASE_SHA=$_base" go test -count=1 -timeout "${_inner}s" "${GO_GUARD_PKGS[@]}" || _rc=$?
+  in_dir server step "$TIMEOUT_GO_TEST" "go test -run <guard tests> ${_pkgs[*]}" \
+    go test -count=1 -timeout "${_inner}s" -run "$GO_GUARD_TESTS" "${_pkgs[@]}" || _rc=$?
   return "$_rc"
 }
 
-job_go_build() {
+# job_go_fmt runs scripts/ci/gofmt.py on the changed .go files under server/ and sdk/go/ (GO_FMT_FILES), the trees CI's
+# Go formatting step covers; --all checks both trees whole, as CI does (#12894). gofmt parses files and compiles nothing,
+# so the job takes no go slot. A deleted file is in the diff too; only the files there now are checked.
+job_go_fmt() {  # $1 = ALL for the whole of server/ and sdk/go/, else GO_FMT_FILES
+  [ "$HAVE_PY" -eq 1 ] || skip "python3 not found"
+  have gofmt || skip "gofmt not found (it comes with Go)"
+  local _files=() _f
+  if [ "$1" = ALL ]; then
+    for _f in server sdk/go; do [ -d "$_f" ] && _files+=("$_f"); done
+    [ "${#_files[@]}" -gt 0 ] || skip "no server/ or sdk/go/ here"
+  else
+    for _f in ${GO_FMT_FILES[@]+"${GO_FMT_FILES[@]}"}; do [ -f "$_f" ] && _files+=("$_f"); done
+    [ "${#_files[@]}" -gt 0 ] || skip "every changed .go file is deleted"
+  fi
+  step "$TIMEOUT_OTHER" "python3 scripts/ci/gofmt.py (${#_files[@]} path(s))" python3 -B scripts/ci/gofmt.py "${_files[@]}"
+}
+
+# job_go_vet vets the whole server module, then each changed package group for Windows (GO_VET_GROUPS: <top>/<name>, or
+# . for the whole module; --all: the whole module), the second step also when the first failed, so one run names every
+# finding (#12894). -ldflags= clears a link flag GOFLAGS may carry and keeps the rest, as scripts/ci/server.sh does. The
+# Windows step names its environment through env, so its rerun line and --compare-main's rerun at the base keep it.
+# A group with no package that builds for Windows (every file of scripts/fleetsoak is //go:build unix, of
+# cmd/password-wasm js && wasm), or whose directory is gone, is left out of the Windows step: given only such groups,
+# go vet says "no packages to vet" (or that the directory does not exist) and exits 1, where CI's ./... passes over
+# them. With no group left, the step does not run. The PASS line names each group left out (JOB_NOTE).
+job_go_vet() {  # $1 = ALL for the whole module on both platforms, else GO_VET_GROUPS
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
-  in_dir server step "$TIMEOUT_GO_TEST" "go build ./..." go build ./...
+  local _rc=0 _g _windows=() _none=()
+  in_dir server step "$TIMEOUT_GO_TEST" "go vet ./..." go vet -ldflags= ./... || _rc=$?
+  if [ "$1" = ALL ] || arr_has . ${GO_VET_GROUPS[@]+"${GO_VET_GROUPS[@]}"}; then
+    _windows=(./...)
+  else
+    for _g in ${GO_VET_GROUPS[@]+"${GO_VET_GROUPS[@]}"}; do
+      if [ ! -d "server/$_g" ] || no_windows_package "./$_g/..."; then
+        _none+=("./$_g/...")
+      else
+        _windows+=("./$_g/...")
+      fi
+    done
+  fi
+  if [ "${#_none[@]}" -gt 0 ]; then
+    JOB_NOTE="windows vet left out ${_none[*]}: no package there builds for windows"
+    echo "$JOB_NOTE"
+  fi
+  if [ "${#_windows[@]}" -gt 0 ]; then
+    in_dir server step "$TIMEOUT_GO_TEST" "GOOS=windows go vet ${_windows[*]}" \
+      env GOOS=windows GOARCH=amd64 go vet -ldflags= "${_windows[@]}" || _rc=$?
+  fi
+  return "$_rc"
+}
+
+# no_windows_package <pattern> is true when go list, run in server/ for GOOS=windows, lists nothing for the pattern and
+# says it matched no packages. Any other answer, an error or a timeout included, is false: the group is vetted, and vet
+# reports what is wrong. go list compiles nothing, so it runs outside the go slot.
+no_windows_package() {
+  local _out
+  _out=$(cd server && "$TIMEOUT_BIN" -k 5s "$TIMEOUT_OTHER" env GOOS=windows GOARCH=amd64 go list "$1" 2>&1) || return 1
+  [ "$_out" = "go: warning: \"$1\" matched no packages" ]
+}
+
+job_go_build() {  # $1 = a package dir to build (internal/assistant), or empty for ./...
+  [ "$HAVE_GO" -eq 1 ] || skip "go not found"
+  JOB_SLOT=go
+  local _pattern=./...
+  [ -n "$1" ] && _pattern="./$1"
+  in_dir server step "$TIMEOUT_GO_TEST" "go build $_pattern" go build "$_pattern"
 }
 
 job_sdk_go() {  # sdk/go is its own Go module (its own go.mod), not part of server/.
@@ -513,7 +704,9 @@ job_i18n() {
     python3 -B test_android_slot_order.py || return $?
   in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_slot_order.py" python3 -B android_slot_order.py || return $?
   in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_token_baseline.py" python3 -B android_token_baseline.py || return $?
-  in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_motion_baseline.py" python3 -B android_motion_baseline.py
+  in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_motion_baseline.py" python3 -B android_motion_baseline.py || return $?
+  in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_compose_budget.py" python3 -B android_compose_budget.py || return $?
+  in_dir scripts/app step "$TIMEOUT_OTHER" "scripts/app: android_nested_throwables.py" python3 -B android_nested_throwables.py
 }
 
 job_external_refs() {
@@ -541,15 +734,20 @@ job_scripts_test() {  # $1 = scripts/<dir>/test_<name>.py, run from its director
 # last so the summary's log tail names them. Any failure makes the job a FAIL; only timeouts make it a TIMEOUT.
 job_scripts_all() {
   [ "$HAVE_PY" -eq 1 ] || skip "python3 not found"
-  local _t _rc _failed=() _timed_out=()
+  local _t _rc _failed=() _timed_out=() _out="$WORK/job.${JOB_I:-x}.steps.log" _from
   for _t in "${SCRIPT_TESTS[@]}"; do
     echo "+ $_t (timeout ${TIMEOUT_OTHER}s)"
-    ( cd "$(dirname "$_t")" && "$TIMEOUT_BIN" -k 5s "$TIMEOUT_OTHER" python3 -B -m unittest -q "$(basename "$_t" .py)" ) 4>&- 2>&1
-    _rc=$?
+    # Into the job's steps log too, so a failed suite is recorded like a step (record_step) and gets its rerun line.
+    _from=0; [ -f "$_out" ] && _from=$(wc -c < "$_out")
+    ( cd "$(dirname "$_t")" && "$TIMEOUT_BIN" -k 5s "$TIMEOUT_OTHER" python3 -B -m unittest -q "$(basename "$_t" .py)" ) \
+      4>&- 2>&1 | tee -a "$_out" 4>&-
+    _rc=${PIPESTATUS[0]}
     case "$_rc" in
       0) ;;
-      124|137) _timed_out+=("$_t") ;;
-      *) _failed+=("$_t") ;;
+      124|137) _timed_out+=("$_t")
+        ( cd "$(dirname "$_t")" && record_step TIMEOUT "$_rc" "$_from" "$_t" python3 -B -m unittest -q "$(basename "$_t" .py)" ) ;;
+      *) _failed+=("$_t")
+        ( cd "$(dirname "$_t")" && record_step FAIL "$_rc" "$_from" "$_t" python3 -B -m unittest -q "$(basename "$_t" .py)" ) ;;
     esac
   done
   echo "${#SCRIPT_TESTS[@]} suite(s): ${#_failed[@]} failed, ${#_timed_out[@]} timed out"
@@ -580,7 +778,8 @@ job_migration_freeze() {
 }
 
 # job_sleep_ratchet counts fixed time.Sleep calls in Go tests. In diff mode the base is the merge-base check-fast
-# already resolved (so --base agrees); --all resolves the default branch itself.
+# already resolved (so --base agrees), which also holds each changed file to its count there. --all is a full-tree run:
+# counts are held to the baseline only, and the ratchet resolves the default branch itself for its never-raise check.
 job_sleep_ratchet() {
   [ "$HAVE_PY" -eq 1 ] || skip "python3 not found"
   if [ "$ALL" -eq 1 ]; then
@@ -667,8 +866,9 @@ plan_reset() {
   CORE_FAIL=0
   WEB=0; SDKTS=0; ANDROID=0; PRNEEDS=0; EXTSCHEMA=0; SERVER_BUILD=0; APPLE=0; UNMAPPED=0; GO_GUARDS=0
   SITE=0; SDKGO=0; EXTREFS=0; SDKBUNDLE=0; WEB_INSTALL=0; DENO_ADAPTER=0
-  INTEG=(); GO_GROUPS=(); UNMAPPED_FILES=(); SCRIPT_TESTS=(); TABLE_SUITES=()
+  INTEG=(); GO_GROUPS=(); UNMAPPED_FILES=(); SCRIPT_TESTS=(); TABLE_SUITES=(); GO_FMT_FILES=(); GO_VET_GROUPS=()
   CORE_MISSING=(); INFO=()
+  ASSISTANT_PATHS=(); ASSISTANT_ROOT_READER=0; ASSISTANT_RULE=""; ASSISTANT_OTHER=""
   JOB_NAME=(); JOB_FN=(); JOB_ARG=(); JOB_LOG=(); JOB_STATUS=()
 }
 plan_reset
@@ -683,20 +883,13 @@ core_missing() {  # --all treats a missing core toolchain as a failure; diff mod
   fi
 }
 
-if [ "$ALL" -eq 1 ]; then
-  echo "check-fast: --all, running every local fast check (iOS/macOS and Postgres suites excluded)"
-elif [ -n "$CHANGED_FROM" ]; then
-  if [ "$CHANGED_FROM" = - ]; then CHANGED=$(sed '/^$/d' | sort -u); else CHANGED=$(sed '/^$/d' "$CHANGED_FROM" | sort -u); fi
-  if [ -z "$CHANGED" ]; then
-    echo "check-fast: no paths listed in $CHANGED_FROM; nothing to check."
-    exit 0
-  fi
-  [ "$EACH" -eq 1 ] || echo "check-fast: $(printf '%s\n' "$CHANGED" | wc -l | tr -d ' ') listed file(s) from $CHANGED_FROM"
-else
-  # Without --base: the clone's default branch, from local refs only so the script works offline. origin/HEAD is
-  # set at clone time and can name a branch that is gone since, so it counts only if it resolves to a commit. Its
-  # symbolic target names the base in the output; an origin/HEAD that is a plain ref is used as it is. Full ref
-  # names: a local branch called origin/main would otherwise shadow the remote-tracking one.
+# resolve_base sets BASE_REF and MB, the merge-base the diff starts from (exit 2 when there is none).
+# Without --base: the clone's default branch, from local refs only so the script works offline. origin/HEAD is set at
+# clone time and can name a branch that is gone since, so it counts only if it resolves to a commit. Its symbolic
+# target names the base in the output; an origin/HEAD that is a plain ref is used as it is. Full ref names: a local
+# branch called origin/main would otherwise shadow the remote-tracking one.
+resolve_base() {
+  local _head _ref
   if [ -z "$BASE_REF" ]; then
     _head=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || _head=refs/remotes/origin/HEAD
     for _ref in "$_head" refs/remotes/origin/main refs/remotes/origin/master; do
@@ -715,13 +908,38 @@ else
     exit 2
   fi
   MB=$(git merge-base HEAD "$BASE_REF" 2>/dev/null) || { echo "check-fast: no merge-base with $BASE_REF" >&2; exit 2; }
-  # Committed since the merge-base, plus staged/unstaged/untracked work, so the script works before a commit too.
-  CHANGED=$({
+}
+
+# changed_files prints the paths changed since the merge-base: committed since then, plus staged/unstaged/untracked
+# work, so the script works before a commit too.
+changed_files() {
+  {
     git diff --name-only --no-renames -z "$MB" HEAD
     git diff --name-only --no-renames -z HEAD
     git diff --cached --name-only --no-renames -z
     git ls-files --others --exclude-standard -z
-  } | tr '\0' '\n' | sed '/^$/d' | sort -u)
+  } | tr '\0' '\n' | sed '/^$/d' | sort -u
+}
+
+COMPARE_CHANGED=""  # the change's paths, for --compare-main's EDITED verdicts
+if [ "$ALL" -eq 1 ]; then
+  echo "check-fast: --all, running every local fast check (iOS/macOS and Postgres suites excluded)"
+  # --all plans no diff, but --compare-main needs the merge base to rerun at and the change's files to attribute by.
+  if [ "$COMPARE" -gt 0 ]; then
+    resolve_base
+    COMPARE_CHANGED=$(changed_files)
+  fi
+elif [ -n "$CHANGED_FROM" ]; then
+  if [ "$CHANGED_FROM" = - ]; then CHANGED=$(sed '/^$/d' | sort -u); else CHANGED=$(sed '/^$/d' "$CHANGED_FROM" | sort -u); fi
+  if [ -z "$CHANGED" ]; then
+    echo "check-fast: no paths listed in $CHANGED_FROM; nothing to check."
+    exit 0
+  fi
+  [ "$EACH" -eq 1 ] || echo "check-fast: $(printf '%s\n' "$CHANGED" | wc -l | tr -d ' ') listed file(s) from $CHANGED_FROM"
+else
+  resolve_base
+  CHANGED=$(changed_files)
+  COMPARE_CHANGED=$CHANGED
   if [ -z "$CHANGED" ]; then
     echo "check-fast: no changes since $(git rev-parse --short "$MB") ($BASE_REF); nothing to check."
     exit 0
@@ -745,6 +963,7 @@ web_plan() {
 # under --each many listed paths share one (spec/fixtures/*). runtime_named's lines are read once per run too.
 READER_CACHE=()
 RUNTIME_NAMED=""; RUNTIME_NAMED_READ=0
+SUITE_CACHE=(); SUITE_IS_SUITE=()
 readers_of() {
   local _i=0
   while [ "$_i" -lt "${#READER_CACHE[@]}" ]; do
@@ -807,9 +1026,21 @@ else
         integration:*) _p=${_c#integration:}; arr_has "$_p" "${INTEG[@]:-}" || INTEG+=("$_p") ;;
         sdk-ts) SDKTS=1 ;;
         deno-adapter) DENO_ADAPTER=1 ;;
-        go-package:*) _g=${_c#go-package:}; arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g") ;;
+        go-package:*)
+          _g=${_c#go-package:}
+          # A diff includes the old path of a moved or deleted package. --changed-from also plans hypothetical paths.
+          if [ -d "server/$_g" ] || [ -n "$CHANGED_FROM" ]; then
+            arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g")
+            # The assistant component rule (assistant_plan, #22548) looks at which package each of these is in.
+            [ "$_g" = internal/assistant ] && ASSISTANT_PATHS+=("$f")
+          fi ;;
         server-build) SERVER_BUILD=1 ;;
-        go-guards) GO_GUARDS=1 ;;
+        go-guards)
+          GO_GUARDS=1
+          # A server/ or sdk/go/ path outside internal/assistant keeps the assistant root package's tests (assistant_plan).
+          if [ -z "$ASSISTANT_OTHER" ] && [ "${f#server/"$ASSISTANT_ROOT"/}" = "$f" ]; then ASSISTANT_OTHER=$f; fi ;;
+        go-vet:*) _g=${_c#go-vet:}; arr_has "$_g" "${GO_VET_GROUPS[@]:-}" || GO_VET_GROUPS+=("$_g") ;;
+        go-fmt) GO_FMT_FILES+=("$f") ;;
         sdk-go) SDKGO=1 ;;
         android) ANDROID=1 ;;
         pr-needs-issue) PRNEEDS=1 ;;
@@ -902,9 +1133,39 @@ client_named() {
   CLIENT_NAMED_READ=1
 }
 
+# go_reader_add adds the package directory of a server test that reads a changed input to the Go groups. One in the
+# assistant root package keeps that package's tests in the plan (assistant_plan below).
+go_reader_add() {
+  [ -n "$1" ] || return 0
+  [ "$1" = internal/assistant ] && ASSISTANT_ROOT_READER=1
+  arr_has "$1" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$1")
+}
+
 # Repository inputs that server tests read (the extra paths in server-test.yml's filter): a change to one also runs go
 # test on the packages that read it. Each regex matches the input as a path string or as filepath.Join elements.
 if [ "$ALL" -eq 0 ]; then
+  if [ "$EACH" -eq 1 ] && [ -f "$WORK/reader-plans.bin" ]; then
+    # The --each reader index was built from this frozen path list before any
+    # plan was made. Each record still belongs to exactly one path.
+    IFS= read -r -d '' _reader_path <&9 &&
+      IFS= read -r -d '' _server_named <&9 &&
+      IFS= read -r -d '' _runtime_named <&9 || {
+      echo "check-fast: the per-path reader index ended before $_each; no plan made" >&2
+      exit 2
+    }
+    if [ "$_reader_path" != "$CHANGED" ]; then
+      echo "check-fast: the per-path reader index names $_reader_path instead of $CHANGED; no plan made" >&2
+      exit 2
+    fi
+    while IFS= read -r _g; do go_reader_add "$_g"; done <<< "$_server_named"
+    while IFS= read -r _pkg; do
+      [ -n "$_pkg" ] || continue
+      case "$_pkg" in
+        sdk/ts) SDKTS=1 ;;
+        *) _pkg=${_pkg#integrations/}; arr_has "$_pkg" "${INTEG[@]:-}" || INTEG+=("$_pkg") ;;
+      esac
+    done <<< "$_runtime_named"
+  else
   READER_RES=(); _client=0
   while IFS= read -r f; do
     _re=""
@@ -922,19 +1183,16 @@ if [ "$ALL" -eq 0 ]; then
   for _re in "${READER_RES[@]:-}"; do
     [ -n "$_re" ] || continue
     readers_of "$_re"
-    while IFS= read -r _g; do
-      [ -n "$_g" ] && { arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g"); }
-    done < "$READERS_FILE"
+    while IFS= read -r _g; do go_reader_add "$_g"; done < "$READERS_FILE"
   done
   # Client sources the Go contract tests read (internal/proto reads "apple/Shared/Models.swift"): only a test that names
   # the whole path in quotes counts, not a longer string that mentions it (client_named).
   if [ "$_client" -eq 1 ]; then
     client_named
     printf '%s\n' "$CHANGED" | LC_ALL=C grep -E '^(apple|android)/' > "$WORK/client-changed.txt"
-    while IFS= read -r _g; do
-      [ -n "$_g" ] && { arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g"); }
-    done < <(LC_ALL=C awk -F '\t' 'NR == FNR { changed[$0] = 1; next } $1 in changed { print $2 }' \
+    while IFS= read -r _g; do go_reader_add "$_g"; done < <(LC_ALL=C awk -F '\t' 'NR == FNR { changed[$0] = 1; next } $1 in changed { print $2 }' \
                "$WORK/client-changed.txt" "$CLIENT_NAMED" | LC_ALL=C sort -u)
+  fi
   fi
 fi
 
@@ -957,7 +1215,7 @@ runtime_named() {
 }
 
 # A changed spec/ or schema/ path also runs the runtime packages that read it: the path itself, or a directory it is in.
-if [ "$ALL" -eq 0 ] && printf '%s\n' "$CHANGED" | grep -qE '^(spec|schema)/'; then
+if [ "$ALL" -eq 0 ] && [ "$EACH" -eq 0 ] && printf '%s\n' "$CHANGED" | grep -qE '^(spec|schema)/'; then
   # Not in $( ): a failed search must stop this shell, not a subshell.
   if [ "$RUNTIME_NAMED_READ" -eq 0 ]; then
     runtime_named > "$WORK/runtime-named.txt"
@@ -988,6 +1246,152 @@ if [ "$ALL" -eq 0 ] && [ "$DENO_ADAPTER" -eq 1 ]; then
   fi
 fi
 
+# The assistant component rule (#22548). ./internal/assistant/... holds the root package, whose test binary takes about
+# a minute and 17 GiB to compile, and its component packages, which the root package imports. A diff whose server/
+# and sdk/go/ paths are all in component packages under server/internal/assistant/ runs, in place of that subtree, go
+# test on each changed component's subtree and on the packages under internal/assistant whose tests link one of them
+# (they import it directly or through other packages of the module, inside internal/assistant or not; never through
+# the root package), then go build ./internal/assistant, so the root package still has to compile. The root package's
+# tests, the guard and contract tests the repo-wide guard job runs there included, are left to the PR gate
+# (scripts/ci/affected.sh: its Go packages are every importer of a changed one, the root package among them) and to
+# CI on main. The whole subtree runs as before when a changed path is in the root package, when a server/ or sdk/go/
+# path outside internal/assistant changes too (ASSISTANT_OTHER: that change still needs the root's guard and contract
+# tests), when a root test reads a changed input (go_reader_add), when the module path cannot be read, or on request
+# (CHECK_FAST_ASSISTANT_ROOT_TESTS=1, --assistant-root-tests). An INFO line names the rule that applied.
+
+# assistant_package prints the package directory (relative to server/) a path under server/internal/assistant/ counts
+# for: its directory, cut at the first testdata, .* or _* directory (go leaves those out), then the nearest one with a
+# .go file in it (an embedded or other non-Go directory belongs to the package above it). A .go path names its own
+# directory even when it is gone, as a deleted package's file does.
+assistant_package() {
+  local _dir=${1%/*} _cut=server/$ASSISTANT_ROOT _rest _part _parts _go
+  _rest=${_dir#server/$ASSISTANT_ROOT}; _rest=${_rest#/}
+  IFS=/ read -r -a _parts <<< "$_rest"
+  for _part in ${_parts[@]+"${_parts[@]}"}; do
+    case "$_part" in testdata|.*|_*) break ;; esac
+    _cut="$_cut/$_part"
+  done
+  _dir=$_cut
+  while [ "$_dir" != "server/$ASSISTANT_ROOT" ]; do
+    case "$1" in "$_dir"/*.go) [ "${1%/*}" = "$_dir" ] && break ;; esac
+    for _go in "$_dir"/*.go; do break; done
+    [ -e "$_go" ] && break
+    _dir=${_dir%/*}
+  done
+  printf '%s\n' "${_dir#server/}"
+}
+
+# assistant_edges writes ASSISTANT_EDGES once a run: "<importer dir><tab><imported dir><tab><1 if only a _test.go
+# imports it, else 0>" for each import of a package of the server module by a .go file under server/, outside a //
+# comment line and outside the directories go leaves out (testdata, .*, _*). One git grep of the whole module: a
+# package under internal/assistant can reach a component through one outside it (kblark's tests import
+# internal/modules/all, which imports assistant/kernel).
+ASSISTANT_EDGES=""; ASSISTANT_EDGES_READ=0
+assistant_edges() {
+  [ "$ASSISTANT_EDGES_READ" -eq 1 ] && return 0
+  ASSISTANT_EDGES="$WORK/assistant-edges.txt"
+  search "the server packages that import each other" "$WORK/assistant-imports.txt" \
+    -nF "\"$1/" -- "server/*.go"
+  LC_ALL=C grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' "$WORK/assistant-imports.txt" | LC_ALL=C awk -v mod="$1/" '
+    {
+      file = $0; sub(/:.*/, "", file)
+      if (file ~ /\/(testdata|[._][^\/]*)\//) next
+      name = file; sub(/.*\//, "", name)
+      if (name ~ /^[._]/) next
+      dir = file; sub(/\/[^\/]*$/, "", dir); sub(/^server\//, "", dir)
+      test = (name ~ /_test\.go$/) ? 1 : 0
+      text = $0; sub(/^[^:]*:[0-9]+:/, "", text)
+      while (match(text, /"[^"]*"/)) {
+        imported = substr(text, RSTART + 1, RLENGTH - 2)
+        text = substr(text, RSTART + RLENGTH)
+        if (index(imported, mod) == 1) print dir "\t" substr(imported, length(mod) + 1) "\t" test
+      }
+    }' | LC_ALL=C awk -F '\t' '  # one non-test file of a package that imports another makes it a non-test importer
+      { key = $1 "\t" $2; if (!(key in seen) || $3 == 0) seen[key] = $3 }
+      END { for (key in seen) print key "\t" seen[key] }' | LC_ALL=C sort > "$ASSISTANT_EDGES"
+  ASSISTANT_EDGES_READ=1
+}
+
+assistant_plan() {
+  local _f _p _module="" _components=() _tested _g _groups=() _gone=()
+  ASSISTANT_RULE=root
+  if [ "$ASSISTANT_ROOT_TESTS" -eq 1 ]; then
+    INFO+=("INFO  assistant: the root package's tests run, on request (CHECK_FAST_ASSISTANT_ROOT_TESTS=1 or --assistant-root-tests; #22548)")
+    return 0
+  fi
+  for _f in "${ASSISTANT_PATHS[@]}"; do
+    _p=$(assistant_package "$_f")
+    if [ "$_p" = "$ASSISTANT_ROOT" ]; then
+      INFO+=("INFO  assistant: $_f is in the root package, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+      return 0
+    fi
+    arr_has "$_p" "${_components[@]:-}" || _components+=("$_p")
+  done
+  if [ -n "$ASSISTANT_OTHER" ]; then
+    INFO+=("INFO  assistant: $ASSISTANT_OTHER changes too, outside $ASSISTANT_ROOT, and the root package's guard and contract tests check it, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  if [ "$ASSISTANT_ROOT_READER" -eq 1 ]; then
+    INFO+=("INFO  assistant: a test of the root package reads a changed file, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  [ -f server/go.mod ] && _module=$(LC_ALL=C sed -n 's/^module[[:space:]]*//p' server/go.mod | LC_ALL=C sed -n '1{s/["[:space:]]//g;p;}')
+  if [ -z "$_module" ]; then
+    INFO+=("INFO  assistant: server/go.mod names no module to find the importers by, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  assistant_edges "$_module"
+  # The changed components, then every package under internal/assistant that imports one of the packages found so far,
+  # except the root package. A package anywhere in the module leads further when a non-test file of it imports one
+  # (a package's tests are not imported), except the root package. Then the ones under another one found are
+  # dropped, since ./<dir>/... covers them.
+  _tested=$(LC_ALL=C awk -F '\t' -v seeds="${_components[*]}" -v root="$ASSISTANT_ROOT" '
+    { k = ++count[$2]; importer[$2, k] = $1; testonly[$2, k] = $3 }
+    END {
+      n = split(seeds, s, " ")
+      for (i = 1; i <= n; i++) { tested[s[i]] = 1; led[s[i]] = 1; queue[++tail] = s[i] }
+      for (head = 1; head <= tail; head++) {
+        cur = queue[head]
+        for (k = 1; k <= count[cur]; k++) {
+          p = importer[cur, k]
+          if (p == root) continue
+          if (index(p, root "/") == 1) tested[p] = 1
+          if (testonly[cur, k] == 0 && !(p in led)) { led[p] = 1; queue[++tail] = p }
+        }
+      }
+      for (p in tested) print p
+    }' "$ASSISTANT_EDGES" | LC_ALL=C sort -u)
+  # Groups under internal/assistant already planned (a component test that reads a changed input) join them.
+  for _g in "${GO_GROUPS[@]}"; do
+    case "$_g" in
+      "$ASSISTANT_ROOT") ;;
+      "$ASSISTANT_ROOT"/*) _tested="$_tested"$'\n'"$_g" ;;
+      *) _groups+=("$_g") ;;
+    esac
+  done
+  # A deleted or moved component's directory is gone: go test ./<gone>/... would fail to set up (in diff mode; the
+  # go-package rule leaves gone groups out the same way). Its importers that still name it are found and tested, and
+  # go build ./internal/assistant still has to compile without it.
+  while IFS= read -r _g; do
+    [ -n "$_g" ] || continue
+    if [ -z "$CHANGED_FROM" ] && [ ! -d "server/$_g" ]; then
+      _gone+=("./$_g/...")
+      continue
+    fi
+    _groups+=("$_g")
+  done < <(printf '%s\n' "$_tested" | LC_ALL=C sort -u | LC_ALL=C awk 'NF {
+      for (i = 1; i <= n; i++) if (index($0, kept[i] "/") == 1) next
+      kept[++n] = $0; print }')
+  GO_GROUPS=(${_groups[@]+"${_groups[@]}"})
+  ASSISTANT_RULE=components
+  INFO+=("INFO  assistant: every changed server/ and sdk/go/ path is in a component package under $ASSISTANT_ROOT (${_components[*]}): their tests and those of the packages under $ASSISTANT_ROOT that link them run, then go build ./$ASSISTANT_ROOT; the root package's tests, its guard tests included, are left to the PR gate (scripts/ci/affected.sh) and CI on main (CHECK_FAST_ASSISTANT_ROOT_TESTS=1 or --assistant-root-tests runs them here; #22548)")
+  [ "${#_gone[@]}" -eq 0 ] || INFO+=("INFO  assistant: not tested, the directory is gone: ${_gone[*]} (#22548)")
+}
+if [ "$ALL" -eq 0 ] && [ "$NO_SERVER_GO" -eq 0 ] && [ "${#ASSISTANT_PATHS[@]}" -gt 0 ] &&
+  arr_has "$ASSISTANT_ROOT" "${GO_GROUPS[@]:-}"; then
+  assistant_plan
+fi
+
 # script_test_add adds a scripts/<dir>/test_*.py that exists (a deleted one is not run); for one a dedicated job runs
 # (refs, bundle, extension schema, the android checkers) it schedules that job instead. A file that never mentions
 # unittest is a SKIP line instead, the rule of is_suite in scripts/ci/python-tests.py: python -m unittest runs no tests
@@ -1004,7 +1408,31 @@ script_test_add() {
   # Already added: every file of a large diff adds the same few suites again, and the grep below is a process each.
   arr_has "$1" "${SCRIPT_TESTS[@]:-}" && return 0
   [ -f "$1" ] || return 0
-  if ! grep -q unittest "$1"; then
+  # A path's suites are reset between --each probes, but its unittest
+  # classification is not. --each is a read-only plan, so retain that observation
+  # rather than spawning grep hundreds of times for the same tracked files.
+  if [ "$EACH" -eq 1 ]; then
+    local _i=0
+    while [ "$_i" -lt "${#SUITE_CACHE[@]}" ]; do
+      if [ "${SUITE_CACHE[$_i]}" = "$1" ]; then
+        if [ "${SUITE_IS_SUITE[$_i]}" -eq 1 ]; then
+          SCRIPT_TESTS+=("$1")
+        else
+          arr_has "SKIP  $1 (not a unittest suite)" "${INFO[@]:-}" || INFO+=("SKIP  $1 (not a unittest suite)")
+        fi
+        return 0
+      fi
+      _i=$((_i + 1))
+    done
+    local _is_suite=0
+    if grep -q unittest "$1"; then _is_suite=1; fi
+    SUITE_CACHE+=("$1")
+    SUITE_IS_SUITE+=("$_is_suite")
+    if [ "$_is_suite" -eq 0 ]; then
+      arr_has "SKIP  $1 (not a unittest suite)" "${INFO[@]:-}" || INFO+=("SKIP  $1 (not a unittest suite)")
+      return 0
+    fi
+  elif ! grep -q unittest "$1"; then
     arr_has "SKIP  $1 (not a unittest suite)" "${INFO[@]:-}" || INFO+=("SKIP  $1 (not a unittest suite)")
     return 0
   fi
@@ -1026,7 +1454,7 @@ script_test_add() {
 # scripts/ci/affected_drift.py works the same suites out on its own and compares (#11026).
 script_importers() {
   local _dir _mod _t
-  _dir=$(dirname "$1"); _mod=$(basename "$1" .py)
+  _dir=${1%/*}; _mod=${1##*/}; _mod=${_mod%.py}
   case "$_mod" in ""|*[!A-Za-z0-9_]*) return 0 ;; esac  # android-shards.py cannot be imported by name
   search "the scripts suites that import $1" "$WORK/importers-grep.txt" \
     -lE "^[[:space:]]*(from[[:space:]]+$_mod[[:space:]]+import|import[[:space:]]+([A-Za-z0-9_]+[[:space:]]*,[[:space:]]*)*$_mod([[:space:],]|\$))" \
@@ -1034,7 +1462,7 @@ script_importers() {
   while IFS= read -r _t; do
     case "${_t##*/}" in test_*.py) ;; *) continue ;; esac
     [ "$_t" != "$1" ] || continue
-    if [ "$(dirname "$_t")" = "$_dir" ] || grep -qF "$_dir" "$_t" || grep -qE "/[[:space:]]*\"${_dir##*/}\"" "$_t"; then
+    if [ "${_t%/*}" = "$_dir" ] || grep -qF "$_dir" "$_t" || grep -qE "/[[:space:]]*\"${_dir##*/}\"" "$_t"; then
       printf '%s\n' "$_t"
     fi
   done < "$WORK/importers-grep.txt"
@@ -1050,7 +1478,7 @@ else
     case "$f" in
       scripts/*/test_*.py) script_test_add "$f" ;;
       scripts/*.py|scripts/*.sh)
-        _name=$(basename "$f"); _name=${_name%.*}
+        _name=${f##*/}; _name=${_name%.*}
         _name=$(printf '%s' "$_name" | tr '-' '_')
         for _t in scripts/*/"test_$_name.py"; do script_test_add "$_t"; done
         case "$f" in *.sh) for _t in scripts/*/"test_${_name}_sh.py"; do script_test_add "$_t"; done ;; esac ;;
@@ -1138,7 +1566,15 @@ fi
 if [ "$ALL" -eq 1 ]; then
   if [ "$HAVE_GO" -eq 1 ]; then
     schedule "server go test" job_go ALL
+    schedule "server go vet" job_go_vet ALL
   else core_missing "go not found; server and sdk/go checks skipped"; fi
+  # gofmt does not depend on go being found: without gofmt (or python3) the job is a SKIP line naming it.
+  schedule "gofmt (server, sdk/go)" job_go_fmt ALL
+elif [ "$NO_SERVER_GO" -eq 1 ]; then
+  if [ "${#GO_GROUPS[@]}" -gt 0 ] || [ "$SERVER_BUILD" -eq 1 ] || [ "$GO_GUARDS" -eq 1 ] || [ "${#GO_VET_GROUPS[@]}" -gt 0 ]; then
+    INFO+=("INFO  server go test, build, guards and vet: left to the caller (--no-server-go)")
+  fi
+  if [ "${#GO_FMT_FILES[@]}" -gt 0 ]; then schedule "gofmt (changed files)" job_go_fmt ""; fi
 else
   if [ "${#GO_GROUPS[@]}" -gt 0 ]; then
     if [ "$HAVE_GO" -eq 1 ]; then
@@ -1150,9 +1586,22 @@ else
   if [ "$SERVER_BUILD" -eq 1 ]; then
     if [ "$HAVE_GO" -eq 1 ]; then schedule "server go build ./..." job_go_build ""; else INFO+=("SKIP  server go build: go not found"); fi
   fi
+  # The assistant component rule builds the root package in place of its tests (assistant_plan, #22548).
+  if [ "$ASSISTANT_RULE" = components ]; then
+    if [ "$HAVE_GO" -eq 1 ]; then
+      schedule "server go build ./$ASSISTANT_ROOT" job_go_build "$ASSISTANT_ROOT"
+    else
+      INFO+=("SKIP  server go build ./$ASSISTANT_ROOT: go not found")
+    fi
+  fi
   if [ "$GO_GUARDS" -eq 1 ]; then
     if [ "$HAVE_GO" -eq 1 ]; then schedule "server repo-wide guards" job_go_guards ""; else INFO+=("SKIP  server repo-wide guards: go not found"); fi
   fi
+  if [ "${#GO_VET_GROUPS[@]}" -gt 0 ]; then
+    if [ "$HAVE_GO" -eq 1 ]; then schedule "server go vet" job_go_vet ""; else INFO+=("SKIP  server go vet: go not found"); fi
+  fi
+  # As under --all, gofmt does not depend on go being found; the job itself skips without gofmt.
+  if [ "${#GO_FMT_FILES[@]}" -gt 0 ]; then schedule "gofmt (changed files)" job_go_fmt ""; fi
 fi
 
 if [ "$ANDROID" -eq 1 ]; then
@@ -1198,8 +1647,8 @@ if [ "$LANES_READ" -eq 1 ] || { [ -n "$LANES_PID" ] && wait "$LANES_PID"; }; the
       scripts) continue ;;  # CI's "**": the privacy scan and the scripts suites above are its fast part
       web) [ "$WEB" -eq 1 ] && continue ;;
       server)
-        { [ "${#GO_GROUPS[@]}" -gt 0 ] || [ "$SERVER_BUILD" -eq 1 ] || [ "$GO_GUARDS" -eq 1 ] || [ "$SDKGO" -eq 1 ]; } \
-          && continue ;;
+        { [ "${#GO_GROUPS[@]}" -gt 0 ] || [ "$SERVER_BUILD" -eq 1 ] || [ "$GO_GUARDS" -eq 1 ] || [ "$SDKGO" -eq 1 ] ||
+          [ "${#GO_VET_GROUPS[@]}" -gt 0 ] || [ "${#GO_FMT_FILES[@]}" -gt 0 ]; } && continue ;;
       runtimes) { [ "${#INTEG[@]}" -gt 0 ] || [ "$SDKTS" -eq 1 ]; } && continue ;;
       apple) [ "$APPLE" -eq 1 ] && continue ;;  # its own SKIP line names it
     esac
@@ -1225,16 +1674,24 @@ if [ "$ALL" -eq 0 ]; then
   exec 8< "$WORK/table.txt"
 fi
 
-# --each: plan every listed path on its own. paths.py plans the web check of all of them in one scan (web_plan) and
-# lists the CI lanes of each in one run (plan_changes).
+# --each: plan every listed path on its own. paths.py plans the web check of all of them in one scan (web_plan),
+# lists the CI lanes of each in one run (plan_changes), and affected_drift.py's --reader-plan-each indexes the
+# tracked Go/runtime reader matches once. The per-path records below still feed the original plan_changes for each
+# path separately; ordinary diff execution retains the dynamic git-grep searches above.
 if [ "$EACH" -eq 1 ]; then
   printf '%s\n' "$CHANGED" > "$WORK/each.txt"
   if [ "$HAVE_PY" -eq 1 ] && [ -f scripts/ci/paths.py ]; then
+    if [ ! -f scripts/ci/affected_drift.py ]; then
+      echo "check-fast: --each needs scripts/ci/affected_drift.py for its indexed readers" >&2
+      exit 2
+    fi
     "$TIMEOUT_BIN" -k 5s 900 python3 scripts/ci/paths.py --web-plan-each < "$WORK/each.txt" > "$WORK/web-plans.txt" \
       || { echo "check-fast: python3 scripts/ci/paths.py --web-plan-each failed" >&2; exit 2; }
     "$TIMEOUT_BIN" -k 5s 900 python3 scripts/ci/paths.py --lanes-for-each < "$WORK/each.txt" > "$WORK/lanes-each.txt" \
       || { echo "check-fast: python3 scripts/ci/paths.py --lanes-for-each failed" >&2; exit 2; }
-    exec 6< "$WORK/web-plans.txt" 7< "$WORK/lanes-each.txt"
+    "$TIMEOUT_BIN" -k 5s 900 python3 scripts/ci/affected_drift.py --reader-plan-each < "$WORK/each.txt" \
+      > "$WORK/reader-plans.bin" || { echo "check-fast: the per-path reader index failed" >&2; exit 2; }
+    exec 6< "$WORK/web-plans.txt" 7< "$WORK/lanes-each.txt" 9< "$WORK/reader-plans.bin"
   fi
   while IFS= read -r _each <&5; do
     plan_reset
@@ -1265,9 +1722,39 @@ launch_all
 
 # --- summary --------------------------------------------------------------
 
+# rerun_lines <job> prints, for each step of the job that failed or timed out, the command that reruns just what
+# failed in it: the failing Go tests of each package, the failing unittest ids, or the step's own command
+# (scripts/ci/check_fast_compare.py rerun, from the steps record_step wrote). Nothing without python3 or the helper.
+rerun_lines() {
+  [ "$HAVE_PY" -eq 1 ] && [ -f "$COMPARE_HELPER" ] || return 0
+  "$TIMEOUT_BIN" -k 5s "$TIMEOUT_OTHER" python3 "$COMPARE_HELPER" rerun --work "$WORK" --job "$1" --root "$ROOT" \
+    2>/dev/null | sed 's/^/         rerun: /'
+}
+
+# compare_with_base reruns the failures at the merge base (and with --compare-tip at the base ref's tip) and prints
+# a verdict line for each, then one that counts them (scripts/ci/check_fast_compare.py compare). Each rerun has its
+# check's timeout; the checkouts are removed by their paths, by the helper or by on_signal.
+compare_with_base() {
+  echo
+  echo "== check-fast --compare-main =="
+  if [ "$HAVE_PY" -eq 0 ] || [ ! -f "$COMPARE_HELPER" ]; then
+    echo "check-fast --compare-main: needs python3 and $COMPARE_HELPER; nothing compared"
+    return 0
+  fi
+  printf '%s\n' "$COMPARE_CHANGED" > "$WORK/changed.txt"
+  local _tip=()
+  [ "$COMPARE" -eq 2 ] && _tip=(--tip "$(git rev-parse "${BASE_REF}^{commit}")")
+  # In the background and waited for: bash runs a trap only after the foreground command ends, so a signal during a
+  # long rerun would wait for it; wait returns at once and on_signal stops the reruns and removes the checkouts.
+  python3 "$COMPARE_HELPER" compare --work "$WORK" --root "$ROOT" --base "$MB" --base-ref "$BASE_REF" \
+    ${_tip[@]+"${_tip[@]}"} --changed "$WORK/changed.txt" --timeout-go "$TIMEOUT_GO_TEST" \
+    --timeout-other "$TIMEOUT_OTHER" --timeout-bin "$TIMEOUT_BIN" &
+  wait $!
+}
+
 echo
 echo "== check-fast summary =="
-N_PASS=0; N_FAIL=0; N_TIMEOUT=0; N_SKIP=0
+N_PASS=0; N_FAIL=0; N_TIMEOUT=0; N_SKIP=0; N_JOB_FAIL=0
 for _i in "${!JOB_NAME[@]}"; do
   _kind=""; _rc=""; _seconds=""; _detail=""  # don't inherit a previous job's values if this status file is missing
   IFS=$'\t' read -r _kind _rc _seconds _detail < "${JOB_STATUS[$_i]}"
@@ -1289,15 +1776,17 @@ for _i in "${!JOB_NAME[@]}"; do
   # The log's tail is a command's output, which need not be UTF-8: macOS sed stops at the first byte that is not
   # ("illegal byte sequence") in a UTF-8 locale, so it runs with LC_ALL=C.
   case "$_kind" in
-    PASS) echo "PASS     ${JOB_NAME[$_i]} (${_seconds}s$_waited)"; N_PASS=$((N_PASS+1)) ;;
+    PASS) echo "PASS     ${JOB_NAME[$_i]} (${_seconds}s$_waited${_detail:+; $_detail})"; N_PASS=$((N_PASS+1)) ;;
     SKIP) echo "SKIP     ${JOB_NAME[$_i]}: $_detail"; N_SKIP=$((N_SKIP+1)) ;;
     FAIL)
       echo "FAIL     ${JOB_NAME[$_i]} (${_seconds}s$_waited, $_detail); log: ${JOB_LOG[$_i]}"
       LC_ALL=C sed 's/^/         /' "${JOB_LOG[$_i]}" | tail -n 25
-      N_FAIL=$((N_FAIL+1)) ;;
+      rerun_lines "$_i"
+      N_FAIL=$((N_FAIL+1)); N_JOB_FAIL=$((N_JOB_FAIL+1)) ;;
     TIMEOUT)
       echo "TIMEOUT  ${JOB_NAME[$_i]} (${_seconds}s$_waited, $_detail); log: ${JOB_LOG[$_i]}"
       LC_ALL=C sed 's/^/         /' "${JOB_LOG[$_i]}" | tail -n 25
+      rerun_lines "$_i"
       N_TIMEOUT=$((N_TIMEOUT+1)) ;;
   esac
 done
@@ -1305,6 +1794,14 @@ for _msg in "${CORE_MISSING[@]:-}"; do
   [ -n "$_msg" ] && { echo "FAIL     core toolchain: $_msg"; N_FAIL=$((N_FAIL+1)); }
 done
 for _line in "${INFO[@]:-}"; do [ -n "$_line" ] && echo "$_line"; done
+if [ "$COMPARE" -gt 0 ]; then
+  if [ "$N_JOB_FAIL" -gt 0 ]; then
+    compare_with_base
+  else
+    echo
+    echo "check-fast --compare-main: no check failed; nothing to compare"
+  fi
+fi
 
 echo
 if [ "$N_FAIL" -gt 0 ] || [ "$CORE_FAIL" -eq 1 ]; then

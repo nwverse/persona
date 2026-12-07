@@ -1,12 +1,19 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,7 +29,7 @@ func toolCall(id, name, input string, at time.Time) proto.Item {
 }
 
 // checkFixture is a supervised to-do with one Agent (box/worker) whose latest turn is items, and a check linked to it.
-func checkFixture(t *testing.T, lang i18n.Lang) (*Service, *fakeHub, Todo, Task, *[]proto.Item) {
+func checkFixture(t *testing.T, lang i18n.Lang) (*Service, *fakeHub, Todo, schedule.Task, *[]proto.Item) {
 	t.Helper()
 	s, f, todo := scheduledTodoFixture(t)
 	f.mu.Lock()
@@ -48,18 +55,6 @@ func addCalls(f *fakeHub, items *[]proto.Item, calls ...proto.Item) {
 	f.mu.Lock()
 	*items = append(*items, calls...)
 	f.mu.Unlock()
-}
-
-func pendingFor(s *Service, todo string) []superviseSignal {
-	s.supervise.mu.Lock()
-	defer s.supervise.mu.Unlock()
-	var out []superviseSignal
-	for _, g := range s.supervise.pending {
-		if g.Todo == todo {
-			out = append(out, g)
-		}
-	}
-	return out
 }
 
 // An Agent busy with tools when its check is linked: the first run only sets the baseline. Before #11587 it compared
@@ -166,13 +161,13 @@ func TestScheduledTodoNoProgressReasonIsEvidence(t *testing.T) {
 				addCalls(f, items, toolCall("p1", "Bash", `{"command":"sleep 300"}`, now),
 					toolCall("p2", "Bash", `{"command":"sleep 300"}`, now))
 			})
-			for _, r := range []ScheduleTodoAssessment{first, second} {
+			for _, r := range []schedule.ScheduleTodoAssessment{first, second} {
 				if r.State != "no_progress" || strings.Contains(r.Reason, "working normally") {
 					t.Fatalf("the reason is not the hub's evidence: %+v", r)
 				}
 			}
 			current, _ := taskByID(s, task.ID)
-			if want := scheduleEvidence(lang, s.location(t.Context()), current.TodoProgress.Since, run.At, 2); second.Reason != want {
+			if want := schedule.ScheduleEvidence(lang, s.location(t.Context()), current.TodoProgress.Since, run.At, 2); second.Reason != want {
 				t.Fatalf("the streak's waits are not its reason: %q, want %q", second.Reason, want)
 			}
 			cur, _ := s.todoNow(todo.ID)
@@ -210,10 +205,10 @@ func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 		t.Fatalf("the floor is not the no_progress signal's: %v", s.scheduleAskAfter(cur))
 	}
 	// 136 minutes without progress.
-	sc := s.loadSchedule(t.Context())
-	sc.mu.Lock()
-	sc.tasks[sc.indexLocked(task.ID)].TodoProgress.Since = time.Now().Add(-136 * time.Minute)
-	sc.mu.Unlock()
+	sc := s.schedule().LoadSchedule(t.Context())
+	sc.Mu.Lock()
+	sc.Tasks[sc.IndexLocked(task.ID)].TodoProgress.Since = time.Now().Add(-136 * time.Minute)
+	sc.Mu.Unlock()
 	_, third := assessTodoRun(t, s, task.ID, nil)
 	if cur, _ = s.todoNow(todo.ID); third.NoProgress != 3 || cur.Supervision.State != reviewNeedsUser {
 		t.Fatalf("a stall past the floor did not reach the owner: %+v %+v", third, cur.Supervision)
@@ -236,7 +231,7 @@ func TestScheduledTodoCheckSignalNamesTheAgent(t *testing.T) {
 	if g.Kind != sigCheck || g.Report != checkNoProgressReport || g.Machine != "box" || g.Session != "worker" {
 		t.Fatalf("the check's signal is not about the task's Agent: %+v", g)
 	}
-	if g.urgent() || g.waitsOnDecision() || supervisionBatchImmediate(g) || g.id() != todo.ID+"|check:no_progress" {
+	if g.immediate() || g.waitsOnDecision() || g.id() != todo.ID+"|check:no_progress" {
 		t.Fatalf("a no-progress check jumped the supervision gap or shared a report's slot: %+v", g)
 	}
 	e, ok := s.digestEntry(t.Context(), g, "")
@@ -255,12 +250,37 @@ func TestScheduledTodoCheckSignalNamesTheAgent(t *testing.T) {
 	}
 }
 
-// agentAtWork lists todo's Agent as working, as the incident's was: an answer relayed to it would be delivered.
-func agentAtWork(f *fakeHub, todo Todo) {
-	c := idleAgent(time.Now())
-	c.MachineID, c.SessionID = todo.Agents[0].MachineID, todo.Agents[0].SessionID
-	c.Status, c.State = proto.StatusWorking, proto.StateWorking
-	f.setSessions(c.MachineID, c)
+func TestScheduledTodoCheckLarkOptionReplyGoesToSupervisor(t *testing.T) {
+	needsLarkLayer(t)
+	for _, option := range []int{0, 1} {
+		t.Run([]string{"recommended", "alternative"}[option], func(t *testing.T) {
+			s, f, todo, _, _ := conclusionService(t, false)
+			s.todoAskAfter = time.Nanosecond
+			s.stopSuperviseTimers()
+			task := todoProgressTask(todo.ID)
+			setTasks(s, task)
+			assessTodoBaseline(t, s, task.ID)
+			assessTodoRun(t, s, task.ID, nil)
+			assessTodoRun(t, s, task.ID, nil)
+			a := askOf(s, todo.ID)
+			if a == nil || a.Check != task.ID || a.MessageID == "" || len(a.Options) != 2 {
+				t.Fatalf("expected a posted check decision, got %+v", a)
+			}
+			agentAtWork(f, todo)
+			before := len(sentToAgent(f))
+			label := a.Options[option].Label
+			feishuSay(t, s, f, nil, p2pText("om_reply", label, "", a.MessageID), "")
+			if len(sentToAgent(f)) != before {
+				t.Fatal("the check option was sent to the task's Agent")
+			}
+			for _, g := range pendingFor(s, todo.ID) {
+				if g.Report == checkDecidedReport && g.Detail == label && g.Decision != nil {
+					return
+				}
+			}
+			t.Fatal("the check option was not handed to the supervisor")
+		})
+	}
 }
 
 // A decision the check raised is about the supervisor's approach: the owner's option, recommended or not, goes to the
@@ -308,13 +328,13 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 			s.supervise.mu.Lock()
 			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
 			s.supervise.mu.Unlock()
-			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !g.urgent() || !supervisionBatchImmediate(g) ||
+			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !g.immediate() ||
 				g.Machine != todo.Agents[0].MachineID || g.Session != todo.Agents[0].SessionID {
 				t.Fatalf("the supervisor was not handed the owner's option: %+v", g)
 			}
 			// Where the task's other supervision messages go: its supervisor, now that it no longer waits on the owner.
 			cfg := s.settings(ctx)
-			if to, want := s.digestTo(cfg, g), s.digestTo(cfg, superviseSignal{Todo: todo.ID, Kind: sigIdle}); to == "" || to != want {
+			if to, want := s.digestTo(ctx, cfg, g), s.digestTo(ctx, cfg, superviseSignal{Todo: todo.ID, Kind: sigIdle}); to == "" || to != want {
 				t.Fatalf("the owner's option went to %q, not the task's supervisor %q", to, want)
 			}
 			e, ok := s.digestEntry(ctx, g, "")
@@ -370,6 +390,155 @@ func TestScheduledTodoCheckDecisionToldGoesToSupervisor(t *testing.T) {
 			s.supervise.mu.Unlock()
 			if !ok || g.Detail != label || g.Decision == nil {
 				t.Fatalf("the supervisor was not handed the owner's option: %+v", g)
+			}
+		})
+	}
+}
+
+// The check's decision answered off its card (#11705 review): with task_decided, whose reply said the choice "went to
+// the task's agent" though it went to the supervisor; and where the Agent already has the answer (task_decided
+// told_agent, or the option named in the Agent's chat), where the supervisor heard "not told" and the card, for the
+// recommended option, "not its Agent".
+func TestScheduledTodoCheckDecisionAnsweredOffTheCard(t *testing.T) {
+	for _, route := range []string{"task_decided", "told_agent", "agent_chat"} {
+		for _, pick := range []string{"recommended", "other"} {
+			t.Run(route+"/"+pick, func(t *testing.T) {
+				s, f, todo := newSupervisedService(t)
+				ctx := context.Background()
+				s.todoAskAfter = time.Nanosecond
+				s.superviseTimes.gather = time.Hour
+				task := todoProgressTask(todo.ID)
+				setTasks(s, task)
+				assessTodoBaseline(t, s, task.ID)
+				assessTodoRun(t, s, task.ID, nil)
+				assessTodoRun(t, s, task.ID, nil)
+				a := askOf(s, todo.ID)
+				if a == nil || a.Check != task.ID || len(a.Options) != 2 {
+					t.Fatalf("the check's decision is not marked as the check's: %+v", a)
+				}
+				agentAtWork(f, todo) // a send to the Agent would be delivered, not held as undelivered
+				label := a.Options[0].Label
+				if pick == "other" {
+					label = a.Options[1].Label
+				}
+				told := route != "task_decided"
+				sent := len(sentToAgent(f))
+				if route == "agent_chat" {
+					ag := todo.Agents[0]
+					agentChoiceMessage(t, s, SessionRef{MachineID: ag.MachineID, SessionID: ag.SessionID}, label)
+				} else {
+					got, isErr := tool(t, s, "task_decided", map[string]any{"todo_id": todo.ID, "option": label, "said": label,
+						"told_agent": told})
+					if isErr || !strings.Contains(got, "went to the task's supervisor") || strings.Contains(got, "went to the task's agent") {
+						t.Fatalf("task_decided says %q (error %v)", got, isErr)
+					}
+				}
+				if got := sentToAgent(f)[sent:]; len(got) != 0 {
+					t.Fatalf("the owner's answer to the check was sent to the Agent: %q", got)
+				}
+				s.supervise.mu.Lock()
+				g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+				s.supervise.mu.Unlock()
+				if !ok || g.Detail != label || g.Told != told {
+					t.Fatalf("the supervisor's signal (told %v): %+v", told, g)
+				}
+				e, ok := s.digestEntry(ctx, g, "")
+				if !ok || e.Told != told {
+					t.Fatalf("the supervision entry (told %v): %+v", told, e)
+				}
+				text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{e}})
+				worker := prompts.RenderWorkerSupervise([]prompts.SuperviseEntry{e})
+				says, never := "没有转给 Agent", "已经在 Agent 的对话里" // i18n-ignore: the supervision message is Chinese
+				workerSays, workerNever := "the worker was not told", "already in the worker's chat"
+				if told {
+					says, never, workerSays, workerNever = never, says, workerNever, workerSays
+				}
+				if !strings.Contains(text, says) || strings.Contains(text, never) {
+					t.Fatalf("the supervisor's message should say %q:\n%s", says, text)
+				}
+				if !strings.Contains(worker, workerSays) || strings.Contains(worker, workerNever) {
+					t.Fatalf("the task leader's message should say %q:\n%s", workerSays, worker)
+				}
+				lang := s.botLang(ctx)
+				want := i18n.T(lang, "assistant-reports.decision_chosen_supervisor", i18n.Args{"option": label})
+				if !told && pick == "recommended" { // taken as OK takes it: nothing reached the Agent
+					want = i18n.T(lang, "assistant-reports.verdict_taken_supervisor")
+				}
+				if note := acceptedNote(lang, askOf(s, todo.ID)); note != want {
+					t.Fatalf("the card says %q, want %q", note, want)
+				}
+			})
+		}
+	}
+}
+
+func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
+	for _, route := range []string{"asks", "conversation", "feishu"} {
+		t.Run(route, func(t *testing.T) {
+			if route == "feishu" {
+				needsLarkLayer(t)
+			}
+			database := todoTestDB(t)
+			s, f, todo, _, _ := conclusionServiceOn(t, database, false)
+			ctx := t.Context()
+			s.todoAskAfter = time.Nanosecond
+			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+			task := todoProgressTask(todo.ID)
+			setTasks(s, task)
+			assessTodoBaseline(t, s, task.ID)
+			assessTodoRun(t, s, task.ID, nil)
+			assessTodoRun(t, s, task.ID, nil)
+			a := askOf(s, todo.ID)
+			if a == nil || a.Check != task.ID {
+				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
+			}
+			agentAtWork(f, todo)
+			sent := len(sentToAgent(f))
+			const words = "Run only the unit tests first, then look again"
+			asked := a.AskedAt.Format(timeKeyLayout)
+			switch route {
+			case "asks":
+				if result, err := s.answerDecisionText(ctx, todo.ID, asked, words); err != nil || !result.taken || result.undelivered != nil {
+					t.Fatalf("the owner's words were not taken: %+v %v", result, err)
+				}
+			case "conversation":
+				raw, _ := json.Marshal(map[string]string{"todo_id": todo.ID, "text": words, "asked_at": asked})
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", "/api/v1/assistant/conversations/"+todo.Origin+"/route", strings.NewReader(string(raw))))
+				if w.Code != http.StatusOK {
+					t.Fatalf("conversation answer: %d %s", w.Code, w.Body)
+				}
+				var response struct{ Item *FeedItem }
+				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Item == nil || response.Item.ID != "" {
+					t.Errorf("an answer for the supervisor should have no routed feed item: %s (%v)", w.Body, err)
+				}
+			case "feishu":
+				if a.MessageID == "" {
+					t.Fatal("the check did not post a Feishu card")
+				}
+				var ev botcard.MessageEvent
+				ev.Message.ChatType, ev.Message.ParentID, ev.Message.MessageType = "p2p", a.MessageID, "text"
+				ev.Message.MessageID = "om_check_answer"
+				raw, _ := json.Marshal(map[string]string{"text": words})
+				ev.Message.Content = string(raw)
+				feishuSay(t, s, f, nil, ev, "")
+			}
+			if got := sentToAgent(f)[sent:]; len(got) != 0 {
+				t.Errorf("the owner's answer went to the Agent at work: %q", got)
+			}
+			rows, err := database.ListTodoDecisions(ctx, todo.ID, false)
+			if err != nil || len(rows) != 1 || rows[0].Source != db.DecisionManual ||
+				rows[0].Question != a.Reason || rows[0].Choice != words || rows[0].SourceMessage != "" {
+				t.Errorf("manual decision: %+v, %v", rows, err)
+			}
+			s.supervise.mu.Lock()
+			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+			s.supervise.mu.Unlock()
+			if !ok || g.Detail != words || g.Told || g.Decision == nil {
+				t.Errorf("the supervisor was not handed the owner's words: %+v", g)
+			}
+			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != decisionTextRecorded {
+				t.Errorf("the answer was not closed as recorded for the supervisor: %+v", got)
 			}
 		})
 	}

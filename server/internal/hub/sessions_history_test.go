@@ -62,6 +62,34 @@ func historyNode(t *testing.T, h *Hub, id string, answer func(method string, par
 	}
 }
 
+// historyRows reads sessions as a node's history rows from source, through the JSON a node sends: each session's own
+// JSON plus history_source.
+func historyRows(t *testing.T, source string, sessions ...proto.Session) []sessionhistory.Row {
+	t.Helper()
+	raw := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		row["history_source"] = source
+		raw = append(raw, row)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []sessionhistory.Row
+	if err := json.Unmarshal(b, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
 // nodeHistory answers sessions.history from rows as a node does (window and order by the row's time, an offset cursor).
 func nodeHistory(rows []sessionhistory.Row) func(string, json.RawMessage) (any, error) {
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -337,5 +365,187 @@ func TestSessionsHistoryPagesPastAMachinesRowsLeftOut(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "a0,a1,b0,b1" {
 		t.Fatalf("rows %v; want a0,a1,b0,b1", ids)
+	}
+}
+
+// nodeHistoryAnswer is a node's sessions.history answer as the node sends it, built as JSON: each session is a Claude
+// row (its own JSON plus history_source), then the cursor, whether the node read everything, and its sources' states.
+func nodeHistoryAnswer(t *testing.T, sessions []proto.Session, next string, complete bool, sources ...map[string]any) json.RawMessage {
+	t.Helper()
+	rows := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		row["history_source"] = sessionhistory.SourceClaude
+		rows = append(rows, row)
+	}
+	out, err := json.Marshal(map[string]any{"rows": rows, "next_cursor": next, "complete": complete, "sources": sources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// historySource is one source's state in a node's answer.
+func historySource(source, runtime string, honored, complete bool, reason string) map[string]any {
+	return map[string]any{"source": source, "runtime": runtime, "honored": honored, "complete": complete, "reason": reason}
+}
+
+func TestSessionsHistoryMergesLaterPageSourceFailures(t *testing.T) {
+	t.Run("later page degraded source updates sources and marks history incomplete", func(t *testing.T) {
+		h := newTestHub(t)
+		now := time.Now().UTC().Add(-time.Minute)
+		// Page 1 has only a deleted row so Collect fetches page 2.
+		page1 := nodeHistoryAnswer(t, []proto.Session{{
+			SessionID: "del-1",
+			Status:    proto.StatusOffline,
+			UpdatedAt: now,
+			Hierarchy: &proto.SessionHierarchy{Deleted: true},
+		}}, "page-2", true,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""),
+			historySource(sessionhistory.SourceRuntime, "r1", true, true, ""))
+		page2 := nodeHistoryAnswer(t, []proto.Session{{SessionID: "vis-1", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)}}, "", false,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""),
+			historySource(sessionhistory.SourceRuntime, "r1", false, false, sessionhistory.ReasonFailed))
+		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
+			if method != "sessions.history" {
+				return nil, fmt.Errorf("unknown method %s", method)
+			}
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(params, &p)
+			if p.Cursor == "" {
+				return page1, nil
+			}
+			return page2, nil
+		})
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+
+		path := "/api/v1/sessions?include_inactive=1&limit=10&since=" + now.Add(-time.Hour).Format(time.RFC3339Nano)
+		code, body := historyGet(t, srv, h.cfg.Token, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+		var resp historyResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Sessions) != 1 || resp.Sessions[0].Session.SessionID != "vis-1" {
+			t.Fatalf("sessions = %+v, want [vis-1]", resp.Sessions)
+		}
+		if resp.History.Complete {
+			t.Fatalf("history.complete = true, want false after page 2 runtime source failed (sources=%+v)", resp.History.Sources)
+		}
+		var foundRuntime *sessionhistory.SourceState
+		for i := range resp.History.Sources {
+			s := &resp.History.Sources[i]
+			if s.Source == sessionhistory.SourceRuntime && s.Runtime == "r1" {
+				foundRuntime = s
+			}
+		}
+		if foundRuntime == nil || foundRuntime.Honored || foundRuntime.Complete || foundRuntime.Reason != sessionhistory.ReasonFailed {
+			t.Fatalf("runtime r1 source state = %+v, want honored=false complete=false reason=%q", foundRuntime, sessionhistory.ReasonFailed)
+		}
+	})
+
+	t.Run("later page top-level Complete=false marks history incomplete", func(t *testing.T) {
+		h := newTestHub(t)
+		now := time.Now().UTC().Add(-time.Minute)
+		page1 := nodeHistoryAnswer(t, []proto.Session{{
+			SessionID: "del-2",
+			Status:    proto.StatusOffline,
+			UpdatedAt: now,
+			Hierarchy: &proto.SessionHierarchy{Deleted: true},
+		}}, "page-2", true, historySource(sessionhistory.SourceClaude, "", true, true, ""))
+		page2 := nodeHistoryAnswer(t, []proto.Session{{SessionID: "vis-2", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)}}, "", false,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""))
+		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(params, &p)
+			if p.Cursor == "" {
+				return page1, nil
+			}
+			return page2, nil
+		})
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+
+		path := "/api/v1/sessions?include_inactive=1&limit=10&since=" + now.Add(-time.Hour).Format(time.RFC3339Nano)
+		code, body := historyGet(t, srv, h.cfg.Token, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+		var resp historyResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.History.Complete {
+			t.Fatalf("history.complete = true, want false when page 2 returned Complete=false (sources=%+v)", resp.History.Sources)
+		}
+	})
+}
+
+// historyReads must keep granting the sessions a large backfill just gave: at capacity it evicts the oldest
+// grants instead of resetting the whole map (which would 404 the extension's item reads for earlier rows).
+func TestHistoryReadsEvictsOldestAtCapacity(t *testing.T) {
+	oldMax := historyReadMax
+	historyReadMax = 4
+	t.Cleanup(func() { historyReadMax = oldMax })
+
+	r := &historyReads{}
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	// Four fresh grants, oldest first.
+	r.remember("m", "oldest", now.Add(-4*time.Hour))
+	r.remember("m", "second", now.Add(-3*time.Hour))
+	r.remember("m", "third", now.Add(-2*time.Hour))
+	r.remember("m", "fourth", now.Add(-1*time.Hour))
+	if len(r.at) != 4 {
+		t.Fatalf("map size = %d, want 4", len(r.at))
+	}
+	// A fifth grant makes room by evicting the oldest only.
+	r.remember("m", "newest", now)
+	if len(r.at) != 4 {
+		t.Fatalf("map size after eviction = %d, want 4", len(r.at))
+	}
+	if r.readable("m", "oldest", now) {
+		t.Error("the oldest grant must be evicted")
+	}
+	for _, sid := range []string{"second", "third", "fourth", "newest"} {
+		if !r.readable("m", sid, now) {
+			t.Errorf("grant for %s must survive", sid)
+		}
+	}
+	// Refreshing an existing key at capacity must not evict anything.
+	r.remember("m", "second", now)
+	if !r.readable("m", "second", now) || !r.readable("m", "third", now) || !r.readable("m", "newest", now) {
+		t.Error("refreshing an existing grant must keep the map stable")
+	}
+	// Expired grants are swept before the oldest-eviction path.
+	r.remember("m", "expired", now.Add(-historyReadKeep-time.Hour))
+	r.remember("m", "fresher", now)
+	if r.readable("m", "expired", now) {
+		t.Error("an expired grant must not be readable")
+	}
+}
+
+// A history grant expires after historyReadKeep; the live-list path is unaffected by the map.
+func TestHistoryReadsExpiry(t *testing.T) {
+	r := &historyReads{}
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	r.remember("m", "sid", now)
+	if !r.readable("m", "sid", now.Add(historyReadKeep-time.Minute)) {
+		t.Error("grant inside the keep window must be readable")
+	}
+	if r.readable("m", "sid", now.Add(historyReadKeep+time.Minute)) {
+		t.Error("grant past the keep window must not be readable")
+	}
+	if r.readable("other-machine", "sid", now) {
+		t.Error("grants are keyed by machine")
 	}
 }

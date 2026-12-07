@@ -44,18 +44,20 @@ struct AgentsListMenu: View {
         /// launch arguments the release check looks for (TestFlight 50 stopped on one).
         @ObservationIgnored private var onMachines: () -> Void = {}
         @ObservationIgnored private var onTerminals: () -> Void = {}
+        @ObservationIgnored private var onArchived: () -> Void = {}
         private(set) var showingHidden = false
         @ObservationIgnored private var toggleHidden: () -> Void = {}
 
         /// `sections`: the fold ids of what the list shows now.
         func update(sections: [String], foldAll: @escaping ([String]) -> Void, unfoldAll: @escaping () -> Void,
-                    onMachines: @escaping () -> Void, onTerminals: @escaping () -> Void = {},
+                    onMachines: @escaping () -> Void, onTerminals: @escaping () -> Void = {}, onArchived: @escaping () -> Void = {},
                     showingHidden: Bool = false, toggleHidden: @escaping () -> Void = {}) {
             self.sections = sections
             self.foldAll = foldAll
             self.unfoldAll = unfoldAll
             self.onMachines = onMachines
             self.onTerminals = onTerminals
+            self.onArchived = onArchived
             if self.showingHidden != showingHidden { self.showingHidden = showingHidden }
             self.toggleHidden = toggleHidden
         }
@@ -64,6 +66,7 @@ struct AgentsListMenu: View {
         func expand() { unfoldAll() }
         func machinesPage() { onMachines() }
         func terminalsPage() { onTerminals() }
+        func archivedPage() { onArchived() }
         func toggleHiddenSessions() { toggleHidden() }
     }
 
@@ -75,10 +78,24 @@ struct AgentsListMenu: View {
     /// The grouping the list shows: a stored By To-do is By Project on a hub without todos (`DevGrouping.resolved`).
     private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(grouping) }
     private var groupingChoice: Binding<DevGrouping> { Binding(get: { shownGrouping }, set: { grouping = $0 }) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The hub's order where it keeps one, which a choice saves there for every device (#21953); else this device's.
+    private var sortStore: AgentsDisplayStore? { model.isDemo ? nil : model.hub?.agentsDisplay }
+    private var sortChoice: Binding<AgentSort> {
+        Binding(get: { sortStore?.sort ?? storedSort }, set: { next in
+            storedSort = next
+            if let store = sortStore, store.keepsSort { Task { await store.setSort(next) } }
+        })
+    }
+    @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     #if os(iOS)
     /// The rows' style or Compact List (#2530), as Settings › Appearance › Layout sets it.
     private let display = AgentListDisplayChoice()
+    /// What the search reads (#7443): the field names it while it is not Full Text (`AgentsSearchField`).
+    @StoredValue(AgentSearchScope.key) private var searchScope: AgentSearchScope = .all
+    /// The Sidebar layout (#6332): its one field searches Persona's chats and the Agents and cannot name a scope, so
+    /// it searches Full Text and the menu does not offer Search In.
+    @Environment(\.unifiedSidebar) private var unified
     #else
     @StoredValue("dev.compact") private var compact = false
     #endif
@@ -112,7 +129,7 @@ struct AgentsListMenu: View {
             if shownGrouping != .state, shownGrouping != .recent, shownGrouping != .app, shownGrouping != .direction {
                 // By Status is sectioned by state, and the rows in a section are by time already; Recently Used is by time
                 // only, as are By App's sections; By Pinned keeps the hub's order.
-                Picker("Sort", selection: $sort) {
+                Picker("Sort", selection: sortChoice) {
                     ForEach(AgentSort.allCases) { o in Label(o.title, systemImage: o.symbol).tag(o) }
                 }
             }
@@ -120,6 +137,22 @@ struct AgentsListMenu: View {
             // Every grouping draws its agents this way, By Repository too (#3753).
             Picker("Display", selection: display.binding) {
                 ForEach(AgentListDisplay.allCases) { d in Label(d.title, systemImage: d.symbol).tag(d) }
+            }
+            if unified == nil {
+                // The web's Filter › Search in, its scopes in its order and words; Full Text is what an untouched app
+                // searches. A submenu of its own whose row names the choice under it: inline, six choices with no
+                // heading would read as the list's. The row's words are two Texts and an Image: a `Label` around them
+                // drops the second line.
+                Section {
+                    Picker(selection: $searchScope) {
+                        ForEach(AgentSearchScope.allCases) { s in Label(s.title, systemImage: s.symbol).tag(s) }
+                    } label: {
+                        Text("Search In [Agent Search Scope]")
+                        Text(searchScope.title)
+                        Theme.Icon.image(Theme.Icon.search)
+                    }
+                    .pickerStyle(.menu)
+                }
             }
             #else
             // The Mac and Apple Vision Pro keep their rows (#2530): cards or Compact List.
@@ -153,6 +186,11 @@ struct AgentsListMenu: View {
                     }
                 }
             }
+            if shownGrouping == .repo {
+                Toggle(isOn: $showEmptyWorkspaces) {
+                    Label("Show empty workspaces", systemImage: Theme.Icon.folder)
+                }
+            }
             Button(actions.showingHidden ? String(localized: "Hide directory matches") : String(localized: "Show hidden sessions")) {
                 actions.toggleHiddenSessions()
             }.lineLimit(1)
@@ -164,12 +202,17 @@ struct AgentsListMenu: View {
             }
             Section {
                 Button { actions.machinesPage() } label: {
-                    Label("Machines", systemImage: Theme.Icon.machines)
+                    Label(String(localized: "Resources"), systemImage: Theme.Icon.machines)
                 }
                 // Every terminal on the computers, plain ones too (#4754): watch, type, close.
                 Button { actions.terminalsPage() } label: {
                     Label("Terminals", systemImage: Theme.Icon.terminal)
                 }
+                // The Agents archived, or closed with their space, to restore one by one (#19202).
+                Button { actions.archivedPage() } label: {
+                    Label(String(localized: "archivedAgents.title", defaultValue: "Archived Agents"), systemImage: Theme.Icon.archive)
+                }
+                .accessibilityIdentifier("agents.archived")
             }
     }
 
@@ -231,8 +274,9 @@ struct AgentRowMenu: View, Equatable {
     nonisolated var attachable = false
     /// Delete Chat is offered (`Session.canDelete`).
     nonisolated var deletable = false
-    /// The node menu's pane items (split, Git, close the tab): a live herdr pane (`NodeMenu.offersPaneActions`).
-    nonisolated var paneActions = false
+    /// The node menu's pane items (split, Git, close the tab), each where the live pane's host does it
+    /// (`NodeMenu.paneItems`).
+    nonisolated var paneActions = NodeMenu.PaneItems()
     /// Interrupt is offered: the agent works or waits for you, and can be stopped from here.
     nonisolated var interruptible = false
     /// Mark as Seen is offered: there is something new it said.
@@ -256,10 +300,7 @@ struct AgentRowMenu: View, Equatable {
         #endif
         // The session as it is when an item is tapped (all of it: Hand to Persona sends its last line).
         let now = { model.latest(key) }
-        #if os(macOS)
-        MacOpenInWindowButton(key: key)
-        Divider()
-        #elseif os(visionOS)
+        #if os(visionOS)
         VisionOpenInWindowButton(key: key)
         Divider()
         #endif
@@ -273,13 +314,11 @@ struct AgentRowMenu: View, Equatable {
             Button { model.markSeen(key) } label: { Label("Mark as Seen", systemImage: Theme.Icon.view) }
         }
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            if takeoverAvailable {
-                Button { if let s = now() { actions.takeover(s) } } label: { Label("Take over", systemImage: Theme.Icon.terminal) }
-            }
-            if continueAvailable {
-                Button { if let s = now() { actions.continueInNewSession(s) } } label: { Label("Continue in a new session", systemImage: Theme.Icon.compose) }
-            }
+        if takeoverAvailable {
+            Button { if let s = now() { actions.takeover(s) } } label: { Label("Take over", systemImage: Theme.Icon.terminal) }
+        }
+        if continueAvailable {
+            Button { if let s = now() { actions.continueInNewSession(s) } } label: { Label("Continue in a new session", systemImage: Theme.Icon.compose) }
         }
         #endif
         if renamable {
@@ -339,8 +378,8 @@ struct AgentRowMenu: View, Equatable {
                 UIPasteboard.general.string = "\(s.resumeCommand) \(s.sourceThreadID ?? s.sessionID)"
             } label: { Label("Copy Resume Command", systemImage: Theme.Icon.terminal).lineLimit(1) }
         }
-        if paneActions {
-            Section { AgentNodeMenuItems(now: now) }
+        if paneActions.any {
+            Section { AgentNodeMenuItems(items: paneActions, now: now) }
         }
         if live && closable {
             Button(role: .destructive) { if let s = now() { actions.close(s) } } label: { Label("Close Agent…", systemImage: Theme.Icon.end) }
@@ -359,7 +398,7 @@ extension AgentRowMenu {
     @MainActor init(_ s: Session, model: AppModel, actions: AgentMenuHandlers) {
         self.init(key: s.key, pinned: model.isPinned(s.key), muted: model.isMuted(s), looping: s.loop != nil, live: s.state.isLive,
                   terminal: s.canTerminal, renamable: s.canRename, closable: s.canClose, attachable: s.canAttach, deletable: s.canDelete,
-                  paneActions: NodeMenu.offersPaneActions(s),
+                  paneActions: NodeMenu.paneItems(s),
                   interruptible: (s.state == .working || s.state == .needsYou) && s.canInterrupt, unread: s.needsSeen(muted: model.isMuted(s)),
                   takeoverAvailable: s.isCodex && !s.canSend && s.capabilities?.takeover?.canResume == true,
                   continueAvailable: s.isCodex && !s.canSend && s.capabilities?.takeover != nil,
@@ -377,20 +416,22 @@ typealias AgentRowMenu = AgentActionMenu
 struct SpaceHeaderMenu: View, Equatable {
     nonisolated let id: String
     nonisolated let unread: [SessionKey]
-    /// The node menu's space items (run an agent here, Git): a herdr workspace (`NodeMenu.offersSpaceActions`).
-    nonisolated let nodeActions: Bool
+    /// The node menu's space items (run an agent here, New Worktree, Git), each where the workspace's host does it
+    /// (`NodeMenu.spaceItems`).
+    nonisolated let nodeActions: NodeMenu.SpaceItems
     var group: SpaceGroup
     var rename: () -> Void
-    var open: () -> Void
+    /// Open Space, for a space its page lists (`SpaceGroup.opensAsSpace`).
+    var open: (() -> Void)?
     var linkTodo: (() -> Void)?
 
     init(group: SpaceGroup, isMuted: (Session) -> Bool, rename: @escaping () -> Void, open: @escaping () -> Void, linkTodo: (() -> Void)? = nil) {
         id = group.id + "|" + group.spaceID + "|" + group.name
         unread = group.sessions.filter { $0.needsSeen(muted: isMuted($0)) }.map(\.key)
-        nodeActions = NodeMenu.offersSpaceActions(group)
+        nodeActions = NodeMenu.spaceItems(group)
         self.group = group
         self.rename = rename
-        self.open = open
+        self.open = group.opensAsSpace ? open : nil
         self.linkTodo = linkTodo
     }
 
@@ -398,8 +439,15 @@ struct SpaceHeaderMenu: View, Equatable {
 
     var body: some View {
         SpaceMenuItems(group: group, rename: rename, open: open, linkTodo: linkTodo)
-        if nodeActions {
-            Section { SpaceNodeMenuItems(group: group) }
+        if nodeActions.any {
+            Section { SpaceNodeMenuItems(group: group, items: nodeActions) }
+        }
+        // The hub's whole-space close (#19202): its sheet says what closes before anything does.
+        Section {
+            Button(role: .destructive) { NodeActions.shared.askCloseSpace(group) } label: {
+                Label(String(localized: "closeSpace.menu", defaultValue: "Close Space…"), systemImage: Theme.Icon.archive).lineLimit(1)
+            }
+            .accessibilityIdentifier("space.close")
         }
     }
 }
@@ -449,30 +497,60 @@ struct AgentsGroupingMenu: View, Equatable {
     }
 }
 
-/// The personal agents page, one tap away beside the grouping (#140): on a phone the shell has no other way there (the
-/// iPad and Mac use the toolbar's button).
-struct AgentsPersonalPill: View {
+/// The personal agents page as one of the list's top-level groups (#140, #16769): on a phone the shell has no other way
+/// there (the iPad and Mac use the toolbar's button). Drawn as a computer's heading is (`HostHeading`): the mark in a
+/// tile, the name a level above the headers under it, how many there are, and a forward chevron, since it opens a page
+/// rather than folding. A lone capsule under the quick filters read as left over once the grouping joined the filter bar.
+struct AgentsPersonalHeading: View {
+    /// How many personal agent conversations there are; nil while unknown.
+    var count: Int?
     var open: () -> Void
+    @Environment(\.compactList) private var compact
 
     var body: some View {
         Button {
             Haptics.tap()
             open()
         } label: {
-            HStack(spacing: Theme.Space.xs) {
-                ThemedIcon(Theme.Icon.personalAgents)
-                Text("Personal Agents")
-                ThemedIcon(Theme.Icon.forward).font(Theme.Font.label)
+            HStack(spacing: Theme.Space.sm) {
+                CountsHeading {
+                    ThemedIcon(Theme.Icon.personalAgents)
+                        .font(Theme.Font.secondaryStrong)
+                        .foregroundStyle(Color.primary)
+                        .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
+                        .background(Theme.Fill.chip, in: .rect(cornerRadius: Theme.Radius.badge))
+                    Text("Personal Agents")
+                        .font(compact ? Theme.Font.title : Theme.Font.heading)
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                } counts: {
+                    if let count {
+                        Text("\(count)")
+                            .font((compact ? CompactList.metaStrong : Theme.Font.labelHeavy).monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                            .contentTransition(.numericText(value: Double(count)))
+                    }
+                }
+                Spacer(minLength: Theme.Space.xs)
+                ThemedIcon(Theme.Icon.forward)
+                    .font(Theme.Font.labelHeavy)
+                    .foregroundStyle(.tertiary)
             }
-            .agentsPill()
+            // A finger's height, the room above its words, as a computer's heading (`FoldButton`).
+            .modifier(TouchHeight(alignment: .bottom))
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "Personal Agents"))
+        .accessibilityValue(count.map { String(localized: "\($0) agents") } ?? "")
+        .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("agents.personal")
     }
 }
 
 private extension View {
-    /// The look of the pills under the quick filters: the grouping and Personal Agents.
+    /// The look of the grouping's pill under the quick filters.
     func agentsPill() -> some View {
         font(Theme.Font.secondaryMedium)
             .lineLimit(1)
@@ -481,5 +559,30 @@ private extension View {
             .padding(.vertical, Theme.Space.s)
             .background(Capsule().fill(Theme.Fill.chip))
             .contentShape(Capsule())
+    }
+}
+
+extension AgentSearchScope {
+    /// The web's words for each (`lib-agent-filter.json`, `scope_*`), in Title Case as Apple menus write them.
+    var title: String {
+        switch self {
+        case .all: String(localized: "Full Text [Agent Search Scope]")
+        case .title: String(localized: "Title [Agent Search Scope]")
+        case .conversation: String(localized: "Without Tools [Agent Search Scope]")
+        case .user: String(localized: "User [Agent Search Scope]")
+        case .assistant: String(localized: "Assistant [Agent Search Scope]")
+        case .errors: String(localized: "Errors [Agent Search Scope]")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: Theme.Icon.search
+        case .title: Theme.Icon.sessionTitle
+        case .conversation: Theme.Icon.conversation
+        case .user: Theme.Icon.user
+        case .assistant: Theme.Icon.ai
+        case .errors: Theme.Icon.error
+        }
     }
 }

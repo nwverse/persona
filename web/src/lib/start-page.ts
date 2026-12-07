@@ -6,16 +6,18 @@
 // Forward, a link to a page and the sidebar's Persona row are left alone. A page that is not there (its extension
 // removed or turned off, Messages or the workflow board switched off) opens the main chat instead; the choice stays,
 // and Settings says so.
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { api, ApiError } from "./api";
 import { stripBase } from "./base";
-import { hasSlots } from "./extension-slots";
+import { hasSlots, useExtensionPlacesLoaded } from "./extension-slots";
 import { feedCacheScope } from "./feed-cache";
+import { useChosenManager } from "./manager-choice";
 import { NAV_PAGES } from "./persona-nav";
 import { adoptOverview, getOverviewPrefs, isSection, keepSections, noteOverviewKept, noteSectionsLocal, onOverviewSaved, overviewChosen, overviewElsewhere, overviewKept, readOverview, sectionsLocal, type CardEntry, type SectionEntry } from "./overview-cards";
 import { adoptSidebarPrefs, chosen, getSidebarPrefs, onSidebarPrefsSaved } from "./sidebar-pages";
 import { isResumed } from "./reconnect";
-import { navigate, type Route } from "./router";
+import { navigate, parse, type Route } from "./router";
+import { enabledNavItems } from "../core/module-host";
 import { onHubEvent, useStore } from "./store";
 
 const KEY = "persona.startPage";
@@ -63,7 +65,10 @@ export function startRoute(key: string): Route | null {
     const at = key.indexOf("/");
     return at > 2 && at < key.length - 1 ? { name: "extension", extension: key.slice(2, at), ui: key.slice(at + 1) } : null;
   }
-  return key !== "settings" && (NAV_PAGES as readonly string[]).includes(key) ? ({ name: key } as Route) : null;
+  if (key !== "settings" && (NAV_PAGES as readonly string[]).includes(key)) return { name: key } as Route;
+  // a feature module's page while the module is there (core/module-host.ts)
+  const page = enabledNavItems().find((m) => m.key === key);
+  return page ? parse(page.path) : null;
 }
 
 // The start page this load opened on and its address, until it is known whether the page is there (useStartPageCheck).
@@ -80,15 +85,13 @@ export function openStartPage() {
 }
 
 /** Whether the start page `key` is gone, `listed` saying whether the sidebar lists it now: undefined while that can't be
- *  told yet (the hub has not answered which extension pages there are, or whether the workflow board is on). */
-export function startPageGone(key: string, listed: boolean, known: { extensions: boolean; board: boolean }): boolean | undefined {
+ *  told from the extension list, workflow board setting, or Starred index. */
+export function startPageGone(key: string, listed: boolean, known: { extensions: boolean; board: boolean; starred: boolean; published?: boolean }): boolean | undefined {
   if (listed) return false;
+  if (key === "starred") return known.starred || undefined;
+  if (key === "published") return (known.published ?? true) || undefined;
   return (key.startsWith("p:") ? known.extensions : key !== "workspace-board" || known.board) ? true : undefined;
 }
-
-// The hub has answered which extension pages there are: their list changed after the hello, which is when
-// lib/extension-slots.ts asks for it.
-let answered = false;
 
 const subscribe = (l: () => void) => {
   listeners.add(l);
@@ -96,28 +99,45 @@ const subscribe = (l: () => void) => {
 };
 export const useStartPage = () => useSyncExternalStore(subscribe, startPage);
 export const useStartPageSynced = () => useSyncExternalStore(subscribe, startPageSynced);
-export const useExtensionPagesKnown = () => useSyncExternalStore(subscribe, () => answered);
+
+/** Whether the hub has answered extension places for `manager` (defaulting to the currently shown assistant). */
+export function useExtensionPagesKnown(manager?: string): boolean {
+  const picked = useChosenManager();
+  return useExtensionPlacesLoaded(manager ?? picked ?? undefined);
+}
 
 /** In the sidebar's pages (useNavPages, always drawn): once it can be told whether the page this load opened on is there,
  *  one that is not opens the main chat in its place, unless the user has gone elsewhere since. */
-export function useStartPageCheck(listed: (key: string) => boolean, extensionPages: readonly unknown[], boardKnown: boolean) {
+export function useStartPageCheck(listed: (key: string) => boolean, boardKnown: boolean, starredKnown: boolean, manager?: string, publishedKnown = true) {
   const online = useStore((s) => s.conn === "online");
   const slots = useStore((s) => hasSlots(s.features));
-  // this list as it was at the first render after the hello: each caller's own, as each memoizes its list
-  const first = useRef<readonly unknown[] | null>(null);
+  const extensionsLoaded = useExtensionPagesKnown(manager);
   useEffect(() => {
-    if (!online) return;
-    if (!first.current) first.current = extensionPages;
-    else if (extensionPages !== first.current && !answered) {
-      answered = true;
-      changed();
-    }
-    if (!opened) return;
-    const gone = startPageGone(opened.key, listed(opened.key), { extensions: answered || !slots, board: boardKnown });
+    if (!online || !opened) return;
+    const gone = startPageGone(opened.key, listed(opened.key), { extensions: extensionsLoaded || !slots, board: boardKnown, starred: starredKnown, published: publishedKnown });
     if (gone === undefined) return;
     if (gone && location.pathname === opened.path) navigate({ name: "persona" }, true);
     opened = null;
   });
+}
+
+/** Saves `key` ("" for the main chat) locally, then to the hub. A hub without the route keeps it here; any other
+ *  refusal restores the previous choice and is returned for the caller to report. Kept with the navigation state,
+ *  not with the Settings page's larger UI graph or its error strings. */
+export async function saveStartPage(key: string): Promise<unknown | undefined> {
+  const was = startPage();
+  keepStartPage(key);
+  if (startPageSynced() === false) return; // this browser only
+  try {
+    const r = await api<{ start?: string }>("/navigation", { method: "PUT", json: { start: key } });
+    noteStartPageSynced();
+    if (startPage() === key) keepStartPage(r.start ?? key);
+  } catch (e) {
+    noteStartPageSynced(e);
+    if (startPageSynced() === false) return;
+    if (startPage() === key) keepStartPage(was);
+    return e;
+  }
 }
 
 // The sidebar's arrangement (lib/sidebar-pages.ts) goes the same way: each change made here is sent; while one is on its
@@ -308,7 +328,7 @@ onHubEvent("hello", (msg) => {
   answeredOverview = [];
   const edits = sendingOverview ? -1 : editsOverview;
   const version = overviewVersion();
-  api<{ start?: string; pages?: unknown; overview?: unknown }>("/navigation").then(
+  api<{ start?: string; pages?: unknown; overview?: unknown }>("/navigation", { dedupe: false }).then(
     (r) => {
       if (overtaken()) return;
       noteStartPageSynced();

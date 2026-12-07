@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,17 @@ func TestSourcePermissionUsesReservedDeliveryOnlyForNewNodes(t *testing.T) {
 	old := &testNode{}
 	connectedMachine(t, d, "modern", modern)
 	connectedMachine(t, d, "old", old)
+	calls := modern.seen("node.info ")
+	if len(calls) == 0 {
+		t.Fatal("the manager did not announce its capabilities")
+	}
+	var query nodeproto.NodeInfoQuery
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(calls[0], "node.info ")), &query); err != nil {
+		t.Fatalf("invalid initial capability announcement: %v", err)
+	}
+	if !slices.Contains(query.ManagerFeatures, nodeproto.SourcePermissions) {
+		t.Fatalf("the manager did not announce source permissions: %v", query.ManagerFeatures)
+	}
 	proof := proto.SourcePermission{At: time.Now(), Session: "sender", Generation: "generation", Class: "bypass", Digest: strings.Repeat("a", 64)}
 	ctx := devicewire.WithSourcePermission(context.Background(), proof)
 	raw := json.RawMessage(`{"session_id":"target","text":"hi","SOURCE_PERMISSION":{},"from_mode":"bypass","OWNER_INPUT":true}`)

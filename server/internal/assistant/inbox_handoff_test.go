@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -5,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,73 +18,6 @@ import (
 
 // Hand to AI with write-back (inbox_handoff.go): the user hands an item to the main conversation, which may write
 // back to it with inbox_suggest (item); what the user does with its suggestion is told there.
-
-const handoffClient = "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e5f"
-
-// handoffHub has a Feishu DM (through the plugin that took Feishu over) no processing conversation took, and the
-// main conversation m1 on the assistant's machine.
-func handoffHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
-	t.Helper()
-	h := agentHub(t)
-	lark := &extensionLark{}
-	h.addConnector(lark, true)
-	now := time.Now()
-	it := &InboxItem{ID: "lark:f1:100", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "张三", Sender: "张三",
-		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
-		Summary: "张三问报价", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
-		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.inbox.mu.Lock()
-	h.inbox.items[it.ID] = it
-	h.inbox.mu.Unlock()
-	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
-	h.f.setSessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle})
-	return h, lark, it
-}
-
-func handoffCall(t *testing.T, h *inboxHub, id, body string) (int, map[string]any) {
-	t.Helper()
-	return inboxCall(t, h.routes(), "POST", "/api/v1/inbox/"+id+"/handoff", body)
-}
-
-// handOff hands it to the main conversation, which must answer 200.
-func handOff(t *testing.T, h *inboxHub, it *InboxItem) {
-	t.Helper()
-	if code, out := handoffCall(t, h, it.ID, `{"text":"看下这件事","client_id":"`+handoffClient+`"}`); code != 200 {
-		t.Fatalf("hand-off: %d %v", code, out)
-	}
-}
-
-func mainSuggest(h *inboxHub, sid, args string) (string, error) {
-	return h.runTool(context.Background(), "server", sid, "inbox_suggest", json.RawMessage(args))
-}
-
-// sendOnces are the session.send_once calls the manager made, their params.
-func sendOnces(f *fakeHub) []map[string]any {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []map[string]any
-	for _, c := range f.calls {
-		if c.Method != DeviceSessionSendOnce {
-			continue
-		}
-		var p map[string]any
-		_ = json.Unmarshal(c.Params, &p)
-		out = append(out, p)
-	}
-	return out
-}
-
-// toMain is every text sent to the main conversation m1 once-only (the user's hand-offs).
-func toMain(f *fakeHub) []string {
-	var out []string
-	for _, p := range sendOnces(f) {
-		if p["session_id"] == "m1" {
-			text, _ := p["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
-}
 
 // notesOf are the texts the manager sent conversation sid with a plain session.send (its notes, not the user's words).
 func notesOf(f *fakeHub, sid string) []string {
@@ -113,8 +50,8 @@ func toldMain(t *testing.T, h *inboxHub, want string) []string {
 }
 
 func handedChain(h *inboxHub, it *InboxItem) int {
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	n := 0
 	for _, e := range it.Chain {
 		if e.Kind == ChainHandling && e.Text == "交给了 Persona 主对话" {
@@ -157,9 +94,9 @@ func TestInboxHandoffSendsOnce(t *testing.T) {
 	if code, again := handoffCall(t, h, it.ID, body); code != 200 || again["session"].(map[string]any)["session_id"] != "m1" {
 		t.Fatalf("again: %d %v", code, again)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	n := len(it.Handoffs)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if got := len(sendOnces(h.f)); got != 1 || n != 1 || handedChain(h, it) != 1 {
 		t.Fatalf("a repeat: %d sent, %d recorded, %d chain entries", got, n, handedChain(h, it))
 	}
@@ -170,9 +107,9 @@ func TestInboxHandoffSendsOnce(t *testing.T) {
 			t.Fatalf("without a client id: %d %v", code, out)
 		}
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	n = len(it.Handoffs)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if got := len(sendOnces(h.f)); got != 2 || n != 2 || handedChain(h, it) != 1 {
 		t.Fatalf("another hand-off: %d sent, %d recorded, %d chain entries", got, n, handedChain(h, it))
 	}
@@ -189,8 +126,8 @@ func TestInboxHandoffKeepsTheLatest(t *testing.T) {
 			t.Fatalf("%d: %d %v", i, code, out)
 		}
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if len(it.Handoffs) != handoffsMax || len(toMain(h.f)) != handoffsMax+2 {
 		t.Fatalf("%d kept, %d sent", len(it.Handoffs), len(toMain(h.f)))
 	}
@@ -202,14 +139,14 @@ func TestInboxHandoffStartsTheMainConversation(t *testing.T) {
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "" })
 	code, out := handoffCall(t, h, it.ID, `{"text":"看下这件事","client_id":"`+handoffClient+`"}`)
 	session, _ := out["session"].(map[string]any)
-	if code != 200 || session["session_id"] != "s1" || h.settings(context.Background()).Main != "s1" {
-		t.Fatalf("hand-off: %d %v (main %q)", code, out, h.settings(context.Background()).Main)
+	if code != 200 || session["session_id"] != "s1" || h.Service.settings(context.Background()).Main != "s1" {
+		t.Fatalf("hand-off: %d %v (main %q)", code, out, h.Service.settings(context.Background()).Main)
 	}
 	if text, _ := h.f.lastSend(t)["text"].(string); !strings.Contains(text, `item: "lark:f1:100"`) || !strings.HasSuffix(text, "看下这件事") {
 		t.Fatalf("the first message:\n%s", text)
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if len(it.Handoffs) != 1 || it.Handoffs[0].SessionID != "s1" || len(sendOnces(h.f)) != 0 {
 		t.Fatalf("recorded: %+v", it.Handoffs)
 	}
@@ -225,9 +162,9 @@ func TestInboxHandoffFailures(t *testing.T) {
 	if code, out := handoffCall(t, h, it.ID, `{"text":"看下这件事","client_id":"`+handoffClient+`"}`); code != 502 {
 		t.Fatalf("a failed send: %d %v", code, out)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	n, c := len(it.Handoffs), len(it.Chain)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if n != 0 || c != chain {
 		t.Fatalf("a failed hand-off recorded %d, chain %d → %d", n, chain, c)
 	}
@@ -253,19 +190,19 @@ func TestInboxSuggestFromAHandoff(t *testing.T) {
 	h, lark, it := handledHub(t)
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking}, proto.Session{SessionID: "m1", Assistant: true})
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	agent, handling := *it.Agent, *it.Handling
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	handOff(t, h, it)
 	out, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"reply","text":"可以，周五上午给你","note":"上次报价 10 月","recap":"张三要报价"}`)
 	if err != nil || !strings.Contains(out, "told here") {
 		t.Fatalf("suggest: %q %v", out, err)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	g, a, hd, recap := it.Suggestion, *it.Agent, *it.Handling, it.Recap
 	e := it.Chain[len(it.Chain)-1]
 	l := it.listed()
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if g == nil || g.Version != 1 || g.Kind != SuggestReply || g.Conversation == nil || g.Conversation.SessionID != "m1" || recap != "张三要报价" ||
 		l.Suggestion.Conversation == nil || l.Status != StatusAction {
 		t.Fatalf("suggestion: %+v / %+v", g, l)
@@ -330,9 +267,9 @@ func TestInboxSuggestFromAHandoffKinds(t *testing.T) {
 	if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"conclusion","text":"只是通知","outcome":"fyi"}`); err != nil {
 		t.Fatal(err)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	st, kind, agent, handling := it.status(), it.Suggestion.Kind, it.Agent, it.Handling
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if st != StatusFYI || kind != SuggestConclusion || agent != nil || handling != nil {
 		t.Fatalf("fyi: %s %s %+v %+v", st, kind, agent, handling)
 	}
@@ -345,8 +282,8 @@ func TestInboxSuggestFromAHandoffKinds(t *testing.T) {
 	if _, err := mainSuggest(h2, "m1", `{"item":"lark:f1:100","kind":"conclusion","text":"只是通知","outcome":"done"}`); err != nil {
 		t.Fatal(err)
 	}
-	h2.inbox.mu.Lock()
-	defer h2.inbox.mu.Unlock()
+	h2.Service.inbox.mu.Lock()
+	defer h2.Service.inbox.mu.Unlock()
 	if it2.open() || it2.DoneBy != doneByManager || it2.Agent != nil || it2.Handling != nil {
 		t.Fatalf("done: %v %q", it2.open(), it2.DoneBy)
 	}
@@ -361,9 +298,9 @@ func TestInboxSuggestFromAHandoffRefused(t *testing.T) {
 		t.Fatalf("not handed yet: %v", err)
 	}
 	handOff(t, h, it)
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	chain := len(it.Chain)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if _, err := mainSuggest(h, "other", reply); err == nil || !strings.Contains(err.Error(), "was not handed to this conversation") {
 		t.Fatalf("another conversation: %v", err)
 	}
@@ -373,9 +310,9 @@ func TestInboxSuggestFromAHandoffRefused(t *testing.T) {
 	if _, err := mainSuggest(h, "m1", `{"kind":"reply","text":"好的"}`); !errors.Is(err, errNotProcessing) {
 		t.Fatalf("without item: %v", err)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	g, c := it.Suggestion, len(it.Chain)
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if g != nil || c != chain {
 		t.Fatalf("a refusal changed the item: %+v, chain %d → %d", g, chain, c)
 	}
@@ -385,8 +322,8 @@ func TestInboxSuggestFromAHandoffRefused(t *testing.T) {
 	if _, err := mainSuggest(h, "m1", reply); err == nil || !strings.Contains(err.Error(), "already filed") {
 		t.Fatalf("a filed item: %v", err)
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if it.open() || it.Suggestion != nil {
 		t.Fatal("a filed item was reopened")
 	}
@@ -398,11 +335,336 @@ func TestInboxSuggestNamingItsOwnItem(t *testing.T) {
 	if _, err := suggestTool(t, h, `{"item":"lark:f1:100","kind":"reply","text":"好的"}`); err != nil {
 		t.Fatal(err)
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if it.Suggestion == nil || it.Suggestion.Conversation != nil || it.Handling.State != HandlingDone || it.Agent.Draft != "好的" {
 		t.Fatalf("%+v %+v", it.Suggestion, it.Handling)
 	}
+}
+
+// A to-do suggestion from the item's own processing conversation still works when it passes its own item id (including
+// with surrounding spaces and processing_turn), while a handed-off or unrelated conversation is refused (#13560).
+func TestInboxSuggestTodoWithItem(t *testing.T) {
+	t.Run("own processing conversation naming its own item", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.ProcessingTurn = "turn-1"
+		h.Service.inbox.mu.Unlock()
+		// Stale processing_turn is still rejected even when item names the conversation's own item.
+		if _, err := h.Service.runTool(t.Context(), "server", "s1", "inbox_suggest",
+			json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote","due":"2026-11-15","processing_turn":"stale-turn"}`)); !errors.Is(err, errStaleInboxTurn) {
+			t.Fatalf("stale processing_turn: want errStaleInboxTurn, got %v", err)
+		}
+		// Matching item + current processing_turn succeeds as if item were omitted.
+		if _, err := suggestTool(t, h, `{"item":" lark:f1:100 ","kind":"todo","text":"Send the quote","due":"2026-11-15"}`); err != nil {
+			t.Fatalf("own item todo: %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Text != "Send the quote" ||
+			it.Suggestion.Due != "2026-11-15" || it.Suggestion.Conversation != nil || it.Handling.State != HandlingDone {
+			t.Fatalf("unexpected item state: suggestion=%+v handling=%+v", it.Suggestion, it.Handling)
+		}
+	})
+
+	t.Run("own processing conversation with whitespace-only item", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		if _, err := suggestTool(t, h, `{"item":"   ","kind":"todo","text":"Follow up"}`); err != nil {
+			t.Fatalf("whitespace-only item todo: %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Conversation != nil {
+			t.Fatalf("unexpected suggestion: %+v", it.Suggestion)
+		}
+	})
+
+	t.Run("own processing conversation naming its own item while agent is starting", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.State = AgentRunning
+		it.Agent.SessionID = ""
+		it.Agent.ProcessingTurn = "turn-start"
+		h.Service.inbox.mu.Unlock()
+		timer := time.AfterFunc(30*time.Millisecond, func() {
+			h.Service.inbox.mu.Lock()
+			it.Agent.SessionID = "s1"
+			h.Service.inbox.mu.Unlock()
+		})
+		defer timer.Stop()
+		if _, err := h.Service.runTool(t.Context(), "server", "s1", "inbox_suggest",
+			json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote","processing_turn":"turn-start"}`)); err != nil {
+			t.Fatalf("own item todo while starting: %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Conversation != nil {
+			t.Fatalf("unexpected suggestion: %+v", it.Suggestion)
+		}
+	})
+
+	t.Run("own processing conversation naming a filed item is refused", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		now := time.Now().UTC()
+		it.DoneAt, it.DoneBy = &now, "user"
+		h.Service.inbox.mu.Unlock()
+		if _, err := suggestTool(t, h, `{"item":"lark:f1:100","kind":"todo","text":"Send the quote"}`); !errors.Is(err, errSuggestFiled) {
+			t.Fatalf("filed own item todo: want errSuggestFiled, got %v", err)
+		}
+	})
+
+	t.Run("handed-off conversation still refused for todo", func(t *testing.T) {
+		h, _, it := handoffHub(t)
+		handOff(t, h, it)
+		h.Service.inbox.mu.Lock()
+		chainBefore := len(it.Chain)
+		recapBefore := it.Recap
+		h.Service.inbox.mu.Unlock()
+		_, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"todo","text":"Send the quote","recap":"should not save","reported":{"text":"checked","by":"assistant"}}`)
+		if err == nil || !strings.Contains(err.Error(), "not one it was handed to") {
+			t.Fatalf("handed-off todo: want hand-off refusal, got %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion != nil || len(it.Chain) != chainBefore || it.Recap != recapBefore {
+			t.Fatalf("refused handed-off todo mutated item: suggestion=%+v chain=%d->%d recap=%q", it.Suggestion, chainBefore, len(it.Chain), it.Recap)
+		}
+	})
+
+	t.Run("processing conversation naming another item handed to it is refused for todo", func(t *testing.T) {
+		h, _, _ := handledHub(t)
+		now := time.Now()
+		other := &InboxItem{ID: "lark:f2:200", Source: "lark", Kind: KindDM, Account: "feishu", AccountName: "飞书", Title: "李四", Sender: "李四",
+			Last: "200", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "200",
+			Lark: &InboxLark{AccountID: 1, FeedID: "f2", StartPosition: "200"}}
+		h.Service.inbox.mu.Lock()
+		h.Service.inbox.items[other.ID] = other
+		h.Service.inbox.noteHandoff(other, SessionRef{MachineID: "server", SessionID: "s1"}, "op-other", now)
+		chainBefore := len(other.Chain)
+		h.Service.inbox.mu.Unlock()
+		_, err := suggestTool(t, h, `{"item":"lark:f2:200","kind":"todo","text":"Follow up"}`)
+		if err == nil || !strings.Contains(err.Error(), "not one it was handed to") {
+			t.Fatalf("other handed item todo: want hand-off refusal, got %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if other.Suggestion != nil || len(other.Chain) != chainBefore {
+			t.Fatalf("refused other handed item todo mutated item: suggestion=%+v chain=%d->%d", other.Suggestion, chainBefore, len(other.Chain))
+		}
+	})
+
+	t.Run("unrelated conversation naming an item is refused", func(t *testing.T) {
+		h, _, it := handoffHub(t)
+		_, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"todo","text":"Send the quote"}`)
+		if err == nil || !strings.Contains(err.Error(), "was not handed to this conversation") {
+			t.Fatalf("unrelated conversation todo: want not-handed refusal, got %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion != nil {
+			t.Fatalf("refused unrelated todo mutated item: %+v", it.Suggestion)
+		}
+	})
+}
+
+// When a starting item already has a hand-off recorded, suggestFrom treats that hand-off as provisional while
+// itemAgentStarting is true so own-item precedence is preserved once Agent.SessionID is populated (#13560).
+func TestInboxSuggestTodoStartingItemWithHandoff(t *testing.T) {
+	type toolResult struct {
+		out string
+		err error
+	}
+	awaitChan := func(t *testing.T, label string, ch <-chan struct{}, done <-chan toolResult) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case res := <-done:
+			t.Fatalf("%s: returned before startup settled: out=%q err=%v", label, res.out, res.err)
+		case <-timer.C:
+			t.Fatalf("%s: timed out waiting for startup hook", label)
+		}
+	}
+	awaitResult := func(t *testing.T, label string, done <-chan toolResult) toolResult {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case res := <-done:
+			return res
+		case <-timer.C:
+			t.Fatalf("%s: timed out waiting for inbox_suggest result", label)
+			return toolResult{}
+		}
+	}
+	installWaitHook := func(t *testing.T, h *inboxHub) (<-chan struct{}, func()) {
+		t.Helper()
+		waiting := make(chan struct{})
+		release := make(chan struct{})
+		var waitOnce, releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unlock)
+		h.Service.inbox.mu.Lock()
+		h.Service.inbox.waitHook = func() {
+			waitOnce.Do(func() { close(waiting) })
+			<-release
+		}
+		h.Service.inbox.mu.Unlock()
+		return waiting, unlock
+	}
+
+	t.Run("handoff to future own processing session waits and succeeds", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.State = AgentRunning
+		it.Agent.SessionID = ""
+		it.Agent.ProcessingTurn = "turn-start"
+		h.Service.inbox.noteHandoff(it, SessionRef{MachineID: "server", SessionID: "s1"}, "op-own-handoff", time.Now())
+		h.Service.inbox.mu.Unlock()
+		waiting, release := installWaitHook(t, h)
+
+		done := make(chan toolResult, 1)
+		go func() {
+			out, err := h.Service.runTool(t.Context(), "server", "s1", "inbox_suggest",
+				json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote","due":"2026-11-15","processing_turn":"turn-start"}`))
+			done <- toolResult{out: out, err: err}
+		}()
+
+		awaitChan(t, "own-session startup wait", waiting, done)
+		h.Service.inbox.mu.Lock()
+		it.Agent.SessionID = "s1"
+		h.Service.inbox.mu.Unlock()
+		release()
+
+		res := awaitResult(t, "own-session todo", done)
+		if res.err != nil {
+			t.Fatalf("own item todo with prior handoff while starting: %v", res.err)
+		}
+		if strings.Contains(res.out, "shown in this chat as a card") || !strings.Contains(res.out, "End this turn") {
+			t.Fatalf("expected own processing chat response, got %q", res.out)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo || it.Suggestion.Text != "Send the quote" ||
+			it.Suggestion.Due != "2026-11-15" || it.Suggestion.Conversation != nil ||
+			it.Suggestion.Owner == nil || it.Suggestion.Owner.SessionID != "s1" ||
+			it.Handling == nil || it.Handling.State != HandlingDone {
+			t.Fatalf("unexpected item state: suggestion=%+v handling=%+v", it.Suggestion, it.Handling)
+		}
+	})
+
+	t.Run("handoff to future own processing session enforces processing_turn after startup", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.State = AgentRunning
+		it.Agent.SessionID = ""
+		it.Agent.ProcessingTurn = "turn-start"
+		h.Service.inbox.noteHandoff(it, SessionRef{MachineID: "server", SessionID: "s1"}, "op-own-handoff-stale", time.Now())
+		h.Service.inbox.mu.Unlock()
+		waiting, release := installWaitHook(t, h)
+
+		done := make(chan toolResult, 1)
+		go func() {
+			out, err := h.Service.runTool(t.Context(), "server", "s1", "inbox_suggest",
+				json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote","processing_turn":"stale-turn"}`))
+			done <- toolResult{out: out, err: err}
+		}()
+
+		awaitChan(t, "stale-turn startup wait", waiting, done)
+		h.Service.inbox.mu.Lock()
+		it.Agent.SessionID = "s1"
+		h.Service.inbox.mu.Unlock()
+		release()
+
+		res := awaitResult(t, "stale-turn todo", done)
+		if !errors.Is(res.err, errStaleInboxTurn) {
+			t.Fatalf("stale processing_turn after startup: want errStaleInboxTurn, got %v", res.err)
+		}
+	})
+
+	t.Run("genuine handoff to different session is rejected after startup settles", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.State = AgentRunning
+		it.Agent.SessionID = ""
+		it.Agent.ProcessingTurn = "turn-start"
+		h.Service.inbox.noteHandoff(it, SessionRef{MachineID: "server", SessionID: "m1"}, "op-other-handoff", time.Now())
+		chainBefore := len(it.Chain)
+		recapBefore := it.Recap
+		h.Service.inbox.mu.Unlock()
+		waiting, release := installWaitHook(t, h)
+
+		done := make(chan toolResult, 1)
+		go func() {
+			out, err := h.Service.runTool(t.Context(), "server", "m1", "inbox_suggest",
+				json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote","recap":"should not save"}`))
+			done <- toolResult{out: out, err: err}
+		}()
+
+		awaitChan(t, "different-session startup wait", waiting, done)
+		h.Service.inbox.mu.Lock()
+		it.Agent.SessionID = "s2"
+		h.Service.inbox.mu.Unlock()
+		release()
+
+		res := awaitResult(t, "different-session todo", done)
+		if !errors.Is(res.err, errTodoFromHandoff) {
+			t.Fatalf("handed-off todo after startup settled to different session: want errTodoFromHandoff, got %v", res.err)
+		}
+		h.Service.inbox.mu.Lock()
+		if it.Suggestion != nil || len(it.Chain) != chainBefore || it.Recap != recapBefore {
+			h.Service.inbox.mu.Unlock()
+			t.Fatalf("refused handed-off todo mutated item: suggestion=%+v chain=%d->%d recap=%q", it.Suggestion, chainBefore, len(it.Chain), it.Recap)
+		}
+		// Once startup has settled (Agent.SessionID != ""), a genuine handoff is rejected without waiting.
+		var waitCalls atomic.Int32
+		h.Service.inbox.waitHook = func() { waitCalls.Add(1) }
+		h.Service.inbox.mu.Unlock()
+
+		_, err := h.Service.runTool(t.Context(), "server", "m1", "inbox_suggest",
+			json.RawMessage(`{"item":"lark:f1:100","kind":"todo","text":"Send the quote"}`))
+		if !errors.Is(err, errTodoFromHandoff) {
+			t.Fatalf("handed-off todo after startup: want errTodoFromHandoff, got %v", err)
+		}
+		if waitCalls.Load() != 0 {
+			t.Fatalf("waited %d times after startup already settled", waitCalls.Load())
+		}
+	})
+
+	t.Run("genuine handoff reply still succeeds after startup settles to different session", func(t *testing.T) {
+		h, _, it := handledHub(t)
+		h.Service.inbox.mu.Lock()
+		it.Agent.State = AgentRunning
+		it.Agent.SessionID = ""
+		h.Service.inbox.noteHandoff(it, SessionRef{MachineID: "server", SessionID: "m1"}, "op-reply-handoff", time.Now())
+		h.Service.inbox.mu.Unlock()
+		waiting, release := installWaitHook(t, h)
+
+		done := make(chan toolResult, 1)
+		go func() {
+			out, err := h.Service.runTool(t.Context(), "server", "m1", "inbox_suggest",
+				json.RawMessage(`{"item":"lark:f1:100","kind":"reply","text":"周五前给到报价"}`))
+			done <- toolResult{out: out, err: err}
+		}()
+
+		awaitChan(t, "different-session reply startup wait", waiting, done)
+		h.Service.inbox.mu.Lock()
+		it.Agent.SessionID = "s2"
+		h.Service.inbox.mu.Unlock()
+		release()
+
+		res := awaitResult(t, "different-session reply", done)
+		if res.err != nil {
+			t.Fatalf("handed-off reply after startup settled to different session: %v", res.err)
+		}
+		h.Service.inbox.mu.Lock()
+		defer h.Service.inbox.mu.Unlock()
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestReply || it.Suggestion.Conversation == nil || it.Suggestion.Conversation.SessionID != "m1" {
+			t.Fatalf("unexpected handoff reply suggestion: %+v", it.Suggestion)
+		}
+	})
 }
 
 // Reject, instruct and handback on a hand-off conversation's suggestion are told there, wrapped to name the item,
@@ -412,9 +674,9 @@ func TestInboxHandedSuggestionNotes(t *testing.T) {
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking}, proto.Session{SessionID: "m1", Assistant: true})
 	handOff(t, h, it)
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	state := it.Handling.State
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"reply","text":"好的"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -448,8 +710,8 @@ func TestInboxHandedSuggestionNotes(t *testing.T) {
 	if got := len(toMain(h.f)); got != 1 {
 		t.Fatalf("%d once-only sends to the main conversation, want only the hand-off", got)
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if it.Handling.State != state || it.Agent.SessionID != "s1" || !it.open() {
 		t.Fatalf("the processing conversation's state moved: %+v", it.Handling)
 	}
@@ -480,8 +742,8 @@ func TestInboxHandedAgentSuggestion(t *testing.T) {
 	if last := note[len(note)-1]; !strings.Contains(last, e.Link.SessionID) || !strings.Contains(last, `item: "lark:f1:100"`) {
 		t.Fatalf("the note:\n%s", last)
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if it.Agent != nil || it.Handling != nil || it.Suggestion != nil || !it.open() {
 		t.Fatalf("after the start: %+v %+v %+v", it.Agent, it.Handling, it.Suggestion)
 	}
@@ -495,12 +757,12 @@ func TestInboxSweepLeavesAHandoffAlone(t *testing.T) {
 	if _, err := mainSuggest(h, "m1", `{"item":"lark:f1:100","kind":"reply","text":"好的"}`); err != nil {
 		t.Fatal(err)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	chain := len(it.Chain)
-	h.inbox.mu.Unlock()
-	h.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now().Add(24*time.Hour))
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
+	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now().Add(24*time.Hour))
+	h.Service.inbox.mu.Lock()
+	defer h.Service.inbox.mu.Unlock()
 	if it.Agent != nil || it.Handling != nil || it.Suggestion == nil || len(it.Chain) != chain || it.status() != StatusAction {
 		t.Fatalf("the sweep moved it: %+v %+v %v", it.Agent, it.Handling, chainKinds(it))
 	}
@@ -530,7 +792,7 @@ func TestGoldenInboxHandoff(t *testing.T) {
 // handoffCards are the write-back cards in conversation sid's feed, oldest first.
 func handoffCards(t *testing.T, h *inboxHub, sid string) []handoffCard {
 	t.Helper()
-	items, err := h.feedItems(context.Background(), sid, time.Time{})
+	items, err := h.Service.feedItems(context.Background(), sid, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,9 +843,9 @@ func TestInboxHandoffCard(t *testing.T) {
 		first.Recap != "张三要报价" || first.Title != "张三" || first.Source != "lark" || first.Account != "飞书" || first.Sender != "张三" || first.Outcome != "" {
 		t.Fatalf("first card: %+v", first)
 	}
-	h.inbox.mu.Lock()
+	h.Service.inbox.mu.Lock()
 	version := it.Suggestion.Version
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Unlock()
 	if last.Version != version || last.Version != 4 || last.Recap != "张三要报价，已定周五" {
 		t.Fatalf("last card: %+v, the item's suggestion is version %d", last, version)
 	}

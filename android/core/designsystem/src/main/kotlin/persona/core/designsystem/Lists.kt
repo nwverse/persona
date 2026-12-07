@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.draw.rotate
@@ -256,6 +257,8 @@ fun JGroupItem(
     separate: Boolean = false,
     holder: Status? = null,
     grouped: Boolean = false,
+    dividerInset: Dp? = null,
+    showTopDivider: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -277,14 +280,14 @@ fun JGroupItem(
                     .then(if (separate) Modifier.border(1.dp, Brush.verticalGradient(listOf(palette.strokeTop, palette.strokeBottom)), shape) else Modifier)
                     .drawBehind {
                         if (!separate && position.first) drawLine(palette.strokeTop.copy(alpha = 0.6f), Offset(radius.toPx(), 0f), Offset(size.width - radius.toPx(), 0f), 1.dp.toPx())
-                        if (!separate && !position.first) drawLine(palette.line, Offset(16.dp.toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
+                        if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 16.dp).toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
                     },
                 content = content,
             )
             AppStyle.Brief -> Column(
                 Modifier.fillMaxWidth()
                     .then(if (separate) Modifier.clip(shape).background(palette.surface) else Modifier)
-                    .drawBehind { if (!separate && !position.first) drawLine(palette.line, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
+                    .drawBehind { if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset(dividerInset?.toPx() ?: 0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
                 content = content,
             )
             AppStyle.Board -> if (separate) Column(
@@ -299,7 +302,7 @@ fun JGroupItem(
                         drawLine(palette.line, Offset(0f, 0f), Offset(0f, size.height), w)
                         drawLine(palette.line, Offset(size.width - w, 0f), Offset(size.width - w, size.height), w)
                         if (position.first) drawLine(palette.line, Offset(0f, w / 2), Offset(size.width, w / 2), w)
-                        else drawLine(palette.line, Offset(14.dp.toPx(), 0f), Offset(size.width, 0f), w)
+                        else if (showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 14.dp).toPx(), 0f), Offset(size.width, 0f), w)
                         if (position.last) drawLine(palette.line, Offset(0f, size.height - w / 2), Offset(size.width, size.height - w / 2), w)
                     },
                 content = content,
@@ -468,8 +471,10 @@ fun JSwitchRow(
     enabled: Boolean = true,
     /** Lines the subtitle may take before it ends in an ellipsis; a line that must be read in full passes [Int.MAX_VALUE]. */
     subtitleLines: Int = 2,
+    /** Lines the title may take before it ends in an ellipsis; labels that must remain readable pass more than one. */
+    titleLines: Int = 1,
 ) = JRow(title, modifier, subtitle, leadingIcon, value = null, onClick = { onCheckedChange(!checked) }, chevron = false, enabled = enabled,
-    subtitleLines = subtitleLines, trailing = { JSwitch(checked, null, enabled = enabled) }, role = Role.Switch)
+    subtitleLines = subtitleLines, titleLines = titleLines, trailing = { JSwitch(checked, null, enabled = enabled) }, role = Role.Switch)
 
 /**
  * A card: a frosted panel, a wash card, or a bordered strip. [status] tints the glass edge and gives board
@@ -674,26 +679,33 @@ fun JCodeBlock(
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
     small: Boolean = false,
+    scrollHorizontally: Boolean = false,
     onTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
-    val shape = RoundedCornerShape(if (PersonaTheme.style == AppStyle.Board) 6.dp.corner else 14.dp.corner)
-    val box = Modifier.fillMaxWidth().clip(shape).background(if (PersonaTheme.style == AppStyle.Brief) palette.background else palette.sunken)
-        .then(if (PersonaTheme.style == AppStyle.Brief) Modifier.border(1.dp, palette.line, shape) else Modifier)
+    val shape = RoundedCornerShape(when (PersonaTheme.style) {
+        AppStyle.Board -> 6.dp.corner
+        AppStyle.Brief -> RichTextTokens.briefCodeRadius.corner
+        AppStyle.Glass -> 14.dp.corner
+    })
+    val box = Modifier.fillMaxWidth().clip(shape).background(palette.codeSurface)
+        .then(if (palette.codeBorder.alpha > 0f) Modifier.border(RichTextTokens.codeBorder, palette.codeBorder, shape) else Modifier)
     val inset = 14.dp.dense
+    val scroll = if (scrollHorizontally) Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier
     val text: @Composable (Modifier) -> Unit = { m ->
         SelectableOnItsOwn {
             Text(
-                code, style = if (small) PersonaTheme.type.codeSmall else PersonaTheme.type.code, color = palette.ink, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
-                onTextLayout = onTextLayout, modifier = m.padding(inset),
+                code, style = if (small) PersonaTheme.type.codeSmall else PersonaTheme.type.code, color = palette.ink,
+                maxLines = maxLines, softWrap = !scrollHorizontally, overflow = TextOverflow.Ellipsis,
+                onTextLayout = onTextLayout, modifier = m.then(scroll).padding(inset),
             )
         }
     }
     if (header == null) text(modifier.then(box))
     else Column(modifier.then(box)) {
         // the title bar is not code: a selection of the message leaves its language and Copy out
-        DisableSelection { header() }
+        DisableSelection { InterfaceContent { header() } }
         text(Modifier.fillMaxWidth())
     }
 }

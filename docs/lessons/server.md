@@ -1,5 +1,133 @@
 # Lessons: hub / node and networking
 
+## A manager without a memory limit takes its extensions down first (2026-12-05, #23433)
+
+- In a container with one memory limit, the extensions carry a 512 MiB `GOMEMLIMIT` and a higher OOM priority, and the
+  manager had neither: when the manager's heap ran away, the kernel killed every extension (each hit its crash breaker)
+  before it killed the manager, which came back and filled the cgroup again within minutes. `memguard` now gives the
+  manager a soft limit from the cgroup's at start; a soft limit only adds collection work, so a real leak still ends in
+  an OOM kill, just without the extensions as its first victims.
+- A process that was OOM-killed leaves nothing to profile, and attaching to a live one breaks a read-only investigation.
+  Evidence has to be written by the process itself before it dies: `memguard` writes a heap profile and goroutine
+  stacks past a threshold, rate-limited and capped in number.
+- A shared source read that hands every waiting reader the raw bytes still costs one full decode per reader; share the
+  decoded value and give each reader its own copy of only what it changes (`histguard.Reads`). Background writes that
+  retry against a database already timing out make it slower for the readers: hold them while the timeouts last.
+
+## The usage poller shares the extension manager's startup (2026-12-02, #19908)
+
+The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
+`Started` channel, which publishes the registry once initialization is complete. The Hub child restart test exercises
+the startup and shutdown concurrently under the race detector.
+
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
+## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
+
+- systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
+  shared herdr's transient unit (or the node's unit) were all lost when one Agent's heavy build was killed, and their
+  half-finished tool calls then ended turns with only "No response requested.".
+- `systemd-run --scope` only wraps a new command, so it cannot hold a launcher that is a shell alias or function. A start
+  file moves its own shell instead: `busctl --user call … StartTransientUnit` with `PIDs au 1 "$$"`. The move lands when the
+  job runs, after the call returns: wait until `/proc/$$/cgroup` names the scope before starting the Agent.
+- `OOMPolicy=` exists for services from systemd 243 and for scopes from 253; an older manager refuses the whole request, so
+  pass it only after reading `systemctl --version`.
+
+## A probe that kills its CLI leaves the CLI's files, and every scan pays for them (2026-12-01, #19447)
+
+A hub machine's node used 275% CPU. Read-only sampling with inotify from another process on the same kernel (directory
+`IN_OPEN` events: no attach, no signal) showed each Claude `sessions/` directory listed ~50 times a second and all 419
+project directories ~30 times a second. Four things added up:
+
+- The Claude usage probe killed its claude right after reading, so Claude Code never removed `sessions/<pid>.json` and
+  its key file (it does on a clean exit: closing stdin ends it in about 0.5 s). 77% of 6,200 files were the probe's.
+  End a helper CLI by closing its input and waiting a moment; kill only when it does not go.
+- The probe stamped its time before it ran, and "activity since the last probe" then saw the probe's own file, so every
+  directory was probed every 5 minutes for good. When a look writes where activity is measured, time it from its end.
+  File times come from a coarse clock that can lag `time.Now` by a tick: a test sets them rather than writing "now".
+- `liveClaudes` listed, stat-ed and checked `/proc` for every file on each call (45 ms at 5,400 files). A scan over a
+  directory other programs fill should cost what its live entries cost: list it again only when its modification time
+  moves (with the racy-clean rule), and drop entries by one cheap fact about the system (the pids `/proc` lists) before
+  any per-file call. Below a few hundred files the per-file checks are cheaper: keep both ways.
+- Go's `filepath.Glob` reads every directory a wildcard matches even when the last element is a literal name
+  (`projects/*/<id>.jsonl`); `Lstat` the candidates instead (`globLiteralLast`).
+
+## Detached runner lifetime and replay
+
+Detached process hosting needs a separate lifetime boundary, not only a process group: Linux service cleanup
+reaches the entire cgroup, while Windows supervisor jobs need both explicit child breakaway and permission on
+the enclosing job. A bounded replay journal must reject an expired cursor explicitly and subscribe to live output
+under the same lock used to read the replay tail (`docs/operations/node-update.md`, "Internal runner foundation").
+
+## `IN (SELECT … LIMIT n)` over a range is quadratic once the statistics miss the rows (2026-12-01, #19453)
+
+`db.ConversationItems` picked a run of rows with an inlined `ORDER BY … LIMIT $6` CTE and returned
+`seq IN (SELECT seq FROM selected)`. For a conversation the table statistics did not know (a session created after
+the last `ANALYZE`: every new segment of a logical conversation after an engine switch) or whose newest sequence
+numbers were past the histogram, Postgres estimated a few rows and chose a nested-loop semi join that re-ran the
+LIMIT subquery for every row of the range: 19 s for the newest 80 rows of a 30,000-line segment, 81 s (29.9 M rows
+removed by the join filter) for an `after_seq` page, and `/items` answered 502 at the hub's 29.5 s with the node
+never asked (`result=deadline took=0s sent=false`, the fallback running on an expired context).
+
+- When the picked rows are one contiguous run, select their bounds once (`MATERIALIZED` CTE read through scalar
+  subqueries, i.e. init plans) and read the page as one index range scan; no estimate can make that re-run per row.
+  Test the plan with `EXPLAIN (ANALYZE, FORMAT JSON)` on a conversation inserted after `ANALYZE`
+  (`TestConversationItemsPlanStaysBoundedWithoutStatistics`): fresh statistics hide the bad plan.
+- A durable read made while a reader waits gets its own bound (`historyDurableReadTimeout`), shorter than the
+  reader's: a slow database then falls back to the source with time left instead of spending the whole deadline.
+- Postgres' own log says which statement ate the time (`canceling statement due to user request` at the
+  millisecond of each 502) when the manager's log only shows the call that came after it.
+
+## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
+
+- A map key joined with NUL came back in the failure-notice book (#18174): every save of `assistant.failure_notices`
+  failed with `22P05` and only the Postgres test showed it, as in #9755 below. Keys of anything saved as JSON use a
+  printable separator (`todo:<id>`) or the JSON tuple encoding; a Postgres-free test can marshal the saved value and
+  look for `\u0000`.
+- A fixture time near today, fed to code that reads the real clock, is a time bomb: an echo test pinned its send to
+  01:00 UTC on the day it merged, and `echoWithin` (2 h of `time.Since`) dropped the echo from 03:00 UTC on every
+  commit. Build such times from `time.Now()`, or hand the code a fixed now when it takes one (`docs/lessons/android.md`
+  has the same pitfall).
+
+## A stale write gives way only to a newer one already written (2026-11-28, #17826)
+
+#17817 ordered the node's host refreshes so an older snapshot cannot replace a newer one (#2133): each refresh numbers
+its snapshot and its merge, and the lower number gives way. It gave way as soon as a higher number was taken, while that
+refresh was still running. The refresh that gave way returned success, and its caller (`sessions.list`, the list
+`engine.use` sends) read `n.agents` as they were before both refreshes: right after switching to Orca, none, in about
+half the runs of `TestOrcaEngineUse`.
+
+- Drop a write only for a newer one already done (`agentsCommitted` in `server/internal/node/placement.go`), never for
+  one that has only started; the newer one still replaces it when it lands.
+- A refresh whose own snapshot was superseded still merges what is current (the newer snapshots, never its own), so a
+  caller that reads after it gets state at least as new as what it asked for.
+- Test both orders: the older one finishing while the newer one is still merging, and the newer one finishing first.
+
+## An IMAP retry that replays the step that ended the connection fails the same way (2026-11-22, #12808)
+
+go-imap/v2 completes a command when its tagged answer arrives, before it reads on. A server that hangs up right after
+answering (QQ Mail does after a keyword `UID SEARCH`) leaves the command a success and fails the *next* one: the reader
+has already closed the connection, so over TLS the write returns a bare `net.ErrClosed` ("use of closed network
+connection"). Retrying the whole operation on a new login sends the search again, and the server ends that connection
+too: two QQ accounts' `mail_search` failed on every try with `fetch: use of closed network connection`, and nothing
+was logged. What a try already got (the search's UIDs) has to survive into the retry, so the retry only does what
+failed (`listOne` in `server/internal/modules/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
+ConnStateLogout`: the reader sets it before it fails the waiting commands, so a command that failed sees it already,
+and `Client.Close()` then returns the reader's own error, the reason to log. A proxy that closes after a chosen tagged
+answer reproduces it (`server/internal/modules/mail/closed_conn_test.go`).
+
 ## Under a full-tunnel VPN the default route's address is the tunnel's (#11125)
 
 A UDP "connect" towards a far address reports the source address of the route it would take, the usual way to find
@@ -156,6 +284,14 @@ or one of this machine's, never a name or an address the machine no longer has, 
 `managerconf.CLIDial` dials it from loopback, which the kernel delivers locally; the hub's trust rules stay as they were.
 A new client of the hub on its own machine uses both, and its test runs against a listener on a non-loopback address of
 the machine that refuses other sources (`server/internal/hub/cli_listen_test.go`).
+
+## Handover notifications follow the machine state they announce (#6819)
+
+A configured machine's durable assignment and its cached `Machine.owner` are updated in separate steps. Publish the
+forced viewer refresh only after the cached owner and offline state are updated, even when the scoped report already
+uses the new assignment. A test with only a configured entry never exercises the cached machine's handover; create
+that machine too, and block the first notification write to check its state instead of accepting any later matching
+report.
 
 ## A token does not say whose it is, and a thread does not say whose item (2026-11-15, #7832)
 
@@ -394,6 +530,51 @@ write is logged and left for the next report, never retried in a tight loop. Bot
 `nodeWorkers`, whose shutdown wait is bounded. Tests hold the node or `PutSetting`, prove a later message or bus event
 is still handled, then release the dependency and join the workers before checking the final value and call count.
 
+## A node's event handler in the manager must not wait for that node (2026-11-26, #16214)
+
+The manager takes a node's events on the read loop of that node's connection: `rpc.Peer.Serve` calls `OnEvent` in
+place, and devices pass the event to the assistant's `NodeEvent` from there. Only that loop reads the node's answers.
+`setSessions` (a `sessions.changed`) classified the main conversation's latest round by reading its history from the
+same node, so after every finished main-chat turn the read waited for an answer nobody could read and ran into its
+15 s deadline. Meanwhile nothing else the node sent was read: pongs, answers to the apps' reads, item pushes, the
+reply's live text and the turn's end. The log shows it as one `session.items result=deadline took=14.998s` followed by
+a burst of answers that each took about 15 s, with `ping` deadlines in between. The transcript's size played no part:
+the pages it read took under a millisecond on a 100 MB transcript.
+
+Anything a node's event needs from that node runs on a goroutine of its own: one at a time per conversation, taking the
+newest revision asked for, and the list is published again when its result changes a row. Test it as the hub's read
+loops are tested: hold every call to the node, check that the event is still taken, then release it and wait for the
+result (`server/internal/assistant/conversation_attention_readloop_test.go`).
+
+## state.put wrote the Store on the node's only RPC read loop (2026-11-28, #17251)
+
+`(*Machine).onEvent` handled `state.put` by calling `PutNodeSession` directly on the goroutine `rpc.Peer.Serve` uses
+for its single read loop (`Peer.OnEvent` runs in place). `storeCtx` bounded each call to `nodeStoreWait` (10 s), but
+not a run of calls: while the Store was stalled, consecutive `state.put` events each spent their budget in series, so
+for about a minute the loop read neither the node's replies nor its next requests, and that one connection's `ping`
+and `assistant.send` calls timed out together while another machine's ping on the same host stayed in milliseconds. A
+per-call timeout only caps one event; it does not decouple reply dispatch from Store latency.
+
+Keep event admission to parse, validate, log and enqueue, and give each Machine one state writer
+(`server/internal/devices/machine_state_writer.go`): a FIFO of distinct sessions, newest complete state wins per
+session, carrying a pending `CreationID` / `Incarnation` forward when the replacement omits it, bounded backoff that
+retains the newest pending value, and a bounded drain when the Machine context ends. Do not spawn one write goroutine
+per event: it loses cross-session order and bounds nothing. Store I/O takes neither `m.mu` nor `eventRetire`. A bare
+`Machine` without a run context (focused unit tests calling `onEvent` directly) keeps the old bounded inline write and
+its synchronous outcome semantics; every serving production Machine has its context installed before its connection
+serves. Prove the decoupling with a real `net.Pipe` + `rpc.Peer.Serve` test that blocks the first `PutNodeSession` on a
+gate and checks the following reply is dispatched while the gate is still held
+(`server/internal/devices/stateput_readloop_test.go`); the old synchronous code fails that assertion deterministically
+at the reply deadline, not by a wall-clock margin.
+
+Moving the write off the read loop also took away a guarantee readers relied on (#17974): a `state.load` sent after a
+`state.put` on the same connection used to read it. The node checks a stop cause that way before it closes anything
+(`saveStopCause`, `stop_provenance.go`: a miss refuses the stop with `stop_not_saved`), and the share creation receipt
+must be in the Store once a later request is answered. Before taking a write off a path, list who reads what it wrote
+next and keep that order. Here `state.load`, a request rpc already serves on its own goroutine, waits for the writer
+(`flushed`) for at most one Store call budget, so the read loop still never waits on the Store
+(`server/internal/devices/stateload_fence_test.go`).
+
 ## App connection bookkeeping uses ordered background snapshots (2026-11-15, #6889)
 
 `client_hello` and `register_phone` also waited in the app connection's read loop: `hub.client_apps` did a settings
@@ -448,13 +629,17 @@ Legacy images cannot consume a retained run lock: require their explicit handove
 Measure actual RPC waiting separately from signal-to-readiness: preflight and idle-process drain can take time while requests
 still succeed. Online flags and successful retries alone do not prove uninterrupted blue-green transport.
 
-## A preference clients report is not "the last one wins" (#5238)
+## A client preference is not the account language (#5238, #18161)
 
 The user language was whatever full-role client sent `client_hello.locale` last. An English test simulator paired with
-a real hub, or simply an English Mac next to a Chinese iPhone, flipped it at every reconnect, and with it the Inbox
-summaries, folder names, the assistant's answers and pushes. Connecting is not choosing: remember what each device
-last reported and take only a device's own change (`server/internal/hub/locale.go`, `docs/protocol/i18n.md` "Protocol:
-telling hub the language"). Apply the same rule to any hub-wide value inferred from what several devices report.
+a real hub, or an English Mac next to a Chinese iPhone, flipped it at every reconnect, and with it the Inbox summaries,
+folder names, the assistant's answers and pushes. #5238 stopped unrelated devices from taking turns replacing it, but a
+known device's own locale change could still move the account-wide value. #18161 made the boundary explicit:
+`client_hello.locale` may seed `user_locale` only when it has never been stored; after that it scopes copy to that
+request or connection. Only the explicit `/api/v1/settings/account-language` setting changes the account language,
+generated instructions, and server-initiated notifications (`server/internal/hub/locale.go`, `locale_http.go`,
+`docs/protocol/i18n.md` "Protocol: telling hub the language"). Apply the same rule to any hub-wide value inferred from
+what several devices report: do not let a passive client report own an account-wide setting.
 
 ## Extension feature strings are not transport authority (#5258)
 
@@ -632,6 +817,11 @@ Treat a node binary directory symlink as publisher-owned. Swapping files or
 removing version markers through it corrupts the immutable release manifest.
 Protect both enabled installs and disabled-policy cleanup, and let the publisher
 activate its verified directory after Hub health confirmation.
+
+When a managed program is atomically replaced, the installed path can point to the new
+inode while the service runs the old one. Inspect the live executable and its supervisor's
+main PID. Send a resident node's idle reload once per observed pair of inodes, and let a
+manager's service watcher wait for the confirmed Hub build and its own idle boundary (#16517).
 
 ## Durable storage receipts do not extend authority (#1187)
 
@@ -1004,7 +1194,7 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 
 ## A fixed name in the temp folder is shared on Linux (2026-11-07, #66)
 
-`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Keep such files under `privateCacheDir` (`internal/node/cachedir.go`: the user's cache folder, checked to be a private folder of this user; a per-process `os.MkdirTemp` folder when there is none).
+`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Use `privateCacheDir` (`internal/node/cachedir.go`) or `os.MkdirTemp`; `TestNoFixedNamesUnderTempDir` (`internal/archguard`) rejects new fixed names and lists the remaining ones.
 
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
@@ -1138,6 +1328,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - Such a write has to check that its version is still the installed one, under the same lock as the cleanup (`keepNodeState`, `nodePackage`). A check made before taking the lock, like the old `reg.Get(id) != nil` in front of `set`, still leaves a gap. With the check under the lock, a write either lands before the cleanup, which then removes it, or is refused.
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
+
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
 
 ## Shared bot identities across managers (2026-11-06, #5826)
 
@@ -1347,7 +1544,7 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - User instances have no `network-online.target`; `After=/Wants=network-online.target` in a user unit waits for nothing. The program must retry itself.
 - With nonpersistent journals (`/run/log/journal`), ordinary users' `journalctl --user` can't see their services' logs: persona-link writes and rotates its own files,
   and `persona-link logs` reads them; journal is only a fallback.
-- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection is a new attach and displaces the hub's active one. Use only hub reports.
+- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection that says a first line is a new attach and displaces the hub's active one. Use only hub reports. (A dial closed before its first line is dropped since #10663; that is how a stdio node looks for one, #24268.)
 - For a systemd container in Docker Desktop (Mac): `--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`,
   with `/lib/systemd/systemd` as PID 1. The image needs `libpam-systemd`, or `user@<uid>.service` won't start (log:
   `Trying to run as user instance, but $XDG_RUNTIME_DIR is not set`). A host service listening only on 127.0.0.1 is reachable through `host.docker.internal`,
@@ -1358,6 +1555,8 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 ## persona-link passive mode and node service (docs/operations/link.md ("Passive mode", "Installing the node service"), 2026-11-02)
 
 - Link only relays node streams; remote updates belong in node RPC (#1158, `docs/operations/node-update.md`). Each attach creates a new `Node`, so update exclusion and installation transactions must belong to the resident process; closing the current RPC doesn't restart resident node. Shut down the resident service only after the success response is actually written; a separate recovery process rolls back if the new version can't start. Old nodes don't know the update protocol and need one local upgrade first; version mismatch alone mustn't enable a deployment button.
+- **Record the backup's version after executable drift** (#15686). A resident still running V1 can have V2 on disk.
+  Redeploy backs up V2 and records its self-reported version so V2 can clear the restart barrier after rollback.
 
 - Linux `setsid` detaches the process group, not the systemd service cgroup: when node startup fails, the manager kills rollback processes in the same cgroup (#1158). Recovery must run in a separate transient user service and be ready before binary replacement. Complete its readiness handshake before acquiring the update-directory lock, or the parent waits for readiness holding the lock while recovery waits for that lock. Tests use fake `systemd-run`, never installing recovery services on the development machine.
 - A missing identity and an unavailable identity need different fallback decisions (#2910). A Linux zombie keeps both its procfs start time and its `ps -o lstart=` result, so rejecting it in `osproc.Identify` alone still lets a watchdog check count it as alive. Preserve the difference between a live exact identity, a known exited process, and an unreadable identity; only the last needs a weaker reading. Check for known exit even for older markers without exact identities. Tests can hold a deterministic zombie with `waitid(WEXITED|WNOWAIT)` after SIGKILL, then reap it during cleanup.
@@ -1603,6 +1802,9 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 - **`sync.Once` lazy state**: tests changing fields before first read have them overwritten by subsequent `Once` initialization. Initialize once before modifying.
 - **Private addresses in tests**: `privacy_check.py` rejects private IPv4 literals (except documentation ranges like 192.0.2.0/24). Construct numbers for private-address tests
   (`netip.AddrFrom4`, `ip4` in `ingress_test.go` / `admin_test.go`); don't write literals in comments either.
+- **Explicit Admin extension targets** (#17994). `Header.Get` returns an empty value for both empty and absent
+  selectors, and `URL.Query` drops malformed pairs. Use header values and check query parsing errors before consulting
+  the default assistant. Put the same extension ID on two test assistants so a routing mistake is visible.
 - **`curl … | sh` can ask questions**: stdin contains the script; read `/dev/tty` (`(: </dev/tty) 2>/dev/null` checks terminal availability, absent in CI / cron).
   Test interactive branches locally with `script -q /dev/null <command>` for a pty, feeding answers through stdin.
 
@@ -1710,7 +1912,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## File preview foundations (2026-11-04, #1292)
 
-- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail; re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version, but clients must reach that validator: revalidate persisted disk thumbnails once per launch even when a listing's size/time match, and give browser thumbnail URLs a new page-load identity. Test both upgrade orders with a seeded old image; a new client may see an old node first. Unupdated clients can retain their private caches until they refresh or upgrade.
+- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail. Re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version. Revalidate persisted disk thumbnails once per launch even when a listing's size and modification time match, and change the browser URL when the node upgrades so a fresh cache entry cannot hide a processing change. The web Files panel keys the URL by file version and node version. A version read from browser storage may predate an upgrade. Replace it once on the current page when a different version arrives, and keep the last known version for offline machines still on the list. Callers with only the path, and machines without a known node version, still use a page-load identity. Test both upgrade orders with a seeded old image. A new client may see an old node first, and unupdated clients can retain their private caches until they refresh or upgrade.
 - **Go `mime.TypeByExtension` varies by machine**: it reads `/etc/mime.types` and other system files; docx / xlsx / ipynb / heic may be known on one machine and empty on another, making MIME-selected viewers differ for the same file. Keep a fixed preview-type table in node (`node/filemime.go`); outside it, consult the system, then sniff initial bytes.
 - **An extension can name two formats** (#7974): `.ts` is TypeScript and MPEG transport stream, `.mts` TypeScript and AVCHD video. The system tables pick one (a Mac's `/etc/apache2/mime.types` says `video/mp2t`, Linux shared-mime-info lists `text/vnd.qt.linguist` first), so a fixed table entry would be wrong half the time too: such names are typed by their first bytes (`proto.ScriptOrStream`: sync byte `0x47` every 188 bytes, binary; else text). Older nodes keep answering by the name until their computer updates, so the hub's `file.read` relay re-checks a streamed `video/mp2t` through `file.chunk`; a type fix that lives only in the node reaches nobody whose files are on another computer.
 - **`qlmanage -t` hangs on locked Macs** (still running after 30 seconds measured), without errors. System thumbnail tools need timeouts, cooldown after a timeout, and one concurrent execution: a file list may request dozens, otherwise node fills with stuck processes waiting on every thumbnail.
@@ -1988,6 +2190,11 @@ For future safety-driven delete/reject decisions, don't rely on error-swallowing
 - Before taking rows out of a list, find every reader of the list, not only the lookups by id: grep the field and every accessor that returns it (`m.sessions`, `keptSessions`, `sessionList`). The hub's lists never showed archived rows, but `Machine.session` (sending, deleting, pins) and the watch-state prune found them, and scans read them too: a port an archived agent listens on allowed `/ports/{port}/connect` and previews (`portAllowed`), the manager's `sessions.list`, the update's busy check, space names, the node's revs and the unknown state while the manager is away. The first version kept only the lookups and narrowed port access without meaning to (review of #6877). Keep the rows apart in the order told and give the scans an accessor for both (`keptWhole`); prove it by comparing each reader against a hub given the whole list, and check the test fails without the change.
 - A cache of derived data needs a key that changes with everything it was derived from. The archive's sorted row index depends on the record set (never changed in place, so its identity is the key) and on which of the node's rows have a record: a session the node lists again moves from the archive's rows into the node's, with no record written. A test that only writes records would pass with a key that misses the second.
 
+## Archive generations outlive close RPCs (2026-11-21, #7789)
+
+- `time.Now` alone is not an archive version: it can tie or move backwards, and deleting a provisional record loses the high-water mark a later archive needs after a restart. Allocate the next marker from the persisted one under the archive gate. An applicable force-close rollback leaves a restored generation; a stale rollback is a no-op, not another write that could fence out a newer close.
+- A close RPC runs outside the archive gate. Carry the generation captured by the archive write into completion, and check it under the gate before writing `ClosedAt` or requesting native archiving. Skip a stale completion's publish; an applicable completion publishes with the archive read marker captured under that gate, so a re-archive between check and publish is not visible as activity to the old close. Publishing a cached blocked row without that fence can automatically restore the newer re-archive even when its record was left untouched. Metadata-write errors are different: preserve the committed archive's normal publish and recheck the generation before the immediate native retry.
+
 ## Heartbeat timeouts on slow links (2026-11-06, #3452)
 
 At about 30 KB/s from hub to a computer, its link repeatedly disconnected with "no pong within 5s", failing every message. Ping doesn't jump the queue: it follows bytes already given to TCP,
@@ -2110,6 +2317,40 @@ A connection that outlives its transport (protocol.md "Resuming") changes what s
   Callbacks that outlive a route (a planned switch, an RTT ping or a tailcat probe) carry its generation and check it
   before acting. Path failure and SSH flap timing use the current route's own start, not the whole connection's.
 
+## A large session over a slow link (2026-11-23, #13677)
+
+A computer on Persona Link at about 100 KB/s with a 300 ms round trip went offline (`node exited`) every few minutes
+while a chat had one of its sessions open: 4.9 MB of transcript, most of it screenshots. Lanes were on, and still:
+
+- **What a pong waits behind is what was written without credit.** The node's `session.items` pushes were events and
+  its answers to `session.items` answers: neither waits for credit, so a catch-up of megabytes went to the transport at
+  once, and Persona Link's WebSocket ping on the stream (10 s / 5 s, the hub's end) timed out behind it. The hub closed
+  the stream, the manager read the end of the connection as the node exiting, and a link computer gets no grace. The
+  pushes now go on the bulk lane with credit and those answers wait for credit on the interactive lane, ahead of bulk:
+  a person's page read is not held behind a background catch-up. Only the node's own pushes: a runtime's are forwarded
+  from that runtime's read loop, which must not wait for credit.
+- **A watch that answers after its catch-up looks like a dead node.** The hub gives `session.watch` 10 s; a catch-up
+  of 5 MB at 100 KB/s is 50 s. The node now reads the file, answers, and then pushes. A page read used to wait for the
+  push lock the catch-up holds, which was the whole catch-up again (29.5 s and a 502, as in the hub's log); it reads
+  the file as it is now, since what the catch-up read is on its way.
+- **Putting the data back for subscribers that want none.** The catch-up put every image's data back
+  (`File.WithImages`, "the hub sends them to every subscriber, lazy or not"), and every app subscribes with
+  `lazy_images`, whose data the hub strips again. Catch-ups carry placeholders now; a batch of new lines carries images
+  whole only up to 128 KiB each and 256 KiB together, the newest first; a push is cut at about 256 KiB at line
+  boundaries. The 5 MB session's catch-up went from 6.4 MB
+  over the link (55 s) to 0.3 MB (1 s) in the slow link soak (testing.md "Slow link soak").
+- **A reproduction has to know how far the hub has read.** A catch-up only happens with `since_seq`, which the hub
+  learns from a push: an app that opened the session, saw no new line and closed it leaves nothing to catch up on,
+  and a soak that does so passes on the broken code. The soak shows a line while the session is open, then grows it.
+- **Resuming hides the drop, not the cause.** On a node that resumes (#10663) the same stream drops three times and
+  comes back within a second each; a 0.9.1 node, without resuming, goes offline and the catch-up never arrives. Count
+  the drops (`connection over link lost`), not only the offline transitions.
+- **The web app multiplied it.** Its stale-page pull asked again every 10 s however often it failed (and at once
+  when an ask took longer than that), the user-input index retried forever, two views of one session asked side by
+  side, and none of it looked at archiving. One gate per session and read in the tab now (`web/src/lib/pull-gate.ts`):
+  one ask out at a time, the next after a failure waiting 3 s doubling to 5 minutes, and no stale pull for an archived
+  session. Archiving does not end the hub's watch while a view has the session open: the watch follows open views.
+
 ## A new value for an existing RPC parameter may be silently ignored by an old node (2026-11-06, #4858)
 
 Uploads already had a `dest` parameter (`terminal`, `health`), but older nodes never read it: given `dest=dir&dir=~/proj`, they still put the file in the system temp directory and returned a successful path.
@@ -2172,6 +2413,20 @@ Redeploy installed the old node (or failed its self-check), and the mismatch cou
 another version renames those unlabelled builds to `.prev`, so the lookup falls through to the release of the hub's version.
 Whenever a file's meaning is "the build of whatever version the hub runs now", whatever changes the hub's version without changing that file
 must relabel it or move it.
+
+## A node update left the Windows build behind, and it passed for the new version (2026-11-22, #12958)
+
+The same mistake came back with node updates on: the update replaced only the platforms in the release's `files`, and releases up to v0.9.1
+list no Windows `personad`, so `bin/nodes/personad-windows-amd64.exe` stayed the old build without a `.version`. Every Redeploy to a Windows
+computer then failed with "node executable self-check version or platform mismatch"; `deploy.sh`, which builds only Linux and macOS, left it
+behind the same way. Switching a hub before replacing `bin/nodes` made the new hub push the old builds, labelled as its version, to every
+computer that reconnected.
+Now a node update sets aside unlabelled builds before the release's go in, `deploy.sh` builds the Windows node programs, and the manager takes
+an unlabelled local build for the hub's version only when the version string is in the file: the node's self-check compares the version the
+build was linked with, so the string's absence proves the build is another one (its presence proves nothing). Lookups are looked up again when
+a local build changes, so a build put in place after the switch is used at once.
+Fixing one path that changes the hub's version is not enough: check every writer of the directory (self-update with and without node updates,
+deploy scripts, hand switches), and give the reader a check that does not trust any of them.
 
 ## Generic plans make "empty means no filter" lose indexes (2026-11-06, #4907)
 
@@ -2265,9 +2520,18 @@ The same holds on every path that reports a push, not only the API that was fixe
 
 `Pusher.send*` and the WebSocket notify take `wants func(NotifyPrefs) bool`, and nil is not just "every device": `alertWanted` lets it past Phone Muted (`mute_while_desktop`) and the pusher sends it to an open desktop too (an assistant's reminder, an extension's push). Wrapping nil in a filter to add one more condition (a muted manager) silently turns those pushes into ordinary ones, and they stop reaching a phone in Phone Muted mode. Put an extra per-device rule where the devices are walked (`Pusher.sendFrom`, `notifyWSFrom` take the manager) instead of in `wants`.
 
-## A LaunchAgent node is throttled, and a protected folder stalls Claude before any hook (macOS, measured 2026-11; re-check; #5944)
+## A LaunchAgent node is throttled, and a protected folder stalls Claude before any hook (macOS 26 and 27, measured 2026-11; #5944, #13359)
 
-- A plist with no `ProcessType` doesn't get "Standard" scheduling: launchd gives the job the Background policy, low scheduling priority and throttled I/O (`launchctl print gui/<uid>/<label>` shows `spawn type = daemon (3)`). A resident node under it got 15.45 CPU seconds in 139 s (scheduling priority 4 instead of 31), and the Claude Code it started did not become ready in time. Nothing looks wrong in the node's own logs; only the timings are long. When a Mac's Agents start slowly or time out, look at the agent's spawn type before blaming the machine's load.
+What each `ProcessType` gives a LaunchAgent, measured with short-lived test agents on Apple silicon Macs with 18 cores in three 6-core clusters: on macOS 27 (2026-11-21, rechecked on 27.2.1) and on macOS 26.5.1 (2026-11-23), with the same results on both. `launchctl print gui/<uid>/<label>` shows the spawn type, `ps -M` (or `ps -o pri=`) the threads' priority; the cores column is a job of 12 busy children on an otherwise lightly loaded Mac (macOS 26.5.1).
+
+| `ProcessType` | spawn type | thread priority | cores |
+| --- | --- | --- | --- |
+| not set, or `Standard` | `daemon (3)` | 20 (utility clamp) | every cluster: 11 of 12 children ran at once |
+| `Background` | `background (5)` | 4 | one 6-core cluster at a time: about 4.8 |
+| `Interactive` | `interactive (4)` | 31 | every cluster: 12 |
+
+- A plist with no `ProcessType` doesn't get default scheduling: the job and every child run at the utility clamp (priority 20 instead of 31) on every cluster and yield to default-priority work (on macOS 27, a 6-thread default-priority job started beside one got about 5.7 cores at once). `Background` is the throttled one: priority 4 on one cluster, inherited by every child. The priority comes from the spawn type and changes only when launchd starts the job again from a new definition (`bootout`, then `bootstrap`): `taskpolicy -B -p <pid>` returns 0 and leaves the job, and the children it starts afterwards, at 4 (both versions). A background mark set from outside with `taskpolicy -b` is cleared by `-B` at once, which makes the two easy to confuse. `Nice` does not move threads that run with a QoS class (macOS 27).
+- The case behind this lesson (#5944): a resident node got 15.45 CPU seconds in 139 s at scheduling priority 4 instead of 31, and the Claude Code it started did not become ready in time. Priority 4 is what `Background` gives; neither version measured gives it to a job without `ProcessType`, so that node ran under a background policy from somewhere else or on an earlier macOS (which was not recorded). Nothing looks wrong in the node's own logs; only the timings are long. When a Mac's Agents start slowly or time out, look at the agent's spawn type and its threads' priority before blaming the machine's load.
 - `ProcessType=Interactive` gives `spawn type = interactive (4)`. It changes scheduling only and grants no TCC permission: a job that cannot read a protected folder still cannot (`docs/plans/plan-connectors.md` "Full Disk Access (TCC)"). The plists Persona wrote (`scripts/deploy/node-launchd.sh`, `nodePlist` in `cmd/persona-link/nodesvc.go`) did not set it; both write it now, and `personad node doctor` reports an agent without it.
 - Editing the plist isn't enough. `kickstart -k` restarts the job from the definition launchd loaded, so the change needs `bootout` then `bootstrap`. Right after `bootout`, `bootstrap` can briefly fail with `5: Input/output error`, so retry it. Whether a running agent has the key is visible only in `launchctl print`'s spawn type, not in the file.
 - The rename (#277) introduced a new node-agent label, but both installers leave an installed agent as it is. A Mac can have either supported plist, or both. Code that looks for the node's agent has to recognize the installed definitions. With both there, use the one launchd has loaded: the other is a file launchd is not running, and loading it starts a second node next to the running one.
@@ -2278,6 +2542,13 @@ The same holds on every path that reports a push, not only the API that was fixe
 - To find the path, read the same paths in a separate process with a timeout. Don't `stat` them first in the node or in a shell `[ -e ]`: macOS refuses stat inside a protected folder too, so a refused path passes for a missing one. Judge a link by where it points, not where it lives: a link under `~/code` can point into `~/Documents`. Resolve it with `readlink`: `realpath` stats the components inside the protected folder, and those stats are refused too. Kill the whole process group, and parse only what the child printed before the kill. Without that, the dying child reports the killed read as a failure with an empty message, and the hang isn't blamed on the right path.
 - The first preflight ran `ls` / `head` per path from `sh`. On a Mac whose security software inspects every exec, 108 linked skills took 5.2 s, longer than the whole rest of the doctor. Re-running the same binary in a hidden child mode (`node doctor --preflight-child`) does all the reads in one process: 1.7 s for the whole doctor. It also gives the exact errno (EPERM = TCC, EACCES = file mode) instead of locale-dependent shell messages; dash says "No such file" where bash says "No such file or directory". Tests start the test binary in that mode from `TestMain`, never `node doctor` (which would run the tests again).
 - A client's deadline must be longer than the server's worst case for the same request. The command line first waited 20 s for the node's preflight while the node allowed itself 30 s plus cleanup: a slow but working run was reported as "node not running" and read again from the wrong process (wrong TCC identity). Derive both from the same constants and test the inequality.
+
+## A Go program on macOS waits for its folder before main (Go 1.27, seen 2026-11; #14400)
+
+- Go's os package asks for the working directory while it initializes, on macOS only (`os/executable_darwin.go`: `var initCwd, initCwdErr = Getwd()`), before any code of the program runs. `Getwd` stats `.` and `$PWD` (or calls `getcwd`) and makes each call again for as long as it fails with EINTR (`ignoringEINTR`). On a Mac where, for about an hour, every call into several home folders (Desktop, Documents and Downloads among them) stalled about 21 seconds and then failed with EINTR (the system's doing, not Persona's), every Go program started in one of them waited there: it printed nothing, logged nothing, and none of its own timeouts ran. An Agent's `personad tool a2a_read …` hung until its harness killed it, while the same command from the home folder answered in a second. The node never saw the call.
+- So when a command prints nothing and the same command works from another folder, suspect the folder before the call. `ls` on it fails after the stall with "Interrupted system call", and a shell started in it says `shell-init: … getcwd … Interrupted system call`.
+- Nothing after `main` can help: no code of the program runs yet, and Go code cannot interrupt a blocked system call anyway. `server/internal/startdir` runs before package os, because Go initializes packages in the order of their import paths, each after its imports, and it imports only packages os imports itself. When the folder and `$PWD` do not answer within 2 seconds, it moves the process to `/`; `server/internal/startdir/settle` then lets a `tool` call go on from there and sends every other command back to its folder. Keep `startdir` and its internal test files free of anything that imports os, `testing` included: `TestStartsBeforeOS` checks the order.
+- The same stall holds after `main`: `os.Stat`, `os.ReadDir` and `filepath.EvalSymlinks` retry EINTR too. A goroutine with a deadline lets the caller stop waiting, but the goroutine itself stays until the folder answers. A read that can be retried is better given a short deadline than the long one a write waiting for the owner needs (`personad tool`'s `readTimeout`).
 
 ## Moving a node service to another program (2026-11-06, #5821)
 
@@ -2297,6 +2568,32 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 ## A held pool connection hangs the test that fails (manager key rotation)
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
+
+## Take the cutover snapshot after the last shutdown write (#19841)
+
+- Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
+  after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
+  the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
+
+## Read the migration receipt after waiting for the lock (#19841)
+
+A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
+
+## Reserve controlled rollback before restoring a program (#19841)
+
+A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
+install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
+can resume the winning transition by attempt ID. Record the local recovery instructions in the same atomic write
+as the rollback fence. Inspection can then report the last durable phase without touching the journal.
+
+## Preserve the confirmation record across resolution (#21947)
+
+A controlled Hub restart can come between the database commit and the built-in Manager's ready handshake.
+Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
+before resolving the attempt, so a restart during finalization can still publish the packages and record history.
 
 ## Notification choices must bind to complete, current options (#5113)
 
@@ -2565,6 +2862,7 @@ A regular Git HEAD can block in open despite stat succeeding. Keep project label
 
 ## Hot paths: a merged list decoded to stamp one field, a whole inbox localized again on every GET (2026-11-10, #2807)
 
+- Capture Inbox association inputs only for rows that carry a source path or a task pointer. Read saved associations for the page by ID, add only rows with a projection, then hash the completed response for the delta. A full projection array for an unchanged page exceeded the allocation budget even when every projection was empty (`TestInboxListUnchangedAllocations`, #22810).
 - Go 1.27's `encoding/json` is built on json/v2 (`GOEXPERIMENT=jsonv2` is on by default), and its rules for raw bytes are not the classic ones: an `Encoder` with `SetEscapeHTML(false)` still escapes U+2028 and U+2029 inside a `json.RawMessage`, which the v1 encoder copied as they were. A hand-written JSON fast path therefore copies only what `encoding/json` itself would write unchanged (compact, no `<`, `>`, `&`, U+2028 or U+2029 in a string) and hands everything else to `encoding/json`, never escaping by hand. Pin it with a differential test against a copy of the old code over every edge (`TestWriteMergedMatchesDecoding`) and a short fuzz target (`FuzzWriteMerged`).
 - `writeMerged` decoded every manager's answer into a map, decoded each item into a map only to look for `manager`, and encoded everything again: 13 ms and 7 MB for 400 inbox items on every refetch. One `json.Valid`, then a structural scan that cuts out the top-level members and the items, writes the same bytes in 3 ms and 0.5 MB (`merged_scan.go`). Anything the scan cannot read the way decoding does goes to the old decoding, kept as `writeDecoded`: a top-level key that is escaped, non-ASCII or repeated (how a map keeps and sorts such keys is decoding's to say), a list that is neither an array nor null. Do the same for any other reader the scan replaces: `mergeList` takes the todos' ids from the scan only where a key cannot fold to `todos` or `id` (`encoding/json` matches struct fields regardless of case) and the id is plain ASCII, and decodes otherwise (`TestTodoOwnersMatchDecoding`).
 - `i18n.InboxJSON` decoded and marshaled the whole inbox list on every GET to change a few labels (17-22 ms, 4-7 MB for 400 items). What it does to a value depends on that value alone, so the hub localizes each item on its own and keeps the result by a 128-bit hash of the item's bytes, per list route, manager and language, for the items of the latest answer only (`inbox_forms.go`). Byte identity with the whole-body pass needs one more step: when anything in an answer changes, the whole answer is marshaled again, so every unchanged item and the top level are then written as `InboxReencoded` (decode with `UseNumber`, marshal) gives them. An answer whose top level is itself an item is localized whole, since `InboxJSON` then visits none of its list. Equal bytes do not show the per-item path ran, so the relay test also counts the slots kept (`TestInboxListsLocalizedAsWhole`).
@@ -2580,6 +2878,8 @@ staged fixture from the package directory, check refreshed contents, and reject 
 ## A node error without a code reads as "the hub is down" (2026-11-10, #1888)
 
 A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` has no code, so `apierr.Call` treats it as `internal` and the hub answers 502 with the generic `rpc-errors.failed` summary; the real reason survives only in `detail`, which no client shows. Web words every 502 as "the hub can't respond right now", iOS and Android show "The request could not be completed": a dirty worktree or a missing upstream looked like a broken hub. A refusal the user can act on goes out as `refusal(code, english message, data)`, its code goes into `rpcFailureKeys` with a summary in every `rpc-errors` locale (name `{reason}` there to keep git's or the program's own words), and the hub then answers a 409 in the client's language. Success texts follow the same rule: answer a code (`outcome`) the clients put into their own strings, and keep an English `message` for older clients.
+
+An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
 
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 
@@ -2633,7 +2933,7 @@ On TestFlight 224 an extension's **Review** spun for two minutes and then failed
 
 ## What the port relay costs, hop by hop (2026-11-10, #3067)
 
-`server/cmd/vncbench relay` puts an echo server behind `…/ports/{port}/connect`. With everything on the hub machine
+`server/internal/modules/screen-share/vncbench relay` puts an echo server behind `…/ports/{port}/connect`. With everything on the hub machine
 (client, hub, manager, its own node) a small message's round trip is 1.6 ms, 0.8 ms more than a WebSocket ping to the
 hub, and a download runs at 88 MB/s: the hub, the bus, the manager and the stream mux are not where a live screen's
 latency goes. The hub → node leg (`ssh -T` over Tailscale on the LAN) is where it varies; plain `ssh host cat` shows the
@@ -2837,12 +3137,12 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 
 ## A seal anywhere in the server is counted by the key rotation guard (2026-11-15, #7984)
 
-`internal/assistant`'s `TestPlacesThatSealAreKnown` (`keyrotate_guard_test.go`) counts every `.Seal(`, `sealKey(`,
+`internal/archguard`'s `TestPlacesThatSealAreKnown` (`seal_locations_test.go`) counts every `.Seal(`, `sealKey(` (or `SealKey(`),
 `.encrypt(`, `SealWith(` and `secretkey.New` per file under `internal/` and `cmd/`, so nothing new seals with the
 manager's `secret.key` without the key rotation re-sealing it. It counts AEADs with keys of their own too, in packages
-that have nothing to do with the assistant: #7954 sealed the live screen's UDP packets in `internal/screenlink`, its
+that have nothing to do with the assistant: #7954 sealed the live screen's UDP packets in `internal/modules/screen-share/screenlink`, its
 tests and its importers passed, and the hub deploy failed on this guard. When code under `internal/` or `cmd/` seals,
-run `go test -run TestPlacesThatSealAreKnown ./internal/assistant` (no database needed) and record the file there:
+run `go test -run TestPlacesThatSealAreKnown ./internal/archguard` (no database needed) and record the file there:
 with `secret.key`, after putting where it keeps the sealed value into `db.sealedTables` or `db.sealedSettings`; with
 any other key, under "other keys" with where the key comes from. Never loosen the guard.
 
@@ -2932,6 +3232,23 @@ must not reach branch -D merely because the checkout is gone. Test a real first 
 second removal failure, refusal of the non-force retry with the local commit still referenced, and
 successful explicit force. A branch already deleted before its receipt is a separate recovery case.
 
+## A deployment handover ack dropped during the hub switch is not "waiting until idle" (#21400)
+
+- `personad hub sync-local-node` runs after the new hub slot is up and sends one SIGHUP. The resident
+  asks the hub to acknowledge the handover while that slot is still accepting the node connection, so
+  the ack fails with the wire message `rpc: connection closed`. The node logs `handover was not
+  acknowledged; keeping the current node` and used to return to its loop. The reload receipt then
+  records that inode pair, so a second sync of the same files does not signal again. The hub only
+  logged that an update is offered. The process keeps the previous executable (`(deleted)` on its
+  path). An operator note that the node switches once no conversation is busy does not describe this:
+  the attempt was abandoned.
+- A node with the retry waits until the connection has served `node.configure` or `sessions.list` and
+  runs the same idle drain again. A node still on the older executable gets another request from the
+  hub slot, throttled (10 seconds, then 30, then 5 minutes), while its executable inode differs. The
+  hub log says the handover was not taken and the time of the next request. `sync-local-node` stays
+  one signal so the deploy is not held open. Busy conversations still wait inside Prepare. Windows
+  has no resident SIGHUP.
+
 
 When compressed tool guidance meets a changed continuation contract, retain the upstream effective
 criteria, owner-authorized scope changes and stale scope-revision check. Regenerate tool snapshots
@@ -3004,6 +3321,12 @@ wrapped network errors, which carry addresses, stream query parameters and certi
   (`docker rm --force`) after the client exits or is killed; then check with `docker container inspect` that it is gone.
 - `backup verify` passing says nothing about tasks, approvals or outboxes: the drill's `--checks verify-only` passes a
   restore whose approval was resolved afterwards, which the read-only acceptance fails.
+
+## Keep a controlled cutover backup with its programs (#21497)
+
+An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
+restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
+snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 
@@ -3101,3 +3424,166 @@ the TLS hello then held it open forever, on the direct route and through the pro
 Whoever writes a `DialTLSContext` gives the handshake its own deadline and closes the raw connection when it runs out.
 Test it by waiting for the far end to see the connection close, not by how long the request took: the request returns
 on its own deadline either way (`TestDirectStalledHandshakeIsClosed`, `TestProxyStallingInsideTheTunnelIsClosed`).
+
+## A script on a proxied machine sends the hub's token to the proxy (2026-11-21, #12493)
+
+- A machine whose environment sets `http_proxy` / `https_proxy` usually has a `no_proxy` that excludes private ranges as
+  CIDRs (`<private range>/8`). Python's `urllib` matches `no_proxy` by host name suffix and ignores CIDR entries; other
+  clients differ on this. A script that calls the hub's API by its LAN address (`http://<hub address>:18660/api/…`)
+  then goes to the proxy, `Authorization: Bearer <token>` included, in plain HTTP.
+- Seen on a hub machine: a one-off `POST /api/v1/machines/{mid}/deploy` got an HTML `403 Forbidden` back. The hub's
+  log had no such request; the proxy had answered, and it had the master token. The token had to be rotated.
+- Call the hub's API from such a machine with proxies off: `urllib.request.build_opener(urllib.request.ProxyHandler({}))`,
+  `curl --noproxy '*'`, or `env -u http_proxy -u https_proxy …`. `127.0.0.1` helps only when the hub listens there; a
+  hub.json `listen` bound to one address does not.
+- Before sending a credential, ask `GET /api/v1/health` without one and check the answer is the hub's JSON (its `commit`,
+  and `features` for a trusted source). An HTML page or any answer that is not the hub's, to a request that carried a
+  credential, means the credential left the machine: rotate it, then retry with proxies off.
+
+## Rich-text mention boundaries are not textual whitespace (#12655)
+
+A received Lark post can place an `at` element immediately before a command's `text` element. Flattening those into
+`@Persona/read` loses the boundary that the whole-word textual mention stripper needs. Retain the structured nodes
+for command extraction, resolve each leading `at` through the event's mention IDs, and stop at unapproved mentions
+or ordinary text. Display names can collide; inserting spaces alone cannot establish which person was mentioned.
+Check both the manager's admission gate and the assistant's reparse of the original event, using a synthetic event,
+a recording handoff and a queue barrier. Such a test proves local handling of that event shape, not whether a live
+client inserts whitespace.
+
+## Required extension isolation must fail closed (#12994)
+
+A proxy URL in an environment variable is voluntary routing, not a sandbox. When
+the sandbox probe fails, reject the host spec before starting a process or egress
+proxy. Container images must carry bubblewrap and allow its nested user namespace
+and mounts; test the actual runtime stage as a non-root user with no outer
+capabilities. Merely finding `bwrap` on PATH or skipping an unavailable real test
+is not evidence of isolation.
+
+## Shared runner mirrors
+
+- Versioned queue output can retain incomplete entries during a rolling upgrade. Preserve empty ticket, tag and commit fields as unknown; do not reject the whole snapshot or deduplicate an empty commit. Track an external lease by its stable run name when present: a legacy waiting ticket may be absent once that same run enters a slot. Keep the original ticket for display. A v1 result with null exit and empty run/finish time means no known result, not exit zero. Cover both transitions with scrubbed fixtures.
+
+- Register relayed resource routes in the domain’s `assistantwire` file instead of expanding the frozen central literal. New CLI tools that bind to a verified process need both forged-caller rejection and a positive process-session test; pane-only fixtures cannot attest process identity. Keep package-level validation regexes lazy so adding a CLI does not add startup work to every hook.
+
+- The hub’s MCP golden harness reconstructs the Agent tool list separately from the manager’s live discovery path. Add new manager-owned Agent tools to that helper as well as the per-tool goldens; otherwise production discovery can match its language snapshots while the hub’s legacy golden test still offers the old list. Full runner logs identify this as an index/leftover-file mismatch.
+
+- Register non-session runner RPCs through `nodeRPC` in the resource domain file. Adding a case to `Node.handleMethod` bypasses the domain registration rule and fails the central-list freeze even when the node package tests pass. Include the architecture-guard shard when adding a node RPC.
+
+## A switch outcome does not mean its sweep released every row lock (#15138)
+
+`logicalSweep` starts background reconciliation; a batch reaching `switched` does not join that goroutine.
+A fixture's next `SetConversationPick` can collide with its final `ClaimConversationInput` transaction even when no
+input remains. `FOR UPDATE NOWAIT` maps PostgreSQL lock contention to `ErrConversationSwitchBusy`. Use the existing
+bounded wait for that specific error, keep the original expected epoch, and fail immediately on other errors.
+Do not treat the error text as proof of an unfinished operation or wait for an unrelated batch state.
+
+## Prerequisite waits survive a Labs rollback (#17693)
+
+An approved plan can still name a PR blocker when Labs is switched off. Keep checking that
+stored wait on the legacy queue and at launch. A failed read leaves the queue available for
+another check. An `after` mirror follows the live dependency verdict, including reopening.
+Publish blocker changes after the compare-and-set commits so the next read sees the result.
+
+## A built-in bridge is a runtime to every check that counts them (#17049)
+
+The manager update inventory refuses while any runtime is connected (`updateSourceCoverage`). The Orca bridge
+(`node/orcabridge.go`) is one: it connects to the runtime host through a pipe whenever Orca is enabled, even with Orca
+not running, so the inventory refused every machine with Orca enabled before any host was read, and the error a review
+saw first ("configured host lacks a fresh update inventory contract") was not the only blocker. Before exempting a
+built-in connection, give its sessions an authority (here Orca's own update read, which refuses any Orca chat) and tell
+the connection by something only the node knows (the bridge's hello instance), never by its runtime id or a zero peer
+PID. A test fixture with its own runtime registry does not show this: in production `n.runtimes` is the runtime
+host's registry (`node/runtimehost.go`).
+
+## Canonical to-do state during rolling upgrades (#18463)
+
+A legacy manager can still change a to-do after a canonical state is written. Keep the source facts for each state
+axis with the new value and compare them on read. Use the same to-do-first row lock order as repository binding writes
+before checking the repository revision, and lock the supervision row before writing its new round.
+
+Verification outside the transaction must carry the revision it checked into the final write. A fresh read of the
+revision at commit time alone can accept an earlier set of links. The regression edits a link during a forge lookup
+and checks that the original acceptance leaves the to-do open. On writes returning completion timestamps directly,
+round them to database precision so a reload still recognizes the same receipt or failure round.
+
+Persist an execution guard with work that can be applied after a restart, including saved judgments and a direct
+launch's creation receipt. A task may enter another run under the same ID. Reading its current epoch at replay
+time gives the old result the new run's identity.
+
+An observation can wait behind a topology transaction and arrive after an upstream reopen. Bind blocker writes
+to the edge epoch and the observed completion under ordered to-do row locks. Lock ordering prevents deadlocks
+among overlapping edits. A dependency cycle can also arise from disjoint concurrent edits, so graph changes
+serialize before checking reachability. The wake receipt and its settlement commit together.
+
+- Turning a wire map into a generated struct changes the bytes even when every value stays (typed core P4b,
+  #15397). `encoding/json` writes a `map[string]int` in key order and a struct in field order, so `TodoCounts.sections`
+  would have moved from `can_wait, done, …` to `needs_you, can_wait, …`, changing manager answers and the ETags hashed
+  from them. Semantic fixture comparisons (decode, then `reflect.DeepEqual`) do not notice; keep the old order with a
+  `MarshalJSON` (`assistantwire/todo_counts_sections.go`) and pin the exact bytes in a test.
+
+## Claim rollback before touching any previous program (#19841)
+
+An Edge can outlive many Hub updates and a Watchdog runs code from the previous program. Both need the install
+journal's verdict before restoring any bytes, even if the new program failed before health or exited without a
+message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
+material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
+rollback path.
+
+## Deployment wake receipts and notification cooldowns (#22488)
+
+A phone notification cooldown can hide a task wake before the manager sees it. Report structured deployment failures
+before that early return, using the same local node socket with `--deployment-only` during the phone cooldown.
+Admit the task-scoped fingerprint and wake relay in one durable write; include the new map in relay CAS merging.
+A `queued` receipt proves admission, not execution: serving acceptance must also observe the supervisor's message and
+turn. A phone `sent` receipt from an older node cannot stand in for a missing deployment-wake receipt.
+
+## Relay head identity across CAS snapshots (#22713)
+
+A successful revision-CAS save JSON-clones relay state, including quoted requests and chat payloads. Compare relay
+values rather than nested pointer addresses, and compare timestamps as instants. Attempt progress is ignored only
+when deciding whether a delivered content generation still owns the head; attempt writes require the full value.
+Keep replacement-head retries delayed and distinguish transcript confirmation from a saved queue retirement. Test
+with a revision-CAS store: a PutSetting-only fake does not exercise the successful-save clone. On retirement write
+failure, reload before selecting again because a lost commit reply may already have removed the durable head.
+
+## A hot exit's handover never returns from its spawn stage (#22770)
+
+On Unix the next node replaces the old one by exec, so `handover.Coordinator.Run` called at the exit never gets past
+`Spawn`. Run it beside the exit and let the exit go on once `Spawn` is entered (`runnerHooks`); the stage's limit only
+matters for a process that went on, which then takes its sessions back from the same snapshot. Two more traps in the
+same path: build a session's adapter state after letting go of it at its exact cursor, never before (the answer being
+generated moves on meanwhile, and the next node would resume from a cursor the state does not match); and forget a
+conversation's input watermark before the runner's cleanup frees the conversation: forgotten after a new runner for it
+started, the numbering restarts under that runner, which drops every input up to its own watermark as already written.
+
+## A cancelled context does not end a read on stdin (#23087)
+
+`main` cancels a context on SIGTERM, and `personad node --stdio` handed it to `rpc.Peer.Serve`, whose loop ends only
+when its read does. Stdin from sshd is a blocking descriptor: Go's `Close` does not interrupt a read on it and it takes
+no read deadline. So a node sent SIGTERM stopped its background loops and its conversations, went on answering the hub,
+and never ran `Serve`'s cleanup; only a kill ended it, and a kill skips that cleanup. Where a descriptor cannot be
+interrupted, read it in a goroutine of its own and hand the bytes on through a reader that also fails when the context
+ends (`readUntilDone`, `server/internal/node/stdio_stop.go`): the read loop then sees the usual end of a connection, and
+the goroutine is left in its read until the process exits. Test it with a reader that has no `Close` and whose read
+does not return, cancelling once the node has answered a call, not after a sleep.
+
+## A node the hub started before the resident node never moved to it (#24268)
+
+`node --stdio` looked for the resident node once, when it started (`node.Relay`, waiting up to 8 s while the socket
+refused), and otherwise served the connection itself for as long as that connection lasted. On a Mac the resident
+node is a LaunchAgent, which runs only once someone signs in to the desktop: after a restart nobody signed in to for
+most of a day, the hub's ssh nodes served themselves, the resident node started at the sign-in, and the ssh node then
+serving never moved to it. Its connection had no `node_resume_v1`, `secret_env` or `browser_secret_fill_v1`, and the
+assistant read that as "no resident node", so every fill told the user to install Persona Link, which was installed
+and running. Killing the ssh node fixed it, which is what a node that starts after the hub connected needs to do by
+itself: a stdio node serving itself now keeps looking and, once a resident node listens and nothing would be cut,
+ends its connection as a planned restart (`node.restarting` and the restart barrier, so the hub holds calls rather
+than failing them); it announces `resident_pending_v1` while a resident node's socket file is there
+(`server/internal/node/attach_watch.go`). Two things to read before blaming a deploy for such an order: the hub's
+connect line says `resume=off` for a stdio node serving itself and `resume=on` for one relayed to a resident node, and
+on the Mac `last` shows the boot and the console sign-in (LaunchAgents start at the latter). Waiting in Redeploy for
+the resident node would not have helped: it can start hours later. And a Redeploy while it is not running replaces
+`personad` only, so the resident node comes up on its older build and `node_mismatch` returns after the move.
+That record of a success then kept automatic updates away from the machine: `updateOnConnect` skipped any record
+for the hub's build, a succeeded one too, so the machine waited for a person. A record says what an update did,
+not what the machine runs now; since #24544 a succeeded build the machine no longer answers on is sent once more.

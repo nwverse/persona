@@ -47,13 +47,18 @@ internal fun hostNote(session: Session?, retried: String?): HostNote? {
 internal fun ChatHostNote(
     session: Session?, retried: String?, canRetry: Boolean, retryEnabled: Boolean, onRetry: (reason: String) -> Unit,
     modifier: Modifier = Modifier,
+    degradedFromAuto: Boolean = false,
 ) {
-    val note = hostNote(session, retried) ?: return
+    val note = hostNote(session, retried)
+    if (note == null) {
+        if (session != null) AutoModeDegradedNote(session, modifier, degradedFromAuto = degradedFromAuto)
+        return
+    }
     val uriHandler = LocalUriHandler.current
     val link = session?.externalLink
     val inset = modifier.padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs)
     val openLink: (@Composable () -> Unit)? = link?.let { url -> {
-        JTextButton(stringResource(R.string.chat_host_open_feishu), { runCatching { uriHandler.openUri(url) } }, icon = PhIcons.ArrowSquareOut)
+        JTextButton(stringResource(R.string.chat_host_open_feishu), { val _ = runCatching { uriHandler.openUri(url) } }, icon = PhIcons.ArrowSquareOut)
     } }
     when (note) {
         is HostNote.Attention -> JInlineStatus(note.reason, inset, tone = InlineTone.Caution, action = openLink)

@@ -1,10 +1,10 @@
 {
   "subagent": "Subagent",
+  "group_title_one": "{count} job the agent started",
+  "group_title_other": "{count} jobs the agent started",
   "untitled_task": "Subagent task",
   "expand_details": "Show subagent details",
   "collapse_details": "Hide subagent details",
-  "show_full_result": "Show full result",
-  "hide_full_result": "Collapse result",
   "harness_workflow": "Workflow",
   "status_running": "Running",
   "status_completed": "Completed",
@@ -18,5 +18,6 @@
   "running_for": "Running for {duration}",
   "open_in_background": "Open {name} in the background tasks panel",
   "workflow_progress_line": "{phase} · {done}/{total} agents",
-  "workflow_progress_count": "{done}/{total} agents"
+  "workflow_progress_count": "{done}/{total} agents",
+  "view_full": "View full"
 }

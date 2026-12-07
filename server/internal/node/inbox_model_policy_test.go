@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -99,9 +100,9 @@ func TestInboxClaudeUsesDefaultAndPersistsOrigin(t *testing.T) {
 	}
 }
 
-// Inbox may read its owner's installed Skills and knowledge base without a working-directory approval, including a
-// linked Skill checkout and a linked knowledge root. The launch gets no file-write allow rule, ordinary conversations
-// keep the old boundary, and Claude's health denies stay in force.
+// Inbox may read local files outside its working directory, including project instructions and installed Skills.
+// Directory-specific rules keep their linked-root coverage. Network, shell and mutation tools get no bare allow,
+// ordinary conversations keep the old boundary, and Claude's health denies stay in force.
 func TestInboxClaudeReadOnlyLocalResourceRules(t *testing.T) {
 	n, home := testNode(t)
 	n.dir = filepath.Join(home, ".persona")
@@ -132,6 +133,14 @@ func TestInboxClaudeReadOnlyLocalResourceRules(t *testing.T) {
 	n.state.put(id, sessionState{Origin: originInbox})
 	flags := n.claudeAssistantMCPAndTools(id, cwd, true)
 	allowed := strings.Split(mcpFlag(t, flags, "--allowedTools"), ",")
+	if !slices.Contains(allowed, "Read") {
+		t.Errorf("Inbox --allowedTools lacks the bare Read rule needed by project files and other installed Skill roots: %q", allowed)
+	}
+	for _, tool := range []string{"WebFetch", "WebSearch", "Bash", "Write", "Edit"} {
+		if slices.Contains(allowed, tool) {
+			t.Errorf("Inbox gained a bare %q allow rule: %q", tool, allowed)
+		}
+	}
 	fileRule := func(tool, dir string) string {
 		path := filepath.ToSlash(filepath.Clean(dir))
 		if path[0] != '/' {
@@ -153,6 +162,9 @@ func TestInboxClaudeReadOnlyLocalResourceRules(t *testing.T) {
 		}
 	}
 	ordinary := strings.Split(mcpFlag(t, n.claudeAssistantMCPAndTools("ordinary", cwd, true), "--allowedTools"), ",")
+	if slices.Contains(ordinary, "Read") {
+		t.Errorf("ordinary conversation gained the Inbox-only bare Read rule: %q", ordinary)
+	}
 	for _, rule := range readRules {
 		if slices.Contains(ordinary, rule) {
 			t.Errorf("ordinary conversation gained Inbox-only rule %q", rule)
@@ -171,17 +183,28 @@ func TestInboxClaudeReadOnlyLocalResourceRules(t *testing.T) {
 	}
 }
 
-// inboxPermissionCLI models the narrow Claude Code permission contract from the regression: Plan rejects Persona MCP
-// before allowedTools, while default runs calls covered by mcp__persona without asking. It records completion instead
-// of contacting a hub. TestInboxModelReadOnlyInvestigationAndSuggestion exercises the manager's real tool path.
+// inboxPermissionCLI models the narrow Claude Code permission contracts from the regressions: Plan rejects Persona MCP
+// before allowedTools, default runs calls covered by mcp__persona without asking, and built-in tools need their own bare
+// allow entry. It records completion and permission requests instead of contacting a hub. The manager test below
+// exercises the real read-only tool path.
 const inboxPermissionCLI = `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
 mode=default
 allowed=
-previous=
+denied=
+collect=
 for argument in "$@"; do
-  if [ "$previous" = "--allowedTools" ]; then allowed=$argument; fi
-  previous=$argument
+  case "$argument" in
+    --allowedTools) collect=allowed; continue ;;
+    --disallowedTools) collect=denied; continue ;;
+    --*) collect= ;;
+  esac
+  case "$collect" in
+    allowed) allowed=$argument ;;
+    denied) denied="${denied}${argument}
+" ;;
+  esac
 done
+printf '%s' "$denied" >> "$CLI_FAKE_DIR/denied-tools"
 echo '{"type":"system","subtype":"init"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$CLI_FAKE_DIR/stdin.jsonl"
@@ -193,15 +216,40 @@ while IFS= read -r line; do
       esac
       echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\"}}" ;;
     *'"type":"user"'*)
-      if [ "$mode" = "plan" ]; then
-        printf '%s\n' 'Cannot call mcp__persona__lark_messages while in plan mode.' >> "$CLI_FAKE_DIR/permission-requests"
-      else
-        case ",$allowed," in
-          *",mcp__persona,"*)
-            printf '%s\n' 'mcp__persona__lark_messages' 'mcp__persona__inbox_suggest' >> "$CLI_FAKE_DIR/completed-tools" ;;
-          *) printf '%s\n' 'Persona MCP was not allowed without asking' >> "$CLI_FAKE_DIR/permission-requests" ;;
-        esac
-      fi
+      case "$line" in
+        *secret-read-replay*)
+          # Narrow fake: one exact Read(path) rule, supplied by the test, models deny-over-allow. This is not the real
+          # Claude permission engine; the static launch tests separately enumerate exact and glob rules.
+          case ",$allowed," in
+            *",Read,"*)
+              printf '%s\n' 'Read(public)' >> "$CLI_FAKE_DIR/completed-tools"
+              secret_rule=
+              if [ -f "$CLI_FAKE_DIR/secret-read-rule" ]; then IFS= read -r secret_rule < "$CLI_FAKE_DIR/secret-read-rule"; fi
+              if [ -n "$secret_rule" ] && printf '%s\n' "$denied" | grep -F -x -q -- "$secret_rule"; then
+                printf '%s\n' 'Read(secret)' >> "$CLI_FAKE_DIR/permission-requests"
+              else
+                printf '%s\n' 'Read(secret)' >> "$CLI_FAKE_DIR/completed-tools"
+              fi ;;
+            *) printf '%s\n' 'Read(public)' 'Read(secret)' >> "$CLI_FAKE_DIR/permission-requests" ;;
+          esac ;;
+        *permission-replay*)
+          for tool in Read WebFetch Write Edit Bash; do
+            case ",$allowed," in
+              *",$tool,"*) printf '%s\n' "$tool" >> "$CLI_FAKE_DIR/completed-tools" ;;
+              *) printf '%s\n' "$tool" >> "$CLI_FAKE_DIR/permission-requests" ;;
+            esac
+          done ;;
+        *)
+          if [ "$mode" = "plan" ]; then
+            printf '%s\n' 'Cannot call mcp__persona__lark_messages while in plan mode.' >> "$CLI_FAKE_DIR/permission-requests"
+          else
+            case ",$allowed," in
+              *",mcp__persona,"*)
+                printf '%s\n' 'mcp__persona__lark_messages' 'mcp__persona__inbox_suggest' >> "$CLI_FAKE_DIR/completed-tools" ;;
+              *) printf '%s\n' 'Persona MCP was not allowed without asking' >> "$CLI_FAKE_DIR/permission-requests" ;;
+            esac
+          fi ;;
+      esac
       echo '{"type":"result","subtype":"success","result":"done"}' ;;
   esac
 done
@@ -231,6 +279,182 @@ func TestInboxClaudeReadOnlyMCPAndSuggestionSkipPermission(t *testing.T) {
 	}
 }
 
+// A current manager attests the AI twin's own saved mode separately from the caller-controlled permission_mode.
+// The dedicated field is the only one a new node may honor: an older manager's ordinary bypass still gets default.
+func TestInboxStartUsesAttestedOwnPermissionMode(t *testing.T) {
+	f := cliTestBash(t)
+	raw, err := nodeCall(t, f.n, "assistant.send", map[string]any{
+		"text": "Investigate", "cwd": t.TempDir(), "launcher": "claude", "origin": originInbox, "origin_known": true,
+		"permission_mode": proto.ModeDefault, "inbox_permission_mode": proto.ModeBypass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(raw, &started); err != nil || started.SessionID == "" {
+		t.Fatalf("start result=%s err=%v", raw, err)
+	}
+	f.idle(t, started.SessionID)
+	if st, _ := f.n.state.get(started.SessionID); st.AppMode != proto.ModeBypass || st.Origin != originInbox || !st.OriginKnown {
+		t.Fatalf("started mode=%q origin=%q known=%t, want attested Inbox bypass", st.AppMode, st.Origin, st.OriginKnown)
+	}
+	if argv := f.file("cli-argv"); !strings.Contains(argv, "--permission-mode "+proto.ModeBypass) {
+		t.Fatal("attested AI-twin bypass did not reach the real CLI start arguments")
+	}
+
+	// Changing the setting does not replace a live process. It takes effect on its next stopped-process resume.
+	running := f.proc(started.SessionID)
+	if running == nil {
+		t.Fatal("the started Inbox process is not available for the live-mode control")
+	}
+	if _, err := nodeCall(t, f.n, "assistant.send", map[string]any{
+		"session_id": started.SessionID, "text": "Keep running", "origin": originInbox, "origin_known": true,
+		"inbox_permission_mode": proto.ModeDefault,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, started.SessionID)
+	if f.proc(started.SessionID) != running {
+		t.Fatal("a permission setting change replaced a live Inbox process")
+	}
+	if mode, _ := f.n.modesOf(started.SessionID); mode != proto.ModeBypass {
+		t.Fatalf("live process mode=%q, want its original bypass", mode)
+	}
+	f.n.stopAssistantProcess(started.SessionID)
+	if _, err := f.n.assistantSend(context.Background(), started.SessionID, "", "", "Resume with the new setting", nil, "", "",
+		modelExecution{Origin: originInbox, OriginKnown: true, InboxPermissionMode: proto.ModeDefault}); err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, started.SessionID)
+	if st, _ := f.n.state.get(started.SessionID); st.AppMode != proto.ModeDefault {
+		t.Fatalf("stopped process resumed in %q, want the newly saved default", st.AppMode)
+	}
+}
+
+// A live default process must ignore the generic caller mode whether an older manager omits the dedicated field or a
+// current manager explicitly keeps default. The generic bypass must neither replace the process nor become its next mode.
+func TestInboxLiveProcessIgnoresGenericCallerMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, own string
+	}{
+		{name: "older manager omits dedicated mode"},
+		{name: "current manager keeps default", own: proto.ModeDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliTestBash(t)
+			raw, err := nodeCall(t, f.n, "assistant.send", map[string]any{
+				"text": "Start default", "cwd": t.TempDir(), "launcher": "claude", "origin": originInbox, "origin_known": true,
+				"permission_mode": proto.ModeDefault, "inbox_permission_mode": proto.ModeDefault,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var started struct {
+				SessionID string `json:"session_id"`
+			}
+			if err := json.Unmarshal(raw, &started); err != nil || started.SessionID == "" {
+				t.Fatalf("start result=%s err=%v", raw, err)
+			}
+			f.idle(t, started.SessionID)
+			running := f.proc(started.SessionID)
+			if running == nil {
+				t.Fatal("default Inbox process is not live")
+			}
+			params := map[string]any{
+				"session_id": started.SessionID, "text": "Caller tries to elevate", "origin": originInbox, "origin_known": true,
+				"permission_mode": proto.ModeBypass,
+			}
+			if tc.own != "" {
+				params["inbox_permission_mode"] = tc.own
+			}
+			if _, err := nodeCall(t, f.n, "assistant.send", params); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(t, started.SessionID)
+			if f.proc(started.SessionID) != running {
+				t.Fatal("generic caller bypass replaced the live default Inbox process")
+			}
+			if mode, _ := f.n.modesOf(started.SessionID); mode != proto.ModeDefault {
+				t.Fatalf("live Inbox mode=%q after generic caller bypass, want default", mode)
+			}
+		})
+	}
+}
+
+// The same launch contract covers built-in tools: the Inbox-only bare Read completes, while network, shell and file
+// mutations still reach the permission prompt. The fake CLI records prompts rather than contacting a hub.
+func TestInboxClaudeBuiltInReadAndMutationPermissionReplay(t *testing.T) {
+	f := cliTestBash(t)
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "permission-replay", nil, proto.ModeBypass, "", modelExecution{Origin: originInbox})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
+	if got := f.file("completed-tools"); got != "Read\n" {
+		t.Fatalf("completed built-in tools = %q, want only Read", got)
+	}
+	const requests = "WebFetch\nWrite\nEdit\nBash\n"
+	if got := f.file("permission-requests"); got != requests {
+		t.Fatalf("built-in permission requests = %q, want %q", got, requests)
+	}
+	if got := len(f.fh.interactions()); got != 0 {
+		t.Fatalf("fake CLI contacted the hub with %d permission cards, want none", got)
+	}
+}
+
+// The fake CLI models the documented deny-over-allow contract for one exact synthetic path: a normal Read completes
+// under bare Read, while the same allow does not complete a credential Read covered by --disallowedTools. This checks
+// Persona's launch arguments, not the real Claude Code permission engine.
+func TestInboxClaudeSecretReadDenyOverridesBareAllow(t *testing.T) {
+	f := cliTestBash(t)
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(f.n.dir, "hub.json")
+	rule := inboxTestReadRule(secret, false)
+	if err := os.WriteFile(filepath.Join(f.dir, "secret-read-rule"), []byte(rule+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "secret-read-replay", nil, proto.ModeBypass, "", modelExecution{Origin: originInbox})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
+	if got := f.file("completed-tools"); got != "Read(public)\n" {
+		t.Fatalf("completed tools = %q, want only an ordinary Read; rule=%q denied=%q argv=%s", got, rule, f.file("denied-tools"), f.file("cli-argv"))
+	}
+	if got := f.file("permission-requests"); got != "Read(secret)\n" {
+		t.Fatalf("permission requests = %q, want the denied credential Read", got)
+	}
+	if argv := f.file("cli-argv"); !strings.Contains(argv, rule) {
+		t.Fatalf("launch argv lacks exact credential deny %q: %s", rule, argv)
+	}
+}
+
+// ownAssistantDir makes and returns n's own assistant directory, in its state directory (PERSONA_HOME for the test),
+// with links resolved so the fake CLI's $PWD matches it. Since #22244 a cold send or recovery resumes a Claude
+// conversation only from a directory the node owns (ownedCodexAssistantDir): a ".persona/assistant" anywhere else is no
+// longer this node's assistant, and session.send refuses it as a stopped Agent.
+func ownAssistantDir(t *testing.T, n *Node) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.dir = dir
+	t.Setenv("PERSONA_HOME", dir)
+	cwd := filepath.Join(dir, "assistant")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return cwd
+}
+
 func inboxResumeTranscript(t *testing.T, n *Node, id string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), id+".jsonl")
@@ -238,6 +462,44 @@ func inboxResumeTranscript(t *testing.T, n *Node, id string) {
 		t.Fatal(err)
 	}
 	n.setPath(id, path)
+}
+
+// A stopped handling chat applies the current AI-twin setting when its next message resumes it. Plan and unknown
+// values remain default because Plan rejects the required MCP tools; the ordinary caller mode cannot elevate either.
+func TestInboxSessionSendUsesOnlyAttestedOwnPermissionMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, own, caller, want string
+	}{
+		{name: "own bypass resumes bypass", id: "11111111-1111-4111-8111-111111111121", own: proto.ModeBypass, caller: proto.ModeDefault, want: proto.ModeBypass},
+		{name: "plan stays default", id: "11111111-1111-4111-8111-111111111122", own: proto.ModePlan, caller: proto.ModeBypass, want: proto.ModeDefault},
+		{name: "unknown stays default", id: "11111111-1111-4111-8111-111111111123", own: "invalid", caller: proto.ModeBypass, want: proto.ModeDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliTestBash(t)
+			t.Setenv("PERSONA_HOME", f.n.dir)
+			cwd := filepath.Join(f.n.dir, "assistant")
+			if err := os.MkdirAll(cwd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.n.state.put(tc.id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: proto.ModeDefault})
+			inboxResumeTranscript(t, f.n, tc.id)
+			if _, err := nodeCall(t, f.n, "session.send", map[string]any{
+				"session_id": tc.id, "text": "Continue", "origin": originInbox, "origin_known": true,
+				"permission_mode": tc.caller, "inbox_permission_mode": tc.own,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.idle(t, tc.id)
+			st, _ := f.n.state.get(tc.id)
+			argv := f.file("cli-argv")
+			if st.AppMode != tc.want {
+				t.Fatalf("resumed mode=%q, want %q; argv=%s", st.AppMode, tc.want, argv)
+			}
+			if hasBypass := strings.Contains(argv, "--permission-mode "+proto.ModeBypass); hasBypass != (tc.want == proto.ModeBypass) {
+				t.Fatalf("resumed argv bypass=%t, want %t; argv=%s", hasBypass, tc.want == proto.ModeBypass, argv)
+			}
+		})
+	}
 }
 
 // session.send is the continuation RPC used by Inbox deliverNotes. Its attested origin must reach assistantSend even
@@ -248,10 +510,7 @@ func TestInboxSessionSendRestoresDefaultAndRestrictedTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id = "11111111-1111-4111-8111-111111111111"
-	cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cwd := ownAssistantDir(t, f.n)
 	f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "plan"})
 	inboxResumeTranscript(t, f.n, id)
 	if _, err := nodeCall(t, f.n, "session.send", map[string]any{"session_id": id, "text": "Continue", "origin": originInbox, "origin_known": true}); err != nil {
@@ -282,10 +541,7 @@ func TestSessionSendWithoutNewAttestationRetainsPersistedInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id = "11111111-1111-4111-8111-111111111116"
-	cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cwd := ownAssistantDir(t, f.n)
 	f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "plan", Origin: originInbox, OriginKnown: true})
 	inboxResumeTranscript(t, f.n, id)
 	if _, err := nodeCallWithoutAttestation(t, f.n, "session.send", map[string]any{"session_id": id, "text": "Continue"}); err != nil {
@@ -305,10 +561,7 @@ func TestSessionSendWithoutNewAttestationRetainsPersistedInbox(t *testing.T) {
 func TestUnattestedOriginCannotOverridePersistedInbox(t *testing.T) {
 	f := cliTest(t)
 	const id = "11111111-1111-4111-8111-111111111118"
-	cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cwd := ownAssistantDir(t, f.n)
 	f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "default", Origin: originInbox, OriginKnown: true})
 	inboxResumeTranscript(t, f.n, id)
 	// An older manager can supply a non-empty origin string, but without origin_known it is not a new decision and
@@ -342,10 +595,7 @@ func TestInboxNodeRecoveryKeepsPersistedOrigin(t *testing.T) {
 				t.Fatal(err)
 			}
 			const id = "11111111-1111-4111-8111-111111111112"
-			cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-			if err := os.MkdirAll(cwd, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			cwd := ownAssistantDir(t, f.n)
 			inboxResumeTranscript(t, f.n, id)
 			f.fh.mu.Lock()
 			f.fh.state = map[string]db.NodeSession{id: {
@@ -400,17 +650,14 @@ func TestRecoveryWithoutModelAnswerRequiresKnownOrigin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
 			const id = "11111111-1111-4111-8111-111111111113"
-			cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-			if err := os.MkdirAll(cwd, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			cwd := ownAssistantDir(t, f.n)
 			inboxResumeTranscript(t, f.n, id)
 			f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "default", OriginKnown: tc.originKnown,
 				Tasks: []string{"watch a background task"}})
 			f.fh.mu.Lock()
 			f.fh.model = tc.model
 			f.fh.mu.Unlock()
-			f.n.recoverAssistantTasks(f.n.recoverAssistantSend)
+			f.n.recoverAssistantTasks(func(id, text string) error { return f.n.recoverAssistantSend(t.Context(), id, text) })
 			st, _ := f.n.state.get(id)
 			if tc.wantRecovered {
 				f.idle(t, id)
@@ -439,15 +686,12 @@ func TestRecoveryWithoutModelAnswerPreservesStoredCwd(t *testing.T) {
 				t.Fatal(err)
 			}
 			const id = "11111111-1111-4111-8111-11111111111a"
-			// The fake CLI writes the shell's $PWD, the physical path: macOS's temporary directory is behind a link.
-			cwd := filepath.Join(physicalTempDir(t), ".persona", "assistant")
-			if err := os.MkdirAll(cwd, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			// The fake CLI writes the shell's $PWD, the physical path: ownAssistantDir resolves the temporary directory's link.
+			cwd := ownAssistantDir(t, f.n)
 			f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "default", Origin: origin, OriginKnown: true,
 				Tasks: []string{"watch a background task"}})
 			inboxResumeTranscript(t, f.n, id)
-			f.n.recoverAssistantTasks(f.n.recoverAssistantSend)
+			f.n.recoverAssistantTasks(func(id, text string) error { return f.n.recoverAssistantSend(t.Context(), id, text) })
 			f.idle(t, id)
 			st, _ := f.n.state.get(id)
 			p := f.proc(id)
@@ -480,10 +724,7 @@ func TestLegacyManagerSendRequiresExplicitOriginDecision(t *testing.T) {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				f := cliTest(t)
 				const id = "11111111-1111-4111-8111-111111111114"
-				cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-				if err := os.MkdirAll(cwd, 0o700); err != nil {
-					t.Fatal(err)
-				}
+				cwd := ownAssistantDir(t, f.n)
 				f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "default"})
 				inboxResumeTranscript(t, f.n, id)
 				params := map[string]any{"session_id": id, "text": "Continue"}
@@ -876,25 +1117,33 @@ func TestOrdinaryClaudeKeepsBuiltInSendMessage(t *testing.T) {
 func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 	for _, tc := range []struct {
 		name, origin, command, want string
+		cards                       int // outside the Inbox every Lark write asks the owner, bypass or not (#22539)
 	}{
-		{"Inbox bot send", originInbox, "lark-cli im +messages-send --as bot --text hello", "deny"},
-		{"Inbox bot reply", originInbox, "lark-cli im +messages-reply --as bot --text hello", "deny"},
-		{"Inbox raw API send", originInbox, "lark-cli api POST /open-apis/im/v1/messages --as bot --data '{}'", "deny"},
-		{"Inbox ordinary write", originInbox, "lark-cli docs +create --title example", "deny"},
-		{"Inbox unknown write", originInbox, "lark-cli custom $action", "deny"},
-		{"Inbox read", originInbox, "lark-cli docs +fetch --doc-id example", "allow"},
-		{"Inbox ol write", originInbox, "ol POST /messages/1/recall", "deny"},
-		{"Inbox ol read", originInbox, "ol GET /messages/1", "allow"},
-		{"ordinary bot send", "", "lark-cli im +messages-send --as bot --text hello", "allow"},
-		{"ordinary bot reply", "", "lark-cli im +messages-reply --as bot --text hello", "allow"},
-		{"ordinary read", "", "lark-cli docs +fetch --doc-id example", "allow"},
+		{"Inbox bot send", originInbox, "lark-cli im +messages-send --as bot --text hello", "deny", 0},
+		{"Inbox bot reply", originInbox, "lark-cli im +messages-reply --as bot --text hello", "deny", 0},
+		{"Inbox raw API send", originInbox, "lark-cli api POST /open-apis/im/v1/messages --as bot --data '{}'", "deny", 0},
+		{"Inbox ordinary write", originInbox, "lark-cli docs +create --title example", "deny", 0},
+		{"Inbox unknown write", originInbox, "lark-cli custom $action", "deny", 0},
+		{"Inbox read", originInbox, "lark-cli docs +fetch --doc-id example", "allow", 0},
+		{"Inbox ol write", originInbox, "ol POST /messages/1/recall", "deny", 0},
+		{"Inbox ol read", originInbox, "ol GET /messages/1", "allow", 0},
+		{"Inbox special Agent API write", originInbox, "ol GET /links/open", "deny", 0},
+		{"ordinary bot send asks", "", "lark-cli im +messages-send --as bot --text hello", "allow", 1},
+		{"ordinary bot reply asks", "", "lark-cli im +messages-reply --as bot --text hello", "allow", 1},
+		{"ordinary read", "", "lark-cli docs +fetch --doc-id example", "allow", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "11111111-1111-4111-8111-111111111111"
 			cfg := olCfg()
 			cfg.Gates[0].Command = "ol"
+			if tc.name == "Inbox special Agent API write" {
+				cfg.Gates[0] = proxiedGate("http://example.invalid")
+				cfg.Gates[0].Command = "ol"
+				cfg.Gates[0].PathPrefix = "/agent/v1"
+			}
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
 			n.mu.Lock()
@@ -910,8 +1159,8 @@ func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 			if tc.origin == originInbox && tc.want == "deny" && !strings.Contains(reason, "inbox_suggest") {
 				t.Fatalf("Inbox refusal is not actionable: %q", reason)
 			}
-			if len(fh.interactions()) != 0 {
-				t.Fatalf("policy test unexpectedly opened a confirmation card: %v", fh.interactions())
+			if len(fh.interactions()) != tc.cards {
+				t.Fatalf("cards=%d, want %d: %v", len(fh.interactions()), tc.cards, fh.interactions())
 			}
 		})
 	}

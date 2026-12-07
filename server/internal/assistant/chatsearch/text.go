@@ -21,13 +21,11 @@ import (
 // thought, a tool or a message Persona wrote for the model. The web reads the same rule in lib/chat-search-match.ts.
 
 var (
-	// A quoted context with its attributes (web lib/compatibility.ts CONTEXT_RE); transcript.ContextRe is the snapshot's bare tag.
-	searchContextRe  = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>\s*`)
 	searchFileRe     = lazyre.New(`<` + compat.FilePattern() + `\b[^>]*?/?>(?:\s*</` + compat.FilePattern() + `>)?`)
 	searchPastedRe   = lazyre.New(`(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>`)
 	searchImagesRe   = lazyre.New(`(?s)<attached_images>.*?</attached_images>`)
 	searchImageNumRe = lazyre.New(`\[Image #\d+\]\s?`)
-	// The hub's tag a card's answer ends with (view_actions.go): hidden in the chat, so never indexed.
+	// The hub's tag a card's answer ends with (assistant/views/view_actions.go): hidden in the chat, so never indexed.
 	searchActionRe = lazyre.New(`\n<persona-action view="[^"<>]*" action="[^"<>]*">\{[^<>]*\}</persona-action>$`)
 )
 
@@ -42,8 +40,8 @@ func IndexText(it proto.Item) (string, bool) {
 		// a card as its fallback words, never its JSON; the rest as the chat shows it, without Markdown's markup (#7072)
 		text = searchPlain(wire.AssistantCardText(it.Text))
 	case "user":
-		if it.From != "" || searchInjected(it) {
-			return "", false // another session's message, or Persona's to the model: not the user's words
+		if it.From != "" || searchInjected(it) || searchDelivered(it) {
+			return "", false // another session's message, Persona's to the model or one it delivered: not the user's words
 		}
 		text = searchUserText(it.Text)
 	default:
@@ -66,16 +64,24 @@ func searchInjected(it proto.Item) bool {
 	return prompts.ParseInjected(it.Text) != nil
 }
 
+// searchDelivered: a message Persona delivered for someone else (#22046): another conversation's relay, a notice, an
+// A2A delivery, an extension's event, a meeting's batch, the weekly review's opening. Its item says so (a source of its
+// own, or one read off a template), or its text does whatever ids its line got: the index reads only the assistant's
+// conversations, where the app's messages carry the owner's mark on any block they paste (ProtectUserMessage).
+func searchDelivered(it proto.Item) bool {
+	return prompts.ItemSource(it) != nil || prompts.DeliveredSource(it.Text) != nil
+}
+
 // searchUserText is the user's words as the bubble shows them: without the view errors, quoted contexts, files,
 // photos and the card answer's tag they travel with; pasted text as itself.
 func searchUserText(s string) string {
 	s = transcript.ViewErrorsRe.Regexp().ReplaceAllString(s, "")
-	s = searchContextRe.Regexp().ReplaceAllString(s, "")
+	s = compat.StripContextBlocks(s, "", true)
 	s = searchFileRe.Regexp().ReplaceAllString(s, "")
 	s = searchPastedRe.Regexp().ReplaceAllString(s, "$1")
 	s = searchImagesRe.Regexp().ReplaceAllString(s, "")
 	s = searchImageNumRe.Regexp().ReplaceAllString(s, "")
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(transcript.WithoutInlineReferenceAnchors(s))
 	return strings.TrimSpace(searchActionRe.Regexp().ReplaceAllString(s, ""))
 }
 

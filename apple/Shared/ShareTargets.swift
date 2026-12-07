@@ -76,7 +76,7 @@ nonisolated enum ShareTargets {
                                        state: s?.state ?? .idle, date: s?.updatedAt)
             }
             out.conversations = a.conversations
-                .filter { $0.sessionID != mainID && $0.archived != true && !$0.isHealth && ($0.origin ?? "user") == "user" && $0.canSend }
+                .filter { $0.sessionID != mainID && $0.archived != true && !$0.inSpace && ($0.origin ?? "user") == "user" && $0.canSend }
                 .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
                 .prefix(maxConversations)
                 .map { s in
@@ -193,6 +193,7 @@ nonisolated extension ShareTargets {
         if let e = error as? CloudflareAccessError, let s = e.errorDescription { return s }
         if let e = error as? APIError {
             if e.status == 401 || e.status == 403 { return String(localized: "The pairing no longer works: pair again in Persona") }
+            if e.userMessage != nil { return e.localizedDescription }
             if (400..<500).contains(e.status), !e.message.isEmpty { return e.message }
         }
         return String(localized: "Can't reach the hub. Try again later.")

@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -79,7 +82,13 @@ func codexShell(launcher string) string { return codexShellWith(launcher, "app-s
 // assistant_fallback_window.go).
 func codexShellWith(launcher, sub string) string {
 	return `__persona_args=("$@")
-function __persona_codex { builtin command codex "$@" ` + sub + ` "${__persona_args[@]}"; }
+function __persona_codex {
+  if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
+    "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@" ` + sub + ` "${__persona_args[@]}"
+  else
+    builtin command codex "$@" ` + sub + ` "${__persona_args[@]}"
+  fi
+}
 if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
   # Keep a user-defined codex() launcher intact while routing its final command through the app-server wrapper.
   # Copy it through the functions table: functions -c needs zsh 5.8, and a subscript never expands aliases.
@@ -98,18 +107,80 @@ func (n *Node) spawnCodex(id, cwd, launcher string, resume, spare bool, options 
 
 // codexAssistantCommand is the command that runs the Codex assistant's app-server with launcher in shell.
 func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exec.Cmd {
-	return exec.Command(shell, append([]string{"-ic", codexShell(n.launcherForScript(launcher)), "persona"}, args...)...)
+	env := identity.Environment(withoutEnv(os.Environ(), []string{categoriesEnv}), "PERSONA_ASSISTANT=1")
+	var script string
+	if provider, ok := n.managedLauncher(launcher); ok && provider.AgentType() == "codex" {
+		catalog, _ := n.codexCatalogFor(provider)
+		managed := managedEnv(provider)
+		prefix := launchArgv("codex", nil, provider.Args, launcherDefaultEffort(provider), provider.Model, managed, catalog)
+		// Keep the assistant's MCP and provider flags before app-server. Running
+		// personad launch here bypasses the shell's codex wrapper and starts a TUI.
+		args = append(append(prefix[1:], args...), "app-server")
+		script = `if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@"; else builtin command codex "$@"; fi`
+		env = identity.Environment(withoutEnv(env, envClearFor(provider)), managed...)
+		var proxies []string
+		for _, assignment := range managed {
+			key, _, _ := strings.Cut(assignment, "=")
+			if len(otherSpelling(key)) > 0 {
+				proxies = append(proxies, assignment)
+			}
+		}
+		if len(proxies) > 0 {
+			// The interactive shell can export a proxy or bypass list of its own. Restore the managed values after its rc files.
+			carriers, extraEnv := codexShellEnvCarriers(proxies)
+			env = append(env, extraEnv...)
+			args = append(carriers, args...)
+			script = codexShellRestoreEnv + script
+		}
+	} else {
+		script = codexShell(n.launcherForScript(launcher))
+	}
+	cmd := exec.Command(shell, append([]string{shellFlag(shell), script, "persona"}, args...)...)
+	cmd.Env = withOpGuardEnv(env, n.dir)
+	return cmd
 }
 
 func (n *Node) spawnCodexWithMode(id, cwd, launcher string, resume, spare bool, mode string, options ...modelExecution) (*assistantProc, error) {
+	return n.spawnAssistantAppServer("codex", id, cwd, launcher, resume, spare, mode, options...)
+}
+
+func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, spare bool, mode string, options ...modelExecution) (*assistantProc, error) {
 	execution := executionOption(options)
-	if err := execution.check("codex"); err != nil {
+	if agent == traexAgent && (spare || !traexAssistantOrigin(execution.Origin, execution.OriginKnown)) {
+		return nil, errTraexAssistantOrigin
+	}
+	if err := execution.check(agent); err != nil {
 		return nil, err
+	}
+	var source codexSource
+	if agent == "codex" && (resume || id != "") {
+		if !resume {
+			return nil, errCodexAssistantThreadUnresolved
+		}
+		st, _ := n.state.get(id)
+		var err error
+		if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
+			return nil, err
+		}
+		var ok bool
+		source, ok = n.codexAssistantResumeSource(id, nil)
+		if !ok {
+			return nil, errCodexAssistantThreadUnresolved
+		}
 	}
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	root, memDir := n.codexDirs(cwd)
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
+	var root, memDir string
+	if procOrigin == originInbox {
+		root = n.realDir(cwd)
+	} else {
+		root, memDir = n.codexDirs(cwd)
+	}
 	key := "proc-" + randHex(8)
 	shell, err := interactiveShell()
 	if err != nil {
@@ -117,95 +188,79 @@ func (n *Node) spawnCodexWithMode(id, cwd, launcher string, resume, spare bool, 
 	}
 	compaction := n.assistantCompactionPolicy(launcher, cwd, "", execution)
 	args, personaMCPOnly := n.codexAssistantArgs(key, n.dir, cwd, compaction.codexLimit())
-	cmd := n.codexAssistantCommand(shell, launcher, args)
+	if instructions := n.assistantCompactInstructions(id); instructions != "" {
+		args = append(args, codexCompactPromptArgs(instructions)...)
+	}
+	var cmd *exec.Cmd
+	if agent == traexAgent {
+		args, personaMCPOnly = n.traexAssistantArgs(key, execution.Effort)
+		cmd = n.traexAssistantCommand(shell, launcher, args)
+	} else {
+		cmd = n.codexAssistantCommand(shell, launcher, args)
+		if source.home != "" {
+			cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
+		}
+	}
 	cmd.Dir = root
-	cmd.Env = identity.Environment(os.Environ(), "PERSONA_ASSISTANT=1")
 	gateEnv, releaseGates, nameGates := n.assistantLarkEnvNamed(cwd, id) // its addresses at the gate proxy go with the process
+	categories := categoriesFromEnv(gateEnv)
 	started := false
 	defer func() {
 		if !started {
 			releaseGates()
 		}
 	}()
+	// The app-server runs in a runner named by its process key (sessionhost_codex.go): it outlives this node
+	// process, and a hot update hands it to the next one instead of stopping it.
+	var runner *runnerProcess
+	var proc atomic.Pointer[assistantProc]
+	if runner, err = n.prepareCodexRunner(key, agent); err != nil {
+		return nil, err
+	}
+	defer runner.abort()
+	runner.retire = codexRunnerRetire(n.dir, &proc)
+	gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
+	cmd.Env = identity.Environment(cmd.Env, modelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
 	instructions := instructionsDigest(cwd)
-	if err := cmd.Start(); err != nil {
+	var stdin io.WriteCloser
+	var stdout, stderr io.ReadCloser
+	wait := runner.wait
+	launchCtx, launchCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err = runner.start(launchCtx, noderunner.CommandSpec(cmd)); err != nil {
+		launchCancel()
 		return nil, fmt.Errorf("start %s: %w", launcher, err)
 	}
+	launchCancel()
+	stdin, stdout, stderr = runner, runner.stdout, runner.stderr
+	cmd.Process, _ = os.FindProcess(runner.childPID)
 	started = true
-	p := &assistantProc{id: id, agent: "codex", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}),
-		born: time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution),
-		instructions: instructions, personaMCPOnly: personaMCPOnly, origin: execution.Origin}
+	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
+		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
+		pidStart: assistantPIDStart(cmd)}
+	proc.Store(p)
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
-		nameGates: nameGates}
+		nameGates: nameGates, resumeSource: source}
 	p.cx = c
+	trackCodexProtocol(c)
 	n.mu.Lock()
 	n.akeys[key] = p
 	n.mu.Unlock()
-	go logLines(stderr, func(l string) {
-		if strings.Contains(l, "ERROR") && !strings.Contains(l, "unrecognized configuration") {
-			n.logger.Printf("assistant codex %s: %s", key, l)
-		}
-	})
+	go n.watchCodexStderr(p, agent, key, stderr)
+	p.owner.Store(n)
 	liveAssistants.Store(p, struct{}{})
 	go c.read(stdout)
-	go func() {
-		_ = cmd.Wait()
-		releaseGates()
-		c.mu.Lock()
-		c.closed = true
-		for _, cancel := range c.asks {
-			cancel()
-		}
-		c.mu.Unlock()
-		liveAssistants.Delete(p)
-		close(p.exited)
-		if n.keeper != nil {
-			n.keeper.forget(p)
-		}
-		n := p.ownerOr(n)
-		n.mu.Lock()
-		delete(n.akeys, key)
-		wasSpare := n.spare == p
-		if wasSpare {
-			n.spare = nil
-		}
-		var recovery *assistantTurnRecovery
-		if p.id != "" && n.procs[p.id] == p {
-			delete(n.procs, p.id)
-			recovery = n.recoveries[p.id] // do not confuse a replaced process's late exit with the current one
-		}
-		n.mu.Unlock()
-		if wasSpare || p.id == "" {
-			return
-		}
-		if recovery != nil {
-			n.finishAssistantRecoveryOnExit(p, recovery)
-			return
-		}
-		n.emitDelta(p.id, "")
-		n.notifySessions()
-	}()
+	go n.watchCodexExit(p, c, key, wait, releaseGates)
 
 	ctx, cancel := context.WithTimeout(context.Background(), codexStartTimeout)
 	defer cancel()
 	if err := c.start(ctx, id, root, resume, mode); err != nil {
 		p.stop()
-		return nil, fmt.Errorf("%s（codex app-server）没有启动起来: %w", launcher, err)
+		return nil, fmt.Errorf("%s（%s app-server）没有启动起来: %w", launcher, agent, err)
 	}
 	if !spare {
 		n.mu.Lock()
@@ -213,6 +268,64 @@ func (n *Node) spawnCodexWithMode(id, cwd, launcher string, resume, spare bool, 
 		n.mu.Unlock()
 	}
 	return p, nil
+}
+
+// watchCodexStderr keeps the last lines an app-server printed on stderr (what a failed start said) and logs its errors,
+// until its stderr ends.
+func (n *Node) watchCodexStderr(p *assistantProc, agent, key string, stderr io.Reader) {
+	defer close(p.stderrDone)
+	var tail []string
+	logLines(stderr, func(l string) {
+		if strings.Contains(l, "ERROR") && !strings.Contains(l, "unrecognized configuration") {
+			n.logger.Printf("assistant %s %s: %s", agent, key, l)
+		}
+		if clean := strings.TrimSpace(ansiRe.ReplaceAllString(l, "")); clean != "" {
+			if tail = append(tail, clean); len(tail) > assistantStderrTail {
+				tail = tail[1:]
+			}
+			p.mu.Lock()
+			p.stderrTail = append([]string(nil), tail...)
+			p.mu.Unlock()
+		}
+	})
+}
+
+// watchCodexExit waits for an app-server conversation's process (its own child, or the app-server in a runner,
+// started here or taken over from an earlier node process) to end, takes it out of the node's tables and releases
+// what its start held. A runner handed over to the next node process never ends here: its wait never returns.
+func (n *Node) watchCodexExit(p *assistantProc, c *codexConn, key string, wait func() error, releaseGates func()) {
+	defer close(p.exitDone)
+	waitErr := wait()
+	// Out of the tables before anything slower: the pid is free for the system to reuse from here on.
+	// A replaced process's late exit is not confused with the current one (detachReaped checks the table).
+	owner, wasSpare, recovery := n.detachReaped(p, p.id, key, nil)
+	if p.runner == nil && p.stopped.Load() {
+		osproc.SweepGroup(p.cmd.Process.Pid, assistantGroupSweep)
+	}
+	releaseGates()
+	c.mu.Lock()
+	c.closed = true
+	for _, cancel := range c.asks {
+		cancel()
+	}
+	c.mu.Unlock()
+	forgetCodexLedger(c)
+	liveAssistants.Delete(p)
+	close(p.exited)
+	if n.keeper != nil {
+		n.keeper.forget(p) // kept by a handover while its group was being swept
+	}
+	if wasSpare || p.id == "" {
+		return
+	}
+	if recovery != nil {
+		owner.finishAssistantRecoveryOnExit(p, recovery)
+		return
+	}
+	o := p.ownerOr(owner)
+	o.recordAssistantExitError(p.id, p, waitErr)
+	o.emitDelta(p.id, "")
+	o.notifySessions()
 }
 
 // codexDirs is the workspace and the memory directory (made if missing) as Codex gets them, symlinks resolved: both
@@ -233,4 +346,10 @@ func (n *Node) realDir(dir string) string {
 		return dir
 	}
 	return real
+}
+
+// Codex uses this prompt for both manual and automatic compaction; JSON strings are valid TOML basic strings.
+func codexCompactPromptArgs(instructions string) []string {
+	raw, _ := json.Marshal(instructions)
+	return []string{"-c", "compact_prompt=" + string(raw)}
 }

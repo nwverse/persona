@@ -49,6 +49,15 @@ describe("workspace board projection", () => {
     expect(cardSessions(c, [session("computer", "C:\\repo\\one\\..\\two\\")])).toHaveLength(1);
     expect(boundCard({ ...initial(), cards: [c] }, { machine_id: "computer", cwd: "C:\\repo\\two\\" } as Workspace)?.id).toBe(c.id);
   });
+  it("compares Windows directory components without case changes to displayed paths", () => {
+    expect(directory("C:\\Projects\\Demo")).toBe("c:/Projects/Demo");
+    expect(sameDirectory("C:\\Projects\\Demo", "c:/projects/demo/")).toBe(true);
+    expect(sameDirectory("\\\\Server\\Share\\Projects\\Demo", "//server/share/projects/demo")).toBe(true);
+    expect(sameDirectory("/Projects/Demo", "/projects/demo")).toBe(false);
+    const c = card("windows", { cwd: "C:\\Projects\\Demo" });
+    expect(cardSessions(c, [session("computer", "c:/projects/demo")])).toHaveLength(1);
+    expect(boundCard({ ...initial(), cards: [c] }, { machine_id: "computer", cwd: "c:/projects/demo" } as Workspace)).toBe(c);
+  });
   it("recognizes archived bindings for restoration, scoped to a machine", () => {
     const board = initial(), w = { machine_id: "computer", cwd: "/projects/old/" } as Workspace;
     expect(boundCard(board, w)?.archived).toBe(true);
@@ -89,7 +98,7 @@ describe("workspace board HTTP contract", () => {
     const request = vi.fn(async (path: string, init?: unknown) => { if (path === "/workspaces") return { workspaces: [] }; if (init) throw new ApiError(409, "conflict", {}); return { ...initial(), revision: ++reads === 1 ? 3 : 5 }; });
     const model = new BoardModel(request as never); await model.refresh();
     expect(await model.mutate({ action: "update_card", id: "a", pinned: true })).toBe(false);
-    expect(model.snapshot().board?.revision).toBe(5); expect(model.snapshot().error).toContain("已经重新加载");
+    expect(model.snapshot().board?.revision).toBe(5); expect(model.snapshot().error).toContain("已重新加载");
   });
   it("honors server can_write on first load and 403 on revoked access", async () => {
     const request = vi.fn(async (path: string) => path === "/workspaces" ? { workspaces: [] } : { ...initial(), can_write: false });
@@ -166,4 +175,29 @@ describe("workspace board polling", () => {
     fail = false; await model.refresh();
     expect(notified()).toBe(1); expect(model.snapshot().error).toBe(""); expect(model.snapshot().board).toEqual(initial());
   });
+});
+
+
+it("keeps polling cached but makes a manual refresh expose newly created workspaces", async () => {
+  const created = { id: "new", machine_id: "computer", source: "herdr", source_id: "new", title: "Created", cwd: "/projects/new" };
+  const request = vi.fn(async (path: string, init?: { query?: Record<string, string> }) => path === "/workspaces"
+    ? { workspaces: init?.query?.fresh === "1" ? [created] : [], stale: false } : initial());
+  const model = new BoardModel(request as never);
+  await model.refresh();
+  expect(model.snapshot().discovery.workspaces).toEqual([]);
+  await model.refresh(true);
+  expect(request).toHaveBeenLastCalledWith("/workspaces", { query: { fresh: "1" } });
+  expect(model.snapshot().discovery.workspaces).toEqual([created]);
+});
+
+it("does not let a poll hide the result of a pending manual fresh read", async () => {
+  const pending = deferred<unknown>();
+  const created = { id: "new", machine_id: "computer", source: "herdr", source_id: "new", title: "Created", cwd: "/projects/new" };
+  const request = vi.fn(async (path: string, init?: { query?: Record<string, string> }) => path !== "/workspaces" ? initial()
+    : init?.query?.fresh === "1" ? pending.promise : { workspaces: [] });
+  const model = new BoardModel(request as never);
+  const manual = model.refresh(true), polled = model.refresh();
+  pending.resolve({ workspaces: [created], stale: false });
+  await Promise.all([manual, polled]);
+  expect(model.snapshot().discovery.workspaces).toEqual([created]);
 });

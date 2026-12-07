@@ -13,7 +13,11 @@ COLD=<n> also times n cold starts of each package with `am start -W`; a start th
 dropped. Every package must be paired already.
 RUNS (10), SWIPE_MS (180) and SETTLE_S (0.9) override the round count, swipe duration and idle delay; ONLY=agents,chat
 limits the scenarios."""
-import json, os, re, statistics, subprocess, sys, time
+import argparse
+from functools import partial
+import json, os, re, statistics, time
+
+from android_perf_capture import activity_started, adb_command, frame_counts, launch_activity, select_scenarios, write_report
 
 RUNS = int(os.environ.get("RUNS", "10"))
 SWIPE_MS = int(os.environ.get("SWIPE_MS", "180"))
@@ -72,8 +76,9 @@ def ordered(packages, i):
 
 
 def cold_start_ms(text):
-    """TotalTime of an `am start -W`, or None when the phone says the start was not cold (the process was still alive, or
-    something else, such as a permission prompt, came to the front instead)."""
+    """TotalTime for a successful cold start. Older shells may omit status or launch state."""
+    if not activity_started(text):
+        return None
     state = re.search(r"LaunchState: (\w+)", text)
     total = re.search(r"TotalTime: (\d+)", text)
     if not total or (state and state.group(1) != "COLD"):
@@ -86,20 +91,28 @@ def scenarios(chat, only):
     if chat:
         machine, session = chat.split("/", 1)
         found["chat"] = "persona://open?tab=agents&machine=%s&session=%s" % (machine, session)
-    return dict((name, link) for name, link in found.items() if not only or name in only)
+    return select_scenarios(found, only)
 
 
 def main():
-    serial, out = sys.argv[1:3]
-    packages = [arg.split("=", 1) for arg in sys.argv[3:]]
-    only = os.environ["ONLY"].split(",") if os.environ.get("ONLY") else None
-    links = scenarios(os.environ.get("CHAT"), only)
+    parser = argparse.ArgumentParser(description="Compare Android builds installed side by side on one device.")
+    parser.add_argument("serial")
+    parser.add_argument("out")
+    parser.add_argument("packages", nargs="+", metavar="label=package")
+    args = parser.parse_args()
+    packages = []
+    labels = set()
+    for spec in args.packages:
+        label, _, package = spec.partition("=")
+        if not label.strip() or not package.strip() or "=" in package:
+            parser.error("each build must be specified as label=package")
+        if label in labels:
+            parser.error("build labels must be unique")
+        labels.add(label)
+        packages.append((label, package))
+    links = scenarios(os.environ.get("CHAT"), os.environ.get("ONLY"))
 
-    def adb(*args, capture=False):
-        cmd = ["adb", "-s", serial, *args]
-        if capture:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=90).stdout
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+    adb = partial(adb_command, args.serial, timeout=90)
 
     w, h = map(int, re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size", capture=True))[-1])
 
@@ -109,12 +122,8 @@ def main():
 
     def summary(package):
         text = adb("shell", "dumpsys", "gfxinfo", package, capture=True)
-
-        def num(pattern):
-            found = re.search(pattern, text)
-            return int(found.group(1)) if found else None
-
-        return dict(total=num(r"Total frames rendered: (\d+)"), janky=num(r"Janky frames: (\d+)"), histogram=histogram(text))
+        total, janky = frame_counts(text)
+        return dict(total=total, janky=janky, histogram=histogram(text))
 
     raw = dict(("%s/%s" % (label, name), []) for label, _ in packages for name in links)
     cold = dict((label, []) for label, _ in packages)
@@ -123,19 +132,20 @@ def main():
 
     def save():
         for key, runs in raw.items():
-            frames = sum(r["total"] or 0 for r in runs)
+            if not runs:
+                continue
+            frames = sum(r["total"] for r in runs)
             result[key] = dict(
                 frames_total=frames,
-                janky_percent_total=round(100.0 * sum(r["janky"] or 0 for r in runs) / max(1, frames), 2),
-                janky_percent_per_run=stats([100.0 * r["janky"] / r["total"] for r in runs if r["total"]]),
+                janky_percent_total=round(100.0 * sum(r["janky"] for r in runs) / frames, 2),
+                janky_percent_per_run=stats([100.0 * r["janky"] / r["total"] for r in runs]),
                 frame_ms=histogram_stats(merged(runs)),
                 runs=[dict(total=r["total"], janky=r["janky"]) for r in runs],
             )
         for label, values in cold.items():
             if values:
                 result[label + "/cold_start_ms"] = stats(values)
-        with open(out, "w") as f:
-            json.dump(result, f, ensure_ascii=False, indent=1)
+        write_report(args.out, result)
 
     for i in range(COLD):
         for label, package in ordered(packages, i):
@@ -153,7 +163,7 @@ def main():
             for label, package in ordered(packages, i):
                 adb("shell", "am", "force-stop", package)
                 # quoted for the phone's shell, where & would end the command
-                adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "'%s'" % link, "-p", package)
+                launch_activity(adb, "-a", "android.intent.action.VIEW", "-d", "'%s'" % link, "-p", package)
                 time.sleep(3.5)
                 adb("shell", "dumpsys", "gfxinfo", package, "reset")
                 for _ in range(2):

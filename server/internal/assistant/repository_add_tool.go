@@ -16,11 +16,15 @@ import (
 )
 
 func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, raw json.RawMessage) (string, error) {
-	var in repositoryInput
+	var in repositorySaveRequest
 	if err := repositoryArguments(raw, &in); err != nil {
 		return "", repositoryAddNotApplied(err)
 	}
-	binding, err := s.repositoryBinding(withProviderBudget(ctx), in, "")
+	return s.proposeRepositoryAdd(ctx, machine, self, "repository_add", in)
+}
+
+func (s *Service) proposeRepositoryAdd(ctx context.Context, machine, self, tool string, in repositorySaveRequest) (string, error) {
+	binding, err := s.repositorySaveBinding(withProviderBudget(ctx), in, "", false)
 	if err != nil {
 		return "", repositoryAddNotApplied(s.repositoryToolError(ctx, err))
 	}
@@ -29,62 +33,76 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 		return "", repositoryAddNotApplied(s.repositoryToolError(ctx, err))
 	}
 	for _, saved := range doc.Repositories {
-		if s.sameRepository(saved.Identity, binding.Identity) {
+		if s.sameCatalogRepository(saved.Identity, binding.Identity) {
 			return "", repositoryAddNotApplied(s.repositoryToolError(ctx, repositoryProblem("duplicate")))
 		}
 	}
 	if machine == "" || self == "" {
 		return "", repositoryAddNotApplied(errors.New("a calling conversation is required"))
 	}
-	shown, _ := json.Marshal(in)
-	if repository.IsExtensionProvider(binding.Provider) {
-		shown = providerRepositoryCard(binding)
+	if binding.Name == "" {
+		binding.Name = repositoryPathName(binding.Path)
 	}
-	summary := i18n.T(s.lang(ctx), "assistant-repository_tools.add", i18n.Args{"url": binding.CanonicalURL})
+	lang := s.lang(ctx)
+	key := "assistant-repository_tools.add"
+	if in.SaveMode == repositorySaveReference {
+		key = "assistant-repository_tools.add_reference"
+	}
+	summary := i18n.T(lang, key, i18n.Args{"name": binding.Name, "url": binding.CanonicalURL})
+	if binding.AgentCheckURL != "" {
+		summary += "\n" + i18n.T(lang, "assistant-repository_tools.agent_check", i18n.Args{"url": binding.AgentCheckURL})
+	}
 	now := time.Now().UTC()
-	outcome, err := s.waitPreparedCard(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
-		Kind: proto.IxPermission, ToolName: "repository_add", Summary: summary, ToolInput: shown, SessionTitle: "Persona",
-		CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}, approvalops.Operation{
-		Replacement: machine + "\x00" + self + "\x00repository\x00" + binding.Identity.Provider + "\x00" + binding.Identity.CanonicalURL,
-		Denied:      "The user declined the change: nothing changed.",
-		Unanswered:  prompts.RenderSettingUnanswered(),
+	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
+		Kind: proto.IxPermission, ToolName: tool, Summary: summary, ToolInput: repositoryAddCard(binding, in.SaveMode), SessionTitle: "Persona",
+		DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+	replacement := machine + "\x00" + self + "\x00repository\x00" + binding.Identity.Provider + "\x00" + binding.Identity.CanonicalURL
+	deniedText := "The user declined the change: nothing changed."
+	unansweredText := prompts.RenderSettingUnanswered()
+	outcome, err := s.waitPreparedCard(ctx, card, approvalops.Operation{
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     buildRepositoryAddDurable(machine, self, tool, in, binding, card, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			// A duplicate added while the owner read or discussed the card makes
 			// this proposal stale; saving the old binding is not an approval of it.
-			doc, err := s.repositoryDocument(ctx)
-			if err != nil {
-				return "", s.repositoryToolError(ctx, err)
-			}
-			for _, saved := range doc.Repositories {
-				if s.sameRepository(saved.Identity, binding.Identity) {
-					return "", approvalops.ErrStale
-				}
-			}
 			saved, err := s.saveRepository(ctx, "", binding)
+			if errors.Is(err, repositoryProblem("duplicate")) {
+				return "", approvalops.ErrStale
+			}
 			if err != nil {
 				return "", s.repositoryToolError(ctx, err)
 			}
-			out, err := json.Marshal(saved)
+			out, err := json.Marshal(struct {
+				repositoryBindingView
+				RepoID repository.RepositoryID `json:"repo_id"`
+			}{saved.view(), repository.RepositoryID(saved.ID)})
 			return string(out), err
 		},
 	})
 	return outcome.Text, err
 }
 
-// providerRepositoryCard is the card's details for an extension provider's repository: what approving saves, its
-// provider, the name (the provider's own for it when the Agent gave none) and the address it is cloned from, which the
-// provider may have chosen.
-func providerRepositoryCard(binding RepositoryBinding) json.RawMessage {
+// repositoryAddCard shows the normalized proposal the owner is being asked to save.
+func repositoryAddCard(binding RepositoryBinding, mode string) json.RawMessage {
+	cloneURL := binding.CloneURL
+	if repository.IsCustomProvider(binding.Provider) {
+		cloneURL = cmp.Or(cloneURL, binding.CanonicalURL)
+	}
 	shown, _ := json.Marshal(struct {
-		URL          string   `json:"url"`
-		Provider     string   `json:"provider"`
-		ProviderName string   `json:"provider_name"`
-		Name         string   `json:"name"`
-		Aliases      []string `json:"aliases"`
-		Purpose      string   `json:"purpose"`
-		CloneURL     string   `json:"clone_url"`
+		URL           string   `json:"url"`
+		Provider      string   `json:"provider"`
+		ProviderName  string   `json:"provider_name,omitempty"`
+		Name          string   `json:"name"`
+		Aliases       []string `json:"aliases"`
+		Purpose       string   `json:"purpose"`
+		CloneURL      string   `json:"clone_url,omitempty"`
+		TaskWorkflow  string   `json:"task_workflow,omitempty"`
+		SaveMode      string   `json:"save_mode,omitempty"`
+		AgentCheckURL string   `json:"agent_check_url,omitempty"`
 	}{binding.CanonicalURL, binding.Provider, binding.ProviderName, binding.Name, binding.Aliases, binding.Purpose,
-		cmp.Or(binding.CloneURL, binding.CanonicalURL)})
+		cloneURL, binding.TaskWorkflow, mode, binding.AgentCheckURL})
 	return shown
 }
 
@@ -105,32 +123,7 @@ func (s *Service) repositoryToolError(ctx context.Context, err error) error {
 		code = check.Code
 	} else if errors.As(err, &provider) {
 		code = providerCode(provider)
-		return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+code, providerArgs(provider)))
+		return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+providerMessageCode(provider, code), providerArgs(provider)))
 	}
 	return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+code))
-}
-
-func (s *Service) confirmRepositoryAdd(ctx context.Context, machine, self, tool, summary string, shown json.RawMessage, expires time.Time) (bool, string, error) {
-	if machine == "" || self == "" {
-		return false, "", errors.New("a calling conversation is required")
-	}
-	ctx, cancel := context.WithDeadline(ctx, expires)
-	defer cancel()
-	now := time.Now().UTC()
-	r, err := s.ask(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
-		Kind: proto.IxPermission, ToolName: tool, Summary: summary, ToolInput: shown, SessionTitle: "Persona",
-		CreatedAt: now, ExpiresAt: expires})
-	if err != nil {
-		return false, "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return false, "", err
-	}
-	if r.UserAllowed() {
-		return true, "", nil
-	}
-	if r.UserDenied() {
-		return false, "The user declined the change: nothing changed.", nil
-	}
-	return false, prompts.RenderSettingUnanswered(), nil
 }

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestSchemaStep(t *testing.T) {
@@ -310,5 +312,266 @@ func TestSchemaMachineAndLauncherPickers(t *testing.T) {
 		if _, err := ParseSchema(json.RawMessage(bad)); err == nil {
 			t.Errorf("%s parsed", bad)
 		}
+	}
+}
+
+func TestSchemaSection(t *testing.T) {
+	for _, section := range []string{SectionConnection, SectionChannel, SectionInbox, SectionAdvanced} {
+		t.Run(section, func(t *testing.T) {
+			s, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{"setting":{"type":"string","section":"` + section + `"}}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Fields[0].Section != section {
+				t.Fatalf("section = %q, want %q", s.Fields[0].Section, section)
+			}
+			raw, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := `{"fields":[{"name":"setting","type":"string","section":"` + section + `"}]}`
+			if string(raw) != want {
+				t.Fatalf("form: %s, want %s", raw, want)
+			}
+		})
+	}
+
+	// All property types and nested object fields accept valid sections; omitted and empty sections stay valid and omitempty.
+	s, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{
+		"url":{"type":"string","format":"uri","section":"connection"},
+		"retries":{"type":"integer","section":"advanced"},
+		"ratio":{"type":"number","section":"advanced"},
+		"enabled_sync":{"type":"boolean","section":"inbox"},
+		"channels":{"type":"array","items":{"type":"string"},"section":"channel"},
+		"group":{"type":"object","section":"advanced","properties":{
+			"timeout":{"type":"integer","section":"connection"},
+			"plain":{"type":"string"}
+		}},
+		"legacy":{"type":"string"},
+		"empty_section":{"type":"string","section":""}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Fields[0].Section != SectionConnection ||
+		s.Fields[1].Section != SectionAdvanced ||
+		s.Fields[2].Section != SectionAdvanced ||
+		s.Fields[3].Section != SectionInbox ||
+		s.Fields[4].Section != SectionChannel ||
+		s.Fields[5].Section != SectionAdvanced ||
+		s.Fields[5].Fields[0].Section != SectionConnection ||
+		s.Fields[5].Fields[1].Section != "" ||
+		s.Fields[6].Section != "" ||
+		s.Fields[7].Section != "" {
+		t.Fatalf("unexpected sections: %+v", s.Fields)
+	}
+	for _, idx := range []int{6, 7} {
+		raw, err := json.Marshal(s.Fields[idx])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"section"`) {
+			t.Fatalf("unset/empty section should be omitted from JSON: %s", raw)
+		}
+	}
+	nestedPlain, err := json.Marshal(s.Fields[5].Fields[1])
+	if err != nil || strings.Contains(string(nestedPlain), `"section"`) {
+		t.Fatalf("unset nested section should be omitted: %s, %v", nestedPlain, err)
+	}
+}
+
+func TestSchemaSectionRefusesInvalidValues(t *testing.T) {
+	for _, bad := range []string{"general", "unknown", "Connection", "ADVANCED", " connection", "inbox "} {
+		t.Run("enum/"+bad, func(t *testing.T) {
+			raw := json.RawMessage(`{"type":"object","properties":{"setting":{"type":"string","section":` + strconv.Quote(bad) + `}}}`)
+			_, err := ParseSchema(raw)
+			if err == nil || !strings.Contains(err.Error(), `setting: section `+strconv.Quote(bad)+`: connection, channel, inbox or advanced`) {
+				t.Fatalf("invalid section %q: %v", bad, err)
+			}
+			manifest := `{"manifest_version":1,"id":"example-sec","name":"Example","version":"1.0.0","configuration":` + string(raw) + `,"contributes":{"prompts":[{"id":"p","kind":"quick","title":"P","text":"Hi"}]}}`
+			if _, err := Parse([]byte(manifest)); err == nil || !strings.Contains(err.Error(), "configuration:") || !strings.Contains(err.Error(), "section") {
+				t.Fatalf("manifest Parse did not reject invalid section %q: %v", bad, err)
+			}
+		})
+	}
+	for _, bad := range []string{`null`, `123`, `true`, `false`, `[]`, `{}`} {
+		t.Run("type/"+bad, func(t *testing.T) {
+			_, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{"setting":{"type":"string","section":` + bad + `}}}`))
+			if err == nil || !strings.Contains(err.Error(), "setting: section: a string") {
+				t.Fatalf("non-string section %s: %v", bad, err)
+			}
+		})
+	}
+	_, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{"group":{"type":"object","properties":{"nested":{"type":"string","section":"bogus"}}}}}`))
+	if err == nil || !strings.Contains(err.Error(), `group.nested: section "bogus": connection, channel, inbox or advanced`) {
+		t.Fatalf("invalid nested section: %v", err)
+	}
+}
+
+func TestSchemaSectionDoesNotConstrainSavedValues(t *testing.T) {
+	ctx := context.Background()
+	r, store, _ := newTestRegistry(t)
+	pkg := t.TempDir()
+	writePackage(t, pkg, func(m map[string]any) {
+		m["configuration"] = json.RawMessage(`{"type":"object","properties":{
+			"endpoint":{"type":"string","format":"uri","section":"connection"},
+			"triage_rules":{"type":"string","section":"inbox","default":"default rules"},
+			"debug":{"type":"boolean","section":"advanced","default":false},
+			"legacy":{"type":"string","default":"keep"}
+		},"required":["endpoint"]}`)
+	})
+	preview, err := r.Preview(ctx, pkg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Install(ctx, preview.ID, preview.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	const config = `{"endpoint":"https://example.com","debug":true}`
+	if err := r.SetConfig(ctx, "example-notes", json.RawMessage(config), "test"); err != nil {
+		t.Fatal(err)
+	}
+	p := r.Get("example-notes")
+	if p.Schema.Fields[0].Section != SectionConnection || p.Schema.Fields[1].Section != SectionInbox ||
+		p.Schema.Fields[2].Section != SectionAdvanced || p.Schema.Fields[3].Section != "" {
+		t.Fatalf("unexpected sections after install: %+v", p.Schema.Fields)
+	}
+	const wantEffective = `{"endpoint":"https://example.com","triage_rules":"default rules","debug":true,"legacy":"keep"}`
+	if !sameJSON(r.Config(p), json.RawMessage(wantEffective)) {
+		t.Fatalf("effective config = %s, want %s", r.Config(p), wantEffective)
+	}
+	reloaded := NewRegistry(r.dir, store, rot13{}, 202611100000)
+	if err := reloaded.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get("example-notes"); got == nil || got.Problem != "" ||
+		got.Schema.Fields[0].Section != SectionConnection || !sameJSON(got.Record.Config, json.RawMessage(config)) {
+		t.Fatalf("section schema or config did not survive reload: %+v", got)
+	}
+}
+
+func TestSchemaEffectiveHandlesNullAndObjectDefaults(t *testing.T) {
+	s, err := ParseSchema(json.RawMessage(formSchema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawNullProxy := json.RawMessage(`{"url":"https://e.com","proxy":null}`)
+	if err := s.Check(rawNullProxy); err != nil {
+		t.Fatalf("Check(%s): %v", rawNullProxy, err)
+	}
+	callEffective := func(t *testing.T, schema *Schema, raw json.RawMessage) (out json.RawMessage) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Effective(%s) panicked: %v", raw, r)
+			}
+		}()
+		return schema.Effective(raw)
+	}
+
+	t.Run("null nested object", func(t *testing.T) {
+		out := callEffective(t, s, rawNullProxy)
+		var got map[string]any
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		proxy, ok := got["proxy"].(map[string]any)
+		if !ok || proxy["port"] != float64(8080) || got["mode"] != "safe" || got["count"] != float64(3) {
+			t.Fatalf("Effective(%s) = %s", rawNullProxy, out)
+		}
+	})
+
+	t.Run("null root", func(t *testing.T) {
+		out := callEffective(t, s, json.RawMessage(`null`))
+		var got map[string]any
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["mode"] != "safe" || got["count"] != float64(3) {
+			t.Fatalf("Effective(null) = %s", out)
+		}
+	})
+
+	t.Run("object default", func(t *testing.T) {
+		objSchema, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{
+			"proxy":{"type":"object","default":{"host":"p.example.com"},"properties":{
+				"host":{"type":"string"},
+				"port":{"type":"integer","default":8080}
+			}}
+		}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range []string{`{}`, `{"proxy":null}`} {
+			out := callEffective(t, objSchema, json.RawMessage(in))
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			proxy, ok := got["proxy"].(map[string]any)
+			if !ok || proxy["host"] != "p.example.com" || proxy["port"] != float64(8080) {
+				t.Fatalf("Effective(%s) = %s", in, out)
+			}
+		}
+	})
+}
+
+func TestSchemaRejectsNullElementsAndNullDefaultsOrEnums(t *testing.T) {
+	s, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`{"names":[null]}`,
+		`{"names":["a",null]}`,
+	} {
+		err := s.Check(json.RawMessage(bad))
+		var fe *FieldError
+		if !errors.As(err, &fe) || fe.Path != "names" {
+			t.Errorf("Check(%s) = %v, want FieldError at names", bad, err)
+		}
+	}
+	for _, badSchema := range []string{
+		`{"type":"object","properties":{"a":{"type":"string","default":null}}}`,
+		`{"type":"object","properties":{"a":{"type":"integer","default":null}}}`,
+		`{"type":"object","properties":{"a":{"type":"number","default":null}}}`,
+		`{"type":"object","properties":{"a":{"type":"boolean","default":null}}}`,
+		`{"type":"object","properties":{"a":{"type":"array","items":{"type":"string"},"default":null}}}`,
+		`{"type":"object","properties":{"a":{"type":"string","enum":[null]}}}`,
+		`{"type":"object","properties":{"a":{"type":"integer","enum":[null]}}}`,
+	} {
+		if _, err := ParseSchema(json.RawMessage(badSchema)); err == nil {
+			t.Errorf("ParseSchema(%s) accepted null", badSchema)
+		}
+	}
+}
+
+func TestSchemaDeduplicatesEscapedUniqueItemsAndEntryIDs(t *testing.T) {
+	s, err := ParseSchema(json.RawMessage(formSchema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.Check(json.RawMessage(`{"url":"https://e.com","tags":["a","\u0061"]}`))
+	var fe *FieldError
+	if !errors.As(err, &fe) || fe.Path != "tags" {
+		t.Fatalf("Check escaped duplicate tag = %v, want FieldError at tags", err)
+	}
+
+	entrySchema, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{
+		"accounts":{
+			"type":"array",
+			"maxItems":4,
+			"x-secret":{"name":"token","title":"Token"},
+			"items":{"type":"object","properties":{"name":{"type":"string"}}}
+		}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = entrySchema.Check(json.RawMessage(`{"accounts":[{"_id":"acct_1","name":"one"},{"_id":"\u0061cct_1","name":"two"}]}`))
+	var dupFE *FieldError
+	var msg *i18n.Message
+	if !errors.As(err, &dupFE) || dupFE.Path != "accounts[1]._id" || !errors.As(dupFE.cause, &msg) || msg.Key != "extension-status.schema_entry_id_duplicate" {
+		t.Fatalf("Check escaped duplicate entry _id = %v, want schema_entry_id_duplicate at accounts[1]._id", err)
 	}
 }

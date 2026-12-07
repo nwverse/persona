@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -12,27 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// answerFleet is a manager with one agent session whose question waits for an answer; done is what its hook hears.
-func answerFleet(t *testing.T) (*fleetTest, proto.Interaction, chan proto.Resolution) {
-	t.Helper()
-	ft := newFleetTest(t)
-	ft.d.setSessions("mac", []proto.Session{{SessionID: "abcdef12-agent", Title: "修登录", Cwd: "/code/app", Status: proto.StatusWorking,
-		UpdatedAt: time.Now().UTC()}})
-	ix := proto.Interaction{
-		ID: "ix_ask1", MachineID: "mac", SessionID: "abcdef12-agent", Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: "发吗？", Options: []proto.QuestionOption{{Label: "发"}, {Label: "不发"}}}},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
-	}
-	done := make(chan proto.Resolution, 1)
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, done: done}
-	ft.s.fleet.mu.Unlock()
-	if err := ft.st.InsertInteraction(context.Background(), ix); err != nil {
-		t.Fatal(err)
-	}
-	return ft, ix, done
-}
 
 // queueCall is app.call interactions.<method> as the assistant's own code makes it (what the hub answered before).
 func queueCall(t *testing.T, s *Service, method string, params map[string]any) (map[string]any, error) {
@@ -130,7 +111,7 @@ func TestInteractionsQueue(t *testing.T) {
 	for _, b := range ft.toldOf(assistantwire.EventFleetResolved) {
 		var p assistantwire.FleetResolved
 		_ = json.Unmarshal(b, &p)
-		saw = saw || p.ID == ix.ID && p.AnsweredBy == proto.AnsweredByAssistant
+		saw = saw || string(p.ID) == ix.ID && p.AnsweredBy == proto.AnsweredByAssistant
 	}
 	if !saw {
 		t.Fatal("the hub was not told the assistant answered")
@@ -223,6 +204,45 @@ func TestResolveRouteRightAfterAnotherAnswer(t *testing.T) {
 	}
 }
 
+// The re-check of #10941: an extension's token that resolves a card over already is told it was answered, never the
+// answer (a health card's, or what was typed into a card's fields), right after the answer or from the history.
+func TestResolveRouteToAnExtension(t *testing.T) {
+	ft, ix, done := answerFleet(t)
+	h := ft.s.fleetHandler(http.NotFoundHandler())
+	post := func(role, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(body))
+		if role != "" {
+			r.Header.Set(RoleHeader, role)
+		}
+		h.ServeHTTP(w, r)
+		return w
+	}
+	told := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"already":true`) || strings.Contains(w.Body.String(), "resolution") ||
+			strings.Contains(w.Body.String(), "不发") {
+			t.Fatalf("%s: %d %s", what, w.Code, w.Body)
+		}
+	}
+	ft.s.fleet.mu.Lock()
+	p := ft.s.fleet.interactions[ix.ID]
+	p.claimed, p.resolution = true, &proto.Resolution{Answers: map[string]string{"发吗？": "不发"}}
+	ft.s.fleet.mu.Unlock()
+	told("right after the answer", post(roleExtension, `{}`))
+	ft.s.fleet.mu.Lock()
+	p.claimed, p.resolution = false, nil
+	ft.s.fleet.mu.Unlock()
+	if w := post("", `{"answers":{"发吗？":"不发"}}`); w.Code != http.StatusOK {
+		t.Fatalf("the owner's answer: %d %s", w.Code, w.Body)
+	}
+	<-done
+	told("from the history", post(roleExtension, `{}`))
+	if w := post("", `{}`); !strings.Contains(w.Body.String(), "不发") {
+		t.Fatalf("a device is told the answer: %d %s", w.Code, w.Body)
+	}
+}
+
 // An MCP form or URL request (elicitation) is only shown while an app that takes one is connected (the hub says,
 // fleet.clients); else it goes back to the terminal at once. Its answer must be one of its actions.
 func TestElicitationNeedsAnApp(t *testing.T) {
@@ -233,9 +253,9 @@ func TestElicitationNeedsAnApp(t *testing.T) {
 	if r, err := s.waitInteraction(context.Background(), ix); err != nil || !r.Dismiss || len(s.pendingInteractions()) != 0 {
 		t.Fatalf("no app takes it: back to the terminal: %+v %v", r, err)
 	}
-	b, _ := json.Marshal(assistantwire.Clients{Elicitation: true})
-	s.FleetEvent(context.Background(), assistantwire.EventClients, b)
+	s.FleetEvent(context.Background(), assistantwire.EventClients, json.RawMessage(`{"elicitation":true}`))
 	for _, action := range []string{"accept", "decline", "cancel", "dismiss"} {
+		ix.SessionID = "test-session-" + action // four forms of their own, not one session's burst (cardburst coalesces those)
 		done := make(chan proto.Resolution, 1)
 		go func() { r, _ := s.waitInteraction(context.Background(), ix); done <- r }()
 		ft.waitPending(1)

@@ -35,6 +35,7 @@ type codexConn struct {
 	p            *assistantProc
 	key          string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
 	memDir       string // the assistant's memory, shared with Claude (codexMemoryPrompt)
+	resumeSource codexSource
 	nextID       int64
 	writeMessage func([]byte) error
 	ended        <-chan struct{}
@@ -47,7 +48,9 @@ type codexConn struct {
 	pending             map[int64]chan codexReply
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
+	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
 	files               map[string][]string           // fileChange item id → paths, for the approval card
+	refuseAsks          bool                          // role-change detach: deny late server asks instead of registering them
 	closed              bool
 	threadID            string
 	speedModel          string
@@ -92,6 +95,9 @@ func (c *codexConn) send(v any) error {
 
 // call sends a request and waits for its response (or the process ending, or ctx).
 func (c *codexConn) call(ctx context.Context, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

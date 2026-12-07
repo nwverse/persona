@@ -42,6 +42,11 @@ func TestExtensionStatusCopies(t *testing.T) {
 			{"extension-status.unknown_point", Args{"name": "author-point"}},
 			{"extension-status.dev_engines", Args{"required": ">=10"}},
 			{"extension-status.sandbox_no_bwrap", nil},
+			{"extension-status.killed_oom", Args{"signal": "SIGKILL"}},
+			{"extension-status.killed_signal", Args{"signal": "SIGSEGV"}},
+			{"extension-status.oom_paused", Args{"count": 3, "signal": "SIGKILL", "window": "15m0s"}},
+			{"extension-status.crash_paused", Args{"count": 6, "window": "15m0s"}},
+			{"extension-status.restart_disabled", Args{"id": "example"}},
 			{"extension-status.sandbox_probe_dir", Args{"err": "filesystem diagnostic: permission denied"}},
 			{"extension-sandbox.probe_tmp", Args{"err": "filesystem diagnostic: permission denied"}},
 			{"extension-market_git.git_missing", nil},
@@ -126,6 +131,28 @@ func TestSourceRuntimeReasonsAreShown(t *testing.T) {
 		text, raw := ExtensionFailureText(En, T(ZhHans, key), "extension-status.failed")
 		if text != T(En, key) || raw != "" {
 			t.Errorf("%s: %q / %q", key, text, raw)
+		}
+	}
+}
+
+// A cached startup refusal stays specific and localized, including raw kernel diagnostics.
+func TestExtensionSandboxStartupFailureText(t *testing.T) {
+	for _, source := range []Lang{En, ZhHans, Ja} {
+		for _, target := range []Lang{En, ZhHans, Ja} {
+			for _, mount := range []bool{false, true} {
+				cause := func(l Lang) string {
+					if mount {
+						return T(l, "extension-status.sandbox_mount", Args{"err": "operation not permitted"})
+					}
+					return T(l, "extension-status.sandbox_no_bwrap")
+				}
+				text := T(source, "hub-extension_sandbox.start_blocked", Args{"why": cause(source)})
+				want := T(target, "hub-extension_sandbox.start_blocked", Args{"why": cause(target)})
+				summary, detail := ExtensionFailureText(target, text, "extension-status.failed")
+				if summary != want || detail != "" {
+					t.Fatalf("%s to %s: %q / %q, want %q", source, target, summary, detail, want)
+				}
+			}
 		}
 	}
 }

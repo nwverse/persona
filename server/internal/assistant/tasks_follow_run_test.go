@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -69,7 +71,7 @@ func TestReceiptNamesItsRun(t *testing.T) {
 				}
 				f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 					Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-				s.taskWorking(ctx, "box", "s1")
+				s.taskWorking(ctx, "box", "s1", startRow{})
 				f.setSessions("box", ended)
 				s.taskTurnEnded(ctx, "box", "s1")
 
@@ -137,6 +139,7 @@ func TestRoutedItemNamesItsRun(t *testing.T) {
 			type routed struct {
 				Text            string `json:"text"`
 				Relay           string `json:"relay"`
+				Answer          string `json:"answer"`
 				From            string `json:"from"`
 				MachineID       string `json:"machine_id"`
 				SessionID       string `json:"session_id"`
@@ -156,14 +159,14 @@ func TestRoutedItemNamesItsRun(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the owner's message: %v", err)
 			}
-			if b := bodyOf(item); b.MachineID != "box" || b.SessionID != "sec00001" || b.Relay != "" || b.From != "" {
+			if b := bodyOf(item); b.MachineID != "box" || b.SessionID != "sec00001" || b.Relay != "" || b.Answer != "" || b.From != "" {
 				t.Fatalf("the owner's message: %s", item.Body)
 			}
-			item, err = s.relayToTask(ctx, "conv1", todo.ID, "Go with option B", nil)
+			item, err = s.relayToTask(ctx, "conv1", todo.ID, "Go with option B", "Option B", nil)
 			if err != nil {
 				t.Fatalf("a relayed answer: %v", err)
 			}
-			if b := bodyOf(item); b.MachineID != "box" || b.SessionID != "sec00001" || b.Relay != routedRelay {
+			if b := bodyOf(item); b.MachineID != "box" || b.SessionID != "sec00001" || b.Relay != routedRelay || b.Answer != "Option B" || b.From != "" {
 				t.Fatalf("a relayed answer: %s", item.Body)
 			}
 			if _, err := s.sendToTask(ctx, onlyTodo(s), "The totals row is missing: add it"); err != nil {

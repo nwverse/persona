@@ -5,9 +5,14 @@
 // settings" row on top goes back to the default, the profile's presets are a group of their own, the thinking effort and
 // Claude Code's ultracode switch are in the chosen model's flyout. The panel's data is lib/new-agent-panel.ts.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { PickerTier, UnavailableLauncher } from "../lib/launcher-models";
+import { startCatalogHost, type PickerTier, type UnavailableLauncher } from "../lib/launcher-models";
 import type { ModelBinding } from "../lib/model-config";
 import type { PanelConfig } from "../lib/model-panel";
+import type { SpeedOption } from "../lib/session-speed";
+import { lazyPage } from "../lib/lazy-page";
+import { errorText } from "../lib/api";
+import { recommendedPicks, refreshExecutionChannelModels } from "../lib/execution";
+import { useExecutionCatalog } from "./execution/hooks";
 import { formChoice, newAgentPanel, newAgentPill, type ModelChoice } from "../lib/new-agent-panel";
 import { launcherBlock } from "../lib/launcher-health";
 import { forgetModel, modelList, readModels, subscribeModelLists, useModelLists, type ModelList } from "../lib/session-models";
@@ -16,6 +21,7 @@ import { toast } from "../ui/atoms";
 import { lazyOverlay } from "./LazyOverlay";
 
 const ModelPanel = lazyOverlay(() => import("../ui/model-panel/ModelPanel").then((m) => m.ModelPanel));
+const SpeedSwitch = lazyPage(() => import("../ui/model-panel/Columns").then((m) => m.SpeedSwitch));
 import { ModelPill } from "./chat/ModelPill";
 
 const NO_LIST: ModelList = {};
@@ -35,6 +41,7 @@ export function useModelList(mid: string, launcher: string, host?: string): Mode
 export interface NewAgentModelProps {
   mid: string;
   host?: string;
+  startHost: string;
   launchers: Launcher[];
   /** This computer's launchers are read (the panel opens only then). */
   ready: boolean;
@@ -52,6 +59,8 @@ export interface NewAgentModelProps {
   follow?: { active: boolean; detail?: string; warning?: string; label: string };
   /** What the pill says while no launcher is known to run (the model settings run something else, or none is read). */
   fallback: string;
+  /** A speed choice for the current Codex model for this start only. */
+  speed?: { options: SpeedOption[]; value?: string; onChange: (value: string) => void };
   /** Claude Code's ultracode switch for this start (#3428): in the chosen model's flyout. */
   ultracode?: ReactNode;
   /** The workflow mark on the pill: ultracode is on. */
@@ -63,12 +72,21 @@ export interface NewAgentModelProps {
   onHelp: (launcher: string) => void;
   /** "Configure models": the dialog closes, Settings › Model providers opens. */
   onConfigure: () => void;
+  /** Called when the anchored ModelPanel opens or closes so the host modal can avoid mid-interaction layout shifts. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 export function NewAgentModel(props: NewAgentModelProps) {
-  const { mid, host, launchers, ready, onRetry, choice, runs, configured, fallback, ultracodeOn } = props;
+  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, configured, fallback, ultracodeOn, onOpenChange } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const close = useCallback(() => setAnchor(null), []);
+  const panelOpen = Boolean(anchor && ready);
+  useEffect(() => {
+    onOpenChange?.(panelOpen);
+    return () => {
+      if (panelOpen) onOpenChange?.(false);
+    };
+  }, [onOpenChange, panelOpen]);
   // a different computer closes it (its providers are another computer's)
   const opened = useRef(mid);
   useEffect(() => {
@@ -76,7 +94,8 @@ export function NewAgentModel(props: NewAgentModelProps) {
     opened.current = mid;
   }, [mid]);
   // the pill follows the one list it names; the panel, mounted only while open, follows every launcher's
-  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, host), choice, configured, fallback });
+  const catalogHost = startCatalogHost(launchers.find((l) => l.name === runs), host, startHost);
+  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, catalogHost), choice, configured, fallback, startHost });
   // no launchers read: no model to name, only that it failed ("Model loading failed" after the warning)
   return (
     <>
@@ -97,18 +116,23 @@ export function NewAgentModel(props: NewAgentModelProps) {
 /** The panel while it is open: the computer's launchers with their lists, read again behind the ones shown once per
  *  opening (the one that runs first; not the ones that can't start here, whose rows are off anyway; at most three at a
  *  time, as each may start its agent's CLI on the computer). */
-function NewAgentPanel({ mid, host, launchers, choice, runs, configured, tiers, unavailable, follow, ultracode, onChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
+function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
+  const omp = launchers.find((l) => l.name === "omp");
+  const catalogHost = (name: string) => name === "omp" ? startCatalogHost(omp, host, startHost) : host;
   useEffect(() => {
-    for (const l of launchers) if (l.name === runs || !launcherBlock(l)) void readModels(mid, l.name, { again: true, first: l.name === runs, host });
+    for (const l of launchers) if (l.name === runs || !launcherBlock(l)) void readModels(mid, l.name, { again: true, first: l.name === runs, host: catalogHost(l.name) });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh on opening or when the selected host changes
-  }, [host]);
+  }, [host, startHost]);
+  const { catalog, reload: reloadExecution } = useExecutionCatalog(mid || undefined);
   const { providers, state, presets } = useMemo(
-    () => newAgentPanel({ launchers, listOf: (name) => modelList(mid, name, undefined, host), choice, configured, runs, tiers, unavailable }),
+    () => newAgentPanel({ catalog, machine: mid, launchers, listOf: (name) => modelList(mid, name, undefined, catalogHost(name)), choice, configured, runs, tiers, unavailable, startHost }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` stands for what was read
-    [launchers, mid, host, choice.launcher, choice.model, choice.effort, configured, runs, tiers, unavailable, version],
+    [launchers, mid, host, choice.launcher, choice.model, choice.effort, configured, runs, tiers, unavailable, version, startHost, catalog, choice.runtime, choice.channel],
   );
 
+  // The optional model-first view uses the hub's recommended routes.
+  const recommended = useMemo(() => recommendedPicks(catalog), [catalog]);
   const onPick = async (config: PanelConfig) => {
     onChoice(formChoice(config));
     return true;
@@ -119,7 +143,7 @@ function NewAgentPanel({ mid, host, launchers, choice, runs, configured, tiers, 
   };
   const onForget = (provider: string, model: string) => {
     if (provider === choice.launcher && model === choice.model) onChoice({ ...choice, model: "" });
-    void forgetModel(mid, provider, model, undefined, host).then((error) => error && toast(error, "error"));
+    void forgetModel(mid, provider, model, undefined, catalogHost(provider)).then((error) => error && toast(error, "error"));
   };
 
   return (
@@ -131,9 +155,14 @@ function NewAgentPanel({ mid, host, launchers, choice, runs, configured, tiers, 
       scope="agent"
       onPick={onPick}
       onApplyCurrent={onApplyCurrent}
-      onReload={(provider) => void readModels(mid, provider, { again: true, first: provider === runs, host })}
+      onReload={(provider) => {
+        const route = providers.find((p) => p.id === provider);
+        if (route?.channel) void refreshExecutionChannelModels(route.channel).then(reloadExecution).catch((e) => toast(errorText(e), "error"));
+        else void readModels(mid, provider, { refresh: true, first: provider === runs, host: catalogHost(provider) });
+      }}
       onForget={onForget}
-      currentExtra={ultracode}
+      currentExtra={speed ? <SpeedSwitch options={speed.options} speed={speed.value} disabled={false} onSpeed={speed.onChange} /> : ultracode}
+      currentExtraReset={speed?.value && speed.value !== "standard" ? () => speed.onChange("standard") : undefined}
       follow={follow && { ...follow, onFollow: () => (onFollow(), true) }}
       presets={presets}
       onPreset={(key) => (onPreset(key), true)}
@@ -143,6 +172,8 @@ function NewAgentPanel({ mid, host, launchers, choice, runs, configured, tiers, 
         onHelp(launcher);
       }}
       onConfigure={onConfigure}
+      initialView="routes"
+      recommended={recommended}
     />
   );
 }

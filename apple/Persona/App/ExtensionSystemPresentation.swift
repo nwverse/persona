@@ -44,11 +44,7 @@ extension AppModel {
     func openExtensionSettings(_ id: String, manager: String? = nil) {
         extensionOpen = nil
         settingsPath = NavigationPath([SettingsPage.plugins, SettingsPage.plugin(id, manager: manager)])
-        #if os(macOS)
-        MacShellState.shared.go(.settings, self)
-        #else
         selectedTab = .settings
-        #endif
     }
 
     /// Opens `url` when it is an extension's settings link (`ExtensionSettingsLink`); false for any other, which the
@@ -73,18 +69,96 @@ extension AppModel {
         return true
     }
 
+    /// An extension's quick prompt goes into its owner's composer as an editable draft.
+    func openIfCompose(_ url: URL, manager: String?, group: String) -> Bool {
+        guard url.host()?.lowercased() == "compose",
+              let text = ExtensionComposeLink.text(url.absoluteString, acceptsScheme: HubNaming.accepts) else { return false }
+        Task { await openExtensionCompose(text, manager: manager, group: group) }
+        return true
+    }
+
+    func openExtensionCompose(_ text: String, manager: String?, group: String) async {
+        guard let client = api(group) else {
+            toast = Toast(String(localized: "Not connected to the hub yet"), style: .error)
+            return
+        }
+        var owner = manager.flatMap { $0.isEmpty || $0 == managerRosters[group]?.defaultID ? nil : $0 }
+        let held: APIClient.AssistantState?
+        if let owner { held = assistantByManager[Self.managerKey(group, owner)] }
+        else { held = assistantByGroup[group] }
+
+        let state: APIClient.AssistantState
+        do {
+            if let held { state = held }
+            else { state = try await client.manager(owner).assistant() }
+        } catch {
+            show(error)
+            return
+        }
+        if let main = state.mainKey(group: group) {
+            extensionOpen = nil
+            if drafts[main] != text { drafts[main] = text }
+            openAssistantConversation(main, manager: owner ?? managerRosters[group]?.defaultID)
+        } else {
+            // A new conversation's composer follows the shown assistant. An owner that can't be selected must
+            // never land on the default's composer. The roster may still be loading when a system page opens.
+            if owner != assistantPick(in: group), managerRosters[group] == nil {
+                await refreshManagerRoster(group)
+                if owner == managerRosters[group]?.defaultID { owner = nil }
+            }
+            selectHub(group)
+            selectAssistantManager(owner)
+            guard hub?.group == group, assistantManagerID == owner else {
+                toast = Toast(String(localized: "Couldn't Load This Page"), style: .error)
+                return
+            }
+            extensionOpen = nil
+            shellSettings = false
+            starterDraft("").text = text
+            noteNewAssistantChat()
+            selectedTab = .assistant
+            assistantCurrent = nil
+            tabRouter?.show(.newConversation)
+            assistantReveal += 1
+        }
+    }
+
     /// The pages' Source Relationships row (#5741): Settings › Inbox Sources › Source Relationships, from Settings or from
     /// the Inbox's sheet of the pages (which closes as Settings opens).
     func openIfSourcesGraph(_ url: URL) -> Bool {
         guard SubscriptionsUI.isGraph(url) else { return false }
         extensionOpen = nil
         settingsPath = NavigationPath([SettingsPage.inboxSources, SettingsPage.sourcesGraph])
-        #if os(macOS)
-        MacShellState.shared.go(.settings, self)
-        #else
         selectedTab = .settings
-        #endif
         return true
+    }
+
+    /// Opens a validated `action.open` target from an extension page (`persona://session/<machine>/<session>` or
+    /// `persona://task/<id>`, #14617) through the app's existing session and to-do routes.
+    func openExtensionTarget(_ target: ExtensionOpenTarget, group: String = "") {
+        extensionOpen = nil
+        let resolvedGroup = group.isEmpty ? (hub?.group ?? "") : group
+        switch target {
+        case .session(let machine, let session):
+            pendingLinkSheet = nil
+            openLinked(linkedSession(resolvedGroup, machine: machine, session: session), item: nil)
+        case .task(let id):
+            if !resolvedGroup.isEmpty, resolvedGroup != hub?.group { selectHub(resolvedGroup) }
+            if shellSettings {
+                pendingLinkSheet = .todo(id)
+                shellSettings = false
+            } else {
+                pendingLinkSheet = nil
+                linkSheet = .todo(id)
+            }
+        }
+    }
+
+    /// Presents any root `HubLinkSheet` queued behind `shellSettings` dismissal.
+    func consumePendingLinkSheet() {
+        guard !shellSettings, let sheet = pendingLinkSheet else { return }
+        pendingLinkSheet = nil
+        linkSheet = sheet
     }
 }
 
@@ -106,7 +180,7 @@ private struct ExtensionSystemPresentation: ViewModifier {
             NavigationStack {
                 Group {
                     if let ui = route.link.ui {
-                        ExtensionPageView(plugin: route.link.owner, ui: ui, title: String(localized: "Extensions"),
+                        ExtensionPageView(plugin: route.link.owner, ui: ui, title: openedTitle(route.link, ui: ui),
                                           state: route.link.state, group: route.link.group, initial: route)
                     } else {
                         EmptyStateView(symbol: Theme.Icon.plugins, title: String(localized: "No Page to Open"),
@@ -119,6 +193,14 @@ private struct ExtensionSystemPresentation: ViewModifier {
             }
             .environment(app)
         } else { content }
+    }
+
+    /// The title a page opened by a link starts with, until its View has one: a Dashboards page its place's (the index's
+    /// for one not pinned), any other page Extensions.
+    private func openedTitle(_ link: ExtensionSystemLink, ui: String) -> String {
+        guard DashboardsUI.owns(link.owner) else { return String(localized: "Extensions") }
+        let places = link.group == app.hub?.group ? ExtensionSlots.shared.pages : []
+        return DashboardsUI.title(view: nil, place: DashboardsUI.placeTitle(ui, in: places), ui: ui)
     }
 }
 

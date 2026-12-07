@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -126,9 +128,10 @@ func TestQuoteExactWordsAndItemIDs(t *testing.T) {
 }
 
 func TestQuoteMeetingBoundary(t *testing.T) {
+	needsRecordingModule(t) // a path of the recording module's
 	d := newDispatchPolicyHarness(t)
 	now := time.Now()
-	d.s.justMe.now = func() time.Time { return now }
+	recClock(d.s, func() time.Time { return now })
 	public := ownerItem("trail-map", "prepare the trail map")
 	question := ownerItem("meeting-question", "choose a sample color")
 	question.ClientMsgID = "just-me-example"
@@ -240,7 +243,7 @@ func TestQuoteLongPartsSurviveQueueAndRestart(t *testing.T) {
 		if err := json.Unmarshal(data, &restored); err != nil {
 			t.Fatal(err)
 		}
-		refs = append(refs, prompts.ParseRelayQuoteID(relayText(restored)))
+		refs = append(refs, prompts.ParseRelayQuoteID(relayText(restored, quoteWords{})))
 	}
 	if refs[0] == "" || refs[0] == refs[1] {
 		t.Fatal("the two clipped parts shared a reference")
@@ -257,7 +260,7 @@ func TestQuoteLongPartsSurviveQueueAndRestart(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"quote":{"text":"paint the bridge","message_id":"legacy-message","conversation":"park"}}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if q := relayQuoteOf(legacy.Quote); q.Part || q.ID != "legacy-message" || q.Text != "paint the bridge" {
+	if q := relayQuoteOf(legacy.Quote, quoteWords{}); q.Part || q.ID != "legacy-message" || q.Text != "paint the bridge" {
 		t.Fatalf("legacy queue quote = %+v", q)
 	}
 }
@@ -280,6 +283,7 @@ func TestQuotePartsShareOneRelayAllowance(t *testing.T) {
 }
 
 func TestQuoteChecksMeetingMarkAfterTranscriptRead(t *testing.T) {
+	needsRecordingModule(t) // a path of the recording module's
 	d := newDispatchPolicyHarness(t)
 	d.f.setItems(ownerItem("trail-map", "prepare the trail map"))
 	d.f.hookReads(receiptHooks{after: func(read int) {

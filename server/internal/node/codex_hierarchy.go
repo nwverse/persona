@@ -2,8 +2,10 @@ package node
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,25 +14,54 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-const codexProjectCacheTTL = 30 * time.Second
-const codexProjectCacheLimit = 512
+const (
+	codexProjectCacheTTL   = 30 * time.Second
+	codexProjectCacheLimit = 512
+	codexProjectProbeWait  = 500 * time.Millisecond
+)
+
+var codexProjectSlots = make(chan struct{}, 8)
 
 type codexProjectCacheEntry struct {
 	root string
 	at   time.Time
 }
 
+type codexProjectRun struct {
+	done    chan struct{}
+	started time.Time
+	real    string
+	root    string
+	ok      bool
+}
+
 var codexProjectRoots = struct {
 	sync.Mutex
-	entries map[string]codexProjectCacheEntry
-}{entries: make(map[string]codexProjectCacheEntry)}
+	entries   map[string]codexProjectCacheEntry
+	rawToReal map[string]string
+	pending   map[string]*codexProjectRun
+	probeWait time.Duration // 0 uses codexProjectProbeWait
+}{
+	entries:   make(map[string]codexProjectCacheEntry),
+	rawToReal: make(map[string]string),
+	pending:   make(map[string]*codexProjectRun),
+}
 
-// codexRepositoryMarker says whether cwd or an ancestor has a .git entry. An uncertain read stays on the Git path.
-// Ordinary Codex App folders are not repositories: starting Git for each of them on every cache expiry turns an
-// unreadable working directory into a two-second stall without producing any useful project information.
+// codexRepositoryMarker reports whether cwd or an ancestor has a .git entry.
+// Unreadable or non-directory paths return false rather than spawning a two-second Git probe.
 func codexRepositoryMarker(cwd string) bool {
 	for {
-		if _, err := os.Stat(filepath.Join(cwd, ".git")); err == nil || !os.IsNotExist(err) {
+		_, err := os.Stat(filepath.Join(cwd, ".git"))
+		if err == nil {
+			return true
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return false
+		}
+		if !os.IsNotExist(err) {
+			if st, serr := os.Stat(cwd); serr != nil || !st.IsDir() {
+				return false
+			}
 			return true
 		}
 		parent := filepath.Dir(cwd)
@@ -41,22 +72,10 @@ func codexRepositoryMarker(cwd string) bool {
 	}
 }
 
-// Resolve Git's shared metadata on the source machine, never by directory name.
-func codexProjectRoot(cwd string, cache map[string]string) string {
-	if cwd == "" || !filepath.IsAbs(cwd) {
-		return ""
-	}
-	cwd = realPath(filepath.Clean(cwd))
-	if root, ok := cache[cwd]; ok {
-		return root
-	}
-	codexProjectRoots.Lock()
-	entry, cached := codexProjectRoots.entries[cwd]
-	codexProjectRoots.Unlock()
-	if cached && time.Since(entry.at) < codexProjectCacheTTL {
-		cache[cwd] = entry.root
-		return entry.root
-	}
+var codexProjectResolve = resolveCodexProjectRoot
+
+func resolveCodexProjectRoot(clean string) (string, string) {
+	cwd := realPath(clean)
 	root := cwd
 	if codexRepositoryMarker(cwd) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -74,16 +93,108 @@ func codexProjectRoot(cwd string, cache map[string]string) string {
 			}
 		}
 	}
-	// Failures use the same short TTL: a later git init or restored directory
-	// must become visible without restarting the node.
-	codexProjectRoots.Lock()
-	if len(codexProjectRoots.entries) >= codexProjectCacheLimit {
-		clear(codexProjectRoots.entries)
+	return cwd, root
+}
+
+// Resolve Git's shared metadata on the source machine, never by directory name.
+// Slow or blocked working directories wait at most codexProjectProbeWait once so
+// offline mounts or permission prompts cannot stall sessionList or desktopWorkspaces.
+func codexProjectRoot(cwd string, cache map[string]string) string {
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		return ""
 	}
-	codexProjectRoots.entries[cwd] = codexProjectCacheEntry{root: root, at: time.Now()}
+	clean := filepath.Clean(cwd)
+	if root, ok := cache[clean]; ok {
+		return root
+	}
+	codexProjectRoots.Lock()
+	if real, ok := codexProjectRoots.rawToReal[clean]; ok {
+		if entry, cached := codexProjectRoots.entries[real]; cached && time.Since(entry.at) < codexProjectCacheTTL {
+			codexProjectRoots.Unlock()
+			cache[clean] = entry.root
+			cache[real] = entry.root
+			return entry.root
+		}
+	}
+	if entry, cached := codexProjectRoots.entries[clean]; cached && time.Since(entry.at) < codexProjectCacheTTL {
+		codexProjectRoots.Unlock()
+		cache[clean] = entry.root
+		return entry.root
+	}
+	probeWait := codexProjectRoots.probeWait
+	if probeWait <= 0 {
+		probeWait = codexProjectProbeWait
+	}
+	run := codexProjectRoots.pending[clean]
+	if run != nil && time.Since(run.started) >= probeWait {
+		codexProjectRoots.Unlock()
+		return clean
+	}
+	if run == nil {
+		select {
+		case codexProjectSlots <- struct{}{}:
+		default:
+			codexProjectRoots.Unlock()
+			return clean
+		}
+		resolve := codexProjectResolve
+		run = &codexProjectRun{done: make(chan struct{}), started: time.Now()}
+		codexProjectRoots.pending[clean] = run
+		go func() {
+			var real, root string
+			var ok bool
+			defer func() {
+				<-codexProjectSlots
+				codexProjectRoots.Lock()
+				if ok {
+					// Failures use the same short TTL: a later git init or restored directory
+					// must become visible without restarting the node.
+					if len(codexProjectRoots.entries) >= codexProjectCacheLimit {
+						clear(codexProjectRoots.entries)
+						clear(codexProjectRoots.rawToReal)
+					}
+					codexProjectRoots.rawToReal[clean] = real
+					codexProjectRoots.entries[real] = codexProjectCacheEntry{root: root, at: time.Now()}
+					run.real, run.root, run.ok = real, root, true
+				}
+				if codexProjectRoots.pending[clean] == run {
+					delete(codexProjectRoots.pending, clean)
+				}
+				close(run.done)
+				codexProjectRoots.Unlock()
+			}()
+			real, root = resolve(clean)
+			ok = true
+		}()
+	}
 	codexProjectRoots.Unlock()
-	cache[cwd] = root
-	return root
+
+	remain := probeWait - time.Since(run.started)
+	if remain <= 0 {
+		select {
+		case <-run.done:
+			if run.ok {
+				cache[clean] = run.root
+				cache[run.real] = run.root
+				return run.root
+			}
+		default:
+		}
+		return clean
+	}
+	timer := time.NewTimer(remain)
+	defer timer.Stop()
+	select {
+	case <-run.done:
+		if run.ok {
+			cache[clean] = run.root
+			cache[run.real] = run.root
+			return run.root
+		}
+		return clean
+	case <-timer.C:
+		return clean
+	}
 }
 
 func (n *Node) decorateCodexSession(s *proto.Session, src codexSource, legacy string, projects map[string]string) {
@@ -93,9 +204,15 @@ func (n *Node) decorateCodexSession(s *proto.Session, src codexSource, legacy st
 // decorateCodexSessionIn is decorateCodexSession with the App's state looked up once per home in a list pass
 // (codexListPass).
 func (n *Node) decorateCodexSessionIn(s *proto.Session, src codexSource, legacy string, projects map[string]string, pass *codexListPass) {
-	origin := codexThreadOrigin(src) // a rollout's first line, else the App's database row (#8191)
+	origin := codexThreadOriginIn(src, pass) // a rollout's first line, else the App's database row (#8191)
 	s.ParentThreadID = firstNonEmpty(s.ParentThreadID, origin.parent)
 	s.IsSubagent = origin.sub || s.ParentThreadID != ""
+	if origin.started != nil && s.Hierarchy == nil {
+		s.Hierarchy = origin.started // shares immutable cached StartedAt + AgentIntroduced (#5120, #19545)
+	}
+	if (s.IsSubagent || origin.agentCreated || origin.exec) && !s.AgentIntroduced() {
+		s.SetAgentIntroduced(true)
+	}
 	if s.ParentThreadID != "" {
 		s.ParentSessionID = codexSourceID(src.home, s.ParentThreadID, legacy)
 	}
@@ -105,37 +222,49 @@ func (n *Node) decorateCodexSessionIn(s *proto.Session, src codexSource, legacy 
 	if s.IsSubagent {
 		s.Capabilities.Send, s.Capabilities.Attach, s.Capabilities.Interrupt = false, false, false
 		s.Capabilities.Rewind = proto.CanModes(false)
+		s.Capabilities.EditInPlace = false
 	}
-	if origin.started != nil && s.Hierarchy == nil {
-		s.Hierarchy = origin.started // when the thread began, read with its origin: no read of its own (#5120)
-	}
-	if !origin.desktop {
+	if !origin.desktopThread(src, pass) {
 		// An App chat whose rollout is gone is grouped as one with a rollout (codex_appdb.go).
-		if _, app := codexAppThreadOf(src); !app {
+		if _, app := codexAppThreadOfIn(src, pass); !app {
 			return
 		}
 	}
 	s.AgentName, s.AgentSurface = "Codex App", transcript.SurfaceDesktop
 	app := pass.appState(src.home)
 	s.SpaceKind = "codex_app"
+	chat := src.thread
+	if s.IsSubagent {
+		chat = firstNonEmpty(origin.root, s.ParentThreadID, chat)
+	}
 	cwd := s.Cwd
-	if pid, _ := app.project(src.thread, cwd); pid != "" {
+	if pid, _ := app.project(chat, cwd); pid != "" {
 		project := app.projects[pid]
-		if len(project.RootPaths) == 1 {
+		if len(project.RootPaths) == 1 && filepath.IsAbs(project.RootPaths[0]) {
 			cwd = project.RootPaths[0]
 		}
 	}
 	s.RepoRoot = codexProjectRoot(cwd, projects)
+	if app != nil && !app.inNoProject(chat) {
+		if pid := app.assigned[chat]; pid != "" {
+			if p, ok := app.projects[pid]; ok {
+				s.SpaceID = codexDesktopProjectID(src.home, pid)
+				s.SpaceName = strings.TrimSpace(p.Name)
+				if s.SpaceName == "" && s.RepoRoot != "" {
+					s.SpaceName = filepath.Base(s.RepoRoot)
+				}
+				s.SpaceName = firstNonEmpty(s.SpaceName, "Codex project")
+				s.SpaceIndex = int32(slices.Index(app.order, pid) + 1)
+				return
+			}
+		}
+	}
 	// A chat the App keeps in no project (projectless-thread-ids) is under "Codex chats", as the App's sidebar lists it
 	// and placeCodexDesktop placed it, whatever folder the App made for it (~/Documents/Codex/<date>/<name>): by its
 	// folder it was a project of its own. A subagent goes by its chat: resolveCodexHierarchy gives it its chat's place,
 	// but not when the chat is not listed (archived in the App, or read from its database without sqlite3).
 	// A project is named as the App names it when its folder is the repository's root (folderName), else by the folder,
 	// and numbered by its place in the App's sidebar (space_index, folderPlace; 0, none, for any other).
-	chat := src.thread
-	if s.IsSubagent {
-		chat = firstNonEmpty(origin.root, s.ParentThreadID, chat)
-	}
 	if s.RepoRoot != "" && !app.inNoProject(chat) {
 		s.SpaceID, s.SpaceName = projectSpace+s.RepoRoot, firstNonEmpty(app.folderName(s.RepoRoot), filepath.Base(s.RepoRoot))
 		s.SpaceIndex = int32(app.folderPlace(s.RepoRoot))
@@ -186,8 +315,11 @@ func resolveCodexHierarchy(sessions []proto.Session) {
 			s.RootSessionID = ""
 		}
 		if rootIndex >= 0 {
+			// The whole place, so a sub-Agent's space id, name, role and parent always agree (a root in the home
+			// space makes its sub-Agents' space the home space too, role included).
 			root := sessions[rootIndex]
 			s.RepoRoot, s.SpaceID, s.SpaceKind, s.SpaceName, s.SpaceIndex = root.RepoRoot, root.SpaceID, root.SpaceKind, root.SpaceName, root.SpaceIndex
+			s.SpaceRole, s.ParentSpaceID = root.SpaceRole, root.ParentSpaceID
 		}
 	}
 }
@@ -196,7 +328,7 @@ func resolveCodexHierarchy(sessions []proto.Session) {
 // known only from its rollout: not one of the user's agents. A thread a shared app-server holds is drivable and stays,
 // as does a run the Codex App lists in its sidebar.
 func (n *Node) programRun(id string, src codexSource, pass *codexListPass) bool {
-	if src.path == "" || !readCodexOrigin(src.path).exec {
+	if src.path == "" || !readCodexOriginIn(src.path, pass).exec {
 		return false
 	}
 	if _, _, err := n.codexOwner(id); err != errCodexNoOwner {

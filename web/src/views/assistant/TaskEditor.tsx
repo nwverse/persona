@@ -9,18 +9,24 @@ import { conversationPage } from "../../lib/conversation-page";
 import { shownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import {
-  BYPASS, CRON_EXAMPLES, DAY_NAMES, everyLabel, fromLocalInput, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
-  parseTime, PERMISSION_MODES, repeatsLabel, runDetail, runStatusWord, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
-  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type CronPreview, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
+  BYPASS, DAY_NAMES, everyLabel, fromLocalInput, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
+  parseTime, PERMISSION_MODES, repeatsLabel, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
+  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
 } from "../../lib/routines";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { Field, inputClass, Segmented, SectionTitle, Switch, textareaClass } from "./parts";
+import { RunLine, RunMark } from "./RunLine";
 import { lazyPage } from "../../lib/lazy-page";
-import { formatDate, t } from "../../i18n";
+import { t } from "../../i18n";
+import { CronScheduleFields } from "./CronScheduleFields";
 
+export { RunLine, RunMark };
+
+const TaskPromptEditor = lazyPage(() => import("./TaskPromptEditor").then((m) => m.TaskPromptEditor));
 const TaskExecutionFields = lazyPage(() => import("./TaskExecutionFields").then((m) => m.TaskExecutionFields));
 
 /** Brings an inline confirmation into view once, when it appears (stable, so not on every render). */
@@ -46,6 +52,7 @@ export function TaskEditor({
   const creating = !task.id;
   const [draft, setDraft] = useState<Task>(task);
   const [saved, setSaved] = useState<Task | null>(creating ? null : task);
+  const [pushTouched, setPushTouched] = useState(false);
   const [busy, setBusy] = useState<"" | "save" | "run" | "delete" | "fresh">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [askBypass, setAskBypass] = useState(false);
@@ -58,6 +65,7 @@ export function TaskEditor({
   const hasPush = useStore((s) => hubHas(s.features, TASK_PUSH_FEATURE)) || task.push === "asked";
   /** "When done, put it in the Inbox" shows when the hub takes it (task_inbox), or the task already has it. */
   const hasInbox = useStore((s) => hubHas(s.features, TASK_INBOX_FEATURE)) || !!task.inbox;
+  const hasInput = useStore((s) => hubHas(s.features, "task_input"));
   const hasExecution = useStore((s) => hubHas(s.features, "task_execution")) || !!task.execution || !!task.cwd || !!task.launcher || !!task.model;
   /** "Cron" shows when the hub runs cron tasks (task_cron), or the task already is one. */
   const hasCron = useStore((s) => hubHas(s.features, TASK_CRON_FEATURE)) || task.repeat === "cron";
@@ -75,8 +83,9 @@ export function TaskEditor({
 
   /** What the hub said is wrong with the cron expression being typed ("" while it is fine or not checked yet). */
   const [cronProblem, setCronProblem] = useState("");
-  const problem = validateTask(draft, now, saved) || (draft.repeat === "cron" && cronProblem ? cronProblem : null);
   const changed = !saved || !sameTask(saved, draft);
+  // An unchanged task is already stored by the hub: a pending or failed preview must not block Run now.
+  const problem = validateTask(draft, now, saved) || (changed && draft.repeat === "cron" && cronProblem ? cronProblem : null);
   /** The user changed a field since it opened: a new task says what is missing only from then on; until then a grey
    *  Add is enough (a blank one opened in red before anything was typed). */
   const [edited, setEdited] = useState(false);
@@ -214,7 +223,7 @@ export function TaskEditor({
       {!creating && (
         <Button tone="quiet" icon="trash" className="text-red enabled:hover:text-red" disabled={working} onClick={() => setConfirmDelete(true)}>{t("assistant-taskeditor.delete")}</Button>
       )}
-      <span className={cx("mr-auto min-w-0 truncate text-[11.5px]", problem ? "text-red" : "text-ink-3")}>{changed && (edited || !creating) && problem ? problem : ""}</span>
+      <span className={cx("mr-auto min-w-0 truncate text-[11.5px]", problem ? "text-red" : "text-ink-3")}>{(changed || (draft.repeat === "cron" && !!cronProblem)) && (edited || !creating) && problem ? problem : ""}</span>
       <Button tone="quiet" disabled={working} onClick={onClose}>{t("common.cancel")}</Button>
       <Button tone="primary" busy={busy === "save"} disabled={working || !!problem || (!creating && !changed)} onClick={() => void save()}>{creating ? t("assistant-taskeditor.add") : t("common.save")}</Button>
     </>
@@ -253,7 +262,10 @@ export function TaskEditor({
               <Segmented<Repeat>
                 label={t("assistant-taskeditor.repeat")}
                 value={draft.repeat}
-                onChange={(r) => edit((d) => withRepeat(d, r, new Date()))}
+                onChange={(r) => edit((d) => {
+                  const next = withRepeat(d, r, new Date());
+                  return creating && !pushTouched ? withPush(next, r === "once" ? "" : "asked") : next;
+                })}
                 options={[
                   { v: "once", label: t("assistant-taskeditor.repeat_once") },
                   { v: "daily", label: t("assistant-taskeditor.repeat_daily") },
@@ -264,7 +276,7 @@ export function TaskEditor({
               {draft.repeat === "once" && <OnceWhen draft={draft} now={now} onChange={(at) => set({ at })} />}
               {draft.repeat === "daily" && <DailyWhen draft={draft} onChange={set} />}
               {draft.repeat === "interval" && <IntervalWhen minutes={draft.every_minutes ?? 0} onChange={(m) => set({ every_minutes: m })} />}
-              {draft.repeat === "cron" && <CronWhen cron={draft.cron ?? ""} onChange={(cron) => set({ cron })} onProblem={setCronProblem} />}
+              {draft.repeat === "cron" && <CronScheduleFields cron={draft.cron ?? ""} onChange={(cron) => set({ cron })} onProblem={setCronProblem} />}
               {draft.repeat !== "once" && <UntilWhen draft={draft} now={now} onChange={(until) => set({ until })} />}
             </div>
             <p className={HINT}>
@@ -293,22 +305,21 @@ export function TaskEditor({
 
           <section>
             <SectionTitle>{t("assistant-taskeditor.section_prompt")}</SectionTitle>
-            <textarea
+            {hasInput ? <Suspense fallback={<Spinner />}><TaskPromptEditor draft={draft} saved={saved} disabled={working} onChange={(prompt, prompt_selections) => set({ prompt, prompt_selections })} /></Suspense> : <textarea
               className={textareaClass}
               rows={6}
               value={draft.prompt}
               placeholder={t("assistant-taskeditor.prompt_placeholder")}
               aria-label={t("assistant-taskeditor.prompt_placeholder")}
               onChange={(e) => set({ prompt: e.target.value })}
-            />
+            />}
             <p className={HINT}>{t("assistant-taskeditor.prompt_hint")}</p>
           </section>
 
           <section>
             <SectionTitle>{t("assistant-taskeditor.section_run")}</SectionTitle>
             {draft.repeat !== "once" && (
-              <details className="mb-3">
-                <summary className="cursor-pointer">{t("assistant-taskeditor.continuity")}</summary>
+              <DisclosureSection data-task-continuity className="mb-3" headerClassName="touch-hit flex w-full min-w-0 items-center gap-2" header={t("assistant-taskeditor.continuity")}>
                 <label className="mt-2 flex min-h-11 items-center gap-2">
                   <input
                     type="checkbox"
@@ -329,7 +340,7 @@ export function TaskEditor({
                   />
                 </Field>
                 <p className={HINT}>{t("assistant-taskeditor.state_note_hint")}</p>
-              </details>
+              </DisclosureSection>
             )}
             <div>
               <Field label={t("assistant-taskeditor.permission_label")}>
@@ -394,8 +405,12 @@ export function TaskEditor({
               <SectionTitle>{t("assistant-taskeditor.section_push")}</SectionTitle>
               <Segmented<Push>
                 label={t("assistant-taskeditor.section_push")}
+                wrap
                 value={draft.push ?? ""}
-                onChange={(p) => edit((d) => withPush(d, p))}
+                onChange={(p) => {
+                  setPushTouched(true);
+                  edit((d) => withPush(d, p));
+                }}
                 options={[
                   { v: "", label: t("assistant-taskeditor.push_every") },
                   { v: "asked", label: t("assistant-taskeditor.push_asked") },
@@ -412,6 +427,7 @@ export function TaskEditor({
               <SectionTitle>{t("assistant-taskeditor.section_inbox")}</SectionTitle>
               <Segmented<InboxMode>
                 label={t("assistant-taskeditor.section_inbox")}
+                wrap
                 value={draft.inbox ?? ""}
                 onChange={(inbox) => set({ inbox })}
                 options={[
@@ -541,53 +557,6 @@ function LinkRow({ icon, label, onClick, busy, disabled, chevron = true }: { ico
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {busy ? <Spinner /> : chevron ? <Icon name="chevronRight" size={12} stroke={2} className="text-ink-3" /> : null}
     </button>
-  );
-}
-
-/** One run in a task's history: when, how it went. */
-export function RunLine({ run, now, onOpen, showTitle }: { run: Run; now: Date; onOpen?: () => void; showTitle?: boolean }) {
-  const at = parseTime(run.at);
-  const failed = run.status !== "ok" && run.status !== "skipped";
-  const body = (
-    <>
-      <RunMark status={run.status} />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] text-ink">{showTitle ? run.title : at ? momentLabel(at, now) : runStatusWord(run)}</span>
-        <span className={cx("block truncate text-[11.5px]", failed ? "text-red" : "text-ink-3")}>
-          {showTitle && at ? `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")} · ` : ""}
-          {runDetail(run)}
-        </span>
-      </span>
-      {onOpen && <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />}
-    </>
-  );
-  return <div>{onOpen ? (
-    <button type="button" onClick={onOpen} title={t("assistant-taskeditor.open_run")} className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover">
-      {body}
-    </button>
-  ) : (
-    <div className="flex items-center gap-2.5 px-3.5 py-2">{body}</div>
-  )}
-    {run.execution && <details className="px-3.5 pb-2 text-[11.5px] text-ink-3">
-      <summary className="cursor-pointer">{t("assistant-taskeditor.execution_used")}</summary>
-      {run.conversation && <p>{t(`assistant-taskeditor.conversation_${run.conversation}`)}{run.conversation_reason ? ` · ${t("assistant-taskeditor.conversation_changed")}` : ""}</p>}
-      <p className="break-all">{[run.execution.agent, run.execution.launcher, run.execution.model || t("settings-modelconfiguration.provider_default"), run.execution.effort, run.execution.machine_id, run.execution.cwd, run.execution.permission_mode].filter(Boolean).join(" · ")}</p>
-    </details>}
-  </div>;
-}
-
-export function RunMark({ status }: { status: string }) {
-  if (status === "ok")
-    return (
-      <span aria-label={t("assistant-taskeditor.status_ok")} role="img" className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-green-tint text-green">
-        <Icon name="check" size={11} stroke={3} />
-      </span>
-    );
-  if (status === "skipped") return <span aria-label={t("assistant-taskeditor.status_skipped")} role="img" className="size-[18px] shrink-0 rounded-full border-[1.5px] border-line-strong" />;
-  return (
-    <span aria-label={t("assistant-taskeditor.status_failed")} role="img" className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-field text-red">
-      <Icon name="x" size={11} stroke={3} />
-    </span>
   );
 }
 
@@ -726,94 +695,6 @@ function IntervalWhen({ minutes, onChange }: { minutes: number; onChange: (m: nu
           </button>
         ))}
       </div>
-    </div>
-  );
-}
-
-/** The next runs of a preview on the user's clock (its time zone; the browser's when the hub has none): "Thu, Nov 12, 09:00". */
-function cronMoment(iso: string, zone: string): string {
-  const tz = zone && zone !== "Local" ? zone : undefined;
-  const opts: Intl.DateTimeFormatOptions = { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-  try {
-    return formatDate(iso, tz ? { ...opts, timeZone: tz } : opts);
-  } catch {
-    return formatDate(iso, opts); // a zone this browser does not know
-  }
-}
-
-function CronWhen({ cron, onChange, onProblem }: { cron: string; onChange: (cron: string) => void; onProblem: (problem: string) => void }) {
-  const [preview, setPreview] = useState<CronPreview | null>(null);
-  const [error, setError] = useState("");
-  const [checking, setChecking] = useState(false);
-  useEffect(() => onProblem(error), [error, onProblem]);
-  useEffect(() => {
-    const expr = cron.trim();
-    setError("");
-    if (!expr) {
-      setPreview(null);
-      return;
-    }
-    let live = true;
-    setChecking(true);
-    // the hub reads it as it will run it: in words, in the user's time zone, the next runs; or what is wrong
-    const timer = setTimeout(() => {
-      api<CronPreview>(`/assistant/tasks/cron?cron=${enc(expr)}`)
-        .then((p) => live && setPreview(p))
-        .catch((e) => {
-          if (!live) return;
-          setPreview(null);
-          setError(errorText(e));
-        })
-        .finally(() => live && setChecking(false));
-    }, 300);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [cron]);
-  const runs = preview?.next_runs ?? [];
-  return (
-    <div className="flex flex-col gap-2">
-      <Field label={t("assistant-taskeditor.cron_label")} note={error || (checking && !preview ? t("assistant-taskeditor.cron_checking") : undefined)} error={!!error}>
-        <input
-          className={cx(inputClass, "font-mono tabular-nums", error && "shadow-[inset_0_0_0_1px_var(--red)]")}
-          value={cron}
-          placeholder={CRON_EXAMPLES[1].cron}
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          onChange={(e) => onChange(e.target.value)}
-        />
-      </Field>
-      <div role="group" aria-label={t("assistant-taskeditor.cron_examples")} className="flex flex-wrap gap-1.5">
-        {CRON_EXAMPLES.map((x) => (
-          <button
-            key={x.cron}
-            type="button"
-            aria-pressed={x.cron === cron.trim()}
-            title={x.cron}
-            onClick={() => onChange(x.cron)}
-            className={cx(CHIP, x.cron === cron.trim() ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-3 hover:text-ink-2")}
-          >
-            {x.label}
-          </button>
-        ))}
-      </div>
-      {preview && !error && (
-        <div aria-live="polite" className="flex flex-col gap-1 px-1 text-[11.5px] leading-relaxed">
-          {preview.text && <p className="text-[12px] text-ink-2">{preview.text}</p>}
-          {runs.length > 0 && (
-            <>
-              <p className="text-ink-3">{t("assistant-taskeditor.cron_next", { zone: preview.timezone })}</p>
-              <ul className="flex flex-col gap-0.5 tabular-nums text-ink-2">
-                {runs.map((r) => (
-                  <li key={r}>{cronMoment(r, preview.timezone)}</li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-      )}
     </div>
   );
 }

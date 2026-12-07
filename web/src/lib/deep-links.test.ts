@@ -113,6 +113,55 @@ describe("deep links: pages and paths", () => {
     }
   });
 
+  it.each([
+    ["integrations", "extension:tools@work", "integration"],
+    ["connectors", "github@work", "connector"],
+    ["channels", "chat@work", "channel"],
+    ["extensions", "tools@work/ui/status", "extension"],
+  ])("opens %s app links on their settings detail", (tab, item, key) => {
+    const path = appPath(`persona://open/settings/${tab}/${item}?token=discarded`);
+    expect(path).toBe(`/settings?tab=${tab}&${key}=${encodeURIComponent(item)}`);
+    expect(appPage(new URL(`persona://open/settings/${tab}@work`))?.page)
+      .toEqual({ page: "settings", tab, manager: "work" });
+  });
+
+  it("keeps embedded escapes when an integration source app link becomes a Settings query", () => {
+    const state = JSON.stringify({ id: "file%20name/path%2Fchild" });
+    const sub = `-sources@work/${encodeURIComponent(state)}`;
+    const path = appPath(`persona://open/settings/integrations/${sub}`);
+    expect(path).toBe(`/settings?tab=integrations&integration=${encodeURIComponent(sub)}`);
+  });
+
+  it("keeps the integration filter and prefill when opening a Settings app link", () => {
+    const set = encodeURIComponent('{"label":"100% + a/b"}');
+    expect(appPath(`persona://open/settings/extensions/tools@work?manager=work&filter=tools&set=${set}&token=discarded`))
+      .toBe(`/settings?tab=extensions&extension=tools%40work&manager=work&filter=tools&set=${set}`);
+  });
+
+  it.each(["persona://settings/extensions/tools", "persona://open/settings/extensions/tools"])("preserves the Settings payload and anchor from %s", (app) => {
+    const path = appPath(`${app}?manager=work&manager=home&filter=tools&set=100%25%20%2B%20a%2Fb&token=discarded#account`)!;
+    const url = new URL(path, "https://example.com");
+    expect([...url.searchParams]).toEqual([
+      ["tab", "extensions"], ["extension", "tools"], ["manager", "work"], ["manager", "home"],
+      ["filter", "tools"], ["set", "100% + a/b"],
+    ]);
+    expect(url.hash).toBe("#account");
+  });
+
+  it("keeps only Settings fields on a query-form app link and leaves standalone pages intact", () => {
+    expect(appPath("persona://open/settings?tab=sources&flow=rules&set=one&set=two&code=discard#inbox-todo-forward"))
+      .toBe("/settings?tab=sources&flow=rules#inbox-todo-forward");
+    expect(appPath("persona://settings/extensions/tools/ui/status?set=#account"))
+      .toBe("/settings?tab=extensions&extension=tools%2Fui%2Fstatus&set=#account");
+    expect(appPath("persona://open/extension/tools/status?state=100%25%2B%2F"))
+      .toBe("/extension/tools/status?state=100%25%2B%2F");
+  });
+
+  it("leaves conflicting source owners visible to Settings when opening a path-style app link", () => {
+    expect(appPath("persona://open/settings/sources@work/example?manager=assistant"))
+      .toBe("/settings?tab=sources&state=example&manager=assistant&manager=work");
+  });
+
   it("opens Labs settings from web and app links", () => {
     expect(pageOfPath("/settings", "tab=labs")).toEqual({ page: "settings", tab: "labs" });
     expect(appPage(new URL("persona://open/settings?tab=labs"))?.page).toEqual({ page: "settings", tab: "labs" });
@@ -121,6 +170,36 @@ describe("deep links: pages and paths", () => {
   it("opens Labs without carrying setting changes or credentials from the link", () => {
     expect(appPath("persona://open/settings?tab=labs&enabled=1&token=x")).toBe("/settings?tab=labs");
     expect(pageOfPath("/settings", "?tab=labs&enabled=1&token=x")).toEqual({ page: "settings", tab: "labs" });
+  });
+
+  it("preserves Inbox Sources deep links including state and manager across query and path forms", () => {
+    const state = JSON.stringify({ p: "source", id: "sub_1" });
+    const enc = encodeURIComponent(state);
+    expect(pageOfPath("/settings", `?tab=sources&state=${enc}&manager=work`)).toEqual({
+      page: "settings",
+      tab: "sources",
+      item: state,
+      manager: "work",
+    });
+    expect(pagePath({ page: "settings", tab: "sources", item: state, manager: "work" })).toBe(
+      `/settings?tab=sources&state=${enc}&manager=work`,
+    );
+    expect(pageOfPath("/settings/sources")).toEqual({ page: "settings", tab: "sources" });
+    expect(pageOfPath(`/settings/sources/${enc}`, "?manager=work")).toEqual({
+      page: "settings",
+      tab: "sources",
+      item: state,
+      manager: "work",
+    });
+    expect(pageOfPath(`/settings/sources@work/${enc}`)).toEqual({
+      page: "settings",
+      tab: "sources",
+      item: state,
+      manager: "work",
+    });
+    expect(appPath(`persona://open/settings/sources/${enc}?manager=work`)).toBe(
+      `/settings?tab=sources&state=${enc}&manager=work`,
+    );
   });
 
   it("keeps the knowledge kinds and settings tabs of the pages that define them", () => {

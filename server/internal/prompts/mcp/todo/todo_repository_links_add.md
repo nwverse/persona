@@ -1,4 +1,4 @@
-Atomically add 1–50 exact issue/PR URLs across links:[{url,title}] and legacy urls. Auto-group even unlisted repositories; no manual entry. Actual titles only: nonempty refreshes, omitted/empty keeps. Deduplicate; explicit adds can restore removed links. Preserve aliases, refs and source snapshots. Replace/remove via todo_repositories_get and revision-checked set tools. Associations never prove completion.
+Add 1–50 issue/PR URLs. role: delivery (default) or reference (research, dedup, upstream); links[].role overrides role. Auto-group, deduplicate and preserve metadata. Nonempty titles refresh; omitted/empty keep. Explicit adds restore removals. Replace/remove with set tools. Associations never prove completion.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -9,6 +9,13 @@ Atomically add 1–50 exact issue/PR URLs across links:[{url,title}] and legacy 
   "properties": {
     "id": {
       "type": "string"
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "delivery",
+        "reference"
+      ]
     },
     "urls": {
       "type": "array",
@@ -32,26 +39,21 @@ Atomically add 1–50 exact issue/PR URLs across links:[{url,title}] and legacy 
           },
           "title": {
             "type": "string",
-            "description": "Full plain source title; ≤1,024 UTF-8 bytes after trimming.",
+            "description": "Plain source title; trim; ≤1024 UTF-8 bytes.",
             "maxLength": 1024
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "delivery",
+              "reference"
+            ]
           }
         },
         "additionalProperties": false
       }
     }
   },
-  "additionalProperties": false,
-  "anyOf": [
-    {
-      "required": [
-        "urls"
-      ]
-    },
-    {
-      "required": [
-        "links"
-      ]
-    }
-  ]
+  "additionalProperties": false
 }
 ```

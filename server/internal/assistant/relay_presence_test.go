@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -8,38 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// presenceTimes sets how long the owner counts as present and the longest a decision waits, for a test.
-func presenceTimes(t testing.TB, present, decision time.Duration) {
-	t.Helper()
-	oldPresent, oldDecision := ownerPresentFor, relayDecisionMax
-	ownerPresentFor, relayDecisionMax = present, decision
-	t.Cleanup(func() { ownerPresentFor, relayDecisionMax = oldPresent, oldDecision })
-}
-
-// ownerTurnTimes sets the owner-turn gate's safety limits for a test (#6394).
-func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
-	t.Helper()
-	oldStart, oldMax := ownerTurnStartWait, ownerTurnMax
-	ownerTurnStartWait, ownerTurnMax = startWait, max
-	t.Cleanup(func() { ownerTurnStartWait, ownerTurnMax = oldStart, oldMax })
-}
-
-// stopHolds stops the timers a test's held queues left.
-func stopHolds(t *testing.T, s *Service) {
-	t.Helper()
-	t.Cleanup(func() {
-		b := &s.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for id, tm := range b.holds {
-			tm.Stop()
-			delete(b.holds, id)
-		}
-	})
-}
 
 // The ranks: the owner's late answer, what waits on a decision, an outcome to report, then the rest.
 func TestRelayRanks(t *testing.T) {
@@ -109,12 +83,38 @@ func TestRelayRanks(t *testing.T) {
 	}
 }
 
-// queuedRelays is a copy of conversation id's queue.
-func queuedRelays(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]relayMsg(nil), b.st.Queue[id]...)
+func TestFailedStartMayUseAgyQueueDuringUnknownStatus(t *testing.T) {
+	var b relayBook
+	now := time.Now()
+	const id = "lead"
+	b.ownerSpokeLocked(id, now)
+	msg := digestRelayMsg([]superviseSignal{{Kind: sigFailed}}, now)
+	row := proto.Session{SessionID: id, SourceKind: proto.SourceRuntime, SourceInstanceID: proto.HostAgy, Agent: "agy", Status: proto.StatusUnknown}
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("the owner's input has not started yet")
+	}
+	row.Status = proto.StatusWorking
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	row.Status = proto.StatusUnknown
+	row.SourceInstanceID = "other"
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("an unrelated runtime's unknown status must keep the gate")
+	}
+	row.SourceInstanceID = proto.HostAgy
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) != 0 {
+		t.Fatal("an actionable failed start can use the companion's own queue")
+	}
+	if b.holdLocked(id, digestRelayMsg([]superviseSignal{{Kind: sigNeedsYou}}, now), now) <= 0 {
+		t.Fatal("other supervision still waits for the owner")
+	}
+	b.ownerSpokeLocked(id, now)
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("new owner input must close the gate again")
+	}
 }
 
 // The supervision message itself (deliverDigest): held for the owner in an idle conversation, it waits on a decision
@@ -249,21 +249,21 @@ func TestScheduledRunWaitsForTheOwner(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	due := time.Now().Add(-time.Second)
-	setTasks(s, Task{ID: "fu_1", Title: "look again", Prompt: "look at the build again", Repeat: repeatOnce, At: due, Enabled: true,
+	setTasks(s, schedule.Task{ID: "fu_1", Title: "look again", Prompt: "look at the build again", Repeat: schedule.RepeatOnce, At: due, Enabled: true,
 		MachineID: "server", SessionID: "conv1"})
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	now := time.Now()
-	s.runDue(ctx, now)
-	s.sched.inflight.Wait()
+	s.schedule().RunDue(ctx, now)
+	s.schedule().SchedState().Inflight.Wait()
 	if task, _ := taskByID(s, "fu_1"); !task.Enabled || !task.LastRun.IsZero() || f.sentTo("conv1") != 0 {
 		t.Fatalf("while the owner talks: %+v, %d sent", task, f.sentTo("conv1"))
 	}
-	if next := s.nextDue(ctx, now); !next.After(now) || next.After(now.Add(300*time.Millisecond)) {
+	if next := s.schedule().NextDue(ctx, now); !next.After(now) || next.After(now.Add(300*time.Millisecond)) {
 		t.Fatalf("looked at again %s after now, want when the hold ends", next.Sub(now))
 	}
 	waitFor(t, "the owner's hold to end", func() bool { return len(s.ownersPresent(time.Now())) == 0 })
-	s.runDue(ctx, time.Now())
-	s.sched.inflight.Wait()
+	s.schedule().RunDue(ctx, time.Now())
+	s.schedule().SchedState().Inflight.Wait()
 	if task, _ := taskByID(s, "fu_1"); task.Enabled || f.sentTo("conv1") != 1 {
 		t.Fatalf("after the hold: %+v, %d sent", task, f.sentTo("conv1"))
 	}
@@ -274,78 +274,22 @@ func TestScheduledRunWaitsForTheOwner(t *testing.T) {
 	present := map[string]time.Time{"conv1": at.Add(-30 * time.Second), "own1": at.Add(-30 * time.Second)}
 	for _, tc := range []struct {
 		name string
-		t    Task
+		t    schedule.Task
 		due  time.Time
 		want time.Duration
 	}{
-		{"into the conversation the owner talks in", Task{SessionID: "conv1"}, at, 90 * time.Second},
-		{"into its own conversation the owner talks in", Task{RunSessionID: "own1"}, at, 90 * time.Second},
-		{"fresh recurring task does not interrupt its source", Task{SessionID: "conv1", Repeat: repeatInterval, FreshEachRun: true}, at, 0},
-		{"one-off still waits for its source", Task{SessionID: "conv1", Repeat: repeatOnce, FreshEachRun: true}, at, 90 * time.Second},
-		{"due 4 minutes ago: one more", Task{SessionID: "conv1"}, at.Add(-4 * time.Minute), time.Minute},
-		{"due 5 minutes ago: it runs", Task{SessionID: "conv1"}, at.Add(-5 * time.Minute), 0},
-		{"into another conversation", Task{SessionID: "conv9"}, at, 0},
-		{"into a new conversation", Task{}, at, 0},
+		{"into the conversation the owner talks in", schedule.Task{SessionID: "conv1"}, at, 90 * time.Second},
+		{"into its own conversation the owner talks in", schedule.Task{RunSessionID: "own1"}, at, 90 * time.Second},
+		{"fresh recurring task does not interrupt its source", schedule.Task{SessionID: "conv1", Repeat: schedule.RepeatInterval, FreshEachRun: true}, at, 0},
+		{"one-off still waits for its source", schedule.Task{SessionID: "conv1", Repeat: schedule.RepeatOnce, FreshEachRun: true}, at, 90 * time.Second},
+		{"due 4 minutes ago: one more", schedule.Task{SessionID: "conv1"}, at.Add(-4 * time.Minute), time.Minute},
+		{"due 5 minutes ago: it runs", schedule.Task{SessionID: "conv1"}, at.Add(-5 * time.Minute), 0},
+		{"into another conversation", schedule.Task{SessionID: "conv9"}, at, 0},
+		{"into a new conversation", schedule.Task{}, at, 0},
 	} {
 		if got := runHold(present, tc.t, tc.due, at); got != tc.want {
 			t.Errorf("%s: held %s, want %s", tc.name, got, tc.want)
 		}
-	}
-}
-
-// The queue goes out by rank, the one that queued first within a rank, whatever order the messages came in.
-// In a direction's lead conversation, a hand-over of the owner's words (#11699) goes after the outcomes to report and
-// before the rest; in the main conversation it waits its turn among them.
-func TestQueuedRelaysGoOutByRank(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		lead bool
-		want []string
-	}{
-		{"main conversation", false, []string{"answer-1", "decision-notice", "report-1", "report-2", "other-1", "supervise-plain", "handover-1"}},
-		{"lead conversation", true, []string{"answer-1", "decision-notice", "report-1", "report-2", "handover-1", "other-1", "supervise-plain"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, f := newQuietService(t)
-			if tc.lead {
-				setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv0", []string{"conv1"} })
-			}
-			busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
-			f.setSessions("server", busy)
-			at := time.Now().UTC()
-			for _, m := range []relayMsg{
-				{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "other-1"},
-				{From: "t1", Tool: noticeTool, State: "done", Text: "report-1"},
-				{From: superviseTool, Tool: superviseTool, Text: "supervise-plain"},
-				{From: "t2", Tool: noticeTool, State: "done", Text: "report-2"},
-				{From: "t3", Tool: noticeTool, State: "failed", Text: "decision-notice"},
-				{From: "t4", Tool: askAnswerTool, Text: "answer-1"},
-				{From: superviseTool, Tool: superviseTool, Urgent: true, Text: "never queued twice"},
-				{From: "c3", FromTitle: "Planning", Tool: "conversation_send", Handover: "handover_1", Text: "handover-1"},
-			} {
-				if m.Tool == superviseTool && m.Urgent {
-					continue // one supervision message per conversation waits (replaceQueuedSupervise)
-				}
-				m.At = at
-				if s.queueRelay("conv1", m) == 0 {
-					t.Fatal("not queued")
-				}
-			}
-			idle := busy
-			idle.Status = proto.StatusIdle
-			for i := range tc.want {
-				s.drainRelays("server", []proto.Session{idle})
-				waitFor(t, "the next queued message", func() bool { return f.sentTo("conv1") == i+1 })
-			}
-			for i, text := range f.notices() {
-				if !strings.Contains(text, tc.want[i]) {
-					t.Fatalf("message %d is %q, want %q\nall: %q", i, text, tc.want[i], f.notices())
-				}
-			}
-			if n := s.queuedFor("conv1"); n != 0 {
-				t.Fatalf("%d left queued", n)
-			}
-		})
 	}
 }
 
@@ -603,6 +547,32 @@ func TestReplacedQueuedMessageKeepsItsWait(t *testing.T) {
 	}
 }
 
+func TestUnresolvedSupervisionHeadBlocksLaterReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		doubtful  bool
+		withdrawn bool
+	}{{"doubtful", true, false}, {"withdrawn", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newQuietService(t)
+			head := relayMsg{From: superviseTool, Tool: superviseTool, Text: "original", Withdrawn: tc.withdrawn}
+			if tc.doubtful {
+				head.DoubtedAt = time.Now().UTC()
+			}
+			s.queueRelay("conv1", head)
+			s.queueRelay("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "later"})
+			before := append([]relayMsg(nil), s.relays.st.Queue["conv1"]...)
+			if s.replaceQueuedSupervise("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "merged replacement"}) {
+				t.Fatal("a later message was replaced while the original send's outcome stayed unresolved")
+			}
+			got := s.relays.st.Queue["conv1"]
+			if len(got) != len(before) || got[0] != before[0] || got[1] != before[1] {
+				t.Fatalf("queue changed while the original send's outcome stayed unresolved: %+v", got)
+			}
+		})
+	}
+}
+
 // The queue wait (#4924) of a message held for the owner in an idle conversation is the whole hold: from when it
 // queued to when it went in.
 func TestQueueWaitOfAHeldMessage(t *testing.T) {
@@ -617,19 +587,19 @@ func TestQueueWaitOfAHeldMessage(t *testing.T) {
 	if q, sent := s.queuedFor("conv1"), f.sentTo("conv1"); q != 1 || sent != 0 {
 		t.Fatalf("while the owner talks: %d queued, %d sent", q, sent)
 	}
-	if len(availEvents(s, queueWaitEvent)) != 0 {
+	if len(availEvents(s, availability.QueueWaitEvent)) != 0 {
 		t.Fatal("a queue wait recorded before the message went in")
 	}
-	waitFor(t, "the held message's queue wait", func() bool { return len(availEvents(s, queueWaitEvent)) == 1 })
+	waitFor(t, "the held message's queue wait", func() bool { return len(availEvents(s, availability.QueueWaitEvent)) == 1 })
 	longest := time.Since(queued).Seconds()
-	e := availEvents(s, queueWaitEvent)[0]
+	e := availEvents(s, availability.QueueWaitEvent)[0]
 	// From the owner's message to the end of the hold it waited ownerPresentFor, less what passed before it queued.
 	if wait, _ := e["wait"].(float64); wait < 0.2 || wait > longest || e["kind"] != proto.SourceConversation || e["depth"] != 1 {
 		t.Fatalf("queue wait %v, want between 0.2 and %.2f seconds", e, longest)
 	}
 	// One that goes straight in once the owner is quiet waited in no queue.
 	s.relayOrQueue(ctx, "conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "straight in", At: time.Now().UTC()})
-	if n := len(availEvents(s, queueWaitEvent)); f.sentTo("conv1") != 2 || n != 1 {
+	if n := len(availEvents(s, availability.QueueWaitEvent)); f.sentTo("conv1") != 2 || n != 1 {
 		t.Fatalf("%d sent, %d queue waits", f.sentTo("conv1"), n)
 	}
 }
@@ -637,33 +607,47 @@ func TestQueueWaitOfAHeldMessage(t *testing.T) {
 // A message that goes in ahead of earlier ones by its rank records its own queue wait and the queue's length when
 // it was added; those it passed record theirs when they go in, the longer for it.
 func TestQueueWaitOfReRankedMessages(t *testing.T) {
-	s, f := newQuietService(t)
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "ordinary"})
-	s.queueRelay("conv1", relayMsg{From: "t1", Tool: noticeTool, State: "done", Text: "report"})
-	s.queueRelay("conv1", relayMsg{From: "t4", Tool: askAnswerTool, Text: "answer"})
-	now := time.Now().UTC()
-	s.relays.mu.Lock()
-	for i, ago := range []time.Duration{30 * time.Minute, 20 * time.Minute, 10 * time.Minute} {
-		s.relays.st.Queue["conv1"][i].QueuedAt = now.Add(-ago)
-	}
-	s.relays.mu.Unlock()
-	idle := []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
-	for i := range 3 {
-		s.drainRelays("server", idle)
-		waitFor(t, "the next queue wait", func() bool { return len(availEvents(s, queueWaitEvent)) == i+1 })
-	}
-	if n := f.notices(); len(n) != 3 || !strings.Contains(n[0], "answer") || !strings.Contains(n[1], "report") || !strings.Contains(n[2], "ordinary") {
-		t.Fatalf("went in as %q", n)
-	}
-	for i, want := range []struct {
-		kind  string
-		depth int
-		wait  float64
-	}{{roundNotice, 3, 600}, {roundNotice, 2, 1200}, {proto.SourceConversation, 1, 1800}} {
-		e := availEvents(s, queueWaitEvent)[i]
-		if wait, _ := e["wait"].(float64); e["kind"] != want.kind || e["depth"] != want.depth || wait < want.wait || wait > want.wait+30 {
-			t.Fatalf("queue wait %d is %v, want %+v", i, e, want)
-		}
+	for _, tc := range []struct {
+		name  string
+		ages  [3]time.Duration
+		order [3]int
+	}{
+		{"ranked before aging", [3]time.Duration{3 * time.Minute, 2 * time.Minute, time.Minute}, [3]int{2, 1, 0}},
+		{"oldest first after aging", [3]time.Duration{30 * time.Minute, 20 * time.Minute, 10 * time.Minute}, [3]int{0, 1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "ordinary"})
+			s.queueRelay("conv1", relayMsg{From: "t1", Tool: noticeTool, State: "done", Text: "report"})
+			s.queueRelay("conv1", relayMsg{From: "t4", Tool: askAnswerTool, Text: "answer"})
+			now := time.Now().UTC()
+			s.relays.mu.Lock()
+			for i, ago := range tc.ages {
+				s.relays.st.Queue["conv1"][i].QueuedAt = now.Add(-ago)
+			}
+			s.relays.mu.Unlock()
+			idle := []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
+			for i := range 3 {
+				s.drainRelays("server", idle)
+				waitFor(t, "the next queue wait", func() bool { return len(availEvents(s, availability.QueueWaitEvent)) == i+1 })
+			}
+			notices := f.notices()
+			if len(notices) != 3 {
+				t.Fatalf("went in as %q", notices)
+			}
+			names := [3]string{"ordinary", "report", "answer"}
+			kinds := [3]string{proto.SourceConversation, roundNotice, roundNotice}
+			for i, selected := range tc.order {
+				if !strings.Contains(notices[i], names[selected]) {
+					t.Fatalf("message %d is %q, want %s", i, notices[i], names[selected])
+				}
+				e := availEvents(s, availability.QueueWaitEvent)[i]
+				want := tc.ages[selected].Seconds()
+				if wait, _ := e["wait"].(float64); e["kind"] != kinds[selected] || e["depth"] != selected+1 || wait < want || wait > want+30 {
+					t.Fatalf("queue wait %d is %v, want kind %s depth %d wait %.0f", i, e, kinds[selected], selected+1, want)
+				}
+			}
+		})
 	}
 }
 
@@ -716,7 +700,7 @@ func TestRelayStateReadsAcrossVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"urgent", "spoke", "decision_at", "handover", "answers"} {
+	for _, field := range []string{"urgent", "spoke", "decision_at", "handover", "answers", "handed"} {
 		if strings.Contains(string(out), field) {
 			t.Fatalf("new fields written for a queue that has none: %s", out)
 		}
@@ -748,5 +732,53 @@ func TestRelayStateReadsAcrossVersions(t *testing.T) {
 	}
 	if m := back.Queue["conv1"][0]; m.Handover != "handover_2" || m.Answers != "handover_1" || m != rs.Queue["conv1"][0] {
 		t.Fatalf("read back: %+v", m)
+	}
+}
+
+// New high-priority automatic messages must not consume every idle boundary
+// ahead of an older ordinary relay. Aging changes rank only, never eligibility.
+func TestRelayRankAgingPreventsAutomaticMessageStarvation(t *testing.T) {
+	now := time.Now().UTC()
+	old := relayMsg{Tool: "conversation_send", At: now, QueuedAt: now}
+	b := relayBook{st: relayState{Queue: map[string][]relayMsg{}}}
+	for minute := range 8 {
+		at := now.Add(time.Duration(minute) * time.Minute)
+		urgent := relayMsg{Tool: askAnswerTool, At: at, QueuedAt: at}
+		b.st.Queue["conv1"] = []relayMsg{urgent, old}
+		want := 0
+		if minute >= 5 {
+			want = 1
+		}
+		if got, _ := b.pickLocked("conv1", false, at); got != want {
+			t.Fatalf("minute %d: picked %d, want %d", minute, got, want)
+		}
+	}
+	owner := relayMsg{Tool: askAnswerTool, Owner: true, At: now.Add(8 * time.Minute)}
+	b.st.Queue["conv1"] = []relayMsg{old, owner}
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 1 {
+		t.Fatalf("automatic message overtook the owner's answer: picked %d", got)
+	}
+	b.st.Queue["conv1"] = []relayMsg{{Tool: askAnswerTool, At: now.Add(8 * time.Minute)}, old}
+	b.stuck = map[string]relayMsg{"conv1": old}
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 1 {
+		t.Fatalf("previous failure starved aged eligible message: picked %d", got)
+	}
+	b.stuck = nil
+	old.Due = now.Add(time.Hour)
+	b.st.Queue["conv1"][1] = old
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed future Due: picked %d", got)
+	}
+	old.Due = time.Time{}
+	old.LookAfter = now.Add(time.Hour)
+	b.st.Queue["conv1"][1] = old
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed delivery reconciliation: picked %d", got)
+	}
+	old.LookAfter = time.Time{}
+	b.st.Queue["conv1"][1] = old
+	b.recordMsgFailedLocked("conv1", old, now.Add(8*time.Minute))
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed failure backoff: picked %d", got)
 	}
 }

@@ -1,14 +1,10 @@
 package nodecmd
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
-	"os/exec"
 	"runtime"
 	"time"
 
@@ -16,14 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 )
 
-type residentCheckOutput struct{ bytes.Buffer }
-
-func (b *residentCheckOutput) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 4096 {
-		return 0, errors.New("resident preflight output exceeds its budget")
-	}
-	return b.Buffer.Write(p)
-}
+// residentCheckLimits bound the replacement's node-update-check before a reload or at startup. A new file gets a
+// first run long enough for endpoint protection to scan it (#12528); a file that already passed here gets 5 s.
+var residentCheckLimits = nodeupdate.CheckLimits{FirstRun: 60 * time.Second, Repeat: 5 * time.Second}
 
 func checkResidentReplacement(ctx context.Context, path, program string) (*nodeupdate.Check, error) {
 	check, err := residentReplacementInfo(ctx, path, program)
@@ -38,9 +29,15 @@ func checkResidentReplacement(ctx context.Context, path, program string) (*nodeu
 }
 
 func preflightResidentReload(ctx context.Context, logger *log.Logger, path, program string) error {
+	_, err := preflightResidentReplacement(ctx, logger, path, program)
+	return err
+}
+
+// preflightResidentReplacement is preflightResidentReload with the replacement's check, for what it can take over.
+func preflightResidentReplacement(ctx context.Context, logger *log.Logger, path, program string) (*nodeupdate.Check, error) {
 	check, err := checkResidentReplacement(ctx, path, program)
 	if err == nil {
-		return nil
+		return check, nil
 	}
 	var identity string
 	if check != nil {
@@ -48,28 +45,17 @@ func preflightResidentReload(ctx context.Context, logger *log.Logger, path, prog
 			check.Version, check.OS, check.Arch, check.Program, check.ResidentHandover)
 	}
 	logger.Printf("resident reload: replacement did not pass preflight; keeping the current node: %v%s", err, identity)
-	return err
+	return check, err
 }
 
 // residentReplacementInfo returns the reported identity even if it fails validation.
 func residentReplacementInfo(ctx context.Context, path, program string) (*nodeupdate.Check, error) {
-	var check *nodeupdate.Check
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "node-update-check")
-	var out residentCheckOutput
-	cmd.Stdout, cmd.Stderr = &out, io.Discard
-	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			err = fmt.Errorf("%w: %w", ctx.Err(), err)
-		}
+	info, err := nodeupdate.RunCheck(ctx, path, residentCheckLimits)
+	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(out.Bytes(), &check); err != nil {
-		return nil, err
-	}
-	if check == nil || check.OS != runtime.GOOS || check.Arch != runtime.GOARCH || check.Version == "" ||
+	check := &info
+	if check.OS != runtime.GOOS || check.Arch != runtime.GOARCH || check.Version == "" ||
 		(check.Program != "" && program != "" && check.Program != program) {
 		return check, errors.New("resident replacement identity does not match this node")
 	}
@@ -78,10 +64,11 @@ func residentReplacementInfo(ctx context.Context, path, program string) (*nodeup
 
 // Startup rollback has not served a connection yet. Legacy images must receive neither the listener nor the lock;
 // they reacquire both themselves. A capable image can use the normal descriptor handover.
-func prepareResidentRecovery(transport *node.ResidentTransport, handover bool) (*node.ResidentFiles, error) {
+// sockets: the image also takes node.sock's and runtime.sock's listeners (the ones this process inherited, if any).
+func prepareResidentRecovery(transport *node.ResidentTransport, handover, sockets bool) (*node.ResidentFiles, error) {
 	if !handover {
 		transport.Close()
 		return nil, nil
 	}
-	return transport.PrepareExec()
+	return transport.PrepareExec(sockets)
 }

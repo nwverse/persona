@@ -2,11 +2,18 @@
   "sidebar": "Sidebar",
   "back_to_inbox": "Back to Inbox",
   "title": "Inbox",
+  "views": "Inbox or History",
+  "view_inbox": "Inbox",
+  "view_history": "History",
+  "refresh_history": "Refresh History",
   "compose": "New email",
   "compose_no_account": "New email (add a mail account in Settings › Connectors first)",
   "refresh": "Refresh (fetch Lark and mail now)",
   "list": "Inbox list",
   "detail": "Details",
   "select": "Select",
-  "select_done": "Done"
+  "select_done": "Done",
+  "source_problem": "Can't read {name}",
+  "reconnect_source": "Reconnect",
+  "dismiss_source_problem": "Dismiss source warning"
 }

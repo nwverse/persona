@@ -61,7 +61,7 @@ class ExtensionUiContractTest {
         val strict = Json { ignoreUnknownKeys = false }
         // Items: every key the schema writes is one the app reads.
         raw.jsonObject.getValue("sections").jsonArray.flatMap { it.jsonObject.getValue("items").jsonArray }.forEach {
-            strict.decodeFromJsonElement(persona.core.contracts.api.ExtensionViewItem.serializer(), it)
+            val _ = strict.decodeFromJsonElement(persona.core.contracts.api.ExtensionViewItem.serializer(), it)
         }
         assertTrue(view.sections.flatMap { it.items }.map { it.type }.containsAll(listOf("markdown", "table", "empty", "loading", "row")))
     }
@@ -73,7 +73,7 @@ class ExtensionUiContractTest {
         listOf("View.v8-today.json", "View.v8-section-header.json").forEach { name ->
             val raw = JsonCodec.parseToJsonElement(java.io.File(System.getProperty("persona.repo.root"), "schema/extension/examples/$name").readText())
             raw.jsonObject.getValue("sections").jsonArray.forEach {
-                strict.decodeFromJsonElement(persona.core.contracts.api.ExtensionViewSection.serializer(), it)
+                val _ = strict.decodeFromJsonElement(persona.core.contracts.api.ExtensionViewSection.serializer(), it)
             }
         }
         val header = JsonCodec.decodeFromJsonElement(persona.core.contracts.api.ExtensionView.serializer(),
@@ -131,5 +131,20 @@ class ExtensionUiContractTest {
         val hubSigned = json.decodeFromString(ExtensionMarket.serializer(), """{"id":"m","signature":{"state":"signed"}}""").signature!!
         assertTrue(hubSigned.verified && !hubSigned.failed)
         assertTrue(json.decodeFromString(ExtensionMarket.serializer(), """{"id":"m","signature":{"state":"key_changed"}}""").signature!!.failed)
+    }
+
+    @Test fun navPageIconColorDecodesAndDefaultsNull() {
+        val strict = Json { ignoreUnknownKeys = false }
+        val colored = strict.decodeFromString(
+            ExtensionUiPlace.serializer(),
+            """{"extension":"example-garden","extension_name":"Example Garden","id":"garden","title":"Garden","placement":"nav_page","icon":"calendar","icon_color":"green"}""",
+        )
+        assertEquals("green", colored.iconColor)
+
+        val plain = strict.decodeFromString(
+            ExtensionUiPlace.serializer(),
+            """{"extension":"example-notes","id":"notes","title":"Notes","placement":"nav_page","icon":"list"}""",
+        )
+        assertNull(plain.iconColor)
     }
 }

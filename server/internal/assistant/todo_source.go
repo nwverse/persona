@@ -12,10 +12,11 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/feishubot"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -52,6 +53,12 @@ var sourceChannels = []string{channel.Feishu}
 
 // setTodoSource records where todo id came from, in the store and in memory.
 func (s *Service) setTodoSource(ctx context.Context, id string, src TodoSource) error {
+	var sourceChanged bool
+	defer func() {
+		if sourceChanged {
+			s.categoryAfterTodoWrite(ctx, id)
+		}
+	}()
 	s.todos.writing.Lock()
 	defer s.todos.writing.Unlock()
 	if st := s.todoDB(); st != nil {
@@ -65,6 +72,7 @@ func (s *Service) setTodoSource(ctx context.Context, id string, src TodoSource) 
 	if !ok {
 		return db.ErrTodoNotFound
 	}
+	sourceChanged = t.Source == nil && t.Origin == "" && t.InboxItem == ""
 	t.Source = &src
 	return nil
 }
@@ -336,7 +344,7 @@ func (s *Service) sourceReportStep(id string, finalOnly bool) {
 	}
 	// The bot must be there: with it away nothing is planned or claimed, so a later sweep still can.
 	// Read the current setting when planning; a saved plan keeps its announced deadline.
-	st, err := s.feishuStatus(ctx)
+	st, err := s.chat().Status(ctx)
 	if err != nil || !st.Ready {
 		s.logf("todo %s: not reporting back yet: the bot is not ready (%v)", id, err)
 		return
@@ -391,7 +399,7 @@ func permanentReportError(err error) bool {
 	if errors.As(err, &re) && re.Code == CodeChatDenied {
 		return true
 	}
-	return !feishubot.Transient(err)
+	return !botcard.Transient(err)
 }
 
 // sourceAnswerPoll is how often a closed todo's answer is read again while it is awaited: often
@@ -455,7 +463,7 @@ func (s *Service) prepareSourceReport(ctx context.Context, t Todo, st FeishuStat
 		}
 		if fullReply {
 			preview := i18n.T(s.botLang(ctx), "assistant-feishu."+key+suffix, args)
-			if _, inline := feishubot.InlineAnswer(preview); !inline {
+			if _, inline := botcard.InlineAnswer(preview); !inline {
 				if !s.tellOwner(ctx, t, st, "source_report_file_notice"+suffix, i18n.Args{"minutes": minutes}, uuid+":file", false) {
 					return
 				}
@@ -474,7 +482,7 @@ func (s *Service) prepareSourceReport(ctx context.Context, t Todo, st FeishuStat
 }
 
 // tellOwner writes a line of the language file where todo t is worked on: into the topic it is bound to, as a reply under the
-// latest message known there (the bot's lines to a topic, feishu_thread_posts.go), or, for a todo that has no topic (its
+// latest message known there (the bot's lines to a topic, the lark module's thread_posts.go), or, for a todo that has no topic (its
 // source has an anchor), into the owner's private chat as a reply under the anchor. key makes the same line, sent again,
 // land once. false when it could not be written.
 func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key string, args i18n.Args, uuid string, fullReply bool) bool {
@@ -482,7 +490,7 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 		text := i18n.T(s.botLang(ctx), "assistant-feishu."+key, args)
 		// no_detour: with the anchor gone the line is lost rather than posted as a message of its own, which could not be
 		// replied to with "/noreply" (as in a topic, where nothing is planned then).
-		if err := s.appCall(ctx, AppFeishu, FeishuText, map[string]any{"reply_to": t.Source.Anchor, "text": text, "no_detour": true, "uuid": reportKey(uuid, t.ID), "full_answer": fullReply}, nil); err != nil {
+		if err := s.chat().Reply(ctx, larkhost.Target{NoDetour: true}, t.Source.Anchor, text, reportKey(uuid, t.ID), fullReply); err != nil {
 			s.logf("todo %s: tell the private chat: %v", t.ID, err)
 			return false
 		}
@@ -492,14 +500,14 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 	if th == nil || th.Channel != channel.Feishu || !slices.Contains(st.Chats, th.ChatID) {
 		return false
 	}
-	anchor := s.topicMessage(ctx, th.ChatID, th.ThreadID)
+	anchor := s.larkModule().TopicAnchor(ctx, th.ChatID, th.ThreadID)
 	if anchor == "" {
 		s.logf("todo %s: no message of its topic is known to reply under", t.ID)
 		return false
 	}
 	text := i18n.T(s.botLang(ctx), "assistant-feishu."+key, args)
-	to := feishuTarget{ChatID: th.ChatID, InThread: true, NoDetour: true}
-	if err := s.appCall(ctx, AppFeishu, FeishuText, to.params(map[string]any{"reply_to": anchor, "text": text, "uuid": reportKey(uuid, t.ID), "full_answer": fullReply}), nil); err != nil {
+	to := larkhost.Target{ChatID: th.ChatID, InThread: true, NoDetour: true}
+	if err := s.chat().Reply(ctx, to, anchor, text, reportKey(uuid, t.ID), fullReply); err != nil {
 		s.logf("todo %s: tell its topic: %v", t.ID, err)
 		return false
 	}
@@ -511,10 +519,21 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 func (s *Service) sendSourceReport(ctx context.Context, src TodoSource, todoID string) error {
 	switch src.Channel {
 	case channel.Feishu:
-		return s.appCall(ctx, AppFeishu, FeishuText, map[string]any{
-			"chat_id": src.ChatID, "reply_to": src.MessageID, "text": src.ReportText, "uuid": reportKey(todoID, src.MessageID),
-			"full_answer": src.ReportFullReply, "no_detour": true,
-		}, nil)
+		if !larkhost.InBuild(s.moduleSwitch) {
+			return larkhost.ErrNoChannel
+		}
+		r := outboundReply{ID: reportKey(todoID, src.MessageID), TodoID: todoID, Text: src.ReportText,
+			Topic: "lark-message/" + src.ChatID + "/" + src.MessageID, URL: "/todos/" + todoID}
+		if src.ThreadID != "" {
+			r.Topic = "lark-bot/" + src.ChatID + "/" + src.ThreadID
+			r.URL = outboundTopicURL(src.ChatID, src.ThreadID, src.MessageID)
+		} else {
+			r.Topic = s.outboundFeishuSourceTopic(ctx, src.ChatID, src.MessageID)
+		}
+		return s.deliverOutbound(ctx, r, func() error {
+			return s.chat().Reply(ctx, larkhost.Target{ChatID: src.ChatID, NoDetour: true}, src.MessageID, src.ReportText,
+				r.ID, src.ReportFullReply)
+		})
 	}
 	return fmt.Errorf("no way back to channel %q", src.Channel)
 }
@@ -599,18 +618,11 @@ func noReplyCommand(text string) bool {
 	return ok && strings.EqualFold(rest, "noreply")
 }
 
-// threadNoReply answers "/noreply" said in the topic of open todo t: its outcome is not told where the request came
-// from. Decided by the text alone (noReplyCommand), recorded as a decision of the todo (the user's, from the topic) so
-// that its history shows it, and not passed to any Agent. A todo that has told its source already cannot take it back.
-func (s *Service) threadNoReply(ctx context.Context, ev feishubot.MessageEvent, t Todo, topic *feishuTopic) {
-	s.stopReportOf(ctx, ev.Message.MessageID, t, topic.target(), "thread_question", db.DecisionThread)
-}
-
 // chatNoReply answers "/noreply" said in the owner's private chat as a reply to the first message of a to-do that has no
 // topic (TodoSource.Anchor), or to anything the bot said under it: the run's answer, the notice before the report. It
 // says whether it took the message; one that is no reply to such a message is nothing of its business and goes on as it
 // was. Recorded as a decision of the todo, not passed to any Agent, like the topic's.
-func (s *Service) chatNoReply(ctx context.Context, ev feishubot.MessageEvent) bool {
+func (s *Service) chatNoReply(ctx context.Context, ev botcard.MessageEvent) bool {
 	msg := ev.Message
 	if msg.RootID == "" && msg.ParentID == "" {
 		return false
@@ -622,7 +634,7 @@ func (s *Service) chatNoReply(ctx context.Context, ev feishubot.MessageEvent) bo
 	if !ok {
 		return false
 	}
-	s.stopReportOf(ctx, msg.MessageID, t, feishuTarget{}, "chat_question", db.DecisionManual)
+	s.stopReportOf(ctx, msg.MessageID, t, larkhost.Target{}, "chat_question", db.DecisionManual)
 	return true
 }
 
@@ -645,10 +657,10 @@ func (s *Service) todoOfAnchor(ids ...string) (Todo, bool) {
 
 // stopReportOf is "don't report back" for todo t, said in message messageID: the answer goes to `to`, and the decision
 // that records it is the user's, of the kind source, with the question the language file calls questionKey.
-func (s *Service) stopReportOf(ctx context.Context, messageID string, t Todo, to feishuTarget, questionKey, source string) {
+func (s *Service) stopReportOf(ctx context.Context, messageID string, t Todo, to larkhost.Target, questionKey, source string) {
 	l := s.botLang(ctx)
 	say := func(key string, args ...i18n.Args) {
-		s.botNoteTo(ctx, to, messageID, i18n.T(l, "assistant-feishu."+key, args...))
+		s.chat().Note(ctx, to, messageID, i18n.T(l, "assistant-feishu."+key, args...))
 	}
 	switch {
 	case t.Source == nil:

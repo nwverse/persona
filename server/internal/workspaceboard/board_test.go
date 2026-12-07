@@ -55,6 +55,33 @@ func TestDefaultIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDirectoryBindingIdentityUsesRemotePlatform(t *testing.T) {
+	for _, tc := range []struct {
+		first, second string
+		duplicate     bool
+	}{
+		{`C:\Projects\Example`, `c:/projects/example`, true},
+		{`\\Server\Share\Example`, `//server/share/EXAMPLE`, true},
+		{"/projects/Example", "/projects/example", false},
+		{"/:Project", "/:project", false},
+	} {
+		s := Default()
+		s.Cards = []Card{{ID: "existing", MachineID: "computer", WorkspaceID: "existing", Title: "Example", Cwd: tc.first, Source: "directory", ColumnID: "todo"}}
+		_, err := Apply(s, Mutation{Action: "add_card", ID: "new", MachineID: "computer", WorkspaceID: "new", Title: text("Example"), Cwd: tc.second, Source: "directory", ColumnID: "todo"})
+		if (err != nil) != tc.duplicate {
+			t.Fatalf("binding %q and %q: %v", tc.first, tc.second, err)
+		}
+		both := Default()
+		both.Cards = []Card{
+			{ID: "existing", MachineID: "computer", WorkspaceID: "existing", Title: "Example", Cwd: tc.first, Source: "directory", ColumnID: "todo"},
+			{ID: "new", MachineID: "computer", WorkspaceID: "new", Title: "Example", Cwd: tc.second, Source: "directory", ColumnID: "todo"},
+		}
+		if err := Validate(both); errors.Is(err, ErrInvalid) != tc.duplicate || (err != nil && !tc.duplicate) {
+			t.Fatalf("Validate(%q, %q) = %v, duplicate=%v", tc.first, tc.second, err, tc.duplicate)
+		}
+	}
+}
 func TestMoveOrderAndInput(t *testing.T) {
 	original := fixture()
 	before, _ := json.Marshal(original)
@@ -197,5 +224,40 @@ func TestRemoteWindowsAndUnixPaths(t *testing.T) {
 	s.Cards[1].MachineID = "machine-b"
 	if err := Validate(s); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCanonicalCwdRejectsWindowsNamespacesAndControlCharacters(t *testing.T) {
+	bad := []string{
+		`\\?\C:\Projects\Example`,
+		`\\?\UNC\Server\Share\Example`,
+		`//?/C:/Projects/Example`,
+		`\\.\C:\Projects\Example`,
+		`//./C:/Projects/Example`,
+		`\??\C:\Projects\Example`,
+		`/??/C:/Projects/Example`,
+		"/projects/one\ntwo",
+		"/projects/one\rtwo",
+		"/projects/one\ttwo",
+		"/projects/one\x7ftwo",
+		"C:\\Projects\\one\ntwo",
+	}
+	for _, p := range bad {
+		if got, err := CanonicalCwd(p); !errors.Is(err, ErrInvalid) {
+			t.Errorf("CanonicalCwd(%q) = (%q, %v), want ErrInvalid", p, got, err)
+		}
+	}
+
+	// Ensure a Windows extended-length path cannot bypass duplicate binding checks on Apply or Validate.
+	s := Default()
+	s.Cards = []Card{{
+		ID: "existing", MachineID: "win-box", WorkspaceID: "ws-1",
+		Title: "Example", Cwd: `c:/Projects/Example`, Source: "directory", ColumnID: "todo",
+	}}
+	if _, err := Apply(s, Mutation{
+		Action: "add_card", ID: "dup", MachineID: "win-box", WorkspaceID: "ws-2",
+		Title: text("Example"), Cwd: `\\?\C:\Projects\Example`, Source: "directory", ColumnID: "todo",
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Apply accepted Windows extended-length path alias: %v", err)
 	}
 }

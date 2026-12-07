@@ -24,6 +24,13 @@ internal object PendingStack {
     /** The share of the page the cards may take before they scroll (iOS `PendingCards.share`). */
     const val SHARE = 0.5f
 
+    /**
+     * Shortest resized height for a lone unfolded pending card on Android: fits the grabber, two-row header with
+     * 48dp touch controls (even with a 2-line wrapped tool headline on 360dp screens), readable request body, divider,
+     * and full unclipped 48dp action buttons pinned at the bottom.
+     */
+    val MINIMUM_RESIZE_HEIGHT: Dp = Tokens.Size.box280
+
     /** Permissions first (they hold a tool call back), then everything newest first (iOS `urgentFirst`). */
     fun urgentFirst(cards: List<Interaction>): List<Interaction> = cards.withIndex().sortedWith(
         compareBy<IndexedValue<Interaction>> { if (it.value.kind == "permission") 0 else 1 }
@@ -58,6 +65,21 @@ internal object PendingStack {
         // the other place's height only counts once it is measured; until then it is taken to hold its half
         val mine = if (other == null) room else max(room / 2f, room - if (other > Tokens.Space.flush) other else room / 2f)
         return max(Tokens.MinTouch.android, if (keyboard) mine else min(half, mine))
+    }
+
+    /**
+     * Shortest-to-tallest resize range for a lone unfolded pending card when the keyboard is hidden (iOS `FooterRoom.resizeRange`,
+     * #12306). Keeps [floor] of conversation visible above the card and leaves [other]'s measured room when a sibling card
+     * shares the footer; returns null before the footer is measured or when no room remains above the touch floor.
+     */
+    fun resizeRange(page: Dp, rest: Dp, header: Dp, floor: Dp, other: Dp? = null): ClosedRange<Dp>? {
+        if (rest <= Tokens.Space.flush) return null
+        val room = page - header - rest - floor
+        val tallest = if (other == null) room else room - if (other > Tokens.Space.flush) other else room / 2f
+        val top = max(Tokens.MinTouch.android, tallest)
+        if (tallest <= Tokens.MinTouch.android) return null
+        val bottom = min(MINIMUM_RESIZE_HEIGHT, top)
+        return bottom..top
     }
 }
 

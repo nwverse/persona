@@ -45,6 +45,17 @@ describe("conversation origins (docs/protocol/protocol.md「Origin of assistant 
     expect(matchesOrigin(conv("a", { origin: "task" }), "all")).toBe(true);
   });
 
+  it("filters to every chat an external source opened for the phone tab bar's External", () => {
+    expect(parseOriginFilter("external")).toBe("external");
+    expect(matchesOrigin(conv("a", { origin: "lark_agent" }), "external")).toBe(true);
+    expect(matchesOrigin(conv("a", { origin: "extension" }), "external")).toBe(true);
+    for (const origin of [undefined, "", "user", "channel", "inbox", "task", "spawned", "something_new"]) {
+      expect(matchesOrigin(conv("a", { origin }), "external"), String(origin)).toBe(false);
+    }
+    // the background supervisor is with the scheduled tasks whatever its row says
+    expect(matchesOrigin(conv("bg", { origin: "lark_agent" }), "external", "bg")).toBe(false);
+  });
+
   it("counts only Lark /agent and other extensions as external, by the trimmed origin (#3758)", () => {
     expect(externalOrigin(conv("a", { origin: "lark_agent" }))).toBe("lark_agent");
     expect(externalOrigin(conv("a", { origin: " extension " }))).toBe("extension");
@@ -110,6 +121,11 @@ describe("the sidebar's Recent (#4873, #5195)", () => {
     expect(recentConversations(list, "main", ["lead"], "bg").map((c) => c.session_id)).toEqual(["inbox", "a", "lark", "b", "wx", "e1", "e2", "never"]);
   });
 
+  it("applies the shared manual order after all existing Recent filters, keeping new rows visible", () => {
+    expect(recentConversations(list, "main", ["lead"], "bg", false, ["b", "inbox", "not-loaded"]).map((c) => c.session_id)).toEqual(["b", "inbox", "a", "lark", "wx", "e1", "e2", "never"]);
+    expect(recentConversations(list, "main", ["lead"], "bg", false, ["main", "lead", "gone"]).map((c) => c.session_id)).toEqual(["inbox", "a", "lark", "b", "wx", "e1", "e2", "never"]);
+  });
+
   it("leaves the scheduled tasks' own chats out of Recent, however new they are (#6228): they keep their entry on Scheduled Tasks and All chats", () => {
     const taskFirst = [conv("main", { updated_at: at(0) }), conv("task", { origin: "task", updated_at: at(0.1) }), conv("mine", { origin: "user", updated_at: at(1) })];
     expect(recentConversations(taskFirst, "main", []).map((c) => c.session_id)).toEqual(["mine"]);
@@ -138,6 +154,7 @@ describe("the sidebar's Recent (#4873, #5195)", () => {
       conv("old", { assistant: true, archived: true }), // the answer leaves archived ones out
       conv("gone", { assistant: true, deleted: true }),
       conv("health", { assistant: true, space: "health" }), // another space's
+      conv("aside", { assistant: true, origin: "aside", folded_as: "side", folded_under: "main" }), // a side chat: its parent's panel only
     ];
     const made = [
       conv("lark", { assistant: true, origin: "lark_agent" }), // an integration's POST /assistant/conversations

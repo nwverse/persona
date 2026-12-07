@@ -24,7 +24,6 @@
     <string name="chat_delivery_invalid">メッセージの内容が要件を満たしていません</string>
     <string name="chat_delivery_out_of_scope">このモデルプロバイダーはこのコンピューターで使う設定になっていません。設定 › モデルプロバイダー で使うコンピューターを変更できます。</string>
     <string name="chat_delivery_refused">コンピューターがこのメッセージを受け付けませんでした</string>
-    <string name="chat_delivery_delivered_waiting">配信済み、チャット履歴を待っています</string>
     <string name="chat_delivery_cancel">送信を取消</string>
     <string name="chat_delivery_edit">戻して編集</string>
     <string name="chat_delivery_retry">再試行</string>
@@ -122,6 +121,7 @@
     <string name="chat_source_no_phone_approval">このセッションはスマートフォンで承認できません。コンピューターで対応してください。</string>
     <string name="chat_source_read_only_reason">閲覧のみ：%1$s</string>
     <string name="chat_starting_failed">起動できませんでした：%1$s</string>
+    <string name="chat_start_failed_title">起動できませんでした</string>
     <string name="chat_starting">%1$sを起動中です。準備ができたらメッセージを送信します</string>
     <string name="chat_tabs_tab_description">%1$s、%2$s</string>
     <string name="chat_tabs_launcher_chip">%1$s 起点</string>
@@ -141,6 +141,7 @@
     <string name="chat_refusal_draft_terminal">コンピューターに未送信の下書きがあります。先にターミナルで対応してください。スマートフォンの入力は保持されています。</string>
     <string name="chat_refusal_draft_clearable">コンピューターに未送信の下書きがあります。確認後にクリアして送信できます。</string>
     <string name="chat_refusal_dialog_open">コンピューターのダイアログが入力をふさいでいます。先に下のパネルで対応するか、ターミナルを開いてください。</string>
+    <string name="chat_refusal_dialog_open_named">コンピューターのダイアログ「%1$s」が入力をふさいでいます。先に下のパネルで対応するか、ターミナルを開いてください。</string>
     <string name="chat_refusal_clear_and_send">クリアして送信</string>
     <string name="chat_refusal_open_terminal">ターミナルを開く</string>
     <string name="chat_refusal_edit">編集</string>
@@ -437,6 +438,9 @@
     <string name="chat_work_thoughts">思考%1$d</string>
     <string name="chat_work_replies">返信%1$d</string>
     <string name="chat_work_reading_files">%1$d件のファイルを読み込み中</string>
+    <plurals name="chat_work_subagents_working">
+        <item quantity="other">%1$d個のサブエージェントが作業中</item>
+    </plurals>
     <plurals name="chat_work_done_steps">
         <item quantity="other">%1$dステップ</item>
     </plurals>
@@ -491,6 +495,7 @@
     <string name="chat_review_pending">検収待ち</string>
     <string name="chat_review_rework">差し戻し %1$d 回目</string>
     <string name="chat_review_needs_user">判断待ち</string>
+    <string name="chat_review_user_check">あなたの確認待ち</string>
     <string name="chat_review_accepted">検収済み</string>
     <string name="chat_review_cancelled">取り消し</string>
     <string name="chat_review_line">検収</string>

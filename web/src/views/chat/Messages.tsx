@@ -4,61 +4,69 @@ import { openTask } from "../../lib/handoff";
 import { useState } from "react";
 import { clock } from "../../lib/format";
 import { splitQuotes } from "../../lib/drafts";
-import { taskOfInjected } from "../../lib/injected";
+import { isApprovalResult, parseInjected, taskOfInjected } from "../../lib/injected";
+import { fullItem } from "../../lib/api";
 import { getSession, useStore } from "../../lib/store";
-import type { Injected } from "../../lib/types";
-import type { UserMessage } from "../../lib/turns";
+import { withoutCutMark } from "../../lib/tool-detail";
+import type { Injected, Item } from "../../lib/types";
+import { parseUserText, type UserMessage } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { AttachedPhotos } from "./AttachedPhotos";
-import { FileCards } from "./FileCards";
+import { AttachedPhotos } from "./LazyPhotos";
+import { MessagePictures } from "./Steps";
+import { LazyFileCards } from "./LazyFileCards";
 import { MessageActions } from "./MessageActions";
 import { QuoteStack } from "./Quote";
-import { Markdown } from "../../ui/Markdown";
-import { PathText } from "../../ui/PathLinks";
-import { Thumb } from "./Steps";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
+import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { FoldedReport, isHandbackText } from "./FoldedReport";
+import { useFullText } from "./FullText";
 import { t } from "../../i18n";
 
 export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string; sid: string }) {
   const parts = msg.parts ?? [msg.text];
+  const rawTexts = msg.rawInput?.filter((item) => item.kind === "text") ?? [];
+  const canMapParts = rawTexts.length === parts.length;
+  const fallbackCut = canMapParts ? undefined : rawTexts.find((item) => item.full_size);
+  const fallbackFull = useFullText(fallbackCut, mid, sid);
+  const loadFull = rawTexts.some((item) => item.full_size) && mid && sid ? async () => (
+    await Promise.all(rawTexts.map(async (it) => parseUserText(it.full_size ? (await fullItem(mid, sid, it.id)).text ?? "" : it.text ?? "").text))
+  ).filter(Boolean).join("\n\n") : undefined;
   return (
-    <div className="flex flex-col items-end gap-1.5 pl-[12%]">
-      {msg.images.length > 0 && (
-        <div className="flex flex-wrap justify-end gap-1.5">
-          {msg.images.map((im) => (
-            <Thumb key={im.id} item={im} mid={mid} sid={sid} size={96} />
-          ))}
-        </div>
-      )}
+    <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
+      <MessagePictures items={msg.images} mid={mid} sid={sid} />
       {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-      {msg.files && <FileCards files={msg.files} mid={mid} />}
-      <MessageActions text={parts.join("\n\n")} isUser ts={msg.ts} side className="max-w-full">
+      {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+      <MessageActions text={parts.join("\n\n")} loadFull={loadFull} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} className="max-w-full">
         <div className="flex max-w-full flex-col gap-2 rounded-[14px] bg-user-bubble px-3.5 py-2 text-[length:var(--chat-secondary)] leading-[1.55] text-ink" title={clock(msg.ts)} aria-label={t("chat-messages.message_count", { count: parts.length })}>
           {parts.map((part, i) => (
             <div key={i} className="flex flex-col gap-2">
               {i > 0 && <span aria-hidden className="mx-auto h-[2px] w-6 rounded-full bg-ink/20" />}
-              <MergedPart text={part} mid={mid} sid={sid} />
+              <MergedPart text={part} item={canMapParts ? rawTexts[i] : undefined} mid={mid} sid={sid} />
             </div>
           ))}
         </div>
       </MessageActions>
+      {fallbackFull.more}
     </div>
   );
 }
 
 /** One of the merged messages; one sent with "Quote" starts with its quote card (Quote.tsx). */
-function MergedPart({ text, mid, sid }: { text: string; mid: string; sid: string }) {
-  const split = splitQuotes(text);
-  const words = split ? split.rest : text;
+function MergedPart({ text, item, mid, sid }: { text: string; item?: Item; mid: string; sid: string }) {
+  const full = useFullText(item, mid, sid);
+  const resolved = full.loaded && full.text ? parseUserText(full.text).text : full.more ? withoutCutMark(text) : text;
+  const split = splitQuotes(resolved);
+  const words = split ? split.rest : resolved;
   return (
     <>
       {split && <QuoteStack blocks={split.quotes} mid={mid} sid={sid} />}
       {words && (
         <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-          <PathText text={words} mid={mid} cwd={getSession(mid, sid)?.cwd} />
+          <PathTextOnDemand text={words} mid={mid} cwd={getSession(mid, sid)?.cwd} />
         </span>
       )}
+      {full.more}
     </>
   );
 }
@@ -67,21 +75,24 @@ function MergedPart({ text, mid, sid }: { text: string; mid: string; sid: string
 // A single line break stays one, as in the message it was (iOS: markdownSoftBreakMode(.lineBreak)).
 // A subagent's report that a node from before #6381 handed on as a peer's message (Claude Code's hand-back frame at its
 // start) starts folded like the other reports; another session's own message is shown as it was.
-export function PeerMessage({ msg }: { msg: UserMessage }) {
-  const words = <Markdown text={keepLineBreaks(msg.text)} small />;
+export function PeerMessage({ msg, mid, sid }: { msg: UserMessage; mid?: string; sid?: string }) {
+  const full = useFullText(msg.rawInput?.find((item) => item.kind === "text" && item.full_size), mid, sid);
+  const shown = full.loaded && full.text ? parseUserText(full.text).text : full.more ? withoutCutMark(msg.text) : msg.text;
+  const words = <MarkdownOnDemand text={keepLineBreaks(shown)} small />;
   return (
     <div className="flex min-w-0 flex-col gap-1.5 rounded-card bg-inset px-3.5 py-2.5 shadow-hairline sm:mr-[12%]" title={clock(msg.ts)}>
       <span className="flex items-center gap-1.5 text-[12px] font-medium whitespace-nowrap text-ink-3">
         <Icon name="loop" size={12} />
         {t("chat-messages.from", { name: msg.from ?? "" })}
       </span>
-      {isHandbackText(msg.text) ? (
-        <FoldedReport id={`peer:${msg.id}`} text={msg.text} className="text-[13px] leading-relaxed">
+      {isHandbackText(shown) ? (
+        <FoldedReport id={`peer:${msg.id}`} text={shown} className="text-[13px] leading-relaxed">
           {words}
         </FoldedReport>
       ) : (
         words
       )}
+      {full.more}
     </div>
   );
 }
@@ -106,19 +117,34 @@ export function LoopTick({ msg }: { msg: UserMessage }) {
 }
 
 function injectedIcon(n: Injected): { name: IconName; tone: string } {
+  switch (n.state) {
+    case "approval_approved":
+    case "approval_applied":
+    case "approval_covered":
+      return { name: "check", tone: "text-green" };
+    case "approval_denied":
+    case "approval_failed":
+      return { name: "warning", tone: "text-red" };
+  }
   if (n.kind === "task_notice") {
     if (n.state === "needs") return { name: "hand", tone: "text-accent" };
     if (n.state === "interrupted" || n.state === "failed") return { name: "warning", tone: "text-red" };
     return { name: "check", tone: "text-green" };
   }
   if (n.kind === "followup") return n.state === "wake" ? { name: "bell", tone: "text-accent" } : { name: "clock", tone: "text-accent" };
+  if (n.kind === "extension_event") {
+    if (n.state === "critical") return { name: "warning", tone: "text-red" };
+    if (n.state === "warning") return { name: "warning", tone: "text-accent" };
+    return { name: "extension", tone: "text-ink-3" };
+  }
   return { name: "info", tone: "text-ink-3" };
 }
 
 /** A message Persona typed in for the model (a task's notice, a scheduled run…): one centered line, never its words.
  *  A task's opens the task; a scheduled run's shows what the task asks. docs/protocol/protocol.md "Messages injected by Persona". */
-export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
+export function InjectedHint({ msg, mid, sid }: { msg: UserMessage; mid: string; sid: string }) {
   const n = msg.injected!;
+  const approval = isApprovalResult(n);
   const todos = useStore((s) => s.todos);
   const [open, setOpen] = useState(false);
   const todo = n.kind === "task_notice" ? taskOfInjected(n, todos, sid) : undefined;
@@ -133,13 +159,13 @@ export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
   );
   const pill = "flex max-w-full min-w-0 items-center gap-1.5 rounded-full bg-inset px-3 py-1 text-[12px] text-ink-2 shadow-hairline";
   return (
-    <div className="flex flex-col items-center gap-2" data-injected={n.kind}>
+    <div className="flex min-w-0 flex-col items-center gap-2" data-injected={n.kind} data-approval-result={approval ? n.state : undefined}>
       {todo ? (
         <button type="button" className={cx(pill, "hover:bg-hover")} onClick={() => openTask(todo)} aria-label={t("chat-messages.open_task", { line: n.line })}>
           {body}
         </button>
       ) : n.detail ? (
-        <button type="button" className={cx(pill, "hover:bg-hover")} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+        <button type="button" className={cx(pill, "hover:bg-hover", approval && "touch-hit")} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
           {body}
         </button>
       ) : (
@@ -147,9 +173,18 @@ export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
       )}
       {open && n.detail && (
         <div className="w-full max-w-[560px] rounded-card bg-inset px-3 py-2 text-[12.5px] leading-relaxed text-ink-2 shadow-hairline">
-          <Markdown text={keepLineBreaks(n.detail)} small />
+          {approval ? <ApprovalResultDetail detail={n.detail} item={msg.rawInput?.[0]} mid={mid} sid={sid} /> : <MarkdownOnDemand text={keepLineBreaks(n.detail)} small />}
         </div>
       )}
     </div>
   );
+}
+
+function ApprovalResultDetail({ detail, item, mid, sid }: { detail: string; item?: Item; mid: string; sid: string }) {
+  const full = useFullText(item?.full_size ? item : undefined, mid, sid);
+  const text = full.text ? parseInjected(full.text)?.detail ?? detail : detail;
+  return <>
+    <pre className="font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</pre>
+    {full.more}
+  </>;
 }

@@ -55,6 +55,28 @@ class ChatTapsTest {
         assertTrue(taps.canTap(first, pending, now))
     }
 
+    @Test fun knownDeliveryTakesPrecedenceOverTheLocalUncertainMark() {
+        val question = first.copy(kind = "question")
+        val uncertain = ChatTaps(uncertain = setOf(question.id))
+        for (status in listOf("queued", "unconfirmed")) {
+            val card = question.copy(answerDelivery = status)
+            assertEquals(listOf(card), uncertain.shown(listOf(card)))
+            assertFalse(uncertain.canTap(card, listOf(card), now))
+        }
+        for (status in listOf("input_draft", "dialog_open")) {
+            val card = question.copy(answerDelivery = status)
+            assertTrue(uncertain.canTap(card, listOf(card), now))
+        }
+    }
+
+    @Test fun aRecheckAfterAnUnconfirmedAnswerLetsTheCardBeAnsweredAgain() {
+        val locked = ChatTaps().tapped(first.id).answered(first.id, CardAnswer.Unconfirmed).idle()
+        assertFalse(locked.answerable(first, now))
+        assertTrue(locked.rechecked(first.id).answerable(first, now))
+        // Rechecking a card that was never uncertain changes nothing.
+        assertEquals(ChatTaps(), ChatTaps().rechecked(first.id))
+    }
+
     @Test fun aDiscardedCardLeavesThePage() {
         val taps = ChatTaps().tapped(second.id).discarded(second.id).idle()
         assertEquals(listOf(first), taps.shown(pending))

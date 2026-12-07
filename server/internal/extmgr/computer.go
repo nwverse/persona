@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
@@ -258,12 +259,14 @@ func (h *Manager) setExtensionMachine(ctx context.Context, extension, machine st
 
 // setExtensionList puts machine in, or takes it out of, the plugin's machine list key.
 func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine string, on bool) error {
-	p := h.extensions.reg.Get(extension)
+	reg := h.extensions.reg
+	p := reg.Snapshot(extension)
 	if p == nil {
 		return i18n.ErrEnglish("hub-computer.err_no_extension", i18n.Args{"extension": extension})
 	}
 	cfg := map[string]any{}
-	_ = json.Unmarshal(h.extensions.reg.Config(p), &cfg)
+	saved, revision := reg.ConfigSnapshot(p)
+	_ = json.Unmarshal(p.Schema.Effective(saved), &cfg)
 	var list []string
 	if raw, err := json.Marshal(cfg[key]); err == nil {
 		_ = json.Unmarshal(raw, &list)
@@ -274,7 +277,8 @@ func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine 
 	}
 	cfg[key] = list
 	raw, _ := json.Marshal(cfg)
-	return h.extensions.reg.SetConfig(ctx, extension, raw, "app")
+	_, err := reg.SaveConfig(ctx, extension, raw, "app", true, revision)
+	return err
 }
 
 // postComputerJob: POST /api/v1/machines/{mid}/computer/{install|grant|cancel}, the machine page's "Install Cua
@@ -360,6 +364,10 @@ const computerMost = 60000
 
 // callComputerTool runs computer_state or computer_run for the assistant's conversation sessionID.
 func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, args json.RawMessage) proto.ToolResult {
+	return h.callComputerToolFrom(ctx, "", sessionID, name, args)
+}
+
+func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	var a struct {
 		Machine    string          `json:"machine"`
 		App        string          `json:"app"`
@@ -380,6 +388,23 @@ func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, 
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	if name == "computer_run" { // a fill's references: computer_secrets.go
+		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
+			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
+		}
+		refs, err := stepSecretRefs(a.Steps)
+		if err != nil {
+			return proto.TextResult("Nothing was filled: "+err.Error(), true)
+		}
+		if len(refs) > 0 {
+			var b struct {
+				Delay int `json:"delay_ms"`
+			}
+			_ = json.Unmarshal(args, &b)
+			return h.callComputerWithSecrets(ctx, m, sessionID, computerFillCall{app: a.App, pid: a.PID, win: a.WindowID,
+				steps: a.Steps, observe: a.Observe, delay: b.Delay}, refs)
+		}
+	}
 	session := cuaConversationLabel(sessionID)
 	lcu := h.callBackend(m) == "lcu"
 	if a.PID != 0 || a.WindowID != 0 {
@@ -394,14 +419,15 @@ func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, 
 			return proto.TextResult(err.Error(), true)
 		}
 	}
-	declined := func(what string) proto.ToolResult {
-		h.logf("[%s] %s declined on the phone (%s)", m.cfg.ID, name, what)
-		return proto.TextResult("The user declined this on the phone. Do not retry it unless they ask.", true)
+	declined := func(what string, r proto.Resolution) proto.ToolResult {
+		h.logf("[%s] %s %s (%s)", m.cfg.ID, name, refusalWord(r.Outcome()), what)
+		return notApprovedResolution(r)
 	}
+	by := h.callerAsker(callerMachine, sessionID, m.cfg.ID)
 	apps, whole := callApps(name, a.App, a.Script, a.Steps)
 	if name == "computer_state" {
-		if _, ok := h.approveApps(ctx, m, h.assistantAsker(sessionID, m.cfg.ID), name, apps, whole, args, nil); !ok {
-			return declined("look")
+		if _, ok, r := h.approveAppsResolution(ctx, m, by, name, apps, whole, args, nil); !ok {
+			return declined("look", r)
 		}
 		shot := a.Screenshot == nil || *a.Screenshot
 		return h.computerState(ctx, m, session, sessionID, a.App, a.Query, shot, a.PID, a.WindowID)
@@ -480,10 +506,14 @@ func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, 
 		return refuse(v)
 	}
 	what := computerSummary(h.userLang(), m.name(), tool, a.Script, a.Steps)
-	asked, ok := h.approveApps(ctx, m, h.assistantAsker(sessionID, m.cfg.ID), name, apps, whole, args, known)
-	refused := !ok || (h.cua().Confirm && !asked && !h.approve(ctx, h.assistantAsker(sessionID, m.cfg.ID), name, what, args))
-	if refused {
-		return declined(computerLogWhat(tool, a.Script, a.Steps))
+	asked, ok, r := h.approveAppsResolution(ctx, m, by, name, apps, whole, args, known)
+	if ok && h.cua().Confirm && !asked {
+		class := devicecontrol.ComputerDecisionClass(name, nil, apps, args)
+		r, _ = h.approveCardWithClass(ctx, by, name, what, args, class, false)
+		ok = r.Allow != nil && *r.Allow
+	}
+	if !ok {
+		return declined(computerLogWhat(tool, a.Script, a.Steps), r)
 	}
 	if asked || h.cua().Confirm { // a card may have waited minutes: look again
 		if v := guard(tool, in); v.Why != "" {
@@ -632,12 +662,20 @@ func (h *Manager) callBackend(m *Machine) string {
 
 // computerCallOnce runs one computer-use tool on m's node, as it is (computerCall handles a session that ended).
 func (h *Manager) computerCallOnce(ctx context.Context, m *Machine, session, conversation, tool string, args map[string]any) (*proto.ComputerResult, error) {
+	return h.computerCallWith(ctx, m, session, conversation, tool, args, nil)
+}
+
+// computerCallWith is computerCallOnce with more of computer.call's params (a fill's secrets, computer_secrets.go).
+func (h *Manager) computerCallWith(ctx context.Context, m *Machine, session, conversation, tool string, args, more map[string]any) (*proto.ComputerResult, error) {
 	var res proto.ComputerResult
 	s := h.cua()
 	backend := h.callBackend(m)
 	params := map[string]any{
 		"session": session, "conversation": conversation, "tool": tool, "args": args,
 		"backend": backend, "keep_awake": s.awake(), "click_sound": s.ClickSound,
+	}
+	for k, v := range more {
+		params[k] = v
 	}
 	capable := m.mcpWaitCapable()
 	if callID := mcpwait.CallFrom(ctx); capable && proto.ValidMCPWaitCallID(callID) {

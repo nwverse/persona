@@ -36,7 +36,8 @@ type MachineConfig struct {
 	OwnerRequired bool   `json:"owner_required,omitempty"`
 	ID            string `json:"id"`
 	Name          string `json:"name"`
-	// Trust limits access to personal data: empty/personal preserves existing access; work isolates this machine.
+	// Trust is a retired legacy hub.json field ("personal" / "work"); kept so existing configs keep loading and are
+	// treated as ordinary personal computers.
 	Trust string `json:"trust,omitempty"`
 	// Kind: local | service (the hub dials the computer's connector, service.go) | link (the computer's persona-link
 	// dials the hub, link.go) | ssh | tailcat (tailcat only, no ssh). ssh and tailcat are kept for hub.json files that
@@ -66,6 +67,8 @@ type MachineConfig struct {
 	// Botmux false: the machine's node does not list botmux's sessions and never runs botmux (docs/integrations/engines.md "botmux");
 	// unset lists them, as before.
 	Botmux *bool `json:"botmux,omitempty"`
+	// PersonaStartedSessionsOnly limits Agents listings to sessions started by Persona on this computer.
+	PersonaStartedSessionsOnly bool `json:"persona_started_sessions_only,omitempty"`
 	// HerdrAutostart false: the machine's node never starts herdr's server itself when it is not running
 	// (docs/integrations/engines.md "When herdr is not running"); unset starts it when needed.
 	HerdrAutostart *bool `json:"herdr_autostart,omitempty"`
@@ -168,16 +171,18 @@ type Config struct {
 	ScreenLinkOff bool `json:"screen_link_off,omitempty"`
 	// Name is what people see this hub as (hubName); empty: its machine's host name.
 	Name string `json:"name,omitempty"`
-	// InitialLocale is the user's language until a device says one (locale.go, #5519): the language the installer ran
-	// in, written by a new install's `personad hub setup`. Once a device has said one (Postgres user_locale) it means
-	// nothing; empty, or a language the hub does not know, is zh-Hans as before.
+	// InitialLocale is the account-wide user language until a first full device seeds it or the explicit
+	// account-language setting changes it (locale.go, locale_http.go, #5519): the language the installer ran in,
+	// written by a new install's `personad hub setup`. Once Postgres user_locale exists it means nothing; empty, or a
+	// language the hub does not know, is zh-Hans as before.
 	InitialLocale i18n.Lang `json:"initial_locale,omitempty"`
 	// ShutdownTimeoutSeconds bounds the entire shutdown, including pool closure (default 8; policy, not a latency measurement).
-	ShutdownTimeoutSeconds int            `json:"shutdown_timeout_seconds,omitempty"`
-	Listen                 string         `json:"listen"`
-	Token                  string         `json:"token"`
-	PublicURL              string         `json:"public_url"`
-	Sharing                *SharingConfig `json:"sharing,omitempty"`
+	ShutdownTimeoutSeconds int              `json:"shutdown_timeout_seconds,omitempty"`
+	Listen                 string           `json:"listen"`
+	Token                  string           `json:"token"`
+	PublicURL              string           `json:"public_url"`
+	Sharing                *SharingConfig   `json:"sharing,omitempty"`
+	Artifacts              *ArtifactsConfig `json:"artifacts,omitempty"`
 	// DatabaseURL points at the Postgres container (scripts/deploy/deploy.sh creates it and fills this in).
 	DatabaseURL string `json:"database_url"`
 	// The manager's own sections (managerconf.Moved: the connectors, extensions, bots, mail sign-ins, Lark, usage
@@ -195,6 +200,11 @@ type Config struct {
 	InterceptReaders []string `json:"intercept_readers,omitempty"`
 	// Public is how the hub is reached from outside its LAN: TLS, the addresses it hands out (config_public.go).
 	Public PublicConfig `json:"public,omitempty"`
+	// Preview configures optional isolated wildcard-subdomain origins for web dev-server previews (config_preview.go).
+	Preview PreviewConfig `json:"preview,omitzero"`
+	// SandboxOrigin optionally configures a strictly cross-origin Lane 2C proxy origin for third-party SEP-1865
+	// MCP Apps on pure Web browsers (config_sandbox.go). Empty (default) keeps zero-config single-domain mode.
+	SandboxOrigin string `json:"sandbox_origin,omitempty"`
 
 	Security SecurityConfig `json:"security,omitempty"`
 	// Admin is who may open the admin UI (docs/operations/admin.md).
@@ -261,6 +271,10 @@ func (c *Config) applyEnv() {
 		if v := identity.Getenv(e.name); v != "" {
 			*e.to(c) = v
 		}
+	}
+	if v := strings.TrimSpace(identity.Getenv("PERSONA_ALLOW_READONLY_SESSIONS")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		c.Security.AllowReadOnlySessions = err == nil && enabled
 	}
 }
 
@@ -336,12 +350,9 @@ func readConfigFile(dir string) (*Config, error) {
 	if _, ok := raw.Get("token"); !ok {
 		return nil, fmt.Errorf("%s has no token: %w", path, errNoHubToken)
 	}
-	for _, machine := range cfg.Machines {
-		switch machine.Trust {
-		case "", "personal", "work":
-		default:
-			return nil, i18n.Err("machine-trust.invalid_trust", i18n.Args{"machine": machine.ID})
-		}
+	for i := range cfg.Machines {
+		// Legacy machines[].trust entries ("work", "personal") load cleanly and are treated as personal computers.
+		cfg.Machines[i].Trust = ""
 	}
 	cfg.applyEnv()
 	if cfg.Token == "" {

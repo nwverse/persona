@@ -57,6 +57,28 @@ func TestCodexAppMigratedChatsAreListed(t *testing.T) {
 	}
 }
 
+func TestCodexAppMigratedSharedStampWithoutRollout(t *testing.T) {
+	n := remoteTestNode(t)
+	home, project := n.codexHome(), t.TempDir()
+	updated := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	writeMigratedCodexApp(t, home, codexAppSchema+
+		codexAppRow(appMigrated, "", project, "Shared App chat", updated, 0, "persona")+
+		codexAppRow(appExec, "", project, "Shared non-sidebar run", updated, 0, "persona")+
+		fmt.Sprintf("UPDATE threads SET source = 'exec' WHERE id = '%s';", appExec))
+
+	rows := rowsByThread(n.codexSessions(map[string]bool{}))
+	chat, ok := rows[appMigrated]
+	if !ok || chat.SpaceKind != "codex_app" || chat.Title != "Shared App chat" {
+		t.Fatalf("the database-only shared App chat: title=%q kind=%q listed=%v", chat.Title, chat.SpaceKind, ok)
+	}
+	if !codexDesktopChat(codexSource{home: home, thread: appMigrated}) {
+		t.Fatal("the shared App chat was not eligible for App-bus delivery")
+	}
+	if _, ok := rows[appExec]; ok {
+		t.Fatal("a shared one-shot run is not an App sidebar chat")
+	}
+}
+
 // A migrated App's project lives only in the database: a chat's project is found by its cwd there (the json's
 // local-projects is gone), and a cwd outside every root falls back to the ungrouped row.
 func TestCodexAppProjectFromMigratedDatabase(t *testing.T) {
@@ -137,5 +159,24 @@ func TestCodexAppChatWithoutRolloutIsNoSubagent(t *testing.T) {
 		if got := codexDesktopChat(codexSource{home: home, thread: id}); got != want {
 			t.Errorf("codexDesktopChat(%s) = %v, want %v", id, got, want)
 		}
+	}
+}
+
+func TestCodexDesktopSideLinksKeepIndependentSessions(t *testing.T) {
+	n := remoteTestNode(t)
+	home, cwd, now := n.codexHome(), t.TempDir(), time.Now()
+	writeMigratedCodexApp(t, home, codexAppSchema+
+		codexAppRow(appChat, "", cwd, "Parent", now, 0)+codexAppRow(appMigrated, "", cwd, "Side", now, 0)+
+		codexAppRow(appOld, "", cwd, "Independent fork", now, 0)+
+		"ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT;"+
+		fmt.Sprintf("UPDATE threads SET originator='Codex Desktop', attached_thread_parent_id='%s' WHERE id='%s';", appChat, appMigrated))
+	rows, err := readCodexAppThreads(t.Context(), filepath.Join(home, "state_5.sqlite"), []string{appMigrated})
+	if err != nil || rows[appMigrated].Originator != "Codex Desktop" || rows[appMigrated].AttachedParent != appChat {
+		t.Fatalf("side-chat metadata in a schema without model settings: %+v, %v", rows[appMigrated], err)
+	}
+	list := rowsByThread(n.codexSessions(map[string]bool{}))
+	parent, child, fork := list[appChat], list[appMigrated], list[appOld]
+	if child.ParentAgentID() != parent.SessionID || parent.SessionID == "" || child.IsSubagent || fork.ParentAgentID() != "" {
+		t.Fatalf("bad attachment: parent %q side %q subagent %t fork %q", parent.SessionID, child.ParentAgentID(), child.IsSubagent, fork.ParentAgentID())
 	}
 }

@@ -7,12 +7,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // sinceManager answers since as a manager does (assistant/inbox_delta.go), from canned lists: cursor "c<n>" is the
 // n-th; a cursor it holds gets the delta to now, any other the whole list.
 type sinceManager struct {
 	lists   [][]string // the items' ids (each item {"id":id,"title":id}) of each list it had, newest last
+	stored  *assistantwire.InboxStoredSources
 	fail    bool
 	noSince bool // an older manager: the whole list, no cursor
 	asked   []string
@@ -28,6 +31,9 @@ func (m *sinceManager) answer(w http.ResponseWriter, r *http.Request) {
 	now := m.lists[len(m.lists)-1]
 	item := func(id string) json.RawMessage { return json.RawMessage(`{"id":"` + id + `","title":"` + id + `"}`) }
 	out := map[string]any{"as_of": "t", "triage": map[string]any{}}
+	if m.stored != nil {
+		out["stored_sources"] = m.stored
+	}
 	items := []json.RawMessage{}
 	if m.noSince {
 		for _, id := range now {
@@ -67,9 +73,10 @@ func (m *sinceManager) answer(w http.ResponseWriter, r *http.Request) {
 }
 
 type sinceAnswer struct {
-	Cursor string `json:"cursor"`
-	Delta  bool   `json:"delta"`
-	Items  []struct {
+	Cursor        string          `json:"cursor"`
+	Delta         bool            `json:"delta"`
+	StoredSources json.RawMessage `json:"stored_sources"`
+	Items         []struct {
 		ID      string `json:"id"`
 		Manager string `json:"manager"`
 	} `json:"items"`
@@ -120,7 +127,7 @@ func TestMergedInboxSince(t *testing.T) {
 	if !ok || whole.Delta || whole.Cursor == "" || !slices.Equal(stampedIDs(whole), []string{"assistant/1", "assistant/2", "m-b/x"}) {
 		t.Fatalf("since empty: %v %+v", ok, whole)
 	}
-	if got := inboxCursors(whole.Cursor); got["assistant"] != "c0" || got["m-b"] != "c0" {
+	if got := inboxCursors(whole.Cursor, false); got["assistant"] != "c0" || got["m-b"] != "c0" {
 		t.Fatalf("merged cursor %q holds %v", whole.Cursor, got)
 	}
 
@@ -158,13 +165,66 @@ func TestMergedInboxSince(t *testing.T) {
 	}
 }
 
+func TestMergedInboxSinceCarriesStoredSources(t *testing.T) {
+	a := &sinceManager{lists: [][]string{{"1"}}, stored: &assistantwire.InboxStoredSources{Lark: true}}
+	b := &sinceManager{lists: [][]string{{"x"}}, stored: &assistantwire.InboxStoredSources{Mail: true}}
+	managers := map[string]*sinceManager{"assistant": a, "m-b": b}
+	whole, ok := askSince(t, managers, []string{"assistant", "m-b"}, "")
+	var stored assistantwire.InboxStoredSources
+	if !ok || json.Unmarshal(whole.StoredSources, &stored) != nil || !stored.Lark || !stored.Mail {
+		t.Fatalf("whole response: %v stored_sources %s, want Lark and mail", ok, whole.StoredSources)
+	}
+
+	b.stored = nil
+	mixed, ok := askSince(t, managers, []string{"assistant", "m-b"}, whole.Cursor)
+	if !ok || string(mixed.StoredSources) != "null" {
+		t.Fatalf("mixed-version response: %v stored_sources %s, want null", ok, mixed.StoredSources)
+	}
+}
+
+func TestMergedInboxFoldedOmitCursor(t *testing.T) {
+	// An older manager that supports since can return exactly the same cursor in both queries.
+	older := &sinceManager{lists: [][]string{{"noise"}}}
+	get := func(folded, since string) sinceAnswer {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/inbox?sources=all&since="+since+folded, nil)
+		w := httptest.NewRecorder()
+		if !answerSince(w, r, "items", []string{"assistant"}, func(w http.ResponseWriter, r *http.Request, _ string) {
+			if r.URL.Query().Get("folded") != strings.TrimPrefix(folded, "&folded=") || r.URL.Query().Get("sources") != "all" {
+				t.Fatalf("relayed query: %q", r.URL.RawQuery)
+			}
+			older.answer(w, r)
+		}) {
+			t.Fatal("expected a merged response with a cursor")
+		}
+		var out sinceAnswer
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const omit = "&folded=omit"
+	full, trimmed := get("", "0"), get(omit, "0")
+	if !strings.HasPrefix(trimmed.Cursor, "m1.") || full.Cursor == trimmed.Cursor {
+		t.Fatalf("merged cursor for each shape: %q and %q", full.Cursor, trimmed.Cursor)
+	}
+	for _, shape := range []struct{ query, same, other string }{{"", full.Cursor, trimmed.Cursor}, {omit, trimmed.Cursor, full.Cursor}} {
+		if next := get(shape.query, shape.same); !next.Delta || next.Cursor != shape.same || len(next.Items) != 0 {
+			t.Fatalf("same shape: %+v", next)
+		}
+		if next := get(shape.query, shape.other); next.Delta || next.Cursor != shape.same || !slices.Equal(stampedIDs(next), []string{"assistant/noise"}) {
+			t.Fatalf("cross-shape read should replace the list and keep the old manager's row: %+v", next)
+		}
+	}
+}
+
 func TestInboxCursorsRoundTrip(t *testing.T) {
-	c := inboxCursor([]string{"assistant", "m<&>"}, []string{"e.1", "f.2"})
-	if got := inboxCursors(c); got["assistant"] != "e.1" || got["m<&>"] != "f.2" || len(got) != 2 {
+	c := inboxCursor([]string{"assistant", "m<&>"}, []string{"e.1", "f.2"}, false)
+	if got := inboxCursors(c, false); got["assistant"] != "e.1" || got["m<&>"] != "f.2" || len(got) != 2 {
 		t.Fatalf("%q → %v", c, got)
 	}
 	for _, bad := range []string{"", "x", "m1.!!", "m1." + "e30"} {
-		if got := inboxCursors(bad); len(got) != 0 {
+		if got := inboxCursors(bad, false); len(got) != 0 {
 			t.Fatalf("%q read as %v", bad, got)
 		}
 	}

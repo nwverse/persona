@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -55,6 +57,7 @@ import persona.core.domain.sort.AgentListDisplay
 import persona.core.domain.sort.AgentRowLeading
 import persona.core.domain.sort.AgentRowStyle
 import persona.core.domain.sort.rowParts
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 
@@ -69,6 +72,10 @@ data class RowFlag(val label: String, val icon: PhIcon, val caution: Boolean = f
 /** A short fact under a session row: where it runs, a loop, background work, a draft, messages waiting to go out. */
 @Immutable
 data class RowFact(val text: String, val caution: Boolean = false)
+
+/** Single-line subagent rollup under a parent session row (Needs you priority > Running; null when all ended). */
+@Immutable
+data class RowSubagent(val text: String, val needsYou: Boolean, val onClick: (() -> Unit)? = null)
 
 /**
  * An Agents row's third line on Glass (iOS `SlotRow.placeLine` in the Avatar style, #4338 A9), after the row's source tag:
@@ -85,6 +92,21 @@ data class RowPlace(val words: String = "", val model: String? = null, val todo:
 @Immutable
 data class RowNote(val fields: List<CoreText>, val icon: PhIcon)
 
+/**
+ * A side session folded under a parent row that keeps it Unread (#13524): the [PersonaIcons.sideSessions] mark,
+ * [label] (the most recent unread side's title, or a count line before side rows are read), optional [more] ("+N"
+ * for other unread sides), accessibility description [spoken], and [onClick] to open that side directly in one tap
+ * (null when only a count is known).
+ */
+@Immutable
+data class RowSideUnread(
+    val label: String,
+    val more: String? = null,
+    val spoken: String = label,
+    val clickLabel: String? = null,
+    val onClick: (() -> Unit)? = null,
+)
+
 // ------------------------------------------------------------------ measures
 
 private val Step = 22.dp
@@ -95,9 +117,9 @@ private val Dot = 7.dp
 private val Holder = 26.dp
 private val None = 0.dp
 
-/** Glass's leading well (iOS `Theme.Size.wellL`), the agent's mark in it (`markL`) and the rim around its corner (`rule`). */
-private val AvatarWell = Tokens.Space.Standard.xxl + Tokens.Space.Standard.xs
-private val AvatarMark = Tokens.Space.Standard.l + Tokens.Space.Standard.xxs / 2
+/** Bare coding Agent avatar slot on Glass rows (28.dp = iOS `Theme.Size.wellXS`), plus rim around its status corner. */
+private val AvatarWell = Tokens.Size.wellXS
+private val AvatarMark = Tokens.Size.icon + Tokens.Space.Standard.xxs
 private val AvatarRim = Tokens.Space.Standard.xxs
 /** Between the well and the row's words (iOS's Avatar row: `Theme.Space.m`). */
 private val AvatarGap get() = Tokens.Space.m
@@ -252,6 +274,7 @@ fun AgentTreeHeader(
     onAction: (() -> Unit)? = null,
     actionIcon: PhIcon? = null,
     actionLabel: String? = null,
+    actionText: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -283,7 +306,11 @@ fun AgentTreeHeader(
             }
             StateCounts(counts, waiting, lighter)
             if (onMonitor != null) { Spacer(Modifier.width(Tokens.Space.xs)); HeadingAction(PhIcons.Gauge, stringResource(R.string.designsystem_machine_monitor), onMonitor) }
-            if (onAction != null) { Spacer(Modifier.width(Tokens.Space.xs)); HeadingAction(actionIcon ?: PhIcons.CaretRight, actionLabel ?: stringResource(R.string.designsystem_details), onAction) }
+            if (onAction != null) {
+                Spacer(Modifier.width(Tokens.Space.xs))
+                if (actionText != null) JTextButton(actionText, onAction)
+                else HeadingAction(actionIcon ?: PhIcons.CaretRight, actionLabel ?: stringResource(R.string.designsystem_details), onAction)
+            }
         }
     }
 }
@@ -315,6 +342,7 @@ fun AgentSpaceHeader(
     menu: (@Composable () -> Unit)? = null,
     icon: PhIcon? = null,
     kind: String = stringResource(R.string.designsystem_space),
+    qualifier: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val foldState = stringResource(if (folded) R.string.designsystem_folded else R.string.designsystem_expanded)
@@ -330,7 +358,14 @@ fun AgentSpaceHeader(
         icon?.let { JIcon(it, kind, size = Caret, tint = palette.ink2); Spacer(Modifier.width(Tokens.Space.xs)) }
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                title, style = if (quiet) type.callout else type.label, color = if (quiet) palette.ink2 else palette.ink,
+                buildAnnotatedString {
+                    append(title)
+                    if (qualifier != null) withStyle(SpanStyle(color = palette.ink3, fontWeight = FontWeight.Normal)) {
+                        append(" · ")
+                        append(qualifier)
+                    }
+                },
+                style = if (quiet) type.callout else type.label, color = if (quiet) palette.ink2 else palette.ink,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
             )
             flags.forEach { Spacer(Modifier.width(Tokens.Space.xs)); JIcon(it.icon, it.label, size = Caret, tint = palette.ink3) }
@@ -487,6 +522,10 @@ fun AgentRow(
     style: AgentRowStyle = AgentRowStyle.Avatar,
     /** A folded child's request must stay visible even when Board's metadata normally takes the preview's line. */
     showPreviewWithMetadata: Boolean = false,
+    /** Single-line subagent rollup under the parent row; tapping opens Session Overview's Subagents section. */
+    subagent: RowSubagent? = null,
+    /** An unread side session keeping this parent row Unread (#13524); null leaves the row unchanged. */
+    sideUnread: RowSideUnread? = null,
     end: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -505,7 +544,8 @@ fun AgentRow(
     val start = if (board) Step * depth else (Step * depth + (Caret - mark) / 2).coerceAtLeast(None)
     val gap = if (avatar) AvatarGap else Tokens.Space.s - Tokens.Space.xxs
     val hasMetadata = note != null || facts.isNotEmpty()
-    val boardMetadata = board && hasMetadata && !compact
+    val hasSubagent = subagent != null && !compact
+    val boardMetadata = board && (hasMetadata || hasSubagent) && !compact
     val statusLabel = stringResource(shown.labelRes)
     val press = Modifier.onSecondaryClick(onLongClick).combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
         // Compact rows and Board's two-line metadata rows have no visible state line: TalkBack still says it (#3902).
@@ -518,12 +558,12 @@ fun AgentRow(
     val click = Modifier.selectedRow(selected).then(press)
     if (glass && parts.leading == AgentRowLeading.Dot) {
         TwoLineRow(title, shown, strong, muted, waiting, depth, position, preview, time, statusText, label, launcher, flags, note, facts,
-            source, agentMark, place, branch, modifier.then(click), end)
+            source, agentMark, place, branch, sideUnread, subagent, onLongClick, modifier.then(click), end)
         return
     }
     if (glass && parts.card) {
         StateCardRow(title, shown, strong, muted, waiting, depth, preview, time, statusText, label, launcher, flags, note, facts, source,
-            agentMark, place, selected, modifier, press, end)
+            agentMark, place, selected, sideUnread, subagent, onLongClick, modifier, press, end)
         return
     }
     val text: @Composable ColumnScope.() -> Unit = {
@@ -562,8 +602,13 @@ fun AgentRow(
                     Spacer(Modifier.width(Tokens.Space.s))
                     SourceTag(source)
                 } else if (line.isNotEmpty()) lineText()
+            } else statusText?.let {
+                // Board's metadata row keeps its state word (#15397): under a phase section it is the reason (Awaiting
+                // reply, Usage limit reached), which the section's title no longer says.
+                Text(it, style = type.caption.copy(fontWeight = FontWeight.Medium), color = tone.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        if (sideUnread != null) SideUnreadLine(sideUnread, tone)
     }
     // a branch hangs off its initiator one step up: a hairline down from under that row's mark
     val guide = if (!branch) Modifier else Modifier.drawBehind {
@@ -590,7 +635,8 @@ fun AgentRow(
             }
             if (boardMetadata) {
                 val indent = (if (agentMark != null) Tokens.Space.s + Caret else None) + Holder + Tokens.Space.m
-                RowMetadata(note, facts, indent, Modifier.padding(bottom = Tokens.Space.s - Tokens.Space.xxs))
+                if (hasMetadata) RowMetadata(note, facts, indent, Modifier.padding(bottom = if (hasSubagent) None else Tokens.Space.s - Tokens.Space.xxs))
+                if (hasSubagent && subagent != null) RowSubagentLine(subagent, indent, onLongClick, Modifier.padding(bottom = Tokens.Space.s - Tokens.Space.xxs))
             }
         }
         return
@@ -603,21 +649,24 @@ fun AgentRow(
             .stableAlpha(if (muted) 0.72f else 1f),
     ) {
         Row(
-            Modifier.padding(start = start, top = Tokens.Space.s, bottom = if ((hasMetadata || placeLine) && !compact) None else Tokens.Space.s),
+            Modifier.padding(start = start, top = Tokens.Space.s, bottom = if ((hasMetadata || hasSubagent || placeLine) && !compact) None else Tokens.Space.s),
             verticalAlignment = if (compact) Alignment.CenterVertically else Alignment.Top,
         ) {
-            if (avatar) AgentAvatar(requireNotNull(agentMark), shown, waiting) else {
+            if (avatar) AgentAvatar(requireNotNull(agentMark), shown, waiting, Modifier.padding(top = Tokens.Space.xs)) else {
                 // The agent's mark before its state (#6390): what runs there, then how it is doing.
                 agentMark?.let { Box(Modifier.height(mark), contentAlignment = Alignment.Center) { JAgentMark(it) }; Spacer(Modifier.width(Tokens.Space.xs)) }
                 Box(Modifier.size(mark), contentAlignment = Alignment.Center) { JStatusMark(shown) }
             }
             Spacer(Modifier.width(gap))
-            Column(Modifier.weight(1f).padding(top = if (compact) None else Tokens.Space.xxs), content = text)
+            Column(Modifier.weight(1f).padding(top = if (compact || avatar) None else Tokens.Space.xxs), content = text)
             end?.let { Box(Modifier.align(Alignment.CenterVertically)) { it() } }
         }
+        val metaIndent = (if (agentMark != null && !avatar) Caret + Tokens.Space.xs else None) + mark + gap
         if (hasMetadata && !compact) {
-            val indent = (if (agentMark != null && !avatar) Caret + Tokens.Space.xs else None) + mark + gap
-            RowMetadata(note, facts, indent, Modifier.padding(start = start, bottom = if (placeLine) None else Tokens.Space.s))
+            RowMetadata(note, facts, metaIndent, Modifier.padding(start = start, bottom = if (hasSubagent || placeLine) None else Tokens.Space.s))
+        }
+        if (hasSubagent && subagent != null) {
+            RowSubagentLine(subagent, metaIndent, onLongClick, Modifier.padding(start = start, bottom = if (placeLine) None else Tokens.Space.s))
         }
         if (placeLine) PlaceLine(requireNotNull(place), source, Modifier.padding(start = start + mark + gap, top = Tokens.Space.xs, bottom = Tokens.Space.s))
     }
@@ -689,7 +738,7 @@ private fun TwoLineRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, position: GroupPosition,
     preview: String?, time: String?, statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>,
     note: RowNote?, facts: List<RowFact>, source: RowSource?, agentMark: AgentMarkSpec?, place: RowPlace?, branch: Boolean,
-    modifier: Modifier, end: (@Composable () -> Unit)?,
+    sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?, modifier: Modifier, end: (@Composable () -> Unit)?,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -697,6 +746,7 @@ private fun TwoLineRow(
     val start = Step * depth
     val words = start + Caret + TwoLineGap
     val hasMetadata = note != null || facts.isNotEmpty()
+    val hasSubagent = subagent != null
     // a branch hangs off its initiator one step up: a hairline down from under that row's dot
     val guide = if (!branch) Modifier else Modifier.drawBehind {
         val x = (Step * (depth - 1) + Caret / 2).toPx()
@@ -707,7 +757,7 @@ private fun TwoLineRow(
             .drawBehind { if (!position.first) drawLine(palette.line, Offset(words.toPx(), 0f), Offset(size.width, 0f), Hairline.toPx()) }
             .stableAlpha(if (muted) 0.72f else 1f),
     ) {
-        Row(Modifier.padding(start = start, top = Tokens.Space.s, bottom = if (hasMetadata) None else Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = start, top = Tokens.Space.s, bottom = if (hasMetadata || hasSubagent) None else Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
                 StyledTitleLine(title, strong, muted, label, launcher, flags, agentMark, time, leading = {
                     Box(Modifier.width(Caret), contentAlignment = Alignment.Center) { RowStateDot(shown, waiting) }
@@ -727,10 +777,12 @@ private fun TwoLineRow(
                     }
                     source?.let { Spacer(Modifier.width(Tokens.Space.s)); SourceTag(it) }
                 }
+                if (sideUnread != null) SideUnreadLine(sideUnread, tone, Modifier.padding(start = Caret + TwoLineGap))
             }
             end?.let { Box { it() } }
         }
-        if (hasMetadata) RowMetadata(note, facts, Caret + TwoLineGap, Modifier.padding(start = start, bottom = Tokens.Space.s))
+        if (hasMetadata) RowMetadata(note, facts, Caret + TwoLineGap, Modifier.padding(start = start, bottom = if (hasSubagent) None else Tokens.Space.s))
+        if (subagent != null) RowSubagentLine(subagent, Caret + TwoLineGap, onLongClick, Modifier.padding(start = start, bottom = Tokens.Space.s))
     }
 }
 
@@ -745,7 +797,8 @@ private fun TwoLineRow(
 private fun StateCardRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, preview: String?, time: String?,
     statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>, note: RowNote?, facts: List<RowFact>, source: RowSource?,
-    agentMark: AgentMarkSpec?, place: RowPlace?, selected: Boolean, modifier: Modifier, press: Modifier, end: (@Composable () -> Unit)?,
+    agentMark: AgentMarkSpec?, place: RowPlace?, selected: Boolean, sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?,
+    modifier: Modifier, press: Modifier, end: (@Composable () -> Unit)?,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -773,13 +826,90 @@ private fun StateCardRow(
         preview?.takeIf { it.isNotBlank() }?.let {
             Text(it.replace('\n', ' '), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
+        if (sideUnread != null) SideUnreadLine(sideUnread, tone)
         if (note != null || facts.isNotEmpty()) RowMetadata(note, facts, None, Modifier.padding(top = None))
+        if (subagent != null) RowSubagentLine(subagent, None, onLongClick)
         if (statusText != null || place != null || source != null) Row(verticalAlignment = Alignment.CenterVertically) {
             statusText?.let {
                 Text(it, style = type.caption.copy(fontWeight = FontWeight.Medium), color = tone.text, maxLines = 1)
                 Spacer(Modifier.width(Tokens.Space.s))
             }
             PlaceLine(place ?: RowPlace(), source, Modifier.weight(1f))
+        }
+    }
+}
+
+/**
+ * Unread side-session indicator under a parent row's title (#13524): the [PersonaIcons.sideSessions] mark, the most
+ * recent unread side's label, and an optional "+N" count in the unread tint. When [RowSideUnread.onClick] is set,
+ * tapping it opens that side session directly without triggering the parent row.
+ */
+@Composable
+private fun SideUnreadLine(sideUnread: RowSideUnread, tone: StatusColors, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(PersonaTheme.shapes.chip)
+    val interactive = sideUnread.onClick != null
+    val tap = sideUnread.onClick?.let {
+        Modifier.clickable(role = Role.Button, onClickLabel = sideUnread.clickLabel, onClick = it)
+    } ?: Modifier
+    Row(
+        modifier
+            .then(if (interactive) Modifier.minimumInteractiveComponentSize() else Modifier.padding(top = Tokens.Space.xxs))
+            .clip(shape)
+            .then(if (interactive) Modifier.background(tone.tint) else Modifier)
+            .then(tap)
+            .semantics(mergeDescendants = true) { contentDescription = sideUnread.spoken }
+            .then(if (interactive) Modifier.padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        JIcon(PersonaIcons.sideSessions, null, size = Caret, tint = tone.text, decorative = true)
+        Spacer(Modifier.width(Tokens.Space.xs))
+        Text(
+            sideUnread.label,
+            Modifier.weight(1f, fill = false),
+            style = PersonaTheme.type.caption.copy(fontWeight = FontWeight.Medium),
+            color = tone.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        sideUnread.more?.let { extra ->
+            Spacer(Modifier.width(Tokens.Space.xs))
+            Text(
+                extra,
+                style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold),
+                color = tone.text,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        if (interactive) {
+            Spacer(Modifier.width(Tokens.Space.xxs))
+            JIcon(PhIcons.CaretRight, null, size = Caret, tint = tone.text, decorative = true)
+        }
+    }
+}
+
+/** Single-line subagent rollup subtitle under a parent row: attention icon/color for Needs you, working mark for Running. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RowSubagentLine(subagent: RowSubagent, indent: Dp, onLongClick: (() -> Unit)? = null, modifier: Modifier = Modifier) {
+    val palette = PersonaTheme.palette
+    val tap = subagent.onClick?.let { click ->
+        Modifier.onSecondaryClick(onLongClick).combinedClickable(role = Role.Button, onClick = click, onLongClick = onLongClick)
+    } ?: Modifier
+    Row(
+        modifier.padding(start = indent, top = Tokens.Space.xxs).then(tap),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+    ) {
+        if (subagent.needsYou) {
+            JIcon(persona.core.designsystem.icons.PersonaIcons.agents, null, size = Tokens.Size.markS,
+                tint = palette.needsYou.text, decorative = true)
+            Text(subagent.text, style = PersonaTheme.type.caption.copy(fontWeight = FontWeight.Medium),
+                color = palette.needsYou.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else {
+            JStatusDot(Status.Working, breathes = false)
+            Text(subagent.text, style = PersonaTheme.type.caption.copy(fontWeight = FontWeight.Normal),
+                color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -930,36 +1060,78 @@ private fun HolderGlyph(status: Status) {
         Status.NeedsYou -> JIcon(PhIcons.Hand, null, size = Caret, tint = ink, selected = true)
         Status.Unread -> JIcon(PhIcons.Check, null, size = Caret, tint = ink)
         Status.Offline -> JIcon(PhIcons.Power, null, size = Caret, tint = ink)
+        Status.Error -> JIcon(PhIcons.WarningCircle, null, size = Caret, tint = ink, selected = true)
         else -> JIcon(PhIcons.Checks, null, size = Caret, tint = ink)
     }
 }
 
 /**
- * Glass's leading mark on an Agents row (iOS `AgentAvatar`, #4338 A9): the agent's mark in a round well, its state on the
- * well's corner, the clock for one that only waits in the background ([waiting]). The corner is rimmed by a ring cut out of
- * the well, so it reads apart from the well on whatever the row sits on (the page, a repository's card, a selected row's
- * plate), as iOS rims it in the row's own background. TalkBack hears the mark's agent; the row says the state.
+ * Glass's leading mark on an Agents row (iOS `AgentAvatar`, #4338 A9): bare colored Agent mark (or optional circular
+ * backdrop), its bottom-end hosting engine (or CLI `</>`) badge drawn outside the offscreen layer so overhanging corners
+ * never clip, and its live state (`JStatusDot` or background-waiting clock) at the top-end corner, both punched out of
+ * the mark layer cleanly.
  */
 @Composable
-private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean) {
+private fun AgentAvatar(mark: AgentMarkSpec, status: Status, waiting: Boolean, modifier: Modifier = Modifier) {
     val palette = PersonaTheme.palette
+    val styleStore = LocalAppStyleStore.current
+    val backdrop by styleStore?.agentIconBackdrop?.collectAsState() ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(AgentIconBackdrop.None) }
+    val showEngineBadge by styleStore?.agentEngineBadge?.collectAsState() ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val corner = Tokens.Size.dotXL + AvatarRim * 2
-    Box(Modifier.size(AvatarWell)) {
+    val engine = if (showEngineBadge) mark.hostingEngine else null
+    val enginePainter = rememberHostingEnginePainter(engine)
+    val engineBadge = engineBadgeSize(AvatarMark)
+    val spoken = agentMarkSpoken(mark, showEngineBadge)
+    Box(modifier.size(AvatarWell), contentAlignment = Alignment.Center) {
         Box(
-            Modifier.matchParentSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            Modifier.matchParentSize()
+                .clearAndSetSemantics { contentDescription = spoken }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawWithContent {
                     drawContent()
                     val radius = corner.toPx() / 2
-                    val center = Offset(size.width - radius + AvatarRim.toPx(), size.height - radius + AvatarRim.toPx())
+                    val rimPx = AvatarRim.toPx()
+                    val cx = if (rtl) radius - rimPx else size.width - radius + rimPx
+                    val center = Offset(cx, radius - rimPx)
                     drawCircle(palette.ink, radius, center, blendMode = BlendMode.Clear)
-                }
-                .clip(CircleShape).background(palette.sunken),
+                    if (engine != null) {
+                        val badgePx = engineBadge.toPx()
+                        val badgeLeft = if (rtl) -rimPx else size.width - badgePx + rimPx
+                        val badgeTop = size.height - badgePx + rimPx
+                        val haloPx = maxOf(Tokens.Size.lineMedium.toPx(), badgePx * EngineCutoutHaloShare)
+                        drawHostingEngineCutout(enginePainter, badgePx, badgeLeft, badgeTop, haloPx, palette.ink)
+                    }
+                },
             contentAlignment = Alignment.Center,
-        ) { JAgentMark(mark, size = AvatarMark) }
-        Box(Modifier.align(Alignment.BottomEnd).offset(AvatarRim, AvatarRim).size(corner), contentAlignment = Alignment.Center) {
+        ) {
+            if (backdrop == AgentIconBackdrop.Circle) {
+                Box(
+                    Modifier.matchParentSize().clip(CircleShape)
+                        .background(palette.surfaceStrong)
+                        .border(Hairline, palette.line, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) { JAgentMarkGlyph(mark, size = Tokens.Size.iconXS) }
+            } else {
+                JAgentMarkGlyph(mark, size = AvatarMark)
+            }
+        }
+        Box(Modifier.align(Alignment.TopEnd).offset(AvatarRim, -AvatarRim).size(corner), contentAlignment = Alignment.Center) {
             if (waiting) JIcon(persona.core.designsystem.icons.PersonaIcons.backgroundWaiting, null, size = corner,
                 tint = palette.backgroundWaiting.dot, decorative = true)
             else JStatusDot(status, size = Tokens.Size.dotXL)
+        }
+        if (engine != null) {
+            JHostingEngineBadge(
+                engine,
+                size = engineBadge,
+                modifier = Modifier.align(Alignment.BottomEnd).offset(AvatarRim, AvatarRim),
+            )
+        } else if (mark.surface == AgentSurface.Cli) {
+            JAgentCliBadge(
+                if (backdrop == AgentIconBackdrop.Circle) Tokens.Size.iconXS else AvatarMark,
+                modifier = Modifier.align(Alignment.BottomEnd).offset(AvatarRim, AvatarRim),
+            )
         }
     }
 }

@@ -18,6 +18,8 @@ export interface HubNotice {
   card?: string;
   title: string;
   body: string;
+  /** The exact occurrence the event announced; absent from an older hub. */
+  created_at?: string;
   /** Where clicking it goes, a path of lib/router.ts. */
   path: string;
   /** Under this browser's "When something needs you" switch, as the hub's push is under the device's (`input`). */
@@ -51,15 +53,17 @@ function digest(text: string): string {
 export function hubNotice(msg: Record<string, unknown>, followed: (key: string) => boolean, cards: readonly Interaction[]): HubNotice | undefined {
   const kind = str(msg.kind);
   const mid = str(msg.machine_id), sid = str(msg.session_id), ixId = str(msg.interaction_id), id = str(msg.id);
+  const occurrence = str(msg.interaction_created_at) || undefined;
   const title = str(msg.title).trim(), subtitle = str(msg.subtitle).trim(), text = str(msg.body).trim();
   const words = { title: title || subtitle || "Persona", body: [title ? subtitle : "", text].filter(Boolean).join("\n") };
   const at = mid && sid ? `/s/${encodeURIComponent(mid)}/${encodeURIComponent(sid)}` : "";
   if (kind === "interaction" || kind === "reply") {
     if (!sid) return undefined;
     const ix = ixId ? cards.find((c) => c.id === ixId) : undefined;
+    if (occurrence && ix?.created_at && ix.created_at !== occurrence) return undefined;
     const key = ix ? homeKey(ix) : `${mid}/${sid}`;
     if (followed(key)) return undefined;
-    return { ...words, tag: `${key}#needs`, key, card: ixId || undefined, path: at || "/", needs: true, hush: true, manager: ix?.manager };
+    return { ...words, tag: `${key}#needs`, key, card: ixId || undefined, ...(occurrence ? { created_at: occurrence } : {}), path: at || "/", needs: true, hush: true, manager: ix?.manager };
   }
   if (kind !== "assistant" && kind !== "alert") return undefined;
   const todo = msg.todo && typeof msg.todo === "object" ? (msg.todo as Record<string, unknown>) : undefined;
@@ -70,6 +74,9 @@ export function hubNotice(msg: Record<string, unknown>, followed: (key: string) 
     return { ...words, tag: `todo:${todoId}`, key, path: `/todos/${encodeURIComponent(todoId)}`, needs: true, hush: true, manager: str(todo?.manager) || undefined };
   }
   const tag = id ? `alert:${id}` : `${kind}:${digest([mid, sid, title, subtitle, text].join("\n"))}`;
-  // notify_user and the assistant's pushes go to every device (no "Needs you" switch); an alert is under it (notify_api.go)
-  return { ...words, tag, key, path: at || "/", needs: kind === "alert", hush: false };
+  // notify_user and the assistant's pushes go to every device (no "Needs you" switch); an alert is under it (notify_api.go);
+  // a push that names its page (`link`, an app path the hub checked: assistantwire.PushLinkOK) opens it (#19126)
+  const link = str(msg.link);
+  const page = /^\/(?!\/)[\w/.~-]+$/.test(link) && !link.includes("/../") ? link : "";
+  return { ...words, tag, key, path: page || at || "/", needs: kind === "alert", hush: false };
 }

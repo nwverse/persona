@@ -34,6 +34,7 @@ import persona.core.navigation.ChatRoute
 import persona.core.navigation.Navigator
 import persona.core.navigation.RouteSource
 import persona.core.navigation.TodoDetailRoute
+import persona.core.inbox.*
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "zh-w400dp-h900dp-mdpi")
@@ -83,7 +84,7 @@ class InboxLineSectionTest {
         assertEquals(null, landing.pending)
         landing.drawn = 1
         rule.onNodeWithText("Parent", substring = true).performClick()
-        assertEquals(persona.core.domain.inbox.InboxBar.Landing("done", false), landing.pending)
+        assertEquals(persona.core.domain.inbox.InboxBar.Landing("done"), landing.pending)
     }
 
     @Test fun unlinkTargetsThePairSLowerItemRefreshesAndShowsTheExactSuccessWords() {

@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"path/filepath"
+	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,13 +31,24 @@ func (m fleetMachine) isAssistant(sess proto.Session) bool {
 	return isAssistantSession(&sess, m.assistantCwd(), m.manager)
 }
 
-// fleetMachines are the machines the devices carry.
-func (s *Service) fleetMachines() []fleetMachine {
+// fleetMachines enumerates machines for fleet publication and live display.
+func (s *Service) fleetMachines() []fleetMachine { return s.listFleetMachines(true) }
+
+// strictFleetMachines enumerates machines for callers that use their identities or reach their nodes.
+func (s *Service) strictFleetMachines() []fleetMachine { return s.listFleetMachines(false) }
+
+func (s *Service) listFleetMachines(useLastGood bool) []fleetMachine {
 	if s.devs == nil {
 		return nil
 	}
+	var list []devices.Summary
+	if d, ok := s.devs.(*logicalDevices); ok && useLastGood {
+		list = d.listMachines(true)
+	} else {
+		list = s.devs.List()
+	}
 	var out []fleetMachine
-	for _, d := range s.devs.List() {
+	for _, d := range list {
 		out = append(out, fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, manager: s.id})
 	}
 	return out
@@ -45,10 +58,20 @@ func (s *Service) fleetMachines() []fleetMachine {
 // are asked for that one machine: every list a node sends asks several times, and building every machine's summary
 // to pick one read each machine's trust and connection for nothing.
 func (s *Service) fleetMachine(id string) (fleetMachine, bool) {
+	return s.fleetMachineByID(id, false)
+}
+
+func (s *Service) fleetMachineByID(id string, useLastGood bool) (fleetMachine, bool) {
 	if s.devs == nil || id == "" {
 		return fleetMachine{}, false
 	}
-	d, ok := s.devs.Summary(id)
+	var d devices.Summary
+	var ok bool
+	if logical, wrapped := s.devs.(*logicalDevices); wrapped && useLastGood {
+		d, ok = logical.machineSummary(id, true)
+	} else {
+		d, ok = s.devs.Summary(id)
+	}
 	if !ok {
 		return fleetMachine{}, false
 	}
@@ -90,14 +113,52 @@ func (s *Service) nodeSession(machine, id string) (proto.Session, bool) {
 	return s.devs.Session(machine, id)
 }
 
-// nodeSessions are a machine's sessions as its node listed them: a copy of the whole list, the caller's own. A caller
-// that keeps a few rows, or only asks whether one is there, reads them with nodeSessionsWhere instead.
-func (s *Service) nodeSessions(machine string) []proto.Session {
-	if s.devs == nil {
-		return nil
+// assistantCwdConversation: machine's node lists session in this manager's assistant directory (isAssistant). The
+// availability metrics ask so of a conversation they have not seen an input for (availability/availability.go);
+// listedAssistant takes the hub's own mark on a decorated row as well.
+func (s *Service) assistantCwdConversation(machine, session string) bool {
+	m, ok := s.fleetMachine(machine)
+	if !ok {
+		return false
 	}
-	list, _ := s.devs.Sessions(machine)
-	return list
+	c, ok := s.nodeSession(machine, session)
+	return ok && (m.isAssistant(c) || s.isStartedAssistant(context.Background(), machine, m, &c))
+}
+
+// listedAssistant says whether machine's node lists session as one of this manager's assistant conversations: a node
+// never marks its rows, the manager tells them by their directory (isAssistant) or persisted start origin.
+func (s *Service) listedAssistant(machine, session string) bool {
+	row, listed := s.nodeSession(machine, session)
+	m, ok := s.fleetMachine(machine)
+	return listed && (row.Assistant || ok && m.isAssistant(row) || s.isStartedAssistant(context.Background(), machine, m, &row))
+}
+
+var errUnknownSessionList = errors.New("machine session list unavailable")
+
+// nodeSessions copies a machine's whole list, reusing buf's array when supplied. The result is
+// known when the read succeeded, including when it confirmed the machine is absent.
+func (s *Service) nodeSessions(machine string, buf []proto.Session, useLastGood bool) ([]proto.Session, bool) {
+	if s.devs == nil {
+		return buf[:0], true
+	}
+	if d, ok := s.devs.(*logicalDevices); ok {
+		list, found, err := d.readSessions(machine, useLastGood)
+		if err != nil {
+			return buf[:0], false
+		}
+		if buf != nil {
+			list = append(buf[:0], list...)
+		}
+		return list, found || !d.Devices.Has(machine)
+	}
+	var list []proto.Session
+	var found bool
+	if buf == nil {
+		list, found = s.devs.Sessions(machine)
+	} else {
+		list, found = s.devs.AppendSessions(buf[:0], machine)
+	}
+	return list, found || !s.devs.Has(machine)
 }
 
 // nodeSessionsWhere are those of a machine's sessions keep accepts, copied out without the rest (Devices.SessionsWhere:
@@ -113,22 +174,40 @@ func (s *Service) nodeSessionsWhere(machine string, keep func(*proto.Session) bo
 	return kept, listed
 }
 
-// assistantSessions are this manager's assistant's conversations on machine m (isAssistant), copied out of its node's
-// list without the rest: a machine can list thousands of coding sessions beside them.
-func (s *Service) assistantSessions(m fleetMachine) []proto.Session {
+// assistantSessions are this manager's assistant's conversations on machine m, copied out of its node's
+// list without the rest: a machine can list thousands of coding sessions beside them. Keep logical
+// placeholders whose authoritative space is known and background-supervisor matches in parity with
+// decorateInventory so GET /api/v1/assistant lists every unarchived conversation that belongs in the
+// requested space while failing closed when a placeholder's space cannot be determined.
+func (s *Service) assistantSessions(ctx context.Context, m fleetMachine) []proto.Session {
 	if s.devs == nil {
 		return nil
 	}
 	dir := m.assistantCwd()
-	list, _ := s.devs.SessionsWhere(m.ID, func(sess *proto.Session) bool { return isAssistantSession(sess, dir, m.manager) })
-	return list
+	bgMatch := s.backgroundMatcher(ctx, m.ID)
+	startedMatch := s.startedAssistantMatcher(ctx, m)
+	list, _ := s.devs.SessionsWhere(m.ID, func(sess *proto.Session) bool {
+		return (sess.LogicalPlaceholder && sess.Assistant) || isAssistantSession(sess, dir, m.manager) || bgMatch.matches(sess) || startedMatch.Matches(sess)
+	})
+	out := list[:0]
+	for i := range list {
+		if list[i].LogicalPlaceholder {
+			sp, known := s.logicalRowSpace(ctx, list[i])
+			if !known {
+				continue
+			}
+			list[i].Space = sp
+		}
+		out = append(out, list[i])
+	}
+	return out
 }
 
 // placeCard places a card of one of this manager's headless conversations in the conversation's directory, where
 // it started (its row), rather than where the hook ran: Claude Code gives a hook the shell's directory after the
 // model's `cd`, and a health conversation's card from health/reports or /tmp went to the lock screen and the channels
 // in full (#2368). Every node lists a running headless conversation in its start directory, so this holds for older
-// nodes too. A hook directory inside a health space stays (identity.CardCwd): a mix-up can only hide more. A card
+// nodes too. A hook directory inside a space stays (identity.CardCwd): a mix-up can only hide more. A card
 // with no listed row, or an agent's, keeps its own.
 func (s *Service) placeCard(ix *proto.Interaction) {
 	if ix.SessionID == "" {
@@ -143,34 +222,55 @@ func (s *Service) placeCard(ix *proto.Interaction) {
 	}
 }
 
-// isMeetingRoomCwd checks whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).
-func isMeetingRoomCwd(cwd string) bool {
-	if cwd == "" {
-		return false
+// startedAssistantMatcher precomputes a lock-free matcher for headless non-guest custom-cwd conversations
+// started by this manager on m (originByStart), safe to evaluate inside SessionsWhere and decorateInventory.
+func (s *Service) startedAssistantMatcher(ctx context.Context, m fleetMachine) sessionauth.StartedMatcher {
+	if m.ID == "" {
+		return sessionauth.StartedMatcher{}
 	}
-	clean := filepath.Clean(filepath.ToSlash(identity.NodePath(cwd))) // a Windows node's too, on any hub (#6419)
-	parent := filepath.Base(filepath.Dir(clean))
-	if parent != "guest-meeting" {
-		return false
+	s.origins.mu.Lock()
+	var ids map[string]struct{}
+	if s.originsLocked(ctx) {
+		for id, o := range s.origins.m {
+			if o != nil && o.By == originByStart && s.sameMachine(m.ID, o.MachineID) {
+				if ids == nil {
+					ids = map[string]struct{}{}
+				}
+				ids[id] = struct{}{}
+			}
+		}
 	}
-	name := filepath.Base(clean)
-	return name != "" && name != "." && name != "/"
+	s.origins.mu.Unlock()
+	if len(ids) == 0 {
+		return sessionauth.StartedMatcher{}
+	}
+	s.guests.mu.Lock()
+	if err := s.guestsLocked(ctx); err != nil {
+		s.guests.mu.Unlock()
+		return sessionauth.StartedMatcher{}
+	}
+	for id := range ids {
+		if s.guests.m[id] != nil {
+			delete(ids, id)
+		}
+	}
+	s.guests.mu.Unlock()
+	return sessionauth.NewStartedMatcher(ids, s.id, m.Home, m.DataDir)
 }
 
-// isAssistantSession identifies manager's headless conversations in its directory dir, its health space's,
-// or a meeting room guest conversation (guest-meeting/<id>, #6048). A host pane is stronger evidence than
-// a shared working directory. Another manager's directory, left on a machine moved away from it, is not
-// this one's (docs/assistant/managers.md "Directories on a computer").
+func (s *Service) isStartedAssistant(ctx context.Context, machine string, m fleetMachine, sess *proto.Session) bool {
+	if sess == nil || sess.SessionID == "" || sess.PaneID != "" || sess.Cwd == "" {
+		return false
+	}
+	if !s.startedAssistantOn(ctx, machine, sess.SessionID) {
+		return false
+	}
+	_, guest, err := s.guestOf(ctx, machine, sess.SessionID)
+	return err == nil && sessionauth.IsStartedAssistantSession(sess, s.id, m.Home, m.DataDir, true, guest)
+}
+
+func isMeetingRoomCwd(cwd string) bool { return sessionauth.IsMeetingRoomCwd(cwd) }
+
 func isAssistantSession(sess *proto.Session, dir, manager string) bool {
-	if sess.PaneID != "" || sess.Cwd == "" {
-		return false
-	}
-	if isMeetingRoomCwd(sess.Cwd) || sess.Origin == OriginMeeting {
-		return true
-	}
-	if dir == "" {
-		return false
-	}
-	// The working directory may go through a symlinked home; runtimes and offline assistants have no host pane.
-	return sess.Cwd == dir || identity.IsAssistantDirOf(sess.Cwd, manager)
+	return sessionauth.IsAssistantSession(sess, dir, manager)
 }

@@ -128,7 +128,15 @@ func (s *Service) nameTodoLater(ctx context.Context, id, from, prompt string) {
 		defer s.todos.titling.Done()
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
-		to := s.todoTitleFromModel(ctx, prompt)
+		to := s.todoTitleWithin(ctx, prompt, func(ctx context.Context) (*ai.Client, time.Time, error) {
+			// The budget runs from the start of resolution. Resolution keeps the API budget (15 s) as before; only
+			// a title that resolved to a launcher gets the longer deadline, counted from the same start.
+			start := time.Now()
+			rctx, cancel := context.WithTimeout(ctx, todoTitleTimeout)
+			defer cancel()
+			model, timeout, err := s.laterTodoTitleModel(rctx)
+			return model, start.Add(timeout), err
+		})
 		if to == "" || to == from {
 			return
 		}
@@ -140,9 +148,42 @@ func (s *Service) nameTodoLater(ctx context.Context, id, from, prompt string) {
 	}()
 }
 
-// todoTitleFromModel is the small-task model's title for a task with this prompt; "" when there is no model, it
-// fails or says nothing usable (the todo keeps the title it has).
+// How long the model may take for a to-do's title: todoTitleTimeout where a caller waits (the retitle route) and on
+// an API connection; todoTitleLauncherTimeout in the background (nameTodoLater) on a launcher, where a request can
+// start the CLI first (agy runs that answered took 12 to 48 s in #13443's logs). It stays inside nameTodoLater's
+// minute.
+const (
+	todoTitleTimeout         = 15 * time.Second
+	todoTitleLauncherTimeout = 50 * time.Second
+)
+
+// laterTodoTitleModel is the to-do title's model and budget in the background, from one resolution of todo.title: the
+// budget is chosen by the configuration the call then runs on (longer on a launcher), so a settings change in between
+// cannot give a launcher the API budget. A resolution error is returned as is (the todo keeps its title); it is not
+// retried through a second lookup.
+func (s *Service) laterTodoTitleModel(ctx context.Context) (*ai.Client, time.Duration, error) {
+	client, c, err := s.models().ResolvePurposeClient(ctx, "todo.title", "")
+	if err != nil {
+		return nil, 0, err
+	}
+	timeout := todoTitleTimeout
+	if c.RunLauncher != "" {
+		timeout = todoTitleLauncherTimeout
+	}
+	return client, timeout, nil
+}
+
+// todoTitleFromModel is todoTitleWithin with the budget of a caller that waits (resolution happens inside it).
 func (s *Service) todoTitleFromModel(ctx context.Context, prompt string) string {
+	return s.todoTitleWithin(ctx, prompt, func(context.Context) (*ai.Client, time.Time, error) {
+		return s.models().PurposeModel("todo.title"), time.Now().Add(todoTitleTimeout), nil
+	})
+}
+
+// todoTitleWithin is the small-task model's title for a task with this prompt; "" when there is no model, it fails or
+// says nothing usable (the todo keeps the title it has). pick gives the model and the call's deadline; it runs after
+// the prompt and locale are ready, so the model's budget starts there on both paths.
+func (s *Service) todoTitleWithin(ctx context.Context, prompt string, pick func(context.Context) (*ai.Client, time.Time, error)) string {
 	prompt = strings.TrimSpace(contextBlock.ReplaceAllString(prompt, ""))
 	if prompt == "" {
 		return ""
@@ -150,25 +191,36 @@ func (s *Service) todoTitleFromModel(ctx context.Context, prompt string) string 
 	locale := s.hello(ctx).Locale
 	max := todoTitleMax(locale)
 	language := answerLanguage(locale)
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	// Reasoning models think first: a small max_tokens comes back empty (agents_start.go's tab names).
-	text, err := s.purposeModel("todo.title").Complete(cctx,
-		prompts.RenderTodoTitle(prompts.TodoTitle{Language: language, Max: max}),
-		prompts.RenderTodoTitleInput(cutRunes(prompt, 1500), language), 200)
+	model, deadline, err := pick(ctx)
 	if err != nil {
 		if !ai.IsPaused(err) {
 			s.logf("todo title: %v", err)
 		}
 		return ""
 	}
-	line := ""
-	for l := range strings.SplitSeq(text, "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			line = l
-			break
+	cctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	// Reasoning models think first: a small max_tokens comes back empty (agents_start.go's tab names). Thinking is
+	// switched off for this short naming call, and a cut-off chain-of-thought line is dropped before it can replace
+	// the title (title_guard.go).
+	r, err := model.Chat(cctx, ai.Request{
+		System:          prompts.RenderTodoTitle(prompts.TodoTitle{Language: language, Max: max}),
+		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderTodoTitleInput(cutRunes(prompt, 1500), language)}},
+		MaxTokens:       200,
+		DisableThinking: true,
+	})
+	if err != nil {
+		if !ai.IsPaused(err) {
+			s.logf("todo title: %v", err)
 		}
+		return ""
 	}
+	text := stripTitleThinking(r.Text)
+	if titleReplyIsThinkingLeak(text) {
+		s.logf("todo title: dropped thinking leakage %q", clip(oneLine(r.Text), 80))
+		return ""
+	}
+	line := firstTitleLine(text)
 	line = strings.Trim(line, "「」『』《》\"'“”`* ")
 	return cleanTodoTitle(line, max)
 }
@@ -204,6 +256,7 @@ func (s *Service) retitleTodo(ctx context.Context, id, from, to string) (Todo, b
 	t, doneKeys, ok := s.setTodoRow(id, row, still)
 	s.todos.writing.Unlock()
 	if ok {
+		s.categoryAfterTodoWrite(ctx, id)
 		s.todoRowSet(ctx, doneKeys)
 	}
 	return t, ok, nil
@@ -214,6 +267,11 @@ type TodoRetitle struct {
 	ID       string `json:"id"`
 	OldTitle string `json:"old_title"`
 	NewTitle string `json:"new_title"`
+}
+
+type todoRetitleResponse struct {
+	DryRun bool          `json:"dry_run"`
+	Todos  []TodoRetitle `json:"todos"`
 }
 
 // retitleable: a todo's title is still the one a task gave it before #2775, its prompt's first line cut: longer
@@ -232,57 +290,65 @@ func (s *Service) todoRetitleRoute() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		dry := r.URL.Query().Get("dry_run")
+		out, err := s.retitleTodos(r.Context(), dry != "" && dry != "0" && dry != "false")
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errTodosUnavailable) {
+				status = http.StatusServiceUnavailable
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		dry := r.URL.Query().Get("dry_run")
-		dryRun := dry != "" && dry != "0" && dry != "false"
-		ctx := r.Context()
-		max := todoTitleMax(s.hello(ctx).Locale)
+		apierr.WriteJSON(w, out)
+	})
+}
 
-		var todo []Todo
-		s.todos.mu.RLock()
-		for _, t := range s.todos.todos {
-			if t.Origin != "" && retitleable(t.Title, t.Notes, max) {
-				todo = append(todo, copyTodoLocked(t))
+func (s *Service) retitleTodos(ctx context.Context, dryRun bool) (todoRetitleResponse, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return todoRetitleResponse{}, errTodosUnavailable
+	}
+	max := todoTitleMax(s.hello(ctx).Locale)
+	var todo []Todo
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t.Origin != "" && retitleable(t.Title, t.Notes, max) {
+			todo = append(todo, copyTodoLocked(t))
+		}
+	}
+	s.todos.mu.RUnlock()
+	sort.Slice(todo, func(i, j int) bool { return todo[i].CreatedAt.After(todo[j].CreatedAt) })
+
+	// The model, a few at a time, with the cleaned title as a fallback.
+	names := make([]string, len(todo))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, t := range todo {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if names[i] = s.todoTitleFromModel(ctx, t.Notes); names[i] == "" {
+				names[i] = cleanTodoTitle(t.Notes, max)
 			}
-		}
-		s.todos.mu.RUnlock()
-		sort.Slice(todo, func(i, j int) bool { return todo[i].CreatedAt.After(todo[j].CreatedAt) })
+		})
+	}
+	wg.Wait()
 
-		// The model, a few at a time; the cleaned title when it has none.
-		names := make([]string, len(todo))
-		sem := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-		for i, t := range todo {
-			wg.Go(func() {
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				if names[i] = s.todoTitleFromModel(ctx, t.Notes); names[i] == "" {
-					names[i] = cleanTodoTitle(t.Notes, max)
-				}
-			})
+	out := todoRetitleResponse{DryRun: dryRun, Todos: make([]TodoRetitle, 0, len(todo))}
+	for i, t := range todo {
+		if names[i] == "" || names[i] == t.Title {
+			continue
 		}
-		wg.Wait()
-
-		out := make([]TodoRetitle, 0, len(todo))
-		for i, t := range todo {
-			if names[i] == "" || names[i] == t.Title {
+		if !dryRun {
+			_, ok, err := s.retitleTodo(ctx, t.ID, t.Title, names[i])
+			if err != nil {
+				return todoRetitleResponse{}, err
+			}
+			if !ok { // renamed or deleted meanwhile
 				continue
 			}
-			if !dryRun {
-				_, ok, err := s.retitleTodo(ctx, t.ID, t.Title, names[i])
-				if err != nil {
-					apierr.Write(w, http.StatusInternalServerError, err)
-					return
-				}
-				if !ok { // renamed or deleted meanwhile
-					continue
-				}
-			}
-			out = append(out, TodoRetitle{ID: t.ID, OldTitle: t.Title, NewTitle: names[i]})
 		}
-		apierr.WriteJSON(w, map[string]any{"dry_run": dryRun, "todos": out})
-	})
+		out.Todos = append(out.Todos, TodoRetitle{ID: t.ID, OldTitle: t.Title, NewTitle: names[i]})
+	}
+	return out, nil
 }

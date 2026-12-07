@@ -26,6 +26,7 @@ func restartTyped(f *fakeHerdr) string {
 // resuming the same conversation on its own launcher with --permission-mode bypassPermissions. No tab is opened or
 // closed, and the row is listed as starting meanwhile.
 func TestBypassRestartsAnIdleAgentInIt(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	knownProcess(t, n, 4101)
 	quitsToShell(f, cwd)
@@ -57,6 +58,7 @@ func TestBypassRestartsAnIdleAgentInIt(t *testing.T) {
 // While the agent works the restart waits: nothing is pressed or typed (the running tool call goes on), the row says
 // the restart waits, and once the turn is over the session list starts it.
 func TestBypassRestartWaitsForTheTurnToEnd(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
 	knownProcess(t, n, 4101)
 	f.reset()
@@ -96,6 +98,7 @@ func TestBypassRestartWaitsForTheTurnToEnd(t *testing.T) {
 
 // Picking another mode before the restart ran drops it: the agent keeps running, switched with shift+tab as always.
 func TestAnotherModeDropsAWaitingRestart(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, _, _ := switchNode(t, proto.StatusWorking, nil)
 	knownProcess(t, n, 4101)
 	if err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass}); err != nil {
@@ -181,18 +184,30 @@ func TestModeRestartBackoff(t *testing.T) {
 	}
 }
 
+// A user's cancellation owns the withdrawn try: a no-op completion from it must not publish a done event.
+func TestModeRestartSettleRejectsAWithdrawnTry(t *testing.T) {
+	var s switchShare
+	now := time.Now()
+	s.setRestart("x", proto.ModeBypass, now, 4101, "linux:4101")
+	if s.takeRestart("x", now) == "" {
+		t.Fatal("the restart was not taken")
+	}
+	s.setRestart("x", "", time.Time{}, 0, "")
+	if s.settleRestart("x", proto.ModeBypass, nil, now) {
+		t.Fatal("a withdrawn restart claimed a completion")
+	}
+}
+
 // withProcesses has processAlive answer from the returned switch: run(pid, true) starts a process, run(pid, false) ends it.
 func withProcesses(t *testing.T) (run func(pid int, on bool)) {
 	t.Helper()
 	var mu sync.Mutex
 	alive := map[int]bool{}
-	was := processAlive
-	processAlive = func(pid int, _ string) bool {
+	t.Cleanup(swapProcessAlive(func(pid int, _ string) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return alive[pid]
-	}
-	t.Cleanup(func() { processAlive = was })
+	}))
 	return func(pid int, on bool) {
 		mu.Lock()
 		alive[pid] = on
@@ -225,6 +240,7 @@ func hookedProcess(n *Node, id string, pid int, start string) {
 // before the next try (here at the computer, in its own mode), the pick goes with the old process: the new one is
 // never quit and restarted into Allow All.
 func TestAWaitingBypassRestartGoesWithItsProcess(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
 	run := knownProcess(t, n, 4101)
 	f.reset()
@@ -272,6 +288,7 @@ func TestAWaitingBypassRestartGoesWithItsProcess(t *testing.T) {
 // The claude a restart waits for exits and nothing takes its place: the pick goes at the next look at the session, and
 // the row stops saying a restart waits (#10296).
 func TestAWaitingBypassRestartGoesWhenItsProcessExits(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, _, _ := switchNode(t, proto.StatusWorking, nil)
 	run := knownProcess(t, n, 4101)
 	if err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass}); err != nil {
@@ -280,6 +297,14 @@ func TestAWaitingBypassRestartGoesWhenItsProcessExits(t *testing.T) {
 	if !rowOf(t, n, sidA).BypassPending {
 		t.Fatal("no restart waits")
 	}
+	// A try a listing started may still be under way; one being carried out is left alone (dropGoneRestart).
+	sh := n.switches()
+	waitFor(t, "no try under way", func() bool {
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		r := sh.restarts[sidA]
+		return r == nil || !r.applying
+	})
 	run(4101, false)
 	if rowOf(t, n, sidA).BypassPending || n.switches().restartMode(sidA) != "" {
 		t.Error("the pick outlived the claude it was picked for")

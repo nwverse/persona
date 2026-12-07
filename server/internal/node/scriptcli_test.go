@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -24,12 +25,28 @@ import (
 type scriptHub struct {
 	n    *Node
 	sock string
+	peer *rpc.Peer
 
-	mu        sync.Mutex
-	created   []proto.Interaction
-	notified  []map[string]any
-	cancelled []string
-	larkSent  []proto.LarkSent // what the node's gate proxy told of (lark.sent)
+	mu             sync.Mutex
+	created        []proto.Interaction
+	notified       []map[string]any
+	cancelled      []string
+	codexLists     [][]proto.Interaction
+	decisions      []map[string]any
+	decisionNames  []string
+	decisionAnswer assistantwire.OutsideDecisionReply
+	larkSent       []proto.LarkSent // what the node's gate proxy told of (lark.sent)
+	lark           proto.AssistantLark
+	larkCalls      int
+	larkHook       func(context.Context, proto.AssistantLark) (proto.AssistantLark, error)
+
+	direction      func(context.Context, string, json.RawMessage) (any, error)
+	directionCalls []scriptDirectionCall
+}
+
+type scriptDirectionCall struct {
+	method string
+	params json.RawMessage
 }
 
 func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Interaction) (any, error), notify func() (any, error)) *scriptHub {
@@ -41,7 +58,9 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 	n2hR, n2hW := io.Pipe()
 	h2nR, h2nW := io.Pipe()
 	n.peer = rpc.New("n", n2hW)
+	n.peer.OnRequest = n.handle
 	hub := rpc.New("h", h2nW)
+	h.peer = hub
 	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "interaction.create":
@@ -60,6 +79,41 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			h.notified = append(h.notified, p)
 			h.mu.Unlock()
 			return notify()
+		case "direction.create", "direction.progress", "direction.file", "conversation.quiet_send":
+			h.mu.Lock()
+			h.directionCalls = append(h.directionCalls, scriptDirectionCall{method: method, params: params})
+			h.mu.Unlock()
+			if h.direction != nil {
+				return h.direction(ctx, method, params)
+			}
+			return nil, nil
+		case assistantwire.MethodDeploymentFailure:
+			var p map[string]any
+			_ = json.Unmarshal(params, &p)
+			h.mu.Lock()
+			h.decisions = append(h.decisions, p)
+			h.decisionNames = append(h.decisionNames, method)
+			h.mu.Unlock()
+			return map[string]string{"status": "unowned"}, nil
+		case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
+			var p map[string]any
+			_ = json.Unmarshal(params, &p)
+			h.mu.Lock()
+			h.decisions = append(h.decisions, p)
+			h.decisionNames = append(h.decisionNames, method)
+			answer := h.decisionAnswer
+			h.mu.Unlock()
+			return answer, nil
+		case "assistant.lark":
+			h.mu.Lock()
+			cfg := h.lark
+			hook := h.larkHook
+			h.larkCalls++
+			h.mu.Unlock()
+			if hook != nil {
+				return hook(ctx, cfg)
+			}
+			return cfg, nil
 		case proto.MethodLarkSent:
 			var s proto.LarkSent
 			_ = json.Unmarshal(params, &s)
@@ -71,6 +125,15 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 		return nil, nil
 	}
 	hub.OnEvent = func(method string, params json.RawMessage) {
+		if method == "codex.interactions" {
+			var p struct {
+				Interactions []proto.Interaction `json:"interactions"`
+			}
+			_ = json.Unmarshal(params, &p)
+			h.mu.Lock()
+			h.codexLists = append(h.codexLists, p.Interactions)
+			h.mu.Unlock()
+		}
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -109,6 +172,70 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 		}
 	}()
 	return h
+}
+
+func TestDecisionScriptSocketGetAndWithdraw(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	const id = "odc_example"
+	h.mu.Lock()
+	h.decisionAnswer = assistantwire.OutsideDecisionReply{Decision: &assistantwire.OutsideDecision{ID: id}}
+	h.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	for _, call := range []struct {
+		method string
+		run    func(context.Context, nodeclient.Dialer, string, string) (assistantwire.OutsideDecisionReply, error)
+	}{
+		{"decision.get", nodeclient.DecisionGetNode},
+		{"decision.withdraw", nodeclient.DecisionWithdrawNode},
+	} {
+		reply, err := call.run(ctx, h.dial, id, "w1:p2")
+		if err != nil || reply.Decision == nil || reply.Decision.ID != id {
+			t.Fatalf("%s: %+v, %v", call.method, reply, err)
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.decisionNames) != 2 || h.decisionNames[0] != "decision.get" || h.decisionNames[1] != "decision.withdraw" {
+		t.Fatalf("manager methods: %v", h.decisionNames)
+	}
+	for i, params := range h.decisions {
+		if len(params) != 1 || params["id"] != id {
+			t.Errorf("%s params: %v", h.decisionNames[i], params)
+		}
+	}
+}
+
+func TestDecisionScriptRejectsBeforeForwarding(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	h.n.setBlockedAgentDirs([]string{"/work/blocked"})
+	for _, tc := range []struct {
+		name, method, input, code, message string
+	}{
+		{"malformed raise", "decision.raise", `{"decision":1}`, "invalid_decision", "bad request"},
+		{"empty id", "decision.get", `{"id":""}`, "invalid_decision", "a decision id is required"},
+		{"invalid id", "decision.withdraw", `{"id":1}`, "invalid_decision", "a decision id is required"},
+		{"blocked folder", "decision.raise", `{"decision":{},"cwd":"/work/blocked"}`, "forbidden", "this folder is blocked in Persona"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := assistantwire.OutsideDecisionReply{Code: tc.code, Error: tc.message}
+			if got := h.n.handleDecision(t.Context(), sockRequest{Kind: tc.method, Input: json.RawMessage(tc.input)}); got != want {
+				t.Errorf("reply = %+v, want %+v", got, want)
+			}
+		})
+	}
+	h.n.peer.SuspendCalls()
+	want := assistantwire.OutsideDecisionReply{Code: "unavailable", Error: rpc.ErrSuspended.Error()}
+	if got := h.n.handleDecision(t.Context(), sockRequest{Kind: "decision.get", Input: json.RawMessage(`{"id":"odc_example"}`)}); got != want {
+		t.Errorf("suspended peer reply = %+v, want %+v", got, want)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.decisions) != 0 {
+		t.Fatalf("rejected requests reached the manager: %v", h.decisions)
+	}
 }
 
 // dial is nodeclient.Dialer over the test's socket.
@@ -479,7 +606,7 @@ func TestDialSocketCancel(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	_ = os.MkdirAll(filepath.Join(home, ".persona"), 0o700)
+	_ = os.MkdirAll(filepath.Dir(nodeclient.SocketPath()), 0o700)
 	ln, err := net.Listen("unix", nodeclient.SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -563,7 +690,10 @@ func TestScriptNotify(t *testing.T) {
 	if a["title"] != "Build done" || a["body"] != "all green" || a["level"] != "active" || a["silent"] != true || a["session_id"] != "sess-1" {
 		t.Fatalf("first %v", a)
 	}
-	if b["title"] != "⚠️ Tests failed" || b["level"] != "time-sensitive" || b["silent"] != false {
+	if _, has := a["push_level"]; has {
+		t.Fatalf("plain notify must omit push_level so hub default P1 grading applies: %v", a)
+	}
+	if b["title"] != "⚠️ Tests failed" || b["level"] != "time-sensitive" || b["silent"] != false || b["push_level"] != assistantwire.LevelP0 {
 		t.Fatalf("second %v", b)
 	}
 	if _, has := b["session_id"]; has {
@@ -571,6 +701,34 @@ func TestScriptNotify(t *testing.T) {
 	}
 	if got := len([]rune(b["body"].(string))); got != notifyBodyMost {
 		t.Fatalf("body of %d characters, want it cut to %d", got, notifyBodyMost)
+	}
+}
+
+func TestScriptNotifyPushLevelPrecedence(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	// Explicit P0 without --error keeps active interruption level and forwards P0.
+	if _, err := nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Heads up", PushLevel: "P0"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Explicit P1 with --error keeps time-sensitive + warning prefix while honoring explicit P1 override.
+	if _, err := nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Minor err", Error: true, PushLevel: "P1"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid push_level is rejected locally before reaching the hub.
+	rep, err := nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Bad", PushLevel: "P9"}, "")
+	if err != nil || rep.Sent || rep.Error == "" {
+		t.Fatalf("invalid push_level = %+v, %v", rep, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.notified) != 2 {
+		t.Fatalf("notified %v, want 2", h.notified)
+	}
+	if h.notified[0]["level"] != "active" || h.notified[0]["push_level"] != "P0" {
+		t.Fatalf("explicit P0 = %v", h.notified[0])
+	}
+	if h.notified[1]["level"] != "time-sensitive" || h.notified[1]["push_level"] != "P1" {
+		t.Fatalf("error + explicit P1 = %v", h.notified[1])
 	}
 }
 
@@ -592,5 +750,101 @@ func TestScriptNotifyFailures(t *testing.T) {
 	h2.n.peer = nil
 	if rep, _ = nodeclient.NotifyNode(context.Background(), h2.dial, nodeclient.NotifyRequest{Title: "t"}, ""); rep.Sent || rep.Error == "" {
 		t.Fatalf("no hub: %+v", rep)
+	}
+}
+
+func TestScriptDirectionFileFillsLocalMachineAndForwardsOnce(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	h.n.mu.Lock()
+	h.n.machineID = "local-canonical-box"
+	h.n.mu.Unlock()
+	h.direction = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		var in map[string]any
+		if err := json.Unmarshal(params, &in); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"status":    "ok",
+			"direction": in["direction"],
+			"previous":  nil,
+			"changed":   true,
+		}, nil
+	}
+
+	dir := "conv_lead_a"
+	rep, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		SessionID: "sess-1", Direction: &dir,
+	})
+	if err != nil || rep.Status != assistantwire.DirectionFileOK || rep.Direction == nil || *rep.Direction != "conv_lead_a" || !rep.Changed {
+		t.Fatalf("omitted machine reply: %+v err=%v", rep, err)
+	}
+
+	// Explicit machine and null remove must pass through untouched.
+	rep2, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		MachineID: "other-box", SessionID: "sess-2", Direction: nil,
+	})
+	if err != nil || rep2.Status != assistantwire.DirectionFileOK || rep2.Direction != nil || !rep2.Changed {
+		t.Fatalf("explicit machine remove reply: %+v err=%v", rep2, err)
+	}
+
+	h.mu.Lock()
+	calls := append([]scriptDirectionCall(nil), h.directionCalls...)
+	h.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("forwarded %d calls, want 2", len(calls))
+	}
+	var first, second map[string]any
+	_ = json.Unmarshal(calls[0].params, &first)
+	_ = json.Unmarshal(calls[1].params, &second)
+	if calls[0].method != nodeclient.DirectionFileKind || first["machine_id"] != "local-canonical-box" || first["session_id"] != "sess-1" || first["direction"] != "conv_lead_a" {
+		t.Fatalf("first forwarded call: method=%q params=%v", calls[0].method, first)
+	}
+	if calls[1].method != nodeclient.DirectionFileKind || second["machine_id"] != "other-box" || second["session_id"] != "sess-2" || second["direction"] != nil {
+		t.Fatalf("second forwarded call: method=%q params=%v", calls[1].method, second)
+	}
+	if _, hasDir := second["direction"]; !hasDir {
+		t.Fatalf("null direction key was dropped: %s", string(calls[1].params))
+	}
+
+	// Disconnected node returns unavailable cleanly without panicking.
+	h.n.peer = nil
+	rep3, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		SessionID: "sess-1", Direction: &dir,
+	})
+	if err != nil || rep3.Status != assistantwire.DirectionFileUnavailable || rep3.Message == "" {
+		t.Fatalf("no hub reply: %+v err=%v", rep3, err)
+	}
+}
+
+func TestScriptDeploymentFailureReportsThroughManagerAndKeepsPhoneFallback(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+
+	f := &assistantwire.DeploymentFailure{TodoID: "todo_deploy", Batch: "b1", Stage: "verify", Log: "/tmp/deploy.log", Fingerprint: "verify-1", Summary: "Checks exited 1"}
+	rep, err := nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Deployment failed", Error: true, DeploymentFailure: f}, "")
+	if err != nil || !rep.Sent || rep.DeploymentWake != "unowned" {
+		t.Fatalf("reply=%+v %v", rep, err)
+	}
+	h.mu.Lock()
+	if len(h.decisionNames) != 1 || h.decisionNames[0] != assistantwire.MethodDeploymentFailure || h.decisions[0]["todo_id"] != string(f.TodoID) || len(h.notified) != 1 {
+		t.Fatalf("calls=%v reports=%v phone=%v", h.decisionNames, h.decisions, h.notified)
+	}
+
+	h.mu.Unlock()
+	rep, err = nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Deployment failed", DeploymentFailure: f}, "")
+	if err != nil || !rep.Sent || rep.DeploymentWake != "unowned" {
+		t.Fatalf("fallback=%+v %v", rep, err)
+	}
+}
+
+func TestScriptDeploymentOnlyDoesNotPushPhone(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	rep, err := nodeclient.NotifyNode(t.Context(), h.dial, nodeclient.NotifyRequest{Title: "Deployment failed", DeploymentOnly: true, DeploymentFailure: &assistantwire.DeploymentFailure{TodoID: "todo_deploy"}}, "")
+	if err != nil || rep.Sent || rep.Error != "" || rep.DeploymentWake != "unowned" {
+		t.Fatalf("reply=%+v %v", rep, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.notified) != 0 || len(h.decisions) != 1 {
+		t.Fatalf("phone=%v reports=%v", h.notified, h.decisions)
 	}
 }

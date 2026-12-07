@@ -19,9 +19,9 @@ import (
 // manager, so the same facts always give the same view and the hub's contract types are all it shares. The standard
 // library it may use is listed, so a package that reads the disk, the network or randomness never gets in unnoticed.
 func TestProjectionStaysPure(t *testing.T) {
-	allowed := []string{"cmp", "errors", "fmt", "maps", "reflect", "regexp", "slices", "sort", "strconv", "strings",
+	allowed := []string{"cmp", "errors", "fmt", "maps", "net/url", "reflect", "regexp", "slices", "sort", "strconv", "strings",
 		"sync", "time", "unicode/utf8", "github.com/nwverse/persona/server/internal/proto",
-		"github.com/nwverse/persona/server/internal/assistantwire"}
+		"github.com/nwverse/persona/server/internal/assistantwire", "github.com/nwverse/persona/server/internal/wireids"}
 	clock := []string{"Now", "Since", "Until", "Sleep", "After", "AfterFunc", "Tick", "NewTimer", "NewTicker", "LoadLocation"}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -40,8 +40,7 @@ func TestProjectionStaysPure(t *testing.T) {
 		for _, imp := range f.Imports {
 			path, _ := strconv.Unquote(imp.Path.Value)
 			if !slices.Contains(allowed, path) {
-				t.Errorf("%s imports %s: the projection reads only its facts (the listed standard library, proto and "+
-					"assistantwire)", name, path)
+				t.Errorf("%s imports %s: the projection reads only its facts (the listed standard library and wire packages)", name, path)
 			}
 			if path == "time" {
 				timeAs = "time"
@@ -88,7 +87,7 @@ func TestClosedParentKeepsItsStepsApart(t *testing.T) {
 		v.Steps == nil || v.Steps.Total != 1 || v.Steps.Done != 0 || len(v.Asks) != 0 {
 		t.Fatalf("closed parent: %+v", v)
 	}
-	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections["just_finished"] != 1 {
+	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections.Of(assistantwire.TodoListSectionJustFinished) != 1 {
 		t.Fatalf("a closed parent's asking step counts %+v", c)
 	}
 
@@ -101,30 +100,117 @@ func TestClosedParentKeepsItsStepsApart(t *testing.T) {
 		v.Asks[0].ID != "step:todo_s/run:m1/s1@"+hours(-1).Format(time.RFC3339Nano) {
 		t.Fatalf("open parent: %+v (line %+v)", v, v.Line)
 	}
-	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections["needs_you"] != 1 {
+	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
 		t.Fatalf("an open parent and its asking step count %+v", c)
 	}
 }
 
-// A part of a list reads a failed start as the whole list does once Superseded, worked out over the whole list, is set
-// on it: the related to-do that finished need not be in the part.
+// A part of a list reads a failed start as the whole list does once Superseded (and its covering target), worked out
+// over the whole list, is set on it: the related to-do that covered it need not be in the part.
 func TestSupersededFromTheWholeList(t *testing.T) {
 	failed := Facts{ID: "todo_f", Title: "Book the ferry", CreatedAt: hours(-30), UpdatedAt: hours(-3),
 		DoneAt: at(hours(-3)), StartError: "Desk Mac is offline"}
 	finished := Facts{ID: "todo_d", Title: "book the ferry!", CreatedAt: hours(-30), UpdatedAt: hours(-2),
 		DoneAt: at(hours(-2))}
 	whole := Views([]Facts{failed, finished}, testNow)[0]
-	if whole.Phase != assistantwire.TodoPhaseDone || whole.Line == nil || whole.Line.Key != "superseded" {
-		t.Fatalf("the whole list: %+v", whole)
+	if whole.Phase != assistantwire.TodoPhaseDone || whole.Line == nil || whole.Line.Key != "superseded" ||
+		whole.Line.Args["todo_id"] != "todo_d" || whole.Line.Args["todo_title"] != "book the ferry!" {
+		t.Fatalf("the whole list: %+v (line %+v)", whole, whole.Line)
 	}
 	if v := Views([]Facts{failed}, testNow)[0]; v.Reason != assistantwire.TodoReasonFailedStart {
 		t.Fatalf("the part alone: %+v", v)
 	}
-	sup := Superseded([]Facts{{ID: failed.ID, Title: failed.Title, DoneAt: failed.DoneAt, StartError: failed.StartError},
-		{ID: finished.ID, Title: finished.Title, DoneAt: finished.DoneAt}})
-	failed.Superseded = sup[failed.ID]
+	summaryList := []Facts{{ID: failed.ID, Title: failed.Title, DoneAt: failed.DoneAt, StartError: failed.StartError},
+		{ID: finished.ID, Title: finished.Title, DoneAt: finished.DoneAt}}
+	if sup := Superseded(summaryList); !sup[failed.ID] {
+		t.Fatalf("Superseded = %v, want %s", sup, failed.ID)
+	}
+	target, ok := SupersededTargets(summaryList)[failed.ID]
+	if !ok || target[0] != "todo_d" || target[1] != "book the ferry!" {
+		t.Fatalf("SupersededTargets = %v %v", target, ok)
+	}
+	failed.Superseded, failed.SupersededBy, failed.SupersededByTitle = true, target[0], target[1]
 	if v := Views([]Facts{failed}, testNow)[0]; !sameView(v, whole) {
 		t.Fatalf("the part with Superseded set: %+v, the whole list's %+v", v, whole)
+	}
+}
+
+func TestSupersededByActiveReplacementAndPlanSiblingIsolation(t *testing.T) {
+	failedLogin := Facts{
+		ID: "todo_fail_login", Title: "Fix login crash #420", CreatedAt: hours(-5), UpdatedAt: hours(-5),
+		DoneAt: at(hours(-5)), Origin: "conv_main", PlanID: "plan_batch", StartError: "box offline",
+	}
+	failedDocs := Facts{
+		ID: "todo_fail_docs", Title: "Update account guide", CreatedAt: hours(-5), UpdatedAt: hours(-5),
+		DoneAt: at(hours(-5)), Origin: "conv_main", PlanID: "plan_batch", StartError: "box offline",
+	}
+	activeLogin := Facts{
+		ID: "todo_active_login", Title: "Fix login crash #420", CreatedAt: hours(-4), UpdatedAt: hours(-1),
+		Origin: "conv_main", PlanID: "plan_batch",
+		Agents:   []Agent{{MachineID: "m1", SessionID: "s1", Title: "Login fix"}},
+		Sessions: []proto.Session{{MachineID: "m1", SessionID: "s1", State: proto.StateWorking, StateSince: hours(-1)}},
+	}
+	cancelledDocs := Facts{
+		ID: "todo_cancel_docs", Title: "Update account guide", CreatedAt: hours(-4), UpdatedAt: hours(-2),
+		DoneAt: at(hours(-2)), DoneBy: doneByCancelled, PlanID: "plan_batch",
+	}
+	openConcernDocs := Facts{
+		ID: "todo_concern_docs", Title: "Update account guide", CreatedAt: hours(-4), UpdatedAt: hours(-2),
+		Kind: kindConcern,
+	}
+	otherFailedDocs := Facts{
+		ID: "todo_fail_docs_2", Title: "Update account guide", CreatedAt: hours(-3), UpdatedAt: hours(-3),
+		DoneAt: at(hours(-3)), StartError: "still offline",
+	}
+
+	list := []Facts{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, otherFailedDocs}
+	targets := SupersededTargets(list)
+	if got, ok := targets[failedLogin.ID]; !ok || got[0] != activeLogin.ID || got[1] != activeLogin.Title {
+		t.Fatalf("failedLogin target = %v (%v), want %s", got, ok, activeLogin.ID)
+	}
+	if got, ok := targets[failedDocs.ID]; ok {
+		t.Fatalf("unrelated sibling failedDocs should not be superseded by activeLogin, cancelledDocs, openConcernDocs, or another failed start; got %v", got)
+	}
+
+	views := Views(list, testNow)
+	if views[0].Phase != assistantwire.TodoPhaseDone || views[0].Line == nil ||
+		views[0].Line.Key != string(assistantwire.TodoLineKeySuperseded) ||
+		views[0].Line.Args["todo_id"] != activeLogin.ID || views[0].Line.Args["todo_title"] != activeLogin.Title {
+		t.Fatalf("superseded failedLogin view = %+v (line %+v)", views[0], views[0].Line)
+	}
+	if views[1].Section != assistantwire.TodoListSectionNeedsYou || views[1].Reason != assistantwire.TodoReasonFailedStart {
+		t.Fatalf("failedDocs view = %+v, want needs_you/failed_start", views[1])
+	}
+
+	// PR URL match also supersedes immediately while the replacement is active.
+	failedPR := Facts{
+		ID: "todo_fail_pr", Title: "First attempt on billing", PRURL: "https://github.com/org/repo/pull/99",
+		CreatedAt: hours(-5), UpdatedAt: hours(-5), DoneAt: at(hours(-5)), StartError: "no launcher",
+	}
+	activePR := Facts{
+		ID: "todo_active_pr", Title: "Retry billing rollout", PRURL: "https://github.com/org/repo/pull/99/",
+		CreatedAt: hours(-4), UpdatedAt: hours(-1),
+	}
+	if got, ok := SupersededTargets([]Facts{failedPR, activePR})[failedPR.ID]; !ok || got[0] != activePR.ID {
+		t.Fatalf("PR active replacement target = %v (%v), want %s", got, ok, activePR.ID)
+	}
+
+	// Deferred legacy Someday to-do (future SomedayUntil) does not cover a failed start until deferral expires.
+	somedayFuture := hours(24)
+	somedayPast := hours(-1)
+	deferredPR := Facts{
+		ID: "todo_someday_pr", Title: "Retry billing rollout", PRURL: "https://github.com/org/repo/pull/99",
+		CreatedAt: hours(-4), UpdatedAt: hours(-1), SomedayUntil: &somedayFuture,
+	}
+	if got, ok := SupersededTargetsAt([]Facts{failedPR, deferredPR}, testNow)[failedPR.ID]; ok {
+		t.Fatalf("future someday row should not supersede failed start; got %v", got)
+	}
+	if v := Views([]Facts{failedPR, deferredPR}, testNow)[0]; v.Reason != assistantwire.TodoReasonFailedStart {
+		t.Fatalf("failed start next to future someday row = %+v, want failed_start", v)
+	}
+	deferredPR.SomedayUntil = &somedayPast
+	if got, ok := SupersededTargetsAt([]Facts{failedPR, deferredPR}, testNow)[failedPR.ID]; !ok || got[0] != deferredPR.ID {
+		t.Fatalf("expired someday row should supersede failed start; got %v (%v)", got, ok)
 	}
 }
 
@@ -176,8 +262,30 @@ func TestOwnerDecidesWithoutAReview(t *testing.T) {
 	f := Facts{ID: "todo_r", CreatedAt: hours(-5), UpdatedAt: hours(-5), Agents: []Agent{},
 		Supervision: &Supervision{State: reviewNeedsUser, UpdatedAt: hours(-1)}}
 	if v := View(f, testNow); v.Reason != assistantwire.TodoReasonOwnerDecides || v.Line == nil ||
-		v.Line.Key != assistantwire.TodoLineKeyDecision || v.Line.Args != nil || !v.Since.IsZero() {
+		!v.Line.HasKey(assistantwire.TodoLineKeyDecision) || v.Line.Args != nil || !v.Since.IsZero() {
 		t.Fatalf("%+v", v)
+	}
+}
+
+// TestPersonalVerificationStaysOutOfNeedsYou is the #15680 (#15638) resolution of the placement #16002 briefly gave
+// personal verification: the owner chose a calm, separate "to verify" layer (tree review + counts.user_check, a calm
+// web tray), so an open user_check must not be counted as red Needs you. #16080 explicitly left that product call to
+// #15680. Reintroducing the ownerDecides verify placement makes these assertions fail.
+func TestPersonalVerificationStaysOutOfNeedsYou(t *testing.T) {
+	f := Facts{ID: "todo_verify", Origin: "conv_lead", CreatedAt: hours(-5), UpdatedAt: hours(-1),
+		Delivery: &Delivery{State: deliveryLive, At: hours(-2)},
+		Ask:      &Ask{Verdict: "Please verify the result", AskedAt: hours(-1)}}
+	if v := View(f, testNow); v.Section != assistantwire.TodoListSectionJustFinished {
+		t.Fatalf("ordinary verification section = %q", v.Section)
+	}
+	f.Supervision = &Supervision{State: reviewUserCheck, UpdatedAt: hours(-1), Reviews: []Review{{Verdict: reviewAccepted, At: hours(-1)}}}
+	views := Views([]Facts{f}, testNow)
+	v := views[0]
+	if v.Section == assistantwire.TodoListSectionNeedsYou || v.Phase == assistantwire.TodoPhaseNeedsYou || v.Reason == assistantwire.TodoReasonVerify {
+		t.Fatalf("personal verification must stay out of Needs you under #15680, view: %+v", v)
+	}
+	if c := Counts([]Facts{f}, views); c.NeedsYou != 0 {
+		t.Fatalf("personal verification counts = %+v, want NeedsYou=0", c)
 	}
 }
 
@@ -295,5 +403,88 @@ func TestRunAskKindAndRiskFromItsCard(t *testing.T) {
 		if v := View(f, testNow); len(v.Asks) != 1 || v.Asks[0].Risk != want {
 			t.Errorf("a decision listed %q: %+v", listed, v.Asks)
 		}
+	}
+}
+
+func TestDeferredWorkCardDoesNotKeepTodoInterrupted(t *testing.T) {
+	baseSession := func(deferred bool) proto.Session {
+		return proto.Session{
+			MachineID:     "m4",
+			SessionID:     "s1",
+			State:         proto.StateIdle,
+			StateSince:    hours(-2),
+			UpdatedAt:     hours(-2),
+			TurnError:     "There's an issue with the selected model (provider/missing-model).",
+			TurnErrorCode: proto.TurnErrorModelRoute,
+			Work: &proto.WorkState{
+				Phase:    proto.WorkBlocked,
+				On:       proto.WaitUser,
+				Deferred: deferred,
+			},
+		}
+	}
+
+	activeErr := Facts{
+		ID:        "todo_err",
+		Title:     "Broken model active",
+		CreatedAt: hours(-3),
+		UpdatedAt: hours(-2),
+		Origin:    "conv_main",
+		Agents:    []Agent{{MachineID: "m4", SessionID: "s1", Title: "Broken run"}},
+		Sessions:  []proto.Session{baseSession(false)},
+	}
+	if v := View(activeErr, testNow); v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonInterrupted {
+		t.Fatalf("non-deferred broken model view = %+v, want needs_you/interrupted", v)
+	}
+
+	deferredErr := activeErr
+	deferredErr.Sessions = []proto.Session{baseSession(true)}
+	for _, turnAt := range []time.Time{{}, hours(-2)} {
+		deferredErr.Sessions[0].Work.TurnAt = turnAt
+		if v := View(deferredErr, testNow); v.Phase == assistantwire.TodoPhaseNeedsYou || v.Section == assistantwire.TodoListSectionNeedsYou ||
+			v.Reason == assistantwire.TodoReasonInterrupted || v.Reason == assistantwire.TodoReasonStoppedUnfinished {
+			t.Errorf("deferred broken model with turn_at %v still needs attention: %+v", turnAt, v)
+		}
+	}
+}
+
+func TestDeferredStopSupersedesOlderUnfinishedStop(t *testing.T) {
+	f := closeoutFacts(proto.CloseoutNotDone)
+	deferredAt := f.CreatedAt.Add(time.Hour)
+	f.Agents = append(f.Agents, Agent{MachineID: "box", SessionID: "newer", LinkedAt: &deferredAt})
+	f.Sessions = append(f.Sessions, proto.Session{
+		MachineID: "box", SessionID: "newer", State: proto.StateIdle,
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: deferredAt, Deferred: true},
+	})
+	if v := View(f, deferredAt.Add(2*time.Hour)); v.Phase == assistantwire.TodoPhaseNeedsYou || v.Reason == assistantwire.TodoReasonStoppedUnfinished {
+		t.Fatalf("the newer deferred stop should supersede the older unfinished stop: %+v", v)
+	}
+}
+
+func TestStoppedFollowupTimer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		on        string
+		deferred  bool
+		wantTimer bool
+	}{
+		{name: "unfinished stop", on: proto.WaitUser, wantTimer: true},
+		{name: "deferred work card", on: proto.WaitUser, deferred: true},
+		{name: "waiting on an agent", on: proto.WaitAgent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := closeoutFacts(proto.CloseoutBlocked)
+			s := &f.Sessions[0]
+			s.State = proto.StateIdle
+			s.Work.Phase, s.Work.On, s.Work.Deferred = proto.WorkBlocked, tc.on, tc.deferred
+			now := s.Work.TurnAt.Add(10 * time.Minute)
+			followupAt := s.Work.TurnAt.Add(stoppedFollowupAfter + time.Nanosecond)
+			if got := slices.ContainsFunc(moments(&f, now), followupAt.Equal); got != tc.wantTimer {
+				t.Errorf("moments includes stopped follow-up at %v: got %t, want %t", followupAt, got, tc.wantTimer)
+			}
+			if got := View(f, now).NextChangeAt; got.Equal(followupAt) != tc.wantTimer {
+				t.Errorf("next_change_at = %v; want stopped follow-up at %v: %t", got, followupAt, tc.wantTimer)
+			}
+		})
 	}
 }

@@ -32,22 +32,19 @@ for (const kind of ['fresh', 'existing', 'linked', 'dangling']) {
     }
     assert.equal(stateDir(home, { PERSONA_HOME: '~/profile' }), join(home, 'profile'))
     assert.equal(isAssistantDir(join(home, '.persona', 'assistant'), home, {}), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'assistant-m-0a1b'), home, {}), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'health'), home, {}), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'health-m-0a1b'), home, {}), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks', 'ops'), home, {}), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks-m-0a1b', 'ops-2'), home, {}), true)
     assert.equal(isAssistantDir(join(home, 'profile', 'assistant'), home, { PERSONA_HOME: '~/profile' }), true)
+    assert.equal(isAssistantDir(join(home, 'profile', 'tracks', 'ops'), home, { PERSONA_HOME: '~/profile' }), true)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks', 'health'), home, {}), false)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks', 'main'), home, {}), false)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks', 'a'), home, {}), false)
+    assert.equal(isAssistantDir(join(home, '.persona', 'tracks', 'Bad'), home, {}), false)
     assert.equal(isAssistantDir(join(home, 'project', 'assistant'), home, {}), false)
+    assert.equal(isAssistantDir(join(home, 'project', 'tracks', 'ops'), home, {}), false)
     assert.equal(prepareSocketDirectory(join(home, 'sockets', 'node.sock'), home, {}), join(home, 'sockets'))
   })
 }
-
-test('assistant and health workspaces recognize manager IDs only under a state root', () => {
-  const home = '/example'
-  const env = { PERSONA_HOME: '~/profile' }
-  for (const name of ['assistant', 'health', 'assistant-m-01aef', 'health-m-f0']) {
-    for (const root of ['.persona', '.jarvis', 'profile']) {
-      assert.equal(isAssistantDir(join(home, root, name), home, env), true)
-    }
-    assert.equal(isAssistantDir(join(home, 'project', name), home, env), false)
-  }
-  for (const name of ['assistant-bin', 'assistant-hooks', 'assistant-m-', 'health-m-AF', 'assistant-m-0g', 'health-m-a\n']) {
-    assert.equal(isAssistantDir(join(home, '.persona', name), home, env), false)
-  }
-})

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // maxFileBytes caps what the phone can pull in one request: a bigger text file comes in pages (`offset`, `next`).
@@ -53,12 +56,10 @@ type FileContent struct {
 // resolvePath turns a path as the conversation wrote it into one on this machine: ~ is the home, a relative path is
 // in cwd. "" when there is nothing to resolve it against.
 func (n *Node) resolvePath(path, cwd string) string {
-	path = strings.TrimSpace(path)
+	path = proto.ExpandHome(strings.TrimSpace(path), n.home)
 	switch {
 	case path == "":
 		return ""
-	case path == "~" || strings.HasPrefix(path, "~/"):
-		path = filepath.Join(n.home, strings.TrimPrefix(path, "~"))
 	case !filepath.IsAbs(path):
 		if cwd == "" {
 			return ""
@@ -303,6 +304,8 @@ type PathStat struct {
 	Path string `json:"path"` // as asked
 	Kind string `json:"kind"` // with detail also "link": a symlink whose target is not there (LinkBroken)
 	Size int64  `json:"size,omitempty"`
+	// MissingConfirmed distinguishes a filesystem result from a timeout or a hidden path.
+	MissingConfirmed bool `json:"missing_confirmed,omitempty"`
 
 	// With detail (the Info sheet, files_info.go): permission bits as chmod takes them, owner and group names (numbers
 	// when unknown), the times the system keeps, a folder's item count, and for a symlink what it says, the real path
@@ -387,6 +390,8 @@ func (n *Node) statPath(asked, cwd string) PathStat {
 		s.Kind, s.Size = "file", st.Size()
 	case errors.Is(err, fs.ErrPermission):
 		s.Kind = "denied"
+	case errors.Is(err, fs.ErrNotExist):
+		s.MissingConfirmed = true
 	}
 	return s
 }
@@ -394,6 +399,17 @@ func (n *Node) statPath(asked, cwd string) PathStat {
 // protectedDirs are the folders macOS keeps from programs the user has not allowed (TCC): personad, started over ssh or
 // by launchd without Full Disk Access, gets "operation not permitted" there even though the files are the user's own.
 var protectedDirs = map[string]string{"Desktop": "桌面", "Documents": "文稿", "Downloads": "下载"}
+
+// readMissing is the error of a method that reads what a client asked for (file.read, file.chunk, thumbnails, the
+// listings, the Files page's reads) as it goes back to the hub: when that path, or a folder above it, is not there,
+// proto.CodeNotFound with the same words, which the hub answers as 404 not_found and the apps show as a file that is
+// gone, not as a service that failed (#18227). Any other error is err.
+func readMissing(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return &rpc.Error{Code: proto.CodeNotFound, Message: err.Error()}
+	}
+	return err
+}
 
 // explainDenied turns macOS refusing a protected folder into what to do about it; other errors pass through. Who has
 // to be given Full Disk Access depends on what started this node (launchedVia).
@@ -500,9 +516,47 @@ func (n *Node) listDir(path, cwd string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.dirEntries(path, real, "")
+}
+
+// listTaskDir uses the existing path guard and lists only entries that resolve inside the selected directory.
+func (n *Node) listTaskDir(path, cwd string) (map[string]any, error) {
+	if !filepath.IsAbs(cwd) {
+		return nil, os.ErrPermission
+	}
+	_, root, err := n.resolveDir("", cwd)
+	if err != nil {
+		return nil, err
+	}
+	shown, real, err := n.resolveDir(path, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if !withinTaskDirectory(root, real) {
+		return nil, os.ErrPermission
+	}
+	return n.dirEntries(shown, real, root)
+}
+
+func withinTaskDirectory(root, real string) bool {
+	rel, err := filepath.Rel(root, real)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func (n *Node) dirEntries(path, real, taskRoot string) (map[string]any, error) {
 	ents, err := os.ReadDir(real)
 	if err != nil {
 		return nil, explainDenied(path, n.home, err)
+	}
+	if taskRoot != "" {
+		ents = slices.DeleteFunc(ents, func(e os.DirEntry) bool {
+			entry := filepath.Join(real, e.Name())
+			if e.Type()&os.ModeSymlink != 0 {
+				resolved, err := n.realPath(entry)
+				return err != nil || !withinTaskDirectory(taskRoot, resolved)
+			}
+			return n.offLimitsResolved(entry) != nil || (!e.IsDir() && !e.Type().IsRegular())
+		})
 	}
 	all := n.treeOrder(real, ents)
 	list := make([]DirEntry, min(len(all), maxDirEntries))

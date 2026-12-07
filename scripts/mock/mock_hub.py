@@ -51,23 +51,28 @@ CATALOG = os.environ.get("MOCK_SESSIONS_CATALOG") == "1" and os.environ.get("MOC
 
 def features():
     # Match proto.Features, retaining the existing terminal fixture switches.
-    return ["error_codes", "client_hello", "heartbeat", "app_ping", "client_msg_id", "send_refusals",
+    base = ["error_codes", "client_hello", "heartbeat", "app_ping", "client_msg_id", "send_refusals",
             "screen_dialog", "resumable_interactions", "secret_prompts", "request_id", "file_upload", "upload_attachment",
             "tls", "endpoints", "connectors", "lark_attachments", "file_stream", "file_thumb", "git_blob", "task_push", "task_inbox",
-            "machine_rename"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
+            "machine_rename"] + ([] if os.environ.get("MOCK_TOKENS") == "none" else ["usage_day"]) + ["kb_stats", "sessions_space_order"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
                 ["terminal_control", "terminal_scroll", "terminal_click", "terminal_mouse"] if TERMINAL_CONTROL else []) + (
                 ["terminal_panes", "pane_new_space"] if os.environ.get("MOCK_TERMINAL_PANES") else []) + (["herdr_client"] + ([] if os.environ.get("MOCK_TERMINAL_FULL_NOFOCUS") else ["herdr_focus"]) if TERMINAL_FULL else []) + (
                 ["assistant_compact", "assistant_main_new", "assistant_main_clear"] if os.environ.get("MOCK_MAIN_ACTIONS") == "1" else []) + (
                 ["messaging"] if os.environ.get("MOCK_MESSAGING") == "1" else []) + (
                 ["conversation_origin"] if os.environ.get("MOCK_AUTO_CONVERSATIONS") == "1" else []) + (
-                ["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_todo", "sessions_quick_filters", "sessions_just_finished", "sessions_agents_only"] if os.environ.get("MOCK_SESSIONS_LIST") == "1" else []) + (
+                (["sessions_list", "sessions_lookup"] + (["sessions_hierarchy"] if NET["hierarchy"] else []) + ["sessions_todo", "sessions_quick_filters", "sessions_just_finished", "sessions_agents_only"]) if os.environ.get("MOCK_SESSIONS_LIST") == "1" else []) + (
                 ["sessions_catalog"] if CATALOG else []) + (
                 ["sessions_side_fold"] if SIDE_FOLD else []) + (
-                ["preview"] if os.environ.get("MOCK_PREVIEW") else []) + (
+                # `session_side` (MOCK_SIDE_CHAT=0) is added by guard_switches_mock.py's domain feature with the same
+                # SIDE_FOLD condition; the switch itself moved out under the mock switch freeze (#12737, #19405).
+                mock_preview.features() if globals().get("preview_route") else (["preview"] if os.environ.get("MOCK_PREVIEW") else [])) + (
                 ["task_cron"] if os.environ.get("MOCK_CRON") == "1" else []) + (
                 [] if os.environ.get("MOCK_TODO_SEEN") == "off" else ["todo_seen"]) + (
-                [] if os.environ.get("MOCK_LOOK_UPLOADS") == "off" else ["look_uploads"]) + (
+                ([] if os.environ.get("MOCK_LOOK_UPLOADS") == "off" else
+                 ["look_uploads"] if os.environ.get("MOCK_LOOK_UPLOADS") == "basic" else
+                 ["look_uploads", "look_uploads_states"])) + (
                 [] if os.environ.get("MOCK_TODO_IMAGES") == "off" else ["todo_images"])
+    return code_intel_mock.features(text_lookup_mock.features(base))
 
 
 def identity():
@@ -472,6 +477,13 @@ if not os.environ.get("MOCK_MACHINES"):  # that mode has its own offline machine
     MACHINES.append({"id": "nas", "name": "NAS", "kind": "ssh", "icon": "server", "ssh_host": "nas", "online": False,
                      "error": "ssh: connect to host nas port 22: Operation timed out", "hostname": "nas", "os": "linux",
                      "arch": "arm64", "home": "/home/me", "last_seen": ago(hours=3)})
+# MOCK_OFFLINE_MACHINES=<id>[,<id>…]: those machines are offline but keep what they run (the Mac Studio offline beside the
+# online MacBook, both macOS), so an offline machine's marks can be compared with an online one's (#11283).
+for _mid in filter(None, os.environ.get("MOCK_OFFLINE_MACHINES", "").split(",")):
+    for _m in MACHINES:
+        if _m["id"] == _mid:
+            _m.update(online=False, error="ssh: connect to host %s port 22: Operation timed out" % _mid, last_seen=ago(hours=1))
+# Load-queue selection and its help text live in machine_load_mock (a registered mock domain, #12519).
 # MOCK_LONG_OS=1: the server's OS has a long name, so its card's chips (OS, herdr, claude) do not fit on one line.
 if os.environ.get("MOCK_LONG_OS"):
     SYSTEMS["server"]["name"] = "Example GNU/Linux 2 (codename)"
@@ -489,6 +501,10 @@ if RESUME_TERMINAL:  # the Mac mini (#5521)
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # python3 -I leaves the script's folder out
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import machine_alerts  # noqa: E402
+import text_lookup_mock  # noqa: E402  the dictionary a tapped word asks (#10977)
+import code_intel_mock  # noqa: E402  the file viewer's semantic navigation (code_intelligence)
+import add_computer_mock  # noqa: E402
+import feishu_chat_mock  # noqa: E402
 MACHINE_ALERT_METRICS = machine_alerts.install_machines(MACHINES, SYSTEMS) if machine_alerts.ON else {}
 # The hub's own build (hello server_version, /api/v1/health version): a dated build in that mode, so the alert sheet
 # can say how far apart a node's build is.
@@ -540,6 +556,7 @@ def metric_at(mid, t):
     rx = max(0.0, {"server": 2.4e6, "macbook": 4.5e5, "studio": 1.2e6, "nas": 3e5}[template] * (1 + 0.6 * wave + 0.5 * h))
     tx = rx * {"server": 0.35, "macbook": 0.2, "studio": 0.6, "nas": 1.4}[template] * (0.7 + 0.6 * h)
     load = sys_["cores"] * cpu / 100 * (0.9 + 0.3 * h)
+    cpu, load = machine_alerts.queued(mid, cpu, load, sys_["cores"], h)
     disk_frac = {"server": 0.64, "macbook": 0.71, "studio": 0.38, "nas": 0.93}[template]
     if concern_level == "critical":
         disk_frac = 0.95
@@ -578,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -592,6 +611,49 @@ def machine_metrics(mid, span, step):
 # (the Machines page's share bar with minimum-width parts). The studio's node is an older one (its usage
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
+MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
+# USAGE_PACE: GET /api/v1/usage/hours sends `pace` (off: a hub from before #21788; the Resources tile then shows today's
+# tokens alone). USAGE_HOUR: the token usage routes answer as if it were half past that hour today ("" for the clock), so
+# shots of today's curve and pace look the same whenever they are taken. usage_today_mock.py sets both (MOCK_PACE=none,
+# MOCK_USAGE_HOUR=<0-23>; the switch freeze, #12737).
+USAGE_PACE = True
+USAGE_HOUR = ""
+
+
+def usage_now():
+    """Now for the token usage routes: the real time, or half past USAGE_HOUR today."""
+    now = time.time()
+    if not USAGE_HOUR.isdigit():
+        return now
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, min(23, int(USAGE_HOUR)), 30, 0, 0, 0, -1))
+
+
+def usage_clock_shift(now):
+    """Seconds from the usage routes' now to this machine's clock: the hours' `t` move by it, so a client that places now
+    by its own clock against the last hour's start (the Resources curve) puts it at USAGE_HOUR's half past, and the
+    curve's last stretch is a slope, not a step. 0 without USAGE_HOUR."""
+    return int(round(time.time() - now)) if USAGE_HOUR.isdigit() else 0
+
+
+def usage_hour_so_far(t, now):
+    """The hour starting at t as far as now has got: whole once over, the hour under way in part, none ahead (a hub
+    sums what it has stored so far)."""
+    part = min(1.0, max(0.0, (now - t) / 3600))
+    return {k: int(v * part) for k, v in usage_history_hour(t).items()}
+
+
+def usage_today_so_far(now):
+    """Today's tokens up to now: its hours added up, the hour under way in part. The days' today, the hours' today and the
+    pace's today are this one sum, as a hub's three answers are (one store, one zone)."""
+    lt = time.localtime(now)
+    t = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out = {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+    while t <= now:
+        for k, v in usage_hour_so_far(t, now).items():
+            out[k] += v
+        t += 3600
+    return out
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -678,16 +740,18 @@ def usage_card(mid):
     return {"today": usage_sum(today), "per_minute": int(tot(now_rows) / ((now - (minute - 120)) / 60)), "recent": recent}
 
 
-def usage_history_day(day, part=1.0):
-    """A made-up day of every machine's tokens (the token calendar, #9506), fixed by its date: quieter weekends, a few
-    days off, busier lately, cache reads most of it; part: how much of the day has passed (today)."""
+def usage_history_day(day):
+    """A made-up whole day of every machine's tokens (the token calendar, #9506), fixed by its date: quieter weekends, a
+    few days off, busier lately, cache reads most of it. Today so far is usage_today_so_far."""
     import datetime
     h = int(hashlib.md5(f"day{day.isoformat()}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    if MOCK_BUSY_TODAY and day == datetime.date.fromtimestamp(time.time()):
+        h = 0.62  # MOCK_BUSY_TODAY=1: today is a working day, whatever its date draws (shots of today's pace)
     if MOCK_TOKENS == "empty" or h < 0.08:
         return {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
     ago = (datetime.date.fromtimestamp(T0) - day).days
     trend = 0.45 + 0.55 * max(0.0, 1 - ago / 150)
-    total = (0.3 if day.weekday() >= 5 else 1.0) * trend * (h ** 1.7) * 6.0e9 * part
+    total = (0.3 if day.weekday() >= 5 else 1.0) * trend * (h ** 1.7) * 6.0e9
     return {"in": int(total * 0.0006), "cache_write": int(total * 0.031), "cache_read": int(total * 0.9642),
             "out": int(total * 0.0042), "req": int(total / 2.5e6)}
 
@@ -695,13 +759,13 @@ def usage_history_day(day, part=1.0):
 def usage_history_days(n):
     """GET /api/v1/usage/days (#9480): the last n days in the mock's zone, oldest first, the last today (so far)."""
     import datetime
-    now = time.localtime()
+    at = usage_now()
+    now = time.localtime(at)
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
-    part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     days = []
     for i in range(n - 1, -1, -1):
         d = today - datetime.timedelta(days=i)
-        days.append({"date": d.isoformat(), **usage_history_day(d, part if i == 0 else 1.0)})
+        days.append({"date": d.isoformat(), **(usage_today_so_far(at) if i == 0 else usage_history_day(d))})
     return {"zone": time.strftime("%Z") or "UTC", "days": days, "stored": True}
 
 
@@ -709,20 +773,17 @@ def usage_history_hours(n):
     """GET /api/v1/usage/hours (#9480): the last n days by the hour, each machine's share, the total."""
     import datetime
     import math
-    now = time.time()
+    now = usage_now()
     lt = time.localtime(now)
     midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)) - (n - 1) * 86400
     hours, total = [], {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+    shift = usage_clock_shift(now)
     t = int(midnight)
     while t <= now:
         l = time.localtime(t)
         day = datetime.date(l.tm_year, l.tm_mon, l.tm_mday)
-        whole = usage_history_day(day)
-        shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
-        h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
-        f = shape * (0.6 + 0.8 * h) / 11
-        row = {k: int(v * f) for k, v in whole.items()}
-        hours.append({"t": t, "date": day.isoformat(), "hour": l.tm_hour, **row})
+        row = usage_hour_so_far(t, now)
+        hours.append({"t": t + shift, "date": day.isoformat(), "hour": l.tm_hour, **row})
         for k in total:
             total[k] += row[k]
         t += 3600
@@ -737,7 +798,234 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True}
+            "stored": True, **({"pace": pace} if USAGE_PACE and (pace := usage_pace(now)) else {})}
+
+
+def usage_history_hour(t):
+    """One hour's made-up tokens (the hour starting at t): its day's, shaped by the hour on the clock."""
+    import datetime
+    import math
+    l = time.localtime(t)
+    whole = usage_history_day(datetime.date(l.tm_year, l.tm_mon, l.tm_mday))
+    shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
+    h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    f = shape * (0.6 + 0.8 * h) / 11
+    return {k: int(v * f) for k, v in whole.items()}
+
+
+def usage_pace(now):
+    """The hours' pace (#21788): today so far against the 7 days before it, up to this time of day and whole, by the
+    hour on the clock (the hour under way counts in part); None with nothing used in those days."""
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    into = now - midnight
+    tot = lambda r: r["in"] + r["cache_write"] + r["cache_read"] + r["out"]
+    before = after = 0
+    usual = [0] * 24
+    for d in range(1, 8):
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
+        for hr in range(24):
+            v = tot(usage_history_hour(int(start) + hr * 3600))
+            usual[hr] += v
+            part = min(1.0, max(0.0, (into - hr * 3600) / 3600))
+            before += v * part
+            after += v * (1 - part)
+    if before + after == 0:
+        return None
+    today = tot(usage_today_so_far(now))  # the days' and the hours' today too
+    return {"today": today, "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
+            "projected": int(today + after / 7), "days": 7, "usual_hours": [int(v / 7) for v in usual]}
+
+
+# Token usage by project (#16530): the calendar's days (usage_history_day) split into made-up projects, each range's
+# total the calendar's for the same days; the 7 days have some usage from before folders were kept (not split).
+# MOCK_TOKENS=none: an older hub (404).
+MOCK_PROJECTS = [  # key, kind, group, name, host, share of a day, computers
+    ("git:github.com/acme/storefront", "repo", "development", "acme/storefront", "github.com", 0.36, ["macbook", "server", "studio"]),
+    ("git:github.com/acme/payments-api", "repo", "development", "acme/payments-api", "github.com", 0.20, ["macbook", "server"]),
+    ("git:gitlab.example.com/nimbus/infra", "repo", "development", "nimbus/infra", "gitlab.example.com", 0.12, ["server"]),
+    ("git:github.com/lumen/docs-site", "repo", "development", "lumen/docs-site", "github.com", 0.07, ["macbook"]),
+    ("git:github.com/acme/mobile-app", "repo", "development", "acme/mobile-app", "github.com", 0.05, ["macbook", "studio"]),
+    ("local:" + "1f" * 20, "local", "development", "scratch-ml", "", 0.025, ["studio"]),
+    ("assistant", "assistant", "other", "", "", 0.09, ["server", "macbook"]),
+    ("folder:trip planning", "folder", "other", "Trip planning", "", 0.03, ["macbook"]),
+    ("folder:taxes 2026", "folder", "other", "Taxes 2026", "", 0.015, ["macbook"]),
+    ("home", "home", "other", "", "", 0.01, ["macbook", "server"]),
+    ("temp", "temp", "other", "", "", 0.005, ["server"]),
+]
+
+
+def mock_project_days():
+    """The last 7 days (oldest first) of the calendar: (date, tokens), today so far."""
+    import datetime
+    at = usage_now()
+    now = time.localtime(at)
+    today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
+    return [(today - datetime.timedelta(days=i),
+             usage_today_so_far(at) if i == 0 else usage_history_day(today - datetime.timedelta(days=i)))
+            for i in range(6, -1, -1)]
+
+
+def mock_scaled(tokens, f):
+    return {k: int(v * f) for k, v in tokens.items()}
+
+
+def mock_add(a, b):
+    return {k: a.get(k, 0) + b.get(k, 0) for k in ("in", "cache_write", "cache_read", "out", "req")}
+
+
+def mock_tokens_total(t):
+    return t["in"] + t["cache_write"] + t["cache_read"] + t["out"]
+
+
+def usage_projects():
+    """GET /api/v1/usage/projects (#16530): today, the last 3 and 7 days by project; days 4 to 7 ago partly not split."""
+    days = mock_project_days()
+    ranges = []
+    for n in (1, 3, 7):
+        total = {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+        not_split = dict(total)
+        per = {p[0]: dict(total) for p in MOCK_PROJECTS}
+        for i, (_, day) in enumerate(days[7 - n:]):
+            ago = n - 1 - i
+            total = mock_add(total, day)
+            split = 0.0 if ago >= 5 else 1.0  # before the update: not split
+            not_split = mock_add(not_split, mock_scaled(day, 1 - split))
+            for key, _, _, _, _, share, _ in MOCK_PROJECTS:
+                per[key] = mock_add(per[key], mock_scaled(day, share * split / sum(x[5] for x in MOCK_PROJECTS)))
+        all_ = max(1, mock_tokens_total(total))
+        projects = [{"key": key, "kind": kind, "group": group, "name": name, "host": host or None,
+                     "machines": len(machines) if n > 1 else min(2, len(machines)), "share": mock_tokens_total(per[key]) / all_,
+                     "tokens": per[key]}
+                    for key, kind, group, name, host, _, machines in MOCK_PROJECTS if mock_tokens_total(per[key]) > 0]
+        projects.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
+        ranges.append({"days": n, "total": total, "projects": projects, "not_split": not_split})
+    out = {"zone": time.strftime("%Z") or "UTC", "ranges": ranges, "stored": True}
+    if USAGE_MODELS:
+        usage_models(out, days)
+    return out
+
+
+# Token usage by model (#23284): the same days split into made-up models, the work moving from one model to another
+# over the week; the week's five largest named models have a slot (1-5), the rest and "" are Other (0).
+# usage_models_mock.py turns this off for a hub before them (By project alone).
+USAGE_MODELS = True
+MOCK_MODELS = [  # key, share of a day at the week's start, at its end
+    ("claude-opus-5-5", 0.62, 0.36),
+    ("gpt-5.5-codex", 0.14, 0.44),
+    ("claude-sonnet-5-5", 0.11, 0.09),
+    ("claude-haiku-5-5", 0.04, 0.04),
+    ("gemini-3-pro", 0.03, 0.02),
+    ("kimi-k3", 0.02, 0.02),
+    ("glm-5", 0.015, 0.01),
+    ("", 0.025, 0.02),
+]
+
+
+def mock_model_split(tokens, i):
+    """tokens (a day's or an hour's) by model, i: the day of the week, 0 oldest; Codex reads less from the cache."""
+    shares = {k: a + (b - a) * i / 6 for k, a, b in MOCK_MODELS}
+    whole = sum(shares.values())
+    per = {}
+    for k, f in shares.items():
+        t = mock_scaled(tokens, f / whole)
+        if k == "gpt-5.5-codex":
+            moved = int(t["cache_read"] * 0.08)
+            t["cache_read"] -= moved
+            t["in"] += moved
+        per[k] = t
+    return per
+
+
+def usage_models(out, days):
+    """Each range's models, the week's columns by slot and today's hours (#23284), into the projects' answer."""
+    per_day = [mock_model_split(day, i) for i, (_, day) in enumerate(days)]
+    week = {}
+    for per in per_day:
+        for k, t in per.items():
+            week[k] = mock_tokens_total(t) + week.get(k, 0)
+    named = sorted((k for k in week if k and week[k] > 0), key=lambda k: -week[k])
+    slot = {k: i + 1 for i, k in enumerate(named[:5])}
+    for r in out["ranges"]:
+        sums = {}
+        for per in per_day[7 - r["days"]:]:
+            for k, t in per.items():
+                sums[k] = mock_add(sums.get(k, {}), t)
+        all_ = max(1, sum(mock_tokens_total(t) for t in sums.values()))
+        r["models"] = sorted(({"key": k, "slot": slot.get(k, 0), "share": mock_tokens_total(t) / all_, "tokens": t}
+                              for k, t in sums.items() if mock_tokens_total(t) > 0), key=lambda m: -mock_tokens_total(m["tokens"]))
+
+    def by_slot(per):
+        slots = [0] * 6
+        for k, t in per.items():
+            slots[slot.get(k, 0)] += mock_tokens_total(t)
+        return slots
+
+    out["model_days"] = [{"date": date.isoformat(), "slots": by_slot(per)} for (date, _), per in zip(days, per_day)]
+    lt = time.localtime()
+    midnight = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out["model_hours"] = [{"t": midnight + hr * 3600, "hour": hr, "slots": by_slot(mock_model_split(usage_history_hour(midnight + hr * 3600), 6))}
+                          for hr in range(lt.tm_hour + 1)]
+
+
+def usage_project_detail(key):
+    """GET /api/v1/usage/projects/detail (#16530): one made-up project's breakdown; None for an unknown key."""
+    found = next((p for p in MOCK_PROJECTS if p[0] == key), None)
+    if found is None:
+        return None
+    key, kind, group, name, host, _, machines = found
+    listing = usage_projects()
+    names = {m["id"]: m["name"] for m in MACHINES}
+    days = mock_project_days()
+    days_out, ranges = [], []
+    for r in listing["ranges"]:
+        proj = next((p for p in r["projects"] if p["key"] == key), None)
+        tokens = proj["tokens"] if proj else {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+        parts = lambda items: [{"key": k, **({"name": names.get(k, "")} if machines_part else {}),
+                               "tokens": mock_scaled(tokens, f)} for k, f in items]
+        machines_part = True
+        weights = [0.52, 0.34, 0.14][:len(machines)]
+        m = parts([(mid, w / sum(weights)) for mid, w in zip(machines, weights)])
+        machines_part = False
+        agents = parts([("claude", 0.77), ("codex", 0.2), ("pi", 0.03)]) if group == "development" else parts([("claude", 1.0)])
+        models = parts([("claude-opus-5-5", 0.68), ("gpt-5.5-codex", 0.2), ("claude-sonnet-5-5", 0.09), ("claude-haiku-5-5", 0.03)])
+        launchers = parts([("claude", 0.77), ("codex", 0.2), ("", 0.03)])
+        places = []
+        if kind in ("repo", "local", "folder", "home"):
+            leaf = name.split("/")[-1] if name else "~"
+            for mid, w in zip(machines, weights):
+                base = {"macbook": f"~/code/{leaf}", "server": f"~/src/{leaf}", "studio": f"~/work/{leaf}"}.get(mid, f"~/{leaf}")
+                if kind == "folder":
+                    base = f"~/Documents/{name}"
+                if kind == "home":
+                    base = "~"
+                if mid == machines[0] and kind == "repo":
+                    places.append({"machine": mid, "machine_name": names.get(mid, ""), "place": f"{base}-wt/checkout-v2",
+                                   "worktree": True, "tokens": mock_scaled(tokens, w / sum(weights) * 0.35)})
+                    w *= 0.65
+                places.append({"machine": mid, "machine_name": names.get(mid, ""), "place": base,
+                               "tokens": mock_scaled(tokens, w / sum(weights))})
+            places.sort(key=lambda x: -mock_tokens_total(x["tokens"]))
+        all_input = tokens["in"] + tokens["cache_write"] + tokens["cache_read"]
+        ranges.append({"days": r["days"], "total": tokens, "share": proj["share"] if proj else 0,
+                       "cache_hit": tokens["cache_read"] / all_input if all_input else 0, "machines": m, "agents": agents,
+                       "models": models, "launchers": launchers, "places": places})
+    share = next(p for p in MOCK_PROJECTS if p[0] == key)[5] / sum(x[5] for x in MOCK_PROJECTS)
+    for i, (d, day) in enumerate(days):
+        days_out.append({"date": d.isoformat(), "tokens": mock_scaled(day, share if 6 - i < 5 else 0)})
+    now = time.time()
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    hours, t = [], int(midnight)
+    import math
+    today_tokens = days_out[-1]["tokens"]
+    while t <= now:
+        hr = time.localtime(t).tm_hour
+        shape = max(0.0, math.sin(math.pi * (hr - 8) / 16)) if 8 <= hr <= 24 else 0.03
+        hours.append({"t": t, "hour": hr, "tokens": mock_scaled(today_tokens, shape / 10)})
+        t += 3600
+    project = next(p for p in listing["ranges"][2]["projects"] if p["key"] == key)
+    return {"zone": listing["zone"], "project": project, "ranges": ranges, "days": days_out, "hours": hours, "stored": True}
 
 
 def sess(mid, sid, title, cwd, status, state, space, sidx, slot, slidx, minutes, last, agent="claude", pending=0, **kw):
@@ -859,6 +1147,16 @@ SESSIONS = [
     sess("macbook", RECIPE, "菜谱网站加搜索", "/Users/me/code/recipes", "offline", "offline", "", 0, "", 0, 60 * 26,
          "搜索做好了，支持按食材和用时筛选。", space_kind=None, space_id=None, space_name=None, slot_id=None, slot_name=None),
 ]
+
+# MOCK_CODEX_ROUTE=terminal: the Codex agent is a Codex 0.169 or later in its pane, so it offers its model and thinking
+# effort as an app-server thread does (#12572, docs/integrations/codex.md "On the terminal route"): capabilities.model
+# and the efforts of the model it runs; the node types Codex's own /model to apply a pick.
+if os.environ.get("MOCK_CODEX_ROUTE") == "terminal":
+    for _s in SESSIONS:
+        if _s["session_id"] == ORDERS:
+            _s.update(launcher="codex", effort="medium", efforts=["low", "medium", "high", "xhigh"],
+                      capabilities={"read": True, "send": True, "interrupt": True, "approve": True, "terminal": True,
+                                    "modes": False, "model": True})
 
 if os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1":  # see NEXT_SUGGESTIONS
     for _s in SESSIONS:
@@ -1220,6 +1518,9 @@ if os.environ.get("MOCK_QUIET"):
         SESSIONS.append(sess("macbook", "e4f6a8c0-0000-4000-8000-%012d" % (i + 1), title, "/Users/me/code/news",
                              "idle", "idle", "news-dev", 9, slot, i + 1, minutes, last, seen_at=ago(minutes=60 * 24)))
 
+# MOCK_LOOSE=1 (#19119) moved to scripts/mock/guard_switches_mock.py: its Mac Studio "course" space and the three
+# Agents outside any terminal workspace are appended to SESSIONS when the domain registers, after these fixtures.
+
 # MOCK_AGENTS=<n> (n > 1, #5766): the same list n times over (n=3: ~400 agents in 15 spaces), for the cost of a very long list.
 if os.environ.get("MOCK_AGENTS"):
     n = 0
@@ -1492,13 +1793,13 @@ CLOSEOUT_BLOCKED = "a9c00000-0000-4000-8000-000000000003"
 CLOSEOUT_NOT_DONE = "a9c00000-0000-4000-8000-000000000004"
 CLOSEOUT_REPLIES = {
     CLOSEOUT_DONE: ("导出超时修好了：大报表改成分页流式写出，线上导出 50 万行用时从 94 秒降到 11 秒。\n\n"
-                    '<closeout status="done" merged="yes" deployed="yes">\n'
-                    "did: 报表导出改成分页流式写出，不再一次读进内存\n"
-                    "did: 给导出接口补了 50 万行的压测用例\n"
-                    "artifact: pr https://github.com/example/app/pull/31\n"
-                    "artifact: commit 4f2a91c\n"
-                    "verified: `go test ./export/...`\n"
-                    "</closeout>"),
+                    "### Persona 工作报告\n\n- Status: done\n- Merged: yes\n- Deployed: yes\n"
+                    "- Did: 报表导出改成分页流式写出，不再一次读进内存\n"
+                    "- Did: 给导出接口补了 50 万行的压测用例\n"
+                    "- Artifact: pr https://github.com/example/app/pull/31\n"
+                    "- Artifact: commit 4f2a91c\n"
+                    "- Verified: `go test ./export/...`\n"
+                    "\n---"),
     CLOSEOUT_DISPROVED: ("支付 SDK 升到 v4 了，回调验签换成了新接口，PR 已经合并。\n\n"
                          '<closeout status="done" merged="yes" deployed="no">\n'
                          "did: 支付 SDK 从 v3 升到 v4，回调验签换成新接口\n"
@@ -1507,13 +1808,13 @@ CLOSEOUT_REPLIES = {
                          "missing: 上线前要有人在沙箱里走一遍真实支付\n"
                          "</closeout>"),
     CLOSEOUT_BLOCKED: ("迁移脚本写好了，在预发库上跑过一遍。正式库要等 DBA 给迁移窗口，我先停在这里。\n\n"
-                       '<closeout status="blocked" merged="no" deployed="n/a">\n'
-                       "did: 写了用户表拆分的迁移脚本，可重复执行\n"
-                       "artifact: branch feat/split-users\n"
-                       "artifact: doc docs/migrations/split-users.md\n"
-                       "verified: `./scripts/migrate.sh --env staging`\n"
-                       "waiting: DBA 批准正式库的迁移窗口\n"
-                       "</closeout>"),
+                       "### Persona 工作报告\n\n- Status: blocked\n- Merged: no\n- Deployed: n/a\n"
+                       "- Did: 写了用户表拆分的迁移脚本，可重复执行\n"
+                       "- Artifact: branch feat/split-users\n"
+                       "- Artifact: doc docs/migrations/split-users.md\n"
+                       "- Verified: `./scripts/migrate.sh --env staging`\n"
+                       "- Waiting: DBA 批准正式库的迁移窗口\n"
+                       "\n---"),
     CLOSEOUT_NOT_DONE: ('<closeout status="not_done">\n'
                         "did: 搜索页的结果高亮做了一半，中文分词还没接\n"
                         "verified: untested\n"
@@ -1611,6 +1912,13 @@ TERMINAL_ONLY = "c0de0000-0000-4000-8000-000000000002"
 if os.environ.get("MOCK_TERMINAL_ONLY") == "1":
     SESSIONS.append(sess("macbook", TERMINAL_ONLY, "kiro-demo", "/Users/me/code/kiro-demo", "idle", "idle", "kiro-demo", 8, "kiro", 1, 1,
                          "", agent="kiro", launcher="kiro", read_only_reason="Persona 还不能读 kiro 的对话：手机上只能看终端、按键盘"))  # i18n-ignore
+
+# MOCK_OMP=1 (docs/integrations/omp.md): every computer lists the omp launcher, which takes no mode, effort or ultracode
+# (omp's own config decides; a model picked for it goes, #11964) and starts with its first message, as the node does
+# (control.go): a start that is async or sets any of those is refused (omp_options), else it answers with omp's session,
+# the first message in it.
+MOCK_OMP = os.environ.get("MOCK_OMP") == "1"
+OMP_LAUNCHER = {"name": "omp", "model": "", "agent": "omp", "agent_type": "omp"}
 
 
 # MOCK_RUN_HERE_CODEX=<mid,…> (#5504): those computers start Codex in a shell pane the user picked and keep that pane when
@@ -1719,6 +2027,7 @@ if os.environ.get("MOCK_OVERVIEW_DENSE"):
 # adds a side session of the side chat that has stopped, and the /btw question's card. With the hub's side folding
 # (`sessions_side_fold`, on unless MOCK_SIDE_FOLD=0, which is the older hub that the Agents list nests them for) the
 # three fold into the review's chat: its Side sessions button and panel (fold_hierarchy).
+# It also lists `session_side` (off with MOCK_SIDE_CHAT=0): "Ask on the side…" on any Agent chat makes a side folded under it (#19005).
 SIDE_BTW = "a1f3c2d4-0000-4000-8000-0000000059a1"
 SIDE_CHAT = "a1f3c2d4-0000-4000-8000-0000000059a2"
 SIDE_STOPPED = "a1f3c2d4-0000-4000-8000-0000000059a3"
@@ -1812,9 +2121,9 @@ if os.environ.get("MOCK_AGENT_MARKS"):
         ("marks-pi", "pi", "给导出脚本加上进度条", "idle", "idle", 30),
         ("marks-gemini", "gemini", "Gemini CLI", "working", "working", 2),
         ("marks-cursor", "cursor", "补全设置页的单元测试", "idle", "idle", 50),
-        ("marks-traex", "traex", "TRAEX 的一个会话", "done", "done", 9),
+        ("marks-traex", "traex", "TRAE CLI 的一个会话", "done", "done", 9),
         ("marks-amp", "amp", "amp 的一个会话", "idle", "idle", 70),
-        ("marks-trae", "trae", "TRAE CLI 的一个会话", "working", "working", 3),
+        ("marks-trae", "trae", "TRAE 的一个会话", "working", "working", 3),
         ("marks-grok", "grok", "Grok", "idle", "idle", 5),
         ("marks-agy", "agy", "Antigravity CLI", "working", "working", 7),
         ("marks-dsh", "dsh", "DeepSeek Harness", "done", "done", 8),
@@ -2051,7 +2360,22 @@ ORIG_STATE = {s["session_id"]: (s["state"], s["status"]) for s in SESSIONS}
 # Just finished rows (#9751) as they started, so /mock/reset brings back a mark a seen took off
 ORIG_JUST_FINISHED = {s["session_id"] for s in SESSIONS if (s.get("work") or {}).get("just_finished")}
 SEEN = []  # session ids marked seen (GET /mock/seen)
-SESSION_CLOSE = {"fail": False, "attempts": [], "closed": [], "interactions": []}
+SESSION_CLOSE = {"fail": False, "occupied": "", "attempts": [], "closed": [], "interactions": []}
+# ?occupied=agent|command|shell: a stopped Agent's terminal holds something else now (#22965, node/close_occupant.go):
+# its close is refused (409 agent_busy, terminal_changed) with what it holds and a close_token; a close that sends that
+# token back as terminal_token closes it.
+SESSION_CLOSE_TOKEN = "mock-close-token-22965"
+SESSION_CLOSE_WORDS = {  # the hub's rpc-errors words (server/internal/i18n/locales)
+    "agent": {"en": "This Agent’s terminal now runs a different Claude Code conversation, “Crash analysis”, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端里现在是另一个 Claude Code 对话「Crash analysis」，所以没有关闭。",
+              "ja": "この Agent のターミナルでは別の Claude Code の会話「Crash analysis」が動いているため、閉じていません。"},
+    "command": {"en": "This Agent’s terminal is running vim in “api” now, so it wasn’t closed.",
+                "zh-Hans": "这个 Agent 的终端现在正在「api」里运行 vim，所以没有关闭。",
+                "ja": "この Agent のターミナルでは今「api」で vim が動いているため、閉じていません。"},
+    "shell": {"en": "This Agent’s terminal is now an idle command line in “api” that no longer belongs to it, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端现在是「api」里一个空闲的命令行，已经不属于它了，所以没有关闭。",
+              "ja": "この Agent のターミナルは「api」の空いたコマンドラインになっていて、もうこの Agent のものではないため、閉じていません。"},
+}
 # GET /mock/send-fail?on=1: sends to sessions fail (502) until ?on=0, as MOCK_SEND_FAIL=1 makes them for the whole run.
 SEND_FAIL = {"on": False}
 # Low-distraction mode (#7782): MOCK_LN=1 starts it on; GET /mock/ln?on=0|1 switches it until /mock/reset.
@@ -2059,9 +2383,31 @@ LN = {"on": bool(os.environ.get("MOCK_LN"))}
 # Delete conversation (DELETE /api/v1/sessions/{mid}/{sid}): what was taken out, so /mock/reset puts it back.
 SESSION_DELETED = []
 PINS = {"spaces": ["macbook/weather"], "sessions": []}  # GET / PUT /api/v1/pins: what the Agents list keeps on top
+# GET / PUT /api/v1/read-settings (#7356, hub/read_settings.go): Manual mark as read; MOCK_MANUAL_READ=1 starts it on.
+READ_SETTINGS = {"manual": os.environ.get("MOCK_MANUAL_READ") == "1"}
+# GET / PUT /api/v1/agents/display-settings (server/internal/assistant/agents_display.go): both new switches are off by default
+AGENTS_DISPLAY = {"show_botmux": True, "configured": False, "use_herdr_tab_name": False, "sort_by_activity": False, "show_filter": False,
+                  "botmux_owner_union_id": "", "grouping": "", "sort": "", "row_style": ""}
+# The Agents list's grouping, sort and row style (#18750, #18851) as the hub keeps them: "" while nobody chose one.
+# MOCK_AGENTS_SORT=<word> is a saved sort; MOCK_AGENTS_SORT_BY_ACTIVITY=0|1 a saved older switch, which without a saved
+# sort stands for one: updated on, the default priority off (agentlistviewadapt.OrderOfActivity, #21940).
+AGENTS_SORTS = ("priority", "updated", "structural")
+AGENTS_GROUPINGS = ("repo", "space", "todo", "state", "machine", "app", "recent", "direction")
+AGENTS_ROW_STYLES = ("avatar", "compact", "cards", "list")
+if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
+    AGENTS_DISPLAY["sort_by_activity"] = os.environ["MOCK_AGENTS_SORT_BY_ACTIVITY"] == "1"
+    AGENTS_DISPLAY["sort"] = "updated" if AGENTS_DISPLAY["sort_by_activity"] else "priority"
+if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
+    AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
+    AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
+# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
+BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
 
-def mark_seen(sid):
+def mark_seen(sid, manual=False):
+    # Manual mark as read: only the user's Mark as read counts, as the manager records it
+    if READ_SETTINGS["manual"] and not manual:
+        return False
     SEEN.append(sid)
     changed = None
     for s in SESSIONS + ASSISTANT:
@@ -2077,6 +2423,7 @@ def mark_seen(sid):
     # socket landed (SeenOutbox, #1588). Without it the app sends every one again over HTTP 5 s later (#2061).
     if changed:
         push_machine(changed)
+    return True
 
 
 HITS = {}  # "GET /api/v1/machines" -> how many (GET /mock/hits): pull to refresh and reloads
@@ -2142,10 +2489,10 @@ def mock_png(w=96, h=64):
 
 
 # MOCK_PERSONA_QUEUE=1 (#4342): the first Persona chat is at work with two of the user's messages queued (the second
-# went with a photo, so its words are the apps' stand-in) and one from another conversation, which the assistant holds
-# until the turn ends (`queued_relayed`: only shown and copied). POST …/queue answers the photos with the queue.
+# went with a photo, so its words are the apps' stand-in) and one from another conversation, kept for its next
+# message (`queued_relayed`: only shown and copied). POST …/queue answers the photos with the queue.
 QUEUED_PHOTOS = {"请看图片": [{"mime": "image/png", "data": mock_png()}]}
-PERSONA_QUEUE_MESSAGES = ["顺便把下周三的会也挪到下午", "请看图片", "来自「早报 · 周三」：会议纪要整理好了，要不要发给参会的人？"]
+PERSONA_QUEUE_MESSAGES = ["顺便把下周三的会也挪到下午", "请看图片", "来自「早报 · 周三」（不唤醒）：会议纪要整理好了，要不要发给参会的人？"]
 if os.environ.get("MOCK_PERSONA_QUEUE") == "1":
     ASSISTANT[0].update({"state": "working", "status": "working", "queued_relayed": 1,
                          "queued": list(PERSONA_QUEUE_MESSAGES)})
@@ -2218,6 +2565,9 @@ if os.environ.get("MOCK_RECENT") == "1":
 # /api/v1/assistant lists them in `leaders`; GET /api/v1/assistant/leaders names each direction (#3695), and the web
 # sidebar shows them first among the Persona chats as the "Directions" group under those names, on any browser.
 MOCK_LEADERS = []
+# Directions ended (unpinned) in this run, by POST …/end or /mock/direction_sessions?ended=: still known for filing
+# (409 direction_ended, their chats leader conversations), their single read has `ended_at`; …/make takes one back.
+ENDED_LEADERS = set()
 MOCK_DIRECTION_NAMES = {}
 # A direction's notes (#10086, assistant/direction_notes.go): the first leader has some, PUT …/directions/{id}/notes keeps them.
 MOCK_DIRECTION_NOTES = {}
@@ -2269,6 +2619,8 @@ ASSISTANT += [] if os.environ.get("MOCK_HEALTH_EMPTY") else [
 # The health space's reports/ (docs/assistant/health.md"Health reports"): originals with their records, an original not summarized yet,
 # a record alone (a photo sent in a conversation).
 HEALTH_REPORT_RECORD = "报告日期：2026-10-28\n机构：示例体检中心\n类型：年度体检\n\n| 项目 | 结果 | 单位 | 参考范围 | 异常 |\n| --- | --- | --- | --- | --- |\n| 总胆固醇 | 5.8 | mmol/L | < 5.2 | 偏高 |\n| 低密度脂蛋白 | 3.6 | mmol/L | < 3.4 | 偏高 |\n| 空腹血糖 | 5.1 | mmol/L | 3.9–6.1 | |\n\n结论：血脂略高，建议三个月后复查。\n"
+
+
 HEALTH_REPORTS_DIR = "/home/me/.persona/health/reports/"
 HEALTH_REPORTS = [
     {"name": "2026 年度体检-20261106-093000.pdf", "title": "2026 年度体检", "path": HEALTH_REPORTS_DIR + "2026 年度体检-20261106-093000.pdf",
@@ -2610,12 +2962,21 @@ SCHEDULE_RAN = []  # what "Run now" started (UI tests read it back at /mock/sche
 ASSISTANT_HUB_NOTES = "代码都在 ~/code 下，平时用 MacBook 开发。\n周报每周五下班前先给我草稿，不要直接发。\n服务器上的 /srv 目录不要动。"
 ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "Asia/Shanghai", "notes": None, "main": ASK1,
                     "main_tasks_quiet": True,  # Notify tasks dispatched from the main chat only in that chat (#1731), on by default
+                    "interject_background": False,  # Follow-up messages while replying (#3278, #23266): queue by default
                     # Every agent Persona starts is a supervised task (#3617), off by default; new Inbox messages on a
                     # supervised task reach its supervisor (#4293), off by default; closed sessions archive themselves
                     # after this many idle days (#3618), 0 is never. Left out with MOCK_LEGACY_HUB.
                     "agent_tasks": False, "inbox_signals": False, "archive_closed_days": 3,
                     # Close an Agent's terminal when its session ends (#10355), off by default.
                     "close_ended_terminals": False,
+                    # Which automatic supervision messages are sent (#16417): all (default), outcomes or off.
+                    "auto_supervision_mode": "all",
+                    # Learn from finished tasks (#12295), off by default; a project's lessons: project_lessons_mock.py.
+                    "task_lessons": False,
+                    # Memory dreaming (#18472), off by default.
+                    "memory_dreaming": False,
+                    # Task orchestration policy: guided (default) or model_led.
+                    "orchestration_policy": "guided",
                     # The manager's next-message suggestions (#4644), off by default; MOCK_NEXT_SUGGESTIONS=1 starts on.
                     "next_suggestions": os.environ.get("MOCK_NEXT_SUGGESTIONS") == "1",
                     # Claude chats in interactive Claude Code (#10058), off by default; MOCK_CLAUDE_INTERACTIVE=on starts on,
@@ -2630,22 +2991,29 @@ ASSISTANT_CONFIG = {"machine_id": "server", "launcher": "claude", "timezone": "A
                     # prefers (#3659); fixing unhelpful session names (#4965): on, at most once, no regular updates.
                     # Left out with MOCK_LEGACY_HUB (Agent Follow-Up, #7005).
                     "start_requested_tasks": True, "task_workspace_preference": "prefer-existing",
+                    # New conversations without an explicit choice start in Ask First until the owner changes this.
+                    "default_permission_mode": "default",
                     "agent_auto_naming": True, "agent_auto_naming_max": 1, "agent_auto_naming_interval_hours": 0,
                     # The role a meeting recording pre-selects (#2981; MOCK_MEETING_ATTENDANCE_DEFAULT=listener starts there)
                     "meeting_attendance_default": os.environ.get("MOCK_MEETING_ATTENDANCE_DEFAULT", "off"),
                     "meeting_transcription_default": os.environ.get("MOCK_MEETING_TRANSCRIPTION_DEFAULT", "device"),
                     "meeting_glossary": [], "meeting_transcription_extension": "",
-                    # How long recordings stay (#3235, MOCK_RECORDING_DAYS) and a meeting's minutes after its transcript
-                    # went (#3780, MOCK_MINUTES_DAYS): 0 means forever; finite windows are never fewer than the recordings'.
-                    "recording_days": int(os.environ.get("MOCK_RECORDING_DAYS", "14")),
+                    "dictation_transcription_mode": "auto", "dictation_transcription_extension": "",
+                    # How long recording audio stays (#16412, formerly recording_days; MOCK_RECORDING_DAYS), a recording's
+                    # text (forever until a PUT changes it) and a meeting's minutes after its transcript went (#3780,
+                    # MOCK_MINUTES_DAYS): 0 means forever; finite minutes windows are never fewer than the text's.
+                    "recording_audio_days": int(os.environ.get("MOCK_RECORDING_DAYS", "14")),
+                    "recording_text_days": 0,
                     "minutes_days": int(os.environ.get("MOCK_MINUTES_DAYS", "0")),
                     # Knowledge points by topic (#3783), on by default; MOCK_KB_TOPICS_OFF=1 starts it off (#7251's empty map).
                     "kb_topics": os.environ.get("MOCK_KB_TOPICS_OFF") != "1",
                     # The sidebar's Recent lists the scheduled tasks' chats too (#8324), off by default;
                     # MOCK_RECENT_TASK_CHATS=1 starts on; =absent is a hub from before it. Left out with MOCK_LEGACY_HUB.
                     "recent_task_chats": os.environ.get("MOCK_RECENT_TASK_CHATS") == "1"}
-# What PUT /api/v1/assistant takes for the two retentions, as the hub's profile_write.go.
-RETENTION_BOUNDS = {"recording_days": (1, 365), "minutes_days": (0, 3650)}
+# What PUT /api/v1/assistant takes for the retentions, as the hub's profile_write.go; recording_days is the old name of
+# recording_audio_days.
+RETENTION_BOUNDS = {"recording_days": (1, 3650), "recording_audio_days": (0, 3650), "recording_text_days": (0, 3650),
+                    "minutes_days": (0, 3650)}
 
 
 def assistant_state(space="", archived=False):
@@ -2657,15 +3025,26 @@ def assistant_state(space="", archived=False):
     out = {"manager": MANAGERS["default"], "machine_id": cfg["machine_id"], "launcher": cfg["launcher"],
            "cwd": home + "/.persona/" + (space or "assistant") if home else "",
            "timezone": cfg["timezone"], "notes_effective": notes.strip(), "main_tasks_quiet": cfg["main_tasks_quiet"],
-           "recording_days": cfg["recording_days"], "minutes_days": 0 if cfg["minutes_days"] == 0 else max(cfg["minutes_days"], cfg["recording_days"]),
+           "recording_days": cfg["recording_audio_days"], "recording_audio_days": cfg["recording_audio_days"],
+           "recording_text_days": cfg["recording_text_days"],
+           "minutes_days": 0 if cfg["minutes_days"] == 0 or cfg["recording_text_days"] == 0 else max(cfg["minutes_days"], cfg["recording_text_days"]),
            "conversations": [s for s in ASSISTANT if s["machine_id"] == cfg["machine_id"] and s.get("space", "") == space
                              and (archived or not s.get("archived"))]}
+    if machine_alerts.ON and not space:
+        out["machine_handoffs"] = True
     if not os.environ.get("MOCK_LEGACY_HUB"):
-        out.update(work_guide=MANAGER_WORK_GUIDES.get(MANAGERS["default"], False), agent_tasks=cfg["agent_tasks"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
+        out.update(dictation_transcription_mode=cfg["dictation_transcription_mode"], dictation_transcription_extension=cfg["dictation_transcription_extension"], dictation_transcription_ready=True)
+        out["work_guide"] = MANAGER_WORK_GUIDES.get(MANAGERS["default"], WORK_GUIDE_DEFAULT)
+        out["todos_v2"] = MANAGER_TODOS_V2.get(MANAGERS["default"], TODOS_V2_DEFAULT)
+        out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
+        out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], orchestration_policy=cfg["orchestration_policy"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
                    main_supervises_own_tasks=cfg["main_supervises_own_tasks"], next_suggestions=cfg["next_suggestions"],
+                   auto_supervision_mode=cfg["auto_supervision_mode"], auto_supervision_messages=cfg["auto_supervision_mode"] != "off",
                    claude_interactive=cfg["claude_interactive"],
                    start_requested_tasks=cfg["start_requested_tasks"], task_workspace_preference=cfg["task_workspace_preference"],
+                   default_permission_mode=cfg["default_permission_mode"],
+                   interject_background=cfg["interject_background"],
                    agent_auto_naming=cfg["agent_auto_naming"], agent_auto_naming_max=cfg["agent_auto_naming_max"],
                    agent_auto_naming_interval_hours=cfg["agent_auto_naming_interval_hours"],
                    **({} if os.environ.get("MOCK_RECENT_TASK_CHATS") == "absent" else {"recent_task_chats": cfg["recent_task_chats"]}))
@@ -2682,6 +3061,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
@@ -3008,7 +3389,7 @@ if os.environ.get("MOCK_TODO_TRIAGE") == "1":
 
 
 # MOCK_TODO_LIST=1|calm|failed (#3712, #3740): only these to-dos, for the To-dos list's header, filter and sort
-# screenshots. Every section has rows; due dates fall today, later this week, later this month, before today (an open PR,
+# screenshots; MOCK_TODO_SEEN_OPEN=1 adds a seen, unclosed finished turn (#19378). Every section has rows; due dates fall today, later this week, later this month, before today (an open PR,
 # overdue) and nowhere; two are high priority, two low; a fix and its regression test share issue #412 (one row,
 # "1 related"). The selected-cache decision waits on the owner (an ask). calm: nothing needs the owner. failed: also three
 # closed to-dos whose agent never started (#3713), one in the same plan as a to-do that really finished.
@@ -3024,12 +3405,12 @@ def _todo_list_fixture(variant):
         d = today + timedelta(days=n)
         return (min(d, cap) if cap else d).isoformat()
 
-    def agent(n, title, cwd, state, minutes, last, **kw):
+    def agent(n, title, cwd, state, minutes, last, machine="macbook", **kw):
         sid = f"c3d5e7f9-0000-4000-8000-{3712000 + n:012d}"
         status = {"working": "working", "needs_you": "blocked", "unread": "done", "idle": "idle"}[state]
         space = cwd.rstrip("/").rsplit("/", 1)[-1]
-        SESSIONS.append(sess("macbook", sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
-        return {"machine_id": "macbook", "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
+        SESSIONS.append(sess(machine, sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
+        return {"machine_id": machine, "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
                 "title": title, "cwd": cwd, "agent": "claude", "start_error": "", "source": "spawned", "via": ""}
 
     def todo(tid, title, minutes, agents=(), **kw):
@@ -3064,6 +3445,11 @@ def _todo_list_fixture(variant):
         todo(f"tl_stale_{i}", title, 60 * 24 * (3 + i), [agent(20 + i, title, p, "idle", 60 * 24 * (3 + i), "先到这里。")])
     for i, (title, days) in enumerate([("换一套设置页图标", 2), ("整理发布说明", 3), ("博客迁移到 Astro", 4), ("接入支付回调", 5)]):
         todo(f"tl_done_{i}", title, 60 * 24 * days, done_at=ago(days=days), **({"due_date": day(-8)} if i == 0 else {}))
+    if os.environ.get("MOCK_TODO_SEEN_OPEN") == "1":
+        # #19378: a finished turn the owner has seen (seen_at after its last move) on a to-do nobody closed: Check and
+        # close, open, with the ordinary empty tick (before #19378: Done). On studio: the apps list its session there.
+        todo("tl_seen_open", "账单导出加日期筛选", 90, [agent(9, "账单导出", p, "unread", 90, "日期筛选加好了，导出的文件也核对过。",
+             machine="studio")], seen_at=ago(minutes=30))
     if variant == "failed":
         failed = dict(done_at=ago(hours=12), start_error="rpc: connection closed", agents=[])
         todo("tl_failed_rce", "修复控制台远程执行漏洞", 60 * 12, plan_id="plan_tl_rce", **failed)
@@ -3113,6 +3499,41 @@ if os.environ.get("MOCK_TODO_BADGE") == "1":
         _badge_todo("tb_dark", "设置页：深色模式配色", 3, part_of="tb_goal", origin="conv_demo",
                     agents=[_badge_agent(2, "设置页深色配色", "在核对深色模式下的对比度。")]),
         _badge_todo("tb_errand", "给家里的 NAS 换硬盘", 90),
+    ]
+
+# MOCK_TODO_FOLLOW=1 (Overview's To follow up, #19554): the eight follow-up rows moved to
+# scripts/mock/everyday_screens_mock.py, which extends TODOS_INIT/TODOS at domain load with the same rows and words.
+
+# MOCK_TODO_STEPS=1 (#11858, docs/web/web.md "A to-do's steps"): only these to-dos, each with the `view` a hub with the
+# To-dos view sends, as far as the row's steps go (`view.steps`). A goal whose three steps are all closed with nothing
+# arranged next, a goal with one of its three steps closed, one being done and one not started, and an errand with
+# neither steps nor view: the first reads "3/3 steps done · Next step not arranged yet", the second "Steps 1/3", the
+# errand "Not started · Not handed to an agent yet" as before. The views are fixed: a write here does not recount them.
+if os.environ.get("MOCK_TODO_STEPS") == "1":
+    def _steps_agent(n, title, last):
+        sid = f"c3d5e7f9-0000-4000-8000-{11858000 + n:012d}"
+        SESSIONS.append(sess("macbook", sid, title, "/Users/me/code/photos", "working", "working", "photos", 8, "1", n, 3, last))
+        return {"machine_id": "macbook", "session_id": sid, "linked_at": ago(minutes=40), "released_at": None, "title": title,
+                "cwd": "/Users/me/code/photos", "agent": "claude", "start_error": "", "source": "spawned", "via": ""}
+
+    def _steps_todo(tid, title, minutes, steps=None, **kw):
+        t = {"id": tid, "title": title, "notes": "", "done_at": None, "created_at": ago(minutes=minutes + 60),
+             "updated_at": ago(minutes=minutes), "origin": "", "spaces": [], "agents": [], "priority": ""}
+        if steps:
+            t["view"] = {"phase": "todo", "section": "todo", "reason": "rest", "rank": 0, "steps": {"done": steps[0], "total": steps[1]}}
+        t.update(kw)
+        return t
+
+    TODOS_INIT[:] = [
+        _steps_todo("ts_photos", "相册迁到新硬盘", 20, steps=(3, 3)),
+        *[_steps_todo(f"ts_photos_{i}", title, 30 + i, part_of="ts_photos", origin="conv_demo", quiet=True,
+                      done_at=ago(minutes=30 + i)) for i, title in enumerate(["导出旧相册", "校验照片数量", "切换同步目录"], 1)],
+        _steps_todo("ts_settings", "设置页改版上线", 5, steps=(1, 3)),
+        _steps_todo("ts_search", "设置页：分组和搜索", 3, part_of="ts_settings", origin="conv_demo",
+                    agents=[_steps_agent(1, "设置页分组和搜索", "在给每个分组补搜索关键词。")]),
+        _steps_todo("ts_dark", "设置页：深色模式配色", 50, part_of="ts_settings", origin="conv_demo", done_at=ago(minutes=50)),
+        _steps_todo("ts_copy", "设置页：改说明文字", 6, part_of="ts_settings", origin="conv_demo"),
+        _steps_todo("ts_errand", "给家里的 NAS 换硬盘", 90),
     ]
 
 # MOCK_TODO_WAITS=1 (#11090, docs/assistant/todos.md "State calculation rules"): only these to-dos, one per thing a
@@ -3238,6 +3659,8 @@ if os.environ.get("MOCK_STAGE_DONE") == "1":
          "created_at": ago(hours=1), "updated_at": ago(minutes=5), "stage": "develop", "stage_kind": "general",
          "spaces": [], "agents": []},
     ])
+if machine_alerts.ON:
+    machine_alerts.install_todos(TODOS_INIT, SESSIONS, ASSISTANT_CONFIG["main"])
 TODOS = copy.deepcopy(TODOS_INIT)
 
 _DIRECTION_STATE_ORDER = {"needs_you": 0, "review": 1, "stuck": 2, "working": 3, "planned": 4}
@@ -3466,10 +3889,26 @@ def rule_suggestion(card):
     return RULE_SUGGESTIONS.get(sid) if sid not in RULE_SUGGESTIONS_ANSWERED else None
 
 
+PLAN_START_REASON = "start_authorization"
+
+
 def suggested_plan(plan):
-    """A plan as the apps read it: an open one with the rule suggested for it, never kept with the plan."""
-    sg = rule_suggestion(plan["id"]) if plan.get("state") == "open" else None
-    return dict(plan, suggestion=sg) if sg else plan
+    """A plan as the apps read it: its start presentation and rule suggestion, never kept with the plan."""
+    p = dict(plan)
+    if p.get("state") == "open":
+        # Open plan start presentation reason (overridden by plan_start_mock.py).
+        reason = PLAN_START_REASON
+        if reason != "legacy":
+            start = {"reason": reason}
+            if reason == "start_authorization":
+                remember = [i for i, task in enumerate(p["tasks"]) if not task.get("readonly")]
+                if remember:
+                    start["remember"] = remember
+            p["start"] = start
+    sg = rule_suggestion(p["id"]) if p.get("state") == "open" else None
+    if sg:
+        p["suggestion"] = sg
+    return p
 
 
 def rule_suggestions_area(h, method, p):
@@ -3950,7 +4389,7 @@ def day_fields(body):
 
 
 def day_expired(rid, body):
-    days = ASSISTANT_CONFIG["recording_days"]
+    days = ASSISTANT_CONFIG["recording_text_days"]
     return rid in RECORDINGS_TRIMMED or bool(days and day_time(body["started_at"]) < datetime.now(timezone.utc) - timedelta(days=days))
 
 
@@ -4195,7 +4634,7 @@ def recording_minutes_next(rid):
 
 
 def minutes_span(body):
-    """`when`, `start` and `end` as the hub writes them (server/internal/kb/minutes.go `minutesWhen`, #4713): the recording's
+    """`when`, `start` and `end` as the hub writes them (server/internal/modules/recording/writers/minutes.go `minutesWhen`, #4713): the recording's
     own start to its end (`duration`, or `ended_at` when later; at least a minute) in the local zone. `when` adds the end's
     date when it is another day; `start` / `end` are RFC 3339 with the offset, whole seconds, for the apps to format."""
     def at(v):
@@ -4427,7 +4866,7 @@ def minutes_overview(m, segs, lang):
 
 
 def minutes_markdown(m, body, lang, ov=None):
-    """minutes.md as the hub writes it (kb/minutes.go renderMinutes): with clock times in the local zone, sections with
+    """minutes.md as the hub writes it (modules/recording/writers/minutes.go renderMinutes): with clock times in the local zone, sections with
     nothing left out, the fixed words from the hub's kb-minutes.json in the minutes' language. With the overview ov (the
     overview shape's; a malformed one is never laid out) it follows the contract's "Markdown" (#6563): the headline, the
     core conclusions, the topics under their group headings (or as the sections with one untitled group) with decisions
@@ -4664,11 +5103,46 @@ def assistant_for_manager(h):
     st = assistant_state("", False)
     notes = MANAGER_NOTES.get(mid, "")
     # Another manager is one from before meeting attendance and the retention settings: none of their fields.
-    st = {k: v for k, v in st.items() if k not in ("main", "notes", "meeting_attendance_default", "recording_days", "minutes_days",
-                                                           "meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension", "meeting_transcription_ready")}
+    st = {k: v for k, v in st.items() if k not in ("main", "notes", "meeting_attendance_default", "recording_days", "recording_audio_days",
+                                                           "recording_text_days", "minutes_days",
+                                                           "meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension", "meeting_transcription_ready",
+                                                           "dictation_transcription_mode", "dictation_transcription_extension", "dictation_transcription_ready")}
     if "work_guide" in st:
-        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, False)
+        st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, WORK_GUIDE_DEFAULT)
+        st["todos_v2"] = MANAGER_TODOS_V2.get(mid, TODOS_V2_DEFAULT)
+        st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
+    if "memory_dreaming" in st:
+        st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
+    if "orchestration_policy" in st:
+        st["orchestration_policy"] = MANAGER_ORCHESTRATION_POLICY.get(mid, "guided")
     return (dict(st, manager=mid, conversations=[], tasks=[], notes=notes, notes_effective=notes), 200)
+
+
+def update_labs(h, body):
+    if os.environ.get("MOCK_LEGACY_HUB"):
+        return None
+    labs = [(key, state, default) for key, state, default in (
+        ("work_guide", MANAGER_WORK_GUIDES, WORK_GUIDE_DEFAULT),
+        ("todos_v2", MANAGER_TODOS_V2, TODOS_V2_DEFAULT),
+        ("integrations_v2", MANAGER_INTEGRATIONS_V2, INTEGRATIONS_V2_DEFAULT),
+    ) if body.get(key) is not None]
+    if labs:
+        header = h.headers.get("X-Persona-Manager")
+        query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+        mid = header or query
+        if not mid or (header and query and header != query):
+            return ({"code": "bad_request"}, 400)
+        if is_read_only(h): return ({"code": "forbidden"}, 403)
+        with MANAGER_LABS_LOCK:
+            for key, state, default in labs:
+                expected = body.get("expected_" + key)
+                if type(body[key]) is not bool or (expected is not None and type(expected) is not bool):
+                    return ({"code": "bad_request"}, 400)
+                if expected is not None and expected != state.get(mid, default):
+                    return ({"code": "configuration_conflict"}, 409)
+            for key, state, _ in labs:
+                state[mid] = body[key]
+    return None
 
 
 def other_manager(h):
@@ -4685,7 +5159,50 @@ def other_manager(h):
 
 # Each other manager's own 说明 (设置 › 助手 with its X-Persona-Manager): a whole assistant has its own.
 MANAGER_WORK_GUIDES = {}
+WORK_GUIDE_DEFAULT = True
+MANAGER_TODOS_V2 = {}
+TODOS_V2_DEFAULT = True
+MANAGER_INTEGRATIONS_V2 = {}
+INTEGRATIONS_V2_DEFAULT = True
+MANAGER_LABS_LOCK = threading.Lock()
 MANAGER_NOTES = {"m-3fa21c": "这是「工作」管理者：只管工作电脑上的事和工作邮箱。"}
+MANAGER_MEMORY_DREAMING = {}
+MANAGER_ORCHESTRATION_POLICY = {}
+
+
+def validate_orchestration_policy_put(h, body):
+    """Matches hub explicitSettingsTarget, role, and enum validation for orchestration_policy."""
+    if "orchestration_policy" not in body:
+        return None
+    val = body["orchestration_policy"]
+    if type(val) is not str or val not in ("guided", "model_led"):
+        return ({"error": "Task orchestration policy must be guided or model_led.", "code": "bad_request"}, 400)
+    header = h.headers.get("X-Persona-Manager")
+    query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+    if not (header or query):
+        return ({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+    if header and query and header != query:
+        return ({"code": "bad_request"}, 400)
+    if is_read_only(h):
+        return ({"error": "only devices with full credentials can do this", "code": "forbidden"}, 403)
+    return None
+
+
+def validate_memory_dreaming_put(h, body):
+    """Matches hub explicitSettingsTarget, role, and boolean type validation for memory_dreaming."""
+    if body.get("memory_dreaming") is None:
+        return None
+    header = h.headers.get("X-Persona-Manager")
+    query = (parse_qs(urlparse(h.path).query).get("manager") or [None])[0]
+    if not (header or query):
+        return ({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+    if header and query and header != query:
+        return ({"code": "bad_request"}, 400)
+    if is_read_only(h):
+        return ({"error": "only devices with full credentials can do this", "code": "forbidden"}, 403)
+    if type(body["memory_dreaming"]) is not bool:
+        return ({"error": "memory_dreaming must be true or false", "code": "bad_request"}, 400)
+    return None
 
 
 def machine_rename_route(h, method, p, raw):
@@ -4765,7 +5282,7 @@ def managers_route(h, method, p):
     """GET/POST /api/v1/managers, POST …/{id}/code, PATCH / DELETE …/{id} (hub/managers.go)."""
     if not (p == "/api/v1/managers" or p.startswith("/api/v1/managers/")): return False
     if os.environ.get("MOCK_MANAGERS") == "0":
-        return h.send_json({"error": "not found"}, 404) or True
+        return h.send_json({"error": "not found"}, 404, add_error_code=False) or True
     # As the hub: a manager never installed stays (its code expired: installing in the past) until 7 days after
     # its last code expired, then leaves the roster (db.ManagerInstallKept).
     MANAGERS["list"] = [m for m in MANAGERS["list"] if not m.get("installing") or
@@ -4902,7 +5419,7 @@ def recording_named(out, body, rid=None):
 
 
 def recording_kind(body):
-    """An upload's kind as the hub's clean() reads it (kb/recordings.go): trimmed and lowercased, absent or "" a note;
+    """An upload's kind as the hub's clean() reads it (modules/recording/writers/recordings.go): trimmed and lowercased, absent or "" a note;
     None when it is neither (a 400)."""
     kind = body.get("kind")
     if kind is None: return "note"
@@ -4913,7 +5430,7 @@ def recording_kind(body):
 
 def meeting_attendance(body):
     """The role an upload puts in effect, the session it names (None: the main chat, and always when the role is off) and
-    why the role is off when another was asked for, as the hub's normalizeAttendance (kb/live.go) in its order: a role off
+    why the role is off when another was asked for, as the hub's normalizeAttendance (modules/recording/writers/live.go) in its order: a role off
     or absent says nothing whatever the session; then the role, the kind and the session are checked. A problem with these
     two fields never fails the upload (meeting-minutes.md "On PUT"). A watch recording is not refused: the phone never
     gives it a role."""
@@ -5143,7 +5660,7 @@ def meeting_ask(h, st, body, rec):
 
 
 # The meeting conversation (#3862, docs/assistant/meeting-minutes.md "Phase 1: the meeting conversation"), as the hub
-# branch has it (server/internal/assistant/meeting_*.go, server/internal/kb/meeting.go, hub/meeting_receipts.go): the
+# branch has it (server/internal/modules/recording/meeting_*.go, server/internal/modules/recording/writers/meeting.go, hub/meeting_receipts.go): the
 # feature `meeting_conversation` (only beside meeting_attendance); the upload's `room` and `private`, kept apart from the
 # #2981 fields as meeting.json is (a recording that once had `room` stays a room meeting, its role the room's); one room
 # conversation per attended room meeting (an assistant conversation, origin `meeting`, header first); …/ask answered in
@@ -5795,7 +6312,7 @@ def meeting_receipt(h, kind, raw, run):
     return h.send_json(out, status) or True
 
 
-# Handing a meeting to an Agent after it (#8852, assistant/meeting_handoff.go): POST /api/v1/recordings/{id}/handoff sends
+# Handing a meeting to an Agent after it (#8852, modules/recording/meeting_handoff.go): POST /api/v1/recordings/{id}/handoff sends
 # the meeting to an Agent listed here as the owner's own message, after its checks (503, 404 / 410, 400, 409
 # meeting_running, 409 no_material), and keeps each try in MEETING_HANDOFFS (oldest first, the last 20), shown as
 # detail.meta.handoffs. As attending's rules: a Persona conversation is not_agent; Allow All or a machine not listed
@@ -6681,6 +7198,9 @@ MEETING_TRANSCRIPTION = os.environ.get("MOCK_NO_MEETING_TRANSCRIPTION") != "1"
 TRANSCRIPTION_MODE = {"ready": os.environ.get("MOCK_MEETING_TRANSCRIPTION_READY") != "0", "upstream": "ok",
                       "fatal": "", "line_seconds": 4, "final_seconds": 2}
 TRANSCRIPTIONS = {}  # Protected by RECORDINGS_LOCK, including socket callbacks and final-pass timers.
+# The final pass's progress (#13461, docs/assistant/meeting-minutes.md "Gaps and the final pass"): while the mock's own
+# pass runs, transcription carries final_done (0: it replays in one step) and end. A pass in progress on a recording without
+# a transcription of its own, for shots of the minutes line, is MOCK_MEETING_FINISHING's (meeting_finishing_mock.py).
 TRANSCRIPTION_SCRIPT = ("我们先把 export cap 保持在 4 MB。", "Let's revisit pricing next week.",  # i18n-ignore: synthetic speech, never translated
                         "Alice 负责检查 export test。", "Bo will share the notes tomorrow.")  # i18n-ignore: synthetic speech
 
@@ -6736,7 +7256,7 @@ def transcription_union(spans, margin=0):
     return out
 
 
-# Persona's echo (#5905, meeting-minutes.md "Persona's echo"), the hub's rule (kb/echo.go) for its own sentences in hub
+# Persona's echo (#5905, meeting-minutes.md "Persona's echo"), the hub's rule (modules/recording/writers/echo.go) for its own sentences in hub
 # mode: a line overlapping a speaking span widened by 0.5 s whose words are the answer said there (60% of its distinct
 # character bigrams, after NFKC, lower case, letters and decimal digits only); a span without text keeps the time rule
 # from before (half of the line inside, no margin). Checked against spec/fixtures/meeting-echo by the transcription tests.
@@ -6825,11 +7345,14 @@ def transcription_gaps(t):
 
 def transcription_view(rid):
     t = TRANSCRIPTIONS.get(rid)
-    if not meeting_transcription_on() or not t: return None
+    if not meeting_transcription_on(): return None
+    if not t: return None
     if t["mode"] == "device": return {"mode": "device"}
     out = {"mode": "hub", "state": t["state"], "gaps": transcription_gaps(t) if rid not in RECORDINGS_TRIMMED else []}
     if t.get("problem"): out["problem"] = t["problem"]
     if t.get("fallback"): out["fallback"] = True
+    if t["state"] == "finishing" and t.get("final_started") and transcription_number(t.get("end")) and t["end"] > 0:
+        out["final_done"], out["end"] = min(t.get("final_done", 0), t["end"]), t["end"]
     return out
 
 
@@ -7050,11 +7573,13 @@ def transcription_finish_start(rid, force=False):
     if not t or t["mode"] != "hub" or t.get("final_started") or not t.get("complete_at"): return
     if not force and (t.get("socket") or transcription_gaps(t)): return
     t["final_started"] = True
+    t["final_done"] = 0
     t["final_gaps"] = transcription_gaps(t)
     if t.get("socket"): t["socket"]["fail"]("transcription_final")
     if not t["held"]:
         transcription_finish(rid, t)
         return
+    transcription_changed(rid)  # the pass's progress (final_done) from its start
     timer = threading.Timer(TRANSCRIPTION_MODE["final_seconds"], transcription_finish, args=(rid, t))
     timer.daemon = True; timer.start()
 
@@ -7084,7 +7609,9 @@ def transcription_finish(rid, expected):
 def transcription_configured():
     """What the switches make of the upstream now: the problem a job would have."""
     upstream = TRANSCRIPTION_MODE["upstream"]
+    # The kinds the hub passes on (#13446, spec/fixtures/meeting-transcription-problems): refused, busy, out of reach, failed.
     return ("upstream_unavailable" if not transcription_ready() or upstream == "unavailable" else
+            "upstream_forbidden" if upstream == "forbidden" else "upstream_busy" if upstream == "busy" else
             "upstream_failed" if upstream == "failed" else "no_interim" if upstream == "no_interim" else None)
 
 
@@ -7214,7 +7741,7 @@ def transcription_control(h, method):
         except ValueError: body = None
         if not isinstance(body, dict): return h.send_json({"code": "bad_request"}, 400) or True
         if any(k in body and type(body[k]) is not bool for k in ("on", "ready")) or \
-                ("upstream" in body and body["upstream"] not in ("ok", "unavailable", "failed", "no_interim")) or \
+                ("upstream" in body and body["upstream"] not in ("ok", "forbidden", "busy", "unavailable", "failed", "no_interim")) or \
                 ("fatal" in body and not isinstance(body["fatal"], str)) or \
                 any(k in body and (not transcription_number(body[k]) or body[k] < (1 / 16000 if k == "line_seconds" else 0)) for k in ("line_seconds", "final_seconds")):
             return h.send_json({"code": "bad_request"}, 400) or True
@@ -7239,6 +7766,49 @@ def transcription_control(h, method):
                                               "gaps": transcription_gaps(t), "held": t["held"], "socket": t.get("socket") is not None,
                                               "transcription": transcription_view(rid)}
                                        for rid, t in TRANSCRIPTIONS.items()}}) or True
+
+
+def dictation_socket(h):
+    """A synthetic live dictation stream; audio is discarded as soon as it arrives."""
+    if is_read_only(h): return h.send_json({"code": "forbidden"}, 403)
+    key = h.headers.get("Sec-WebSocket-Key", "")
+    if not key: return h.send_json({"code": "bad_request"}, 400)
+    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    h.send_response(101, "Switching Protocols")
+    h.send_header("Upgrade", "websocket"); h.send_header("Connection", "Upgrade")
+    h.send_header("Sec-WebSocket-Accept", accept); h.end_headers(); h.wfile.flush()
+    def send(obj):
+        data = json.dumps(obj).encode()
+        h.wfile.write(bytes([0x81, len(data)]) + data); h.wfile.flush()
+    started = False
+    frames = 0
+    h.connection.settimeout(300)
+    try:
+        while True:
+            head = h.rfile.read(2)
+            if len(head) != 2: break
+            op, n = head[0] & 15, head[1] & 127
+            if n in (126, 127): n = int.from_bytes(h.rfile.read(2 if n == 126 else 8), "big")
+            if n > 65536 or not head[1] & 128: break
+            mask, data = h.rfile.read(4), h.rfile.read(n)
+            if len(mask) != 4 or len(data) != n: break
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if op == 8: break
+            if op == 1:
+                message = json.loads(data)
+                if message.get("type") == "start" and not started:
+                    started = True; send({"type": "ready"})
+                elif message.get("type") == "stop" and started:
+                    send({"type": "done"}); break
+                else: break
+            elif op == 2 and started:
+                frames += 1
+                if frames == 1: send({"type": "interim", "text": "Hello"})
+                if frames == 2: send({"type": "sentence", "text": "Hello there."})
+    except (OSError, ValueError, TimeoutError):
+        pass
+    finally:
+        h.close_connection = True
 
 
 def transcription_socket(h, rid):
@@ -7321,7 +7891,7 @@ def transcription_socket(h, rid):
                     if end <= edge:
                         state["sentence"] = max(state["sentence"], edge)
                         continue
-                    if configured in ("upstream_unavailable", "upstream_failed"):
+                    if configured in ("upstream_forbidden", "upstream_busy", "upstream_unavailable", "upstream_failed"):
                         state["sentence"] = end
                         continue
                     if at < edge: state["sentence"] = max(state["sentence"], edge)
@@ -7463,6 +8033,7 @@ def recordings_route_locked(h, method, p):
             detail = dict(KB_DETAIL[("recordings", rid)], kind="recordings", id=rid,
                           path="/home/me/.persona/data/recordings/" + rid)
             out = {"detail": detail}
+            if not os.environ.get("MOCK_LEGACY_HUB"): out["supports_expected_pinned"] = True
             word = parse_qs(urlparse(h.path).query).get("q", [""])[0]
             if word: out["matches"] = day_recap_matches(rid, word)
             return h.send_json(out) or True
@@ -7550,7 +8121,9 @@ def recordings_route_locked(h, method, p):
     if os.environ.get("MOCK_RECORDINGS_DOWN") == "1":
         return h.send_json({"error": "知识库暂时不可用", "code": "kb_unavailable"}, 503) or True
     if p == "/api/v1/recordings" and method == "GET":
-        return h.send_json({"days": ASSISTANT_CONFIG["recording_days"], "deleted": sorted(RECORDINGS_DELETED),
+        audio = ASSISTANT_CONFIG["recording_audio_days"]  # phones take 1–365 as days (#16412)
+        return h.send_json({"days": audio if 0 < audio <= 365 else 365, "audio_days": audio,
+                            "text_days": ASSISTANT_CONFIG["recording_text_days"], "deleted": sorted(RECORDINGS_DELETED),
                             "recordings": [{"id": k, "revision": v["revision"], "complete": v.get("complete", False),
                                             "started_at": v["started_at"],
                                             **({f: v[f] for f in ("kind", "day", "part", "next", "base", "recap_state", "recap_final", "recap_final_at") if f in v}
@@ -7639,13 +8212,13 @@ def recordings_route_locked(h, method, p):
     if not isinstance(body, dict): return h.send_json({"error": "invalid recording"}, 400) or True
     kind = recording_kind(body)  # unknown is a 400, as the hub's clean()
     if type(body.get("revision")) is not int or body["revision"] <= 0 or not body.get("started_at") \
-            or body.get("device") not in ("phone", "watch") or kind is None:
+            or body.get("device") not in ("phone", "watch", "computer") or kind is None:
         return h.send_json({"error": "参数不对"}, 400) or True
     have = RECORDINGS.get(rid)
     if have and (have.get("kind") == "day") != (kind == "day"):
         return h.send_json({"error": "recording kind cannot change to or from day", "code": "kind_changed"}, 409) or True
     if kind == "day": return day_put(h, rid, body)
-    if rid in RECORDINGS_TRIMMED:  # the hub takes no transcript back (kb/recordings.go putRecording)
+    if rid in RECORDINGS_TRIMMED:  # the hub takes no transcript back (modules/recording/writers/recordings.go putRecording)
         out = {"id": rid, "revision": body["revision"], "status": "expired"}
         if MEETING_ATTENDANCE: out["attendance"] = "off"
         if (v := upload_room_view(rid, body)) is not None: out["room"] = v
@@ -8360,6 +8933,15 @@ if os.environ.get("MOCK_MODEL_CHANGE") == "1":
                                                "new_string": "return hits.sort(byTime)"}, "ok", 60 * 26))
         + [it("assistant", "text", 60 * 26, text="排好了：用时短的菜谱排在前面，同样用时的按收藏数。", model="claude-sonnet-5-5")]
     )
+    # A separate chat for the negative UI case: an alias and snapshot are still Sonnet, and an older reply has no model.
+    ITEMS[OC_IDLE] = (
+        [it("user", "text", 60 * 8, text="先检查缓存配置")]
+        + [it("assistant", "text", 60 * 7, text="缓存配置正常。", model="claude-sonnet-4-5")]
+        + [it("user", "text", 60 * 6, text="再确认一次")]
+        + [it("assistant", "text", 60 * 5, text="结果仍然正常。", model="us.anthropic.claude-sonnet-4-5-20250929-v1:0")]
+        + [it("user", "text", 60 * 4, text="旧节点也检查一下")]
+        + [it("assistant", "text", 60 * 3, text="旧节点没有记录回答模型。")]
+    )
 if MOCK_CLOSEOUT:  # each agent's last reply ends with the raw closeout block (the not-done one is only the block)
     for _sid, _ask, _cmd in ((CLOSEOUT_DONE, "报表导出一到 50 万行就超时，修一下", "go test ./export/..."),
                              (CLOSEOUT_DISPROVED, "把支付 SDK 升到 v4", "cd app; npm test"),
@@ -8535,8 +9117,15 @@ def live_step_page_sent(sid):
 # receipt, an answered card, a message routed straight to a task, a reminder done on the phone, and an open plan at the
 # end. Served at /api/v1/assistant/conversations/{id}/feed and /api/v1/task-plans/…; the tasks are todos with origin.
 MOCK_TASKS = os.environ.get("MOCK_TASKS") == "1"
+# MOCK_START_REMEDIES=1 (with MOCK_TASKS=1, #10365): coded start failures, a launcher alternative and both kinds of
+# startup question. The hello features and routes are wired below with the task area; the fixtures live here with the plans.
+START_REMEDIES = os.environ.get("MOCK_START_REMEDIES") == "1"
+TOOL_SEARCH = os.environ.get("MOCK_TOOL_SEARCH") == "1"
+START_REMEDY_LOG = []
+START_QUESTION_SESSION = "a1f3c2d4-0000-4000-8000-000000000104"
 TASK_PLANS = {}
 TASK_FEED = {}
+PLAN_START_LOG = []
 if MOCK_TASKS:
     def _task_todo(tid, title, notes, mid, sid, cwd, minutes, plan):
         return {"id": tid, "title": title, "notes": notes, "done_at": None, "created_at": ago(minutes=minutes),
@@ -8642,6 +9231,10 @@ if MOCK_TASKS:
             # a model Persona picked: "Edit"'s model field says an empty one keeps it (#2975)
             dict(_ptask("处理 PR #42 的 review 意见", False, "PR #42 在 weather 仓库；review 类的活你常用 Codex。"), model="gpt-5.5")]),
     })
+    # MOCK_TASK_BATCH=1: one reply started three tasks, so their hand-offs are a group (HandoffGroup.tsx, three or more):
+    # plan_mock_1 also starts the release notes.
+    if os.environ.get("MOCK_TASK_BATCH") == "1":
+        TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
@@ -8731,6 +9324,41 @@ if MOCK_TASKS:
             "progress": [{"id": "todo_task_widget", "title": "小组件横屏崩溃", "stage": "develop"}, {"id": "todo_task_tests", "title": "补齐网络层的单元测试"}],
             "progress_total": 2}),
     ]
+    if START_REMEDIES:
+        # Three failed starts: a terminal launcher with another launcher suggested, a kept worktree on a to-do whose
+        # own plan_id is empty (the plan still names its todo_id), and a shell question answered by the task route.
+        _remedy_specs = [
+            ("launcher", "Start the release checks", "plan_remedy_launcher", "plan_remedy_launcher",
+             "launcher_missing", {"launcher": "cc_glm", "where": "terminal"}, ["codex"]),
+            ("worktree", "Open the release workspace", "plan_remedy_worktree", "",
+             "worktree_path_taken", {"path": "/Users/me/code/weather-release"}, []),
+            ("question", "Prepare the demo workspace", "plan_remedy_question", "plan_remedy_question",
+             "shell_waiting", {"line": "Run zsh-newuser-install now?", "choices": "y,n,q", "kind": "zsh_newuser",
+                               "default": "n", "kept_until": later(hours=2), "screen": "zsh-newuser-install: (y/n/q)"}, []),
+        ]
+        for _n, (_slug, _title, _pid, _todo_pid, _code, _args, _retry) in enumerate(_remedy_specs):
+            _tid = "todo_remedy_" + _slug
+            _raw = {"launcher_missing": "zsh:1: command not found: cc_glm",
+                    "worktree_path_taken": "worktree path already exists: /Users/me/code/weather-release",
+                    "shell_waiting": "the terminal is waiting for an answer"}[_code]
+            _todo = dict(_task_todo(_tid, _title, "Synthetic start remedy fixture.", "macbook", "",
+                                    "/Users/me/code/weather", 1 + _n / 10, _todo_pid),
+                         done_at=ago(minutes=1 + _n / 10), start_error=_raw, agents=[])
+            TODOS_INIT.append(_todo)
+            TODOS.append(copy.deepcopy(_todo))
+            _pt = dict(_ptask(_title, False, "Start-remedy visual fixture.", _tid), error=_raw,
+                       error_code=_code, error_args=_args)
+            if _retry:
+                _pt["retry_with"] = _retry
+            TASK_PLANS[_pid] = _plan(_pid, "started", 2 + _n / 10, [_pt])
+            TASK_FEED[ASK1] += [_feed("feed_remedy_plan_" + _slug, 0.31 - _n / 100, "plan", _pid),
+                                _feed("feed_remedy_task_" + _slug, 0.30 - _n / 100, "task", _tid)]
+        SESSIONS.append(sess("macbook", START_QUESTION_SESSION, "Answer the terminal setup question", "/Users/me/code/weather",
+                             "offline", "offline", "weather", 9, "remedy", 9, 1, "",
+                             start_error="the terminal is waiting for an answer", start_error_code="shell_waiting",
+                             start_error_args={"line": "Trust this new host key?", "choices": "yes,no", "kind": "ssh_host_key",
+                                               "kept_until": later(hours=2), "screen": "Host key fingerprint: SHA256:example"}))
+        ITEMS[START_QUESTION_SESSION] = []
     # MOCK_BRIEF_SETUP=1 (#5085, #5804, docs/assistant/assistant.md "Recommended setup"): the briefing is the week's
     # first, so its `brief` item carries the computed setup lines, in the hub's own words
     # (server/internal/i18n/locales/en/assistant-setup_suggest.json): one with a settings page in every app (the triage's
@@ -9162,6 +9790,14 @@ if MOCK_TASKS:
             it("user", "text", 4.8, text=_quiet, injected={"kind": "system", "state": "supervise", "level": "triage", "line": "督办：检查示例任务"}),
             it("assistant", "tool_use", 4.7, tool_use_id="mock-supervision-read", tool_name="Bash", tool_input={"command": "printf 'synthetic checks passed'", "description": "Inspect synthetic task checks"}),
             it("user", "tool_result", 4.6, tool_use_id="mock-supervision-read", text="synthetic checks passed"),
+        ]
+        ITEMS[ASK1] += tool("mcp__persona__agent_send", {"machine": "server", "session_id": TESTS, "text": "Continue the synthetic checks.", "task": {"title": "整理发布说明"}},
+                            "It is now your task todo_task_release.", 4.65)
+        ITEMS[ASK1] += tool("mcp__persona__conversation_send", {"id": "example-conversation", "text": "Synthetic checks are complete."},
+                            "Sent to the example conversation.", 4.62)
+        ITEMS[ASK1] += tool("mcp__persona__interaction_answer", {"interaction_id": "mock-supervision-question", "approve": True},
+                            "Answered on behalf of the user.", 4.58)
+        ITEMS[ASK1] += [
             it("assistant", "text", 4.5, text="示例任务的测试通过，无需你处理。"),
             it("assistant", "tool_use", 4.4, tool_use_id="mock-supervision-finish", tool_name="mcp__persona__supervision_finish", tool_input={"visibility": "silent", "summary": "Synthetic checks passed"}),
             it("user", "tool_result", 4.3, tool_use_id="mock-supervision-finish", text='{"visibility":"silent"}'),
@@ -9175,6 +9811,13 @@ if MOCK_TASKS:
         ITEMS[ASK1].sort(key=lambda x: x["ts"])
         for _i, _x in enumerate(ITEMS[ASK1]):
             _x["seq"] = _i + 1
+        TASK_FEED[ASK1] += [
+            _feed("feed_supervision_task", 4.64, "task", "todo_task_release", {"wake": "active"}),
+            _feed("feed_supervision_routed", 4.63, "routed", "todo_task_release", {"text": "Continue the synthetic checks.", "from": "assistant"}),
+            _feed("feed_supervision_answered", 4.57, "answered", "todo_task_release", {
+                "question": "Run the synthetic checks?", "answer": "Approved by the assistant.", "by": "assistant", "reason": "Routine review"}),
+        ]
+        TASK_FEED[ASK1].sort(key=lambda x: x["at"])
     # MOCK_RELAYED=1: a message another Persona conversation sent with conversation_send (prompts/assistant/relay.md),
     # then one you typed: only yours is the pale blue bubble (#2643).
     if os.environ.get("MOCK_RELAYED") == "1":
@@ -9268,16 +9911,26 @@ if MOCK_TASKS:
     _interrupts = os.environ.get("MOCK_INTERRUPTS", "")
     if _interrupts:
         _gw = "API Error: 502 Bad Gateway"
-        _cut_tasks = [("todo_cut_login", "修登录页的崩溃", 9, "cancelled"), ("todo_cut_deps", "升级依赖到最新版", 8.5, "rerouted"),
+        _cut_tasks = [("todo_cut_login", "修登录页的崩溃", 9, "cancelled"), ("todo_cut_deps", "升级依赖到最新版（旧方案）", 8.5, "rerouted"),
                       ("todo_cut_tests", "补网络层的单元测试", 8, "resumed" if _interrupts == "handled" else "pending")]
         _now_iso = ago()
         for _tid, _title, _min, _res in _cut_tasks:
             _todo = dict(_task_todo(_tid, _title, "", "macbook", "", "/Users/me/code/example", _min + 20, ""), agents=[])
             if _res in ("cancelled", "rerouted"):
                 _todo.update(done_at=_now_iso, done_by="cancelled", cancelled_at=_now_iso)
+            if _tid == "todo_cut_deps":
+                _todo["cancelled_reason"] = "原方案已停下，由新方案的任务继续"
+                _todo["lineage"] = [
+                    {"todo_id": "todo_cut_deps", "title": _title, "superseded_by": "todo_cut_deps2", "current": True},
+                    {"todo_id": "todo_cut_deps2", "title": "升级依赖到最新版（新方案）", "continues": "todo_cut_deps"},
+                ]
             TODOS_INIT.append(_todo)
             TODOS.append(copy.deepcopy(_todo))
-        _again = dict(_task_todo("todo_cut_deps2", "升级依赖到最新版", "", "macbook", "", "/Users/me/code/example", 5, ""), agents=[])
+        _again = dict(_task_todo("todo_cut_deps2", "升级依赖到最新版（新方案）", "", "macbook", "", "/Users/me/code/example", 5, ""), agents=[])
+        _again["lineage"] = [
+            {"todo_id": "todo_cut_deps", "title": "升级依赖到最新版（旧方案）", "superseded_by": "todo_cut_deps2"},
+            {"todo_id": "todo_cut_deps2", "title": "升级依赖到最新版（新方案）", "continues": "todo_cut_deps", "current": True},
+        ]
         _solo = dict(_task_todo("todo_cut_docs", "整理周报", "", "studio", "", "/Users/me/code/example", 40, ""), agents=[])
         for _todo in (_again, _solo):
             TODOS_INIT.append(_todo)
@@ -9385,6 +10038,18 @@ def retry_task(h, tid):
     t = next((x for x in TODOS if x["id"] == tid), None)
     if not t:
         return h.send_json({"error": "todo not found"}, 404)
+    raw_body = (h.last_body or b"").decode("utf-8", errors="replace")
+    try:
+        request_body = json.loads(raw_body) if raw_body else {}
+    except ValueError:
+        return h.send_json({"error": "invalid JSON", "code": "bad_request"}, 400)
+    if not isinstance(request_body, dict):
+        return h.send_json({"error": "a JSON object is required", "code": "bad_request"}, 400)
+    launcher = request_body.get("launcher")
+    if launcher is not None and (not isinstance(launcher, str) or not launcher.strip()):
+        return h.send_json({"error": "launcher must be a non-empty string", "code": "bad_request"}, 400)
+    launcher = launcher.strip() if launcher else ""
+    START_REMEDY_LOG.append({"route": "retry", "id": tid, "raw_body": raw_body, "body": request_body})
     mode = RETRY_MODE["mode"]
     cut = [x for x in SESSIONS if x.get("turn_error") and any(a["session_id"] == x["session_id"] for a in t.get("agents", []))]
     if cut and not t.get("done_at"):
@@ -9402,13 +10067,17 @@ def retry_task(h, tid):
 
         threading.Thread(target=finished, daemon=True).start()
         return h.send_json({"todo": format_todo(t)})
-    if not t.get("start_error"):
-        if t.get("done_at") or not t.get("plan_id"):
+    plan = TASK_PLANS.get(t.get("plan_id")) or next(
+        (p for p in TASK_PLANS.values() if p.get("state") != "dismissed"
+         and any(pt.get("todo_id") == tid for pt in p.get("tasks", []))), None)
+    plan_task = next((pt for pt in (plan or {}).get("tasks", []) if pt.get("todo_id") == tid), None)
+    if not t.get("start_error") and not (plan_task or {}).get("error"):
+        # A failed start is retryable through its plan's todo_id even when the to-do has no plan_id (#10365).
+        if t.get("done_at"):
             return h.send_json({"error": "只有助手派出、没开起来的任务能重试"}, 409)
         return h.send_json({"todo": format_todo(t)})
     if mode == "offline":
         return h.send_json({"error": "「MacBook」现在离线，等它连上再重试"}, 409)
-    plan = TASK_PLANS.get(t.get("plan_id"))
 
     def plan_error(err):
         if not plan:
@@ -9416,6 +10085,10 @@ def retry_task(h, tid):
         for pt in plan["tasks"]:
             if pt.get("todo_id") == tid:
                 pt["error"] = err
+                if not err:
+                    pt.pop("error_code", None)
+                    pt.pop("error_args", None)
+                    pt.pop("retry_with", None)
         for send, _ in list(LIVE):
             try: send(from_default({"type": "task_plan", "plan": plan}))
             except Exception: pass
@@ -9431,17 +10104,75 @@ def retry_task(h, tid):
             t.update(done_at=ago(), start_error=err, updated_at=ago())
             plan_error(err)
         else:
-            if not any(x["session_id"] == RETRY_TASK_STARTED for x in SESSIONS):
-                SESSIONS.append(sess("macbook", RETRY_TASK_STARTED, t["title"], "/Users/me/code/weather", "working", "working",
-                                     "weather", 1, "align", 9, 0, "在看设置页底部两个按钮的布局约束。"))
-            t["agents"] = [{"machine_id": "macbook", "session_id": RETRY_TASK_STARTED, "linked_at": ago(), "released_at": None,
-                            "title": t["title"], "cwd": "/Users/me/code/weather", "agent": "claude", "start_error": "",
-                            "source": "manual", "via": ""}]
+            sid = RETRY_TASK_STARTED if tid == "todo_task_align" else str(uuid.uuid5(uuid.NAMESPACE_URL, "persona mock retry " + tid))
+            if not any(x["session_id"] == sid for x in SESSIONS):
+                SESSIONS.append(sess("macbook", sid, t["title"], "/Users/me/code/weather", "working", "working",
+                                     "weather", 1, "align", 9, 0, "The retry started the agent.",
+                                     agent="codex" if launcher == "codex" else "claude", launcher=launcher or "claude"))
+            t["agents"] = [{"machine_id": "macbook", "session_id": sid, "linked_at": ago(), "released_at": None,
+                            "title": t["title"], "cwd": "/Users/me/code/weather", "agent": "codex" if launcher == "codex" else "claude",
+                            "start_error": "", "source": "manual", "via": ""}]
             push_machine("macbook")
         push_todos()
 
     threading.Thread(target=started, daemon=True).start()
     h.send_json({"todo": format_todo(t)})
+
+
+def answer_task_start(h, tid):
+    """POST /api/v1/todos/{id}/start/answer: accept only an offered choice, then restart the failed planned task."""
+    t = next((x for x in TODOS if x["id"] == tid), None)
+    if not t:
+        return h.send_json({"error": "todo not found"}, 404)
+    raw_body = (h.last_body or b"").decode("utf-8", errors="replace")
+    try:
+        body = json.loads(raw_body)
+    except ValueError:
+        return h.send_json({"error": "invalid JSON", "code": "bad_request"}, 400)
+    choice = body.get("choice") if isinstance(body, dict) else None
+    START_REMEDY_LOG.append({"route": "task_answer", "id": tid, "raw_body": raw_body, "body": body})
+    plan = TASK_PLANS.get(t.get("plan_id")) or next(
+        (p for p in TASK_PLANS.values() if any(pt.get("todo_id") == tid for pt in p.get("tasks", []))), None)
+    pt = next((pt for pt in (plan or {}).get("tasks", []) if pt.get("todo_id") == tid), None)
+    offered = (pt or {}).get("error_args", {}).get("choices", "").split(",")
+    if (pt or {}).get("error_code") != "shell_waiting" or choice not in offered:
+        return h.send_json({"error": "this startup answer is no longer available", "code": "start_answer_closed"}, 409)
+    t.update(done_at=None, start_error="", reopened_at=ago(), updated_at=ago())
+    for key in ("error", "error_code", "error_args", "retry_with"):
+        pt.pop(key, None)
+    sid = str(uuid.uuid5(uuid.NAMESPACE_URL, "persona mock start answer " + tid))
+    if not any(s["session_id"] == sid for s in SESSIONS):
+        SESSIONS.append(sess("macbook", sid, t["title"], "/Users/me/code/weather", "working", "working",
+                             "weather", 9, "answered", 9, 0, "The startup answer started the task."))
+        ITEMS[sid] = []
+    t["agents"] = [{"machine_id": "macbook", "session_id": sid, "linked_at": ago(), "released_at": None,
+                    "title": t["title"], "cwd": "/Users/me/code/weather", "agent": "claude", "start_error": "",
+                    "source": "manual", "via": ""}]
+    push_todos()
+    push_machine("macbook")
+    return h.send_json({"todo": format_todo(t)})
+
+
+def continue_session_start(h, mid, sid):
+    """POST /api/v1/sessions/{mid}/{sid}/start/continue: keep the session and answer its kept terminal question."""
+    s = next((x for x in SESSIONS if x["machine_id"] == mid and x["session_id"] == sid), None)
+    if not s:
+        return h.send_json({"error": "session not found"}, 404)
+    raw_body = (h.last_body or b"").decode("utf-8", errors="replace")
+    try:
+        body = json.loads(raw_body)
+    except ValueError:
+        return h.send_json({"error": "invalid JSON", "code": "bad_request"}, 400)
+    choice = body.get("choice") if isinstance(body, dict) else None
+    START_REMEDY_LOG.append({"route": "session_continue", "machine": mid, "id": sid, "raw_body": raw_body, "body": body})
+    offered = s.get("start_error_args", {}).get("choices", "").split(",")
+    if s.get("start_error_code") != "shell_waiting" or choice not in offered:
+        return h.send_json({"error": "this startup answer is no longer available", "code": "start_answer_closed"}, 409)
+    s.update(status="working", state="working", last_text="The terminal answer started the agent.", updated_at=ago())
+    for key in ("start_error", "start_error_code", "start_error_args"):
+        s.pop(key, None)
+    push_machine(mid)
+    return h.send_json({"session": decorated_session(s)})
 
 
 
@@ -9533,6 +10264,21 @@ def tasks_area(h, method, p, raw):
     """The unified entry's endpoints (MOCK_TASKS=1): the feed, starting / dismissing a plan, routing to a task."""
     if not MOCK_TASKS:
         return False
+    if START_REMEDIES and method == "GET" and p == "/mock/start-remedies":
+        h.send_json({"requests": START_REMEDY_LOG})
+        return True
+    if method == "GET" and p == "/mock/plan-starts":
+        h.send_json({"requests": PLAN_START_LOG})
+        return True
+    if START_REMEDIES and method == "POST":
+        m = re.fullmatch(r"/api/v1/todos/([^/]+)/start/answer", p)
+        if m:
+            answer_task_start(h, unquote(m.group(1)))
+            return True
+        m = re.fullmatch(r"/api/v1/sessions/([^/]+)/([^/]+)/start/continue", p)
+        if m:
+            continue_session_start(h, unquote(m.group(1)), unquote(m.group(2)))
+            return True
     if method == "GET" and p.startswith("/api/v1/assistant/conversations/") and p.endswith("/feed"):
         conv = p.split("/")[5]
         items = TASK_FEED.get(conv, [])
@@ -9565,6 +10311,8 @@ def tasks_area(h, method, p, raw):
         if plan["state"] != "open":
             h.send_json({"error": "this plan was already started or dismissed"}, 409)
             return True
+        if p.endswith("/start"):
+            PLAN_START_LOG.append(json.loads(raw or b"{}"))
         plan["state"] = "dismissed" if p.endswith("/dismiss") else "started"
         h.send_json({"plan": plan})
         return True
@@ -9764,6 +10512,9 @@ INTERACTION_HISTORY = [  # GET /api/v1/interactions/history: requests already an
      "cwd": "/Users/me/code/blog", "kind": "permission", "created_at": ago(hours=6), "tool_name": "Bash",
      "tool_input": {"command": "npm run build", "description": "构建站点"}, "resolution": "allow", "resolved_at": ago(hours=6)},
 ]
+# Answered cards saying where each was answered (#22663): answered_via_mock.py fills this for MOCK_ANSWERED_VIA=1;
+# GET /api/v1/interactions/history appends it.
+ANSWERED_VIA_HISTORY = []
 INTERACTIONS = [
     {"id": "ix_tests", "machine_id": "macbook", "session_id": TESTS, "session_title": "补齐网络层的单元测试",
      "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=2), "expires_at": later(minutes=28),
@@ -9776,6 +10527,16 @@ INTERACTIONS = [
      "tool_name": "ExitPlanMode", "tool_use_id": "toolu_p1",
      "plan": "## 支持 HEIC\n\n1. 用 `sips` 把 HEIC 转成 JPEG，质量 90，保留 EXIF\n2. 转换放到导出前，原文件不动\n3. 已经转过的按内容哈希跳过\n4. 补测试：竖拍、实况照片、没有 EXIF 的图"},
 ]
+# MOCK_TASK_ASK_LONG=1 (#12306): the network tests' question (a task's question in the main conversation with MOCK_TASKS)
+# has long option descriptions, several lines each on a phone: what a short card cut off.
+if os.environ.get("MOCK_TASK_ASK_LONG") == "1":
+    INTERACTIONS[0]["questions"] = [{"question": "网络层的测试用哪个框架？第一批 40 个用例要按它来写，之后再换就得重写。", "header": "测试框架",
+                                     "multi_select": False, "options": [
+        {"label": "Swift Testing (Recommended)", "description": "新代码统一用 @Test，参数化测试写起来更短；合入后把网络层的 40 个用例排进下一批（各 10 个，按模块分开跑），失败的先标记已知问题再看"},
+        {"label": "XCTest", "description": "和现有的 UI 测试保持一致，CI 不用改；缺点是参数化要自己写循环，失败信息也没有 Swift Testing 清楚，之后迁移还要再改一遍"},
+        {"label": "两个都用", "description": "新用例用 Swift Testing，旧用例原样保留；同一个目标里两套写法并存，评审时要多看一眼用的是哪一套"},
+        {"label": "先不写", "description": "等这一版发布以后再补；这段时间网络层的改动只靠手工验证，回归风险由你来判断"}]}]
+
 # MOCK_PLAN_THEN=<mode>: the photo Agent's ExitPlanMode card records the mode that follows approval (#3784).
 if os.environ.get("MOCK_PLAN_THEN"):
     INTERACTIONS[1]["plan_then"] = os.environ["MOCK_PLAN_THEN"]
@@ -10237,6 +10998,7 @@ if os.environ.get("MOCK_SECRET_RUN") in ("pending", "ran", "withheld", "long"):
             ensure_ascii=False), 1) + [
             it("assistant", "text", 0.5, text="第二条命令失败了（退出码 5）：launchd 没能加载这个任务。我先看看 plist 的权限再告诉你。")]
 
+
 # MOCK_SECRET_HANDOFF=1: the hand-off card (secret_handoff, #3962) in Persona's main conversation: the assistant asked to
 # start an Agent on the MacBook with two values from a made-up provider; nothing has been handed over. Its approval is
 # taken from the card alone (the app sends X-Persona-Features: secret_handoff with it).
@@ -10255,6 +11017,61 @@ if os.environ.get("MOCK_SECRET_HANDOFF") == "1":
              "prompt": "修发布的 CI：publish 这一步登录 registry 失败。"},
          "summary": "把 Example Vault › Registry token › credential（作为 REGISTRY_TOKEN）交给 MacBook 上的「修发布的 CI」，只用于这一次运行。请在 iPhone 或网页上批准。",
          "always_label": "以后在你自己开的对话里，MacBook 上的 claude 用这些条目不再询问", "always_honored": True})
+
+# MOCK_SECRET_HANDOFF=fill|app|script|function: the same card as the manager makes it for a browser fill (#20352: `site`,
+# the browser as the Agent, the site's origin as the directory), for an app's fill (`app`, its bundle id `app_id`) and
+# for an Agent started by a launcher script or a
+# shell function (#20563: `launcher`, `launcher_kind`, and the summary's sentence naming it).
+_HANDOFF_KIND = os.environ.get("MOCK_SECRET_HANDOFF")
+if _HANDOFF_KIND == "fill":
+    ITEMS[ASK1] = ITEMS[ASK1] + [
+        it("user", "text", 2, text="帮我登录 login.example.com 上的示例后台"),
+        it("assistant", "text", 1.5, text="你在手机上批准后，我用 Example Vault 里的条目把登录信息填进去，我这边看不到它们。")]
+    INTERACTIONS.append(
+        {"id": "ix_secret_handoff", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+         "kind": "permission", "created_at": ago(minutes=1), "expires_at": later(minutes=9),
+         "tool_name": "secret_handoff", "tool_title": "把密钥填进网站",
+         "tool_input": {"variables": [
+             {"name": "username", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › username · Personal"},
+             {"name": "password", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › password · Personal"},
+             {"name": "one-time password", "provider": "example-vault", "provider_name": "Example Vault",
+              "title": "Example Login › one-time password · Personal"}],
+             "agent": "浏览器", "machine_name": "MacBook", "cwd": "https://login.example.com",
+             "prompt": "await page.fill(\"@12\", {secret: …});", "site": "login.example.com"},
+         "summary": "MacBook 上的浏览器要把 3 个密钥填进 login.example.com。请在 iPhone 或网页上批准。",
+         "always_label": "以后在你自己开的对话里，MacBook 上往 login.example.com 填这些条目不再询问", "always_honored": True})
+elif _HANDOFF_KIND == "app":  # computer_run's fill into an app (#20352): `app` and its bundle id `app_id`
+    ITEMS[ASK1] = ITEMS[ASK1] + [
+        it("user", "text", 2, text="帮我在 MacBook 上登录 Example Sign In 这个 App"),
+        it("assistant", "text", 1.5, text="你在手机上批准后，我用 Example Vault 里的条目把登录信息填进去，我这边看不到它们。")]
+    INTERACTIONS.append(
+        {"id": "ix_secret_handoff", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+         "kind": "permission", "created_at": ago(minutes=1), "expires_at": later(minutes=9),
+         "tool_name": "secret_handoff", "tool_title": "把密钥填进 App",
+         "tool_input": {"variables": [
+             {"name": "username", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › username · Personal"},
+             {"name": "password", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › password · Personal"}],
+             "agent": "Example Sign In", "machine_name": "MacBook", "app": "Example Sign In", "app_id": "com.example.signin"},
+         "summary": "MacBook 要把 2 个密钥填进 App「Example Sign In」。请在 iPhone 或网页上批准。",
+         "always_label": "以后在你自己开的对话里，MacBook 上往「Example Sign In」填这些条目不再询问", "always_honored": True})
+elif _HANDOFF_KIND in ("script", "function"):
+    _launcher = "~/.local/bin/claude-work" if _HANDOFF_KIND == "script" else "cw"
+    ITEMS[ASK1] = ITEMS[ASK1] + [
+        it("user", "text", 2, text="在 MacBook 上开个 Agent 修发布的 CI，它要用 Example Vault 里的 registry token"),
+        it("assistant", "text", 1.5, text="我会把 token 交给这一个 Agent，你在卡片上批准后才会交出去，我这边看不到它。")]
+    INTERACTIONS.append(
+        {"id": "ix_secret_handoff", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+         "kind": "permission", "created_at": ago(minutes=1), "expires_at": later(minutes=9),
+         "tool_name": "secret_handoff", "tool_title": "把密钥交给 Agent",
+         "tool_input": {"variables": [
+             {"name": "REGISTRY_TOKEN", "provider": "example-vault", "provider_name": "Example Vault", "title": "Registry token › credential"},
+             {"name": "DEPLOY_KEY", "provider": "example-vault", "provider_name": "Example Vault", "title": "Deploy key › private key"}],
+             "agent": "修发布的 CI", "machine_name": "MacBook", "cwd": "~/code/example-app",
+             "prompt": "修发布的 CI：publish 这一步登录 registry 失败。", "launcher": _launcher, "launcher_kind": _HANDOFF_KIND},
+         "summary": "「修发布的 CI」要 2 个密钥，在 MacBook 上只用这一次。请在 iPhone 或网页上批准。"
+                    + ("启动的是脚本 ~/.local/bin/claude-work。" if _HANDOFF_KIND == "script" else "启动的是 shell 函数 cw。"),
+         "always_label": "以后在你自己开的对话里，MacBook 上的 %s 用这些条目不再询问" % ("claude-work" if _HANDOFF_KIND == "script" else "cw"),
+         "always_honored": True})
 
 # MOCK_SCREEN_DIALOG=1: a terminal dialog (screen interaction) as a newer hub reads it; MOCK_PROMPT_CHANGED=1 makes
 # answering it fail as if the dialog changed on the computer (409 prompt_changed).
@@ -11108,7 +11925,8 @@ WORKSPACE_LINEAGE = {}  # (machine, workspace) -> parent source id for Orca-crea
 
 
 def mock_panes(mid):
-    sessions = [s for s in SESSIONS if s.get("machine_id") == mid and s.get("pane_id")][:2]
+    # Orca's Agents are in its own host's list (mock_orca_panes), not herdr's
+    sessions = [s for s in SESSIONS if s.get("machine_id") == mid and s.get("pane_id") and s.get("space_kind") != "orca"][:2]
     if mid == "studio":
         return {"hosts": []}
     if os.environ.get("MOCK_PANES_NO_WORKSPACE") and not PANES_NEW.get(mid):
@@ -11150,7 +11968,33 @@ def mock_panes(mid):
             tabs.append({"id": f"w12:t{i}", "workspace_id": "w12", "label": f"agent-{i}", "number": i})
             panes.append({"pane": f"w12:p{i}", "terminal": f"pane:w12:p{i}", "tab_id": f"w12:t{i}", "workspace_id": "w12", "agent": agent,
                           "status": status, "title": title, "cwd": "/home/me/code/marks", "session_id": sid})
-    return {"hosts": [{"kind": "herdr", "stream": True, "control": True, "new_tab": True, "worktree": True, "workspaces": ws, "tabs": tabs, "panes": panes}]}
+    hosts = [{"kind": "herdr", "stream": True, "control": True, "new_tab": True, "worktree": True, "workspaces": ws, "tabs": tabs, "panes": panes}]
+    if os.environ.get("MOCK_ORCA_CHILDREN") and mid == "macbook":
+        hosts.append(mock_orca_panes(mid))
+    return {"hosts": hosts}
+
+
+def mock_orca_panes(mid):
+    """MOCK_ORCA_CHILDREN=1 with MOCK_TERMINAL_PANES=1: the MacBook's Orca host (#17053), its worktrees as workspaces, each
+    Orca Agent's terminal tab and a plain shell beside the first. Its `abilities` are what a node reports for an Orca
+    without split and close tab."""
+    ws, tabs, panes = [], [], []
+    for s in SESSIONS:
+        if s.get("machine_id") != mid or s.get("space_kind") != "orca" or not s.get("pane_id"):
+            continue
+        if not any(w["id"] == s["space_id"] for w in ws):
+            ws.append({"id": s["space_id"], "label": s["space_name"], "number": s.get("space_index", 1), "cwd": s["cwd"],
+                       "branch": s["space_name"]})
+        tabs.append({"id": s["tab_id"], "workspace_id": s["space_id"], "label": s.get("slot_name") or "claude", "number": 1})
+        panes.append({"pane": s["pane_id"], "terminal": "pane:" + s["pane_id"], "tab_id": s["tab_id"], "workspace_id": s["space_id"],
+                      "agent": "claude", "status": s.get("status", "idle"), "title": s.get("title"), "cwd": s["cwd"], "session_id": s["session_id"]})
+    if ws:
+        first = ws[0]
+        tabs.append({"id": "tab-shell", "workspace_id": first["id"], "label": "zsh", "number": 2})
+        panes.append({"pane": "orca:tab-shell:leaf1", "terminal": "pane:orca:tab-shell:leaf1", "tab_id": "tab-shell",
+                      "workspace_id": first["id"], "title": "zsh", "cwd": first["cwd"], "foreground": "zsh"})
+    return {"kind": "orca", "stream": False, "control": False, "new_tab": True, "worktree": True, "workspaces": ws, "tabs": tabs, "panes": panes,
+            "abilities": {"rename": True, "close_pane": True, "split": False, "close_tab": False, "git": True, "run_here": False}}
 
 
 def mock_panes_file(mid):
@@ -11718,7 +12562,8 @@ HELLO = {}
 FEISHU_BOT = {"enabled": True, "app_id": "cli_example0001", "domain": "https://open.feishu.cn", "has_secret": True,
               "from_config": False, "connected": True, "bot_name": "Persona", "target": "主对话",
               "source_report_delay_minutes": 10, "source_report_full_reply": False,
-              "features": {"main": True, "cards": True, "all_cards": False, "pushes": True, "sync": False, "agents": True},
+              "features": {"main": True, "cards": True, "all_cards": False, "pushes": True, "sync": False, "agents": True, "read_group": False,
+                           "read_group_direct": False},
               "owner": {"name": "我", "paired_at": int(time.time()) - 86400 * 3},
               "agents": [{"title": "persona › api「修登录」 · server", "machine_id": "server", "session_id": "s1"}]}
 if os.environ.get("MOCK_BOT") == "pairing":
@@ -11757,6 +12602,44 @@ TOKEN_PUSH = {
     "dev_phone": {"route": "relay"},
     "dev_work": {"route": "none", "reason": "relay_failed", "detail": "403 topic not served"},
 }
+# Settings › Devices › Primary Device (PUT /api/v1/phone/primary, the `phone` object of GET /api/v1/auth/tokens;
+# docs/apple/phone-tools.md). The devices that can be chosen are the active phone credentials, sorted by id.
+# MOCK_PHONE_PRIMARY=dev_phone: that device is chosen from the start (default: none, Automatic).
+# MOCK_PHONE=none: a hub before it (no `phone` object, the route 404s) | single: only one candidate | refuse: every choice
+# is refused with 409 not_a_phone (the page puts the old value back and shows the error).
+MOCK_PHONE = os.environ.get("MOCK_PHONE", "")
+PHONE_PRIMARY = [os.environ.get("MOCK_PHONE_PRIMARY", "")]
+
+
+def phone_candidates():
+    ids = sorted(t["id"] for t in TOKENS if t.get("kind") == "phone" and not t.get("revoked_at"))
+    return ids[:1] if MOCK_PHONE == "single" else ids
+
+
+def phone_view():
+    candidates = phone_candidates()
+    active = {t["id"] for t in TOKENS if not t.get("revoked_at")}
+    return {"primary": PHONE_PRIMARY[0] if PHONE_PRIMARY[0] in active else "", "candidates": candidates}
+
+
+def phone_primary_forbidden(h):  # a watch (answer-only) credential cannot change settings
+    token = h.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    tok = next((t for t in TOKENS if token in (t.get("token"), t.get("id"))), {})
+    return tok.get("role") in ("answer", "watch", "readonly") or h.headers.get("X-Mock-Role") in ("answer", "watch", "readonly")
+
+
+def phone_primary_put(h, body):
+    if MOCK_PHONE == "none": return h.send_json({"error": "not found"}, 404)
+    if phone_primary_forbidden(h): return h.send_json({"error": "this device can only view and answer"}, 403)
+    if not isinstance(body, dict) or not isinstance(body.get("credential_id"), str):
+        return h.send_json({"error": "credential_id is required"}, 400)
+    want = body["credential_id"]
+    if MOCK_PHONE == "refuse" or (want and want not in phone_candidates()):
+        return h.send_json({"code": "not_a_phone", "error": "这台设备现在不能处理手机请求。在它上面打开 Persona，至少开启一项手机数据后再试。"}, 409)  # the hub's zh-Hans text (hub-phone_primary.not_candidate)
+    PHONE_PRIMARY[0] = want
+    return h.send_json(phone_view())
+
+
 def _claude_settings():  # Settings › Claude Code Settings: the node's whitelist (server/internal/node/claudeconfig.go)
     return [
         {"key": "awaySummaryEnabled", "title": "回来时先说进展", "detail": "离开 5 分钟以上再回来时，Claude 先简单说说这段时间做了什么",
@@ -11787,8 +12670,6 @@ def _agy_settings():  # Settings › Antigravity Settings: the node's whitelist 
          "options": ["default", "accept-edits", "auto", "plan"], "default": "default", "value": "default"},
         {"key": "toolPermission", "title": "工具权限", "detail": "调用工具或跑命令前要不要问你；选 always-proceed 会自动放行所有权限检查（全部放行）", "type": "enum",
          "options": ["ask", "always-proceed"], "default": "ask", "value": None},
-        {"key": "modelProvider", "title": "模型接入方式", "detail": "oauth 走 Google / Antigravity 登录；填了 GOOGLE_GEMINI_BASE_URL + GEMINI_API_KEY 时选 gemini", "type": "enum",
-         "options": ["oauth", "gemini"], "default": "oauth", "value": None},
         {"key": "showFeedbackSurvey", "title": "显示反馈问卷", "detail": "在终端里偶尔弹出反馈调查", "type": "bool", "default": True, "value": None},
     ]
 
@@ -11811,6 +12692,7 @@ _CLAUDE_DIRS = [("~/.claude", "default", 0, 86), ("~/.config/claude/work", "conf
 # not there at all, as a node that blocks them lists none (#10053). A change pushes that computer's rows and replays
 # its pending cards, as the manager does; the cards never leave the inventory.
 AGENT_DIRS_HIDDEN = {}
+AGENT_DIRS_RULE_LOCK = threading.RLock()
 AGENT_DIRS_FAIL = {"n": 0}  # GET /mock/agent_dirs_fail?n=<count>: the next n reads of the list answer 503
 
 
@@ -11839,11 +12721,19 @@ def _hidden_by_directory(mid, cwd, action="hide"):
 
 
 def _agent_dirs_hidden_state(mid):
-    return {"rules": AGENT_DIRS_HIDDEN.get(mid, []), "home": _machine_home(mid)}
+    return {"rules": AGENT_DIRS_HIDDEN.get(mid, []), "home": _machine_home(mid),
+            **({} if os.environ.get("MOCK_LEGACY_HUB") else {"supports_expected_rules": True})}
 
 
 def _set_agent_dirs_hidden(mid, body):
     """PUT …/agent-dirs/hidden: the whole list, checked as the manager checks it; (state, None) or (None, error)."""
+    with AGENT_DIRS_RULE_LOCK:
+        if "expected_rules" in body and body["expected_rules"] != AGENT_DIRS_HIDDEN.get(mid, []):
+            return None, "agent directory rules changed"
+        return _apply_agent_dirs_hidden(mid, body)
+
+
+def _apply_agent_dirs_hidden(mid, body):
     rules = []
     for r in body.get("rules") or []:
         pat = (r.get("pattern") or "").strip()
@@ -11935,7 +12825,7 @@ def queue_messages(text=None, clear=False, photos=0):
     if clear: s["queued"] = []
     elif text or photos:
         rgb = [(52, 120, 246), (255, 149, 0), (52, 199, 89), (175, 82, 222)]
-        images = [{"mime": "image/png", "data": base64.b64encode(_fs_png(240, 180, rgb[i % 4], (30, 30, 40))).decode()}
+        images = [{"mime": "image/png", "data": base64.b64encode(feishu_chat_mock.png(240, 180, rgb[i % 4], (30, 30, 40))).decode()}
                   for i in range(photos)]
         s["queued"] = (s.get("queued") or []) + [claude_queued(s["machine_id"], text, images)]
     else: s["queued"] = (s.get("queued") or []) + ["测试跑完之后把截图也更新一下", "顺便检查一下深色模式下小组件的对比度\n不够的话调一下文字颜色"]
@@ -12404,10 +13294,52 @@ def inbox_done_days(query):
 
 def inbox_for(query):
     """The list as the hub gives it: connectors' items only with ?sources=all."""
-    if MOCK_INBOX_SHOWCASE:
+    if MOCK_INBOX_SHOWCASE:  # the shared showcase as written (spec/fixtures), nothing added
         return copy.deepcopy(INBOX)
     all_sources = (query.get("sources") or [""])[0] == "all"
-    return [dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x)) for x in INBOX if all_sources or "connector" not in x]
+    return [inbox_offers(dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x))) for x in INBOX if all_sources or "connector" not in x]
+
+
+# What an item offers (#19151, docs/protocol/protocol.md "Item offers"; assistant/inboxoffer): can_reply / can_draft on every
+# listed item, and on its page (GET /api/v1/inbox/{id}) `handoff`: the one-tap asks in the request's language and the three
+# Agents that changed last and can take it (live, on a computer that is online), with how many more. A rough copy of the
+# manager's rules. MOCK_INBOX_OFFERS=old: a manager from before them, which sends none of these. The environment read moved
+# to scripts/mock/everyday_screens_mock.py (#19554, freeze #12737); that domain sets this global at registration.
+INBOX_OFFERS_OLD = False
+HANDOFF_PRESET_WORDS = {  # server/internal/i18n/locales/*/assistant-inbox_handoff.json
+    "zh-Hans": [("summarize", "总结并建议回复", "总结一下，告诉我要做什么，给出建议的回复"), ("background", "查背景", "查清楚背景再告诉我"),
+                ("handle", "帮我处理", "直接帮我处理，回复前先问我")],
+    "en": [("summarize", "Summarize & suggest reply", "Summarize it, tell me what to do, and suggest a reply"),
+           ("background", "Look into it", "Look into the background, then tell me"), ("handle", "Handle it", "Handle it for me, but ask before replying")],
+    "ja": [("summarize", "要約して返信案", "要約して、やるべきことと返信案を教えてください"), ("background", "背景を調べる", "背景を調べてから教えてください"),
+           ("handle", "代わりに対応", "代わりに対応してください。返信前に確認してください")],
+}
+
+
+def inbox_offers(x):
+    """can_reply: a way back to its source; can_draft: that, open, and no suggested reply waiting."""
+    if INBOX_OFFERS_OLD or not isinstance(x, dict): return x
+    c, s = x.get("connector") or {}, x.get("suggestion") or {}
+    reply = bool(x.get("lark") or x.get("mail") or x.get("doc") or x.get("moment") or c.get("can_reply"))
+    waiting = s.get("kind") == "reply" and not s.get("handback")
+    return dict(x, can_reply=reply, can_draft=reply and not x.get("done_at") and not waiting)
+
+
+def inbox_handoff_offers(lang):
+    agents = [r for r in all_sessions() if not r.get("assistant") and not r.get("archived") and machine_online(r["machine_id"])
+              and r.get("status") != "offline" and r.get("state") != "offline"]
+    agents.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    names = {m["id"]: m.get("name") or m["id"] for m in MACHINES}
+    targets = [{"machine_id": r["machine_id"], "session_id": r["session_id"], "title": r.get("title") or os.path.basename((r.get("cwd") or "").rstrip("/")),
+                "machine": names.get(r["machine_id"], r["machine_id"]), "active_at": r.get("updated_at") or ago()} for r in agents[:3]]
+    return {"presets": [{"id": i, "title": title, "ask": ask} for i, title, ask in HANDOFF_PRESET_WORDS[lang]],
+            "targets": targets, "more": max(0, len(agents) - 3)}
+
+
+def inbox_page(x, lang):
+    """GET /api/v1/inbox/{id}: the item with its offers and, from a manager that sends them, its hand-off."""
+    out = inbox_offers(x)
+    return out if INBOX_OFFERS_OLD else dict(out, handoff=inbox_handoff_offers(lang))
 
 
 # New items waiting for triage (GET /api/v1/inbox `triage`, #1773; the hub's inbox_admit.go). Unset: no `triage` at all,
@@ -13513,14 +14445,18 @@ def inbox_suggestion(iid, body):
     if x.get("done_at"): return {"error": "这件事已经处理了", "code": "inbox_item_done"}, 409
     s, action = x.get("suggestion"), body.get("action")
     if action not in ("confirm", "reject", "instruct"): return {"error": "action 不对", "code": "bad_request"}, 400
-    if not s or body.get("version") != s.get("version"):
+    # Say something / Try again on an event with no suggestion (#6611): version 0, as the hub takes it
+    # (assistant/inbox_suggestion_any_test.go); every other mismatch is stale
+    loose = action == "instruct" and not s and body.get("version") == 0
+    if not loose and (not s or body.get("version") != s.get("version")):
         return {"error": "建议已更新", "code": "suggestion_stale", "item": x}, 409
     if action == "instruct" and not (body.get("text") or "").strip(): return {"error": "要说一句话", "code": "bad_request"}, 400
     SENT.append(dict(body, inbox=iid))
     x.pop("suggestion", None)
     x.pop("agent", None)
     # a hand-off conversation's suggestion leaves the item's processing state alone (assistant/inbox_handoff.go)
-    h = {} if s.get("conversation") else x.setdefault("handling", {"owner": "manager"})
+    h = {} if s and s.get("conversation") else x.setdefault("handling", {"owner": "manager"})
+    if loose: h.pop("error", None)
     if action == "reject":
         _chain_add(x, "rejected", "你驳回了")
         h.update(state="looking", since=ago()); x["status"] = "working"
@@ -13553,6 +14489,27 @@ def inbox_suggestion(iid, body):
             _chain_add(x, "done", "你标了已处理")
             x["done_at"], x["done_by"] = ago(), "user"
     x["updated_at"] = ago()
+    return x, 200
+
+
+# POST /api/v1/inbox/{id}/retry (MOCK_INBOX_EVENTS; docs/assistant/inbox.md "Retry failed handling"), as the hub's: an
+# open item whose handling failed goes back to looking with "请 AI 分身再试一次" in its chain; any other is 409
+# inbox_retry_stale with the item as it is. Each request is kept at /mock/inbox_retry. The pre-route 404 variant
+# (MOCK_INBOX_RETRY=old) moved to scripts/mock/guard_switches_mock.py, whose route answers first.
+INBOX_RETRIES = []
+
+
+def inbox_retry(iid):
+    x = next((x for x in INBOX if x["id"] == iid), None)
+    if x is None: return {"error": "收件箱里没有这一条", "code": "not_found"}, 404
+    INBOX_RETRIES.append({"id": iid})
+    h = x.get("handling") or {}
+    if x.get("done_at") or h.get("state") != "failed" or x.get("suggestion"):
+        return {"error": "这件事已经不需要重试", "code": "inbox_retry_stale", "item": x}, 409
+    _chain_add(x, "instructed", "请 AI 分身再试一次", via="user", detail=h.get("error") or "")
+    h.pop("error", None)
+    h.update(state="looking", since=ago())
+    x["status"], x["updated_at"] = "working", ago()
     return x, 200
 
 
@@ -13816,7 +14773,7 @@ LARK_LOGGED_OUT = "lark: 飞书网关未登录飞书 (AUTH_SESSION_EXPIRED)"
 _LARK_EMOJI_SET = (("THUMBSUP", "赞"), ("OK", "OK"), ("JIAYI", "+1"), ("HEART", "爱心"), ("SMILE", "微笑"), ("LAUGH", "大笑"),
                    ("SURPRISED", "惊讶"), ("CRY", "流泪"), ("DONE", "完成"))
 # Keyed in lower case like the hub's catalogue (lark.Client.Emojis): the app looks keys up lower-cased. Each picture is a
-# flat made-up colour (fs_media), so the long-press bar's emoji tell apart.
+# flat made-up colour (feishu_chat_mock.media_bytes), so the long-press bar's emoji tell apart.
 LARK_EMOJIS = {k.lower(): {"label": label, "url": "/api/v1/lark/media/emoji-" + k} for k, label in _LARK_EMOJI_SET}
 LARK_MEDIA = {"trail-photo": (480, 320), **{"emoji-" + k: (32, 32) for k, _ in _LARK_EMOJI_SET}}
 # GET /api/v1/lark/reactions/quick: what the hub answers when the Lark gateway has no recent ones (lark.Client.QuickReactions).
@@ -13975,290 +14932,12 @@ def lark_window(msgs, q, default_limit=40):
     page = msgs[start:end]
     return {"messages": page, "has_older": start > 0, "has_newer": end < len(msgs),
             "older_cursor": page[0]["position"] if page else "", "newer_cursor": page[-1]["position"] if page else ""}
-# ---------- area: feishu chat page (Android's Feishu chat and Moments pages; made-up data only) ----------
-# MOCK_LARK=1: the chats behind the inbox's Feishu items (f1 / f2 / f3) have messages covering every kind of part the
-# chat page draws (rich post, mentions, links, emoji, pictures, a file, voice, video, a sticker, cards with columns and
-# buttons, a table and a chart, merge-forward, a Moments share, reactions, replies, a thread, system lines), with paging
-# (before / after / around), people's cards, the emoji catalogue and the media (made-up PNGs, Range answered). Off by
-# default: the iOS screenshots and TranslationTests read the plainer f2 above. What the app sends is kept: GET
-# /mock/lark (sent / reads / reactions / card actions); POST /mock/lark/incoming?feed=f1 adds a message from someone
-# else and pushes {"type":"lark"} to every socket.
-import zlib as _fs_zlib
-MOCK_LARK = bool(os.environ.get("MOCK_LARK"))
-FS_LOG = {"sent": [], "reads": [], "reactions": [], "actions": []}
-FS_EMOJI_KEYS = ["THUMBSUP", "OK", "DONE", "HEART", "SMILE", "LAUGH", "SURPRISED", "CLAP", "FIRE", "PARTY", "THINKING", "MUSCLE", "SOB", "WAVE"]
-FS_EMOJI_LABELS = ["赞", "OK", "完成", "爱心", "微笑", "大笑", "惊讶", "鼓掌", "火", "庆祝", "思考", "加油", "流泪", "再见"]
-
-
-def _fs_png(w, h, rgb, rgb2=None):
-    """A tiny PNG: a flat colour, or a vertical gradient to rgb2."""
-    raw = bytearray()
-    for y in range(h):
-        raw.append(0)
-        t = y / max(h - 1, 1)
-        c = rgb if rgb2 is None else tuple(int(a + (b - a) * t) for a, b in zip(rgb, rgb2))
-        raw.extend(bytes(c) * w)
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", _fs_zlib.crc32(tag + data) & 0xffffffff)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", _fs_zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
-
-
-def fs_media(key):
-    """Bytes for /api/v1/lark/media/<key>: emoji, avatars, pictures (made-up colours)."""
-    h = int(hashlib.md5(key.encode()).hexdigest()[:6], 16)
-    rgb = ((h >> 16) & 0xff, (h >> 8) & 0xff, h & 0xff)
-    if key.startswith("emoji-"): return _fs_png(48, 48, rgb)
-    if key.startswith("avatar-"): return _fs_png(96, 96, rgb)
-    if key.startswith("wide-"): return _fs_png(320, 180, rgb, (40, 40, 60))
-    if key.startswith("tall-"): return _fs_png(180, 320, rgb, (250, 250, 250))
-    if key.startswith("sticker-"): return _fs_png(160, 120, rgb)
-    return _fs_png(240, 240, rgb, (255, 255, 255))
-
-
-FS_USERS = {"韩梅梅": "u_hmm", "李雷": "u_ll", "Tom": "u_tom", "我": "u_me", "构建机器人": "u_bot"}
-
-
-def _fsm(feed, pos, sender, text, minutes, parts=None, mine=False, kind="TEXT", **kw):
-    sid = FS_USERS.get(sender, "u_x")
-    m = {"id": "lm_%s_%d" % (feed, pos), "position": str(pos), "sender_id": sid, "sender_name": sender,
-         "sender_avatar": "/api/v1/lark/media/avatar-" + sid, "sender_type": "bot" if sid == "u_bot" else "user",
-         "is_mine": mine, "type": kind, "text": text, "created_at": ago(minutes=minutes), "recalled": False,
-         "reply_count": 0, "parts": parts if parts is not None else [{"kind": "text", "text": text}]}
-    m.update(kw)
-    return m
-
-
-def _fst(text, **meta):
-    return {"kind": "text", "text": text, **({"metadata": meta} if meta else {})}
-
-
-def _fsblk(*chain):
-    return [{"id": i, "type": t, **({"listType": 0, "start": 1} if t.endswith("-list") else {})} for i, t in chain]
-
-
-def _fsmd(text, **style):
-    return {"tag": "markdown", "children": [{"tag": "plain_text", "text": text, **({"style": style} if style else {})}]}
-
-
-def _fscol(label, value, color=None):
-    return {"tag": "column", "style": {"weight": 1, "backgroundStyle": "grey"}, "children": [
-        _fsmd(label, textColor="grey-600"),
-        _fsmd(value, textAttributes=["bold"], textSize="large", **({"textColor": color} if color else {}))]}
-
-
-FS_CARD = {"kind": "card", "text": "发布检查", "metadata": {
-    "theme": "green",
-    "header": {"tag": "card_header", "children": [
-        {"tag": "standard_icon", "token": "succeed_filled"},
-        {"tag": "plain_text", "text": "v2.3 发布检查通过"},
-        {"tag": "text_tag", "text": "已通过", "style": {"color": "green"}},
-        {"tag": "plain_text", "text": "构建 #1842 · 用时 6 分 12 秒"}]},
-    "body": {"tag": "body", "children": [
-        {"tag": "markdown", "children": [{"tag": "plain_text", "text": "所有检查都过了，<font color='green'>可以发布</font>。详情见 "},
-                                         {"tag": "link", "url": "https://example.com/builds/1842", "text": "构建记录"}]},
-        {"tag": "column_set", "style": {"flexMode": "none", "horizontalSpacingValue": 8}, "children": [
-            _fscol("单元测试", "1,204 / 1,204"), _fscol("覆盖率", "82.4%", "green"), _fscol("包大小", "+0.3 MB", "orange")]},
-        {"tag": "hr"},
-        {"tag": "collapsible_panel", "expanded": False, "header": _fsmd("变更（3）"), "children": [{"tag": "list", "items": [
-            {"type": "ul", "level": 0, "children": [{"tag": "plain_text", "text": "天气卡片支持深色模式"}]},
-            {"type": "ul", "level": 0, "children": [{"tag": "plain_text", "text": "修复定位权限弹窗重复出现"}]},
-            {"type": "ul", "level": 1, "children": [{"tag": "code_span", "text": "LocationManager"}, {"tag": "plain_text", "text": " 只请求一次"}]}]}]},
-        {"tag": "action", "children": [
-            {"tag": "button", "style": {"type": "primary"}, "actionId": "approve", "actionMethod": 2, "children": [{"tag": "plain_text", "text": "批准发布"}]},
-            {"tag": "button", "style": {"type": "default"}, "url": "https://example.com/builds/1842", "children": [{"tag": "plain_text", "text": "查看详情"}]},
-            {"tag": "button", "style": {"type": "text"}, "actionId": "refresh", "actionMethod": 2, "tooltip": "刷新", "children": [{"tag": "standard_icon", "token": "refresh_outlined"}]},
-            {"tag": "overflow", "options": [{"text": "重新构建", "actionId": "rebuild", "actionMethod": 2}, {"text": "打开流水线", "url": "https://example.com/pipeline"}]}]},
-        {"tag": "note", "children": [{"tag": "standard_icon", "token": "time_outlined"}, {"tag": "plain_text", "text": "由构建机器人发送"}]}]}}}
-
-FS_TABLE_CARD = {"kind": "card", "text": "本周值班", "metadata": {
-    "theme": "blue", "title": "本周值班",
-    "body": {"tag": "body", "children": [
-        {"tag": "table", "children": [
-            {"tag": "markdown_table_row", "children": [{"tag": "markdown_table_header", "text": "日期"}, {"tag": "markdown_table_header", "text": "值班"}, {"tag": "markdown_table_header", "text": "备份"}]},
-            {"tag": "markdown_table_row", "children": [{"tag": "markdown_table_cell", "text": "周一"}, {"tag": "markdown_table_cell", "text": "李雷"}, {"tag": "markdown_table_cell", "text": "Tom"}]},
-            {"tag": "markdown_table_row", "children": [{"tag": "markdown_table_cell", "text": "周二"}, {"tag": "markdown_table_cell", "text": "韩梅梅"}, {"tag": "markdown_table_cell", "text": "李雷"}]}]},
-        {"tag": "chart", "chart": {"type": "bar", "title": {"text": "告警数"}, "xField": "d", "yField": "n",
-                                   "data": {"values": [{"d": "周一", "n": 4}, {"d": "周二", "n": 7}, {"d": "周三", "n": 2}, {"d": "周四", "n": 5}]}}}]}}}
-
-FS_FORWARD = {"kind": "card", "text": "聊天记录", "metadata": {
-    "variant": "merge-forward", "title": "李雷和韩梅梅的聊天记录", "messageCount": 3,
-    "previews": [{"senderName": "李雷", "text": "图标的圆角再小一点"}, {"senderName": "韩梅梅", "text": "**好的**，下午给你新版"}],
-    "messages": [
-        {"id": "fw1", "senderName": "李雷", "senderAvatarUrl": "/api/media/avatar-u_ll", "createdAt": ago(days=1),
-         "parts": [{"kind": "text", "text": "图标的圆角再小一点"}]},
-        {"id": "fw2", "senderName": "韩梅梅", "senderAvatarUrl": "/api/media/avatar-u_hmm", "createdAt": ago(days=1),
-         "parts": [{"kind": "text", "text": "好的，下午给你新版"}, {"kind": "emotion", "refId": "OK", "text": "[OK]"}]},
-        {"id": "fw3", "senderName": "李雷", "createdAt": ago(days=1),
-         "parts": [{"kind": "image", "url": "/api/v1/lark/media/img-fw3", "metadata": {"width": 400, "height": 400}}]}]}}
-
-FS_MEETING = {"kind": "card", "text": "视频会议", "metadata": {
-    "variant": "video-chat", "title": "设计评审", "eyebrow": "视频会议", "status": "进行中",
-    "fields": [{"label": "时间", "value": later(minutes=30)}, {"label": "发起人", "value": "李雷"}],
-    "actions": [{"type": "copyMeetingNumber", "value": "123 456 789"}]}}
-
-FS_MOMENTS_LINK = "https://applink.example.com/client/moments/detail?postId=7000000000000000001"
-
-FS_MESSAGES = {
-    "f1": [
-        _fsm("f1", 90, "韩梅梅", "早，周五的发布还按计划吗？", 300),
-        _fsm("f1", 91, "我", "按计划，今天把最后两个问题合进去", 290, mine=True),
-        _fsm("f1", 92, "韩梅梅", "好的", 289, reactions=[{"key": "THUMBSUP", "count": 1, "mine": True, "users": ["我"]}]),
-        _fsm("f1", 93, "韩梅梅", "[文件]", 120, kind="FILE", parts=[{"kind": "file", "text": "发布计划.pdf", "url": "/api/v1/lark/media/file-plan",
-                                                                "metadata": {"size": "245760", "extension": "pdf"}}]),
-        _fsm("f1", 94, "韩梅梅", "[语音]", 60, kind="MEDIA",
-             parts=[{"kind": "media", "url": "/api/v1/lark/media/voice-1", "metadata": {"mime": "audio/opus", "duration": 9000}}]),
-        _fsm("f1", 95, "韩梅梅", "[公司圈]", 40, parts=[{"kind": "link", "text": "公司圈动态", "url": FS_MOMENTS_LINK}]),
-        _fsm("f1", 100, "韩梅梅", "周五的发布能赶上吗？下午我要和客户确认时间", 20,
-             reply_to={"id": "lm_f1_91", "sender_name": "我", "text": "按计划，今天把最后两个问题合进去"}),
-        _fsm("f1", 101, "韩梅梅", "顺便看一下这个", 18, parts=[_fst("顺便看一下 "), {"kind": "docs", "text": "客户沟通记录", "url": "https://example.com/docx/abc"},
-                                                           _fst(" 和 "), {"kind": "link", "text": "这篇文章", "url": "https://example.com/blog/1"}]),
-    ],
-    "f2": [
-        _fsm("f2", 180, "李雷", "新版图标的方向", 400, kind="POST", parts=[
-            {"kind": "text", "text": "新版图标的方向", "metadata": {"blocks": _fsblk(("h", "heading-2"))}},
-            {"kind": "text", "text": "保留现在的配色", "metadata": {"blocks": _fsblk(("l", "ordered-list"), ("i1", "list-item"))}},
-            {"kind": "text", "text": "深色模式单独出一套", "metadata": {"blocks": _fsblk(("l", "ordered-list"), ("l2", "unordered-list"), ("i3", "list-item"))}},
-            {"kind": "text", "text": "圆角统一成 ", "metadata": {"blocks": _fsblk(("l", "ordered-list"), ("i2", "list-item"))}},
-            {"kind": "text", "text": "22pt", "metadata": {"inlineCode": True, "blocks": _fsblk(("l", "ordered-list"), ("i2", "list-item"))}},
-            {"kind": "text", "text": "细节以设计稿为准", "metadata": {"marks": ["italic"], "blocks": _fsblk(("q", "quote"))}}]),
-        _fsm("f2", 181, "韩梅梅", "收到 [OK] 我先出一版", 398, parts=[_fst("收到 "), {"kind": "emotion", "refId": "OK", "text": "[OK]"}, _fst(" 我先出一版")],
-             reactions=[{"key": "OK", "count": 2, "mine": False, "users": ["李雷", "Tom"]}]),
-        _fsm("f2", 182, "韩梅梅", "[图片]", 395, kind="IMAGE", parts=[{"kind": "image", "url": "/api/v1/lark/media/wide-icon1", "metadata": {"width": 1280, "height": 720}}]),
-        _fsm("f2", 183, "韩梅梅", "[图片]", 395, kind="IMAGE", parts=[{"kind": "image", "url": "/api/v1/lark/media/tall-icon2", "metadata": {"width": 720, "height": 1280}}]),
-        _fsm("f2", 184, "", "韩梅梅 把群名改成了「设计评审」", 300, kind="SYSTEM", parts=[{"kind": "text", "text": "韩梅梅 把群名改成了「设计评审」",
-             "metadata": {"system": True, "systemTemplate": "{from_user} 把群名改成了「设计评审」", "systemHolders": [{"key": "from_user", "text": "韩梅梅"}]}}]),
-        _fsm("f2", 185, "构建机器人", "v2.3 发布检查通过", 200, kind="CARD", parts=[FS_CARD]),
-        _fsm("f2", 186, "Tom", "这段配置有问题吗", 190, kind="POST", parts=[_fst("这段配置有问题吗"),
-             {"kind": "code", "text": "# 发布配置\nversion: \"2.3.0\"\nchannels: [beta, stable]\nretry: 3", "metadata": {"language": "yaml"}}]),
-        _fsm("f2", 187, "李雷", "没问题", 188, thread_reply_count=2, reply_count=2),
-        _fsm("f2", 188, "构建机器人", "本周值班", 150, kind="CARD", parts=[FS_TABLE_CARD]),
-        _fsm("f2", 189, "李雷", "[聊天记录]", 140, kind="MERGE_FORWARD", parts=[FS_FORWARD]),
-        _fsm("f2", 190, "Tom", "[贴纸]", 130, kind="STICKER", parts=[{"kind": "emotion", "url": "/api/v1/lark/media/sticker-cat", "text": "贴纸"}]),
-        _fsm("f2", 191, "我", "我去看看", 125, mine=True, edited=True),
-        _fsm("f2", 192, "韩梅梅", "[视频]", 120, kind="MEDIA", parts=[{"kind": "media", "url": "/api/v1/lark/media/video-demo", "text": "演示.mp4",
-             "metadata": {"mime": "video/mp4", "duration": 19000, "posterUrl": "/api/v1/lark/media/wide-poster", "posterWidth": 1280, "posterHeight": 720}}]),
-        _fsm("f2", 193, "李雷", "[视频会议]", 100, kind="CARD", parts=[FS_MEETING]),
-        _fsm("f2", 194, "Tom", "", 95, recalled=True, parts=[]),
-        _fsm("f2", 200, "李雷", "@韩梅梅 新版图标放在这里了 设计稿", 60, kind="POST", parts=[{"kind": "at", "text": "@韩梅梅", "refId": "u_hmm"},
-             _fst(" 新版图标放在这里了 "), {"kind": "link", "text": "设计稿", "url": "https://example.com/design/icons"}]),
-        _fsm("f2", 201, "李雷", "这次改了配色，联调好了", 59, parts=[_fst("这次改了配色，联调好了", lingo=[{"start": 9, "end": 11}])]),
-        _fsm("f2", 202, "李雷", "@我 下午评审前看一眼？", 55, at_me=True, parts=[{"kind": "at", "text": "@我", "refId": "u_me"}, _fst(" 下午评审前看一眼？")]),
-        _fsm("f2", 203, "韩梅梅", "我也看看", 50, reply_to={"id": "lm_f2_200", "sender_name": "李雷", "text": "新版图标放在这里了"}),
-    ],
-    "f3": [_fsm("f3", 290 + i, ["Tom", "李雷", "韩梅梅"][i % 3], t, 600 - i * 30) for i, t in enumerate(
-        ["这周六去爬山吗", "去！", "几点集合", "早上 8 点？", "可以", "地铁站见", "记得带水", "我带零食", "天气预报说晴", "那就定了"])]
-    + [_fsm("f3", 300, "Tom", "周六早上 8 点地铁站集合，记得带水", 30)],
-}
-FS_THREADS = {"lm_f2_187": [_fsm("f2", 1871, "Tom", "那我直接合了", 185), _fsm("f2", 1872, "李雷", "合吧", 184)]}
-FS_CONVS = [
-    {"id": "f1", "name": "韩梅梅", "avatar": "/api/v1/lark/media/avatar-u_hmm", "is_group": False, "unread": 2, "preview": "顺便看一下这个",
-     "updated_at": ago(minutes=18), "read_position": "99"},
-    {"id": "f2", "name": "设计评审", "is_group": True, "unread": 4, "at_me": True, "preview": "我也看看", "updated_at": ago(minutes=50),
-     "read_position": "199", "mention_position": "202"},
-    {"id": "f3", "name": "周末徒步群", "is_group": True, "unread": 1, "preview": "周六早上 8 点地铁站集合", "updated_at": ago(minutes=30),
-     "read_position": "299"},
-]
-# The hub always sends these (server/internal/lark/feed.go, no omitempty) and the app's LarkConversation requires them:
-# without them Settings › Translation › Lark conversations read "The data could not be read because it is missing." (test_lark_mock.py).
-for _c in LARK_CHATS + FS_CONVS:
+# Feishu chat page, topic group (MOCK_LARK_TOPIC), and rich fixture (MOCK_LARK_RICH) live in scripts/mock/feishu_chat_mock.py.
+for _c in LARK_CHATS:
     for _k in ("at_me", "muted", "is_mine"):
         _c.setdefault(_k, False)
-
-# MOCK_LARK_TOPIC=1 (#1087): a topic group, the release group (inbox f4, and on the Messages page). Each message is a topic, its replies
-# are in its thread, which the Lark gateway answers with the topic first and then the newest replies (`limit` of them). What the
-# topic cards have to draw: three topics in a row from the release bot (each its own card, not run together like chat
-# messages), a card taller than the fold ("Expand" / "Collapse"), one of mine, a link, and topics with 0, 1, 2 and 6 replies.
 LARK_TOPIC_FEEDS = set()
-if os.environ.get("MOCK_LARK_TOPIC"):
-    def _topic(pos, who, text, mins, replies=(), **kw):
-        m = _lm(str(pos), who, text, mine=who == "我", mins=mins)
-        m.update(thread_id="omt-%d" % pos, reply_count=len(replies), thread_reply_count=len(replies), **kw)
-        if who == "发布机器人": m.update(sender_id="bot-release", sender_type="bot")
-        thread = [copy.deepcopy(m)]
-        for i, (by, said) in enumerate(replies, 1):
-            r = _lm("%d%02d" % (pos, i), by, said, mine=by == "我", mins=mins - 4 * i)
-            r["id"] = "m%d-r%d" % (pos, i)
-            thread.append(r)
-        LARK_THREADS[m["id"]] = thread
-        return m
 
-    def _topic_card(title, theme, children, tag=None):
-        head = [{"tag": "plain_text", "text": title}] + ([{"tag": "text_tag", "text": tag, "style": {"color": theme}}] if tag else [])
-        return [{"kind": "card", "text": title, "metadata": {"theme": theme, "header": {"tag": "card_header", "children": head},
-                                                             "body": {"tag": "body", "children": children}}}]
-
-    _notes = ["深色模式下的图表配色重新调过", "相册选图支持一次选 20 张", "搜索结果按最近使用排序", "设置页加了清理缓存",
-              "通知可以按会话静音", "离线时草稿不再丢失", "首页加载快了约 30%", "修复横屏时键盘挡住输入框", "修复偶发的登录过期提示",
-              "修复部分机型上视频没有声音", "修复日历同步重复的问题", "小组件支持锁屏", "长按消息可以引用回复",
-              "表格支持左右滑动", "文件预览支持搜索", "更新了隐私说明", "图片查看支持双指缩放", "聊天记录可以按日期跳转",
-              "消息支持定时发送", "群公告支持富文本", "修复弱网下图片重复上传", "修复切换账号后角标不清零",
-              "修复深色模式下二维码看不清", "安装包小了 8 MB"]  # long enough that what the fold hides reaches past the card's foot
-    LARK_MESSAGES["f4"] = [
-        # the edited-topic fixture (LarkMessageDisplayTests' f2, as topics): an edited topic with an old version kept, whose newest reply
-        # was recalled with its text kept; a recalled topic the Lark gateway kept (with reactions and a reply, which a recalled
-        # topic does not show), and one it did not (the text must never show).
-        _topic(397, "Tom", "周四上架，商店审核预计一天", mins=29 * 60, edited=True, edit_history=[
-            {"edited_at": "2026-01-01T10:00:00Z", "text": "周三上架", "parts": [{"kind": "text", "text": "周三上架"}]}],
-               replies=[("Mia", "收到"), ("小周", "已留存的回复原文：我周三请假")]),
-        _topic(398, "阿杰", "已留存的话题原文：周会改到周五下午", mins=28 * 60, recalled=True, retained=True,
-               parts=[{"kind": "text", "text": "已留存的话题原文：周会改到周五下午"}],
-               reactions=[{"key": "THUMBSUP", "count": 2, "users": ["Tom", "Mia"]}], replies=[("Tom", "周五下午可以")]),
-        _topic(399, "小周", "不能展示的话题原文", mins=27 * 60, recalled=True, retained=False),
-        _topic(400, "老王", "下周三的版本冻结时间定了吗？我这边还有两个需求在提测", mins=26 * 60,
-               replies=[("Tom", "周二晚上 8 点冻结，之后只收修复"), ("老王", "好，我让他们周二中午前提完")]),
-        _topic(401, "发布机器人", "v2.4 构建通过", mins=180, type="CARD", parts=_topic_card("v2.4 构建通过", "green", [
-            _fsmd("所有检查都过了，可以开始灰度。"), {"tag": "note", "children": [{"tag": "plain_text", "text": "由发布机器人发送"}]}],
-            tag="已通过")),
-        _topic(402, "发布机器人", "v2.4 发版说明", mins=178, type="CARD", parts=_topic_card("v2.4 发版说明", "blue", [
-            _fsmd("本次更新 %d 项，预计周四上架。" % len(_notes)),
-            {"tag": "list", "items": [{"type": "ul", "level": 0, "children": [{"tag": "plain_text", "text": n}]} for n in _notes]},
-            {"tag": "hr"},
-            {"tag": "column_set", "style": {"flexMode": "none", "horizontalSpacingValue": 8}, "children": [
-                _fscol("新功能", "15"), _fscol("修复", "7", "green"), _fscol("其他", "2")]},
-            {"tag": "note", "children": [{"tag": "plain_text", "text": "由发布机器人发送"}]}]),
-               replies=[("Mia", "第 3 条的截图能补一下吗"), ("阿杰", "补了，在说明文档第二页"), ("小周", "安卓那边同步发吗"),
-                        ("Tom", "安卓晚一天，等商店审核"), ("Mia", "收到"), ("老王", "灰度名单我今晚发出来")]),
-        _topic(403, "发布机器人", "灰度 10% 已开始", mins=176, type="CARD", parts=_topic_card("灰度 10% 已开始", "orange", [
-            {"tag": "column_set", "style": {"flexMode": "none", "horizontalSpacingValue": 8}, "children": [
-                _fscol("崩溃率", "0.02%", "green"), _fscol("活跃", "1.2 万"), _fscol("反馈", "3", "orange")]}]),
-               replies=[("Tom", "我盯着崩溃率，有异常在这里说")]),
-        _topic(404, "我", "今晚 10 点开到 50%，大家留意一下反馈", mins=60),
-        _topic(405, "Mia", "回归用例表在这里，有补充直接改：回归用例表", mins=30, type="POST", parts=[
-            _fst("回归用例表在这里，有补充直接改："), {"kind": "link", "text": "回归用例表", "url": "https://example.com/sheets/regression"}]),
-    ]
-    _gone = LARK_THREADS["m397"][2]
-    _gone.update(recalled=True, retained=True, parts=[{"kind": "text", "text": _gone["text"]}])
-    for _m in LARK_MESSAGES["f4"] + [r for t in LARK_THREADS.values() for r in t if r["id"].startswith(("m39", "m40"))]:
-        if _m["sender_name"] == "Tom": _m["sender_avatar"] = "/api/v1/lark/media/avatar-tom"
-    LARK_TOPIC_FEEDS.add("f4")
-    LARK_MEMBER_COUNT["f4"] = 7
-    LARK_CHATS.append({"id": "f4", "is_mine": False, "name": "版本发布", "is_group": True, "is_topic": True, "unread": 1,
-                       "at_me": False, "muted": False, "preview": "回归用例表在这里，有补充直接改", "preview_sender": "Mia",
-                       "read_position": "404", "updated_at": ago(minutes=30)})
-    INBOX.append({"id": "lark:f4:405", "source": "lark", "kind": "group", "account": "lark", "account_name": "飞书", "title": "版本发布",
-                  "sender": "Mia", "preview": "回归用例表在这里，有补充直接改", "count": 1, "started_at": ago(hours=3),
-                  "updated_at": ago(minutes=30), "tier": "fyi", "summary": "Mia 发了回归用例表", "read": False,
-                  "lark": {"feed_id": "f4", "is_group": True, "is_topic": True, "start_position": "405", "read_position": "404"}})
-
-
-# MOCK_LARK_RICH=1 (docs/operations/testing.md "Jank measurement"): f3's history is heavier, like a busy work group's: every third message
-# before the unread ones is a card, a picture or a rich post instead of a line of chatter.
-if os.environ.get("MOCK_LARK_RICH"):
-    for _i, _m in enumerate(m for m in LARK_MESSAGES["f3"] if int(m["position"]) < 300 and not m.get("is_mine")):
-        if _i % 9 == 0:
-            _m.update(type="CARD", text="v2.3 发布检查通过", sender_id="bot-build", sender_name="构建机器人", sender_type="bot",
-                      parts=[copy.deepcopy(FS_CARD)])
-        elif _i % 9 == 3:
-            _m.update(type="IMAGE", text="[图片]", parts=[{"kind": "image", "url": "/api/v1/lark/media/trail-photo",
-                                                       "metadata": {"width": 480, "height": 320}}])
-        elif _i % 9 == 6:
-            _m.update(type="POST", parts=[
-                {"kind": "text", "text": "这周的安排", "metadata": {"blocks": _fsblk(("h", "heading-2"))}},
-                {"kind": "text", "text": "周六爬北坡", "metadata": {"blocks": _fsblk(("l", "ordered-list"), ("i1", "list-item"))}},
-                {"kind": "text", "text": "周日休息", "metadata": {"blocks": _fsblk(("l", "ordered-list"), ("i2", "list-item"))}},
-                {"kind": "text", "text": "装备清单见上面", "metadata": {"marks": ["italic"], "blocks": _fsblk(("q", "quote"))}}])
 
 # GET /mock/lark_churn?feed=f3&n=16&ms=500: n rounds, ms apart, of the hub relaying the Lark gateway's realtime events for one
 # chat ({"type":"lark"}, lark_events.go). &new=1: someone writes in the chat first each round (a busy group); &inbox=1:
@@ -14295,234 +14974,6 @@ def lark_churn(feed, rounds, ms, new=False, inbox=False):
         LARK_CHURN["rounds"] = k + 1
 
 
-def fs_page(feed, q):
-    msgs = sorted(FS_MESSAGES.get(feed, []), key=lambda m: int(m["position"]))
-    limit = int((q.get("limit") or ["40"])[0] or 40)
-    before, after, around = [(q.get(k) or [""])[0] for k in ("before", "after", "around")]
-    if before:
-        page = [m for m in msgs if int(m["position"]) < int(before)][-limit:]
-    elif after:
-        page = [m for m in msgs if int(m["position"]) > int(after)][:limit]
-    elif around:
-        a = int(around)
-        lo = [m for m in msgs if int(m["position"]) < a][-(limit // 2):]
-        page = lo + [m for m in msgs if int(m["position"]) >= a][:limit - len(lo)]
-    else:
-        page = msgs[-limit:]
-    first = int(page[0]["position"]) if page else 0
-    last = int(page[-1]["position"]) if page else 0
-    return {"messages": page, "has_older": any(int(m["position"]) < first for m in msgs),
-            "has_newer": any(int(m["position"]) > last for m in msgs),
-            "older_cursor": page[0]["position"] if page else None, "newer_cursor": page[-1]["position"] if page else None}
-
-
-def fs_push(feed):
-    """{"type":"lark"} to every open socket (the hub relays the Lark gateway's realtime events like this)."""
-    for send, _ in list(LIVE):
-        try: send({"type": "lark", "feed_ids": [feed]})
-        except Exception: pass
-
-
-def fs_find(mid):
-    for ms in list(FS_MESSAGES.values()) + list(FS_THREADS.values()):
-        for m in ms:
-            if m["id"] == mid: return m
-    return None
-
-
-def fs_convs():
-    """The Feishu page's chats with MOCK_LARK, plus the topic group when MOCK_LARK_TOPIC is on.
-    Only the perf inbox mock sets both; plain MOCK_LARK keeps FS_CONVS alone."""
-    rows = list(FS_CONVS)
-    have = {c["id"] for c in rows}
-    rows += [c for c in LARK_CHATS if c["id"] not in have]
-    return rows
-
-
-def fs_thread(mid, q):
-    """A topic thread from LARK_THREADS (MOCK_LARK_TOPIC), else the rich-page FS_THREADS."""
-    thread = LARK_THREADS.get(mid)
-    if thread and thread[0].get("thread_id"):
-        page = lark_window(thread[1:], q)
-        return dict(page, messages=thread[:1] + page["messages"])
-    if thread:
-        return lark_window(thread, q)
-    root = fs_find(mid)
-    return {"messages": ([root] if root else []) + FS_THREADS.get(mid, []), "has_older": False}
-
-
-def fs_get(h, p, q):
-    """GET /api/v1/lark/… and /mock/lark with MOCK_LARK (True when handled; the rest falls through)."""
-    # The unread switch must cross a whole read-only page, not filter just the first screen (#6553).
-    if os.environ.get("MOCK_LARK_UNREAD") and p in ("/api/v1/lark/conversations", "/api/v1/lark/pinned"):
-        pages = max(1, min(16, int(os.environ.get("MOCK_LARK_UNREAD_PAGES", "1"))))
-        rows = [dict(id="read-%03d" % n, name="Project archive %02d" % n, is_group=True, unread=0,
-                     at_me=False, muted=False, preview="Notes are up to date.", is_mine=False,
-                     updated_at="2026-01-02T12:00:00Z", pinned=n == 1) for n in range(1, pages * 60 + 1)]
-        rows += [dict(id=feed, name=name, is_group=True, unread=count, marked_unread=marked,
-                      at_me=False, muted=False, preview="A new update is waiting.", is_mine=False,
-                      updated_at="2026-01-01T12:00:00Z", pinned=feed == "f1")
-                 for feed, name, count, marked in [("f3", "Design review", 3, False),
-                                                  ("f2", "Weekend plans", 0, True),
-                                                  ("f1", "Release notes", 1, False)]]
-        if p.endswith("pinned"):
-            rows = [row for row in rows if row.get("pinned")]
-        elif q.get("scope", ["chats"])[0] == "unread":
-            rows = [row for row in rows if row["unread"] or row.get("marked_unread")]
-        cursor, limit = int(q.get("cursor", ["0"])[0] or "0"), int(q.get("limit", ["60"])[0])
-        if cursor:
-            delay = max(0, min(3, float(os.environ.get("MOCK_LARK_UNREAD_PAGE_DELAY", "0"))))
-            if delay:
-                print(f"lark-unread-page-start cursor={cursor}", flush=True)
-                time.sleep(delay)
-        h.send_json({"conversations": rows[cursor:cursor + limit], "account_id": LARK_ACCOUNT_ID,
-                     "next_cursor": str(cursor + limit) if cursor + limit < len(rows) else ""})
-        return True
-    if p == "/mock/lark":
-        h.send_json(FS_LOG); return True
-    if p.startswith("/api/v1/lark/media/"):
-        key = p.rsplit("/", 1)[-1]
-        if key.startswith("video-") or key.startswith("voice-"):
-            h.send_json({"error": "no media in the fake hub"}, 404); return True
-        data = b"%PDF-1.4\n% made-up file\n" if key.startswith("file-") else fs_media(key)
-        status, extra = 200, {}
-        rng = h.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            a, _, b = rng[6:].partition("-")
-            a = int(a or 0); b = min(int(b) if b else len(data) - 1, len(data) - 1)
-            extra["Content-Range"] = "bytes %d-%d/%d" % (a, b, len(data))
-            data, status = data[a:b + 1], 206
-        h.send_response(status)
-        h.send_header("Content-Type", "application/pdf" if key.startswith("file-") else "image/png")
-        h.send_header("Content-Length", str(len(data))); h.send_header("Accept-Ranges", "bytes")
-        for k, v in extra.items(): h.send_header(k, v)
-        h.end_headers(); h.wfile.write(data)
-        return True
-    if p == "/api/v1/lark/conversations":
-        # Optimized before/after list-scroll measurements use the same paginated synthetic workload (#6553).
-        if os.environ.get("MOCK_LARK_LIST"):
-            rows = (fs_convs() if os.environ.get("MOCK_LARK_TOPIC") else FS_CONVS) + [
-                dict(FS_CONVS[-1], id="list-%03d" % n, name="Archive %03d" % n)
-                for n in range(min(2000, int(os.environ["MOCK_LARK_LIST"])))]
-            cursor, limit = int(q.get("cursor", ["0"])[0] or "0"), int(q.get("limit", ["60"])[0])
-            h.send_json({"conversations": rows[cursor:cursor + limit], "account_id": LARK_ACCOUNT_ID,
-                         "next_cursor": str(cursor + limit) if cursor + limit < len(rows) else ""})
-            return True
-        # Plain MOCK_LARK keeps the body it had on main (no account_id). TOPIC adds f4 and the account stamp
-        # the Messages page requires (`LarkConversationsModel.owner`); without it the list is "Hub update needed".
-        if os.environ.get("MOCK_LARK_TOPIC"):
-            h.send_json({"conversations": fs_convs(), "next_cursor": "", "account_id": LARK_ACCOUNT_ID}); return True
-        h.send_json({"conversations": FS_CONVS, "next_cursor": ""}); return True
-    if p.startswith("/api/v1/lark/conversations/") and p.endswith("/messages"):
-        feed = p.split("/")[5]
-        if os.environ.get("MOCK_LARK_TOPIC") and feed in LARK_TOPIC_FEEDS:
-            page = lark_window(LARK_MESSAGES.get(feed, []), q)
-            page["topic"] = True
-            h.send_json(page); return True
-        # MOCK_LARK_RICH mutates LARK_MESSAGES["f3"] (the long hiking history); the rich-page FS_MESSAGES["f3"] is short.
-        if os.environ.get("MOCK_LARK_RICH") and feed in LARK_MESSAGES:
-            h.send_json(lark_window(LARK_MESSAGES[feed], q)); return True
-        h.send_json(fs_page(feed, q)); return True
-    if p.startswith("/api/v1/lark/messages/") and p.endswith("/thread"):
-        mid = p.split("/")[5]
-        if os.environ.get("MOCK_LARK_TOPIC"):
-            h.send_json(fs_thread(mid, q)); return True
-        root = fs_find(mid)
-        h.send_json({"messages": ([root] if root else []) + FS_THREADS.get(mid, []), "has_older": False}); return True
-    if p.startswith("/api/v1/lark/messages/") and p.endswith("/url-preview"):
-        h.send_json({"title": "公司圈", "card": {"author": "Tom", "avatarUrl": "/api/v1/lark/media/avatar-u_tom", "subtitle": "工程效率",
-                                                 "body": "周末徒步回来，顺手整理了一份新人上手清单，欢迎补充。", "footer": "12 赞 · 1 评论"}})
-        return True
-    # The inbox's own post (mp1) is the plainer one above; a post shared in a chat is this one.
-    if p.startswith("/api/v1/lark/moments/posts/") and "/mp1" not in p:
-        if p.endswith("/comments"):
-            h.send_json({"comments": [{"id": "c1", "userName": "李雷", "userId": "u_ll", "userAvatarUrl": "/api/v1/lark/media/avatar-u_ll",
-                                       "content": {"segments": [{"kind": "text", "text": "很有用 "}, {"kind": "emoji", "key": "THUMBSUP", "text": "[赞]"}]},
-                                       "createTime": time.time() * 1000 - 3600e3}]})
-            return True
-        h.send_json({"id": p.split("/")[-1], "userName": "Tom", "userId": "u_tom", "userAvatarUrl": "/api/v1/lark/media/avatar-u_tom",
-                     "content": {"segments": [{"kind": "text", "text": "周末徒步回来，顺手整理了一份新人上手清单，欢迎补充。"},
-                                              {"kind": "emoji", "key": "SMILE", "text": "[微笑]"}]},
-                     "images": [{"url": "/api/v1/lark/media/img-m%d" % i, "width": 600, "height": 600} for i in range(1, 4)],
-                     "reactionGroups": [{"type": "THUMBSUP", "count": 12, "selfInvolved": True}],
-                     "commentCount": 1, "createTime": time.time() * 1000 - 86400e3})
-        return True
-    if p.startswith("/api/v1/lark/users/"):
-        uid = p.split("/")[-1]
-        name = {v: k for k, v in FS_USERS.items()}.get(uid, "同事")
-        h.send_json({"displayName": name, "enName": {"u_hmm": "Meimei Han", "u_ll": "Lei Li"}.get(uid),
-                     "avatarUrl": "/api/v1/lark/media/avatar-" + uid, "description": "做设计，也写一点代码",
-                     "userType": "bot" if uid == "u_bot" else "user", "customStatus": {"title": "专注中"}, "timezone": "Europe/London",
-                     "fields": [{"key": "B-DEPARTMENT", "value": "设计部"}, {"key": "B-LEADER", "value": "李雷", "url": "lark://client/profile?uid=u_ll"},
-                                {"key": "email", "label": "邮箱", "value": "me@example.com"}]})
-        return True
-    if p == "/api/v1/lark/reactions/quick":
-        h.send_json({"keys": FS_EMOJI_KEYS[:7]}); return True
-    if p == "/api/v1/lark/emojis":
-        h.send_json({"emojis": {k.lower(): {"label": l, "url": "/api/v1/lark/media/emoji-" + k.lower()} for k, l in zip(FS_EMOJI_KEYS, FS_EMOJI_LABELS)},
-                     "groups": [{"title": "默认表情", "keys": FS_EMOJI_KEYS}]})
-        return True
-    return False
-
-
-def fs_post(h, p, q, body):
-    """POST /api/v1/lark/… and /mock/lark/… with MOCK_LARK (True when handled)."""
-    if p == "/mock/lark/incoming":
-        feed = (q.get("feed") or ["f1"])[0]
-        msgs = FS_MESSAGES.setdefault(feed, [])
-        pos = max([int(m["position"]) for m in msgs] or [0]) + 1
-        msgs.append(_fsm(feed, pos, "韩梅梅", (q.get("text") or ["新消息 %d" % pos])[0], 0))
-        fs_push(feed)
-        h.send_json({"ok": True, "position": str(pos)}); return True
-    if not p.startswith("/api/v1/lark/"): return False
-    b = json.loads(body or b"{}")
-    if p.startswith("/api/v1/lark/conversations/") and p.endswith("/messages"):
-        feed = p.split("/")[5]
-        FS_LOG["sent"].append({"feed": feed, **b})
-        msgs = FS_MESSAGES.setdefault(feed, [])
-        pos = max([int(m["position"]) for m in msgs] or [0]) + 1
-        msgs.append(_fsm(feed, pos, "我", b.get("text", ""), 0, mine=True))
-        fs_push(feed)
-        h.send_json({"ok": True}); return True
-    if p.startswith("/api/v1/lark/conversations/") and p.endswith("/read"):
-        FS_LOG["reads"].append({"feed": p.split("/")[5], **b})
-        h.send_json({"ok": True}); return True
-    if p.startswith("/api/v1/lark/messages/") and p.endswith("/reactions"):
-        mid = p.split("/")[5]
-        FS_LOG["reactions"].append({"message": mid, **b})
-        m = fs_find(mid)
-        if m is not None:
-            rs = m.setdefault("reactions", [])
-            r = next((x for x in rs if x["key"].lower() == b.get("key", "").lower()), None)
-            if b.get("remove"):
-                if r and r.get("mine"):
-                    r["count"] -= 1; r["mine"] = False; r["users"] = [u for u in r.get("users", []) if u != "我"]
-                    if r["count"] <= 0: rs.remove(r)
-            elif r is None:
-                rs.append({"key": b.get("key"), "count": 1, "mine": True, "users": ["我"]})
-            elif not r.get("mine"):
-                r["count"] += 1; r["mine"] = True; r.setdefault("users", []).append("我")
-        h.send_json({"ok": True}); return True
-    if p.startswith("/api/v1/lark/conversations/") and p.endswith("/read-states"):
-        # Read receipts of my messages in the chat page's chats: a one-to-one chat read, a group partly read.
-        feed = p.split("/")[5]
-        members = {"f1": 2, "f2": 6, "f3": 4}.get(feed, 2)
-        out = []
-        for i, m in enumerate(m for m in FS_MESSAGES.get(feed, []) if m.get("is_mine") and m["id"] in (b.get("message_ids") or [])):
-            read = members - 1 if feed == "f1" or i % 2 else 2
-            out.append({"message_id": m["id"], "read_count": read, "unread_count": members - 1 - read})
-        h.send_json({"states": out}); return True
-    if p.startswith("/api/v1/lark/users/") and p.endswith("/chat"):
-        # "Send message" on a profile card: the one-to-one chat with them (the sample contact's is f1; anyone else gets an empty one).
-        uid = p.split("/")[5]
-        feed = "f1" if uid == "u_hmm" else "dm-" + uid
-        FS_MESSAGES.setdefault(feed, [])
-        h.send_json({"feed_id": feed}); return True
-    if "/card-actions/" in p:
-        FS_LOG["actions"].append({"message": p.split("/")[5], "action": p.split("/")[-1]})
-        h.send_json({"ok": True}); return True
-    return False
-# ---------- end of area: feishu chat page ----------
 
 # Unified model configuration uses only made-up providers and purposes.
 MODEL_BINDINGS = {}
@@ -14764,15 +15215,16 @@ def model_configuration(include_uses=False):
 
 
 # "New Agent"'s model picker: what each launcher's agent lists in its /model menu (node/launcher_models.go). Claude
-# Code's aliases resolved with the launcher's settings, then its gateway's models; Codex's model/list. sonnetcc passes
-# its own --model, so a pick would not reach it. MOCK_MODELS_SECONDS: how long the CLI takes to answer.
+# Code's aliases resolved with the launcher's settings (priced as the hub's catalog prices them, models_catalog.json),
+# then its gateway's models; Codex's model/list. sonnetcc passes its own --model, so a pick would not reach it.
+# MOCK_MODELS_SECONDS: how long the CLI takes to answer.
 _CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 LAUNCHER_MODELS = {
     "claude": {"agent": "claude", "models": [
         {"id": "default", "name": "Default (recommended)", "description": "Use the default model (currently claude-opus-5-5)", "resolved": "claude-opus-5-5", "default": True, "efforts": _CLAUDE_EFFORTS},
-        {"id": "fable", "name": "Fable", "description": "Fable 5.1 · Most capable for your hardest and longest-running tasks", "resolved": "claude-fable-5-1", "efforts": _CLAUDE_EFFORTS, "price": {"input": 10, "output": 50, "cache_read": 0.25}},
-        {"id": "opus", "name": "Opus 5.5", "description": "Opus 5.5 · Best for everyday complex work", "resolved": "claude-opus-5-5", "efforts": _CLAUDE_EFFORTS, "price": {"input": 4, "output": 20, "cache_read": 0.2}},
-        {"id": "sonnet", "name": "Sonnet 5.5", "description": "Sonnet 5.5 · Fast and capable", "resolved": "claude-sonnet-5-5", "efforts": ["low", "medium", "high", "max"], "price": {"input": 2, "output": 10, "cache_read": 0.1}},
+        {"id": "fable", "name": "Fable", "description": "Fable 5.1 · Most capable for your hardest and longest-running tasks", "resolved": "claude-fable-5-1", "efforts": _CLAUDE_EFFORTS, "price": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5, "cache_write_1h": 20}},
+        {"id": "opus", "name": "Opus 5.5", "description": "Opus 5.5 · Best for everyday complex work", "resolved": "claude-opus-5-5", "efforts": _CLAUDE_EFFORTS, "price": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5, "cache_write_1h": 8}},
+        {"id": "sonnet", "name": "Sonnet 5.5", "description": "Sonnet 5.5 · Fast and capable", "resolved": "claude-sonnet-5-5", "efforts": ["low", "medium", "high", "max"], "price": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5, "cache_write_1h": 4}},
         {"id": "haiku", "name": "Haiku 5.5", "description": "Haiku 5.5 · Fastest for quick answers", "resolved": "claude-haiku-5-5"},
         {"id": "gateway/glm-5.3", "name": "glm-5.3", "description": "From gateway", "efforts": ["low", "medium", "high"]},
         {"id": "gateway/deepseek-v4", "name": "deepseek-v4", "description": "From gateway", "efforts": ["low", "medium", "high"]},
@@ -14788,6 +15240,7 @@ LAUNCHER_MODELS["sonnetcc"] = dict(LAUNCHER_MODELS["claude"], locked="启动器�
 # The Codex App's launcher (MOCK_DESKTOP_APPS): the App picks a chat's model, so the node answers no models and why
 # (server/internal/node/launcher_models.go), as for the Claude desktop app's.
 LAUNCHER_MODELS["codex-app"] = {"agent": "codex", "models": [], "locked": "Codex App 用它自己选的模型运行这个对话。"}
+LAUNCHER_MODELS["omp"] = {"agent": "omp", "models": []}  # MOCK_OMP: omp has no list to ask for (node launcherModels)
 LAUNCHER_MODELS["claude-desktop"] = {"agent": "claude", "models": [], "locked": "Claude 桌面版用它自己选的模型运行这个会话。"}
 # MOCK_PASEO_PROVIDERS=1 (#8142): Paseo's Grok and Cursor providers, as the node lists a runtime's launcher models (agent
 # "paseo": the runtime's own id, for an agent the apps have no id for).
@@ -14874,7 +15327,7 @@ LAUNCHERS = [
     # its codex is from its last list (stale).
     {"name": "codex", "source": "zshrc", "model": "默认", "machines": ["server", "studio"], "rc_files": ["~/.bashrc", "~/.zshrc"], "stale": ["studio"]},
     {"name": "cc_bash", "source": "zshrc", "base_url": "https://relay.example.net", "model": "example-pro", "machines": ["server"], "rc_files": ["~/.bashrc"]},
-    # Plain claude on every machine that has it (GET /api/v1/launchers, server/internal/assistant/models_launchers_list.go builtinClaude).
+    # Plain claude on every machine that has it (GET /api/v1/launchers, server/internal/assistant/models/models_launchers_list.go builtinClaude).
     {"name": "claude", "source": "builtin", "machines": ["server", "macbook", "studio"], "stale": ["studio"],
      "versions": {"server": "2.1.200", "macbook": "2.1.206", "studio": "2.1.190"}},
 ]
@@ -15032,7 +15485,7 @@ if MOCK_PROVIDERS:
         return _features_without_providers() + ["launcher_auto_name", "launcher_import_parse", "launcher_auth_auto", "launcher_import_link"]
 
 
-# The hub's names for providers it names itself (server/internal/assistant/models_presets.go): the slug rule, the
+# The hub's names for providers it names itself (server/internal/assistant/models/models_presets.go): the slug rule, the
 # names its routes keep, -2, -3… while taken.
 RESERVED_LAUNCHER_NAMES = ("claude", "presets", "test", "discover", "import", "health")
 
@@ -15067,8 +15520,11 @@ def auto_named(b):
 def machine_launchers(mid=""):
     """GET /api/v1/machines/{mid}/launchers's launchers: claude, sonnetcc and codex ("Create from the phone"; not on the
     Mac Studio under MOCK_NEW_AGENT_PANEL), under MOCK_PROVIDERS the managed providers Agents can start, each with its
-    display name, and under MOCK_DESKTOP_APPS the MacBook's claude-desktop and codex-app."""
+    display name, under MOCK_DESKTOP_APPS the MacBook's claude-desktop and codex-app, and under MOCK_TRAEX its discovered
+    Traex launcher."""
     out = [{"name": "claude", "model": "opus"}, {"name": "sonnetcc", "model": "sonnet"}, codex_launcher()]
+    if os.environ.get("MOCK_TRAEX") and mid == "server":
+        out.append({"name": "traex", "model": "默认", "agent": "traex", "source": "zshrc"})
     if os.environ.get("MOCK_MODEL_PANEL_USAGE"):
         out += [{"name": "cc_main", "model": "opus"}, {"name": "cc_team", "model": "example-pro"}]
     if NEW_AGENT_PANEL and mid == "studio":
@@ -15077,6 +15533,8 @@ def machine_launchers(mid=""):
         out = [l for l in out if l["name"] != "codex"]
     if mid in RUN_HERE_CODEX:
         out = [dict(l, run_here=True, prompt_optional=True) if l.get("agent") == "codex" else l for l in out]
+    if MOCK_OMP:
+        out.append(dict(OMP_LAUNCHER))
     if MOCK_PROVIDERS:
         out += [{k: l[k] for k in ("name", "display_name", "base_url", "model", "source", "pi") if l.get(k)}
                 for l in LAUNCHERS if l["source"] == "persona" and l.get("kind") != "api" and l["name"] != OWN_SERVICE_PROVIDER["name"]]
@@ -15850,7 +16308,7 @@ def parse_route(h, body):
 # POST /api/v1/launchers/catalog (#4975): the hub's built-in model catalog for ids typed by hand, read from the file the
 # hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not).
 MODEL_CATALOG_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
-                                  "models_catalog.json")
+                                  "models", "models_catalog.json")
 _MODEL_CATALOG = {}
 
 
@@ -17510,6 +17968,11 @@ ITEMS["hlth0001-0000-4000-8000-000000000001"] = (
                 "points": [{"label": d, "value": v} for d, v in zip(_hdays, [6.9, 6.4, 7.1, 6.2, 6.8, 6.5, 7.0])]}),
         "差得不多，但连着几天少于 7 小时白天容易犯困。可以先试两件事：每天同一时间起床（周末也是），睡前一小时把手机放远一点。"]))]
 )
+# Keep the report conversation listed above readable when the bundled demo is regenerated.
+ITEMS["hlth0002-0000-4000-8000-000000000002"] = [
+    it("user", "text", 60 * 26 + 1, text="帮我逐项看看这份体检报告。"),
+    it("assistant", "text", 60 * 26, text=HEALTH_REPORT_RECORD),
+]
 ITEMS["hlth0003-0000-4000-8000-000000000003"] = (
     [it("user", "text", 71, text="最近 7 天步数和上周比怎么样")]
     + tool("mcp__persona__phone_health_summary", {"metrics": ["steps"], "days": 14}, "14 天的步数（按天）", 71)
@@ -17578,7 +18041,7 @@ if os.environ.get("MOCK_TAB_PANES"):
              "summary": "go test ./auth/...", "tool_input": {"command": "go test ./auth/..."}})
 if MOCK_SIDE_SESSIONS:
     # #7944: the /btw question's card (with side folding the hub sends it folded_under the review, folded_as "side"), and
-    # what each side session said
+    # what each side session said (MOCK_SIDE_UNREAD, side_unread_mock.py, answers the card)
     INTERACTIONS.append(
         {"id": "ix_side_btw", "machine_id": "macbook", "session_id": SIDE_BTW, "session_title": "btw: 这个 PR 现在能合吗",
          "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=4), "expires_at": later(minutes=26),
@@ -17684,10 +18147,12 @@ if os.environ.get("MOCK_CHAT_CONTENT") == "1":
     ]
 
 # MOCK_LONG_HISTORY=1 (or "oldest": the work line first): the weather chat with fifteen earlier exchanges in front, so its work line and thought sit in
-# the middle of a long chat and the list can scroll both ways around them (opening and closing them in place).
-if os.environ.get("MOCK_LONG_HISTORY") in ("1", "oldest"):
+# the middle of a long chat and the list can scroll both ways around them (opening and closing them in place). A number
+# above one chooses that many exchanges instead (90 exercises the web's deferred long-chat window).
+_long_history = os.environ.get("MOCK_LONG_HISTORY", "")
+if _long_history in ("1", "oldest") or (_long_history.isdigit() and int(_long_history) > 1):
     _hist = []
-    for _k in range(15):
+    for _k in range(15 if _long_history in ("1", "oldest") else int(_long_history)):
         _hist.append(it("user", "text", 600 - _k * 30, text="第 %d 个问题：顺便看一下这一块的写法有没有问题？" % (_k + 1)))
         _hist.append(it("assistant", "text", 599 - _k * 30, text="看过了，第 %d 块没有问题。命名可以再统一一点，"
                                                             "测试也覆盖到了主要的分支，我顺手把两处重复的判断合并了。" % (_k + 1)))
@@ -18115,8 +18580,15 @@ if os.environ.get("MOCK_REPLY_BLOCKS") == "1":
 # another port (PortForwardTests). GET /mock/ports lists the connects.
 LANDING = "a1f3c2d4-0000-4000-8000-00000000000d"
 PORT_LOG = []
+MOCK_PORT_INFO = {}
+MOCK_FAIL_PORTS = set()
 if os.environ.get("MOCK_PORTS") == "1":
+    import atexit
+    import shutil
     import socket
+    import ssl
+    import subprocess
+    import tempfile
     from http.server import SimpleHTTPRequestHandler
 
     _page = """<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>天气 · 落地页</title>
@@ -18146,14 +18618,137 @@ header{padding:56px 24px 24px}h1{font-size:34px;margin:0 0 8px}p{color:var(--mut
     _dev = ThreadingHTTPServer(("127.0.0.1", 0), _Dev)
     threading.Thread(target=_dev.serve_forever, daemon=True).start()
     DEV_PORT = _dev.server_address[1]
+
+    # Multi-module SPA dev server: 12 external ES modules/CSS + 1 HMR WebSocket over HTTP/1.1 keep-alive.
+    # Reproduces URLSession's 4-connection-per-host blank screen when PortForwarder does not raise the pool limit.
+    _spa_html = """<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>天气 · 多模块 SPA</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style1.css"><link rel="stylesheet" href="/style2.css">
+</head><body><main id="root"></main>
+<script>
+window.__hmr = new Promise((resolve) => {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/hmr");
+  window.__hmrWS = ws;
+  ws.onmessage = (ev) => { if (ev.data === "hmr-ok") resolve("open"); };
+});
+</script>
+<script type="module" src="/main.js"></script>
+</body></html>""".encode()
+    _spa_main = (
+        "\n".join("import { v as v%d } from '/mod%d.js';" % (i, i) for i in range(1, 11))
+        + "\nconst checksum = " + " + ".join("v%d" % i for i in range(1, 11)) + ";\n"
+        + "const total = 10 + document.styleSheets.length;\n"
+        + "window.__hmr.then((s) => {\n"
+        + "  if (s === 'open' && checksum === 55) {\n"
+        + "    document.getElementById('root').innerHTML = '<h1>SPA 已挂载</h1><p id=\"status\">modules=' + total + ' hmr=' + s + '</p>';\n"
+        + "  }\n"
+        + "});\n"
+    ).encode()
+    _spa_css1 = b":root{color-scheme:light dark}body{margin:0;padding:24px;font:17px -apple-system,system-ui}"
+    _spa_css2 = b"h1{font-size:28px;margin:0 0 8px}#status{color:#555}"
+
+    class _SPADev(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/hmr" and self.headers.get("Sec-WebSocket-Key"):
+                key = self.headers["Sec-WebSocket-Key"]
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept); self.end_headers(); self.wfile.flush()
+                payload = b"hmr-ok"
+                try:
+                    self.wfile.write(bytes([0x81, len(payload)]) + payload); self.wfile.flush()
+                    while self.rfile.read(1):
+                        pass
+                except OSError:
+                    pass
+                self.close_connection = True
+                return
+            if path == "/":
+                body, ctype, delay = _spa_html, "text/html; charset=utf-8", 0.0
+            elif path == "/style1.css":
+                body, ctype, delay = _spa_css1, "text/css; charset=utf-8", 0.10
+            elif path == "/style2.css":
+                body, ctype, delay = _spa_css2, "text/css; charset=utf-8", 0.10
+            elif path == "/main.js":
+                body, ctype, delay = _spa_main, "application/javascript; charset=utf-8", 0.05
+            elif path.startswith("/mod") and path.endswith(".js") and path[4:-3].isdigit() and 1 <= int(path[4:-3]) <= 10:
+                n = int(path[4:-3])
+                body, ctype, delay = ("export const v = %d;\n" % n).encode(), "application/javascript; charset=utf-8", 0.12
+            else:
+                body, ctype, delay = b"not found", "text/plain", 0.0
+                self.send_response(404); self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body))); self.send_header("Connection", "keep-alive")
+                self.end_headers(); self.wfile.write(body); return
+            if delay > 0:
+                time.sleep(delay)
+            self.send_response(200); self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body))); self.send_header("Connection", "keep-alive")
+            self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
+
+        def log_message(self, *a): pass
+
+    _spa = ThreadingHTTPServer(("127.0.0.1", 0), _SPADev)
+    threading.Thread(target=_spa.serve_forever, daemon=True).start()
+    SPA_PORT = _spa.server_address[1]
+
+    # Self-signed HTTPS dev server for loopback TLS trust prompt tests and screenshots.
+    _tls_page = """<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>本地 HTTPS 服务</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+:root{color-scheme:light dark}body{margin:0;padding:24px;font:17px -apple-system,system-ui}
+</style></head><body><h1>本地 HTTPS 服务已连接</h1><p>已信任本次会话的自签证书。</p></body></html>""".encode()
+
+    class _TLSDev(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(_tls_page))); self.end_headers(); self.wfile.write(_tls_page)
+
+        def log_message(self, *a): pass
+
+    TLS_PORT = 0
+    _tls_dir = tempfile.mkdtemp(prefix="persona-mock-tls-")
+    atexit.register(lambda d=_tls_dir: shutil.rmtree(d, ignore_errors=True))
+    _cert_file, _key_file = os.path.join(_tls_dir, "cert.pem"), os.path.join(_tls_dir, "key.pem")
+    if subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", _key_file, "-out", _cert_file,
+         "-days", "1", "-nodes", "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0:
+        _tls_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TLSDev)
+        _tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        _tls_ctx.load_cert_chain(_cert_file, _key_file)
+        _tls_srv.socket = _tls_ctx.wrap_socket(_tls_srv.socket, server_side=True)
+        threading.Thread(target=_tls_srv.serve_forever, daemon=True).start()
+        TLS_PORT = _tls_srv.server_address[1]
+
     _s = socket.socket(); _s.bind(("127.0.0.1", 0)); GONE_PORT = _s.getsockname()[1]; _s.close()
+    _s2 = socket.socket(); _s2.bind(("127.0.0.1", 0)); FAIL_PORT = _s2.getsockname()[1]; _s2.close()
+    # Keep stopped/failing ports explicitly unreachable even when the iOS simulator shares this Mac's loopback.
+    MOCK_FAIL_PORTS.update((GONE_PORT, FAIL_PORT))
+    MOCK_PORT_INFO.update(dev_port=DEV_PORT, spa_port=SPA_PORT, fail_port=FAIL_PORT, gone_port=GONE_PORT, tls_port=TLS_PORT)
+
+    _listed_ports = [
+        {"port": DEV_PORT, "addr": "127.0.0.1", "pid": 4242, "process": "node", "title": "天气 · 落地页"},
+        {"port": SPA_PORT, "addr": "127.0.0.1", "pid": 4243, "process": "vite", "title": "天气 · 多模块 SPA"},
+        {"port": FAIL_PORT, "addr": "127.0.0.1", "pid": 4244, "process": "node", "title": "已断开的预览"},
+    ]
+    if TLS_PORT:
+        _listed_ports.append({"port": TLS_PORT, "addr": "127.0.0.1", "pid": 4245, "process": "vite", "title": "本地 HTTPS 服务"})
     SESSIONS.insert(0, sess("macbook", LANDING, "天气 App 的落地页", "/Users/me/code/weather-site", "idle", "unread", "weather", 1,
                             "site", 6, 1, "落地页起好了，在 :%d。" % DEV_PORT,
-                            ports=[{"port": DEV_PORT, "addr": "127.0.0.1", "pid": 4242, "process": "node", "title": "天气 · 落地页"}]))
+                            ports=_listed_ports))
+    _extra_links = "多模块 SPA：http://localhost:%d/ · 失效预览：http://localhost:%d/" % (SPA_PORT, FAIL_PORT)
+    if TLS_PORT:
+        _extra_links += " · HTTPS：https://localhost:%d/" % TLS_PORT
     ITEMS[LANDING] = [it("user", "text", 6, text="把落地页跑起来给我看看"),
                       it("assistant", "text", 1, text=(
                           "落地页起好了：http://localhost:%d/ ，改动会热更新。\n\n"
-                          "之前那版预览（http://127.0.0.1:%d/preview）已经停掉了。" % (DEV_PORT, GONE_PORT)))]
+                          "之前那版预览（http://127.0.0.1:%d/preview）已经停掉了。\n\n"
+                          "%s" % (DEV_PORT, GONE_PORT, _extra_links)))]
 
 # MOCK_HUB_LINKS=1: an agent's reply linking this hub's own pages (#2696): another agent's chat at one of its early
 # messages, a task, and an outside page. The app opens the first two natively (HubPageLinkTests), the third as a web page.
@@ -18182,6 +18777,8 @@ if os.environ.get("MOCK_HUB_LINKS") == "1":
 
 
 def port_listening(port):
+    if port in MOCK_FAIL_PORTS:
+        return False
     import socket
     try:
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
@@ -18511,7 +19108,8 @@ MODES_LOG = []  # POST …/modes requests, GET /mock/modes (the model picker's a
 
 
 def all_sessions():
-    rows = fold_hierarchy([decorated_session(s) for s in (SESSIONS + ASSISTANT)])
+    raw = [decorated_session(s) for s in (SESSIONS + ASSISTANT)]
+    rows = fold_hierarchy(raw) if NET["hierarchy"] else raw
     if not AGENT_DIRS_HIDDEN:
         return rows
     return [dict(r, hidden_by_directory=True) if not r.get("assistant") and _hidden_by_directory(r["machine_id"], r.get("cwd")) else r
@@ -18554,18 +19152,19 @@ def fold_hierarchy(rows):
     ancestor on its machine is another listed row gets folded_under that ancestor, which gets children (its descendants by
     their own state). A tab's worker (tab_leads) has its lead as its parent and gets folded_as "worker" too; the lead's
     children count its workers. Orphans and cycles fold nowhere.
-    With side folding (#7944, SIDE_FOLD) a row that is no child and no Assistant row, whose parent_agent_id names another
-    listed non-Assistant row on its machine, has that row as its parent (before any tab lead): it gets folded_as "side"
+    With side folding (#7944, SIDE_FOLD) a row that is no child, whose parent_agent_id names another listed row of its own
+    kind on its machine (Agent under Agent, an assistant side chat under its assistant chat), has that row as its parent (before any tab lead): it gets folded_as "side"
     when that is its own step up, and a row that folds through a side without being one names the nearest in folded_side.
     The topmost row's children count the sides apart too (sides, sides_working, sides_needs_you, sides_unread)."""
     by = {(r["machine_id"], r["session_id"]): r for r in rows}
 
     def side_parent(r):
-        if not SIDE_FOLD or is_child_row(r) or r.get("assistant"):
+        # A side folds under a row of its own kind: an Agent's under an Agent, an assistant side chat under its chat.
+        if not SIDE_FOLD or is_child_row(r):
             return None
         p = r.get("parent_agent_id")
         row = by.get((r["machine_id"], p)) if p and p != r["session_id"] else None
-        return row if row is not None and not row.get("assistant") else None
+        return row if row is not None and bool(row.get("assistant")) == bool(r.get("assistant")) else None
     side_of = {(r["machine_id"], r["session_id"]): p for r in rows if (p := side_parent(r)) is not None}
     lead = tab_leads(rows, frozenset(side_of))
 
@@ -18670,7 +19269,7 @@ def session_catalog(rows, revision, state_of):
     """catalog=1 (sessions_catalog): the filtered rows' projects and spaces, as the hub's sessionCatalogOf builds them.
     A directory whose computer names a network remote (CATALOG_ORIGINS) is that repository's project wherever it is
     checked out; any other goes by its folder's name. needs_you (left out when 0) is by the state the list filters by."""
-    places, groups, names = {}, {}, {}
+    places, groups, names, folders, roles = {}, {}, {}, {}, {}
     waiting = lambda n: {"needs_you": n} if n else {}
     for s in rows:
         needs = 1 if state_of(s) == "needs_you" else 0
@@ -18682,6 +19281,13 @@ def session_catalog(rows, revision, state_of):
         at[0] += 1; at[1] += needs
         if group and s.get("space_name"):
             names.setdefault((s["machine_id"], group), s["space_name"])
+        if group and s.get("space_role") == "home":  # the home space (My terminals): role "home", as the hub marks it
+            roles[(s["machine_id"], group)] = "home"
+        # a space's folder: the one most of its rows are in (workspace_cwd, else cwd), the first among equals
+        folder = s.get("workspace_cwd") or s.get("cwd") or ""
+        if group and folder:
+            tally = folders.setdefault((s["machine_id"], group), {})
+            tally[folder] = tally.get(folder, 0) + 1
     projects = {}
     for (mid, path), (n, needs) in places.items():
         origin = CATALOG_ORIGINS.get((mid, path), "")
@@ -18700,7 +19306,12 @@ def session_catalog(rows, revision, state_of):
             project["name"] = origin.rsplit("/", 1)[-1] if origin else folder_name(first["path"])
         if origin:
             project["origin"] = origin
-    spaces = [{"machine_id": mid, "id": group, "name": names.get((mid, group), group), "total": n, **waiting(needs)} for (mid, group), (n, needs) in groups.items()]
+    def space_path(key):
+        tally = folders.get(key)
+        return {"path": max(tally, key=tally.get)} if tally else {}  # max keeps the first of equals
+    spaces = [{"machine_id": mid, "id": group, "name": names.get((mid, group), group), **space_path((mid, group)),
+               **({"role": roles[(mid, group)]} if (mid, group) in roles else {}), "total": n, **waiting(needs)}
+              for (mid, group), (n, needs) in groups.items()]
     return {"revision": revision, "total": len(rows),
             "projects": sorted(projects.values(), key=lambda p: (not p["id"], -p["total"], p["name"].lower(), p["id"])),
             "spaces": sorted(spaces, key=lambda p: (not p["id"], -p["total"], p["name"].lower(), p["machine_id"], p["id"]))}
@@ -18771,7 +19382,7 @@ def summary_row(s):
 
 def pane_origin(s):
     """Where a session was opened, as the hub's sessionorigin.Of says it (the paged list's pane_source)."""
-    if s.get("space_kind") == "codex_app" or s.get("host") in ("paseo", "cindy") or (s.get("source_kind") == "runtime" and s.get("source_instance_id") == "orca"):
+    if s.get("space_kind") == "codex_app" or s.get("host") in ("paseo", "cindy", "t3code") or (s.get("source_kind") == "runtime" and s.get("source_instance_id") == "orca"):
         return "desktop"
     pane = s.get("pane_id") or ""
     if not pane:
@@ -18796,7 +19407,8 @@ def paged_sessions(query):
             return {"error": "no such manager: %r" % named, "code": "no_manager"}, 404
         rows = [s for s in rows if s.get("manager") == named]
     if os.environ.get("MOCK_SESSIONS_LIST") != "1" or not (set(query) - {"manager", "include_hidden"}):
-        return {"sessions": rows}, 200
+        # the spaces' order (#19150) is asked for on its own too, by a client that lists the whole list
+        return ({"sessions": rows, "space_order": mock_space_order(all_sessions())} if query.get("with_space_order", [""])[0] == "1" else {"sessions": rows}), 200
     # The exact lookup (one session_id with its machine_id) answers a directory-hidden row too, as the hub's
     # (sessionlist Options.ID); every other read leaves hidden rows out unless include_hidden=1.
     exact = len(query.get("session_id", [])) == 1 and bool(query.get("machine_id", [""])[0])
@@ -18849,6 +19461,10 @@ def paged_sessions(query):
     def just_finished(s):
         return state_of(s) == "idle" and bool((s.get("work") or {}).get("just_finished"))
 
+    def pane_source(s):
+        source = pane_origin(s)
+        return "" if agents_only and source == "terminal" and state_of(s) == "offline" else source
+
     def matching(rows):
         rows = [s for s in rows if (not agents_only or agent_row(s))
                 and (not roots or not s.get("folded_under")) and (not under or s.get("folded_under") == under)
@@ -18861,7 +19477,7 @@ def paged_sessions(query):
                 and (not todo or (s.get("todo") or {}).get("id", "") == ("" if todo == "none" else todo))
                 and (not waiting or bool(s.get("background_waiting")) == (waiting in ("1", "true")))
                 and (not just or just_finished(s) == (just in ("1", "true")))
-                and (not origin or pane_origin(s) == origin) and (not not_origin or pane_origin(s) != not_origin)
+                and (not origin or pane_source(s) == origin) and (not not_origin or pane_source(s) != not_origin)
                 and (not search or search in "\n".join(str(s.get(k, "")) for k in ("title", "cwd", "space_name", "slot_name", "last_text")).lower())]
         rows.sort(key=LIST_TUPLE)
         rows.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
@@ -18886,18 +19502,22 @@ def paged_sessions(query):
                 active[mid] = active.get(mid, 0) + 1
             values = {"machine": s["machine_id"], "project": s.get("repo_root") or s.get("workspace_cwd") or s.get("cwd", ""),
                       "group": s.get("space_id") or s.get("workspace_id", ""), "state": state_of(s), "todo": (s.get("todo") or {}).get("id", ""),
-                      "pane_source": pane_origin(s)}
+                      "pane_source": pane_source(s)}
             for key, value in values.items():
+                if key == "pane_source" and not value:
+                    continue
                 counts[key][value] = counts[key].get(value, 0) + 1
         return counts, 200
     since = query.get("since", [None])[0]
-    removed = []
+    removed, created = [], set()
     if since:
         if since not in LIST_JOURNAL:
             return {"error": "Fixture changed; reload the list", "code": "revision_expired"}, 409
+        known = {LIST_TUPLE(s) for s in LIST_JOURNAL[since].values()}
         before = {LIST_TUPLE(s): s for s in matching(list(LIST_JOURNAL[since].values()))}
         now = {LIST_TUPLE(s) for s in rows}
         removed = sorted(k for k in before if k not in now)
+        created = now - known
         total = len(rows)
         rows = [s for s in rows if json.dumps(before.get(LIST_TUPLE(s)), sort_keys=True) != json.dumps(s, sort_keys=True)]
     cursor = query.get("cursor", [revision + ":0"])[0]
@@ -18924,9 +19544,32 @@ def paged_sessions(query):
     if not since: total = len(rows)
     result = {"sessions": selected, "remove": [k for kind, k in page if kind == "remove"], "has_more": more,
               "revision": revision, "total": total}
+    result["added"] = [LIST_TUPLE(s) for s in selected if LIST_TUPLE(s) in created]
     if more:
         result["next_cursor"] = revision + ":" + str(offset + limit)
+    if query.get("with_space_order", [""])[0] == "1":  # the spaces' order (#19150), over every row, not the page
+        result["space_order"] = mock_space_order(all_sessions())
     return result, 200
+
+
+def mock_space_order(sessions):
+    """The Agents list's space order by the iPhone's rule (docs/protocol/agent-states.md "Space order"): a space by its most
+    urgent live Agent (needs you, unread, working, the rest; waiting in the background is the rest), then the newest."""
+    def level(s):
+        st = s.get("state")
+        return 0 if st == "needs_you" else 1 if st == "unread" else 2 if st == "working" and not s.get("background_waiting") else 3
+    spaces = {}
+    for s in sessions:
+        if s.get("state") == "offline" or s.get("assistant"):
+            continue
+        key = (s.get("machine_id", ""), s.get("space_id") or s.get("workspace_id") or "")
+        when = (s.get("state_since") if s.get("state") == "working" else None) or s.get("updated_at") or ""
+        got = spaces.setdefault(key, [9, ""])
+        got[0], got[1] = min(got[0], level(s)), max(got[1], when)
+    ordered = sorted(spaces.items(), key=lambda kv: kv[0][1])
+    ordered = sorted(ordered, key=lambda kv: kv[1][1], reverse=True)
+    ordered = sorted(ordered, key=lambda kv: kv[1][0])
+    return [{"machine_id": m, "id": i} for (m, i), _ in ordered]
 
 
 def find_items(sid):
@@ -19585,7 +20228,8 @@ def persona_file(rest):
     for base in PERSONA_ROOTS:
         root = os.path.realpath(os.path.join(base, pid))
         p = os.path.realpath(os.path.join(root, f))
-        if p.startswith(root + os.sep) and os.path.isfile(p) and not os.path.basename(p).startswith("."):
+        rel = os.path.relpath(p, root) if p.startswith(root + os.sep) else ""
+        if rel and os.path.isfile(p) and not any(part.startswith(".") for part in rel.split(os.sep)):
             return p
     return None
 
@@ -19648,10 +20292,13 @@ def ext_look_personas():
     return out
 
 
-# ---------- uploaded looks (docs/apple/persona.md "Uploading an image", #2404) ----------
+# ---------- uploaded looks (docs/apple/persona.md "Uploading an image", #2404, #15449) ----------
 # POST /api/v1/looks/uploads makes a package in a temporary directory, as the hub does in personas/u-<hex>; the mock
-# keeps the image as it came for every size and state (the hub scales it and draws the states). DELETE takes it away.
-# MOCK_LOOK_UPLOADS=off: a hub without them (no look_uploads feature, 404); =demo: one uploaded look at start.
+# keeps uploaded pictures as sent (so animated files play in browsers and UIImageView) and computes colors + source.
+# PATCH /api/v1/looks/uploads/{id} edits an uploaded look; DELETE takes it away.
+# MOCK_LOOK_UPLOADS=off: a hub without them (no look_uploads feature, 404);
+# =basic: an older hub (look_uploads only, no look_uploads_states, PATCH 404);
+# =demo: seeds u-demo0001 (legacy) and u-demo0002 (colors, animated marked working state, still unmarked offline state).
 # MOCK_LOOK_UPLOAD_FILES=fail: the looks POST makes are listed but their files answer 503, so the apps' "made but not
 # downloaded" path (Try Again) can be seen.
 UPLOADED_LOOKS = tempfile.mkdtemp(prefix="mock-look-uploads-")
@@ -19660,12 +20307,35 @@ PERSONA_ROOTS.append(UPLOADED_LOOKS)
 UPLOAD_STATES = ("idle", "thinking", "working", "needs_you", "offline")
 
 
+def _png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+
 def _png_rgba(w, h, pixel):
     """A PNG of w×h, pixel(x, y) → (r, g, b, a), without Pillow."""
     rows = b"".join(b"\x00" + bytes(c for x in range(w) for c in pixel(x, y)) for y in range(h))
-    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(rows, 9)) + _png_chunk(b"IEND", b""))
+
+
+def _apng_rgba(w, h, frames, delay_num=160, delay_den=1000):
+    """A looping APNG of w×h from pixel(x, y) callables, without Pillow."""
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    out += _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+    out += _png_chunk(b"acTL", struct.pack(">II", len(frames), 0))
+    seq = 0
+    for idx, pixel in enumerate(frames):
+        rows = b"".join(b"\x00" + bytes(c for x in range(w) for c in pixel(x, y)) for y in range(h))
+        zdata = zlib.compress(rows, 9)
+        out += _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, w, h, 0, 0, delay_num, delay_den, 0, 0))
+        seq += 1
+        if idx == 0:
+            out += _png_chunk(b"IDAT", zdata)
+        else:
+            out += _png_chunk(b"fdAT", struct.pack(">I", seq) + zdata)
+            seq += 1
+    out += _png_chunk(b"IEND", b"")
+    return bytes(out)
 
 
 def _demo_upload_png(side=256):
@@ -19678,20 +20348,329 @@ def _demo_upload_png(side=256):
     return _png_rgba(side, side, px)
 
 
-def make_uploaded_look(name, image, subtitle="", lid=None):
+def _demo_mikan_png(side=144):
+    """A made-up blue-sky character picture for u-demo0002."""
+    half = side / 2.0
+    def px(x, y):
+        dx, dy = x + 0.5 - half, y + 0.5 - half
+        if dx * dx + dy * dy > half * half:
+            return (0, 0, 0, 0)
+        if ((x - side * 0.36) ** 2 + (y - side * 0.44) ** 2) ** 0.5 < side * 0.06 or ((x - side * 0.64) ** 2 + (y - side * 0.44) ** 2) ** 0.5 < side * 0.06:
+            return (24, 34, 54, 255)
+        t = min(1.0, y / float(side))
+        return (int(84 - 26 * t), int(152 - 30 * t), int(232 - 20 * t), 255)
+    return _png_rgba(side, side, px)
+
+
+def _demo_working_apng(side=144):
+    """A 4-frame animated APNG for u-demo0002's working state (moving orange rim dot)."""
+    half = side / 2.0
+    r_outer = half
+    r_inner = half * 0.86
+    r_orbit = half * 0.92
+    frames = []
+    for k in range(4):
+        ang = (k * math.pi / 2.0) - math.pi / 2.0
+        ox, oy = half + r_orbit * math.cos(ang), half + r_orbit * math.sin(ang)
+        def make_px(ox=ox, oy=oy):
+            def px(x, y):
+                dx, dy = x + 0.5 - half, y + 0.5 - half
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist > r_outer:
+                    return (0, 0, 0, 0)
+                if ((x + 0.5 - ox) ** 2 + (y + 0.5 - oy) ** 2) ** 0.5 < side * 0.09:
+                    return (240, 140, 30, 255)
+                if dist > r_inner:
+                    return (240, 140, 30, 110)
+                if ((x - side * 0.36) ** 2 + (y - side * 0.46) ** 2) ** 0.5 < side * 0.055 or ((x - side * 0.64) ** 2 + (y - side * 0.46) ** 2) ** 0.5 < side * 0.055:
+                    return (24, 34, 54, 255)
+                return (74, 144, 226, 255)
+            return px
+        frames.append(make_px())
+    return _apng_rgba(side, side, frames, delay_num=160, delay_den=1000)
+
+
+def _demo_offline_png(side=144):
+    """A distinct own still picture for u-demo0002's offline state (mark off)."""
+    half = side / 2.0
+    def px(x, y):
+        dx, dy = x + 0.5 - half, y + 0.5 - half
+        if dx * dx + dy * dy > half * half:
+            return (0, 0, 0, 0)
+        if abs(y - side * 0.50) < side * 0.025 and (side * 0.28 < x < side * 0.44 or side * 0.56 < x < side * 0.72):
+            return (36, 46, 62, 255)
+        return (110, 134, 168, 255)
+    return _png_rgba(side, side, px)
+
+
+def _look_hex_rgb(s):
+    s = s.strip().lstrip("#")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _look_rgb_hex(c):
+    return "#%02X%02X%02X" % tuple(max(0, min(255, int(round(v)))) for v in c)
+
+
+def _look_luminance(c):
+    def lin(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+
+
+def _look_contrast(a, b):
+    la, lb = _look_luminance(a), _look_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def _look_shade(rgb, min_on_white, min_on_page, page):
+    import colorsys
+    r, g, b = rgb
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    if s < 0.08 or (max(r, g, b) - min(r, g, b)) < 8:
+        s = 0.0
+    else:
+        s = max(s, 0.65)
+    def to_rgb8(L):
+        return tuple(max(0, min(255, int(round(v * 255.0)))) for v in colorsys.hls_to_rgb(h, L, s))
+    def ok(cand):
+        return _look_contrast((255, 255, 255), cand) >= min_on_white and (min_on_page <= 0 or _look_contrast(cand, page) >= min_on_page)
+    for i in range(201):
+        cand = to_rgb8(l * (1.0 - i / 200.0))
+        if ok(cand):
+            return cand
+    for i in range(1, 201):
+        cand = to_rgb8(l + (1.0 - l) * (i / 200.0))
+        if ok(cand):
+            return cand
+    return (110, 110, 110)
+
+
+def _look_palette(seed_hex):
+    primary = _look_hex_rgb(seed_hex)
+    if max(primary) - min(primary) < 8:
+        secondary = (90, 90, 90)
+    else:
+        secondary = tuple(int(round(primary[i] * 0.3 + (60, 120, 200)[i] * 0.7)) for i in range(3))
+    al = _look_shade(primary, 4.55, 3.05, (255, 255, 255))
+    ad = _look_shade(primary, 3.65, 3.05, (0, 0, 0))
+    bl = _look_shade(al, 4.75, 0.0, (255, 255, 255))
+    bd = _look_shade(ad, 4.65, 0.0, (0, 0, 0))
+    return {
+        "light": {"primary": _look_rgb_hex(primary), "secondary": _look_rgb_hex(secondary),
+                  "accent": _look_rgb_hex(al), "bubble": _look_rgb_hex(bl), "bubble_text": "#FFFFFF"},
+        "dark": {"primary": _look_rgb_hex(primary), "secondary": _look_rgb_hex(secondary),
+                 "accent": _look_rgb_hex(ad), "bubble": _look_rgb_hex(bd), "bubble_text": "#FFFFFF"},
+    }
+
+
+def _look_auto_seed(image_bytes):
+    """Extract the automatic seed per spec/fixtures/look-colors for 8-bit RGB/RGBA PNGs; fixed fallback otherwise."""
+    if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "#E8A054"
+    pos, w, h, ctype = 8, 0, 0, -1
+    idat = bytearray()
+    while pos + 8 <= len(image_bytes):
+        length = struct.unpack(">I", image_bytes[pos:pos + 4])[0]
+        tag = image_bytes[pos + 4:pos + 8]
+        chunk = image_bytes[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR" and len(chunk) == 13:
+            w, h, depth, ctype, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if depth != 8 or ctype not in (2, 6) or comp != 0 or filt != 0 or interlace != 0 or w * h > 4_000_000:
+                return "#E8A054"
+        elif tag == b"IDAT":
+            idat += chunk
+        elif tag == b"IEND":
+            break
+    if w <= 0 or h <= 0 or not idat:
+        return "#E8A054"
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except Exception:
+        return "#E8A054"
+    bpp = 4 if ctype == 6 else 3
+    stride = w * bpp
+    if len(raw) < h * (stride + 1):
+        return "#E8A054"
+    prev = bytearray(stride)
+    kept = []
+    for y in range(h):
+        off = y * (stride + 1)
+        ftype = raw[off]
+        row = bytearray(raw[off + 1:off + 1 + stride])
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        elif ftype != 0:
+            return "#E8A054"
+        prev = row
+        for x in range(0, stride, bpp):
+            r, g, b = row[x], row[x + 1], row[x + 2]
+            a = row[x + 3] if bpp == 4 else 255
+            if a <= 200:
+                continue
+            mx = max(r, g, b)
+            d = mx - min(r, g, b)
+            if mx < 90 or 10 * d <= 3 * mx:
+                continue
+            if mx == r:
+                num = (g - b) if g >= b else (g - b) + 6 * d
+            elif mx == g:
+                num = (b - r) + 2 * d
+            else:
+                num = (r - g) + 4 * d
+            kept.append((r, g, b, (6 * num) // d % 36))
+    if len(kept) < 50:
+        return "#787878"
+    counts = [0] * 36
+    for _, _, _, hb in kept:
+        counts[hb] += 1
+    peak = max(range(36), key=lambda i: counts[i])
+    near = {(peak + 35) % 36, peak, (peak + 1) % 36}
+    sel = [px for px in kept if px[3] in near]
+    idx = (len(sel) - 1) // 2
+    return "#%02X%02X%02X" % (
+        sorted(px[0] for px in sel)[idx],
+        sorted(px[1] for px in sel)[idx],
+        sorted(px[2] for px in sel)[idx],
+    )
+
+
+def _look_decode_image(data):
+    if not isinstance(data, str):
+        return None
+    data = data.strip()
+    if data.startswith("data:") and ";base64," in data:
+        data = data.split(";base64,", 1)[1]
+    if not data:
+        return None
+    try:
+        image = base64.b64decode(data + "=" * (-len(data) % 4))
+    except Exception:
+        return None
+    if not (image.startswith(b"\x89PNG") or image.startswith(b"\xff\xd8") or image[8:12] == b"WEBP" or image.startswith(b"GIF8")):
+        return None
+    return image
+
+
+def _look_check_crop(crop):
+    if crop is None:
+        return True
+    if not isinstance(crop, dict):
+        return False
+    for k in ("x", "y", "side"):
+        v = crop.get(k)
+        if not isinstance(v, int) or isinstance(v, bool):
+            return False
+    return crop["x"] >= 0 and crop["y"] >= 0 and crop["side"] >= 64
+
+
+def _look_check_color(val):
+    if not isinstance(val, str):
+        return None
+    v = val.strip()
+    if v == "auto":
+        return "auto"
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+        return v.upper()
+    return None
+
+
+def _look_text_ok(s, limit):
+    if len(s) > limit:
+        return False
+    for ch in s:
+        o = ord(ch)
+        if o < 32 or o == 127 or (0x202A <= o <= 0x202E) or (0x2066 <= o <= 0x2069) or o in (0x061C, 0x200E, 0x200F):
+            return False
+    return True
+
+
+def _look_apng_meta(image_bytes):
+    """Returns (frames, fps) when image_bytes is an APNG with >1 frames, else (1, None)."""
+    if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return 1, None
+    pos = 8
+    while pos + 8 <= len(image_bytes):
+        length = struct.unpack(">I", image_bytes[pos:pos + 4])[0]
+        tag = image_bytes[pos + 4:pos + 8]
+        chunk = image_bytes[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if tag == b"acTL" and len(chunk) == 8:
+            nframes = struct.unpack(">II", chunk)[0]
+            if nframes > 1:
+                return nframes, 6
+        elif tag == b"IDAT":
+            break
+    return 1, None
+
+
+def make_uploaded_look(name, image, subtitle="", lid=None, color="auto", states=None, legacy=False):
     lid = lid or "u-" + uuid.uuid4().hex[:8]
     root = os.path.join(UPLOADED_LOOKS, lid)
-    os.makedirs(os.path.join(root, "avatar"))
-    os.makedirs(os.path.join(root, "dot"))
+    os.makedirs(os.path.join(root, "avatar"), exist_ok=True)
+    os.makedirs(os.path.join(root, "dot"), exist_ok=True)
+    os.makedirs(os.path.join(root, ".edit"), exist_ok=True)
+    open(os.path.join(root, ".edit", "main"), "wb").write(image)
     sizes = {}
     for side in (64, 128, 256, 512):
         open(os.path.join(root, "avatar", "%d.png" % side), "wb").write(image)
         sizes[str(side)] = "avatar/%d.png" % side
+    states = states or {}
+    dot_states = {}
+    source_states = {}
+    main_frames, main_fps = _look_apng_meta(image)
     for st in UPLOAD_STATES:
-        open(os.path.join(root, "dot", st + ".png"), "wb").write(image)
+        spec = states.get(st)
+        if spec:
+            st_bytes = spec["bytes"]
+            open(os.path.join(root, "dot", st + ".png"), "wb").write(st_bytes)
+            open(os.path.join(root, ".edit", "state_" + st), "wb").write(st_bytes)
+            entry = {"file": "dot/%s.png" % st}
+            nf, nfps = spec.get("frames"), spec.get("fps")
+            if not nf:
+                nf, nfps = _look_apng_meta(st_bytes)
+            if nf and nf > 1:
+                entry["fps"] = nfps or 6
+                entry["frames"] = nf
+            dot_states[st] = entry
+            source_states[st] = {"own": True, "mark": False if st == "idle" else bool(spec.get("mark", True))}
+        else:
+            open(os.path.join(root, "dot", st + ".png"), "wb").write(image)
+            entry = {"file": "dot/%s.png" % st}
+            if st != "offline" and main_frames > 1:
+                entry["fps"] = main_fps or 6
+                entry["frames"] = main_frames
+            dot_states[st] = entry
+    source = {"kind": "upload", "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     m = {"format": 1, "id": lid, "name": name, "avatar": {"sizes": sizes, "safe": 1},
-         "dot": {"size": 144, "states": {st: {"file": "dot/%s.png" % st} for st in UPLOAD_STATES}},
-         "app_icon_fallback": "persona", "source": {"kind": "upload", "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
+         "dot": {"size": 144, "states": dot_states},
+         "app_icon_fallback": "persona", "source": source}
+    if not legacy:
+        is_auto = (color == "auto")
+        seed = _look_auto_seed(image) if is_auto else color
+        m["colors"] = _look_palette(seed)
+        source["color"] = {"seed": seed, "auto": is_auto}
+        if source_states:
+            source["states"] = source_states
     if subtitle:
         m["subtitle"] = subtitle
     json.dump(m, open(os.path.join(root, "persona.json"), "w"), ensure_ascii=False, indent=2)
@@ -19699,7 +20678,15 @@ def make_uploaded_look(name, image, subtitle="", lid=None):
 
 
 if os.environ.get("MOCK_LOOK_UPLOADS") == "demo":
-    make_uploaded_look("豆豆", _demo_upload_png(), lid="u-demo0001")
+    make_uploaded_look("豆豆", _demo_upload_png(), lid="u-demo0001", legacy=True)
+    make_uploaded_look(
+        "Mikan", _demo_mikan_png(), subtitle="Custom states and color", lid="u-demo0002",
+        color="#3A7BD5",
+        states={
+            "working": {"bytes": _demo_working_apng(), "mark": True, "fps": 6, "frames": 4},
+            "offline": {"bytes": _demo_offline_png(), "mark": False},
+        },
+    )
 
 
 def _push_live(msg):
@@ -19710,26 +20697,62 @@ def _push_live(msg):
             pass
 
 
+def _look_err(handler, status, code, message):
+    handler.send_json({"error": message, "code": code}, status)
+    return True
+
+
 def look_uploads_route(handler, method, p, raw):
-    if os.environ.get("MOCK_LOOK_UPLOADS") == "off" or not p.startswith("/api/v1/looks/uploads"):
+    mode = os.environ.get("MOCK_LOOK_UPLOADS", "")
+    if not p.startswith("/api/v1/looks/uploads"):
         return False
+    if mode == "off":
+        return _look_err(handler, 404, "not_found", "not found")
     if p == "/api/v1/looks/uploads" and method == "POST":
         body = json.loads(raw or b"{}")
         name = (body.get("name") or "").strip()
         if not name:
-            handler.send_json({"error": "给形象起个名字", "code": "no_name"}, 400)
-            return True
-        data = body.get("image") or ""
-        if data.startswith("data:") and ";base64," in data:
-            data = data.split(";base64,", 1)[1]
-        try:
-            image = base64.b64decode(data + "=" * (-len(data) % 4))
-        except Exception:
-            image = b""
-        if not (image.startswith(b"\x89PNG") or image.startswith(b"\xff\xd8") or image[8:12] == b"WEBP" or image.startswith(b"GIF8")):
-            handler.send_json({"error": "这个文件不是 Persona 能读的图片，请用 PNG、JPEG、WebP 或 GIF", "code": "not_image"}, 400)
-            return True
-        lid = make_uploaded_look(name, image, (body.get("subtitle") or "").strip())
+            return _look_err(handler, 400, "no_name", "Give the avatar a name")
+        if not _look_text_ok(name, 40):
+            return _look_err(handler, 400, "bad_name", "The name can be up to 40 characters, without control characters")
+        subtitle = (body.get("subtitle") or "").strip()
+        if not _look_text_ok(subtitle, 80):
+            return _look_err(handler, 400, "bad_subtitle", "The description can be up to 80 characters, without control characters")
+        if not (body.get("image") or "").strip():
+            return _look_err(handler, 400, "no_image", "Choose an image for the avatar")
+        image = _look_decode_image(body.get("image"))
+        if image is None:
+            return _look_err(handler, 400, "not_image", "This file isn't an image Persona can read. Use a PNG, JPEG, WebP or GIF")
+        if not _look_check_crop(body.get("crop")):
+            return _look_err(handler, 400, "bad_crop", "Invalid crop")
+        color_val = "auto"
+        if "color" in body and body["color"] is not None and body["color"] != "":
+            color_val = _look_check_color(body["color"])
+            if color_val is None:
+                return _look_err(handler, 400, "bad_color", "Use auto or a #RRGGBB color")
+        parsed_states = {}
+        if "states" in body and body["states"] is not None:
+            if not isinstance(body["states"], dict):
+                return _look_err(handler, 400, "bad_fields", "Invalid states")
+            for st, spec in body["states"].items():
+                if st not in UPLOAD_STATES:
+                    return _look_err(handler, 400, "bad_state", "Unknown state: " + str(st))
+                if not isinstance(spec, dict) or not spec:
+                    return _look_err(handler, 400, "bad_fields", "Invalid state entry")
+                if spec.get("auto"):
+                    return _look_err(handler, 400, "bad_fields", "auto is not valid on POST")
+                if not spec.get("image"):
+                    if "mark" in spec:
+                        return _look_err(handler, 400, "mark_without_image", "Choose a picture for this state before changing its mark")
+                    return _look_err(handler, 400, "bad_fields", "State entry requires an image")
+                st_img = _look_decode_image(spec.get("image"))
+                if st_img is None:
+                    return _look_err(handler, 400, "not_image", "This file isn't an image Persona can read. Use a PNG, JPEG, WebP or GIF")
+                if not _look_check_crop(spec.get("crop")):
+                    return _look_err(handler, 400, "bad_crop", "Invalid crop")
+                mark = True if "mark" not in spec or spec["mark"] is None else bool(spec["mark"])
+                parsed_states[st] = {"bytes": st_img, "mark": False if st == "idle" else mark}
+        lid = make_uploaded_look(name, image, subtitle, color=color_val, states=parsed_states, legacy=(mode == "basic"))
         MADE_LOOKS.add(lid)
         looks = looks_list()
         out = {"look": next(l for l in looks if l["id"] == lid)}
@@ -19741,14 +20764,156 @@ def look_uploads_route(handler, method, p, raw):
         handler.send_json(out)
         return True
     lid = p[len("/api/v1/looks/uploads/"):]
+    if method == "PATCH" and lid and "/" not in lid:
+        if mode == "basic":
+            return _look_err(handler, 404, "not_found", "not found")
+        root = os.path.join(UPLOADED_LOOKS, lid)
+        mpath = os.path.join(root, "persona.json")
+        if not os.path.isfile(mpath) or lid.startswith("."):
+            if any(x["id"] == lid for x in personas()):
+                return _look_err(handler, 409, "not_uploaded", "Only avatars made from an uploaded image can be edited here")
+            return _look_err(handler, 404, "not_found", "This avatar is no longer on the hub")
+        m = json.load(open(mpath))
+        if (m.get("source") or {}).get("kind") != "upload":
+            return _look_err(handler, 409, "not_uploaded", "Only avatars made from an uploaded image can be edited here")
+        body = json.loads(raw or b"{}")
+        if not isinstance(body, dict):
+            return _look_err(handler, 400, "bad_fields", "Invalid body")
+        has_any = any(k in body for k in ("name", "subtitle", "image", "states", "color"))
+        if not has_any or ("crop" in body and "image" not in body):
+            return _look_err(handler, 400, "bad_fields", "Nothing to update")
+        if "states" in body and isinstance(body["states"], dict) and not body["states"] and not any(k in body for k in ("name", "subtitle", "image", "color")):
+            return _look_err(handler, 400, "bad_fields", "Nothing to update")
+        name = m["name"]
+        if "name" in body:
+            name = (body["name"] or "").strip() if isinstance(body["name"], str) else ""
+            if not name:
+                return _look_err(handler, 400, "no_name", "Give the avatar a name")
+            if not _look_text_ok(name, 40):
+                return _look_err(handler, 400, "bad_name", "The name can be up to 40 characters, without control characters")
+        subtitle = m.get("subtitle", "")
+        if "subtitle" in body:
+            subtitle = (body["subtitle"] or "").strip() if isinstance(body["subtitle"], str) else ""
+            if not _look_text_ok(subtitle, 80):
+                return _look_err(handler, 400, "bad_subtitle", "The description can be up to 80 characters, without control characters")
+        new_main = None
+        if "image" in body:
+            new_main = _look_decode_image(body["image"])
+            if new_main is None:
+                return _look_err(handler, 400, "not_image", "This file isn't an image Persona can read. Use a PNG, JPEG, WebP or GIF")
+            if not _look_check_crop(body.get("crop")):
+                return _look_err(handler, 400, "bad_crop", "Invalid crop")
+        new_color = None
+        if "color" in body:
+            new_color = _look_check_color(body["color"])
+            if new_color is None:
+                return _look_err(handler, 400, "bad_color", "Use auto or a #RRGGBB color")
+        source = dict(m.get("source") or {"kind": "upload"})
+        src_states = {k: dict(v) for k, v in (source.get("states") or {}).items()}
+        state_updates = {}
+        if "states" in body:
+            if not isinstance(body["states"], dict):
+                return _look_err(handler, 400, "bad_fields", "Invalid states")
+            for st, spec in body["states"].items():
+                if st not in UPLOAD_STATES:
+                    return _look_err(handler, 400, "bad_state", "Unknown state: " + str(st))
+                if not isinstance(spec, dict) or not spec:
+                    return _look_err(handler, 400, "bad_fields", "Invalid state entry")
+                if spec.get("auto"):
+                    if any(k in spec for k in ("image", "crop", "mark")):
+                        return _look_err(handler, 400, "bad_fields", "auto cannot be combined with image, crop or mark")
+                    state_updates[st] = {"auto": True}
+                elif "image" in spec:
+                    st_img = _look_decode_image(spec.get("image"))
+                    if st_img is None:
+                        return _look_err(handler, 400, "not_image", "This file isn't an image Persona can read. Use a PNG, JPEG, WebP or GIF")
+                    if not _look_check_crop(spec.get("crop")):
+                        return _look_err(handler, 400, "bad_crop", "Invalid crop")
+                    mark = True if "mark" not in spec or spec["mark"] is None else bool(spec["mark"])
+                    state_updates[st] = {"bytes": st_img, "mark": False if st == "idle" else mark}
+                elif "crop" in spec:
+                    return _look_err(handler, 400, "bad_fields", "crop requires image")
+                elif "mark" in spec:
+                    if not (src_states.get(st) or {}).get("own"):
+                        return _look_err(handler, 400, "mark_without_image", "Choose a picture for this state before changing its mark")
+                    state_updates[st] = {"mark": False if st == "idle" else bool(spec["mark"])}
+                else:
+                    return _look_err(handler, 400, "bad_fields", "Invalid state entry")
+        os.makedirs(os.path.join(root, ".edit"), exist_ok=True)
+        edit_main = os.path.join(root, ".edit", "main")
+        if new_main is not None:
+            main_bytes = new_main
+            open(edit_main, "wb").write(main_bytes)
+            for side in (64, 128, 256, 512):
+                open(os.path.join(root, "avatar", "%d.png" % side), "wb").write(main_bytes)
+        elif os.path.isfile(edit_main):
+            main_bytes = open(edit_main, "rb").read()
+        else:
+            main_bytes = open(os.path.join(root, "avatar", "512.png"), "rb").read()
+        dot_states = dict((m.get("dot") or {}).get("states") or {})
+        main_frames, main_fps = _look_apng_meta(main_bytes)
+        for st, upd in state_updates.items():
+            st_edit = os.path.join(root, ".edit", "state_" + st)
+            if upd.get("auto"):
+                src_states.pop(st, None)
+                if os.path.isfile(st_edit):
+                    os.remove(st_edit)
+                open(os.path.join(root, "dot", st + ".png"), "wb").write(main_bytes)
+                entry = {"file": "dot/%s.png" % st}
+                if st != "offline" and main_frames > 1:
+                    entry["fps"], entry["frames"] = main_fps or 6, main_frames
+                dot_states[st] = entry
+            elif "bytes" in upd:
+                open(os.path.join(root, "dot", st + ".png"), "wb").write(upd["bytes"])
+                open(st_edit, "wb").write(upd["bytes"])
+                nf, nfps = _look_apng_meta(upd["bytes"])
+                entry = {"file": "dot/%s.png" % st}
+                if nf > 1:
+                    entry["fps"], entry["frames"] = nfps or 6, nf
+                dot_states[st] = entry
+                src_states[st] = {"own": True, "mark": upd["mark"]}
+            else:
+                src_states[st] = {"own": True, "mark": upd["mark"]}
+        if new_main is not None:
+            for st in UPLOAD_STATES:
+                if not (src_states.get(st) or {}).get("own"):
+                    open(os.path.join(root, "dot", st + ".png"), "wb").write(main_bytes)
+                    entry = {"file": "dot/%s.png" % st}
+                    if st != "offline" and main_frames > 1:
+                        entry["fps"], entry["frames"] = main_fps or 6, main_frames
+                    dot_states[st] = entry
+        m["name"] = name
+        if subtitle:
+            m["subtitle"] = subtitle
+        else:
+            m.pop("subtitle", None)
+        m["dot"] = {"size": 144, "states": dot_states}
+        if src_states:
+            source["states"] = src_states
+        else:
+            source.pop("states", None)
+        cur_color = source.get("color")
+        if new_color is not None:
+            is_auto = (new_color == "auto")
+            seed = _look_auto_seed(main_bytes) if is_auto else new_color
+            m["colors"] = _look_palette(seed)
+            source["color"] = {"seed": seed, "auto": is_auto}
+        elif new_main is not None and (cur_color is None or cur_color.get("auto")):
+            seed = _look_auto_seed(main_bytes)
+            m["colors"] = _look_palette(seed)
+            source["color"] = {"seed": seed, "auto": True}
+        m["source"] = source
+        json.dump(m, open(mpath, "w"), ensure_ascii=False, indent=2)
+        _push_live({"type": "personas"})
+        looks = looks_list()
+        handler.send_json({"look": next(l for l in looks if l["id"] == lid)})
+        return True
     if method == "DELETE" and lid and "/" not in lid:
         root = os.path.join(UPLOADED_LOOKS, lid)
         if not os.path.isdir(root) or lid.startswith("."):
             if any(x["id"] == lid for x in personas()):  # a package of the hub's not made from an upload
-                handler.send_json({"error": "这里只能删除用上传的图片做的形象", "code": "not_uploaded"}, 409)
-            else:
-                handler.send_json({"error": "这个形象已经不在 hub 上了", "code": "not_found"}, 404)
-            return True
+                return _look_err(handler, 409, "not_uploaded", "这里只能删除用上传的图片做的形象")
+            return _look_err(handler, 404, "not_found", "这个形象已经不在 hub 上了")
         shutil.rmtree(root)
         _push_live({"type": "personas"})
         if LOOK_CHOICE["id"] == lid:
@@ -20033,7 +21198,8 @@ def span(items, frm=None, to=None):
 #   GET /mock/delay?s=3   the same, from now on (0 turns it off)
 #   GET /mock/down?s=8    the hub is gone for that long: open WebSockets drop, new connections are closed unanswered
 #   GET /mock/reject?s=8  this device's credential is revoked for that long: open WebSockets drop, handshakes answer 401
-NET = {"delay": float(os.environ.get("MOCK_DELAY", "0")), "down_until": 0.0, "reject_until": 0.0}
+#   GET /mock/hierarchy?on=0|1  disable/enable sessions_hierarchy folding (folded_under), for pre-hierarchy client fallback tests
+NET = {"delay": float(os.environ.get("MOCK_DELAY", "0")), "down_until": 0.0, "reject_until": 0.0, "hierarchy": True}
 
 # ---------- frames lost, doubled, late or out of order (#1073) ----------
 # POST /mock/wire {"rules": [{"type": "items", "action": "drop" | "dup" | "delay" | "hold", "ms": 1500, "count": 1,
@@ -20140,8 +21306,10 @@ def case_route(h, method, p, q, body):
             case_json(h, {"error": str(e)}, 400)
             return True
         CASE.close()
-        # "now": its times moved to the present, for an app on the real clock (the iOS simulator's)
-        CASE = sync_case.CaseHub(case, shift=sync_case.shift_to(time.time()) if asked.get("now") else 0)
+        # "now": move fixture times to the present for an app on the real clock (the iOS simulator's).
+        live_time = time.time if asked.get("now") else None
+        shift = sync_case.shift_to(live_time()) if live_time else 0
+        CASE = sync_case.CaseHub(case, shift=shift, live_time=live_time)
         case_json(h, CASE.state())
         return True
     if method == "GET" and MOCK_WEB and not p.startswith(("/api/", "/mock/")):
@@ -20186,8 +21354,9 @@ def case_route(h, method, p, q, body):
     return True
 # /mock/paging?on=1: pages of history as the hub cuts them (node.go PageTurns): the latest page and the backlog of a
 # first subscribe hold the last 2 whole turns, an older page `turns` more; otherwise the whole history comes at once.
+# `first=60` gives the browser an already-windowed first page, while older pages still arrive two turns at a time.
 # ChatFollowTests' cold start at a saved place far up needs it (#597). /mock/reset turns it off.
-PAGING = {"on": False}
+PAGING = {"on": False, "first": 2}
 
 
 # MOCK_CHAT_SEARCH=1 (#6281, docs/design/proposals/assistant-search.md): the long Persona conversation (ASK4) is one whose
@@ -20254,6 +21423,7 @@ _SEARCH_DROP = [re.compile(r"(?s)<persona-view-errors\b[^>]*>.*?</persona-view-e
                 re.compile(r"<" + FILE_TAG_PATTERN + r"\b[^>]*?/?>(?:\s*</" + FILE_TAG_PATTERN + r">)?")]
 _SEARCH_PASTED = re.compile(r"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>")
 _SEARCH_IMAGES = [re.compile(r"(?s)<attached_images>.*?</attached_images>"), re.compile(r"\[Image #\d+\]\s?")]
+_SEARCH_INLINE_REFERENCE = re.compile(r"(?:^|\r?\n\r?\n)<!-- persona-inline-v1 \[[^\r\n]*", re.M)
 _SEARCH_ACTION = re.compile(r'\n<persona-action view="[^"<>]*" action="[^"<>]*">\{[^<>]*\}</persona-action>$')
 _SEARCH_CARD = re.compile(r"```(persona-view|persona-card)[^\n]*\n(.*?)\n```[^\n]*(?:\n|$)", re.S)
 
@@ -20271,6 +21441,29 @@ def search_card_text(text):
     return _SEARCH_CARD.sub(one, text)
 
 
+_SEARCH_LEADING_CONTEXT = re.compile(r"\s*<persona-context\b([^>]*)>(.*?)</persona-context>", re.S)
+
+
+def search_delivered(text):
+    """A message Persona delivered for someone else (#22046), as prompts.DeliveredSource reads it: a leading
+    message-source block that is not the owner's mark, or another conversation's relay envelope."""
+    at = 0
+    while True:
+        m = _SEARCH_LEADING_CONTEXT.match(text, at)
+        if not m:
+            return False
+        attrs, body = m.group(1), m.group(2).strip()
+        if 'kind="message-source"' in attrs:
+            try:
+                meta = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(meta, dict) and meta.get("author") != "user" and bool(meta.get("kind"))
+        if 'kind="context"' in attrs and 'title="来自对话「' in attrs and body.startswith("这条消息不是用户本人发的"):  # i18n-ignore: the relay envelope's exact words
+            return True
+        at = m.end()
+
+
 def search_index_text(item):
     """What the manager's index keeps of an item (spec/fixtures/chat-search "index"); None for nothing."""
     if item.get("kind") != "text":
@@ -20279,14 +21472,14 @@ def search_index_text(item):
     if item.get("role") == "assistant":
         text = search_plain(search_card_text(text))
     elif item.get("role") == "user":
-        if item.get("from") or item.get("injected"):
+        if item.get("from") or item.get("injected") or item.get("source") or search_delivered(text):
             return None
         for r in _SEARCH_DROP:
             text = r.sub("", text)
         text = _SEARCH_PASTED.sub(r"\1", text)
         for r in _SEARCH_IMAGES:
             text = r.sub("", text)
-        text = _SEARCH_ACTION.sub("", text.strip()).strip()
+        text = _SEARCH_ACTION.sub("", _SEARCH_INLINE_REFERENCE.sub("", text).strip()).strip()
     else:
         return None
     return text if text.strip() else None
@@ -20861,9 +22054,21 @@ def personal_rows():
     rows = [("muse", "周报助手", 0.1, 2), ("grok_bot", "旅行规划", 1.5, 0), ("cue", "读书笔记", 5, 1), ("muse", "代码评审", 30, 0),
             ("grok_bot", "健身记录", 80, 0), ("cue", "菜谱整理", 200, 0)]
     if os.environ.get("MOCK_PERSONAL_UPGRADE"): rows[0] = ("muse", "Upgrade preference fixture", 0.1, 2)
-    return [{"id": "lark-bridge:%s:%d" % (prov, i), "source": "lark-bridge", "sessionKey": "%s:%d" % (prov, i), "provider": prov,
-             "title": title, "canSend": True, "unreadCount": unread, "rankTimeMs": now - int(hours * 3600 * 1000), "hasAvatar": False}
-            for i, (prov, title, hours, unread) in enumerate(rows)]
+    # What the Messages page draws beside each (docs/extensions/lark-migration.md "Personal Agents in Messages"): the
+    # latest message, and the allowance at its service as a charge: plenty (show false, an older account's default, still
+    # drawn), low, used up, none, an old reading.
+    previews = [("周报草稿好了", False), ("帮我再找找周末的票", True), ("第三章的要点整理完了", False), ("", False), ("", False), ("", False)]
+    quotas = [{"state": "ok", "percent": 70, "show": False, "resetsAt": now + 5 * 3600 * 1000}, {"state": "low", "remaining": 0.15},
+              {"state": "exhausted", "remaining": 0}, None, {"state": "ok", "percent": 55, "stale": True}, None]
+    out = []
+    for i, (prov, title, hours, unread) in enumerate(rows):
+        row = {"id": "lark-bridge:%s:%d" % (prov, i), "source": "lark-bridge", "sessionKey": "%s:%d" % (prov, i), "provider": prov,
+               "title": title, "canSend": True, "unreadCount": unread, "rankTimeMs": now - int(hours * 3600 * 1000), "hasAvatar": False}
+        text, mine = previews[i]
+        if text: row.update(previewText=text, previewIsMine=mine)
+        if quotas[i]: row["quota"] = quotas[i]
+        out.append(row)
+    return out
 def personal_listed(hidden):
     return [r for r in personal_rows() if (r["id"] in PERSONAL_HIDDEN) == hidden] if PERSONAL_STATE["state"] in ("configured", "partial", "partial_setup") else []
 # MOCK_GIT_WRITE=1 (#6121): the Git panel's writes on a made-up repository that changes as they are made
@@ -21056,8 +22261,9 @@ def mock_files(p, q):
     if what in ("file", "fs"):
         home, path = mock_abs(mid, arg("path"), arg("cwd"))
         rel = mock_rel(home, path)
-        if rel is None: return {"error": "open %s: no such file or directory" % path}, 502
-        if MOCK_LINKS.get(rel, ("", ""))[1] is None: return {"error": "open %s: no such file or directory" % path}, 502
+        # Not there (or a link to nothing): the node's not_found, which the hub answers 404 (#18227).
+        if rel is None or MOCK_LINKS.get(rel, ("", ""))[1] is None:
+            return {"error": "lstat %s: no such file or directory" % path, "code": "not_found", "retryable": False}, 404
         rel = link_real(rel)
         is_dir = rel == "" or rel.endswith("/")
         if what == "fs":
@@ -21117,7 +22323,7 @@ def mock_files(p, q):
                     {"path": "WeatherWidget/WidgetView.swift", "index": "A", "worktree": ".",
                      **diff_counts(MOCK_DIFFS["WeatherWidget/WidgetView.swift"]), "binary": False},
                     {"path": "docs/icon.png", "index": "?", "worktree": "?", "added": 0, "deleted": 0, "binary": True}]
-                + [{"path": rel, "index": ".", "worktree": "M", "added": 0, "deleted": 0, "binary": True} for rel in COMPARE_BLOBS]
+                + [{"path": rel, "index": "A" if rel == COMPARE_PICTURE else ".", "worktree": "M", "added": 0, "deleted": 0, "binary": True} for rel in COMPARE_BLOBS]
                 + [{"path": "Sources/App/Models/Forecast.swift", "index": ".", "worktree": "M", "added": 3, "deleted": 0, "binary": False}
                    for _ in range(min(FS_STATE["dirty"], 1))]}, 200
     if what == "git/diff":
@@ -21127,9 +22333,12 @@ def mock_files(p, q):
         return {"commits": MOCK_COMMITS[skip:skip + limit], "has_more": skip + limit < len(MOCK_COMMITS)}, 200
     c = next((c for c in MOCK_COMMITS if c["hash"] == arg("hash")), None)
     if not c: return {"error": "unknown revision"}, 502
+    deleted_picture = []
+    if COMPARE_PICTURE in COMPARE_BLOBS and c == MOCK_COMMITS[0]:
+        deleted_picture.append({"path": COMPARE_PICTURE, "index": "D", "worktree": ".", "added": 0, "deleted": 0, "binary": True})
     return {"commit": dict(c, body="Made-up commit for the mock hub."),
             "files": [{"path": "Sources/App/main.swift", "index": "M", "worktree": ".", "added": 2, "deleted": 1, "binary": False},
-                      {"path": "README.md", "index": "M", "worktree": ".", "added": 2, "deleted": 0, "binary": False}],
+                      {"path": "README.md", "index": "M", "worktree": ".", "added": 2, "deleted": 0, "binary": False}] + deleted_picture,
             "diff": MOCK_DIFFS["Sources/App/main.swift"] + "\n" + MOCK_DIFFS["README.md"], "truncated": False}, 200
 # --- end of Files & Git ---
 
@@ -21322,6 +22531,8 @@ if os.environ.get("MOCK_MEDIA"):  # the web's media (#1422): a sound, an SVG, a 
         MOCK_TREE[MOCK_REPO + "/media/preview.mp4"] = ("video/mp4", "")
 # MOCK_COMPARE=1 (with MOCK_FILES): a changed Word file, deck and picture in the repository's status, and git/blob
 # answering their staged (INDEX) / HEAD versions from the node's "cache", for the web's comparing (#1437).
+# The last commit removed the banner. It was added back to the index and edited in the working tree.
+COMPARE_PICTURE = "assets/banner.png"
 COMPARE_BLOBS = {}
 if os.environ.get("MOCK_COMPARE"):
     import io as _io, zipfile as _zf
@@ -21335,7 +22546,7 @@ if os.environ.get("MOCK_COMPARE"):
     _docx_old = _zip_edit(_docx_new, "word/document.xml", lambda x: x.replace("+10.2%", "+9.8%").replace("6 个百分点", "4 个百分点").replace("海外区域接入本地天气数据源。", "海外区域先观望。"))
     _pptx_old = _zip_edit(_pptx_new, "ppt/slides/slide2.xml", lambda x: x.replace("日活提高 18%", "日活提高 12%").replace("锁屏小组件适配深色壁纸", "锁屏小组件"))
     for _rel, _new, _old in (("reports/季度报告.docx", _docx_new, _docx_old), ("reports/季度回顾.pptx", _pptx_new, _pptx_old),
-                             ("assets/banner.png", _bar_png(480, 200), _bar_png(480, 200, (0.3, 0.5, 0.55, 0.7)))):
+                             (COMPARE_PICTURE, _bar_png(480, 200), _bar_png(480, 200, (0.3, 0.5, 0.55, 0.7)))):
         FILES["/Users/me/code/weather/" + _rel] = _new
         _blob = _cache + hashlib.sha1(_old).hexdigest() + os.path.splitext(_rel)[1]
         FILES[_blob] = _old
@@ -21462,6 +22673,7 @@ def lazy_images(items):
     return [dict(x, image=dict(x["image"], data="", lazy=True, size=len(x["image"]["data"]) * 3 // 4))
             if (x.get("image") or {}).get("data") else x for x in items]
 
+
 if os.environ.get("MOCK_TURN_IMAGES"):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import mock_office
@@ -21543,7 +22755,7 @@ def mock_picture(h, name, size=0):
         w, hgt = (size, max(1, hgt * size // w)) if w >= hgt else (max(1, w * size // hgt), size)
     digits = "".join(c for c in name if c.isdigit())
     top, bottom = _REMOTE_COLORS[int(digits or 0) % len(_REMOTE_COLORS)]
-    data = _fs_png(w, hgt, top, bottom)
+    data = feishu_chat_mock.png(w, hgt, top, bottom)
     h.send_response(200)
     h.send_header("Content-Type", "image/png")
     h.send_header("Cache-Control", "private, max-age=86400")
@@ -21680,9 +22892,12 @@ def file_streamed(f, q):
 
 
 def net_control(path, q):
-    """Handles /mock/delay, /mock/down and /mock/reject; True if it was one of them."""
+    """Handles /mock/delay, /mock/down, /mock/reject and /mock/hierarchy; True if it was one of them."""
     if path == "/mock/delay":
         NET["delay"] = float(q.get("s", ["0"])[0])
+        return True
+    if path == "/mock/hierarchy":
+        NET["hierarchy"] = q.get("on", ["1"])[0] != "0"
         return True
     if path == "/mock/down":
         NET["down_until"] = time.time() + float(q.get("s", ["5"])[0])
@@ -22453,7 +23668,7 @@ def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=Fal
 
 # ---------- truth and single changes (ScreenTruthTests, RenderBudgetTests; docs/apple/ios-state.md) ----------
 # GET /mock/truth: what the hub holds now, shaped like the app's probe.agents-list (`states` and `last` by
-# "<machine>/<session>", `asks` the questions about agents): the tests compare the screen with it.
+# "<machine>/<session>", `asks` the questions about agents, `needs_you` the agents that need the user).
 # GET /mock/bump?what=rev|last|needs|ask|resolve: one change, pushed like the real hub (the machine's whole session list,
 # or one interaction): `rev` a working agent's transcript grew (rev, updated_at: most real pushes), `last` its last line, `needs` a working agent starts needing the user, `ask` a
 # question comes for an agent, `resolve` it is answered. Returns what changed. /mock/reset undoes them.
@@ -22463,10 +23678,15 @@ BUMPED = {"asks": [], "n": 0}
 def truth():
     agents = [s for s in out_by_machine(all_sessions()) if not s.get("assistant")]
     keys = {s["session_id"]: s["machine_id"] + "/" + s["session_id"] for s in agents}
+    interactions = mock_interactions()
+    asking = {(ix.get("machine_id"), ix["session_id"]) for ix in interactions}
     return {"states": {keys[s["session_id"]]: s["state"] for s in agents},
             "last": {keys[s["session_id"]]: s.get("last_text") or "" for s in agents},
             # What GET /api/v1/interactions serves (the expanded inbox too), not only INTERACTIONS: the app shows those.
-            "asks": sorted(ix["id"] for ix in mock_interactions() if ix["session_id"] in keys),
+            "asks": sorted(ix["id"] for ix in interactions if ix["session_id"] in keys),
+            # The badge counts each Agent once, including terminal waits without a card (#22027).
+            "needs_you": sorted(s["machine_id"] + "/" + s["session_id"] for s in agents
+                                if s["state"] == "needs_you" or (s["machine_id"], s["session_id"]) in asking),
             "titles": {keys[s["session_id"]]: s.get("title") or "" for s in agents}}
 
 
@@ -23689,10 +24909,10 @@ for _m in MACHINES:
                       if _m.get("online") else [])
 
 # MOCK_ENGINE_SETS=1 (#2576, docs/integrations/engines.md "Host sets"): a hub that takes sets of engine hosts. Every machine lists
-# engine_hosts / engine_default; the MacBook enables herdr + Herdr App, the Mac Studio herdr + Orca (Tern and Paseo found
+# engine_hosts / engine_default; the MacBook enables herdr + Herdr App, the Mac Studio herdr + Orca (Tern, Rex, Paseo, Cindy and T3 Code found
 # there too); the widget session on the MacBook is live in Herdr App as well (also_open_in). PUT …/engine takes {hosts, default}.
 ENGINE_SETS = os.environ.get("MOCK_ENGINE_SETS") == "1"
-ENGINE_HOST_IDS = ["herdr", "herdr-core", "orca", "tern", "paseo", "cindy"]
+ENGINE_HOST_IDS = ["herdr", "herdr-core", "orca", "tern", "rex", "paseo", "cindy", "t3code"]
 
 
 def legacy_engine(hosts, default):
@@ -23701,15 +24921,29 @@ def legacy_engine(hosts, default):
     return default or "herdr"
 
 
+# A start in Paseo (#19313): GET /api/v1/machines/{mid}/launchers?host=paseo answers Paseo's providers alone, as the hub's
+# host_runtime list does, after MOCK_HOST_LAUNCHERS_SECONDS (New Agent's list waits meanwhile); any other host the computer's own.
+PASEO_HOST_LAUNCHERS = [
+    {"name": "claude-sub", "display_name": "Claude Sub", "model": "opus", "source": "paseo"},
+    {"name": "codex-cpa", "display_name": "Codex CPA", "model": "gpt-5.5", "source": "paseo", "agent": "codex", "prompt_optional": True},
+    {"name": "grok", "display_name": "Grok", "model": "Grok 4", "source": "paseo", "agent": "paseo", "agent_type": "paseo",
+     "permission_modes": ["default", "bypassPermissions"]},
+]
+
 if ENGINE_SETS:
+    LAUNCHER_MODELS.setdefault("claude-sub", LAUNCHER_MODELS["claude"])
+    LAUNCHER_MODELS.setdefault("codex-cpa", LAUNCHER_MODELS["codex"])
+    LAUNCHER_MODELS.setdefault("grok", {"agent": "paseo", "models": [{"id": "grok-4", "name": "Grok 4", "default": True, "efforts": ["low", "high"]}]})
     for _m in MACHINES:
         _m["engine_hosts"], _m["engine_default"] = {"macbook": (["herdr", "herdr-core"], "herdr"),
                                                      "studio": (["herdr", "orca"], "herdr")}.get(_m["id"], (["herdr"], "herdr"))
         _m["engine"] = legacy_engine(_m["engine_hosts"], _m["engine_default"])
         if _m.get("online"):
             _m["engines"].append({"id": "tern", "name": "Tern", "available": _m["id"] == "studio", "version": "0.9.13"})
+            _m["engines"].append({"id": "rex", "name": "Rex", "available": _m["id"] == "studio", "version": "0.1.0"})
             _m["engines"].append({"id": "paseo", "name": "Paseo", "available": _m["id"] == "studio", "version": "0.9"})
             _m["engines"].append({"id": "cindy", "name": "Cindy", "available": _m["id"] == "studio", "version": "0.1.128"})
+            _m["engines"].append({"id": "t3code", "name": "T3 Code", "available": _m["id"] == "studio", "version": "0.1.11"})
             found = [h for h in ENGINE_HOST_IDS if any(e["id"] == h and e["available"] for e in _m["engines"])] or ["herdr"]
             _m["engine_suggested"] = {"hosts": found, "default": found[0]}
     for _s in SESSIONS:
@@ -23762,7 +24996,7 @@ CHAT_PINS_FIXTURE = None
 HISTORY_FIXTURE = None
 if os.environ.get("MOCK_LARK_HISTORY"):
     from lark_history import HistoryFixture
-    HISTORY_FIXTURE = HistoryFixture(LARK_ACCOUNT_ID, lark_window, fs_push, LARK_CHATS, ago)
+    HISTORY_FIXTURE = HistoryFixture(LARK_ACCOUNT_ID, lark_window, lambda feed: feishu_chat_mock.push_feed(LIVE, feed), LARK_CHATS, ago)
     # Read chats open at their newest message, where paging back starts.
     for _c in LARK_CHATS:
         if _c["id"] in ("f1", "f2"):
@@ -23806,6 +25040,9 @@ def pins_route(handler, p):
 # switched off, incompatible), with feature plugin_manager; their pages, switches, settings and secrets work in memory.
 # The form of example-notes has every kind of field. A base_url that is not a URL is refused like the hub does.
 PLUGINS_MODE = os.environ.get("MOCK_EXTENSIONS", "")
+# Extension pages and overview cards a domain module adds to GET /api/v1/plugins/-/ui (each a catalog entry with its
+# "placement"); the domain answers the entry's own routes.
+EXTENSION_UI_EXTRA = []
 _NOTES_FORM = [
     {"name": "base_url", "type": "string", "title": "服务地址", "format": "uri", "default": "https://notes.example.com", "required": True},
     {"name": "folders", "type": "array", "title": "同步哪些文件夹", "items": {"name": "items", "type": "string"},
@@ -23877,6 +25114,8 @@ PLUGINS = {
 import volc_mock  # noqa: E402  MOCK_VOLC: the built-in Volcengine speech extension (docs/extensions/volcengine-speech.md)
 if volc_mock.ENABLED:
     PLUGINS[volc_mock.EXT] = volc_mock.plugin(_RUNS)
+    if os.environ.get("MOCK_VOICE") == "setup" and "voice" in PLUGINS:  # no realtime service yet: the calls offer shows (#23457)
+        PLUGINS["voice"].update(status="needs_setup", needs_setup=["实时语音服务的地址和 Key"])
 PLUGINS["example-gateway"] = {
     "id": "example-gateway", "name": "Example 网关面板", "kind": "ui", "status": "running", "version": "1.0.0", "source": "installed",
     "enabled": True, "description": "在启动器页上显示 Example 网关的余额、Key 和用量。", "contributes": {"ui": ["home", "panel", "usage", "today", "gpu", "notes"]},
@@ -24553,6 +25792,29 @@ def _widget_view(family):
     return {"sections": [{"items": items}]}
 
 
+def speech_setup_route(handler, p, method, req):
+    """MOCK_VOLC: the hub's speech setup (#23457) and its meetings button (volc_mock.py)."""
+    global VOICE_MODE
+    pl = PLUGINS.get(volc_mock.EXT)
+    # The voice extension (voice_mock.py) takes calls unless MOCK_VOICE says it needs setting up or is off.
+    calls = VOICE_MODE not in ("setup", "off")
+    voice = {"enabled": calls}
+    if p == "/api/v1/extensions/-/speech-setup/meetings" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_meetings(pl, ASSISTANT_CONFIG, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+    elif p == "/api/v1/extensions/-/speech-setup/calls" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_calls(pl, voice, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+        VOICE_MODE, calls = "", True  # running on the Volcengine key now
+        if "voice" in PLUGINS:
+            PLUGINS["voice"].update(status="running", needs_setup=None)
+    elif p != "/api/v1/extensions/-/speech-setup" or method != "GET":
+        handler.send_json({"error": "not found", "code": "not_found"}, 404); return True
+    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls, voice)); return True
+
+
 def system_route(handler, p, req):
     """MOCK_EXTENSIONS: widgets and shortcuts under /api/v1/extensions/…, and the widgets each device has. False otherwise."""
     method = handler.command
@@ -24560,6 +25822,8 @@ def system_route(handler, p, req):
     parts = p.split("/")
     if p == "/api/v1/extensions/-/widgets" and method == "GET":
         handler.send_json({"widgets": _WIDGETS if on else []}); return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/extensions/-/speech-setup"):
+        return speech_setup_route(handler, p, method, req)
     if p == "/api/v1/extensions/-/shortcuts" and method == "GET":
         handler.send_json({"shortcuts": _SHORTCUTS if on else []}); return True
     if len(parts) == 8 and parts[3] == "extensions" and parts[5] == "-" and parts[6] == "widget" and method == "POST":
@@ -24939,6 +26203,8 @@ def markets_route(handler, p, body):
         if GRAPH_MODE and placement in ("", "overview_card"):
             ui += [{"plugin": "example-work", "plugin_name": "Example Work", "id": "work-card", "title": "Work",
                     "placement": "overview_card", "size": "compact", "opens": "work"}]
+        # The pages and cards domain modules add (scripts/mock/mock_domains.py), such as extension_scene_mock.py's.
+        ui += [dict(entry) for entry in EXTENSION_UI_EXTRA if placement in ("", entry["placement"])]
         if os.environ.get("MOCK_EXTENSION_SHOWCASE") == "1" and placement in ("", "nav_page"):
             from pathlib import Path
             snapshots = Path(__file__).resolve().parents[2] / "schema/extension/examples/showcase"
@@ -25369,6 +26635,9 @@ def plugins_route(handler, p, body):
     if not PLUGINS_MODE: return False
     if (p.startswith("/api/v1/extensions/") or p.startswith("/api/v1/devices/") and p.endswith("/widgets")) and \
             system_route(handler, p, json.loads(body or b"{}") if body else {}): return True
+    if volc_mock.ENABLED and p.startswith("/api/v1/plugins/-/speech-setup"):  # as EXTENSIONS_API passes it on
+        return speech_setup_route(handler, "/api/v1/extensions" + p[len("/api/v1/plugins"):], handler.command,
+                                  json.loads(body or b"{}") if body else {})
     if not p.startswith("/api/v1/plugins"): return False
     if markets_route(handler, p, body): return True
     if p == "/api/v1/plugins":
@@ -25521,8 +26790,10 @@ VOICE_VOICES = {
 # What --help lists after the options.
 MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
+    "MOCK_BUSY_TODAY=1  Today a working day in the token history whatever its date draws, so usage/hours' pace (#21788) and the Resources page's first card have a today to show",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
+    "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",
     "MOCK_KB_CORRECTIONS=1  Knowledge base: the lists links are held in, so links can be removed, and confirmed facts on one person (#6997)",
     "MOCK_KB_TOPICS_OFF=1  Knowledge points by topic starts off (the assistant's kb_topics), for the off state of the map (#7251)",
     "MOCK_KB_TOPICS=1  Knowledge base: five topics of knowledge points from the example projects and chats (Topics tab, a topic's page, the knowledge map)",
@@ -25531,6 +26802,7 @@ MOCK_HELP = [
     "MOCK_SIDE_SESSIONS=1  Three Claude desktop side sessions of the PR review (parent_agent_id, #5935): one waiting for you with its card, one a stopped side of a side; the hub folds them into the review's chat (sessions_side_fold, #7944) unless MOCK_SIDE_FOLD=0",
     "MOCK_SESSIONS_CATALOG=1  With MOCK_SESSIONS_LIST=1: catalog=1, place= and space= on the paged list, a Windows PC, one repository on two computers and a plain notes folder on two",
     "MOCK_MANUAL_HERDR=1  没挂待办的 herdr Agent 算手动开的（started_by_persona 为假），Agents「按待办」里出「手动开的」一段（#2917）",
+    "MOCK_MANUAL_READ=1  Manual mark as read starts on (#7356): opening a chat leaves it Unread; only its Mark as read clears it",
     "MOCK_ORCA_CHILDREN=1  MacBook 上一个 Orca 工作区带三个子工作区（其中一个还有子项，parent_space_id，#2073）",
     "MOCK_CHILD_SESSIONS=1  The Paseo computer (MOCK_PASEO) with its agent's four created agents (one waiting for you, one working with a Codex subagent of its own, one done, one failed) and an agent whose creator is not listed: the hub folds them (folded_under / children) and the lead's chat draws a card for each (#5120)",
     "MOCK_PASEO=1  A computer that enables Paseo beside herdr: a project with its main checkout, two titled worktree workspaces and one with no agent, all in the workspace catalog (New worktree… makes one in Paseo's folder, #6295; Rename, Delete worktree and Rename space as the node answers them, the login flow's worktree with two uncommitted changes, #6297), an agent with the two agents it created (one waiting for you), and a Codex agent whose thread has a subagent",
@@ -26044,6 +27316,11 @@ class H(BaseHTTPRequestHandler):
             ]})
         if p == "/api/v1/assistant/conversations/" + ASK1 + "/always":
             return self.send_json({"grants": ALWAYS_GRANTS})
+        if SUBSCRIPTION_INBOX and p == "/api/v1/subscriptions":
+            return self.send_json({"subscriptions": [
+                {"id": source["id"], "label": source["name"], "connector": "mail", "extension": "mail",
+                 "source": source["read"], "source_name": source["name"], "recipe_origin": "catalog",
+                 "to_inbox": True, "to_kb": False, "state": "ok"} for source in SOURCES_GRAPH["sources"]]})
         if p == "/api/v1/subscriptions/-/graph": return self.send_json(SOURCES_GRAPH)
         if recordings_route(self, "GET", p): return
         if custom_models_route(self, "GET", p, q): return
@@ -26180,8 +27457,9 @@ class H(BaseHTTPRequestHandler):
                     int(q.get("upto", ["0"])[0]), plan, q.get("edit", [""])[0] or None)
             threading.Thread(target=say, args=args, daemon=True).start()
             return self.send_json({"ok": True})
-        if MOCK_LARK and (p.startswith("/api/v1/lark/") or p == "/mock/lark") and fs_get(self, p, q): return  # area: feishu chat page
         if not p.startswith("/mock/") and self.bad_network(): return
+        if p == "/api/v1/assistant/dictation":
+            return dictation_socket(self)
         if p == "/api/v1/ws":
             return self.websocket()
         if plugins_route(self, p, None): return
@@ -26191,7 +27469,7 @@ class H(BaseHTTPRequestHandler):
         if pins_route(self, p): return
         if chat_pins_route(self, p, parse_qs(urlparse(self.path).query)): return
         if history_route(self, p, parse_qs(urlparse(self.path).query)): return
-        if p == "/mock/ports": return self.send_json({"connects": PORT_LOG})
+        if p == "/mock/ports": return self.send_json({"connects": PORT_LOG, **MOCK_PORT_INFO})
         if p == "/mock/lark/uploads": return self.send_json(LARK_UPLOAD_REPLIES)  # #1035: what each attachment quoted
         if MOCK_WEB and (p.startswith("/screen/") or p.startswith("/assets/")): return self.web_file(p)
         if p == "/mock/screen-video": return screen_video_control(self, parse_qs(urlparse(self.path).query))
@@ -26268,8 +27546,26 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(computer_now(machine))
         if p == "/api/v1/usage/windows":  # subscription rate-limit windows (#2432); MOCK_USAGE=none answers no accounts
             return self.send_json(mock_usage_windows())
-        if p in ("/api/v1/usage/days", "/api/v1/usage/hours") and MOCK_TOKENS == "none":  # an older hub
+        if p in ("/api/v1/usage/days", "/api/v1/usage/hours", "/api/v1/usage/projects", "/api/v1/usage/projects/detail") and MOCK_TOKENS == "none":  # an older hub
             return self.send_json({"error": "not found"}, 404)
+        if p == "/api/v1/usage/projects":  # token usage by project (#16530)
+            return self.send_json({"usage": usage_projects()})
+        if p == "/api/v1/usage/projects/detail":
+            detail = usage_project_detail(q.get("key", [""])[0])
+            return self.send_json({"usage": detail} if detail else {"error": "no such project"}, 200 if detail else 404)
+        if p == "/api/v1/usage/day":  # one day by computer and model (#19084): yesterday unless ?date=, out of the days above
+            days = usage_history_days(30)["days"]
+            want = q.get("date", [""])[0] or (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            day = next((d for d in days if d["date"] == want), {"date": want})
+            counts = {k: int(day.get(k, 0)) for k in ("in", "cache_write", "cache_read", "out", "req")}
+            split = lambda share: {k: int(v * share) for k, v in counts.items()}
+            return self.send_json({"usage": {"date": want, "zone": "Asia/Shanghai", "stored": True, "total": counts,
+                                             "machines": [{"key": "studio", "name": "Mac Studio", "tokens": split(.62)}, {"key": "server", "name": "服务器", "tokens": split(.38)}],
+                                             "models": [{"key": "claude-opus-5-5", "tokens": split(.71)}, {"key": "gpt-5.5", "tokens": split(.24)}, {"key": "claude-haiku-5-5", "tokens": split(.05)}]}})
+        if p == "/api/v1/kb/stats":  # the knowledge base's size (#19084)
+            return self.send_json({"entries": {"projects": 12, "topics": 4, "chats": 230, "people": 85, "docs": 40, "meetings": 18, "events": 9, "recordings": 6, "total": 404},
+                                   "disk": {"bytes": 734003200, "index_bytes": 155189248, "measured_at": datetime.now(timezone.utc).isoformat()},
+                                   "search_index": {"ready": True, "updated_at": (datetime.now(timezone.utc) - timedelta(minutes=42)).isoformat()}})
         if p == "/api/v1/usage/days":  # the token calendar's days (#9480, #9506); MOCK_TOKENS=empty has no usage
             return self.send_json({"usage": usage_history_days(int(q.get("days", ["140"])[0]))})
         if p == "/api/v1/usage/hours":
@@ -26345,7 +27641,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/fleet":
             return self.send_json({"fleet": mock_fleet() if MOCK_FLEET else {"phase": "", "needsYou": 0, "working": 0, "unread": 0, "items": []}})
         if p == "/api/v1/interactions/history":
-            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q)})
+            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q) + ANSWERED_VIA_HISTORY})
         if p == "/mock/delegate": return self.send_json(*mock_delegate(q))
         if p == "/mock/reanswered": return self.send_json({"reanswered": REANSWERED})
         if p == "/mock/resolved": return self.send_json({"resolved": RESOLVED})
@@ -26367,10 +27663,12 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/assistant_ask": return self.send_json(*mock_assistant_ask(q))
         if p == "/mock/notify_user": return self.send_json(*mock_notify_user(q))
         if p == "/mock/renew": return self.send_json(*renew_requests(int(q.get("minutes", ["30"])[0] or 30)))
-        if p == "/api/v1/auth/tokens": return self.send_json({"tokens": TOKENS, "current": "dev_phone", "push": TOKEN_PUSH})
+        if p == "/api/v1/auth/tokens":
+            return self.send_json({"tokens": TOKENS, "current": "dev_phone", "push": TOKEN_PUSH,
+                                   **({} if MOCK_PHONE == "none" else {"phone": phone_view()})})
         if p == "/mock/sent": return self.send_json({"sent": SENT})
         if p == "/mock/picture.png":  # a picture for replies to show (MOCK_EXPORT): ?w=&h=, a blue-to-violet gradient
-            data = _fs_png(min(int(q.get("w", ["600"])[0] or 600), 2000), min(int(q.get("h", ["400"])[0] or 400), 2000), (110, 160, 255), (190, 140, 255))
+            data = feishu_chat_mock.png(min(int(q.get("w", ["600"])[0] or 600), 2000), min(int(q.get("h", ["400"])[0] or 400), 2000), (110, 160, 255), (190, 140, 255))
             self.send_response(200)
             self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(data)))
             self.end_headers(); self.wfile.write(data)
@@ -26388,6 +27686,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(mesh_state())
         if p == "/mock/paging":
             PAGING["on"] = q.get("on", ["0"])[0] == "1"
+            PAGING["first"] = int(q.get("first", ["2"])[0])
             return self.send_json({"ok": True, **PAGING})
         if p == "/mock/replay":
             n = int((parse_qs(urlparse(self.path).query).get("n") or ["1"])[0])
@@ -26412,7 +27711,7 @@ class H(BaseHTTPRequestHandler):
             HERDR_STOPPED.clear(); HERDR_STOPPED.update(herdr_env()); HERDR_STARTS.clear()  # the herdr row (#1916)
             HERDR_MODE["start"] = os.environ.get("MOCK_HERDR_START", ""); HERDR_MODE["gen"] += 1
             # A test that died before putting them back: the start-up delay (MOCK_DELAY), no paging.
-            NET["delay"], PAGING["on"] = float(os.environ.get("MOCK_DELAY", "0")), os.environ.get("MOCK_CHAT_SEARCH") == "1"
+            NET["delay"], PAGING["on"], PAGING["first"] = float(os.environ.get("MOCK_DELAY", "0")), os.environ.get("MOCK_CHAT_SEARCH") == "1", 2
             HISTORY_NOW["token"] = HISTORY
             # ExtensionMarketTests' update installed (#2988): example-gateway at 1.0.0 again, its newer version waiting.
             PLUGINS.pop("example-gateway-next", None); _UPGRADE_WHILE_ON.pop("example-gateway", None)
@@ -26430,9 +27729,9 @@ class H(BaseHTTPRequestHandler):
             # MOCK_CANT_ANSWER: the Codex thread a test attached is not joined again (#6868).
             SESSIONS[:] = [copy.deepcopy(CANT_ANSWER_START[x["session_id"]]) if x["session_id"] in CANT_ANSWER_START else x
                            for x in SESSIONS]
-            del RECONNECTS[:], STARTED[:], SEEN[:]
+            del RECONNECTS[:], STARTED[:], SEEN[:], PLAN_START_LOG[:]
             INTERACTIONS.extend(SESSION_CLOSE["interactions"])
-            SESSION_CLOSE.update(fail=False, attempts=[], closed=[], interactions=[])
+            SESSION_CLOSE.update(fail=False, occupied="", attempts=[], closed=[], interactions=[])
             SESSIONS.extend(SESSION_DELETED); del SESSION_DELETED[:]
             ARCHIVE_CLOSE["mode"] = os.environ.get("MOCK_ARCHIVE_CLOSE", "")
             reset_agent_archives()  # MOCK_AGENT_ARCHIVES: the two archived agents again, the rest back in the list as they were
@@ -26456,7 +27755,7 @@ class H(BaseHTTPRequestHandler):
             BUMPED.pop("blocked", None)
             TODOS[:] = copy.deepcopy(TODOS_INIT); DECISION_DISMISSALS.clear()
             TODO_DECISIONS[:] = copy.deepcopy(TODO_DECISIONS_INIT)
-            again = CODEX_INTERACTIONS + SCREEN_MULTI_INTERACTIONS + ASK_LONG_INTERACTIONS + QUESTION_CANCEL_INTERACTIONS  # the cards back, unanswered
+            again = CODEX_INTERACTIONS + SCREEN_MULTI_INTERACTIONS + ASK_LONG_INTERACTIONS + QUESTION_CANCEL_INTERACTIONS  # the cards back, unanswered (dock_mock.py puts its own back)
             ids = {x["id"] for x in again}
             INTERACTIONS[:] = [x for x in INTERACTIONS if x["id"] not in ids] + copy.deepcopy(again)
             RESOLVED[:] = [r for r in RESOLVED if r["id"] not in ids]
@@ -26472,7 +27771,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if p == "/mock/session_close":
             if "fail" in q: SESSION_CLOSE["fail"] = q["fail"][0] == "1"
-            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "attempts", "closed")})
+            if "occupied" in q: SESSION_CLOSE["occupied"] = q["occupied"][0] if q["occupied"][0] in SESSION_CLOSE_WORDS else ""
+            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "occupied", "attempts", "closed")})
         if p == "/mock/subagent-step" and os.environ.get("MOCK_SUBAGENT_CARDS") == "1":
             return self.send_json(subagent_step())
         if p == "/mock/monitor_event":
@@ -26536,6 +27836,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/mock/inbox_drafts": return self.send_json({"drafts": INBOX_DRAFTS})
         if p == "/mock/inbox_bulk": return self.send_json({"requests": INBOX_BULK})
         if p == "/mock/inbox_actions": return self.send_json({"requests": INBOX_ACTIONS})
+        if p == "/mock/inbox_retry": return self.send_json({"requests": INBOX_RETRIES})
         if p in ("/mock/inbox_done_hold", "/mock/inbox_done_release"):  # Done's group pages held / let go (#6661)
             if p.endswith("hold"): INBOX_DONE_GATE.clear()
             else: INBOX_DONE_GATE.set()
@@ -26547,6 +27848,9 @@ class H(BaseHTTPRequestHandler):
             if PREFS_FAIL[0]: return self.send_json({"error": "mock: prefs unavailable"}, 503)  # #1860
             return self.send_json(PREFS)
         if p == "/api/v1/pins": return self.send_json(PINS)
+        if p == "/api/v1/read-settings": return self.send_json({**READ_SETTINGS, "can_write": True})
+        if p == "/api/v1/agents/display-settings": return self.send_json(AGENTS_DISPLAY)
+        if p == "/api/v1/agents/botmux-owner-candidates": return self.send_json({"candidates": BOTMUX_OWNER_CANDIDATES})
         if p == "/api/v1/mutes": return self.send_json({"spaces": [], "sessions": TREE_MUTED, "allowed": []})
         if p.startswith("/api/v1/assistant") and (other := assistant_for_manager(self)) is not None:
             if p == "/api/v1/assistant" or other[1] != 200: return self.send_json(*other)
@@ -26605,8 +27909,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"error": "LibreOffice is not installed on this machine", "code": "no_converter"}, 404)
             return self.send_json({"path": "/Users/me/Library/Caches/persona/convert/mock.pdf", "size": len(FILES.get("/Users/me/Library/Caches/persona/convert/mock.pdf", b"")), "mime": "application/pdf"})
         if p.startswith("/api/v1/machines/") and p.endswith("/git/blob"):  # node git.blob: a version written into the cache
-            blob = COMPARE_BLOBS.get(q.get("path", [""])[0])
-            return self.send_json({"path": blob, "size": len(FILES[blob])} if blob and q.get("rev", [""])[0] in ("HEAD", "INDEX") else {"missing": True})
+            path = q.get("path", [""])[0]
+            blob = COMPARE_BLOBS.get(path)
+            revisions = ("INDEX", MOCK_COMMITS[0]["hash"] + "^") if path == COMPARE_PICTURE else ("HEAD", "INDEX")
+            return self.send_json({"path": blob, "size": len(FILES[blob])} if blob and q.get("rev", [""])[0] in revisions else {"missing": True})
         if p.startswith("/api/v1/machines/") and p.endswith("/file/thumb"):  # node file.thumb: a drawn stand-in for a HEIC
             if not q.get("path", [""])[0].lower().endswith((".heic", ".heif")):
                 return self.file_thumb(p, q)  # the rest drawn by Quick Look, as a Mac node does (the Files tab's thumbnails)
@@ -26671,7 +27977,7 @@ class H(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/v1/machines/") and p.endswith("/file") and FILES:
             f = file_read(q.get("path", [""])[0], q.get("cwd", [""])[0], int(q.get("offset", ["0"])[0] or 0), q.get("stream", [""])[0] == "1")
-            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0]}, 404)
+            if not f: return self.send_json({"error": "stat %s: no such file or directory" % q.get("path", [""])[0], "code": "not_found", "retryable": False}, 404)
             return self.send_json(file_streamed(f, q))
         # Personal Agent entry fixtures expose setup and sessions consistently, with live availability changes.
         if p == "/api/v1/agents":
@@ -26797,7 +28103,7 @@ class H(BaseHTTPRequestHandler):
                 x = next((x for x in INBOX if x["id"] == iid), None)
                 if x is not None: return self.send_json(x)
             for x in INBOX + INBOX_HISTORY:  # an item done long ago: the history's (#2200)
-                if x["id"] == iid: return self.send_json(dict(x, context=x.get("context") or x["preview"]))
+                if x["id"] == iid: return self.send_json(inbox_page(dict(x, context=x.get("context") or x["preview"]), cron_lang(self.headers.get("Accept-Language"))))
         if p.startswith("/api/v1/mail/messages/") and p.count("/") == 6:  # …/{aid}/{uid}
             uid = int(p.rsplit("/", 1)[1]) if p.rsplit("/", 1)[1].isdigit() else -1
             if uid in MAIL_MESSAGES: return self.send_json({"message": MAIL_MESSAGES[uid]})
@@ -26903,7 +28209,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/lark/raw/documents/ai-summary": return self.send_json(LARK_DOC_SUMMARY)
         if p.startswith("/api/v1/lark/media/") and p.split("/")[5] in LARK_MEDIA:
             key = p.split("/")[5]
-            body = fs_media(key) if key.startswith("emoji-") else base64.b64decode(mock_png(*LARK_MEDIA[key]))
+            body = feishu_chat_mock.media_bytes(key) if key.startswith("emoji-") else base64.b64decode(mock_png(*LARK_MEDIA[key]))
             self.send_response(200); self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             return
@@ -26950,8 +28256,13 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(listing)
         if doctor_route(self, p, "GET"): return
         if machine_alerts.route(self, "GET", MACHINES, SYSTEMS, metric_latest, broadcast): return
+        if text_lookup_mock.route(self, "GET", p, q, b"", broadcast): return
+        if code_intel_mock.route(self, "GET", p, q, b"", broadcast): return
         if p.startswith("/api/v1/machines/") and p.endswith("/launchers"):
             mid = p.split("/")[4]
+            # The ?host=paseo answer with its MOCK_HOST_LAUNCHERS_SECONDS wait moved to
+            # guard_switches_mock.py's domain route (#19313, #19405); it answers first under the same
+            # ENGINE_SETS + host=paseo condition. The branch below is the built-in machine list.
             return self.send_json(with_own_service_unavailable({"launchers": machine_launchers(mid)}, mid, self.headers.get("Accept-Language")))
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-settings"):
             return self.send_json({"settings": CLAUDE_SETTINGS.setdefault(p.split("/")[4], _claude_settings())})
@@ -26989,7 +28300,10 @@ class H(BaseHTTPRequestHandler):
             if b: items = [x for x in items if x["seq"] < int(b)]
             more = False
             if PAGING["on"]:
-                items, more = last_turns(items, int(q.get("turns", ["2"])[0] or 2))
+                # The web asks for two turns explicitly, so a configured long first page must override that value;
+                # older before_seq pages keep the requested (normally two-turn) size.
+                turns = PAGING["first"] if not b and PAGING["first"] != 2 else int(q.get("turns", ["2"])[0] or 2)
+                items, more = last_turns(items, turns)
             out = {"items": lazy_images(fold_work(items) if q.get("fold_work") == ["1"] else items), "has_more": more,
                    **span(items, None, int(b) - 1 if b else last)}
             served(sid, "page", out)
@@ -27081,6 +28395,7 @@ class H(BaseHTTPRequestHandler):
                       "summary": e.get("one_line")}, **KB_DETAIL.get((kind, e["id"]), {}))
             if kind == "recordings": d["meta"] = meeting_detail_meta(e["id"], d.get("meta") or {})
             out = {"detail": d}
+            if kind == "recordings" and not os.environ.get("MOCK_LEGACY_HUB"): out["supports_expected_pinned"] = True
             word = (q.get("q") or [""])[0]
             if word:
                 ms = [{"path": "%s/%s/summary.md" % (kind, e["id"]), "n": i + 1, "line": l.strip()}
@@ -27298,7 +28613,10 @@ class H(BaseHTTPRequestHandler):
         if providers_route(self, self.command, p, parse_qs(urlparse(self.path).query), self.last_body): return
         if chat_pins_route(self, p, parse_qs(urlparse(self.path).query)): return
         if doctor_route(self, p, "POST"): return
+        if machine_alerts.handoff_route(self, self.command, p, MACHINES, SESSIONS, ASSISTANT_CONFIG["main"], TASK_FEED, broadcast): return
         if self.command == "POST" and machine_alerts.route(self, "POST", MACHINES, SYSTEMS, metric_latest, broadcast): return
+        if text_lookup_mock.route(self, self.command, p, {}, self.last_body, broadcast): return
+        if code_intel_mock.route(self, self.command, p, {}, self.last_body, broadcast): return
         if history_route(self, p, parse_qs(urlparse(self.path).query)): return
         if plugins_route(self, p, self.last_body): return
         if os.environ.get("MOCK_TERMINAL_PANES") and re.fullmatch(r"/api/v1/machines/[^/]+/(panes/(close|close_finished|split|agent|git)|tabs/(close|rename))", p):
@@ -27454,7 +28772,6 @@ class H(BaseHTTPRequestHandler):
         if wechat_area(self, self.command, p, self.last_body): return
         if larkcli_area(self, self.command, p, self.last_body): return
         if plugin_connector_area(self, self.command, p, self.last_body): return
-        if MOCK_LARK and fs_post(self, p, parse_qs(urlparse(self.path).query), self.last_body): return  # area: feishu chat page
         if rule_suggestions_area(self, self.command, p): return
         if tasks_area(self, self.command, p, self.last_body): return
         if main_actions_area(self, self.command, p, self.last_body): return
@@ -27916,7 +29233,7 @@ class H(BaseHTTPRequestHandler):
                     except Exception: pass
                 return self.send_json(out_machine(machine))
             engine = body.get("engine")
-            if engine not in ("herdr", "herdr-core", "herdr-both", "orca", "tern", "paseo", "cindy") and not any(
+            if engine not in ("herdr", "herdr-core", "herdr-both", "orca", "tern", "rex", "paseo", "cindy", "t3code") and not any(
                     e["id"] == engine and e["available"] for e in machine["engines"]):
                 return self.send_json({"error": "未知引擎"}, 400)
             if os.environ.get("MOCK_ENGINE_ERROR"): return self.send_json({"error": "暂时无法保存"}, 503)
@@ -27949,27 +29266,33 @@ class H(BaseHTTPRequestHandler):
             if os.environ.get("MOCK_KB_SAVE_FAIL") == "1": return self.send_json({"error": "知识库暂时写不进去"}, 502)
             kind, eid = p.split("/")[4:6]
             body = json.loads(self.last_body or b"{}")
-            e = next((e for e in KB.get(kind, []) if e["id"] == eid), None)
-            if e is None: return self.send_json({"error": "not found"}, 404)
-            for k in ("importance", "relevance", "tags"):
-                if k in body: e[k] = body[k]
-            if kind == "projects" and ("status" in body or "project_kind" in body):
-                pk, st = (e.get("extra") or "short · active").split(" · ")
-                e["extra"] = "%s · %s" % (body.get("project_kind") or pk, body.get("status") or st)
-            meta = KB_DETAIL.get((kind, eid), {}).get("meta")
-            if meta is not None:
-                meta.update({k: e[k] for k in ("importance", "relevance", "tags") if k in e})
-                if kind == "projects": meta["kind"], meta["status"] = e["extra"].split(" · ")
-            if isinstance(body.get("pinned"), str):  # confirmed facts: "" clears them
-                m = kb_meta(kind, eid)
-                if body["pinned"]: m["pinned"] = body["pinned"]
-                else: m.pop("pinned", None)
-            lock = body["lock_lists"] if "lock_lists" in body else body.get("lock") is not False
-            for field, lst in (("remove_people", "people"), ("remove_chats", "chats"), ("remove_projects", "projects")):
-                for oid in body.get(field) or []: kb_unlink(kind, eid, lst, oid, lock)
-            for field, lst in (("allow_people", "people"), ("allow_chats", "chats"), ("allow_projects", "projects")):
-                for oid in body.get(field) or []: kb_allow(kind, eid, lst, oid)
-            KB_UPDATES.append({"kind": kind, "id": eid, **body})
+            with RECORDINGS_LOCK:
+                e = next((e for e in KB.get(kind, []) if e["id"] == eid), None)
+                if e is None: return self.send_json({"error": "not found"}, 404)
+                if "expected_pinned" in body:
+                    if kind != "recordings" or not isinstance(body.get("pinned"), str) or not isinstance(body["expected_pinned"], str):
+                        return self.send_json({"error":"expected_pinned requires a recording pinned update"},400)
+                    if body["expected_pinned"] != (kb_meta(kind,eid) or {}).get("pinned", ""):
+                        return self.send_json({"error":"conflict"},409)
+                for k in ("importance", "relevance", "tags"):
+                    if k in body: e[k] = body[k]
+                if kind == "projects" and ("status" in body or "project_kind" in body):
+                    pk, st = (e.get("extra") or "short · active").split(" · ")
+                    e["extra"] = "%s · %s" % (body.get("project_kind") or pk, body.get("status") or st)
+                meta = KB_DETAIL.get((kind, eid), {}).get("meta")
+                if meta is not None:
+                    meta.update({k: e[k] for k in ("importance", "relevance", "tags") if k in e})
+                    if kind == "projects": meta["kind"], meta["status"] = e["extra"].split(" · ")
+                if isinstance(body.get("pinned"), str):  # confirmed facts: "" clears them
+                    m = kb_meta(kind, eid)
+                    if body["pinned"]: m["pinned"] = body["pinned"]
+                    else: m.pop("pinned", None)
+                lock = body["lock_lists"] if "lock_lists" in body else body.get("lock") is not False
+                for field, lst in (("remove_people", "people"), ("remove_chats", "chats"), ("remove_projects", "projects")):
+                    for oid in body.get(field) or []: kb_unlink(kind, eid, lst, oid, lock)
+                for field, lst in (("allow_people", "people"), ("allow_chats", "chats"), ("allow_projects", "projects")):
+                    for oid in body.get(field) or []: kb_allow(kind, eid, lst, oid)
+                KB_UPDATES.append({"kind": kind, "id": eid, **body})
             return self.send_json({"ok": True})
         if os.environ.get("MOCK_LARK_NATIVE_OLK") and (p == "/test/lark-encryption/reset" or p == "/api/v1/lark/encryption/unlock" or p.endswith(("/encryption/covers", "/encryption/prepare", "/encrypted-messages"))):
             body = json.loads(self.last_body or b"{}")
@@ -28370,6 +29693,8 @@ class H(BaseHTTPRequestHandler):
         if p.startswith("/api/v1/inbox/") and p.endswith("/handoff") and self.command == "POST":  # Hand to AI, main chat
             return self.send_json(*inbox_handoff(unquote(p[len("/api/v1/inbox/"):-len("/handoff")]), json.loads(self.last_body or b"{}"),
                                                  self.headers.get("X-Persona-Manager") or ""))
+        if p.startswith("/api/v1/inbox/") and p.endswith("/retry") and self.command == "POST":  # "Try again" on failed handling
+            return self.send_json(*inbox_retry(unquote(p[len("/api/v1/inbox/"):-len("/retry")])))
         if p.startswith("/api/v1/inbox/") and p.endswith("/suggestion") and self.command == "POST":  # "Confirm" / "Reject" / "Say something"
             return self.send_json(*inbox_suggestion(unquote(p[len("/api/v1/inbox/"):-len("/suggestion")]), json.loads(self.last_body or b"{}")))
         if p.startswith("/api/v1/inbox/") and p.endswith("/draft"):  # AI draft reply
@@ -28476,8 +29801,26 @@ class H(BaseHTTPRequestHandler):
             if is_read_only(self): return self.send_json({"error": "只读角色不能分支"}, 403)
             mid, sid = p.split("/")[4:6]
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
+            body = json.loads(self.last_body or b"{}")
+            if body.get("side"):
+                # "Ask on the side…" (#19005, docs/protocol/protocol.md "Side chats"): a side chat of any Agent session, folded
+                # under it (parent_agent_id), its first message the question behind the side note, answering at once.
+                if "session_side" not in features(): return self.send_json({"error": "node too old", "code": "side_unsupported"}, 409)
+                if s is None or s.get("assistant"): return self.send_json({"error": "Side chats are for Agent sessions", "code": "side_unsupported"}, 400)
+                text = (body.get("text") or "").strip()
+                if not text: return self.send_json({"error": "Write the question", "code": "side_text_required"}, 400)
+                new = str(uuid.uuid4())
+                title = {"zh-Hans": "分支会话", "ja": "子セッション"}.get(body.get("lang"), "Side chat")
+                ITEMS[new] = [it("user", "text", 0,
+                               text='<persona-context kind="context" title="%s">This is a side chat the user opened beside another session of theirs.</persona-context>\n\n%s' % (title, text))]
+                side = dict(s, session_id=new, title=text[:40], status="working", state="working", pane_id=None, tab_id=None, slot_id=None, slot_name=None,
+                            pending_interactions=0, rev=1, updated_at=ago(minutes=0), parent_agent_id=s.get("folded_under") or sid, can_fork=False)
+                side.pop("folded_under", None)
+                SESSIONS.insert(0, side)
+                push_machine(mid)
+                return self.send_json({"session_id": new})
             if s is None or not s.get("can_fork"): return self.send_json({"error": "这个会话不能分支", "code": "fork_unsupported"}, 400)
-            at = json.loads(self.last_body or b"{}").get("at_item_id", "")
+            at = body.get("at_item_id", "")
             new = str(uuid.uuid4())
             items = ITEMS.get(sid, [])
             cut = next((i for i, x in enumerate(items) if x.get("id") == at), None) if at else len(items) - 1
@@ -28528,6 +29871,17 @@ class H(BaseHTTPRequestHandler):
             if SESSION_CLOSE["fail"]: return self.send_json({"error": "节点离线，停止失败，标签已保留"}, 503)
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
             if s is None: return self.send_json({"error": "没有这个 Agent"}, 404)
+            occupied = SESSION_CLOSE["occupied"]
+            if occupied and json.loads(self.last_body or b"{}").get("terminal_token") != SESSION_CLOSE_TOKEN:
+                refusal = {"error": SESSION_CLOSE_WORDS[occupied][cron_lang(self.headers.get("Accept-Language"))],
+                           "code": "agent_busy", "delivered": "none", "reason": "terminal_changed", "occupant": occupied,
+                           "folder": "api", "close_token": SESSION_CLOSE_TOKEN}
+                if occupied == "agent":
+                    refusal.update(program="Claude Code", title="Crash analysis", working=False,
+                                   occupant_session_id="0d000000-0000-4000-8000-000000022965")
+                elif occupied == "command":
+                    refusal["program"] = "vim"
+                return self.send_json(refusal, 409)
             s.update(state="offline", status="offline")
             SESSION_CLOSE["closed"].append(key)
             ended = [x for x in INTERACTIONS if x["machine_id"] == mid and x["session_id"] == sid]
@@ -28547,8 +29901,16 @@ class H(BaseHTTPRequestHandler):
                 if s["session_id"] == sid and body.get("title"): s["title"] = body["title"]
             return self.send_json({"ok": True})
         if p.startswith("/api/v1/sessions/") and p.endswith("/seen"):
-            mark_seen(p.split("/")[5])
-            return self.send_json({"ok": True})
+            body = json.loads(self.last_body or b"{}")
+            return self.send_json({"ok": True, "recorded": mark_seen(p.split("/")[5], bool(body.get("manual")))})
+        if p == "/api/v1/read-settings" and self.command == "PUT":
+            body = json.loads(self.last_body or b"{}")
+            if not isinstance(body.get("manual"), bool): return self.send_json({"error": "manual is required"}, 400)
+            READ_SETTINGS["manual"] = body["manual"]
+            for send, _ in list(LIVE):
+                try: send({"type": "read_settings", "manual": body["manual"]})
+                except Exception: pass
+            return self.send_json({**READ_SETTINGS, "can_write": True})
         if p.startswith("/api/v1/assistant/directions/") and p.endswith("/notes") and self.command == "PUT":  # #10086
             lead = p.split("/")[5]
             if lead not in MOCK_LEADERS: return self.send_json({"error": "no such direction"}, 404)
@@ -28560,37 +29922,70 @@ class H(BaseHTTPRequestHandler):
             lead, op = p.split("/")[5], p.split("/")[6]
             if lead not in {c["session_id"] for c in ASSISTANT}: return self.send_json({"error": "not a Persona conversation"}, 409)
             if op == "make":
+                ENDED_LEADERS.discard(lead)
                 if lead not in MOCK_LEADERS:
                     MOCK_LEADERS.append(lead)
                     MOCK_DIRECTION_NAMES.setdefault(lead, next((c.get("title", "") for c in ASSISTANT if c["session_id"] == lead), ""))
                 return self.send_json({"leader": {"id": lead, "name": MOCK_DIRECTION_NAMES.get(lead, "")}})
             ended = lead in MOCK_LEADERS
-            if ended: MOCK_LEADERS.remove(lead)
+            if ended:
+                MOCK_LEADERS.remove(lead)
+                ENDED_LEADERS.add(lead)
             return self.send_json({"ended": ended})
+        if p == "/api/v1/agents/display-settings" and self.command == "PUT":  # exactly one boolean per request
+            body = json.loads(self.last_body or b"{}")
+            sent = [k for k in ("show_botmux", "use_herdr_tab_name", "sort_by_activity", "show_filter") if isinstance(body.get(k), bool)]
+            sent += [k for k in ("botmux_owner_union_id", "grouping", "sort", "row_style") if isinstance(body.get(k), str)]
+            if len(sent) != 1: return self.send_json({"error": "send exactly one switch"}, 400)
+            words = {"grouping": AGENTS_GROUPINGS, "sort": AGENTS_SORTS, "row_style": AGENTS_ROW_STYLES}.get(sent[0])
+            if words is not None and body[sent[0]] not in words:
+                return self.send_json({"error": f"{sent[0]} must be one of {', '.join(words)}"}, 400)
+            if sent[0] in ("sort", "sort_by_activity"):  # saved together: the switch on is updated, off the default priority
+                sort = body["sort"] if sent[0] == "sort" else ("updated" if body["sort_by_activity"] else "priority")
+                AGENTS_DISPLAY["sort"], AGENTS_DISPLAY["sort_by_activity"] = sort, sort == "updated"
+                return self.send_json(AGENTS_DISPLAY)
+            if sent[0] == "botmux_owner_union_id":
+                owner = body["botmux_owner_union_id"].strip()
+                if owner and not re.fullmatch(r"on_[A-Za-z0-9_-]{1,125}", owner):
+                    return self.send_json({"error": "botmux_owner_union_id must be a Feishu union_id (on_…) or empty"}, 400)
+                AGENTS_DISPLAY["botmux_owner_union_id"] = owner
+                return self.send_json(AGENTS_DISPLAY)
+            AGENTS_DISPLAY[sent[0]] = body[sent[0]]
+            if sent[0] == "show_botmux": AGENTS_DISPLAY["configured"] = True
+            return self.send_json(AGENTS_DISPLAY)
         if p == "/api/v1/pins" and self.command == "PUT":  # the hub keeps them (the reply is what it kept)
             body = json.loads(self.last_body or b"{}")
             PINS.update(spaces=list(body.get("spaces") or []), sessions=list(body.get("sessions") or []))
             return self.send_json(PINS)
-        if p == "/api/v1/assistant" and self.command == "PUT" and not os.environ.get("MOCK_LEGACY_HUB"):
-            body = json.loads(self.last_body or b"{}")
-            if "work_guide" in body:
-                mid = self.headers.get("X-Persona-Manager")
-                if not mid or type(body["work_guide"]) is not bool: return self.send_json({"code": "bad_request"}, 400)
-                other = assistant_for_manager(self)
-                if other and other[1] != 200: return self.send_json(*other)
-                if is_read_only(self): return self.send_json({"code": "forbidden"}, 403)
-                if body.get("expected_work_guide", MANAGER_WORK_GUIDES.get(mid, False)) != MANAGER_WORK_GUIDES.get(mid, False):
-                    return self.send_json({"code": "configuration_conflict"}, 409)
-                MANAGER_WORK_GUIDES[mid] = body["work_guide"]
+        if SUBSCRIPTION_INBOX and self.command == "POST" and p == "/api/v1/subscriptions/-/ui":
+            items = [{"type": "text", "text": source["name"]} for source in SOURCES_GRAPH["sources"]]
+            return self.send_json({"view": {"title": "Inbox sources", "sections": [{"items": items}]}})
         if p == "/api/v1/assistant" and self.command == "PUT" and (other := assistant_for_manager(self)) is not None:
             if other[1] != 200: return self.send_json(*other)
             body = json.loads(self.last_body or b"{}")
-            mid = self.headers.get("X-Persona-Manager") or (parse_qs(urlparse(self.path).query).get("manager") or [""])[0]
+            if error := update_labs(self, body): return self.send_json(*error)
+            if error := validate_memory_dreaming_put(self, body): return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body): return self.send_json(*error)
+            mid = other[0]["manager"]
             if body.get("notes") is not None: MANAGER_NOTES[mid] = body["notes"]
+            if body.get("memory_dreaming") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
+                MANAGER_MEMORY_DREAMING[mid] = body["memory_dreaming"]
+            if body.get("orchestration_policy") is not None and not os.environ.get("MOCK_LEGACY_HUB"):
+                MANAGER_ORCHESTRATION_POLICY[mid] = body["orchestration_policy"]
             return self.send_json(assistant_for_manager(self)[0])
         if p == "/api/v1/assistant" and self.command == "PUT":  # Settings › Assistant: only the fields sent change
             body = json.loads(self.last_body or b"{}")
             transcription_config = {}
+            if any(k in body for k in ("dictation_transcription_mode", "dictation_transcription_extension")) and is_read_only(self):
+                return self.send_json({"code": "forbidden"}, 403)
+            mode = body.get("dictation_transcription_mode", "auto")
+            ref = body.get("dictation_transcription_extension", "")
+            if mode not in ("auto", "hub", "device"): return self.send_json({"code": "bad_dictation_mode"}, 400)
+            if not isinstance(ref, str): return self.send_json({"code": "bad_dictation_extension"}, 400)
+            if ref:
+                ext, sep, cid = ref.partition("/")
+                if not sep or "/" in cid or cid not in PLUGINS.get(ext, {}).get("contributes", {}).get("transcription", []):
+                    return self.send_json({"code": "bad_dictation_extension"}, 400)
             if meeting_transcription_on():
                 keys = ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")
                 if any(k in body for k in keys) and transcription_forbidden(self):
@@ -28608,22 +30003,36 @@ class H(BaseHTTPRequestHandler):
                 hours = body["idle_close_hours"]
                 if not isinstance(hours, int) or isinstance(hours, bool) or not 0 <= hours <= 8760:
                     return self.send_json({"error": "idle_close_hours must be 0–8760"}, 400)
-                ASSISTANT_CONFIG["idle_close_hours"] = hours
             if "archive_closed_days" in body:  # 0–3650, as the hub checks it (#3618)
                 days = body["archive_closed_days"]
                 if not isinstance(days, int) or isinstance(days, bool) or not 0 <= days <= 3650:
                     return self.send_json({"error": "archive_closed_days must be 0–3650"}, 400)
-                ASSISTANT_CONFIG["archive_closed_days"] = days
             # As the hub's profile_write.go: checked before anything changes; the session-name settings only from a
             # request that names its manager (#4965).
             naming = [k for k in ("agent_auto_naming", "agent_auto_naming_max", "agent_auto_naming_interval_hours") if k in body]
             if naming and not self.headers.get("X-Persona-Manager"):
                 return self.send_json({"error": "Name the assistant this setting is for.", "code": "manager_required"}, 400)
+            if error := validate_memory_dreaming_put(self, body):
+                return self.send_json(*error)
+            if error := validate_orchestration_policy_put(self, body):
+                return self.send_json(*error)
             for key, (low, high) in (("agent_auto_naming_max", (1, 1000)), ("agent_auto_naming_interval_hours", (0, 8760))):
                 if key in body and (type(body[key]) is not int or not low <= body[key] <= high):
                     return self.send_json({"error": "%s must be %d–%d" % (key, low, high)}, 400)
             if "task_workspace_preference" in body and body["task_workspace_preference"] not in ("prefer-existing", "prefer-new"):
                 return self.send_json({"error": "task_workspace_preference must be prefer-existing or prefer-new"}, 400)
+            if "default_permission_mode" in body:
+                mode = body["default_permission_mode"]
+                if mode not in ("default", "acceptEdits", "plan", "auto", "bypassPermissions"):
+                    return self.send_json({"error": "bad default_permission_mode"}, 400)
+            if body.get("machine_id") and not any(m["id"] == body["machine_id"] for m in MACHINES):
+                return self.send_json({"error": "unknown machine"}, 400)
+            if error := update_labs(self, body): return self.send_json(*error)
+            for key in ("dictation_transcription_mode", "dictation_transcription_extension"):
+                if key in body: ASSISTANT_CONFIG[key] = body[key]
+            for key in ("idle_close_hours", "archive_closed_days", "default_permission_mode"):
+                if key in body:
+                    ASSISTANT_CONFIG[key] = body[key]
             for key in ("start_requested_tasks", "agent_auto_naming"):
                 if isinstance(body.get(key), bool):
                     ASSISTANT_CONFIG[key] = body[key]
@@ -28634,8 +30043,18 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["agent_tasks"] = body["agent_tasks"]
             if isinstance(body.get("close_ended_terminals"), bool):
                 ASSISTANT_CONFIG["close_ended_terminals"] = body["close_ended_terminals"]
+            if isinstance(body.get("task_lessons"), bool):
+                ASSISTANT_CONFIG["task_lessons"] = body["task_lessons"]
+            if isinstance(body.get("memory_dreaming"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["memory_dreaming"] = body["memory_dreaming"]
+            if body.get("orchestration_policy") in ("guided", "model_led") and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["orchestration_policy"] = body["orchestration_policy"]
             if isinstance(body.get("inbox_signals"), bool):
                 ASSISTANT_CONFIG["inbox_signals"] = body["inbox_signals"]
+            if body.get("auto_supervision_mode") in ("all", "outcomes", "off"):
+                ASSISTANT_CONFIG["auto_supervision_mode"] = body["auto_supervision_mode"]
+            elif isinstance(body.get("auto_supervision_messages"), bool):
+                ASSISTANT_CONFIG["auto_supervision_mode"] = "all" if body["auto_supervision_messages"] else "off"
             if isinstance(body.get("main_supervises_own_tasks"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
                 ASSISTANT_CONFIG["main_supervises_own_tasks"] = body["main_supervises_own_tasks"]
             if isinstance(body.get("kb_topics"), bool):
@@ -28645,8 +30064,6 @@ class H(BaseHTTPRequestHandler):
             if isinstance(body.get("claude_interactive"), bool):
                 ASSISTANT_CONFIG["claude_interactive"] = body["claude_interactive"]
             if body.get("machine_id"):
-                if not any(m["id"] == body["machine_id"] for m in MACHINES):
-                    return self.send_json({"error": "unknown machine"}, 400)
                 ASSISTANT_CONFIG["machine_id"] = body["machine_id"]
             if body.get("launcher"):
                 ASSISTANT_CONFIG["launcher"] = body["launcher"]
@@ -28662,13 +30079,15 @@ class H(BaseHTTPRequestHandler):
                 ASSISTANT_CONFIG["main"] = "" if body["main"] == "-" else body["main"]
             if isinstance(body.get("main_tasks_quiet"), bool):
                 ASSISTANT_CONFIG["main_tasks_quiet"] = body["main_tasks_quiet"]
+            if isinstance(body.get("interject_background"), bool) and not os.environ.get("MOCK_LEGACY_HUB"):
+                ASSISTANT_CONFIG["interject_background"] = body["interject_background"]
             if isinstance(body.get("recent_task_chats"), bool) and not os.environ.get("MOCK_LEGACY_HUB") \
                     and os.environ.get("MOCK_RECENT_TASK_CHATS") != "absent":
                 ASSISTANT_CONFIG["recent_task_chats"] = body["recent_task_chats"]
             if MEETING_ATTENDANCE and "meeting_attendance_default" in body:
                 ASSISTANT_CONFIG["meeting_attendance_default"] = body["meeting_attendance_default"]
             for key in RETENTION_BOUNDS:
-                if key in body: ASSISTANT_CONFIG[key] = body[key]
+                if key in body: ASSISTANT_CONFIG["recording_audio_days" if key == "recording_days" else key] = body[key]
             ASSISTANT_CONFIG.update(transcription_config)
             return self.send_json(assistant_state())
         if "/health/reports/" in p and p.startswith("/api/v1/machines/") and self.command == "DELETE":
@@ -28759,11 +30178,14 @@ class H(BaseHTTPRequestHandler):
                 SESSIONS.append(w)
                 push_machine(w["machine_id"])
                 return self.send_json({"session": decorated_session(w)})
+            omp = MOCK_OMP and body.get("launcher") == "omp"
+            if omp and (body.get("async") or any(body.get(k) for k in ("permission_mode", "effort", "ultracode"))):
+                return self.send_json({"error": "omp 的模型和思考强度由 omp 自己的配置决定，这次没有启动。", "code": "omp_options"}, 400)
             n = len(STARTED)
             START_IDS[0] += 1
             s = sess(body["machine_id"], "d4e6f8a0-0000-4000-8000-%012d" % START_IDS[0], (body.get("prompt") or "新会话").split("\n")[0], body.get("cwd", ""),
                      "working", "working", body.get("cwd", "").rsplit("/", 1)[-1] or "new", 9, body.get("tab_name") or "agent-%d" % n, n, 0, "",
-                     agent="codex" if codex else "claude")
+                     agent="codex" if codex else "omp" if omp else "claude")
             s["launcher"] = body.get("launcher") or "claude"
             if os.environ.get("MOCK_ORCA_CHILDREN") and body.get("workspace_id"):
                 w = next((w for w in mock_workspaces() if w["machine_id"] == s["machine_id"] and w["source_id"] == body["workspace_id"] and w["source"] == "orca"), None)
@@ -28772,6 +30194,8 @@ class H(BaseHTTPRequestHandler):
                     if w.get("parent_source_id"): s["parent_space_id"] = w["parent_source_id"]
             if body.get("model"): s["model"] = body["model"]  # picked in "New Agent"
             if codex:  # the node answers once the first message is in the thread's rollout
+                ITEMS[s["session_id"]] = [it("user", "text", 0, text=body["prompt"])]
+            if omp and (body.get("prompt") or "").strip():  # typed into omp's command (node start_agent.go)
                 ITEMS[s["session_id"]] = [it("user", "text", 0, text=body["prompt"])]
             if body.get("async"):  # answered at once, claude still starting (node/starting.go); MOCK_START_SECONDS later it is up
                 s.update(status="idle", state="idle", starting=True, title=body.get("name_hint") or s["title"])
@@ -28796,6 +30220,8 @@ class H(BaseHTTPRequestHandler):
                     push_machine(s["machine_id"])
                     push_todos()
             return self.send_json({"session": with_fold(decorated_session(s))})
+        if p == "/api/v1/phone/primary" and self.command == "PUT":
+            return phone_primary_put(self, json.loads(self.last_body or b"{}"))
         if p.startswith("/api/v1/auth/tokens/") and self.command == "DELETE":
             for t in TOKENS:
                 if t["id"] == p.split("/")[-1]:
@@ -28830,7 +30256,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"error": "the hub could not take this answer"}, 400)
             if RESOLVE_MODE[0] == "slow":
                 time.sleep(6)
-            RESOLVED.append({"id": p.split("/")[4], "resolution": json.loads(self.last_body or b"{}")})
+            _resolution = json.loads(self.last_body or b"{}")
+            if os.environ.get("MOCK_SECRET_RUN") == "env" and p.split("/")[4] == "ix_secret_run" and \
+                    _resolution.get("allow") is True and \
+                    "secret_run_env" not in [feature.strip() for feature in self.headers.get("X-Persona-Features", "").split(",")]:
+                return self.send_json({"error": "update the app to approve environment delivery", "code": "secret_run_env_elsewhere"}, 403)
+            RESOLVED.append({"id": p.split("/")[4], "resolution": _resolution})
             if os.environ.get("MOCK_CODEX") and p.split("/")[4] == "cxa_orders_curl" and \
                     sum(r["id"] == "cxa_orders_curl" for r in RESOLVED) == 1:
                 return self.send_json({"error": "电脑上 Codex 的输入框里有没发出去的内容：「先看下慢查询日志」。这次什么都没输入，免得和它拼在一起：在电脑上发出去或清空后再答。",
@@ -28846,7 +30277,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if p.startswith("/api/v1/machines/") and p.endswith("/agent-dirs/hidden") and self.command == "PUT":
             state, err = _set_agent_dirs_hidden(p.split("/")[4], json.loads(self.last_body or b"{}"))
-            return self.send_json({"error": err} if err else state, 400 if err else 200)
+            return self.send_json({"error": err} if err else state, 409 if err == "agent directory rules changed" else 400 if err else 200)
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-dirs/blocked") and self.command == "PUT":
             body, mid = json.loads(self.last_body or b"{}"), p.split("/")[4]
             pats = []
@@ -29040,9 +30471,14 @@ class H(BaseHTTPRequestHandler):
         machine = next((m for m in MACHINES if m["id"] == mid), {})
         listed = listed or (port == 5900 and (machine.get("computer", {}).get("enabled") or machine.get("browser", {}).get("enabled")))  # cua or ego (#1507)
         # MOCK_PREVIEW: a preview's running port is the made-up app's page server (scripts/mock/mock_preview.py).
+        preview_err = mock_preview.forward_error(port) if preview_route and hasattr(mock_preview, "forward_error") else None
+        if preview_err is not None:
+            return self.send_json({"error": preview_err[1]}, preview_err[0])
         preview_to = mock_preview.forward(port) if preview_route else None
         listed = listed or preview_to is not None
         if not listed: return self.send_json({"error": "port %d is not an agent's and was not opened" % port}, 403)
+        if port in MOCK_FAIL_PORTS:
+            return self.send_json({"error": "nothing is listening on port %d" % port}, 404)
         try:
             to = preview_to or (FAKE_SCREEN["port"] if port == 5900 and FAKE_SCREEN["port"] else port)
             tcp = socket.create_connection(("127.0.0.1", to), timeout=3)
@@ -29182,7 +30618,8 @@ class H(BaseHTTPRequestHandler):
         send({"type": "hello", "server_version": SERVER_VERSION, "client_id": observation["id"], "channel": "release",
               "build": 202611021500, "protocol": 1, "min_app_build": 0,
               **identity(), "endpoints": list(ENDPOINTS), **mesh_hello(),
-              "features": features() + (["sessions_delta"] if delta else []), **restart_hello(self.path)})
+              "features": features() + (["sessions_delta"] if delta else []), **restart_hello(self.path),
+              **send_state_hello()})
         restart_replay(send, self.path)  # a resumed hello: what this socket missed, right after it
 
         def close_going_away(reason=b"hub restarting"):
@@ -29191,8 +30628,10 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(bytes([0x88, len(body)]) + body); self.wfile.flush()
             self.connection.shutdown(socket.SHUT_RDWR)
 
-        # ?features=managers: the roster event (hub/managers.go); the rest of ?features= keeps its old meaning here
-        client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "close": close_going_away}
+        # ?features=managers: the roster event (hub/managers.go); the rest of ?features= keeps its old meaning here,
+        # and stays in asked for the opt-in events a hub sends on either declaration (todo_view_mock.py)
+        client = {"send": send, "features": {"managers"} if "managers" in asked else set(), "asked": set(asked),
+                  "close": close_going_away}
         ws_token = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         if not ws_token:
             ws_token = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
@@ -29330,7 +30769,7 @@ class H(BaseHTTPRequestHandler):
                         TOOL_RESULTS.append(msg)
                     continue
                 if msg.get("type") == "seen":
-                    mark_seen(msg.get("session_id"))
+                    mark_seen(msg.get("session_id"), bool(msg.get("manual")))
                     continue
                 if TERMINAL_FULL and herdr_message(msg, send, full_views):
                     continue
@@ -29567,8 +31006,23 @@ if CHANNELS_MODE:
             _s["channels"] = ["feishu"]
 
 
-def _channel_detail(c):
-    d = dict(c)
+CHANNEL_ROUTING = {}  # (manager, channel id) -> explicitly saved routing fields
+
+
+def _channel_view(c, manager):
+    if os.environ.get("MOCK_LEGACY_HUB") or c["source"] != "plugin" or not c["installed"] or c["kind"] not in ("im", "mention"):
+        return c
+    prefs = CHANNEL_ROUTING.get((manager, c["id"]), {})
+    inherit_topics = MANAGER_INTEGRATIONS_V2.get(manager, INTEGRATIONS_V2_DEFAULT) and c["capabilities"].get("threads")
+    return dict(c, thread_mode=prefs.get("thread_mode", "per_topic" if inherit_topics else "channel_default"),
+                **({"thread_idle_hours": prefs["thread_idle_hours"]} if prefs.get("thread_idle_hours") else {}))
+
+
+def _channel_detail(c, manager):
+    d = dict(_channel_view(c, manager))
+    override = {"per_topic": "topics", "per_group_and_topic": "groups_and_topics"}.get(d.get("thread_mode"))
+    if override and MANAGER_INTEGRATIONS_V2.get(manager, INTEGRATIONS_V2_DEFAULT):
+        d["target_override"] = {"mode": override}
     d["waiting"] = {"answers": 1 if c["id"] == "wechat" else 0, "asks": 0}
     if c["id"] in ("wechat", "feishu"):
         d["conversations"] = [{"machine_id": "server", "session_id": ASK1, "title": "今天要处理的事", "at": ago(minutes=3)},
@@ -29582,23 +31036,32 @@ def channels_route(handler, p, body):
     """MOCK_CHANNELS: GET /api/v1/channels, one channel's page, its settings, binding and test. False otherwise."""
     if not CHANNELS_MODE or not (p.startswith("/api/v1/channels") or p == "/mock/channels"):
         return False
+    manager = handler.headers.get("X-Persona-Manager") or (parse_qs(urlparse(handler.path).query).get("manager") or [MANAGERS["default"]])[0]
     method = handler.command
     if p == "/mock/channels":
         return handler.send_json({"tests": CHANNEL_TESTS}) or True
     if p == "/api/v1/channels" and method == "GET":
         order = {"app": 0}
         rank = lambda c: order.get(c["id"], 1 if c["state"] == "connected" else 3 if c["state"] == "not_installed" else 2)
-        return handler.send_json({"channels": sorted(CHANNELS.values(), key=rank)}) or True
+        return handler.send_json({"channels": [_channel_view(c, manager) for c in sorted(CHANNELS.values(), key=rank)]}) or True
     parts = p.split("/")  # ['', 'api', 'v1', 'channels', id, ...]
     c = CHANNELS.get(parts[4]) if len(parts) > 4 else None
     if c is None:
         return handler.send_json({"error": "no such channel", "code": "not_found"}, 404) or True
     rest, req = parts[5:], json.loads(body or b"{}") if body else {}
     if rest == [] and method == "GET":
-        return handler.send_json(_channel_detail(c)) or True
+        return handler.send_json(_channel_detail(c, manager)) or True
     if c.get("read_only") or c["source"] == "market":
         return handler.send_json({"error": c["name"] + " 不在这里设置", "code": "read_only"}, 409) or True
     if rest == [] and method == "PUT":
+        routing = {k: req[k] for k in ("thread_mode", "thread_idle_hours")
+                   if req.get(k) is not None and not os.environ.get("MOCK_LEGACY_HUB")}
+        if routing and c["source"] != "plugin":
+            return handler.send_json({"error": "Routing requires an extension channel", "code": "invalid"}, 400) or True
+        if "thread_mode" in routing and routing["thread_mode"] not in ("channel_default", "per_group_and_topic", "per_topic"):
+            return handler.send_json({"error": "Invalid thread_mode", "code": "invalid"}, 400) or True
+        if "thread_idle_hours" in routing and (type(routing["thread_idle_hours"]) is not int or not 0 <= routing["thread_idle_hours"] <= 87600):
+            return handler.send_json({"error": "Invalid thread_idle_hours", "code": "invalid"}, 400) or True
         if "enabled" in req:
             c["enabled"] = bool(req["enabled"])
             c["state"] = "disabled" if not c["enabled"] else ("connected" if c.get("account") else "not_connected")
@@ -29609,11 +31072,13 @@ def channels_route(handler, p, body):
             title = next((s["title"] for s in ASSISTANT if s["session_id"] == t.get("session_id")), None)
             c["target"] = {k: v for k, v in {"kind": t.get("kind"), "machine_id": t.get("machine_id"), "session_id": t.get("session_id"),
                                              "title": title}.items() if v}
+        if routing:
+            CHANNEL_ROUTING.setdefault((manager, c["id"]), {}).update(routing)
         for fid, on in (req.get("features") or {}).items():
             for f in c.get("features", []):
                 if f["id"] == fid:
                     f["on"] = bool(on)
-        return handler.send_json(_channel_detail(c)) or True
+        return handler.send_json(_channel_detail(c, manager)) or True
     if rest == ["bind"] and method == "POST":
         step = req.get("step") or ""
         if c["id"] == "wechat":
@@ -29655,7 +31120,7 @@ def channels_route(handler, p, body):
     if rest == ["binding"] and method == "DELETE":
         c.pop("account", None)
         c["state"] = "not_connected"
-        return handler.send_json(_channel_detail(c)) or True
+        return handler.send_json(_channel_detail(c, manager)) or True
     if rest == ["test"] and method == "POST":
         if c["state"] != "connected":
             return handler.send_json({"error": c["name"] + " 还没连上"}, 502) or True
@@ -29675,7 +31140,8 @@ _features_without_channels = features
 
 
 def features():
-    return _features_without_channels() + (["channels"] if CHANNELS_MODE else [])
+    return (_features_without_channels() + (["channels"] if CHANNELS_MODE else [])
+            + (["inbox_sources", "inbox_sources_graph"] if SUBSCRIPTION_INBOX and SUBSCRIPTION_INBOX != "old" else []))
 
 
 MOCK_HELP.append("MOCK_TASKS_CONTINUED=1|starting  (with MOCK_TASKS=1) One to-do two later plans continued: two released Agents and a running one, each plan's hand-off card its own Agent (#11854); starting: the newest Agent not linked yet")
@@ -29693,6 +31159,7 @@ MOCK_HELP.append("MOCK_MANAGER_NAS=1  （默认的三个管理者）NAS 归离�
 MOCK_HELP.append("MOCK_ASSISTANT_CARDS=run  主对话连着请求改六项设置（persona_settings set），输入区上方只占一张卡的位置（「1 / 6」），答完下一张在原位顶上来，已回答的合成一行，最后一次回答后约 3 秒收起")
 MOCK_HELP.append("MOCK_ASSISTANT_BASH=1  主对话自己的第一条 Bash 在等批准（#4883），是它唯一的卡片：对话里输入区上方显示「在等你批准」，不只在收起的「需要你」里")
 MOCK_HELP.append("MOCK_LONG_REPORT=1|cjk|<items.json>  An Agent chat (macbook/a1f3c2d4-0000-4000-8000-000000000090) ending in one ~33,000-character report with nine tables and a dozen code blocks after 120 folded tool calls (#4970); cjk: the report as varied in Chinese characters as a real one, ~800 distinct (#5076); a path serves that file's transcript items instead")
+MOCK_HELP.append("MOCK_TASK_ASK_LONG=1  补网络层测试的 Agent 提问（MOCK_TASKS 下主对话里的任务提问）带四个说明很长的选项，手机上每条好几行（#12306）")
 MOCK_HELP.append("MOCK_QUESTION_CANCEL=1  Adds can_cancel to the network tests' Agent question and Persona's main ask_user card for MOCK_ASK_LONG=1|actions|swipe|review; /mock/reset restores both unanswered exactly once and clears their resolved and interaction history entries")
 MOCK_HELP.append("MOCK_PLAN_THEN=<mode>  Only the photo Agent's ExitPlanMode card, recording the mode that follows approval (#3784)")
 MOCK_HELP.append("MOCK_ASK_LONG=1|actions|swipe|review|perm|agent  卡片比输入区上方的盒子还高（#3112）：1 主对话的 ask_user 提问卡（八个带说明的选项）；actions 单道八个带说明选项的多选题，swipe 短单选拖动不误发，review 六道单选题的长复核页，Submit 首屏可达（#4839）；perm 主对话的飞书授权卡（超长命令）；agent MacBook 上补测试的 Agent 对话里两张这样的授权卡、没有别的卡（手机和侧边面板把第二张折在「还有 1 件」后面）")
@@ -29890,6 +31357,12 @@ def restart_backlog():
     if not RESTART_MODE: return
     wait = RESTART["gap_until"] - time.time()
     if wait > 0: time.sleep(wait)
+
+
+def send_state_hello():
+    """The hello's send receipt markers (message_send_state, todo_send_state): none, as from a hub before them, unless
+    MOCK_TODO_VIEW sends the receipts (todo_view_mock.py)."""
+    return {}
 
 
 def restart_hello(path):
@@ -30889,6 +32362,91 @@ if os.environ.get("MOCK_EXTENSION_NOTIFICATIONS") == "1" and EXTENSIONS_API:
         return _plugins_route_without_notifications(handler, p, body)
 
 
+# ---------- MOCK_NOTIFICATIONS: the assistant's notification log (GET /api/v1/assistant/notifications, #22037) ----------
+# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log, a pushed
+# result, a failed run and a main-chat reminder. Each starts as the hub's startingAck has it since #22089: a scheduled
+# task's record unhandled only when its run failed, a reminder (notify_user) always; the rest handled at its own time.
+# =raw-titles: the titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory
+# name "assistant").
+MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Inbox's History tab lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037), unhandled only for the failed run and the reminder (#22089); raw-titles: conversation titles as hubs before #22037 sent them")
+if os.environ.get("MOCK_NOTIFICATIONS"):
+    _notification_acks = {}
+    _plugins_route_without_assistant_notifications = plugins_route
+
+    def _assistant_notifications():
+        raw = os.environ.get("MOCK_NOTIFICATIONS") == "raw-titles"
+        now = datetime.now(timezone.utc)
+        machine, main = ASSISTANT_CONFIG["machine_id"], ASSISTANT_CONFIG["main"]
+
+        def at(hours):
+            return (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def task_chat(name, prompt):
+            return f"⏰ {name}（定时任务）{prompt}" if raw else name  # i18n-ignore: a task conversation's title as the hub sends it
+
+        tasks = [("r101", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 3),  # i18n-ignore: mock data
+                 ("r102", "早报", "给我今天的早报，一屏以内，先说天气和第一个会", 9),  # i18n-ignore: mock data
+                 ("r103", "周报整理", "每周一把上周的提交和会议整理成周报草稿", 19),  # i18n-ignore: mock data
+                 ("r104", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 27)]  # i18n-ignore: mock data
+        out = []
+        for run, name, prompt, hours in tasks:
+            out.append({"id": "run:" + run, "kind": "routine_push", "source": "schedule_run", "title": name, "at": at(hours),
+                        "machine_id": machine, "session_id": "task-" + run, "conversation_title": task_chat(name, prompt),
+                        "task_id": "task-" + run, "task_title": name, "run_id": run, "run_status": "ok"})
+        out.append({"id": "ntf_mock_result", "kind": "routine_push", "source": "routine_done", "title": "今天 3 件事做完，明天 2 个会",  # i18n-ignore: mock data
+                    "body": "明早 9:30 的评审要你先看一眼草稿。", "at": at(26), "machine_id": machine, "session_id": "task-r104",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("晚间回顾", tasks[0][2]), "task_id": "task-r104", "task_title": "晚间回顾",  # i18n-ignore: mock data
+                    "run_id": "r104", "run_status": "ok"})
+        out.append({"id": "ntf_mock_flight", "kind": "notify_user", "source": "notify_user", "title": "航班出发提醒",  # i18n-ignore: mock data
+                    "body": "16:40 起飞，现在出发正好。", "at": at(30), "machine_id": machine, "session_id": main,  # i18n-ignore: mock data
+                    "conversation_title": "assistant" if raw else "主对话"})  # i18n-ignore: as the hub names the main chat
+        out.append({"id": "run:r105", "kind": "routine_push", "source": "schedule_run", "title": "周报整理", "at": at(43),  # i18n-ignore: mock data
+                    "body": "读不到日历：授权过期了，重新登录后下次按时再跑。", "machine_id": machine, "session_id": "task-r105",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("周报整理", tasks[2][2]), "task_id": "task-r105", "task_title": "周报整理",  # i18n-ignore: mock data
+                    "run_id": "r105", "run_status": "failed"})
+        for rec in out:
+            if rec["id"] in _notification_acks:  # the owner's own mark: a time when handled, None when reopened
+                handled = _notification_acks[rec["id"]]
+            else:  # the hub's startingAck (#22089); the mock's records never fail delivery or ask the owner
+                handled = None if rec["kind"] != "routine_push" or rec.get("run_status") == "failed" else rec["at"]
+            rec["ack"] = {"state": "handled", "at": handled} if handled else {"state": "unhandled"}
+        return out
+
+    def plugins_route(handler, p, body):
+        if p == "/api/v1/assistant/notifications" and body is None:
+            return handler.send_json({"notifications": _assistant_notifications()}) or True
+        if p.startswith("/api/v1/assistant/notifications/") and p.endswith("/ack") and body is not None:
+            nid = unquote(p[len("/api/v1/assistant/notifications/"):-len("/ack")])
+            state = (json.loads(body or b"{}") or {}).get("state") or "handled"
+            if state == "handled":
+                _notification_acks[nid] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                _notification_acks[nid] = None
+            rec = next((r for r in _assistant_notifications() if r["id"] == nid), None)
+            if rec is None:
+                return handler.send_json({"error": "notification not found"}, 404) or True
+            return handler.send_json({"notification": rec}) or True
+        return _plugins_route_without_assistant_notifications(handler, p, body)
+
+
+# MOCK_CONVERSATION_TOPICS=1: the hub offers Conversation Topics and every assistant conversation has five topics that
+# need the owner (GET /api/v1/assistant/conversations/{id}/topics): a conversation where the review has something.
+MOCK_HELP.append("MOCK_CONVERSATION_TOPICS=1  Every assistant conversation's Conversation Topics board has 5 topics that need action (#22037)")
+if os.environ.get("MOCK_CONVERSATION_TOPICS") == "1":
+    _features_without_conversation_topics = features
+    _plugins_route_without_conversation_topics = plugins_route
+
+    def features():
+        return _features_without_conversation_topics() + ["conversation_topics"]
+
+    def plugins_route(handler, p, body):
+        if body is None and p.startswith("/api/v1/assistant/conversations/") and p.endswith("/topics"):
+            board = {"logical_conversation_id": unquote(p.split("/")[5]), "version": 1, "freshness": "fresh", "persistent": True,
+                     "counts": {"needs_action": 5, "handed_off": 0, "resolved": 0, "total": 5}, "topics": []}
+            return handler.send_json({"capability": "available", "board": board}) or True
+        return _plugins_route_without_conversation_topics(handler, p, body)
+
+
 # ---------- MOCK_EXTENSION_AUTH: CLI tools and sign-in (docs/extensions/extensions.md "Command-line programs (tools)" "Sign-in (auth)", #4507) ----------
 # MOCK_EXTENSION_AUTH=1 (with MOCK_EXTENSIONS and MOCK_EXTENSION_OPS): the hub says extension_auth, and the first market lists
 # "Example queries", which installs two command-line programs (node: the machine's own; example-cli: downloaded in four
@@ -31067,210 +32625,20 @@ if os.environ.get("MOCK_RELAY_ACCOUNTS") and PLUGINS_MODE:
 MOCK_HELP.append("MOCK_RELAY_ACCOUNTS=<fixture.json>  （配合 MOCK_EXTENSIONS=1）侧边栏多一个扩展页「中转账号」，内容是 quota-relay 导出的 View（web/src/views/extensions/testdata/relay-accounts-view.json，假数据）：默认、选 Kiro、搜索、点一个账号进详情；MOCK_RELAY_ACCOUNTS_START=kiro|detail 让第一次打开就是选了 Kiro / 一个账号的详情，截图不用点（#4576）")
 
 
-# ---------- area: adding a computer from a signed-in device (#287, docs/assistant/onboarding.md 4.2, 5.3) ----------
-# MOCK_ADD_COMPUTER=1: the hub says machines_add and machine_trust. POST /api/v1/auth/pair-codes {"add": {name, os}} adds a
-# pending kind-link computer (never connected), {"machine": id} gives one a new code; MOCK_ADD_COMPUTER_JOIN seconds later
-# (default 8, 0 = never) its Persona Link "connects" (online, still pending). POST /api/v1/machines/{id}/confirm | reject
-# confirm it / remove it. MOCK_ADD_COMPUTER=seed also lists one pending computer that never connected and makes Mac Studio
-# a link computer that is offline (error_code link_offline). MOCK_ADD_COMPUTER_ERROR=<code> refuses every add with it
-# (tls_required, mesh_member, too_many_pending); MOCK_ADD_COMPUTER_NO_SITE=1: the reply has no install line (a local build).
-# {"add": {…, "manager": id}} adds it to that manager (404 no_manager, 409 installing) and the reply says `manager`;
-# one added to an offline manager is not listed in /machines (the hub lists what a manager reports) and never connects
-# (its Persona Link gets 503 assistant_offline). The same name again for a manager that is online lists it there.
-# MOCK_ADD_COMPUTER_NO_MANAGER=1 is a hub from before add.manager (the field ignored, no `manager` in the reply).
-# Not mocked: 503 assistant_offline (a reused computer in an offline manager's own list) and 503 owners_unknown.
-# MOCK_READINESS (below) turns it on too: a scenario with no computer or a pending one is added / confirmed here.
-ADD_COMPUTER = os.environ.get("MOCK_ADD_COMPUTER", "") or ("1" if os.environ.get("MOCK_READINESS") else "")
-ADD_COMPUTER_PENDING_TEXT = "等你在新版 App 或网页里确认这是你的电脑"
-ADD_COMPUTER_ERRORS = {
-    "tls_required": (409, "hub 还没打开安全连接，电脑接不进来"),
-    "mesh_member": (409, "这台 hub 是组里的成员，到中心 hub 上添加电脑"),
-    "too_many_pending": (429, "已经有 3 台电脑在等确认"),
-}
-# add.manager's own refusals, as the hub words them (server/internal/hub/machines_add.go, locales hub-pairing: no_assistant,
-# assistant_installing, assistant_away; owners_unknown is the hub's plain English), by the request's Accept-Language.
-ADD_MANAGER_ERRORS = {
-    "no_manager": (404, {"en": "There\u2019s no such assistant", "zh-Hans": "没有这个助手", "ja": "そのアシスタントはありません"}),
-    "installing": (409, {"en": "This assistant isn\u2019t installed yet. Add the computer once it is",
-                         "zh-Hans": "这个助手还没装好，装好后再添加电脑",
-                         "ja": "このアシスタントはまだインストールされていません。インストールが終わってからコンピュータを追加してください"}),
-    "assistant_offline": (503, {"en": "This computer is with an assistant that\u2019s offline right now, so it can\u2019t be moved. Try again when that assistant is back",
-                                "zh-Hans": "这台电脑现在所在的助手不在线，挪不过来。等那个助手上线后再试",
-                                "ja": "このコンピュータが今いるアシスタントがオフラインのため、移動できません。そのアシスタントがオンラインに戻ってからもう一度お試しください"}),
-    "owners_unknown": (503, "the hub could not read which manager carries which machine; try again"),
-}
-
-
-def _add_computer_push():
-    for send, _ in list(LIVE):
-        try: send({"type": "machines", "machines": out_machines()})
-        except Exception: pass
-
-
-def _add_computer_listed(m):
-    MACHINES.append(m)
-    if MACHINES_KEEP is not None:
-        MACHINES_KEEP.add(m["id"])
-
-
-# Computers added to an offline manager, by id: the hub has them, /machines does not list them yet.
-ADD_COMPUTER_UNLISTED = {}
-
-
-def _add_computer_all():
-    return MACHINES + list(ADD_COMPUTER_UNLISTED.values())
-
-
-def _manager_online(mid):
-    return next((x for x in MANAGERS["list"] if x["id"] == mid), {}).get("online", False)
-
-
-if ADD_COMPUTER:
-    _features_without_add_computer = features
-
-    def features():
-        f = _features_without_add_computer()
-        return f + [x for x in ("machine_trust", "machines_add") if x not in f]
-
-    if ADD_COMPUTER == "seed":
-        _add_computer_listed({"id": "office", "name": "办公室的台式机", "kind": "link", "icon": "desktop", "online": False,
-                              "trust": "pending", "error_code": "never_connected", "error": ADD_COMPUTER_PENDING_TEXT})
-        for _m in MACHINES:
-            if _m["id"] == "studio":
-                _m.update(kind="link", online=False, error_code="link_offline",
-                          error="link closed: failed to get reader: EOF")
-
-    def _add_computer_join(mid, os_name):
-        m = next((x for x in MACHINES if x["id"] == mid), None)
-        if m is None or m.get("online") or m.get("trust") != "pending":
-            return
-        m.update(online=True, os={"mac": "darwin", "windows": "windows"}.get(os_name, "linux"),
-                 hostname=m["name"], arch="arm64" if os_name == "mac" else "amd64", last_seen=ago(),
-                 herdr_version="0.9.5", claude_version="2.1.320")
-        m.pop("error_code", None)
-        _add_computer_push()
-
-    def _add_computer_route(handler, p, body):
-        if p == "/api/v1/auth/pair-codes":
-            req = json.loads(body or b"{}") or {}
-            add, again = req.get("add"), req.get("machine")
-            if not add and not again:
-                return False  # an app's code: the handler's own
-            code = os.environ.get("MOCK_ADD_COMPUTER_ERROR", "")
-            if add and code:
-                if code in ADD_MANAGER_ERRORS:
-                    status, text = ADD_MANAGER_ERRORS[code]
-                    if isinstance(text, dict): text = text[cron_lang(handler.headers.get("Accept-Language"))]
-                else:
-                    status, text = ADD_COMPUTER_ERRORS.get(code, (409, code))
-                reply = {"error": text, "code": code}
-                if code == "tls_required":
-                    reply["action"] = "enable_tls"
-                handler.send_json(reply, status)
-                return True
-            added = False
-            # add.manager (docs/protocol/protocol.md "Computer pairing codes"): the computer is that manager's; a hub from
-            # before it (MOCK_ADD_COMPUTER_NO_MANAGER=1, or one with no roster) ignores it and says no manager in the reply.
-            owner = ""
-            if add and _stamps() and os.environ.get("MOCK_ADD_COMPUTER_NO_MANAGER") != "1":
-                owner = str(add.get("manager") or "").strip()
-                target = next((x for x in MANAGERS["list"] if x["id"] == owner), None)
-                if owner and target is None:
-                    handler.send_json({"error": "没有这个助手", "code": "no_manager"}, 404)
-                    return True
-                if target is not None and target.get("installing"):
-                    handler.send_json({"error": "这个助手还没装好，装好后再添加电脑", "code": "installing"}, 409)
-                    return True
-            if add:
-                name = str(add.get("name") or "").strip()
-                if not name or len(name) > 40:
-                    handler.send_json({"error": "名字不能为空，最多 40 个字", "code": "invalid_name"}, 400)
-                    return True
-                m = next((x for x in _add_computer_all() if x.get("name") == name and x.get("trust") == "pending" and not x.get("online")), None)
-                if m is None and sum(1 for x in _add_computer_all() if x.get("trust") == "pending") >= 3:
-                    # the hub's own limit (maxPendingComputers, server/internal/hub/machines_add.go)
-                    handler.send_json({"error": "已经加了 3 台电脑还没处理完（有的可能还没连上来过）。删掉用不上的，再添加新的",
-                                       "code": "too_many_pending"}, 429)
-                    return True
-                if m is None:
-                    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or add.get("os") or "computer"
-                    mid, n = base, 2
-                    while any(x["id"] == mid for x in _add_computer_all()):
-                        mid, n = "%s-%d" % (base, n), n + 1
-                    m = {"id": mid, "name": name, "kind": "link", "icon": add.get("icon") or "laptop", "online": False,
-                         "trust": "pending", "error_code": "never_connected", "error": ADD_COMPUTER_PENDING_TEXT}
-                    added = True
-                if owner == "assistant":
-                    MANAGED_MACHINES.pop(m["id"], None)
-                elif owner:  # added to it, or the one used again moved to it
-                    MANAGED_MACHINES[m["id"]] = owner
-                if not any(x is m for x in MACHINES):  # listed once its manager is one that reports it (online)
-                    if _manager_online(machine_manager(m["id"])):
-                        ADD_COMPUTER_UNLISTED.pop(m["id"], None)
-                        _add_computer_listed(m)
-                    else:
-                        ADD_COMPUTER_UNLISTED[m["id"]] = m
-                os_name = add.get("os") or "mac"
-            else:
-                m = next((x for x in _add_computer_all() if x["id"] == again), None)
-                if m is None:
-                    handler.send_json({"error": "没有这台电脑", "code": "not_found"}, 404)
-                    return True
-                if m.get("trust") != "pending":
-                    handler.send_json({"error": "这台电脑已经确认过了", "code": "not_pending"}, 409)
-                    return True
-                os_name = "mac"
-            tok = "jp_mock%d" % (len(TOKENS) + 1)
-            expires = datetime.now(timezone.utc) + timedelta(seconds=int(os.environ.get("MOCK_PAIR_SECONDS") or 600))
-            pair = "persona://link?url=https%3A%2F%2Fhub.example.com&token=" + tok + "&machine=" + m["id"]
-            reply = {"token": tok, "expires_at": expires.isoformat().replace("+00:00", "Z"), "url": "https://hub.example.com",
-                     "machine": m["id"], "name": m["name"], "trust": "pending", "pair_url": pair,
-                     "command": "persona-link pair '%s'" % pair}
-            if added:
-                reply["added"] = True
-            if _stamps() and os.environ.get("MOCK_ADD_COMPUTER_NO_MANAGER") != "1":
-                reply["manager"] = machine_manager(m["id"])
-            if not os.environ.get("MOCK_ADD_COMPUTER_NO_SITE"):
-                reply["install"] = {"linux": "curl -fsSL https://example.com/install.sh | sh -s -- --node --pair '%s'" % pair}
-            _add_computer_push()
-            join = float(os.environ.get("MOCK_ADD_COMPUTER_JOIN") or 8)
-            if join > 0 and _manager_online(machine_manager(m["id"])):  # an offline manager's: 503 assistant_offline
-                threading.Timer(join, _add_computer_join, (m["id"], os_name)).start()
-            handler.send_json(reply)
-            return True
-        parts = p.split("/")
-        if len(parts) == 6 and p.startswith("/api/v1/machines/") and parts[5] in ("confirm", "reject"):
-            m = next((x for x in _add_computer_all() if x["id"] == parts[4]), None)
-            if m is None:
-                handler.send_json({"error": "没有这台电脑", "code": "not_found"}, 404)
-                return True
-            if parts[5] == "confirm":
-                m.pop("trust", None)
-                if m.get("error") == ADD_COMPUTER_PENDING_TEXT:
-                    m.pop("error", None)
-            elif m.get("trust") != "pending":
-                handler.send_json({"error": "这台电脑已经确认过了", "code": "not_pending"}, 409)
-                return True
-            elif ADD_COMPUTER_UNLISTED.pop(m["id"], None) is None:
-                MACHINES.remove(m)
-            _add_computer_push()
-            handler.send_json({"ok": True})
-            return True
-        return False
-
-    _plugins_route_without_add_computer = plugins_route
-
-    def plugins_route(handler, p, body):
-        if _add_computer_route(handler, p, body): return True
-        return _plugins_route_without_add_computer(handler, p, body)
-
-
-MOCK_HELP.append("MOCK_ADD_COMPUTER=1|seed  机器 › 添加电脑（#287）：features 有 machines_add / machine_trust，pair-codes 的 add 加一台待确认的电脑，"
-                 "MOCK_ADD_COMPUTER_JOIN 秒后（默认 8，0 = 不来）它连上来等确认；seed 另列一台没连过的待确认电脑、Mac Studio 离线（link_offline）；"
-                 "MOCK_ADD_COMPUTER_ERROR=tls_required|mesh_member|too_many_pending|no_manager|installing|assistant_offline|owners_unknown 拒绝添加，MOCK_ADD_COMPUTER_NO_SITE=1 不给安装命令；"
-                 "add.manager 把电脑加到那个助手名下（回包 manager；助手离线时 /machines 先不列它），MOCK_ADD_COMPUTER_NO_MANAGER=1 模拟不认它的旧 hub（回包没有 manager）")
+# Adding a computer (MOCK_ADD_COMPUTER) lives in scripts/mock/add_computer_mock.py.
 
 # ---------- area: the main conversation's readiness (#287, docs/assistant/onboarding.md 4.4–4.6, 5.1–5.4) ----------
+# MOCK_TOOL_SEARCH=1: the current main chat's turn failed because this gateway cannot load deferred tool references.
+# It is separate from the new-user readiness scenarios so the ordinary populated chat can show its dedicated Retry card.
+if TOOL_SEARCH:
+    _tool_search_text = ('API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+                         '"message":"tool_reference blocks with defer_loading are not representable for this model"}}')
+    _tool_main = next((s for s in ASSISTANT if s["session_id"] == ASK1), None)
+    if _tool_main is not None:
+        _tool_main.update(turn_error=_tool_search_text, turn_error_code="tool_search_unsupported", turn_error_kind="user",
+                          last_text=_tool_search_text)
+        ITEMS[ASK1] = ITEMS.get(ASK1, []) + [it("assistant", "text", 0.2, text=_tool_search_text)]
+
 # MOCK_READINESS=<scenario> (docs/operations/testing.md "Readiness scenarios", scripts/mock/readiness_mock.py): a new user's hub in one of
 # the states the setup card shows, in the hub's shapes and words (its own catalogs, by Accept-Language): the features
 # assistant_readiness, machines_add, machine_trust, builtin_presets and launcher_auto_name; GET /api/v1/assistant/readiness[?probe=1],
@@ -31318,7 +32686,7 @@ if READINESS:
         if _sc["machine"] == "offline":
             _mbp.update(online=False, error_code="link_offline", error="link closed: failed to get reader: EOF", last_seen=ago(hours=2))
         if _sc["machine"] == "pending":
-            _mbp.update(trust="pending", error=ADD_COMPUTER_PENDING_TEXT)
+            _mbp.update(trust="pending", error=add_computer_mock.PENDING_TEXT)
         if _sc["machine"] == "outdated":
             _mbp["error_code"] = "node_outdated"  # a node from before Model configuration: it cannot run the main conversation
         MACHINES_KEEP = set()
@@ -31562,7 +32930,7 @@ def ultracode_route(handler, p, body):
             for m in MACHINES: push_machine(m["id"])
             if MOCK_TASKS:  # an open page draws the plan open again without a reload
                 for send, _ in list(LIVE):
-                    try: send(from_default({"type": "task_plan", "plan": TASK_PLANS["plan_mock_3"]}))
+                    try: send(from_default({"type": "task_plan", "plan": suggested_plan(TASK_PLANS["plan_mock_3"])}))
                     except Exception: pass
         handler.send_json({"requests": ULTRACODE_LOG, "started": [b for b in STARTED if "ultracode" in b], "plan_starts": ULTRACODE_PLAN_STARTS,
                            "sends": ULTRACODE_SENDS})
@@ -31648,6 +33016,7 @@ MOCK_HELP.append("MOCK_CUSTOM_MODELS=1|forgetfail|empty|fail  手动输入模型
 MODEL_PICK_MODE = os.environ.get("MOCK_MODEL_PICK", "")
 MODEL_PICK_HOME = "claude"  # the launcher-list default a reset restores
 MODEL_PICK_DEFAULT = MODEL_PICK_HOME
+MODEL_PICK_DEFAULT_MODELS = {}  # a launcher-list default's model other than opus / gpt-5.5 (MOCK_MODEL_LEVELS)
 MODEL_PICK_LOG = []
 MODEL_PICK_SHARED = os.environ.get("MOCK_ASSISTANT_LAUNCHER_FIXTURE") == "1"
 MODEL_PICK_SHARED_UNAVAILABLE = []
@@ -31759,6 +33128,45 @@ if MODEL_PICK_MODE and os.environ.get("MOCK_MODEL_FAMILIES") == "1":
         _claude_row("gemini-3.8-flash", "gemini-3.8-flash", "From gateway", efforts=None),
     ]}
     LAUNCHER_MODELS["agy"] = {"agent": "agy", "models": [{"id": "默认", "name": "默认", "default": True}]}
+
+# MOCK_MODEL_LEVELS=1 (with MOCK_MODEL_PICK=1, #12315): the main chat follows its default on agy, whose list names each
+# thinking level as a model of its own (`<model>-<level>`, "<Name> (<Level>)"), as `agy models` does and the node marks
+# them (server/internal/node/launcher_models.go agyModelList: `default_effort` the ID's level, `efforts` the levels
+# listed): 27 entries for 11 models, beside plain claude and codex. For the web model panel's before / after screenshots.
+if MODEL_PICK_MODE and os.environ.get("MOCK_MODEL_LEVELS") == "1":
+    MODEL_PICK_LAUNCHERS[:] = [
+        # `assistant`: the hub's mark for a launcher that runs the main chat (web lib/assistant-chat.ts runsAssistant)
+        {"name": "agy", "model": "gemini-4-hydrogen-xhigh", "agent": "agy", "agent_type": "agy", "source": "persona",
+         "assistant": True},
+        {"name": "claude", "model": "opus", "source": "builtin"},
+        {"name": "codex", "model": "gpt-5.5", "agent": "codex", "agent_type": "codex", "source": "builtin"},
+    ]
+    MODEL_PICK_HOME = MODEL_PICK_DEFAULT = "agy"
+    MODEL_PICK_DEFAULT_MODELS["agy"] = "gemini-4-hydrogen-xhigh"
+    _LEVEL_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
+    _agy_catalog = [
+        ("gemini-4-neon", "Gemini 4 Neon", ["high", "xhigh", "medium", "low"]),
+        ("gemini-4-carbon", "Gemini 4 Carbon", ["medium", "high", "low"]),
+        ("gemini-4-argon", "Gemini 4 Argon", ["medium", "high", "low"]),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["high", "xhigh", "medium", "low"]),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)", []),
+        ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", []),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash", ["high", "medium", "low"]),
+        ("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"]),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]),
+        ("gpt-oss-120b", "GPT-OSS 120B", ["medium"]),
+    ]
+    _agy_rows = []
+    for _base, _name, _levels in _agy_catalog:
+        if not _levels:
+            _agy_rows.append({"id": _base, "name": _name})
+            continue
+        _listed = [level for level in _LEVEL_NAMES if level in _levels]  # the node lists them weakest first
+        for _level in _levels:
+            _agy_rows.append({"id": f"{_base}-{_level}", "name": f"{_name} ({_LEVEL_NAMES[_level]})",
+                              "efforts": _listed, "default_effort": _level})
+    LAUNCHER_MODELS["agy"] = {"agent": "agy", "models": _agy_rows}
 
 # MOCK_MODEL_GATEWAY=1 (with MOCK_MODEL_PICK=1, #10365, docs/assistant/model-config.md "One row per model"): the main chat
 # runs on gateway-api, a Persona-managed gateway provider whose Claude Code tiers all name one model, with the /model list
@@ -31925,7 +33333,9 @@ def model_pick_route(handler, p, body):
     if handler.command == "GET" and re.fullmatch(r"/api/v1/machines/[^/]+/launchers", p) and query.get("purpose") == ["assistant"]:
         return handler.send_json({
             "launchers": [dict(l) for l in MODEL_PICK_LAUNCHERS],
-            "default": {"provider": MODEL_PICK_DEFAULT, "model": None if MODEL_PICK_SHARED else ("gpt-5.5" if MODEL_PICK_DEFAULT == "codex" else "opus"), "effort": "high"},
+            "default": {"provider": MODEL_PICK_DEFAULT, "model": None if MODEL_PICK_SHARED else MODEL_PICK_DEFAULT_MODELS.get(MODEL_PICK_DEFAULT, "gpt-5.5" if MODEL_PICK_DEFAULT == "codex" else "opus"),
+                        # an agy level is its own effort: none beside it
+                        "effort": None if MODEL_PICK_DEFAULT in MODEL_PICK_DEFAULT_MODELS else "high"},
             "unavailable": [
                 dict(l, code="not_main_chat", reason=MODEL_PICK_REASONS["launcher_out_of_scope"][lang])
                 for l in MODEL_PICK_SHARED_UNAVAILABLE
@@ -31977,6 +33387,21 @@ def features():
     return _features_without_model_pick() + (["assistant_model_pick", "assistant_start_service_tier"] if MODEL_PICK_MODE else [])
 
 
+_features_without_start_remedies = features
+
+
+def features():
+    base = _features_without_start_remedies()
+    extra = ("task_retry_launcher", "start_continue", "todo_start_answer") if START_REMEDIES else ()
+    return base + [f for f in extra if f not in base]
+
+
+MOCK_HELP.append("MOCK_START_REMEDIES=1  配合 MOCK_TASKS=1（#10365）：features 带 task_retry_launcher / start_continue / todo_start_answer；"
+                 "末尾三个失败任务分别是 launcher_missing + retry_with、无 plan_id 的 worktree_path_taken、todo_start_answer 的 shell_waiting；"
+                 "另有一个 start_continue 的 Agent 会话。Retry 记录空 body 或 launcher，回答两个 start 路由；GET /mock/start-remedies 看请求")
+MOCK_HELP.append("MOCK_TOOL_SEARCH=1  普通主对话的 tool_search_unsupported 原始 400 turn error，看专用 Retry 卡（#10365）")
+
+
 MOCK_HELP.append("MOCK_MODEL_PICK=1|picked|otherkind  Persona 对话自己的模型（#5033）：features 带 assistant_model_pick；主对话的启动器（?purpose=assistant）带默认和 unavailable"
                  "（一个 Responses 直连 API、一个不对这台电脑开放的服务商）；PUT / DELETE /api/v1/assistant/conversations/{id}/model 记下或清掉 model_pick。"
                  "picked：第二个对话一开始就有自己的选择；otherkind：当前主对话跑 Codex、默认仍是 Claude（#4662）。"
@@ -31986,6 +33411,7 @@ MOCK_HELP.append("MOCK_MODEL_PICK=1|picked|otherkind  Persona 对话自己的模
 MOCK_HELP.append("MOCK_MODEL_PICK_GROUPS=1  配合 MOCK_MODEL_PICK：几个同为 claude- 开头的启动器（claude-aster / claude-max / claude-desktop）和 codex，看模型面板分组栏的短名")
 MOCK_HELP.append("MOCK_MODEL_FAMILIES=1  配合 MOCK_MODEL_PICK：多个模型家族的长模型列表（claude-max 的 Claude 全系、codex 的 GPT-6、混合厂商的本机网关 aster、work-claude、agy），截模型面板用；主对话默认 claude-max")
 MOCK_HELP.append("MOCK_ASSISTANT_LAUNCHER_FIXTURE=1  配合 MOCK_MODEL_PICK：读取 spec/fixtures/assistant-launchers/cases.json，三端共用同一组启动器候选；默认 runtime、无显式模型，managed Codex 只在 unavailable")
+MOCK_HELP.append("MOCK_MODEL_LEVELS=1  With MOCK_MODEL_PICK: the main chat follows its default on agy, whose list names each thinking level as a model of its own (27 entries for 11 models, #12315)")
 MOCK_HELP.append("MOCK_MODEL_GATEWAY=1|raw  With MOCK_MODEL_PICK: the main chat defaults to gateway-api, a gateway provider whose Claude Code tiers all name one model; 1: the list as the hub folds it (one Opus 5.5 row, the route's row says its route, #10365), raw: as it served it before (five Opus 5.5 rows)")
 
 
@@ -32361,6 +33787,11 @@ def agent_archive_busy(s):
                 or s.get("background") or any(x.get("running") for x in s.get("subagents") or []))
 
 
+# Close a space (#19146 hub, #19202 app; docs/protocol/protocol.md "Close a space") moved to
+# scripts/mock/guard_switches_mock.py: POST /api/v1/machines/{mid}/spaces/close with its preview/confirm/undo
+# plans and the MOCK_SPACE_DIRTY count, registered as a domain route that gates on AGENT_ARCHIVES.
+
+
 def agent_archives_route(h, p, body):
     if not AGENT_ARCHIVES: return False
     if p == "/api/v1/sessions/archived" and h.command == "GET":
@@ -32432,6 +33863,7 @@ def features():
 
 MOCK_HELP.append("MOCK_AGENT_ARCHIVES=1|archive  Agent 归档：features 带 agent_session_archives 和 agent_session_archive_close（archive：只有归档，像旧管理器）；"
                  "先有两个已归档的 Agent；忙的 Agent 回 409 agent_busy；?close=1 关闭开着的 Claude Agent。MOCK_ARCHIVE_CLOSE=refuse|offline：电脑没关它")
+# MOCK_SPACE_DIRTY=<n> and MOCK_LOOSE=1 help lines moved with their blocks to guard_switches_mock.py (DOMAINS help).
 MOCK_HELP.append("MOCK_CLOSEOUT=1  Four stopped agents on the server that ended their turn with a closeout (#3612): done with merged and deployed confirmed by the hub; "
                  "done saying merged where the hub found it is not; blocked on someone, nothing checked; not done, its reply only the block. Each last reply carries the raw block. "
                  "With MOCK_WORKFLOWS=1 the blocked one also runs a background workflow (the header with both sections)")
@@ -32526,7 +33958,7 @@ if MODEL_FALLBACK:
 # cost), or on Haiku 5.5, which the catalog has no price for (unpriced: "… tokens" and the tooltip). Its run of work
 # folds, so fold_work sums those items' usage into fold.usage. The main conversation's last exchange ran on the same
 # models: "≈ $…" (1, multi with each model's share), nothing at all on Haiku (unpriced). A cost needs the catalog's
-# cache_write prices (server/internal/assistant/models_catalog.json); without them a turn that wrote to the cache
+# cache_write prices (server/internal/assistant/models/models_catalog.json); without them a turn that wrote to the cache
 # shows its tokens.
 MOCK_TURN_USAGE = os.environ.get("MOCK_TURN_USAGE", "")
 TURN_USAGE = "a1f3c2d4-0000-4000-8000-000000005426"
@@ -32597,6 +34029,22 @@ def features():
 import todo_view_mock  # noqa: E402
 MOCK_HELP.extend(todo_view_mock.HELP)
 _todo_view = todo_view_mock if todo_view_mock.install(globals()) else None
+
+
+# MOCK_TEXT_LOOKUP=1|off (#10977, scripts/mock/text_lookup_mock.py): an Inbox row with English text to tap.
+if text_lookup_mock.ENABLED:
+    INBOX.insert(0, text_lookup_mock.inbox_row(ago(minutes=5)))
+
+
+MOCK_HELP.append("MOCK_TEXT_LOOKUP=1|off  Word lookup (#10977): features carry text_lookup; 1: Relingo answers GET/POST "
+                 "/api/v1/text-lookup… from a made-up dictionary (context, deploy, latency…); off: available false. "
+                 "MOCK_TEXT_LOOKUP_UNDERLINE=1, MOCK_TEXT_LOOKUP_LATENCY=S; GET /mock/text-lookup?available=&underline=&fail=&latency=")
+
+
+MOCK_HELP.append("MOCK_CODE_INTEL=1|off  File viewer code intelligence: features carry code_intelligence; 1: a provider "
+                 "answers GET /api/v1/machines/{mid}/code-intel/status and POST …/definition|implementation|references|hover|symbols "
+                 "from a made-up Go repository under /src/demo; off: available false. MOCK_CODE_INTEL_LATENCY=S; "
+                 "GET /mock/code-intel?available=&warming=&stale=&no_server=&latency=")
 
 
 if __name__ == "__main__":

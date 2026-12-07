@@ -16,7 +16,9 @@ import (
 // routeFlags holds the optional route flags on `pair` and `install --pair`: the SSH tunnel's and the outbound proxy's.
 type routeFlags struct {
 	server    string
+	serverSet bool
 	target    string
+	targetSet bool
 	always    bool
 	alwaysSet bool
 	proxy     proxyFlag
@@ -27,27 +29,104 @@ func (f *routeFlags) consume(args []string, i int) (next int, ok bool, err error
 		return next, ok, err
 	}
 	switch args[i] {
-	case "--ssh-always":
-		f.always, f.alwaysSet = true, true
-		return i, true, nil
-	case "--no-ssh-always":
-		f.always, f.alwaysSet = false, true
+	case "--ssh-always", "--no-ssh-always":
+		if f.alwaysSet {
+			return i, true, errUsage
+		}
+		f.always, f.alwaysSet = args[i] == "--ssh-always", true
 		return i, true, nil
 	}
 	if v, n, ok, err := flagValue(args, i, "--ssh"); ok || err != nil {
-		f.server = v
-		return n, ok, err
+		if err != nil {
+			return n, ok, err
+		}
+		if f.serverSet {
+			return n, true, errUsage
+		}
+		f.server, f.serverSet = v, true
+		return n, true, nil
 	}
 	if v, n, ok, err := flagValue(args, i, "--ssh-target"); ok || err != nil {
-		f.target = v
-		return n, ok, err
+		if err != nil {
+			return n, ok, err
+		}
+		if f.targetSet {
+			return n, true, errUsage
+		}
+		f.target, f.targetSet = v, true
+		return n, true, nil
 	}
 	return i, false, nil
 }
 
 // any: an SSH flag is there.
 func (f routeFlags) any() bool {
-	return f.server != "" || f.target != "" || f.alwaysSet
+	return f.serverSet || f.targetSet || f.alwaysSet || f.server != "" || f.target != ""
+}
+
+// check refuses, before anything is saved, a --proxy-always the command line alone shows cannot be turned on: with
+// a --proxy that is no URL (as persona-link proxy refuses --off and --env with --always), or with --ssh-always (only
+// one route can be the only one). saveProxy checks the rest against link.json.
+func (f routeFlags) check() error {
+	if !f.proxy.always || !f.proxy.alwaysSet {
+		return nil
+	}
+	if f.proxy.set && noProxyURL(f.proxy.value) {
+		return errUsage
+	}
+	if f.always && f.alwaysSet {
+		return link.ErrSSHAlwaysProxyAlways
+	}
+	return nil
+}
+
+// saveProxy saves the proxy flags once ssh, the tunnel this command line saves (nil: none), is known with its
+// default Always. As persona-link proxy, a refusal changes nothing: proxy-only mode and Always use SSH are checked
+// against link.json before anything is saved. --proxy-always is refused without a proxy URL given or saved, or while
+// Always use SSH stays on (saved and left alone by this line, or this line's default for loopback addresses); a
+// tunnel that is always used is refused while a saved proxy-only mode stays on. This line's tunnel replaces the saved
+// one, so when it has no Always a saved Always use SSH goes off first, before proxy-only mode goes on.
+func (f routeFlags) saveProxy(e *env, ssh *link.SSH) error {
+	if !f.proxy.any() {
+		return nil
+	}
+	saved, err := link.Read(e.configPath())
+	if errors.Is(err, os.ErrNotExist) {
+		saved, err = &link.Config{}, nil
+	}
+	if err != nil {
+		return err
+	}
+	on := f.proxy.always && f.proxy.alwaysSet
+	cleared := f.proxy.set && noProxyURL(f.proxy.value) // SetProxy turns proxy-only mode off with it
+	sshAlways := saved.SSH != nil && saved.SSH.Always
+	switch {
+	case !f.proxy.alwaysSet && saved.ProxyAlways && !cleared && ssh != nil && ssh.Always:
+		return link.ErrSSHAlwaysProxyAlways // what the pairing or SetSSH says once the proxy is saved
+	case !on:
+	case !f.proxy.set && (saved.Proxy == "" || saved.Proxy == link.ProxyOff):
+		return link.ErrProxyAlwaysNeedsURL
+	case ssh == nil && sshAlways:
+		return link.ErrProxyAlwaysSSHAlways
+	case ssh != nil && ssh.Always: // a default: check refuses --ssh-always
+		return link.NewTextError("link-cli.proxy_always_ssh_default", nil)
+	}
+	if on && f.proxy.set {
+		if _, err := link.ParseProxy(f.proxy.value); err != nil {
+			return err
+		}
+	}
+	if on && ssh != nil && sshAlways {
+		if err := link.Update(e.configPath(), func(c *link.Config) error {
+			if c.SSH != nil {
+				c.SSH.Always = false
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return f.proxy.save(e)
 }
 
 func (f routeFlags) build(rawLink string) (*link.SSH, error) {
@@ -82,7 +161,7 @@ type sshTestJSON struct {
 
 func sshCmd(e *env, args []string) error {
 	var server, target, rawLink string
-	var off, testOnly, asJSON, always, alwaysSet, targetSet, serverSet bool
+	var off, testOnly, asJSON, always, alwaysSet, targetSet, serverSet, linkSet bool
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--off":
@@ -91,14 +170,15 @@ func sshCmd(e *env, args []string) error {
 			testOnly = true
 		case a == "--json":
 			asJSON = true
-		case a == "--always":
-			always, alwaysSet = true, true
-		case a == "--no-always":
-			always, alwaysSet = false, true
+		case (a == "--always" || a == "--no-always") && !alwaysSet:
+			always, alwaysSet = a == "--always", true
 		default:
 			if v, next, ok, err := flagValue(args, i, "--target"); ok || err != nil {
 				if err != nil {
 					return err
+				}
+				if targetSet {
+					return errUsage
 				}
 				target, targetSet, i = v, true, next
 				continue
@@ -107,7 +187,10 @@ func sshCmd(e *env, args []string) error {
 				if err != nil {
 					return err
 				}
-				rawLink, i = v, next
+				if linkSet {
+					return errUsage
+				}
+				rawLink, linkSet, i = v, true, next
 				continue
 			}
 			if strings.HasPrefix(a, "-") || serverSet {
@@ -117,7 +200,7 @@ func sshCmd(e *env, args []string) error {
 		}
 	}
 
-	if off && (serverSet || targetSet || alwaysSet || testOnly || rawLink != "") {
+	if off && (serverSet || targetSet || alwaysSet || testOnly || linkSet) {
 		return errUsage
 	}
 
@@ -129,7 +212,7 @@ func sshCmd(e *env, args []string) error {
 
 	// `persona-link ssh [--json]`: show current tunnel.
 	if !off && !testOnly && !serverSet && !targetSet && !alwaysSet {
-		if rawLink != "" {
+		if linkSet {
 			return errUsage
 		}
 		var defTarget string
@@ -231,7 +314,7 @@ func sshCmd(e *env, args []string) error {
 		return nil
 	}
 
-	if rawLink != "" {
+	if linkSet {
 		return errUsage
 	}
 	if strings.TrimSpace(server) == "" {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,13 +20,35 @@ var claudeSecretNames = []string{".credentials.json", "settings.json", "settings
 // codexSecretNames are the files of a Codex home that hold credentials.
 var codexSecretNames = []string{"auth.json"}
 
+// agyCredentialNames are the files of an Antigravity CLI data directory that hold credentials or settings.
+var agyCredentialNames = []string{"antigravity-oauth-token", "settings.json"}
+
 // agentSecret says whether path (absolute, clean) is a credential of an agent config directory the node knows. It
 // reads only what is already known (no process scan) and compares by name as written and by the directories' real
 // paths, so a link to such a directory is refused as the directory is.
 func (n *Node) agentSecret(path string) bool {
 	dir, base := filepath.Dir(path), strings.ToLower(filepath.Base(path))
 	claude, codex := n.knownAgentDirs()
-	return secretIn(dir, base, claude, claudeSecretNames) || secretIn(dir, base, codex, codexSecretNames)
+	return secretIn(dir, base, claude, claudeSecretNames) ||
+		secretIn(dir, base, codex, codexSecretNames) ||
+		secretIn(dir, base, n.knownAgyDirs(), agyCredentialNames)
+}
+
+func (n *Node) knownAgyDirs() []string {
+	var agy []string
+	add := func(p string) {
+		if p = proto.ExpandHome(strings.TrimSpace(p), n.home); p != "" && filepath.IsAbs(p) {
+			p = filepath.Clean(p)
+			if !slices.Contains(agy, p) {
+				agy = append(agy, p)
+			}
+		}
+	}
+	add(n.agyDataRoot())
+	if n.home != "" {
+		add(filepath.Join(n.home, ".gemini", "antigravity-cli"))
+	}
+	return agy
 }
 
 func secretIn(dir, base string, dirs, names []string) bool {
@@ -37,7 +60,7 @@ func secretIn(dir, base string, dirs, names []string) bool {
 		if fold(c) == d {
 			return true
 		}
-		if real, err := filepath.EvalSymlinks(c); err == nil && fold(real) == d {
+		if real := evalExistingPrefix(c); real != "" && fold(real) == d {
 			return true
 		}
 	}
@@ -48,8 +71,11 @@ func secretIn(dir, base string, dirs, names []string) bool {
 // absolute: the defaults, the session scope's, those seen in running processes and those the hub configured.
 func (n *Node) knownAgentDirs() (claude, codex []string) {
 	add := func(list []string, p string) []string {
-		if p = proto.ExpandHome(p, n.home); p != "" && filepath.IsAbs(p) {
-			return append(list, filepath.Clean(p))
+		if p = proto.ExpandHome(strings.TrimSpace(p), n.home); p != "" && filepath.IsAbs(p) {
+			p = filepath.Clean(p)
+			if !slices.Contains(list, p) {
+				list = append(list, p)
+			}
 		}
 		return list
 	}
@@ -57,8 +83,11 @@ func (n *Node) knownAgentDirs() (claude, codex []string) {
 		claude = add(claude, n.sessionScope.claude)
 		codex = add(codex, n.sessionScope.codex)
 	}
+	claude = add(claude, os.Getenv("CLAUDE_CONFIG_DIR"))
+	codex = add(codex, os.Getenv("CODEX_HOME"))
 	if n.home != "" {
 		claude = add(claude, claudeDirOf(n.home))
+		claude = add(claude, filepath.Join(n.home, ".claude"))
 		codex = add(codex, filepath.Join(n.home, ".codex"))
 	}
 	if d := n.cdirs; d != nil {

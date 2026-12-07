@@ -1,3 +1,6 @@
+import { healthIntakePageId, inboxSourcesLink, subscriptionsPageId, subscriptionsPageUI } from '../core/WireCompatibility';
+import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
+import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import type { ExtensionUIStreamSnapshot, ExtensionViewRecord } from '../core/ExtensionViewTree';
 import { url, util } from '@kit.ArkTS';
 import { ClientModel } from './ClientModel';
@@ -5,10 +8,28 @@ import { segment } from './HubRepository';
 import { Wire } from './Wire';
 import { tr } from '../design/Strings';
 import type { ExtensionPresentation } from '../core/ExtensionPresentation';
+import { HARMONY_VIEW_UI_VERSION } from '../core/SurfaceStream';
+import { ViewDataModelStore } from '../core/ViewExpr';
 import {
   actionForStreamEvent, extensionUIActionSlotsForView, extensionUIFieldValues, parseExtensionUIFrame, parseExtensionUIEvent,
   reduceExtensionUIStream, streamRequestText, validStreamInteractionValue
 } from '../core/ExtensionViewTree';
+export type {
+  ExtensionClientSupportPresentation,
+  ExtensionScheduleLastRun,
+  HarmonyExtensionScheduleItem
+} from '../core/ExtensionSchedulesClients';
+export {
+  canonicalExtensionPlatforms,
+  DEFAULT_HARMONY_EXTENSION_PLATFORM,
+  EXTENSION_PLATFORMS,
+  formatExtensionScheduleHint,
+  formatExtensionScheduleNextSegment,
+  normalizeExtensionClients,
+  parseExtensionSchedules,
+  presentExtensionClientSupport,
+  readExtensionClientsField
+} from '../core/ExtensionSchedulesClients';
 
 export interface ExtensionUINavigationEffect {
   kind: string;
@@ -17,6 +38,9 @@ export interface ExtensionUINavigationEffect {
   state: string;
   title: string;
   context: ExtensionViewRecord;
+  openTarget?: ExtensionOpenTarget;
+  composePromptId?: string;
+  composeText?: string;
 }
 
 const STREAM_FEATURE: string = 'extension_ui_stream_v1';
@@ -45,6 +69,8 @@ class ExtensionUIPageState {
   state: string = '';
   title: string = '';
   view: ExtensionViewRecord = { sections: [] };
+  dataModel: ViewDataModelStore = new ViewDataModelStore();
+  dataModelSeed: string = '';
   snapshot: ExtensionUIStreamSnapshot | undefined = undefined;
   retiredEpochs: Set<string> = new Set();
   openRequest: ExtensionViewRecord | undefined = undefined;
@@ -146,9 +172,12 @@ export class ExtensionUIModel implements ExtensionPresentation {
   @Trace uncertainEventId: string = '';
   @Trace streamStackDepth: number = 1;
   @Trace lineResultRevision: number = 0;
+  @Trace dataModelRevision: number = 0;
 
   private client: ClientModel | undefined;
   private extensionId: string = '';
+  private subscriptionsPage: boolean = false;
+  private healthIntakePage: boolean = false;
   private rootUI: string = '';
   private compact: boolean = false;
   private baseContext: ExtensionViewRecord = {};
@@ -184,8 +213,10 @@ export class ExtensionUIModel implements ExtensionPresentation {
   private lineResultPath: string = '';
 
   bind(client: ClientModel, extensionId: string, uiId: string, context: ExtensionViewRecord = {}, initialView?: ExtensionViewRecord,
-    compact: boolean = false, onLink: (address: string) => void = (_address: string): void => {}, visible: boolean = true, initialState: string = ''): void {
-    if (this.client === client && this.extensionId === extensionId && this.rootUI === uiId && this.profileId === client.profile.id && this.managerId === client.profile.manager) {
+    compact: boolean = false, onLink: (address: string) => void = (_address: string): void => {}, visible: boolean = true, initialState: string = '', inboxSources: boolean = false, healthIntake: boolean = false): void {
+    const reserved = inboxSources && extensionId === subscriptionsPageId && uiId === subscriptionsPageUI;
+    const health = healthIntake && extensionId === healthIntakePageId && uiId === 'pages';
+    if (this.subscriptionsPage === reserved && this.healthIntakePage === health && this.client === client && this.extensionId === extensionId && this.rootUI === uiId && this.profileId === client.profile.id && this.managerId === client.profile.manager) {
       this.callbackLink = onLink;
       const nextContext = cloneRecord(context);
       if (JSON.stringify(nextContext) !== JSON.stringify(this.baseContext) || this.initialRouteState !== initialState) {
@@ -207,7 +238,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
       return;
     }
     this.dispose();
-    this.client = client; this.extensionId = extensionId; this.rootUI = uiId; this.compact = compact;
+    this.client = client; this.subscriptionsPage = reserved; this.healthIntakePage = health; this.extensionId = extensionId; this.rootUI = uiId; this.compact = compact;
     this.baseContext = cloneRecord(context); this.initialRouteState = initialState; this.callbackLink = onLink; this.profileId = client.profile.id; this.managerId = client.profile.manager;
     this.generation = client.connectionGeneration(); this.scope = client.scope(); this.active = visible; this.disposed = false;
     this.stack = [new ExtensionUIPageState(uiId, initialState)]; this.eventsOff = client.observeEvents((raw: string): void => this.receive(raw));
@@ -237,8 +268,11 @@ export class ExtensionUIModel implements ExtensionPresentation {
     return !!client && !this.disposed && client.profile.id === this.profileId && client.profile.manager === this.managerId && client.owns(this.generation, this.scope);
   }
   private pageByKey(key: string): ExtensionUIPageState | undefined { return this.stack.find((page: ExtensionUIPageState) => page.key === key); }
+  static readonly ASSISTANT_CARD_UI_VERSION: number = HARMONY_VIEW_UI_VERSION;
+  static readonly STREAM_UI_VERSION: number = HARMONY_VIEW_UI_VERSION;
+  static readonly STREAM_PROTOCOL_V2: number = 2;
   private contextForStream(): ExtensionViewRecord {
-    const context = cloneRecord(this.baseContext); context['ui_version'] = 7;
+    const context = cloneRecord(this.baseContext); context['ui_version'] = ExtensionUIModel.STREAM_UI_VERSION;
     const stream: ExtensionViewRecord = { protocol: 1, components: ExtensionUIModel.streamComponents() };
     context['stream'] = stream;
     return context;
@@ -246,15 +280,69 @@ export class ExtensionUIModel implements ExtensionPresentation {
   static streamComponents(): string[] {
     return ['text', 'metric', 'progress', 'row', 'button', 'link', 'field', 'divider', 'chart', 'stat_grid', 'segmented',
       'markdown', 'table', 'empty', 'loading', 'header', 'breadcrumb', 'file_tree', 'code', 'diff', 'comment_thread', 'composer',
-      'image', 'grid', 'carousel'];
+      'image', 'grid', 'carousel', 'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar'];
+  }
+  static assistantCardComponents(): string[] {
+    return ['text', 'metric', 'progress', 'row', 'button', 'link', 'field', 'divider', 'chart', 'stat_grid', 'segmented',
+      'markdown', 'table', 'empty', 'loading', 'html', 'header', 'breadcrumb', 'code', 'diff', 'image', 'grid', 'carousel',
+      'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar', 'graph'];
+  }
+  static assistantCardCapabilities(): ExtensionViewRecord {
+    return {
+      ui_version: ExtensionUIModel.ASSISTANT_CARD_UI_VERSION,
+      stream_protocol: ExtensionUIModel.STREAM_PROTOCOL_V2,
+      components: ExtensionUIModel.assistantCardComponents()
+    };
   }
   private contextForLegacy(): ExtensionViewRecord {
     const context: ExtensionViewRecord = {};
     for (const key of Object.keys(this.baseContext)) if (key !== 'stream') context[key] = this.baseContext[key];
-    context['ui_version'] = 6;
+    context['ui_version'] = HARMONY_VIEW_UI_VERSION;
+    context['unsupported'] = Array.from(new Set<string>(Wire.strings(context, 'unsupported').concat(['scene', 'map'])));
     return context;
   }
-  private apiPath(ui: string): string { return '/api/v1/extensions/' + segment(this.extensionId) + '/-/ui/' + segment(ui); }
+  private apiPath(ui: string): string {
+    if (this.healthIntakePage) return '/api/v1/assistant/health/intake/ui?space=health';
+    if (this.subscriptionsPage) return '/api/v1/subscriptions/-/ui' + (this.managerId ? '?manager=' + segment(this.managerId) : '');
+    return '/api/v1/extensions/' + segment(this.extensionId) + '/-/ui/' + segment(ui);
+  }
+  private openPageLink(address: string): void {
+    const compose = parseExtensionComposeLink(address);
+    if (compose) {
+      if (this.active && this.ownerCurrent()) {
+        this.callbackNavigate?.({
+          kind: 'compose',
+          extensionId: this.extensionId,
+          uiId: this.currentUI(),
+          state: '',
+          title: '',
+          context: cloneRecord(this.baseContext),
+          composePromptId: compose.promptId,
+          composeText: compose.text
+        });
+      }
+      return;
+    }
+    const openTarget = parseExtensionOpenTarget(address);
+    if (openTarget) {
+      if (this.active && this.ownerCurrent()) {
+        this.callbackNavigate?.({
+          kind: 'open',
+          extensionId: this.extensionId,
+          uiId: this.currentUI(),
+          state: '',
+          title: '',
+          context: cloneRecord(this.baseContext),
+          openTarget: openTarget
+        });
+      }
+      return;
+    }
+    if (secureWebURL(address) || (this.subscriptionsPage && inboxSourcesLink(address))) this.callbackLink(address);
+  }
+  handleLink(address: string): void {
+    this.openPageLink(address);
+  }
   private async renderPage(page: ExtensionUIPageState, keep: boolean = false): Promise<void> {
     const client = this.client, generation = this.generation, scope = this.scope;
     if (!client || !this.active || !this.ownerCurrent() || !client.connected) { this.error = 'extension_ui_offline'; return; }
@@ -263,8 +351,9 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const turn = ++this.operationSequence; this.loading = true; this.error = ''; this.phase = keep ? 'recovering' : 'opening';
     const context = this.contextForLegacy();
     const body: ExtensionViewRecord = requestBody(context, page.state);
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
-      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body));
+      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body), '', undefined, undefined, extraHeaders);
       if (turn !== this.operationSequence || !this.ownerCurrent() || generation !== client.connectionGeneration() || scope !== client.scope() || this.currentPage() !== page) return;
       const envelope = Wire.parse(raw), received = saveViewFromResponse(envelope);
       if (!Object.keys(received).length) throw new Error('extension_ui_invalid_view');
@@ -306,10 +395,16 @@ export class ExtensionUIModel implements ExtensionPresentation {
   private publishPage(page: ExtensionUIPageState, keep: boolean = false): void {
     if (this.currentPage() !== page) return;
     if (!keep) this.drafts.clear();
+    const rawModel = page.view['model'];
+    const seed = JSON.stringify(rawModel) || '';
+    if (seed !== page.dataModelSeed) {
+      if (!page.dataModel.reset(rawModel)) page.dataModel.reset(undefined);
+      page.dataModelSeed = seed;
+    }
     this.view = cloneRecord(page.view);
     for (const key of Array.from(this.secrets.keys())) if (!this.isSecretField(key)) this.secrets.delete(key);
     this.pageTitle = Wire.text(page.view, 'title', page.title || this.extensionId);
-    this.viewVersion = page.snapshot?.version || 0; this.revision++;
+    this.viewVersion = page.snapshot?.version || 0; this.revision++; this.dataModelRevision++;
     if (!page.stream) { const seconds = Wire.number(page.view, 'refresh_after'); page.refreshDeadline = seconds > 0 ? Date.now() + Math.max(30, Math.min(86400, seconds)) * 1000 : 0; this.scheduleLegacyRefresh(page); }
   }
   private async openCurrent(): Promise<void> {
@@ -317,7 +412,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
     if (!page || !client || this.disposed || !this.active) return;
     if (!client.connected) { this.phase = 'disconnected'; this.error = 'extension_ui_offline'; return; }
     if (!this.ownerCurrent()) { this.error = 'request_updated'; return; }
-    if (this.compact || page.preferLegacy || !client.features.includes(STREAM_FEATURE)) {
+    if (this.healthIntakePage || this.compact || page.preferLegacy || !client.features.includes(STREAM_FEATURE)) {
       page.stream = false; this.phase = 'opening'; await this.renderPage(page, page.dirty); return;
     }
     page.stream = true; this.phase = 'opening'; this.loading = true; this.error = '';
@@ -385,6 +480,22 @@ export class ExtensionUIModel implements ExtensionPresentation {
 
   /** Called by the authenticated ClientModel event fan-out; all writes stay on its existing socket. */
   receive(raw: string): void {
+    if (this.healthIntakePage && this.ownerCurrent() && raw.includes('"health_intake"')) {
+      const notice=Wire.parse(raw);
+      if (Wire.text(notice,'type')==='health_intake' && (!Wire.has(notice,'manager') || Wire.text(notice,'manager')===this.managerId)) {
+        this.receiveInvalidation({type:'extension_ui',extension:healthIntakePageId,invalidate:true}); return;
+      }
+    }
+    if (this.subscriptionsPage && this.ownerCurrent() && raw.includes('"subscription"')) {
+      let notice: ExtensionViewRecord;
+      try { notice = Wire.parse(raw); } catch (_) { return; }
+      if (Wire.text(notice, 'type') === 'subscription') {
+        if (!Wire.has(notice, 'manager') || Wire.text(notice, 'manager') === this.managerId) {
+          this.receiveInvalidation({type:'extension_ui',extension:subscriptionsPageId,invalidate:true});
+        }
+        return;
+      }
+    }
     let frame: ExtensionViewRecord;
     try { frame = parseExtensionUIEvent(raw); } catch (_) { this.receiveHostInteractions(raw); return; }
     if (Wire.text(frame, 'type') === 'extension_ui') { this.receiveInvalidation(frame); return; }
@@ -419,6 +530,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
   }
   private retirePageView(page: ExtensionUIPageState): void {
     page.presentationGeneration++;
+    page.dataModel.reset(undefined); page.dataModelSeed = ''; this.dataModelRevision++;
     if (this.lineResultPageKey === page.key) {
       this.lineResultJSON = ''; this.lineResultKey = ''; this.lineResultPageKey = ''; this.lineResultPath = ''; this.lineResultRevision++;
     }
@@ -707,7 +819,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
   }
   private applyActionResult(page: ExtensionUIPageState, result: ExtensionViewRecord, event: ExtensionUIEvent): void {
     const toast = Wire.text(result, 'toast'); if (toast) this.notice = toast;
-    const address = Wire.text(result, 'open_url'); if (address && secureWebURL(address)) this.callbackLink(address);
+    this.openPageLink(Wire.text(result, 'open_url'));
     const push = Wire.object(result, 'push');
     if (Object.keys(push).length) this.pushPage(Wire.text(push, 'ui', page.ui), Wire.text(push, 'state'), Wire.text(push, 'title'));
     else if (Wire.bool(result, 'pop')) this.popPage(true);
@@ -796,7 +908,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
       const request = this.makeLifecycle('snapshot', page);
       this.phase = 'recovering'; this.loading = true; this.error = '';
       if (request && !this.sendLifecycle(request, 'snapshot', page.key)) { this.phase = 'disconnected'; this.loading = false; }
-    } else if (!this.compact && !page.preferLegacy && this.client?.features.includes(STREAM_FEATURE)) {
+    } else if (!this.healthIntakePage && !this.compact && !page.preferLegacy && this.client?.features.includes(STREAM_FEATURE)) {
       // A restored route can open before hello advertises stream support. Retire that older HTTP read.
       this.operationSequence++; this.clearLegacyRefresh(); this.open();
     } else this.renderPage(page, true).catch((error: Error) => this.error = this.safeError(error));
@@ -919,6 +1031,16 @@ export class ExtensionUIModel implements ExtensionPresentation {
     for (const slot of slots) if (slot.key === key && slot.event === event && Wire.text(slot.action, 'id') === actionId) return cloneRecord(slot.action);
     return undefined;
   }
+  get dataModel(): Record<string, Object> {
+    const page = this.currentPage();
+    return page && page.hasView && !this.disposed ? page.dataModel.snapshot() : {};
+  }
+  setDataModelValue(key: string, value: Object | null): boolean {
+    const page = this.currentPage();
+    if (!page || page.stream || !page.hasView || !this.active || !this.ownerCurrent() || !page.dataModel.setKey(key, value)) return false;
+    this.dataModelRevision++;
+    return true;
+  }
   private pageActionValues(action: ExtensionViewRecord, ownValues: ExtensionViewRecord, stream: boolean): Record<string, Object> {
     const values: Record<string, Object> = {};
     if (Wire.bool(action, 'submit')) {
@@ -939,6 +1061,11 @@ export class ExtensionUIModel implements ExtensionPresentation {
     if (!this.ownerCurrent() || !this.active || !this.client?.connected) { this.error = 'request_updated'; return; }
     const page = this.currentPage(), saved = this.actionFor(key, actionId, event);
     if (!page || !saved || Wire.text(saved, 'id') !== actionId) { this.error = 'extension_ui_action_stale'; return; }
+    const localSet = Wire.object(saved, 'set');
+    if (Object.keys(localSet).length > 0) {
+      if (!page.stream && page.dataModel.applySetAction(localSet)) this.dataModelRevision++;
+      return;
+    }
     const role = Wire.text(ownValues, '__role', Wire.text(ownValues, 'role'));
     if (role === 'destructive' && !Wire.text(saved, 'confirm')) { this.error = 'extension_ui_confirmation_required'; return; }
     const values = this.pageActionValues(saved, ownValues, page.stream);
@@ -994,8 +1121,28 @@ export class ExtensionUIModel implements ExtensionPresentation {
     if (!this.captureCurrent(capture) || !this.client) { this.error = 'request_updated'; return; }
     const page = this.currentPage(); if (!page) return;
     const action = this.actionFor(capture.key, capture.actionId, capture.event); if (!action) { this.error = 'extension_ui_action_stale'; return; }
-    const push = actionPush(action);
+    const openAddress = Wire.text(action, 'open');
     const submit = Wire.bool(action, 'submit');
+    if (openAddress) {
+      if (submit) this.clearSecrets();
+      const target = parseExtensionOpenTarget(openAddress);
+      if (!target) {
+        this.error = 'extension_ui_open_invalid';
+        return;
+      }
+      this.error = '';
+      this.callbackNavigate?.({
+        kind: 'open',
+        extensionId: this.extensionId,
+        uiId: page.ui,
+        state: '',
+        title: '',
+        context: cloneRecord(this.baseContext),
+        openTarget: target
+      });
+      return;
+    }
+    const push = actionPush(action);
     if (Object.keys(push).length) { if (submit) this.clearSecrets(); this.pushPage(Wire.text(push, 'ui', page.ui), Wire.text(push, 'state'), Wire.text(push, 'title')); return; }
     if (page.stream) { if (submit) this.clearSecrets(); this.sendStreamEvent(page, capture, action); return; }
     await this.sendLegacyAction(page, capture, action);
@@ -1007,9 +1154,10 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const requestRevision = this.revision; this.busy = true; this.error = ''; this.notice = '';
     if (Wire.bool(action, 'submit')) this.clearSecrets();
     const admit = (): boolean => this.captureCurrent(capture) && this.revision === requestRevision && this.currentPage() === page;
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
       let result: ExtensionViewRecord;
-      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit); }
+      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, extraHeaders); }
       catch (error) { if (admit()) this.error = this.safeError(error as Error); throw error as Error; }
       if (!this.ownerCurrent() || this.currentPage() !== page) return;
       if (!admit()) {
@@ -1032,7 +1180,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
   private handleLegacyResult(page: ExtensionUIPageState, result: ExtensionViewRecord, actionKey: string, values: ExtensionViewRecord): void {
     this.storeLineResult(page, actionKey, Wire.text(values, 'path'), Wire.text(values, 'side'), Wire.object(result, 'lines'));
     const toast = Wire.text(result, 'toast'); if (toast) this.notice = toast;
-    const address = Wire.text(result, 'open_url'); if (address && secureWebURL(address)) this.callbackLink(address);
+    this.openPageLink(Wire.text(result, 'open_url'));
     const push = Wire.object(result, 'push');
     if (Object.keys(push).length) this.pushPage(Wire.text(push, 'ui', page.ui), Wire.text(push, 'state'), Wire.text(push, 'title'));
     else if (Wire.bool(result, 'pop')) this.popPage(true);
@@ -1118,7 +1266,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
     if (current?.stream && current.snapshot) {
       const request = this.makeLifecycle('suspend', current); if (request) this.sendLifecycle(request, 'suspend', current.key);
     }
-    const page = new ExtensionUIPageState(ui, state, title); page.stream = !!this.client?.features.includes(STREAM_FEATURE) && !this.compact;
+    const page = new ExtensionUIPageState(ui, state, title); page.stream = !!this.client?.features.includes(STREAM_FEATURE) && !this.compact && !this.healthIntakePage;
     this.stack.push(page); this.streamStackDepth = this.stack.length; this.pageTitle = title || ui;
     this.view = { sections: [] }; this.viewVersion = 0; this.revision++; this.loading = true;
     if (page.stream) this.openCurrent().catch((error: Error) => this.error = this.safeError(error)); else this.renderPage(page).catch((error: Error) => this.error = this.safeError(error));

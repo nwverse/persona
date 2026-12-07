@@ -1,12 +1,17 @@
 package node
 
 import (
+	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestProcHelper is the child TestListWinProcsReadsTheChild reads: it waits until killed.
@@ -120,11 +125,65 @@ func TestPickEnvAndNames(t *testing.T) {
 		{[]string{`C:\Program Files\nodejs\node.exe`, `C:\npm\node_modules\@anthropic-ai\claude-code\cli.js`}, "claude"},
 		{[]string{`C:\Program Files\nodejs\node.exe`, `C:\npm\node_modules\@openai\codex\bin\codex.js`}, "codex"},
 		{[]string{`C:\tools\codex.exe`}, "codex"},
+		// npm's shim left as argv[0] by a launcher that names it (#23170).
+		{[]string{`C:\Users\A B\AppData\Roaming\npm\codex.cmd`, "resume", "t1"}, "codex"},
+		{[]string{`C:/Users/A B/AppData/Roaming/npm/codexcli/codex.cmd`}, "codex"},
+		{[]string{`CODEX.CMD`}, "codex"},
+		{[]string{`C:\tools\codex.bat`}, "codex"},
+		{[]string{`C:\Users\A B\AppData\Roaming\npm\claude.cmd`}, "claude"},
 		{[]string{`C:\Program Files\nodejs\node.exe`, `server.js`}, ""},
 	} {
 		if got := agentOfCmd(c.argv); got != c.want {
 			t.Errorf("agentOfCmd(%q) = %q, want %q", c.argv, got, c.want)
 		}
+	}
+}
+
+func TestReadMemRejectsPartialRead(t *testing.T) {
+	read := func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error {
+		return errors.New("partial copy")
+	}
+	if _, err := readMemWith(read, 1, 1, 8); !errors.Is(err, errIncompleteWinProcRead) {
+		t.Fatalf("error %v is not an incomplete process read", err)
+	}
+	read = func(_ windows.Handle, _ uintptr, _ *byte, size uintptr, got *uintptr) error {
+		*got = size - 1
+		return nil
+	}
+	if _, err := readMemWith(read, 1, 1, 8); !errors.Is(err, errIncompleteWinProcRead) {
+		t.Fatalf("short count %v is not an incomplete process read", err)
+	}
+}
+
+func TestReadUnicodeStringRejectsIncompleteRead(t *testing.T) {
+	var us windows.NTUnicodeString
+	b := make([]byte, unsafe.Sizeof(us))
+	for _, tc := range []struct {
+		name string
+		n    uint16
+		read []byte
+	}{
+		{"odd bytes", 3, []byte{1, 2, 3}},
+		{"short bytes", 4, []byte{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary.LittleEndian.PutUint16(b[unsafe.Offsetof(us.Length):], tc.n)
+			got, err := readUnicodeStringWith(func(uintptr, uintptr) ([]byte, error) { return tc.read, nil }, b, 0)
+			if got != "" || !errors.Is(err, errIncompleteWinProcRead) {
+				t.Fatalf("read %q, error %v", got, err)
+			}
+		})
+	}
+}
+
+func TestParseWinCommandLineRejectsIncompleteInput(t *testing.T) {
+	for _, commandLine := range []string{"", "claude.exe\x00 --resume"} {
+		if _, err := parseWinCommandLine(commandLine); !errors.Is(err, errIncompleteWinProcRead) {
+			t.Errorf("command line %q: error %v", commandLine, err)
+		}
+	}
+	if argv, err := parseWinCommandLine(`"C:\Program Files\claude.exe" --resume`); err != nil || len(argv) != 2 {
+		t.Fatalf("valid command line: argv %q, error %v", argv, err)
 	}
 }
 

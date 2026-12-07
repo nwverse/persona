@@ -61,15 +61,16 @@ A new line is written when usage changes too. A `null` `goal` means cleared. The
 far along an agent is without reading its transcript and without the agent reporting (#5271's report, when there is
 one, is more specific).
 
-- **Parsing** (`transcript/plan.go`): `Meta.Plan` (`proto.PlanInfo {done, total, current, at}`) is rebuilt from the
+- **Parsing** (`transcript/plan.go`): `Meta.Plan` (`proto.PlanInfo {done, total, current, at, items?}`) is rebuilt from the
   plan tools' successful results with the same logic as the folded runs' task lists (`fold_tasks.go`
   `foldTaskSnapshots`): `TodoWrite` replaces the todo items, `TaskList` the task items, `TaskCreate` / `TaskUpdate`
   merge into an item by id, a `deleted` task goes, and a failed call changes nothing. `done` counts the `completed`
   items, `total` all of them, `current` is the first `in_progress` item's `activeForm` (else its subject) on one line,
   clipped to 120 characters. With no item in progress `current` is empty: the next pending item is not what the agent
   is doing. A list whose items are all done stays as "N/N" until the next one; an empty list is no plan. `at` moves only
-  when done, total or current change. Subagents' calls (sidechain lines) and Codex rollouts are left out (Codex's
-  `update_plan` may follow later).
+  when done, total or current change. Subagents' sidechain calls are excluded. Codex rollout parsing also accepts a native `plan_update` event or a
+  successful `update_plan` response. It emits the same todo snapshot and coalesces the two records when they describe
+  the same revision.
 - **node**: a `TodoWrite` is often far back in a long turn, so the plan is read by the same `bgScan` as the goal. Its
   markers are the call lines (`"name":"TodoWrite"`, `"TaskCreate"`, `"TaskUpdate"`, `"TaskList"`); a result line does
   not name its tool, so the scan also parses lines holding the id of a call still waiting for its result
@@ -122,7 +123,10 @@ right after the start comes behind it. Codex takes `/goal` at once, also mid-tur
 ```
 
 The node confirms the goal from that line with a bounded wait, not from the screen: the thread is new, so a goal updated
-after `/goal` went in is this one. Its objective is usually the typed text; a long one (the cap is 2000 characters) goes
+after `/goal` went in is this one. That line also confirms the command left the input box: the node does not wait
+for an empty composer first, so a command Codex still shows in the box after taking it, or another view (the transcript
+pager, a dialog) over the composer, does not hide a goal the rollout recorded (#22747). Only this thread's rollout counts,
+and only a goal written after the command; anything else leaves the submission uncertain. Its objective is usually the typed text; a long one (the cap is 2000 characters) goes
 in as a paste, and Codex may keep it as a paste placeholder or a file reference instead, which the node logs. Only short
 objectives were checked by hand. When a turn ends with the goal still active, Codex starts the next one itself
 (`task_started` with `turn_attribution.turn_trigger: "goal"`). Checked 2026-11-18 with Codex 0.169 in a herdr pane:
@@ -140,10 +144,38 @@ ever shows a goal Codex itself recorded. Before the text is typed the pane is ch
 engine switch leaves the goal with the old thread), and the rollout itself is read once more for a native goal, so a
 confirmation the background scan has not caught up with still suppresses the fallback; a goal that starts with `/` is
 left alone, since Codex would run it as a command. There is no text fallback when the `/goal` command may still sit in the
-input box (the two would go as one message), when the thread's rollout is unknown, or on a screenless host — those
+input box (neither an empty composer nor the rollout confirmed it; the two would go as one message), when the thread's rollout is unknown, or on a screenless host — those
 stay log-only, and a fallback that cannot be delivered or read back is logged too. No outcome ever fails the start.
 The confirmation recheck and the text send are not atomic: a native goal recorded in the small gap between them leaves
 both the goal and the same condition as a message, never two commands, which does not change what the Agent is asked.
+
+## Stopping continuations while an Agent waits
+
+With a Codex thread goal active, Codex starts the next turn by itself each time one ends. Codex's own rules let the
+model mark the goal blocked only after the same blocker has held for three goal turns, and never let it pause the goal
+on its own, so an Agent that waits on something outside (an observation window, CI, an approval, a quota reset) keeps
+being continued only to report the same wait again; each of those turns re-reads the whole context.
+
+The node therefore pauses such a goal itself (`server/internal/node/codex_goal_guard.go`). Whenever the session list
+sees a listed Codex session with an active or paused goal whose rollout has grown, it reads the rollout's last finished
+turns (`task_started` with its `turn_attribution.turn_trigger`, and `task_complete` or `turn_aborted` with the last
+agent message) and decides from the turn's Persona work report:
+
+- **Pause** (`/goal pause`) when the last finished turn, whatever started it, reports `Status: blocked` or names what it
+  waits on in a `Waiting:` line (`none`, `n/a` and an empty line wait on nothing), or when the last three turns were all
+  Codex's own continuations reporting `not_done` with the same Missing and Waiting lines (numbers ignored).
+  A structured task wait recorded by the manager also pauses the goal, even when the turn has no work report.
+- **Resume** (`/goal resume`) a goal the guard itself paused once a turn that was not a continuation, such as the wake
+  the Agent waited for (the hub's `wait_state` wake, supervision or a message), ends `not_done` and waits on nothing.
+  When a structured wait caused the pause, the manager must confirm that the wait has cleared before the guard resumes.
+- **Nothing** otherwise. Goals paused by the user or blocked or completed by Codex stay under Codex's control.
+
+The command is typed the way a start's goal is: under the session's typing lock (skipped, not waited for, while a
+send holds it), never onto a draft or into an open approval, and confirmed submitted. A manager advertising structured
+wait support is also queried on unchanged rollouts, at most once every five seconds during listing, for active goals
+or goals paused because of a structured wait. Older managers continue to use the work report path. Only a Codex whose rollout names 0.172 or
+later gets the commands (its usage line is `/goal [<objective>|clear|edit|pause|resume]`); an older one is left alone
+and the decision is logged.
 
 ## Screenshots
 

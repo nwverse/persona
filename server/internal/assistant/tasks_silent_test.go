@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -65,7 +67,7 @@ func TestTaskTurnEndWithoutOutputIsInterrupted(t *testing.T) {
 			f.setItems(c.items...)
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: cmp.Or(c.agent, "claude"),
 				Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-			s.taskWorking(ctx, "box", "s1")
+			s.taskWorking(ctx, "box", "s1", startRow{})
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: cmp.Or(c.agent, "claude"),
 				Status: proto.StatusDone, State: cmp.Or(c.endState, proto.StateUnread), TurnError: c.turnError, LastText: c.lastText, UpdatedAt: time.Now()})
 			s.taskTurnEnded(ctx, "box", "s1")
@@ -114,33 +116,6 @@ func TestSilentTurn(t *testing.T) {
 			t.Errorf("%s: silentTurn = %v", c.name, got)
 		}
 	}
-}
-
-// newFleetTaskTest is newQuietService with the fleet on and no database: the manager lists the machines' sessions
-// itself (decorateInventory), as a hub with the manager split off does. The main conversation conv1 is on server; a
-// task's agent starts as s1 on box.
-func newFleetTaskTest(t *testing.T) *fleetTest {
-	t.Helper()
-	return fleetTaskTest(t, newFleetTestNoStore(t))
-}
-
-// fleetTaskTest is newFleetTaskTest on ft (with a store or none).
-func fleetTaskTest(t *testing.T, ft *fleetTest) *fleetTest {
-	t.Helper()
-	old := quietNoticeDelay
-	quietNoticeDelay = 30 * time.Millisecond
-	t.Cleanup(func() { quietNoticeDelay = old })
-	ft.d.add("box", "box")
-	ft.d.add("server", "server")
-	ft.f.sessions["box"], ft.f.sessions["server"] = nil, nil
-	ft.f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	withSettings(t, ft.f, ft.s)
-	shortSupervise(t, ft.s)
-	ft.f.hello.Assistant.MachineID = "server"
-	setSettings(t, ft.s, func(v *Settings) { v.Main = "conv1" })
-	ft.f.known["conv1"] = true
-	ft.sessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle})
-	return ft
 }
 
 // A task Agent's turn with no output at all is not shown as done, on the Agent's row, in the task's state the apps
@@ -525,13 +500,28 @@ func TestQuietTurnTranscriptMovesDuringTheRead(t *testing.T) {
 	done.Status, done.Rev, done.UpdatedAt = proto.StatusDone, 2, time.Now()
 	moved := done
 	moved.Rev, moved.UpdatedAt = 3, done.UpdatedAt.Add(time.Second)
-	ft.f.hookReads(receiptHooks{after: func(n int) {
-		if n == 1 {
-			ft.d.setSessions("box", []proto.Session{moved}) // written to while the first read was on its way
+	var changed atomic.Bool
+	ft.f.hookReads(receiptHooks{afterCall: func(call DeviceCall) {
+		// Naming the agent also reads its transcript. Move the stopped row only as the receipt's
+		// single-turn request for this agent returns.
+		var request struct {
+			SessionID string `json:"session_id"`
+			Turns     int    `json:"turns"`
+			Lazy      bool   `json:"lazy_images"`
+		}
+		if call.Device != "box" || json.Unmarshal(call.Params, &request) != nil ||
+			request.SessionID != "s1" || request.Turns != 1 || request.Lazy {
+			return
+		}
+		if current, ok := ft.d.Session("box", "s1"); ok && current.Rev == done.Rev && changed.CompareAndSwap(false, true) {
+			ft.d.setSessions("box", []proto.Session{moved})
 		}
 	}})
 	ft.sessions("box", done)
 	rb := receiptOf(t, s, "conv1", onlyTodo(s).ID, 1)
+	if !changed.Load() {
+		t.Fatal("the settled turn's transcript was never moved during its read")
+	}
 	if rb.Cause != causeNoOutput {
 		t.Fatalf("receipt %+v", rb)
 	}

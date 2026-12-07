@@ -1,12 +1,16 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // runtimeOf is the runtime that runs launcher name in a terminal host's start: the one offering it, unless the login
@@ -61,12 +65,48 @@ func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.S
 	return s, instead, err, true
 }
 
+const runtimeStartBudget = nodeproto.SessionStartSeconds * time.Second
+
+// runtimeStartTimeoutMS returns the remaining context deadline in milliseconds (>= 1)
+// so a runtime can bound pre-spawn waits and abort in-flight session creation before
+// the caller gives up.
+func runtimeStartTimeoutMS(ctx context.Context) int64 {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	ms := time.Until(deadline).Milliseconds()
+	if ms < 1 {
+		return 1
+	}
+	return ms
+}
+
 // runtimeStartOn starts a session in runtime h (session.start): the directory, the first message, the launcher picked
 // and what the form chose with it (model, permission mode, effort), the kind of agent a launcher it does not have
 // starts (agent_type, caps.same_kind), the session to continue. Fields are sent only when set: a runtime that knows
 // none of them still starts its own way. Its answer is the session and what it was asked for and does not run with
 // (instead: a runtime that runs only its own launchers says it), nil when it runs as asked.
 func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error) {
+	if p.Resume != "" || p.SessionID != "" {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.Resume, p.Cwd); isGuest {
+		if isRoom {
+			return nil, nil, errRoomRecord
+		}
+		return nil, nil, errGuestAgent
+	}
+	if p.SessionID != "" {
+		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, p.Cwd); isGuest {
+			if isRoom {
+				return nil, nil, errRoomRecord
+			}
+			return nil, nil, errGuestAgent
+		}
+	}
 	if p.PermissionMode == "plan" {
 		// Only a runtime that promises read-only starts (caps.readonly) gets one: without that promise its provider
 		// may ignore the mode, or fall back to a writable one.
@@ -77,10 +117,12 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, readonlyStartUnsupported()
 		}
 	}
-	if p.AgentType != "" && !sameKind(h) {
-		p.AgentType = "" // only a runtime that runs a launcher it lacks by its kind is told the kind
+	if p.AgentType != "" && !sameKind(h) && h.id() != t3codeRuntimeID {
+		// only a runtime that runs a launcher it lacks by its kind is told the kind, and T3 Code's bridge, which picks
+		// its provider by it
+		p.AgentType = ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, runtimeStartBudget)
 	defer cancel()
 	params := map[string]any{"cwd": p.Cwd, "prompt": p.Prompt}
 	for k, v := range map[string]string{"launcher": p.Launcher, "model": p.Model, "permission_mode": p.PermissionMode,
@@ -99,6 +141,29 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.OpenElsewhere {
 		params["open_elsewhere"] = true
 	}
+	if p.DeferMCP {
+		params["defer_mcp"] = true
+	}
+	if h.agent() == agyAgent {
+		if err := p.Orchestrator.Validate(); err != nil {
+			return nil, nil, refusal("invalid_orchestrator_model", err.Error(), nil)
+		}
+		if orch := p.Orchestrator.Normalized(); orch != nil {
+			if p.Model != "" && !proto.IsOrchestratorModelID(p.Model) {
+				return nil, nil, refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+			}
+			params["orchestrator"] = orch
+		}
+		ch, err := n.agyChannelFor(ctx, p.Launcher)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ch != nil {
+			params["channel"] = ch
+		}
+	} else if !p.Orchestrator.Empty() {
+		return nil, nil, errRuntimeUnsupported(h.label(), "Orchestrator")
+	}
 	var res struct {
 		Session json.RawMessage     `json:"session"`
 		Instead *proto.StartInstead `json:"instead"`
@@ -107,15 +172,53 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		h.mu.Lock()
 		supported := h.hello.Caps.BackendWorkspaceRoot
 		h.mu.Unlock()
-		if !supported {
+		if !supported && !b.taskDispatch {
 			return nil, nil, refusal("backend_workspace_unsupported", "This runtime cannot start in a prepared task directory.", nil)
 		}
-		params["backend_workspace_root"] = true
+		if supported {
+			params["backend_workspace_root"] = true
+		}
 		if err := b.beforeDispatch(p.SessionID); err != nil {
 			return nil, nil, err
 		}
 	}
-	if err := h.peer.Call(ctx, "session.start", params, &res); err != nil {
+	// The ordinary runtime inventory is self-reported. Authorize protected
+	// input only for a fresh session ID chosen here or supplied by the manager.
+	var binding *runtimeInputBinding
+	inputSession := p.SessionID
+	if p.Resume == "" && h.reportsInput() {
+		if inputSession == "" {
+			inputSession = newUUID()
+		}
+		if runtimeIDRe.MatchString(inputSession) && !n.hasOwnSession(inputSession) && !n.isAssistantSession(inputSession) {
+			binding = n.runtimes.beginInputStart(h, inputSession)
+			if binding != nil {
+				params["session_id"], params["input_binding"] = inputSession, binding.proof
+				defer n.runtimes.finishInputStart(inputSession, binding)
+			}
+		}
+	}
+	sentAt := time.Now()
+	if p.SessionID != "" && p.Prompt != "" {
+		n.ttft.arm(p.SessionID, sentAt, "")
+	}
+	if ms := runtimeStartTimeoutMS(ctx); ms > 0 {
+		params["timeout_ms"] = ms
+	}
+	// A workspace retry relies on the durable launch receipt. Keep its lock
+	// briefly after cancellation so a crossed success or refusal can settle it.
+	var grace time.Duration
+	if backendLaunchFrom(ctx) != nil {
+		grace = 2 * time.Second
+	}
+	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		if grace > 0 && (errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) {
+			return nil, nil, refusal("backend_workspace_start_refused", err.Error(), nil)
+		}
+		if p.SessionID != "" && p.Prompt != "" && !maybeDelivered(err) {
+			n.ttft.disarm(p.SessionID, sentAt)
+		}
+		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
 		return nil, nil, err
 	}
 	var s proto.Session
@@ -128,11 +231,116 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		}
 		_ = json.Unmarshal(res.Session, &row)
 	}
+	if p.Resume == "" && runtimeIDRe.MatchString(s.SessionID) {
+		n.recordAgyRuntimeStart(h, &s, p)
+		if !h.isDaemon() && s.StartError == "" {
+			transcript := row.Transcript
+			if !namesTranscript(s.SessionID, transcript) || n.transcriptPath(transcript) == "" {
+				transcript = ""
+			}
+			n.recordRuntimeStart(h, &s, p, transcript)
+			s.StartedByPersona = true
+		}
+	}
 	started, err := n.listStarted(h, s, row.Transcript)
 	if err != nil {
 		return nil, nil, err
 	}
+	if binding != nil && started.SessionID == inputSession {
+		n.runtimes.mu.Lock()
+		binding.confirmed = true
+		n.runtimes.mu.Unlock()
+	}
+	if p.Prompt != "" && started.SessionID != "" && p.SessionID == "" {
+		n.ttft.armIfUnarmed(started.SessionID, sentAt, "")
+	}
 	return started, cleanInstead(res.Instead), nil
+}
+
+// recordAgyRuntimeStart persists an explicit permission mode chosen when Persona starts a non-assistant Antigravity
+// companion session. The companion keeps per-session modes in memory only, so without a persisted record a companion,
+// node or machine restart falls back to local settings.json (losing bypassPermissions or escalating read-only plan).
+// Starts that left permission_mode empty keep no mode override so they continue to follow local settings.json.
+func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams) {
+	if h == nil || h.agent() != agyAgent || s == nil || s.SessionID == "" || n.state == nil {
+		return
+	}
+	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
+	if p.PermissionMode == "" && !managedAgy {
+		return
+	}
+	mode := ""
+	if p.PermissionMode != "" {
+		mode = cmp.Or(s.PermissionMode, p.PermissionMode)
+	}
+	autoDegraded := p.PermissionMode == "auto" && s.PermissionMode == proto.ModeBypass
+	if autoDegraded {
+		s.AutoDegraded = true
+		n.setAutoDegraded(s.SessionID, true)
+	} else if p.PermissionMode != "" {
+		n.setAutoDegraded(s.SessionID, false)
+	}
+	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
+	if n.state.update(s.SessionID, func(st *sessionState) bool {
+		changed := false
+		if mode != "" && st.AppMode != mode {
+			st.AppMode = mode
+			changed = true
+		}
+		if p.PermissionMode != "" && st.AutoDegraded != autoDegraded {
+			st.AutoDegraded = autoDegraded
+			changed = true
+		}
+		if managedAgy && st.Launcher != launcher {
+			st.Launcher = launcher
+			changed = true
+		}
+		if h.remoteAgent() && !st.RemoteAgent {
+			st.RemoteAgent = true
+			changed = true
+		}
+		return changed
+	}) {
+		return
+	}
+	n.state.put(s.SessionID, sessionState{
+		Launcher:     launcher,
+		Cwd:          cmp.Or(s.Cwd, p.Cwd),
+		Model:        cmp.Or(s.Model, p.Model),
+		ModelEffort:  cmp.Or(s.Effort, p.Effort),
+		AppMode:      mode,
+		AutoDegraded: autoDegraded,
+		RemoteAgent:  h.remoteAgent(),
+		StartedAt:    time.Now().UTC(),
+	})
+}
+
+// recordRuntimeStart remembers a new local companion session even when later runtime inventories omit its origin.
+// Only engine runtimes get an EngineRuntime binding, which also lets them resume an unlisted Agent without a transcript.
+func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeStartParams, transcript string) {
+	if n.state == nil {
+		return
+	}
+	if n.state.update(s.SessionID, func(st *sessionState) bool {
+		changed := false
+		if h.remoteAgent() && !st.RemoteAgent {
+			st.RemoteAgent = true
+			changed = true
+		}
+		if transcript != "" && st.LaunchTranscript == "" {
+			st.LaunchTranscript = transcript
+			n.state.indexStartAlias(s.SessionID, transcript)
+			changed = true
+		}
+		return changed
+	}) {
+		return
+	}
+	engine := engineRuntimes[h.id()]
+	n.state.put(s.SessionID, sessionState{
+		Launcher: cmp.Or(s.Launcher, p.Launcher), Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC(),
+		EngineRuntime: engine, RemoteAgent: h.remoteAgent(), LaunchTranscript: transcript,
+	})
 }
 
 // listStarted lists a session h just started right away, before the runtime's next runtime.sessions, so the chat
@@ -168,9 +376,14 @@ func (n *Node) listStarted(h *runtimeConn, started proto.Session, transcript str
 	}
 	h.mu.Unlock()
 	b.recomputeOwners()
+	h.mu.Lock()
+	if h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent {
+		b.markRemoteLocked(s.SessionID)
+	}
 	if startedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
 		b.remember(h, s.SessionID, time.Now())
 	}
+	h.mu.Unlock()
 	b.noteStarted(h, s.SessionID, time.Now())
 	var tell *runtimeConn // runs it already, and is to hear that the hub started it (runtime.driven)
 	if o := b.owner[s.SessionID]; o != nil && o != h {
@@ -193,7 +406,7 @@ func (n *Node) listStarted(h *runtimeConn, started proto.Session, transcript str
 	if tell != nil && tell.peer != nil {
 		_ = tell.peer.Notify("runtime.driven", map[string]any{"session_id": s.SessionID})
 	}
-	n.publish(n.sessionList(context.Background(), false))
+	awaitList(n.publishSessionsSoon())
 	return &s, nil
 }
 

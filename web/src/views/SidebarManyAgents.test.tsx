@@ -23,6 +23,7 @@ const { intersections, sizes } = vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
   return { intersections, sizes };
 });
+import { t } from "../i18n";
 import { buildMachineTree } from "../lib/herdr-tree";
 import { buildTodoTree } from "../lib/todo-tree";
 import type { Machine, Session } from "../lib/types";
@@ -86,7 +87,7 @@ describe("a long list of Agents", () => {
   it("mounts no rows under a folded group", async () => {
     localStorage.setItem("fold:todo:none", "1");
     const tree = buildTodoTree(many, machines, [], { spaces: [], sessions: [] }, Date.now());
-    act(() => root.render(<TodoTreeView tree={tree} machines={machines} activeKey="" {...stable} />));
+    act(() => root.render(<TodoTreeView tree={tree} activeKey="" {...stable} />));
     await settle();
     expect(host.querySelector('[data-tree-branch="todo:none"] button[aria-expanded]')!.getAttribute("aria-expanded")).toBe("false");
     // before, all 400 were there under the fold, inert
@@ -100,7 +101,7 @@ describe("a long list of Agents", () => {
   it("draws a bounded number of an open group's rows, and keeps the rest's place", async () => {
     localStorage.setItem("fold:todo:none", "0");
     const tree = buildTodoTree(many, machines, [], { spaces: [], sessions: [] }, Date.now());
-    act(() => root.render(<TodoTreeView tree={tree} machines={machines} activeKey="" {...stable} />));
+    act(() => root.render(<TodoTreeView tree={tree} activeKey="" {...stable} />));
     await settle();
     // the first rows and the last, a box for each part between: before, all 400 rows were drawn at once
     expect(agentLinks()).toHaveLength(HEAD + 1);
@@ -115,14 +116,14 @@ describe("a long list of Agents", () => {
   it("draws the open Agent's row and the parts beside it wherever it is", async () => {
     localStorage.setItem("fold:todo:none", "0");
     const tree = buildTodoTree(many, machines, [], { spaces: [], sessions: [] }, Date.now());
-    act(() => root.render(<TodoTreeView tree={tree} machines={machines} activeKey="s:m1/s300" {...stable} />));
+    act(() => root.render(<TodoTreeView tree={tree} activeKey="s:m1/s300" {...stable} />));
     await settle();
     const shown = agentLinks().map((a) => a.getAttribute("href"));
     expect(shown).toContain("/s/m1/s300");
     expect(shown.length).toBeLessThanOrEqual(HEAD + 3 * PART + 1);
     // a herdr Agent's page moves on to its tab's address, which no row here holds: its row stays for the second
     // scroll to it
-    act(() => root.render(<TodoTreeView tree={tree} machines={machines} activeKey="t:m1/w1/t1" {...stable} />));
+    act(() => root.render(<TodoTreeView tree={tree} activeKey="t:m1/w1/t1" {...stable} />));
     await settle();
     expect(agentLinks().map((a) => a.getAttribute("href"))).toContain("/s/m1/s300");
   });
@@ -130,7 +131,7 @@ describe("a long list of Agents", () => {
   it("keeps the part holding the keyboard's focus and the next one drawn", async () => {
     localStorage.setItem("fold:todo:none", "0");
     const tree = buildTodoTree(many, machines, [], { spaces: [], sessions: [] }, Date.now());
-    act(() => root.render(<TodoTreeView tree={tree} machines={machines} activeKey="" {...stable} />));
+    act(() => root.render(<TodoTreeView tree={tree} activeKey="" {...stable} />));
     await settle();
     // Tab reaches the last of the first rows: the next part is there for the next Tab
     const last = agentLinks()[HEAD - 1]!;
@@ -149,6 +150,12 @@ describe("a long list of Agents", () => {
     const tabLinks = () => [...host.querySelectorAll<HTMLAnchorElement>('a[href^="/t/"]')];
     const draw = (activeKey: string) => act(() => root.render(<MachineSection m={m!} machines={machines} activeKey={activeKey} mutes={{ spaces: [], sessions: [], allowed: [] }} onSpaceMenu={() => {}} onNodeMenu={() => {}} {...stable} />));
     draw("");
+    await settle();
+    // a workspace where nothing goes on sits under the computer's folded Idle spaces, which mounts none of its rows
+    const idleSpaces = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent === t("sidebar.idle_spaces", { count: 1 }))!;
+    expect(idleSpaces.getAttribute("aria-expanded")).toBe("false");
+    expect(tabLinks()).toHaveLength(0);
+    act(() => idleSpaces.click());
     await settle();
     // before, its 400 tabs were drawn at once whatever the grouping's windowing did elsewhere
     expect(tabLinks()).toHaveLength(HEAD + 1);

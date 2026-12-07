@@ -95,5 +95,11 @@ private fun MachineSpacesPage(route: MachineSpacesRoute, model: AgentsViewModel,
             model.opened(row)
             navigator.navigate(ChatRoute(row.session.machineId, row.session.sessionId))
         },
+        sessions = page.sessions,
+        spaceOrder = page.pagination.spaceOrder,
+        onOpenSide = { row, side ->
+            model.opened(row)
+            navigator.navigate(ChatRoute(side.machineId, side.sessionId))
+        },
     )
 }

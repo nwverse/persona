@@ -57,9 +57,6 @@ nonisolated extension VoiceLine {
     /// How many of the call's captions a reconnect hands back (`history`).
     static let historyLines = 40
 
-    private static let contextBlock = try! NSRegularExpression(
-        pattern: "<" + HubNaming.contextPattern + #"\b[^>]*>[\s\S]*?</"# + HubNaming.contextPattern + ">")
-
     /// The conversation's last three turns as `start.recent`: what the user and the agent wrote, nothing else (tool calls,
     /// thinking and notices stay out; the extension says 「用了 Bash」 itself when it reads them), context blocks taken out,
     /// each line cut to 300 characters. The extension fetches them itself when this is empty.
@@ -77,8 +74,7 @@ nonisolated extension VoiceLine {
 
     /// Text without the app's context blocks, its runs of blank space made one.
     static func clean(_ raw: String) -> String {
-        let ns = raw as NSString
-        let bare = contextBlock.stringByReplacingMatches(in: raw, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        let bare = HubNaming.stripContextBlocks(raw, replacement: " ", trimTrailingWhitespace: false)
         return bare.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -223,11 +219,26 @@ nonisolated enum VoiceLink: Equatable, Sendable {
     }
 }
 
+/// Where one of the voice's replies begins or ends, as the extension says (`reply` frame, feature `reply`, #14932): the
+/// jitter buffer then needs no silence to tell (`VoicePlayout`, #14933). An extension without the feature sends none.
+nonisolated enum VoiceReplyEdge: Equatable, Sendable {
+    case start, end
+    case other(String)
+
+    init(wire: String) {
+        switch wire {
+        case "start": self = .start
+        case "end": self = .end
+        default: self = .other(wire)
+        }
+    }
+}
+
 /// The `code` of an `error` frame (docs/assistant/voice.md 3.3).
 nonisolated enum VoiceErrorCode: Equatable, Sendable {
     case noUpstream, upstreamForbidden, upstreamUnavailable, upstreamFailed
     case targetGone, targetReadOnly, targetForbidden
-    case machineOffline, modelUnavailable
+    case machineOffline, modelUnavailable, textNotSent
     /// A meeting call whose target is not that recording's room, or a room that isn't `ready` (#3862 phase 4).
     case notMeetingRoom
     /// An ordinary call bound to a room: a room takes only meeting calls (#3862 phase 4).
@@ -245,6 +256,7 @@ nonisolated enum VoiceErrorCode: Equatable, Sendable {
         case "target_forbidden": self = .targetForbidden
         case "machine_offline": self = .machineOffline
         case "model_unavailable": self = .modelUnavailable
+        case "text_not_sent": self = .textNotSent
         case "not_meeting_room": self = .notMeetingRoom
         case "meeting_room": self = .meetingRoom
         default: self = .other(wire)
@@ -270,6 +282,8 @@ nonisolated struct VoiceReady: Equatable, Sendable {
     var model: String?
     var voice: String?
     var target: VoiceTargetInfo?
+    /// Absent when the extension doesn't send audio capabilities.
+    var streamingTTS: Bool? = nil
 }
 
 nonisolated struct VoiceTranscript: Equatable, Sendable {
@@ -293,6 +307,8 @@ nonisolated enum VoiceFrame: Equatable, Sendable {
     case run(VoiceRun)
     case ask(VoiceAsk)
     case link(VoiceLink)
+    /// A reply of the voice begins or ends (protocol 2, feature `reply`).
+    case reply(VoiceReplyEdge)
     case error(VoiceFailure)
     case other(type: String)
 
@@ -310,7 +326,7 @@ nonisolated enum VoiceFrame: Equatable, Sendable {
                                      inputRate: rate(o["input_rate"]) ?? defaultInputRate,
                                      outputRate: rate(o["output_rate"]) ?? defaultOutputRate,
                                      model: str(o["model"]), voice: str(o["voice"]),
-                                     target: target(o["target"])))
+                                     target: target(o["target"]), streamingTTS: o["streaming_tts"]?.bool))
         case "clear":
             return .clear
         case "transcript":
@@ -332,6 +348,8 @@ nonisolated enum VoiceFrame: Equatable, Sendable {
             return .ask(VoiceAsk(interactionID: id, state: VoiceAskState(wire: str(o["state"]) ?? ""), by: str(o["by"])))
         case "link":
             return .link(VoiceLink(wire: str(o["state"]) ?? ""))
+        case "reply":
+            return .reply(VoiceReplyEdge(wire: str(o["state"]) ?? ""))
         case "error":
             return .error(VoiceFailure(code: str(o["code"]).map(VoiceErrorCode.init(wire:)), message: str(o["message"]) ?? "",
                                        fatal: o["fatal"]?.bool ?? false))
@@ -422,6 +440,10 @@ nonisolated enum VoiceMessage {
 
     /// Stops what the voice is saying (not the agent).
     static let interrupt = #"{"type":"interrupt"}"#
+
+    static func echoCancellation(_ on: Bool) -> String {
+        on ? #"{"type":"audio_capabilities","echo_cancellation":true}"# : #"{"type":"audio_capabilities","echo_cancellation":false}"#
+    }
 
     /// Says a sentence by typing it: the same as speaking it.
     static func text(_ text: String) -> String {
@@ -549,7 +571,8 @@ nonisolated enum VoiceMessage {
 
 /// Where the call's socket goes: the extension's `/ws` under `/api/v1/extensions` (`/api/v1/plugins` on a hub from before
 /// the rename), through the app's current way to the group's hub (`APIClient.url`: its SSH tunnel when it uses one), with
-/// the device's token. As `RFBWebSocket` opens the Screen Sharing relay.
+/// the device's token and the manager the client names (`X-Persona-Manager`, `APIClient.voiceManager`: the extension's on
+/// another manager than the default, none for the default's). As `RFBWebSocket` opens the Screen Sharing relay.
 nonisolated enum VoiceEndpoint {
     static func url(_ api: APIClient, extensionID: String) -> URL {
         let http = api.url(api.extensionPath("/\(extensionID)/ws"))
@@ -561,6 +584,7 @@ nonisolated enum VoiceEndpoint {
     static func request(_ api: APIClient, extensionID: String) -> URLRequest {
         var req = URLRequest(url: url(api, extensionID: extensionID), timeoutInterval: 15)
         api.config.authorize(&req)
+        for (name, value) in api.routing(api.extensionPath("/\(extensionID)/ws"), [:]) { req.setValue(value, forHTTPHeaderField: name) }
         return req
     }
 }

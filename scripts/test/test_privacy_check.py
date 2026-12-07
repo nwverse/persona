@@ -217,6 +217,22 @@ class AddressHintTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.TestCase):
+    def test_build_config_override_cannot_read_hub_credentials(self):
+        with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
+            home = Path(temp)
+            runtime = home / ".persona"
+            runtime.mkdir()
+            config = runtime / "hub.json"
+            config.write_text('{"token":"fixture-runtime-value"}')
+            alias = home / "build.json"
+            alias.symlink_to(config)
+            overrides = {"XDG_CONFIG_HOME": str(home / ".config"), "PERSONA_CONFIG": str(config),
+                         pc.CONFIG_ENV[1]: str(alias)}
+            with patch.dict(os.environ, overrides), patch.object(pc, "HOME", str(home)):
+                with patch.object(pc, "open", wraps=open, create=True) as opened:
+                    pc.config_values()
+                self.assertTrue({str(config), str(alias)}.isdisjoint(call.args[0] for call in opened.call_args_list))
+
     def test_both_config_and_private_word_profiles_are_scanned(self):
         with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
             home = Path(temp)
@@ -358,10 +374,12 @@ class OrdinaryWordTests(unittest.TestCase):
     WORD = "attic"  # a made-up machine id
     CODE = ['attic := os.Getenv("PERSONA_ATTIC")', "// the attic machine runs the node", "let attic_id = attic"]
 
-    def scan(self, config, words):
+    def scan(self, config, words, home_name=None):
         """pc.term_sources() with only this config and private-words.txt on the machine."""
         with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
             home = Path(temp)
+            if home_name:
+                home /= home_name
             directory = home / ".config/persona"
             directory.mkdir(parents=True)
             (directory / "config.json").write_text(json.dumps(config))
@@ -427,6 +445,16 @@ class OrdinaryWordTests(unittest.TestCase):
                          "private value (5 chars) from config hub.machine, config machines.id, config machines.ssh")
         self.assertEqual(pc.private_kind("attic-team", sources), "private value (10 chars) from private-words.txt")
         self.assertEqual(pc.private_kind("other-value", sources), "private value (11 chars)")
+
+    def test_the_published_persona_service_account_home_is_not_private(self):
+        sources = self.scan({}, "", home_name="persona")[0]
+        self.assertNotIn("/home/persona", sources)
+        self.assertNotIn("/Users/persona", sources)
+
+    def test_another_users_home_is_still_private(self):
+        sources = self.scan({}, "", home_name="alice")[0]
+        self.assertEqual(sources["/home/alice"], ["the home directory"])
+        self.assertEqual(sources["/Users/alice"], ["the home directory"])
 
     def test_a_key_that_holds_a_value_is_not_printed(self):
         bundle = "com.zorblax.persona"  # a made-up bundle id
@@ -1309,6 +1337,25 @@ class PublicAdministratorTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assert_private(self.scan())
 
+    def test_reference_line_among_the_generated_owner_block_still_authorizes(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"]
+                          + "# BEGIN persona-core (generated from schema/core-paths.txt by scripts/hooks/codeowners.py; do not edit)\n"
+                          + "/.github/CODEOWNERS @reviewer-one\n"
+                          + "/server/ @reviewer-one @reviewer-two\n"
+                          + "# END persona-core\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test generated owner block")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_two_published_reference_lines_authorize_nothing(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"] + "/docs/SUPER_RULES.md @another-admin\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test conflicting reference lines")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assert_private(self.scan())
+
     def test_unreadable_published_evidence_fails_closed(self):
         errors = (OSError("unavailable"), subprocess.CalledProcessError(1, "git"),
                   subprocess.TimeoutExpired("git", 10))
@@ -1592,6 +1639,46 @@ class RangeAndPushTests(unittest.TestCase):
                 self.assert_refused_cleanly(result, "refs/heads/" + branch)
                 self.assertIn(hit + ": private value", result.stderr)
 
+    SHOTS_HINT = ('pre-push: refused %s: screenshots never get a branch of their own; show them in the PR '
+                  '(docs/operations/collaboration.md, "Screenshots in PRs")')
+
+    def remote_has(self, remote, ref):
+        return self.run_command("git", "--git-dir", str(remote), "rev-parse", "--verify", "-q", ref).returncode == 0
+
+    def test_pre_push_refuses_screenshot_branches_with_one_line(self):
+        remote = self.root / "remote.git"
+        self.run_command("git", "init", "-q", "--bare", str(remote))
+        self.commit("clean.md", "nothing private here\n")
+        self.orphan("shots", "a clean picture\n")
+        for source, ref in (("shots", "refs/heads/artifacts/12-screenshots"), ("shots", "refs/heads/pr-assets/12"),
+                            ("topic", "refs/heads/pr-assets/12/dark"), ("topic", "refs/heads/artifacts/x")):
+            with self.subTest(ref=ref):
+                result = self.run_command("git", "push", "-q", str(remote), "%s:%s" % (source, ref))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual([l for l in result.stderr.splitlines() if l.startswith("pre-push:")],
+                                 [self.SHOTS_HINT % ref])
+                self.assertFalse(self.remote_has(remote, ref))
+        # One screenshot branch fails the whole push, without the privacy line for the clean branch beside it.
+        result = self.run_command("git", "push", "-q", str(remote), "topic", "shots:refs/heads/pr-assets/13")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([l for l in result.stderr.splitlines() if l.startswith("pre-push:")],
+                         [self.SHOTS_HINT % "refs/heads/pr-assets/13"])
+        self.assertFalse(self.remote_has(remote, "refs/heads/topic"))
+
+    def test_pre_push_lets_other_branches_and_screenshot_branch_deletions_through(self):
+        remote = self.root / "remote.git"
+        self.run_command("git", "init", "-q", "--bare", str(remote))
+        self.commit("clean.md", "nothing private here\n")
+        for ref in ("refs/heads/fix/12-pr-assets", "refs/heads/docs/artifacts/12", "refs/heads/artifacts"):
+            with self.subTest(ref=ref):
+                result = self.run_command("git", "push", "-q", str(remote), "topic:" + ref)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(self.remote_has(remote, ref))
+        self.git("push", "--no-verify", "-q", str(remote), "topic:refs/heads/pr-assets/12")  # one made before the rule
+        result = self.run_command("git", "push", "-q", str(remote), ":refs/heads/pr-assets/12")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.remote_has(remote, "refs/heads/pr-assets/12"))
+
     def test_range_with_unrelated_ends_scans_the_whole_head(self):
         self.orphan("shots", "a clean picture\n", message="clean")
         self.assertEqual(self.scan("--range", "HEAD..shots").returncode, 0)
@@ -1745,15 +1832,40 @@ class GitBatchTests(unittest.TestCase):
     def test_git_without_cat_file_z_reads_the_same_objects(self):
         # #3224: Git 2.30 (Debian 11) has no -z for cat-file; the requests go one per line instead
         names = [name for name in self.payloads if "\n" not in name]
+        sent = []
+        real_run = subprocess.run
+
+        def capture_run(*args, **kwargs):
+            if kwargs.get("stdin") is not None and hasattr(kwargs["stdin"], "read"):
+                pos = kwargs["stdin"].tell()
+                sent.append(kwargs["stdin"].read())
+                kwargs["stdin"].seek(pos)
+            elif "input" in kwargs:
+                sent.append(kwargs["input"])
+            return real_run(*args, **kwargs)
+
         with patch.dict(os.environ, {"PATH": self.old_git_path()}), patch.object(pc, "ROOT", str(self.repo)), \
-                patch.object(pc.subprocess, "run", wraps=subprocess.run) as run:
+                patch.object(pc.subprocess, "run", side_effect=capture_run) as run:
             for prefix in (":", "HEAD:"):
                 with self.subTest(prefix=prefix):
                     self.assertEqual(pc.git_file_data(list(self.payloads) + ["missing.txt"], prefix), self.payloads)
         batches = [c.args[0] for c in run.call_args_list if "cat-file" in c.args[0]]
         self.assertEqual(batches, [["git", "-C", str(self.repo), "cat-file", "--batch", "-z"],
                                    ["git", "-C", str(self.repo), "cat-file", "--batch"]] * 2)
-        self.assertEqual(run.call_args_list[1].kwargs["input"], b"".join(b":" + n.encode() + b"\n" for n in names + ["missing.txt"]))
+        self.assertEqual(sent[1], b"".join(b":" + n.encode() + b"\n" for n in names + ["missing.txt"]))
+
+    def test_large_batch_over_pipe_buffer_does_not_deadlock(self):
+        # Requests > 64 KB paired with > 256 KB stdout output would block when fed via a pipe instead of a temp file.
+        big_a = b"a" * (128 * 1024)
+        big_b = b"b" * (128 * 1024)
+        (self.repo / "big-a.txt").write_bytes(big_a)
+        (self.repo / "big-b.txt").write_bytes(big_b)
+        self.git("add", "big-a.txt", "big-b.txt")
+        self.git("commit", "-q", "--no-verify", "-m", "large batch blobs")
+        missing = [f"missing-entry-{i:04d}-" + ("x" * 70) + ".txt" for i in range(1200)]
+        with patch.object(pc, "ROOT", str(self.repo)):
+            got = pc.git_file_data(["big-a.txt"] + missing + ["big-b.txt"], "HEAD:")
+        self.assertEqual(got, {"big-a.txt": big_a, "big-b.txt": big_b})
 
     def test_commit_and_merge_scans_complete_with_git_without_cat_file_z(self):
         # the pre-commit hook's --staged scan and merge-pr.sh's --range scan both read the objects in one batch

@@ -48,9 +48,10 @@ const (
 	outcomeMessage   = "outcome:"
 	outcomeLine      = "o"
 
-	briefByOwner      = "owner"
-	briefEventScope   = "scope"
-	briefEventOverdue = "overdue"
+	briefByOwner       = "owner"
+	briefEventScope    = "scope"
+	briefEventEstimate = "estimate" // the assistant's briefEventEstimate: an estimate change without new criteria
+	briefEventOverdue  = "overdue"
 
 	outcomeDecide = "decide"
 	outcomeCannot = "cannot"
@@ -161,7 +162,7 @@ type change struct {
 	run *assistantwire.TodoRunRef
 }
 
-func (r *reader) add(id string, at time.Time, typ, actor string) *item {
+func (r *reader) add(id string, at time.Time, typ assistantwire.TodoEntryType, actor string) *item {
 	it := &item{e: assistantwire.TodoTimelineEntry{ID: id, Type: typ, At: at.UTC(),
 		Actor: assistantwire.TodoActor{Kind: actor}}}
 	r.items = append(r.items, it)
@@ -228,7 +229,7 @@ func (r *reader) ref(machine, session string) *assistantwire.TodoRunRef {
 	if machine == "" || session == "" {
 		return nil
 	}
-	out := &assistantwire.TodoRunRef{MachineID: machine, SessionID: session}
+	out := assistantwire.TodoRunRefOf(machine, session)
 	if s := r.session(machine, session); s != nil && s.Title != "" {
 		out.Title = s.Title
 	} else if i := slices.IndexFunc(r.in.Todo.Agents, func(a Agent) bool {
@@ -656,7 +657,7 @@ func (r *reader) brief() {
 		}
 		id := "brief:" + b.ID + ":" + strconv.Itoa(i)
 		switch ev.Kind {
-		case briefEventScope:
+		case briefEventScope, briefEventEstimate:
 			it := r.add(id, ev.At, assistantwire.TodoEntryTypeScope, assistantwire.TodoActorKindPersona)
 			it.e.Line = line(lineScope, "change", ev.Change, "why", ev.Why)
 		case briefEventOverdue:

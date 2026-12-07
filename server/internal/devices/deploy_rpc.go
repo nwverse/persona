@@ -6,36 +6,309 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionhost"
 )
+
+// Adaptive chunk bounds for node.update.chunk over Persona Link / relayed RPC (#13761): each chunk is sent
+// synchronously as JSON base64 (~4/3 raw size), so keeping each chunk well under the Link pong timeout avoids starving
+// WebSocket pings on slow or high-RTT connections (both framed and unframed) while ramping quickly on fast links.
+const (
+	nodeUpdateMinChunk    = 16 << 10
+	nodeUpdateInitChunk   = 64 << 10
+	nodeUpdateMaxChunk    = proto.MachineFileUploadChunkBytes // 256 KiB raw (~341 KiB JSON base64)
+	nodeUpdateChunkStep   = 4 << 10
+	nodeUpdateTargetFloor = 250 * time.Millisecond
+	nodeUpdateTargetCap   = 1500 * time.Millisecond
+)
+
+type nodeUpdateChunkSizer struct {
+	min, max, cur int
+	target        time.Duration
+}
+
+func newNodeUpdateChunkSizer(pingTimeout time.Duration) *nodeUpdateChunkSizer {
+	if pingTimeout <= 0 {
+		pingTimeout = link.PingTimeout
+	}
+	target := min(max(pingTimeout/4, nodeUpdateTargetFloor), nodeUpdateTargetCap)
+	maxChunk := min(nodeUpdateMaxChunk, proto.UploadChunkBytes)
+	init := nodeUpdateInitChunk
+	if defaultTarget := link.PingTimeout / 4; target < defaultTarget {
+		init = int(int64(nodeUpdateInitChunk) * int64(target) / int64(defaultTarget))
+		maxChunk = int(int64(maxChunk) * int64(target) / int64(defaultTarget))
+	}
+	maxChunk = max((maxChunk/nodeUpdateChunkStep)*nodeUpdateChunkStep, nodeUpdateMinChunk)
+	s := &nodeUpdateChunkSizer{
+		min:    nodeUpdateMinChunk,
+		max:    maxChunk,
+		target: target,
+	}
+	s.cur = s.clamp(init)
+	return s
+}
+
+func (s *nodeUpdateChunkSizer) next() int { return s.cur }
+
+func (s *nodeUpdateChunkSizer) observe(sent int, elapsed time.Duration, stats rpc.LaneStats) {
+	if sent <= 0 {
+		return
+	}
+	var desired int
+	if elapsed <= 0 {
+		desired = s.cur * 2
+	} else {
+		desired = int(float64(sent) * s.target.Seconds() / elapsed.Seconds())
+	}
+	if desired > s.cur {
+		// Grow at most 2x per chunk so a single highly-compressible section cannot jump straight to max.
+		desired = min(desired, s.cur*2)
+	}
+	if stats.Framed && stats.RTT > 2*s.target {
+		// Frames are already queueing toward the ping deadline: hold steady or shrink, never grow.
+		desired = min(desired, s.cur)
+		if stats.RTT > 3*s.target {
+			desired = min(desired, s.cur/2)
+		}
+	}
+	s.cur = s.clamp(desired)
+}
+
+func (s *nodeUpdateChunkSizer) clamp(n int) int {
+	n = (n / nodeUpdateChunkStep) * nodeUpdateChunkStep
+	return min(max(n, s.min), s.max)
+}
+
+// Package-level durations and queue bounds overridden by tests to exercise transfer,
+// confirmation, and switching-window queueing deterministically.
+var (
+	nodeUpdateConfirmTimeout      = 2 * time.Minute
+	nodeUpdateConfirmPoll         = time.Second
+	nodeUpdateTransferStepTimeout = 2 * time.Minute
+	switchingSendMaxWait          = 60 * time.Second
+	switchingSendQueueMax         = 128
+)
+
+var errSwitchingQueueFull = errors.New("switching send queue is full")
+
+func nodeUpdateTransferStep() time.Duration {
+	if nodeUpdateTransferStepTimeout > 0 {
+		return nodeUpdateTransferStepTimeout
+	}
+	return 2 * time.Minute
+}
+
+func switchingSendWaitLimit() time.Duration {
+	if switchingSendMaxWait > 0 {
+		return switchingSendMaxWait
+	}
+	return 60 * time.Second
+}
+
+func switchingSendQueueLimit() int {
+	if switchingSendQueueMax > 0 {
+		return switchingSendQueueMax
+	}
+	return 128
+}
+
+func isPostCommitPhase(phase string) bool {
+	switch phase {
+	case "draining", "restarting", "confirming", "switching":
+		return true
+	default:
+		return false
+	}
+}
+
+// switchingWaiter is one queued session.send or assistant.send waiting for a machine's
+// switching handover window to finish.
+type switchingWaiter struct {
+	ready chan struct{}
+	done  bool
+}
+
+// switchingQueue holds bounded per-machine session.send and assistant.send waiters during
+// the switching window of a node handover. Guarded by Machine.mu.
+type switchingQueue struct {
+	active  bool
+	waiters []*switchingWaiter
+}
+
+func isSwitchingQueuedMethod(method string) bool {
+	return method == "session.send" || method == "assistant.send"
+}
+
+func (m *Machine) isSwitchingLocked() bool {
+	return m.switching.active || m.deployPhase == "switching"
+}
+
+func (m *Machine) isSwitching() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isSwitchingLocked()
+}
+
+func (m *Machine) enterSwitching() {
+	m.mu.Lock()
+	m.switching.active = true
+	m.mu.Unlock()
+}
+
+func (m *Machine) exitSwitching() {
+	m.mu.Lock()
+	m.releaseSwitchingLocked()
+	m.mu.Unlock()
+}
+
+func (m *Machine) releaseSwitchingLocked() {
+	m.switching.active = false
+	if m.deployPhase == "switching" {
+		m.deployPhase = ""
+	}
+	waiters := m.switching.waiters
+	m.switching.waiters = nil
+	for _, w := range waiters {
+		if !w.done {
+			w.done = true
+			close(w.ready)
+		}
+	}
+}
+
+// cancelSwitchingWaiter removes w if switching has not already released it.
+// It returns true when w was removed before release, false when switching already released it.
+func (m *Machine) cancelSwitchingWaiter(w *switchingWaiter) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w.done {
+		return false
+	}
+	w.done = true
+	if i := slices.Index(m.switching.waiters, w); i >= 0 {
+		m.switching.waiters = slices.Delete(m.switching.waiters, i, i+1)
+	}
+	return true
+}
+
+// waitSwitchingSend queues a session.send or assistant.send call while m is in its switching
+// handover window, bounded by switchingSendMaxWait (60s) and switchingSendQueueMax. When
+// switching finishes, queued callers wake immediately in FIFO order and resume sending to the node.
+func (m *Machine) waitSwitchingSend(ctx context.Context, deadline *time.Time) error {
+	m.mu.Lock()
+	if !m.isSwitchingLocked() {
+		m.mu.Unlock()
+		return nil
+	}
+	if deadline.IsZero() {
+		*deadline = time.Now().Add(switchingSendWaitLimit())
+	}
+	remaining := time.Until(*deadline)
+	if remaining <= 0 {
+		m.mu.Unlock()
+		return reconnectingNotSent(context.DeadlineExceeded)
+	}
+	if len(m.switching.waiters) >= switchingSendQueueLimit() {
+		m.mu.Unlock()
+		return reconnectingNotSent(errSwitchingQueueFull)
+	}
+	w := &switchingWaiter{ready: make(chan struct{})}
+	m.switching.waiters = append(m.switching.waiters, w)
+	m.mu.Unlock()
+
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-w.ready:
+		return nil
+	case <-timer.C:
+		if m.cancelSwitchingWaiter(w) {
+			return reconnectingNotSent(context.DeadlineExceeded)
+		}
+		return nil
+	case <-ctx.Done():
+		m.cancelSwitchingWaiter(w)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return reconnectingNotSent(ctx.Err())
+		}
+		return rpc.NotSent(ctx.Err())
+	}
+}
 
 // The desired deployment survives a hub restart. Only the node's local recovery
 // transaction lives beside its executable; hub state stays in Postgres settings.
 type nodeDeployRecord struct {
-	Target string    `json:"target"`
-	State  string    `json:"state"` // queued | succeeded | failed
-	Phase  string    `json:"phase,omitempty"`
-	Error  string    `json:"error,omitempty"`
-	At     time.Time `json:"at"`
+	Development   *devicewire.DevelopmentTarget `json:"development,omitempty"`
+	Source        string                        `json:"source,omitempty"`
+	Target        string                        `json:"target"`
+	TransactionID string                        `json:"transaction_id,omitempty"`
+	State         string                        `json:"state"` // queued | succeeded | failed
+	Phase         string                        `json:"phase,omitempty"`
+	Error         string                        `json:"error,omitempty"`
+	At            time.Time                     `json:"at"`
 	// Fallback: the target is a fallback build (another version than the hub's), which only an explicit Redeploy
 	// sends; a record queued for the hub's own version never resumes as one.
 	Fallback bool `json:"fallback,omitempty"`
+	// Resent: an automatic update sent once more because the machine answered on another build after this target had
+	// succeeded (updateOnConnect); a machine back on another build after this one waits for Redeploy.
+	Resent bool `json:"resent,omitempty"`
+	// Legacy Claude-only hot-update state (isolated in deploy_legacy.go, removed in E2).
+	HotUpdate        bool                 `json:"hot_update,omitempty"`
+	PreviousInstance proto.NodeInstanceID `json:"previous_instance,omitempty"`
+	RunnersBefore    int                  `json:"runners_before,omitempty"`
+	// SessionHost hot-handover tracking (session_host_v1): persisted across hub restarts so a replacement node
+	// cannot silently drop session_host_v1 or skip generation verification.
+	SessionHost        bool   `json:"session_host,omitempty"`
+	PreviousGeneration uint64 `json:"previous_generation,omitempty"`
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
 }
 
-type nodeDeployPreflight struct {
-	id     string
-	failed chan error
+type nodeDeployWatch struct {
+	id       string
+	target   string
+	draining chan struct{}
+	handover chan struct{}
+	failed   chan error
 }
 
-// nodeUpdatePreflightFailed wakes only the deploy waiting on this upload's commit or confirmation.
+func newNodeDeployWatch(id, target string) *nodeDeployWatch {
+	return &nodeDeployWatch{
+		id:       id,
+		target:   target,
+		draining: make(chan struct{}, 1),
+		handover: make(chan struct{}, 1),
+		failed:   make(chan error, 1),
+	}
+}
+
+func (m *Machine) setDeployWatch(w *nodeDeployWatch) func() {
+	m.mu.Lock()
+	m.deployWatch = w
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		if m.deployWatch == w {
+			m.deployWatch = nil
+		}
+		m.mu.Unlock()
+	}
+}
+
+// nodeUpdatePreflightFailed wakes only the deploy waiting on this upload's commit, draining, or confirmation.
 func (m *Machine) nodeUpdatePreflightFailed(params json.RawMessage) {
 	var failure proto.NodeUpdatePreflightFailure
 	if json.Unmarshal(params, &failure) != nil || failure.Error == "" {
@@ -43,11 +316,25 @@ func (m *Machine) nodeUpdatePreflightFailed(params json.RawMessage) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pending := m.deployPreflight; pending != nil && pending.id == failure.ID {
+	if m.info.UpdateDraining != nil && (failure.ID == "" || string(m.info.UpdateDraining.ID) == failure.ID) {
+		m.info.UpdateDraining = nil
+	}
+	if w := m.deployWatch; w != nil && w.id != "" && w.id == failure.ID {
 		select {
-		case pending.failed <- errors.New(failure.Error):
+		case w.failed <- errors.New(failure.Error):
 		default:
 		}
+	}
+}
+
+func (m *Machine) clearDeployErr() {
+	m.mu.Lock()
+	changed := m.deployErr != "" || m.deployFailedInstance != ""
+	m.deployErr = ""
+	m.deployFailedInstance = ""
+	m.mu.Unlock()
+	if changed {
+		m.d.changed()
 	}
 }
 
@@ -60,18 +347,36 @@ func (d *Devices) deployContext() context.Context {
 	return context.Background()
 }
 
-// Called with m.mu held: use the node protocol when SSH cannot reach the owner.
+// Called with m.mu held: residents that can update themselves use the same
+// handover over stdio relays, SSH, tailcat, services and Persona Link.
 func (m *Machine) rpcDeploymentLocked() bool {
-	return m.cfg.Kind == kindLink || m.cfg.Kind == kindService || m.derived || m.via == viaHub
+	return m.residentUpdateLocked() || m.cfg.Kind == kindLink || m.cfg.Kind == kindService || m.derived || m.via == viaHub
+}
+
+func isMacBundleManaged(info proto.NodeInfo) bool {
+	return info.UpdateManagedBy == proto.UpdateManagedByPersonaLinkApp || nodeHas(info, nodeproto.MacBundleUpdate)
+}
+
+func (m *Machine) residentUpdateLocked() bool {
+	if isMacBundleManaged(m.info) {
+		return false
+	}
+	return m.info.NodeUpdate && nodeHas(m.info, nodeproto.NodeUpdate)
 }
 
 // canDeployLocked: nil when the machine's node can be updated from here, else why not (an i18n.Message, but for
 // the node's own reason, which comes in its words).
 func (m *Machine) canDeployLocked() error {
-	if m.cfg.Kind == "local" {
+	if isMacBundleManaged(m.info) {
+		if m.info.NodeUpdateReason != "" {
+			return errors.New(m.info.NodeUpdateReason)
+		}
+		return i18n.Err("devices-deploy.node_mac_app_bundle")
+	}
+	if m.cfg.Kind == "local" && !m.residentUpdateLocked() {
 		return i18n.Err("hub-machine.deploy_local")
 	}
-	if m.rpcDeploymentLocked() && !(nodeHas(m.info, nodeproto.NodeUpdate) && m.info.NodeUpdate) {
+	if m.rpcDeploymentLocked() && !m.residentUpdateLocked() {
 		if m.info.NodeUpdateReason != "" {
 			return errors.New(m.info.NodeUpdateReason)
 		}
@@ -101,6 +406,11 @@ func (m *Machine) deploymentPhase(ctx context.Context, record *nodeDeployRecord,
 	}
 	m.mu.Lock()
 	m.deployPhase = phase
+	if phase == "switching" {
+		m.switching.active = true
+	} else {
+		m.releaseSwitchingLocked()
+	}
 	m.mu.Unlock()
 	m.d.changed()
 	return nil
@@ -112,6 +422,12 @@ func (m *Machine) startRPCDeployment(pkg nodePackage, saved *nodeDeployRecord) e
 }
 
 func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord) (*deployRun, error) {
+	return m.startRPCDeploymentRunOf(pkg, saved, false)
+}
+
+// startRPCDeploymentRunOf is startRPCDeploymentRun; resent marks a new record as updateOnConnect's second automatic
+// attempt (nodeDeployRecord.Resent). A resumed record keeps its own.
+func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployRecord, resent bool) (*deployRun, error) {
 	m.mu.Lock()
 	if m.deploying {
 		run := m.deployRun
@@ -122,9 +438,41 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 		m.mu.Unlock()
 		return nil, err
 	}
-	run := m.beginDeployLocked("waiting_idle")
+	sessionHost := nodeHas(m.info, nodeproto.SessionHost)
+	initialPhase := legacyInitialDeployPhase(m.info)
+	if sessionHost {
+		initialPhase = "transferring"
+	}
+	if saved != nil && saved.Phase != "" {
+		initialPhase = saved.Phase
+	}
+	var prevInstance proto.NodeInstanceID
+	if m.info.Instance.Valid() {
+		prevInstance = m.info.Instance.ID
+	}
+	var prevGen, expectedGen uint64
+	if sessionHost {
+		prevGen, expectedGen = observedHandoverGeneration(m.info)
+	}
+	run := m.beginDeployLocked(initialPhase)
+	if initialPhase == "switching" {
+		m.switching.active = true
+	}
 	m.mu.Unlock()
-	record := nodeDeployRecord{Target: pkg.Version, State: "queued", Phase: "waiting_idle", At: time.Now().UTC(), Fallback: pkg.Fallback}
+	record := nodeDeployRecord{
+		Development:        pkg.development,
+		Target:             pkg.Version,
+		State:              "queued",
+		Phase:              initialPhase,
+		At:                 time.Now().UTC(),
+		Fallback:           pkg.Fallback,
+		Resent:             resent,
+		PreviousInstance:   prevInstance,
+		SessionHost:        sessionHost,
+		PreviousGeneration: prevGen,
+		ExpectedGeneration: expectedGen,
+	}
+	resuming := saved != nil
 	if saved != nil {
 		record = *saved
 	}
@@ -133,33 +481,44 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 		err = explain(i18n.Err("devices-deploy.save_task_failed", i18n.Args{"err": err.Error()}), err)
 		m.mu.Lock()
 		m.endDeployLocked(err)
+		m.releaseSwitchingLocked()
 		m.mu.Unlock()
 		return nil, err
 	}
 	m.d.changed()
-	go m.runRPCDeployment(ctx, pkg, record)
+	go m.runRPCDeploymentWith(ctx, pkg, record, resuming)
 	return run, nil
 }
 
 func (m *Machine) runRPCDeployment(ctx context.Context, pkg nodePackage, record nodeDeployRecord) {
+	m.runRPCDeploymentWith(ctx, pkg, record, isPostCommitPhase(record.Phase))
+}
+
+func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, record nodeDeployRecord, resuming bool) {
 	m.mu.Lock()
-	already := m.online && m.info.Version == record.Target
+	already := resuming && m.online && replacementProcessReady(m.info, &record, nil, m.peer, "")
+	resumingDrain := !already && !record.SessionHost && record.Phase == "draining" && matchesDrainingInfo(record, m.info)
+	resumingSessionHost := !already && resuming && record.SessionHost && record.Phase == "switching" &&
+		m.online && m.info.Version == record.Target && !samePreviousInstance(m.info, record)
 	m.mu.Unlock()
 	var bin string
 	var err error
-	if !already { // a release's build is downloaded and checked first (phase transferring)
+	if !already && !resumingDrain && !resumingSessionHost { // a release's build is downloaded and checked first (phase transferring)
 		if pkg.path == "" {
 			err = m.deploymentPhase(ctx, &record, "transferring")
 		}
 		if err == nil {
-			bin, err = m.d.fetchPackage(ctx, pkg)
+			bin, err = m.fetchDeployment(ctx, pkg)
+			m.mu.Lock()
+			record.Source = m.deploySource
+			m.mu.Unlock()
 		}
 	}
 	if err == nil {
-		err = m.performRPCDeployment(ctx, bin, &record)
+		err = m.performRPCDeploymentWith(ctx, bin, &record, resuming)
 	}
 	if ctx.Err() == nil {
-		record.State, record.Phase, record.Error, record.At = "succeeded", "", "", time.Now().UTC()
+		record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
 		if err != nil {
 			record.State, record.Error = "failed", err.Error()
 		}
@@ -170,10 +529,19 @@ func (m *Machine) runRPCDeployment(ctx context.Context, pkg nodePackage, record 
 			}
 		}
 	}
+	if err == nil && ctx.Err() == nil {
+		m.refreshRelay(ctx) // the ssh relay of a resident persona-node (deploy_relay.go): after the record is kept
+	}
 	m.mu.Lock()
 	m.endDeployLocked(err)
+	m.releaseSwitchingLocked()
 	if err != nil && ctx.Err() == nil {
 		m.deployErr = err.Error()
+		failedInstance := record.PreviousInstance
+		if m.info.Instance.Valid() {
+			failedInstance = m.info.Instance.ID
+		}
+		m.deployFailedInstance = failedInstance
 	}
 	m.mu.Unlock()
 	if err != nil {
@@ -185,210 +553,302 @@ func (m *Machine) runRPCDeployment(ctx context.Context, pkg nodePackage, record 
 }
 
 func (m *Machine) performRPCDeployment(ctx context.Context, bin string, record *nodeDeployRecord) error {
-	m.mu.Lock()
-	already := m.online && m.info.Version == record.Target
-	m.mu.Unlock()
-	if already {
-		return m.confirmNodeDeployment(ctx, record, nil)
+	return m.performRPCDeploymentWith(ctx, bin, record, isPostCommitPhase(record.Phase))
+}
+
+func (m *Machine) performRPCDeploymentWith(ctx context.Context, bin string, record *nodeDeployRecord, resuming bool) error {
+	if record.Target == "" {
+		return i18n.Err("devices-deploy.not_confirmed")
 	}
-	for {
-		if err := m.deploymentPhase(ctx, record, "waiting_idle"); err != nil {
-			return err
-		}
-		if err := m.waitNodeIdle(ctx); err != nil {
-			return err
-		}
-		// Waiting for idle has no deadline. Transfer/restart does, including a
-		// busy race at commit, which releases the staging transaction and waits again.
-		attempt, cancel := context.WithTimeout(ctx, 15*time.Minute)
-		err := m.sendNodeUpdate(attempt, bin, record)
-		cancel()
-		var remote *rpc.Error
-		if errors.As(err, &remote) && remote.Code == proto.CodeNodeUpdateBusy {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(m.deployRetry):
-			}
-			continue
-		}
+	m.mu.Lock()
+	sessionHost := nodeHas(m.info, nodeproto.SessionHost) || record.SessionHost
+	m.mu.Unlock()
+	if !sessionHost {
+		return m.legacyNodeUpdate(ctx, bin, record, resuming)
+	}
+	return m.performSessionHostDeployment(ctx, bin, record, resuming)
+}
+
+func (m *Machine) performSessionHostDeployment(ctx context.Context, bin string, record *nodeDeployRecord, resuming bool) error {
+	m.mu.Lock()
+	already := resuming && m.online && replacementProcessReady(m.info, record, nil, m.peer, "")
+	resumingSwitching := !already && resuming && record.SessionHost && record.Phase == "switching" &&
+		m.online && m.info.Version == record.Target && !samePreviousInstance(m.info, *record)
+	m.mu.Unlock()
+	if already || resumingSwitching {
+		return m.confirmSessionHostDeployment(ctx, record, nil, nil, "")
+	}
+	record.TransactionID = ""
+	record.SessionHost = true
+	outcome, err := m.transferAndCommitSessionHostUpdate(ctx, bin, record)
+	if err != nil {
 		return err
 	}
+	defer outcome.clearWatch()
+	return m.confirmSessionHostDeployment(ctx, record, outcome.watch, outcome.commitPeer, outcome.preVersion)
 }
 
-func (m *Machine) waitNodeIdle(ctx context.Context) error {
-	for {
-		var list struct {
-			Sessions   []proto.Session `json:"sessions"`
-			UpdateBusy *bool           `json:"update_busy"` // the node's own commit check (node_update_idle)
-		}
-		snapshot := new(sessionSnapshot)
-		check, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := m.callWithSnapshot(check, "sessions.list", map[string]any{}, &list, snapshot)
-		cancel()
-		if err != nil {
-			return explain(i18n.Err("devices-deploy.idle_check_failed", i18n.Args{"err": err.Error()}), err)
-		}
-		sessions, accepted := m.acceptSessionsList(snapshot, list.Sessions, false)
-		m.mu.Lock()
-		ownCheck := nodeHas(m.info, nodeproto.NodeUpdateIdle) && list.UpdateBusy != nil
-		m.mu.Unlock()
-		var busy bool
-		if ownCheck {
-			// Only the node knows whether a conversation it runs headless is busy: its rows do not say so (#6364).
-			// A rejected response has no current update_busy to accept, so ask the node again rather than deploy on it.
-			busy = !accepted || *list.UpdateBusy
-		} else {
-			// A node that commits on the old rule refuses while anything works: wait for that here too, rather than
-			// transfer the whole build again on every refusal.
-			busy = m.machinePending() || slices.ContainsFunc(sessions, sessionAtWork) // a question of its agents waits on the phone
-		}
-		if !busy {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(m.deployRetry):
-		}
-	}
+type sessionHostCommitOutcome struct {
+	watch      *nodeDeployWatch
+	clearWatch func()
+	commitPeer *rpc.Peer
+	preVersion string
 }
 
-// sessionAtWork: the old commit check (nodes before node_update_idle) refuses while s is at work.
-func sessionAtWork(s proto.Session) bool {
-	if s.Starting || s.State == proto.StateWorking || s.State == proto.StateNeedsYou || s.Status == proto.StatusWorking || s.PendingInteractions > 0 || len(s.Background) > 0 {
-		return true
-	}
-	return slices.ContainsFunc(s.Subagents, func(sub proto.Subagent) bool { return sub.Running })
-}
-
-func (m *Machine) sendNodeUpdate(ctx context.Context, bin string, record *nodeDeployRecord) error {
+// uploadNodeUpdateBinary hashes bin and transfers it to the node over node.update.begin/chunk.
+// On success the returned abort function cancels the transaction unless the caller commits it.
+func (m *Machine) uploadNodeUpdateBinary(
+	ctx context.Context,
+	bin string,
+	record *nodeDeployRecord,
+	prepareLocked func(),
+) (*rpc.Peer, string, string, func(), error) {
 	f, err := os.Open(bin)
 	if err != nil {
-		return explain(i18n.Err("devices-deploy.open_package_failed", i18n.Args{"err": err.Error()}), err)
+		return nil, "", "", nil, explain(i18n.Err("devices-deploy.open_package_failed", i18n.Args{"err": err.Error()}), err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, "", "", nil, err
 	}
 	hash := sha256.New()
 	if _, err := io.Copy(hash, f); err != nil {
-		return err
-	}
-	if err := m.deploymentPhase(ctx, record, "transferring"); err != nil {
-		return err
+		return nil, "", "", nil, err
 	}
 	m.mu.Lock()
 	peer := m.peer
+	preVersion := m.info.Version
+	record.PreviousInstance = ""
+	if m.info.Instance.Valid() {
+		record.PreviousInstance = m.info.Instance.ID
+	}
+	if prepareLocked != nil {
+		prepareLocked()
+	}
 	m.mu.Unlock()
+	if err := m.deploymentPhase(ctx, record, "transferring"); err != nil {
+		return nil, "", "", nil, err
+	}
 	if peer == nil {
-		return errOffline
+		return nil, "", "", nil, errOffline
 	}
-	var begin struct {
-		ID     string `json:"id"`
-		Offset int64  `json:"offset"`
-	}
-	if err := peer.Call(ctx, "node.update.begin", map[string]any{
-		"size": stat.Size(), "sha256": hex.EncodeToString(hash.Sum(nil)), "version": record.Target,
-	}, &begin); err != nil {
-		return explain(i18n.Err("devices-deploy.prepare_failed", i18n.Args{"err": err.Error()}), err)
+	stepTimeout := nodeUpdateTransferStep()
+	beginCtx, cancelBegin := context.WithTimeout(ctx, stepTimeout)
+	begin, err := buswire.Call(beginCtx, peer, devicewire.NodeUpdateBeginMethod, proto.NodeUpdateBeginParams{
+		Size:    stat.Size(),
+		SHA256:  hex.EncodeToString(hash.Sum(nil)),
+		Version: record.Target,
+	})
+	cancelBegin()
+	if err != nil {
+		return nil, "", "", nil, explain(i18n.Err("devices-deploy.prepare_failed", i18n.Args{"err": err.Error()}), err)
 	}
 	if begin.ID == "" {
-		return i18n.Err("devices-deploy.bad_transaction")
+		return nil, "", "", nil, i18n.Err("devices-deploy.bad_transaction")
+	}
+	abort := func() {
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = buswire.Call(actx, peer, devicewire.NodeUpdateAbortMethod, proto.NodeUpdateAbortParams{ID: begin.ID})
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			abort()
+		}
+	}()
+	if begin.Offset < 0 || begin.Offset > stat.Size() {
+		return nil, "", "", nil, i18n.Err("devices-deploy.bad_offset")
+	}
+	if _, err := f.Seek(begin.Offset, io.SeekStart); err != nil {
+		return nil, "", "", nil, err
+	}
+	pingTimeout := link.PingTimeout
+	if m.d != nil {
+		_, pingTimeout, _ = m.d.linkPingTimes()
+	}
+	sizer := newNodeUpdateChunkSizer(pingTimeout)
+	buf := make([]byte, sizer.max)
+	for offset := begin.Offset; offset < stat.Size(); {
+		want := min(int64(sizer.next()), stat.Size()-offset)
+		n, err := io.ReadFull(f, buf[:want])
+		if err != nil {
+			return nil, "", "", nil, explain(i18n.Err("devices-deploy.read_package_failed", i18n.Args{"err": err.Error()}), err)
+		}
+		began := time.Now()
+		chunkCtx, cancelChunk := context.WithTimeout(ctx, stepTimeout)
+		chunk, err := buswire.Call(chunkCtx, peer, devicewire.NodeUpdateChunkMethod, proto.NodeUpdateChunkParams{
+			ID: begin.ID, Offset: offset, Data: buf[:n],
+		})
+		cancelChunk()
+		if err != nil {
+			return nil, "", "", nil, explain(i18n.Err("devices-deploy.transfer_failed", i18n.Args{"err": err.Error()}), err)
+		}
+		offset += int64(n)
+		if chunk.Offset != offset {
+			return nil, "", "", nil, i18n.Err("devices-deploy.wrong_offset")
+		}
+		if offset < stat.Size() {
+			sizer.observe(n, time.Since(began), peer.LaneStats())
+		}
+	}
+	if err := m.d.CheckDevelopmentTarget(ctx, record.Development); err != nil {
+		return nil, "", "", nil, err
+	}
+	ok = true
+	return peer, preVersion, begin.ID, abort, nil
+}
+
+func (m *Machine) transferAndCommitSessionHostUpdate(ctx context.Context, bin string, record *nodeDeployRecord) (sessionHostCommitOutcome, error) {
+	peer, preVersion, txID, abort, err := m.uploadNodeUpdateBinary(ctx, bin, record, func() {
+		record.SessionHost = true
+		record.HotUpdate = false
+		record.RunnersBefore = 0
+		record.PreviousGeneration, record.ExpectedGeneration = observedHandoverGeneration(m.info)
+	})
+	if err != nil {
+		return sessionHostCommitOutcome{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			abort, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			_ = peer.Call(abort, "node.update.abort", map[string]any{"id": begin.ID}, nil)
+			abort()
+			m.exitSwitching()
 		}
 	}()
-	if begin.Offset < 0 || begin.Offset > stat.Size() {
-		return i18n.Err("devices-deploy.bad_offset")
+	record.TransactionID = txID
+	if err := m.deploymentPhase(ctx, record, "switching"); err != nil {
+		return sessionHostCommitOutcome{}, err
 	}
-	if _, err := f.Seek(begin.Offset, io.SeekStart); err != nil {
-		return err
-	}
-	buf := make([]byte, proto.UploadChunkBytes)
-	for offset := begin.Offset; offset < stat.Size(); {
-		n, err := io.ReadFull(f, buf[:min(int64(len(buf)), stat.Size()-offset)])
-		if err != nil {
-			return explain(i18n.Err("devices-deploy.read_package_failed", i18n.Args{"err": err.Error()}), err)
-		}
-		var chunk struct {
-			Offset int64 `json:"offset"`
-		}
-		if err := peer.Call(ctx, "node.update.chunk", map[string]any{"id": begin.ID, "offset": offset, "data": buf[:n]}, &chunk); err != nil {
-			return explain(i18n.Err("devices-deploy.transfer_failed", i18n.Args{"err": err.Error()}), err)
-		}
-		offset += int64(n)
-		if chunk.Offset != offset {
-			return i18n.Err("devices-deploy.wrong_offset")
-		}
-	}
-	if err := m.deploymentPhase(ctx, record, "restarting"); err != nil {
-		return err
-	}
-	// Preflight can finish as soon as the node writes the commit reply, before this worker resumes.
-	preflight := &nodeDeployPreflight{id: begin.ID, failed: make(chan error, 1)}
-	m.mu.Lock()
-	m.deployPreflight = preflight
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.deployPreflight = nil
-		m.mu.Unlock()
-	}()
-	commit, cancelCommit := context.WithTimeout(ctx, 30*time.Second)
-	err = peer.Call(commit, "node.update.commit", map[string]any{"id": begin.ID}, nil)
+	watch := newNodeDeployWatch(txID, record.Target)
+	clearWatch := m.setDeployWatch(watch)
+	commit, cancelCommit := context.WithTimeout(ctx, deployCommitWait())
+	_, err = buswire.Call(commit, peer, devicewire.NodeUpdateCommitMethod, proto.NodeUpdateCommitParams{ID: txID})
 	cancelCommit()
 	if err != nil {
+		if ctx.Err() != nil {
+			clearWatch()
+			return sessionHostCommitOutcome{}, ctx.Err()
+		}
 		var remote *rpc.Error
 		if errors.As(err, &remote) {
-			return explain(i18n.Err("devices-deploy.install_update_failed", i18n.Args{"err": err.Error()}), err)
+			clearWatch()
+			return sessionHostCommitOutcome{}, explain(i18n.Err("devices-deploy.install_update_failed", i18n.Args{"err": err.Error()}), err)
 		}
-		// A lost commit response is ambiguous: the node may already have
-		// replaced itself. Never report success until it reconnects and confirms.
-		m.d.logf("[%s] node update commit response lost, checking reconnect: %v", m.cfg.ID, err)
+		// A lost commit response is ambiguous: the node may already have handed over.
+		// Never confirm until the replacement reports a passing node.info.handover.
+		m.d.logf("[%s] node update commit response lost, checking handover reconnect: %v", m.cfg.ID, err)
 	}
 	committed = true
-	return m.confirmNodeDeployment(ctx, record, preflight.failed)
+	return sessionHostCommitOutcome{
+		watch:      watch,
+		clearWatch: clearWatch,
+		commitPeer: peer,
+		preVersion: preVersion,
+	}, nil
 }
 
-func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployRecord, preflightFailed <-chan error) error {
+// deployCommitWait is how long a deploy waits for node.update.commit's answer. The node answers only after the
+// upload's self-checks, which endpoint protection scanning a new file can hold for up to a minute each
+// (nodeupdate.CommitWait). Waiting less takes a slow answer for a lost one: the deploy then waits for a reconnect, and a
+// check that failed shows as not_confirmed two minutes later instead of as itself.
+func deployCommitWait() time.Duration { return nodeupdate.CommitWait() + 10*time.Second }
+
+func confirmNodeUpdate(ctx context.Context, peer *rpc.Peer, version string) error {
+	confirm, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := buswire.Call(confirm, peer, devicewire.NodeUpdateConfirmMethod, proto.NodeUpdateConfirmParams{Version: version})
+	return err
+}
+
+// confirmSessionHostDeployment polls node.info on a session_host_v1 node until its handover
+// report passes strict manifest, digest and generation verification, then sends node.update.confirm.
+// On any terminal mismatch or timeout, confirmation is withheld so the node watchdog rolls back,
+// and a deterministic structured deploy_error is returned.
+func (m *Machine) confirmSessionHostDeployment(
+	ctx context.Context,
+	record *nodeDeployRecord,
+	watch *nodeDeployWatch,
+	commitPeer *rpc.Peer,
+	preVersion string,
+) error {
+	defer m.exitSwitching()
+	var preflightFailed <-chan error
+	if watch != nil {
+		preflightFailed = watch.failed
+	}
 	select {
 	case err := <-preflightFailed:
 		return err
 	default:
 	}
-	if err := m.deploymentPhase(ctx, record, "confirming"); err != nil {
+	if err := m.deploymentPhase(ctx, record, "switching"); err != nil {
 		return err
 	}
-	deadline, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	timeout := nodeUpdateConfirmTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	poll := nodeUpdateConfirmPoll
+	if poll <= 0 {
+		poll = time.Second
+	}
+	deadline, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
 		m.mu.Lock()
-		peer, online, version := m.peer, m.online, m.info.Version
+		peer, online, info := m.peer, m.online, m.info
 		m.mu.Unlock()
-		if online && peer != nil && version == record.Target {
-			confirm, ccancel := context.WithTimeout(deadline, 10*time.Second)
-			err := peer.Call(confirm, "node.update.confirm", map[string]any{"version": record.Target}, nil)
-			ccancel()
-			if err == nil {
+		// Reattachment, verification, or an in-place failure/rollback (before process replacement)
+		// may update node.info after commit. Refresh node.info on every poll while handover is not
+		// yet verified so both completion and same-peer failures surface immediately.
+		if online && peer != nil && verifySessionHostHandover(info, record) != nil {
+			query, qcancel := context.WithTimeout(deadline, 10*time.Second)
+			refreshed, err := buswire.Call(query, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
+			qcancel()
+			if err == nil && refreshed.Version != "" {
+				m.mu.Lock()
+				if m.peer == peer && m.online {
+					m.info, info = refreshed, refreshed
+				} else {
+					online = false
+				}
+				m.mu.Unlock()
+				m.d.changed()
+			}
+		}
+		if online && peer != nil {
+			if verr := verifySessionHostHandover(info, record); verr != nil && verr.terminal {
+				txMatches := info.Handover != nil && record.TransactionID != "" && string(info.Handover.Update) == record.TransactionID
+				if txMatches || info.Version == record.Target {
+					return verr
+				}
+			}
+		}
+		if online && peer != nil && replacementProcessReady(info, record, commitPeer, peer, preVersion) {
+			if err := m.d.CheckDevelopmentTarget(ctx, record.Development); err != nil {
+				return err
+			}
+			if err := confirmNodeUpdate(deadline, peer, record.Target); err == nil {
 				return nil
 			}
 		}
+		timer := time.NewTimer(poll)
 		select {
 		case err := <-preflightFailed:
+			timer.Stop()
 			return err
 		case <-deadline.Done():
+			timer.Stop()
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return i18n.Err("devices-deploy.not_confirmed")
-		case <-time.After(time.Second):
+			m.mu.Lock()
+			finalInfo, finalOnline := m.info, m.online
+			m.mu.Unlock()
+			return sessionHostTimeoutError(finalInfo, finalOnline, record)
+		case <-timer.C:
 		}
 	}
 }
@@ -396,51 +856,145 @@ func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployR
 // Confirm a healthy replacement even if the hub restarted during transfer. An
 // unconfirmed target must never remain installed just because a worker vanished.
 func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo) {
-	if info.NodeUpdate && (info.Version == m.d.hubVersion() || info.Version == m.d.nodeTarget(info)) {
-		confirm, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := peer.Call(confirm, "node.update.confirm", map[string]any{"version": info.Version}, nil)
-		cancel()
-		if err != nil {
-			m.d.logf("[%s] confirm connected node update: %v", m.cfg.ID, err)
-		}
-	}
-	if m.d.opts.Store == nil {
-		return
-	}
+	cfg := m.d.config()
 	m.mu.Lock()
 	active, linked := m.deploying, m.rpcDeploymentLocked()
 	m.mu.Unlock()
-	if active || !linked {
+	// The active worker owns confirmation, including its handover evidence.
+	if active {
 		return
 	}
+	// Read persisted handover intent before any eager confirmation. A replacement
+	// that drops session_host_v1 or hot-update capability must not accidentally disarm its rollback watchdog.
 	var record nodeDeployRecord
-	load, cancel := context.WithTimeout(ctx, 10*time.Second)
-	found, err := m.d.opts.Store.Setting(load, m.deployRecordKey(), &record)
-	cancel()
+	found := false
+	var err error
+	if m.d.opts.Store != nil {
+		load, cancel := context.WithTimeout(ctx, 10*time.Second)
+		found, err = m.d.opts.Store.Setting(load, m.deployRecordKey(), &record)
+		cancel()
+		if err != nil {
+			m.d.logf("[%s] read confirmation guard: %v", m.cfg.ID, err)
+			return
+		}
+	}
+	confirmedVersion := ""
+	currentTarget := m.d.nodeTarget(info)
+	matchesCurrent := info.Version != "" && (info.Version == cfg.HubVersion || (currentTarget != "" && info.Version == currentTarget))
+	unreplacedInstance := found && record.PreviousInstance != "" && ((info.Instance.Valid() && info.Instance.ID == record.PreviousInstance) ||
+		(!info.Instance.Valid() && nodeHas(info, nodeproto.NodeInstance)))
+	if info.NodeUpdate && peer != nil && !cfg.DevelopmentHold && matchesCurrent && !unreplacedInstance &&
+		!record.HotUpdate && !record.SessionHost &&
+		!nodeHas(info, nodeproto.NodeHotUpdate) && !nodeHas(info, nodeproto.SessionHost) &&
+		hotUpdateReady(info, nil) && m.d.CheckDevelopmentTarget(ctx, cfg.DevelopmentTarget) == nil {
+		if err := confirmNodeUpdate(ctx, peer, info.Version); err != nil {
+			m.d.logf("[%s] confirm connected node update: %v", m.cfg.ID, err)
+		} else {
+			confirmedVersion = info.Version
+		}
+	}
+	if m.d.opts.Store == nil {
+		if matchesCurrent && (!info.NodeUpdate || confirmedVersion == info.Version) {
+			m.clearDeployErr()
+		}
+		return
+	}
 	if err != nil || !found {
 		if err != nil {
 			m.d.logf("[%s] load pending node update: %v", m.cfg.ID, err)
+		} else if matchesCurrent && (!info.NodeUpdate || confirmedVersion == info.Version) {
+			m.clearDeployErr()
 		}
+		return
+	}
+	if record.Source != "" {
+		m.mu.Lock()
+		m.deploySource, m.deployVersion = record.Source, record.Target
+		m.mu.Unlock()
+	}
+	if record.Development != nil && m.d.CheckDevelopmentTarget(ctx, record.Development) != nil {
 		return
 	}
 	if record.State != "queued" {
 		if record.State == "failed" {
-			m.mu.Lock()
-			m.deployErr = record.Error
-			m.mu.Unlock()
-			m.d.changed()
+			matchesRecord := info.Version != "" && info.Version == record.Target
+			if !unreplacedInstance && (matchesRecord || matchesCurrent) && !(record.Development != nil && cfg.DevelopmentHold) {
+				allowLateConfirm := false
+				if record.SessionHost {
+					allowLateConfirm = matchesRecord && verifySessionHostHandover(info, &record) == nil
+				} else if !record.HotUpdate {
+					allowLateConfirm = hotUpdateReady(info, &record)
+				}
+				if info.NodeUpdate && peer != nil && confirmedVersion != info.Version && allowLateConfirm {
+					if cerr := confirmNodeUpdate(ctx, peer, info.Version); cerr != nil {
+						m.d.logf("[%s] confirm late node update: %v", m.cfg.ID, cerr)
+					} else {
+						confirmedVersion = info.Version
+					}
+				}
+				if !info.NodeUpdate || confirmedVersion == info.Version {
+					if matchesRecord {
+						record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
+					} else {
+						record = nodeDeployRecord{Target: info.Version, State: "succeeded", At: time.Now().UTC()}
+					}
+					if saveErr := m.saveDeployRecord(ctx, record); saveErr != nil {
+						m.d.logf("[%s] clear stale failed node deployment: %v", m.cfg.ID, saveErr)
+					}
+					m.clearDeployErr()
+					return
+				}
+			}
+			if linked {
+				m.mu.Lock()
+				m.deployErr = record.Error
+				failedInstance := record.PreviousInstance
+				if info.Instance.Valid() {
+					failedInstance = info.Instance.ID
+				}
+				m.deployFailedInstance = failedInstance
+				m.mu.Unlock()
+				m.d.changed()
+			}
+		} else if record.State == "succeeded" && info.Version != "" && info.Version == record.Target {
+			m.clearDeployErr()
 		}
 		return
 	}
-	// A Hub-only update must not resume an old queued transfer. Confirmation of
-	// already installed candidates remains allowed.
-	if !m.d.config().AutoUpdateNodes && info.Version != record.Target {
+	if !linked || isMacBundleManaged(info) {
 		return
 	}
-	installed := record.Phase == "restarting" || record.Phase == "confirming"
-	if installed && info.Version == record.Target {
+	drainingNow := !record.SessionHost && record.Phase == "draining" && matchesDrainingInfo(record, info)
+	var sessionHostErr *handoverDeployError
+	sessionHostPending := false
+	sessionHostTerminal := false
+	if record.SessionHost && record.Phase == "switching" {
+		sessionHostErr = verifySessionHostHandover(info, &record)
+		txMatches := info.Handover != nil && record.TransactionID != "" && string(info.Handover.Update) == record.TransactionID
+		if sessionHostErr != nil && sessionHostErr.terminal && (txMatches || info.Version == record.Target) {
+			sessionHostTerminal = true
+		} else if info.Version == record.Target && !unreplacedInstance {
+			sessionHostPending = true
+		}
+	}
+	// A Hub-only update must not resume an old queued transfer. Confirmation of
+	// already installed candidates (including an in-progress drain or pending session_host_v1 report) remains allowed.
+	if !m.d.config().AutoUpdateNodes && !replacementProcessReady(info, &record, nil, peer, "") && !drainingNow && !sessionHostPending && !sessionHostTerminal {
+		return
+	}
+	installed := record.Phase == "restarting" || record.Phase == "confirming" || record.Phase == "switching"
+	if (installed || record.Phase == "draining") && replacementProcessReady(info, &record, nil, peer, "") {
 		// Running what it was sent: confirmed, whatever the target is now (a newer one, or one not known while the
 		// release site is away, is no reason to let the node roll a working update back; updateOnConnect moves it on).
+		err = m.startRPCDeployment(nodePackage{Version: record.Target}, &record)
+	} else if sessionHostTerminal {
+		err = sessionHostErr
+	} else if sessionHostPending {
+		// Replacement is up on the target build after a hub restart, still finalizing node.info.handover.
+		err = m.startRPCDeployment(nodePackage{Version: record.Target}, &record)
+	} else if drainingNow {
+		// Still draining the committed update on the old version after a hub restart:
+		// resume waiting for handover and confirmation without misclassifying as rolled_back.
 		err = m.startRPCDeployment(nodePackage{Version: record.Target}, &record)
 	} else {
 		target, known := m.d.resolvedTargetKnown(ctx, info)
@@ -452,14 +1006,14 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 			return
 		case record.Target != target:
 			err = i18n.Err("devices-deploy.hub_changed")
-		case installed:
-			// An accepted install may have rolled back while the hub was down.
-			// Do not automatically reinstall a build that just failed to start.
+		case installed || record.Phase == "draining":
+			// An accepted install (or a drain that is no longer active on the node) may have rolled back while the
+			// hub was down. Do not automatically reinstall a build that just failed to start.
 			err = i18n.Err("devices-deploy.rolled_back")
 		default:
 			pkg := nodePackage{Version: record.Target} // running it already: only confirmed
-			if info.Version != record.Target {
-				pkg, err = m.d.nodePackageFor(ctx, info.OS, info.Arch, nodeProgram(info))
+			if !replacementProcessReady(info, &record, nil, peer, "") {
+				pkg, err = m.d.nodePackageForInfo(ctx, info)
 				if err == nil && (pkg.Version != record.Target || pkg.Fallback && !record.Fallback) {
 					// The build found now is another one than the record's, or the same version now as a fallback (the
 					// hub moved to a version without a release of its own): what was queued for the hub's version
@@ -473,10 +1027,15 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 		}
 	}
 	if err != nil {
-		record.State, record.Phase, record.Error = "failed", "", err.Error()
+		record.State, record.Phase, record.TransactionID, record.Error = "failed", "", "", err.Error()
 		_ = m.saveDeployRecord(ctx, record)
 		m.mu.Lock()
 		m.deployErr = err.Error()
+		failedInstance := record.PreviousInstance
+		if info.Instance.Valid() {
+			failedInstance = info.Instance.ID
+		}
+		m.deployFailedInstance = failedInstance
 		m.mu.Unlock()
 		m.d.changed()
 	}
@@ -486,6 +1045,9 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 	m.mu.Lock()
 	info := m.info // as it was last connected
 	m.mu.Unlock()
+	if isMacBundleManaged(info) {
+		return nil
+	}
 	pkg, known := m.d.resolvedPackageKnown(ctx, info)
 	if !known {
 		return errors.New("which build it should run is not known now (the release site does not answer): queued on its next connection instead")
@@ -494,6 +1056,327 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 		m.d.logf("update: [%s] build %s is a fallback (not the hub's version): not queued, sent only on Redeploy", m.cfg.ID, pkg.Version)
 		return nil
 	}
-	record := nodeDeployRecord{Target: pkg.Version, State: "queued", Phase: "waiting_idle", At: time.Now().UTC()}
+	var prevInstance proto.NodeInstanceID
+	if info.Instance.Valid() {
+		prevInstance = info.Instance.ID
+	}
+	sessionHost := nodeHas(info, nodeproto.SessionHost)
+	phase := "waiting_idle"
+	var prevGen, expectedGen uint64
+	if sessionHost {
+		phase = "transferring"
+		prevGen, expectedGen = observedHandoverGeneration(info)
+	}
+	record := nodeDeployRecord{
+		Development:        pkg.development,
+		Target:             pkg.Version,
+		State:              "queued",
+		Phase:              phase,
+		At:                 time.Now().UTC(),
+		PreviousInstance:   prevInstance,
+		SessionHost:        sessionHost,
+		PreviousGeneration: prevGen,
+		ExpectedGeneration: expectedGen,
+	}
 	return m.saveDeployRecord(ctx, record)
+}
+
+// TriggerBundleUpdate asks a bundle-managed macOS node (mac_bundle_update_v1) to check for a Persona Link.app update.
+func (d *Devices) TriggerBundleUpdate(ctx context.Context, id, channel string) (proto.NodeUpdateTriggerBundleResult, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.NodeUpdateTriggerBundleResult{}, err
+	}
+	m := d.machineByID(id)
+	if m == nil {
+		return proto.NodeUpdateTriggerBundleResult{}, errUnknownMachine
+	}
+	m.mu.Lock()
+	online, info := m.online, m.info
+	m.mu.Unlock()
+	if !online {
+		return proto.NodeUpdateTriggerBundleResult{}, i18n.Err("hub-machine.deploy_offline")
+	}
+	if !isMacBundleManaged(info) {
+		return proto.NodeUpdateTriggerBundleResult{}, errors.New("machine updates are not bundle-managed")
+	}
+	var res proto.NodeUpdateTriggerBundleResult
+	if err := m.call(ctx, nodeproto.MethodUpdateTriggerBundle, proto.NodeUpdateTriggerBundleParams{Channel: channel}, &res); err != nil {
+		return proto.NodeUpdateTriggerBundleResult{}, err
+	}
+	return res, nil
+}
+
+// replacementProcessReady reports whether info on peer proves a new node process is running record.Target.
+// For session_host_v1 nodes, readiness requires strict verification of node.info.handover (counts, manifest
+// digests, identifier sets and generation + 1) instead of legacy runner counting.
+func replacementProcessReady(info proto.NodeInfo, record *nodeDeployRecord, commitPeer, peer *rpc.Peer, preVersion string) bool {
+	if record == nil || record.Target == "" || info.Version == "" || info.Version != record.Target {
+		return false
+	}
+	if isSessionHostDeploy(info, record) {
+		return verifySessionHostHandover(info, record) == nil
+	}
+	return legacyReplacementProcessReady(info, record, commitPeer, peer, preVersion)
+}
+
+func isSessionHostDeploy(info proto.NodeInfo, record *nodeDeployRecord) bool {
+	return nodeHas(info, nodeproto.SessionHost) || (record != nil && record.SessionHost)
+}
+
+// observedHandoverGeneration derives the strict +1 generation expectation only when a prior
+// handover generation was actually observed on the running node. After a cold start (or before
+// the first handover), node.info.handover is absent and the disk store may already be at N > 0,
+// so expectedGen stays 0 and verification binds to generation >= 1 + matching update_id instead.
+func observedHandoverGeneration(info proto.NodeInfo) (prevGen, expectedGen uint64) {
+	if info.Handover != nil && info.Handover.Generation > 0 && info.Handover.Outcome != sessionhost.OutcomeRollbackFailed {
+		return info.Handover.Generation, info.Handover.Generation + 1
+	}
+	return 0, 0
+}
+
+func expectedHandoverGeneration(record *nodeDeployRecord) uint64 {
+	if record == nil || !record.SessionHost {
+		return 0
+	}
+	if record.ExpectedGeneration > 0 {
+		return record.ExpectedGeneration
+	}
+	if record.PreviousGeneration > 0 {
+		return record.PreviousGeneration + 1
+	}
+	return 0
+}
+
+func samePreviousInstance(info proto.NodeInfo, record nodeDeployRecord) bool {
+	if record.PreviousInstance == "" {
+		return false
+	}
+	return info.Instance.Valid() && info.Instance.ID == record.PreviousInstance
+}
+
+func validHandoverDigest(d string) bool {
+	hexPart, ok := strings.CutPrefix(d, sessionhost.DigestPrefix)
+	if !ok || len(hexPart) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(hexPart)
+	return err == nil
+}
+
+// handoverDeployError carries structured verification failure detail behind deploy_error
+// while keeping proto.Machine.DeployError a backward-compatible string.
+type handoverDeployError struct {
+	code               string
+	expectedGeneration uint64
+	report             sessionhost.Report
+	hasReport          bool
+	terminal           bool
+}
+
+type handoverErrorPayload struct {
+	Code               string               `json:"code"`
+	UpdateID           sessionhost.UpdateID `json:"update_id,omitempty"`
+	Generation         uint64               `json:"generation"`
+	ExpectedGeneration uint64               `json:"expected_generation"`
+	Before             int                  `json:"before"`
+	Reattached         int                  `json:"reattached"`
+	Finished           int                  `json:"finished"`
+	DigestBefore       string               `json:"digest_before"`
+	DigestAfter        string               `json:"digest_after"`
+	Missing            []sessionhost.ConvID `json:"missing"`
+	Unexpected         []sessionhost.ConvID `json:"unexpected"`
+	Outcome            sessionhost.Outcome  `json:"outcome"`
+	FailedStage        sessionhost.Stage    `json:"failed_stage,omitempty"`
+	Cause              string               `json:"cause,omitempty"`
+	RollbackCause      string               `json:"rollback_cause,omitempty"`
+}
+
+func sortedConvIDs(ids []sessionhost.ConvID) []sessionhost.ConvID {
+	if len(ids) == 0 {
+		return []sessionhost.ConvID{}
+	}
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return out
+}
+
+func (e *handoverDeployError) Error() string {
+	p := handoverErrorPayload{
+		Code:               e.code,
+		UpdateID:           e.report.Update,
+		Generation:         e.report.Generation,
+		ExpectedGeneration: e.expectedGeneration,
+		Before:             e.report.Before,
+		Reattached:         e.report.Reattached,
+		Finished:           e.report.Finished,
+		DigestBefore:       e.report.DigestBefore,
+		DigestAfter:        e.report.DigestAfter,
+		Missing:            sortedConvIDs(e.report.Missing),
+		Unexpected:         sortedConvIDs(e.report.Unexpected),
+		Outcome:            e.report.Outcome,
+		FailedStage:        e.report.FailedStage,
+		Cause:              e.report.Cause,
+		RollbackCause:      e.report.RollbackCause,
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "handover_verify_failed: " + e.code
+	}
+	return "handover_verify_failed: " + string(raw)
+}
+
+// verifySessionHostHandover validates node.info.handover against the strict session_host_v1
+// confirmation invariants: capability retained, new valid instance, committed outcome,
+// generation strictly +1, identical valid manifest digests, empty missing/unexpected ID sets,
+// and before == reattached + finished. Returns nil only when all invariants hold.
+func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *handoverDeployError {
+	expectedGen := expectedHandoverGeneration(record)
+	var rep sessionhost.Report
+	hasReport := info.Handover != nil
+	if hasReport {
+		rep = *info.Handover
+	}
+	makeErr := func(code string, terminal bool, fallbackCause string) *handoverDeployError {
+		r := rep
+		if r.Cause == "" && fallbackCause != "" {
+			r.Cause = fallbackCause
+		}
+		if r.Update == "" && code != "update_id_mismatch" && record != nil && record.TransactionID != "" {
+			r.Update = sessionhost.UpdateID(record.TransactionID)
+		}
+		return &handoverDeployError{
+			code:               code,
+			expectedGeneration: expectedGen,
+			report:             r,
+			hasReport:          hasReport,
+			terminal:           terminal,
+		}
+	}
+
+	// Fast-path: a terminal non-committed report explicitly bound to this transaction ID
+	// (such as freeze refusal or an in-place rollback) surfaces immediately even on the old instance.
+	txMatches := hasReport && record != nil && record.TransactionID != "" && rep.Update != "" && string(rep.Update) == record.TransactionID
+	if txMatches && rep.Outcome != "" && rep.Outcome != sessionhost.OutcomeCommitted {
+		return makeErr("outcome_not_committed", true, fmt.Sprintf("handover outcome %q is not committed", rep.Outcome))
+	}
+
+	if !nodeHas(info, nodeproto.SessionHost) {
+		replaced := record != nil && record.Target != "" && info.Version == record.Target && !samePreviousInstance(info, *record)
+		return makeErr("capability_missing", replaced, "node omitted session_host_v1 capability")
+	}
+
+	if !info.Instance.Valid() {
+		return makeErr("instance_missing", false, "node.info.instance is missing or invalid")
+	}
+	if record != nil && record.PreviousInstance != "" && info.Instance.ID == record.PreviousInstance {
+		return makeErr("instance_unchanged", false, "node process instance did not change")
+	}
+
+	if !hasReport {
+		return makeErr("handover_missing", false, "node.info.handover is missing")
+	}
+
+	if record != nil && record.TransactionID != "" && rep.Update != "" && string(rep.Update) != record.TransactionID {
+		if record.PreviousGeneration > 0 && rep.Generation <= record.PreviousGeneration {
+			return makeErr("generation_mismatch", false, fmt.Sprintf("waiting for generation %d (still seeing previous update %q at generation %d)", expectedGen, rep.Update, rep.Generation))
+		}
+		return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
+	}
+
+	if record != nil && record.SessionHost && !txMatches && record.PreviousGeneration > 0 && rep.Generation > 0 && rep.Generation <= record.PreviousGeneration {
+		return makeErr("generation_mismatch", false, fmt.Sprintf("handover generation %d has not advanced to expected %d", rep.Generation, expectedGen))
+	}
+
+	if rep.Outcome == "" {
+		return makeErr("outcome_not_committed", false, "handover outcome is empty")
+	}
+	if rep.Outcome != sessionhost.OutcomeCommitted {
+		return makeErr("outcome_not_committed", true, fmt.Sprintf("handover outcome %q is not committed", rep.Outcome))
+	}
+
+	if expectedGen > 0 {
+		if rep.Generation != expectedGen {
+			terminal := rep.Generation > expectedGen || rep.Generation == 0 || txMatches
+			return makeErr("generation_mismatch", terminal, fmt.Sprintf("handover generation %d != expected %d", rep.Generation, expectedGen))
+		}
+	} else {
+		if rep.Generation == 0 {
+			return makeErr("generation_mismatch", true, "handover generation must be >= 1")
+		}
+		if record != nil && record.TransactionID != "" && string(rep.Update) != record.TransactionID {
+			return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
+		}
+	}
+
+	if rep.DigestBefore == "" || rep.DigestAfter == "" {
+		return makeErr("digest_missing", true, "handover digest_before or digest_after is empty")
+	}
+	if !validHandoverDigest(rep.DigestBefore) || !validHandoverDigest(rep.DigestAfter) {
+		return makeErr("digest_invalid", true, "handover digest must use sha256:<64 hex>")
+	}
+	if rep.DigestBefore != rep.DigestAfter {
+		return makeErr("digest_mismatch", true, fmt.Sprintf("handover digest mismatch: before %s != after %s", rep.DigestBefore, rep.DigestAfter))
+	}
+
+	if len(rep.Missing) > 0 {
+		return makeErr("sessions_missing", true, fmt.Sprintf("handover missing %d session(s)", len(rep.Missing)))
+	}
+	if len(rep.Unexpected) > 0 {
+		return makeErr("sessions_unexpected", true, fmt.Sprintf("handover reported %d unexpected session(s)", len(rep.Unexpected)))
+	}
+
+	if rep.Before < 0 || rep.Reattached < 0 || rep.Finished < 0 || rep.Before != rep.Reattached+rep.Finished {
+		return makeErr("count_mismatch", true, fmt.Sprintf("handover count mismatch: before=%d reattached=%d finished=%d", rep.Before, rep.Reattached, rep.Finished))
+	}
+
+	return nil
+}
+
+func sessionHostTimeoutError(info proto.NodeInfo, online bool, record *nodeDeployRecord) error {
+	expectedGen := expectedHandoverGeneration(record)
+	var rep sessionhost.Report
+	hasReport := info.Handover != nil
+	if hasReport {
+		rep = *info.Handover
+	}
+	if rep.Update == "" && record != nil && record.TransactionID != "" {
+		rep.Update = sessionhost.UpdateID(record.TransactionID)
+	}
+	if !online {
+		if rep.Cause == "" {
+			rep.Cause = "node did not reconnect before handover confirmation timed out"
+		}
+		return &handoverDeployError{
+			code:               "node_offline",
+			expectedGeneration: expectedGen,
+			report:             rep,
+			hasReport:          hasReport,
+			terminal:           true,
+		}
+	}
+	if record != nil && record.Target != "" && info.Version != record.Target {
+		if rep.Cause == "" {
+			rep.Cause = fmt.Sprintf("node version %q did not match target %q before confirmation timed out", info.Version, record.Target)
+		}
+		return &handoverDeployError{
+			code:               "version_mismatch",
+			expectedGeneration: expectedGen,
+			report:             rep,
+			hasReport:          hasReport,
+			terminal:           true,
+		}
+	}
+	if verr := verifySessionHostHandover(info, record); verr != nil {
+		return verr
+	}
+	if rep.Cause == "" {
+		rep.Cause = "node.update.confirm did not succeed before confirmation timed out"
+	}
+	return &handoverDeployError{
+		code:               "confirm_timeout",
+		expectedGeneration: expectedGen,
+		report:             rep,
+		hasReport:          hasReport,
+		terminal:           true,
+	}
 }

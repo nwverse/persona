@@ -16,6 +16,8 @@ interface InteractionCenter {
      * does (`Delegated.announces`). A snapshot that lists a request, again or for the first time, is not an arrival.
      */
     val arrivals: Flow<Interaction> get() = emptyFlow()
+    /** A terminal Codex question closed before its answer could be delivered. */
+    val lostAnswers: Flow<Unit> get() = emptyFlow()
     suspend fun refresh()
     /** [refresh], as far as request [id] is concerned: merged over hub groups, only the group it belongs to (#5697). */
     suspend fun refresh(id: String) = refresh()
@@ -27,6 +29,17 @@ interface InteractionCenter {
         resolve(id, resolution)
         return ResolveOutcome()
     }
+    /** A full-card hand-off approval declares itself on this request alone; all other calls keep the old path. */
+    suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean): ResolveOutcome =
+        resolveOutcome(id, resolution)
+
+    /** Answers the occurrence the caller displayed, not a same-ID replacement that arrived before its coroutine ran. */
+    suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean = false): ResolveOutcome =
+        resolveOutcome(interaction.id, resolution, handoffCard)
+
+    /** Replies to the exact proposal and removes it only after the hub confirms that same target. */
+    suspend fun replyOwnerApproval(interaction: Interaction, phrase: String): Unit =
+        throw UnsupportedOperationException("Exact owner replies unavailable")
 
     /**
      * Questions the assistant answered for the user, oldest first (iOS `AppModel.delegatedAnswers`): from

@@ -1,4 +1,5 @@
 {
-  "terminal": "终端",
-  "finished": "已结束：{title}"
+  "terminal": "Shell",
+  "finished": "已结束：{title}",
+  "my_terminals": "我的终端"
 }

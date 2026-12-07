@@ -1,12 +1,14 @@
-Start a new agent in the terminal engine (herdr or Orca) of one of the user's computers, in a project directory, with a first prompt. Use for real development work instead of doing it here. Check machines_list before choosing a machine. Returns the new session id. When the launcher failed its last health check on that machine, the agent starts on a machine where it works (a directory under the home moves to that home) and the answer says so. Claude-family launchers and Paseo providers with Auto Accept always start in bypassPermissions; traex and omp: no effort.
+Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.
 
-The launcher decides the agent. A Claude Code launcher starts Claude Code. A launcher named pi, cursor or agy (or one the machine lists as that agent) starts that agent in a herdr pane with the model you give: pi, the Cursor CLI (cursor-agent) or the Antigravity CLI (agy). pi's first message goes through its Persona extension; cursor's and agy's go through herdr once it recognises the agent. Those three take no permission mode and no ultracode, and their effort is their own.
+Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).
 
-When the work needs a branch and checkout of its own (work in parallel with what is already open in that repository), give `worktree.branch`: Persona makes the worktree through the machine's engine first (herdr's or Orca's own, so it is listed there and in the app, under the workspace `cwd` is in) and starts the agent in it. Do not tell the agent to run `git worktree add` itself: a worktree made that way is invisible to Orca and to the app. An existing local branch is checked out; a new one starts at the HEAD of the workspace `cwd` is in. A branch already checked out elsewhere is refused.
+Pick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.
 
-When the agent needs credentials the user keeps in a secret provider (a token in 1Password, say), give `secret_env`: each environment variable it should have, with the reference its value comes from (such as `op://vault/item/field`), never the secret itself. The user approves the hand-off on a card on iPhone or the web before anything starts, and the values reach only that agent's environment, for this run: you never see them, and the answer lists each variable as granted, declined, expired or failed. Only Claude Code agents on a computer this manager connects take them. Tell the agent the variables exist; never ask it to print them.
+For parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.
 
-Give `ultracode: true` for a large task: one that spans many files or needs checking from several angles (design, tests, review). Claude Code then runs every substantial step as a multi-agent workflow: slower and costlier: off for small work. Do not write the word "ultracode" into the prompt instead. Claude Code agents only (2.1.284 or later): any other agent, an older Claude Code or a node too old for it starts without it, and the answer says so. Once Claude Code confirms it, agents_list shows `ultracode=on`. An organization policy may keep some conversations read-only: a call from such a conversation is refused with the policy's reason. Do not retry; follow the refusal.
+Claude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.
+
+Give `ultracode: true` for a large task: one that spans many files or needs checking from several angles (design, tests, review). Claude Code then runs every substantial step as a multi-agent workflow: slower and costlier: off for small work. Do not write the word "ultracode" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms it, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.{{template "shared/mcp_language" .}}
 
 `wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.
 
@@ -14,18 +16,34 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
 {
   "type": "object",
   "required": [
-    "machine",
     "cwd",
     "prompt"
   ],
   "properties": {
+    "distinct_from": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["todo_id", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "todo_id": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
     "wait_seconds": {
       "type": "integer",
       "minimum": 0,
       "description": "0/omitted: normal receipt"
     },
+    "pool": {
+      "type": "string",
+      "description": "pool id or alias; it picks the computer, and a named machine must be in it"
+    },
     "machine": {
-      "type": "string"
+      "type": "string",
+      "description": "required unless pool is given"
     },
     "cwd": {
       "type": "string",
@@ -34,15 +52,32 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     "prompt": {
       "type": "string"
     },
+    "skip_project_memory": {
+      "type": "boolean",
+      "description": "default false; true skips project/direction memory in prompt"
+    },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "abs paths of chat files/images; copied and appended with mentions updated; others refused"
+    },
+    "runtime": {
+      "type": "string",
+      "description": "runtime (claude, codex, agy, etc.)"
+    },
+    "channel": {
+      "type": "string",
+      "description": "channel on that computer"
+    },
+    "capability": {
+      "type": "string",
+      "enum": ["readonly", "plan", "workspace", "full"],
+      "description": "capability level"
     },
     "launcher": {
       "type": "string",
-      "description": "listed launcher (Claude Code, pi, cursor or agy); unknown names refused with choices; empty: default/fallback, claude first, answer says which"
+      "description": "legacy launcher alias; omit for default"
     },
     "secret_env": {
       "type": "object",
@@ -52,7 +87,12 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "ultracode": {
       "type": "boolean",
-      "description": "Claude Code multi-agent workflows for substantial steps; default false"
+      "description": "multi-agent workflows; default false"
+    },
+    "agy_mode": {
+      "type": "string",
+      "enum": ["boost", "goal", "teamwork"],
+      "description": "agy only; empty: none"
     },
     "worktree": {
       "type": "object",
@@ -69,20 +109,25 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "tier": {
       "type": "string",
-      "description": "Agent preset from the snapshot's 模型档位 line; choose by purpose; resolved before approval and shown on the card; explicit launcher/model/effort/speed overrides"
+      "description": "optional preset shortcut; explicit launcher/model/effort/speed override"
+    },
+    "host": {
+      "type": "string",
+      "description": "agy (companion) or enabled engine"
     },
     "speed": {
       "type": "string",
       "enum": ["standard", "fast", "ultrafast"],
-      "description": "new-start speed; explicit choice overrides the tier. standard/omitted: launcher default. Codex: fast, ultrafast; Claude Code: fast only"
+      "description": "standard default; Codex fast/ultrafast, Claude fast"
     },
     "effort": {
       "type": "string",
-      "description": "Explicit effort; omit for tier/purpose default."
+      "description": "explicit effort; omit for default"
     },
+    "model_aliases": {"type":"object","description":"New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.","additionalProperties":{"type":"string"}},
     "model": {
       "type": "string",
-      "description": "Explicit model id or alias the agent takes; omit for the tier or purpose default."
+      "description": "explicit model id/alias; omit for default"
     }
   }
 }

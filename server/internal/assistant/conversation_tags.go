@@ -101,6 +101,11 @@ var (
 // dropped, duplicates after trimming collapse to the first occurrence, and the length and count limits are enforced.
 // The returned slice is never nil when no error occurs.
 func normalizeConversationTags(in []string) ([]string, error) {
+	return normalizeTagList(in, conversationTagsMax, errTagTooMany)
+}
+
+// normalizeTagList is the shared normalization for a conversation's tags and the user's filter entries.
+func normalizeTagList(in []string, max int, tooMany error) ([]string, error) {
 	out := make([]string, 0, len(in))
 	for _, raw := range in {
 		tag := strings.TrimSpace(raw)
@@ -114,8 +119,8 @@ func normalizeConversationTags(in []string) ([]string, error) {
 			out = append(out, tag)
 		}
 	}
-	if len(out) > conversationTagsMax {
-		return nil, errTagTooMany
+	if len(out) > max {
+		return nil, tooMany
 	}
 	return out, nil
 }
@@ -207,7 +212,7 @@ func (s *Service) conversationTagRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		machine := s.settings(r.Context()).MachineID
+		machine := s.directionMachine(r.Context(), s.settings(r.Context()), id)
 		changed, err := s.setConversationTags(r.Context(), machine, id, in.Tags, titleByUser)
 		if err != nil {
 			switch {
@@ -240,9 +245,9 @@ func hasTag(row proto.Session, tag string) bool {
 	return slices.Contains(*row.Tags, tag)
 }
 
-// toolConversationTagsSet is the conversation_tags_set MCP tool. It reaches only conversations of the calling
-// conversation's own space (ownSpaceConversation), replaces the whole tag set after normalization, and records the
-// change as the assistant's.
+// toolConversationTagsSet is the conversation_tags_set MCP tool. It reaches accessible conversations across spaces
+// (with cross-space mutations confirmed via privacy.Decide), replaces the whole tag set after normalization, and
+// records the change as the assistant's.
 func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		ID   string   `json:"id"`
@@ -251,7 +256,7 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	c, err := s.ownSpaceConversation(ctx, self, strings.TrimSpace(a.ID))
+	c, err := s.accessibleConversation(ctx, self, strings.TrimSpace(a.ID))
 	if err != nil {
 		return "", err
 	}
@@ -262,6 +267,9 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 		return "", err
 	}
 	name := conversationName(c, s.settings(ctx).Main)
+	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_tags_set", strings.Join(normalized, ", "), "tag "+name, args, "nothing changed"); err != nil {
+		return "", err
+	}
 	changed, err := s.setConversationTags(ctx, c.MachineID, c.SessionID, a.Tags, titleByAssistant)
 	if err != nil {
 		return "", err

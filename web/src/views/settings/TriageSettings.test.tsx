@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 
 type Pending = { method: string; json?: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void };
 const pending: Pending[] = [];
@@ -43,14 +44,14 @@ const answer = async (i: number, v: unknown) => act(async () => pending[i].resol
 const fail = async (i: number, e: Error) => act(async () => pending[i].reject(e));
 const hubSays = (status: number, msg: string) => new ApiError(status, msg, { error: msg }, true);
 
-describe("设置 › 会话分诊", () => {
+describe("Settings › Agent check-ins", () => {
   it("hub 还没答时只写加载中，没有能点的开关", async () => {
     await render();
     expect(switches()).toHaveLength(0);
     expect(host.textContent).toContain("加载中");
     await answer(0, ON);
     expect(switches()).toHaveLength(8);
-    expect(named("会话分诊")!.getAttribute("aria-checked")).toBe("true");
+    expect(named(t("settings-triagesettings.title"))!.getAttribute("aria-checked")).toBe("true");
   });
 
   it("读不到时不画成全关：说为什么，没有开关可点，点重试再读", async () => {
@@ -58,11 +59,13 @@ describe("设置 › 会话分诊", () => {
     await fail(0, hubSays(503, "hub 没回答"));
     expect(switches()).toHaveLength(0);
     // errorText explains a 503 and keeps the hub's own text after it (#3728)
-    expect(host.querySelector('[role="alert"]')?.textContent).toMatch(/^没读到会话分诊的开关：.+（HTTP 503: hub 没回答）$/);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("settings-triagesettings.load_failed", {
+      error: t("lib-api.hub_unavailable", { detail: "HTTP 503: hub 没回答" }),
+    }));
     await act(async () => retry()!.click());
     expect(pending).toHaveLength(2);
     expect(pending[1].method).toBe("GET");
-    expect(host.textContent).not.toContain("没读到");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
     await answer(1, ON);
     expect(retry()).toBeUndefined();
     expect(named("出错自动继续")!.getAttribute("aria-checked")).toBe("true");
@@ -73,19 +76,19 @@ describe("设置 › 会话分诊", () => {
     await fail(0, hubSays(503, "busy"));
     await act(async () => retry()!.click());
     await answer(1, ON);
-    await act(async () => named("到点叫醒")!.click());
+    await act(async () => named("定时唤醒")!.click());
     expect(pending[2].method).toBe("PUT");
     expect(pending[2].json).toEqual({ ...ON, wake: false });
   });
 
-  it("hub 不让改：开关回到原来的样子，并提示没改成", async () => {
+  it("hub 不让改：开关回到原来的样子，并提示保存失败", async () => {
     await render();
     await answer(0, ON);
-    await act(async () => named("要你决定的开卡片")!.click());
-    expect(named("要你决定的开卡片")!.getAttribute("aria-checked")).toBe("false"); // optimistic
+    await act(async () => named("需要决策时生成卡片")!.click());
+    expect(named("需要决策时生成卡片")!.getAttribute("aria-checked")).toBe("false"); // optimistic
     await fail(1, hubSays(500, "500"));
-    expect(named("要你决定的开卡片")!.getAttribute("aria-checked")).toBe("true");
-    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^没改成：.+（HTTP 500: 500）$/), "error");
+    expect(named("需要决策时生成卡片")!.getAttribute("aria-checked")).toBe("true");
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^保存失败：.+（HTTP 500: 500）$/), "error");
   });
 
   it("重试又失败：写新的原因，还能再点重试", async () => {
@@ -94,7 +97,7 @@ describe("设置 › 会话分诊", () => {
     await act(async () => retry()!.click());
     await fail(1, new TypeError("Failed to fetch"));
     expect(switches()).toHaveLength(0);
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe("没读到会话分诊的开关：连不上 hub");
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("settings-triagesettings.load_failed", { error: t("lib-api.cant_reach_hub") }));
     await act(async () => retry()!.click());
     expect(pending).toHaveLength(3);
     await answer(2, ON);
@@ -110,7 +113,7 @@ describe("设置 › 会话分诊", () => {
     expect(pending[1].json).toEqual({ ...ON, tool_loop: true });
     await answer(1, { ...ON, tool_loop: true });
     expect(loop.getAttribute("aria-checked")).toBe("true");
-    await act(async () => named("到点叫醒")!.click());
+    await act(async () => named("定时唤醒")!.click());
     expect(pending[2].json).toEqual({ ...ON, tool_loop: true, wake: false });
   });
 
@@ -118,10 +121,10 @@ describe("设置 › 会话分诊", () => {
     await render();
     // another switch the hub has on (closeout_ask) goes back to the hub as it came
     await answer(0, { ...ON, closeout_ask: true });
-    const closeout = named("要收尾记录")!;
+    const closeout = named("要求补充收尾记录")!;
     expect(closeout.getAttribute("aria-checked")).toBe("false");
     expect(closeout.disabled).toBe(false);
-    expect(host.textContent).toContain("会多花它自己模型的一小轮");
+    expect(host.textContent).toContain("会额外消耗 Agent 自身模型的一小轮对话");
     await act(async () => closeout.click());
     expect(pending[1].json).toEqual({ ...ON, closeout_ask: true, closeout: true });
     // an older hub answers without the field: the switch is off again, as it is on that hub
@@ -130,19 +133,19 @@ describe("设置 › 会话分诊", () => {
     await act(async () => closeout.click());
     await fail(2, hubSays(500, "500"));
     expect(closeout.getAttribute("aria-checked")).toBe("false");
-    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^没改成：/), "error");
-    await act(async () => named("会话分诊")!.click());
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^保存失败：/), "error");
+    await act(async () => named(t("settings-triagesettings.title"))!.click());
     await answer(3, { ...ON, enabled: false });
-    expect(named("要收尾记录")!.disabled).toBe(true);
+    expect(named("要求补充收尾记录")!.disabled).toBe(true);
   });
 
   it("ask for the status afterwards (#3616) defaults off, saves with the hub's other switches, and needs the main switch", async () => {
     await render();
     await answer(0, { ...ON, closeout: true });
-    const ask = named("事后问一次进展")!;
+    const ask = named("事后询问一次进展")!;
     expect(ask.getAttribute("aria-checked")).toBe("false");
     expect(ask.disabled).toBe(false);
-    expect(host.textContent).toContain("会花它自己模型的一轮");
+    expect(host.textContent).toContain("会消耗 Agent 自身模型的一轮对话");
     await act(async () => ask.click());
     expect(pending[1].json).toEqual({ ...ON, closeout: true, closeout_ask: true });
     await answer(1, { ...ON, closeout: true, closeout_ask: true });
@@ -150,9 +153,9 @@ describe("设置 › 会话分诊", () => {
     await act(async () => ask.click());
     expect(pending[2].json).toEqual({ ...ON, closeout: true, closeout_ask: false });
     await answer(2, { ...ON, closeout: true, closeout_ask: false });
-    await act(async () => named("会话分诊")!.click());
+    await act(async () => named(t("settings-triagesettings.title"))!.click());
     await answer(3, { ...ON, enabled: false, closeout: true });
-    expect(named("事后问一次进展")!.disabled).toBe(true);
+    expect(named("事后询问一次进展")!.disabled).toBe(true);
   });
 
   it("hub 没有这个接口（太旧）：说不支持，不给重试", async () => {
@@ -160,32 +163,32 @@ describe("设置 › 会话分诊", () => {
     await fail(0, hubSays(404, "not found"));
     expect(switches()).toHaveLength(0);
     expect(retry()).toBeUndefined();
-    expect(host.textContent).toContain("这台 hub 还不支持会话分诊");
+    expect(host.textContent).toContain(t("settings-triagesettings.unsupported"));
   });
 
   it("会话分诊关着时另外三项不能点；正在保存时四项都不能点", async () => {
     await render();
     await answer(0, { enabled: false, auto_continue: false, wake: false, decide: false });
-    expect(named("会话分诊")!.disabled).toBe(false);
-    expect(named("要你决定的开卡片")!.disabled).toBe(true);
+    expect(named(t("settings-triagesettings.title"))!.disabled).toBe(false);
+    expect(named("需要决策时生成卡片")!.disabled).toBe(true);
     expect(named("出错自动继续")!.disabled).toBe(true);
-    expect(named("到点叫醒")!.disabled).toBe(true);
+    expect(named("定时唤醒")!.disabled).toBe(true);
     expect(named("检测工具调用循环")!.disabled).toBe(true);
-    await act(async () => named("会话分诊")!.click());
+    await act(async () => named(t("settings-triagesettings.title"))!.click());
     expect(switches().every((b) => b.disabled)).toBe(true);
     await answer(1, { enabled: true, auto_continue: false, wake: false, decide: false });
-    expect(named("会话分诊")!.disabled).toBe(false);
-    expect(named("到点叫醒")!.disabled).toBe(false);
+    expect(named(t("settings-triagesettings.title"))!.disabled).toBe(false);
+    expect(named("定时唤醒")!.disabled).toBe(false);
   });
 
-  it("看过没回时提醒：hub 没给就是开着，不跟会话分诊总开关走，改它时整套一起发出去", async () => {
+  it("已查看未回复时提醒：hub 没给就是开着，不跟会话分诊总开关走，改它时整套一起发出去", async () => {
     await render();
     const off = { enabled: false, auto_continue: false, wake: false, decide: false };
     await answer(0, off);
-    const reminder = () => named("看过没回时提醒")!;
+    const reminder = () => named("已查看未回复时提醒")!;
     expect(reminder().getAttribute("aria-checked")).toBe("true");
     expect(reminder().disabled).toBe(false);
-    expect(host.textContent).toContain("你看过 30 分钟还没回");
+    expect(host.textContent).toContain("你查看后 30 分钟仍未回复");
     await act(async () => reminder().click());
     expect(pending[1].method).toBe("PUT");
     expect(pending[1].json).toEqual({ ...off, reply_reminder: false });
@@ -193,12 +196,12 @@ describe("设置 › 会话分诊", () => {
     expect(reminder().getAttribute("aria-checked")).toBe("false");
   });
 
-  it("看过没回时提醒：hub 存了关就画成关；hub 给的分钟数写进说明并原样发回", async () => {
+  it("已查看未回复时提醒：hub 存了关就画成关；hub 给的分钟数写进说明并原样发回", async () => {
     await render();
     await answer(0, { ...ON, reply_reminder: false, reply_reminder_minutes: 60 });
-    expect(named("看过没回时提醒")!.getAttribute("aria-checked")).toBe("false");
-    expect(host.textContent).toContain("你看过 60 分钟还没回");
-    await act(async () => named("到点叫醒")!.click());
+    expect(named("已查看未回复时提醒")!.getAttribute("aria-checked")).toBe("false");
+    expect(host.textContent).toContain("你查看后 60 分钟仍未回复");
+    await act(async () => named("定时唤醒")!.click());
     expect(pending[1].json).toEqual({ ...ON, wake: false, reply_reminder: false, reply_reminder_minutes: 60 });
   });
 });

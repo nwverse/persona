@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,14 +30,15 @@ type triageFixtureCase struct {
 		IncludeQuiet bool            `json:"include_quiet"`
 	} `json:"input"`
 	Expected struct {
-		Section  string                `json:"section"`
-		Rule     string                `json:"rule"`
-		Last     time.Time             `json:"last"`
-		Sections map[string][][]string `json:"sections"`
-		Open     int                   `json:"open"`
-		Shelved  int                   `json:"shelved"`
-		Finished int                   `json:"finished"`
-		Keys     []string              `json:"keys"`
+		Section   string                `json:"section"`
+		Rule      string                `json:"rule"`
+		Last      time.Time             `json:"last"`
+		Sections  map[string][][]string `json:"sections"`
+		Open      int                   `json:"open"`
+		Shelved   int                   `json:"shelved"`
+		Finished  int                   `json:"finished"`
+		Cancelled int                   `json:"cancelled"`
+		Keys      []string              `json:"keys"`
 	} `json:"expected"`
 }
 
@@ -52,16 +56,6 @@ func readTriageCases(t *testing.T, file string) []triageFixtureCase {
 		t.Fatalf("%s: %v (version %d, %d cases)", file, err, f.Version, len(f.Cases))
 	}
 	return f.Cases
-}
-
-func lookupOf(list []proto.Session) triageLookup {
-	return func(machine, session string) (proto.Session, bool) {
-		i := slices.IndexFunc(list, func(s proto.Session) bool { return s.MachineID == machine && s.SessionID == session })
-		if i < 0 {
-			return proto.Session{}, false
-		}
-		return list[i], true
-	}
 }
 
 func TestTriageFollowsTheSharedCases(t *testing.T) {
@@ -104,8 +98,9 @@ func TestTriageTodosFollowsTheSharedCases(t *testing.T) {
 					t.Fatalf("section %s: got %v, want %v", s, got, want)
 				}
 			}
-			if r.Open != c.Expected.Open || r.Shelved != c.Expected.Shelved || r.Finished != c.Expected.Finished {
-				t.Fatalf("counts %d/%d/%d, want %d/%d/%d", r.Open, r.Shelved, r.Finished, c.Expected.Open, c.Expected.Shelved, c.Expected.Finished)
+			if r.Open != c.Expected.Open || r.Shelved != c.Expected.Shelved || r.Finished != c.Expected.Finished || r.Cancelled != c.Expected.Cancelled {
+				t.Fatalf("counts open/shelved/finished/cancelled %d/%d/%d/%d, want %d/%d/%d/%d", r.Open, r.Shelved, r.Finished, r.Cancelled,
+					c.Expected.Open, c.Expected.Shelved, c.Expected.Finished, c.Expected.Cancelled)
 			}
 		})
 	}
@@ -139,6 +134,28 @@ func TestTriageDueByUsesUTCWithoutAUserZone(t *testing.T) {
 }
 
 // Dismissed agents are not the apps' (formatTodo leaves them out): one still asking does not make the to-do wait.
+func TestTriageTransientReplacementWithTurnErrorOutranksOldInterruption(t *testing.T) {
+	now := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+	td := Todo{ID: "t", CreatedAt: now.Add(-time.Hour), UpdatedAt: now, Agents: []TodoAgent{
+		{MachineID: "m", SessionID: "old"}, {MachineID: "m", SessionID: "replacement"},
+	}}
+	old := proto.Session{MachineID: "m", SessionID: "old", State: proto.StateIdle, Status: proto.StatusDone,
+		TurnError: "Context unavailable", TurnErrorKind: proto.TurnErrorUnrecoverable}
+	replacement := proto.Session{MachineID: "m", SessionID: "replacement", State: proto.StateIdle, Status: proto.StatusIdle,
+		TurnError: "API Error: 503 Service Unavailable", TurnErrorKind: proto.TurnErrorTransient,
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient}}
+	staleInvalid := old
+	staleInvalid.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient}
+	invalidOnly := td
+	invalidOnly.Agents = td.Agents[:1]
+	if got := triageStatus(invalidOnly, lookupOf([]proto.Session{staleInvalid}), now); got != "interrupted" {
+		t.Fatalf("permanent error with stale transient work: got %q, want interrupted", got)
+	}
+	if got := triageStatus(td, lookupOf([]proto.Session{old, replacement}), now); got != "waiting" {
+		t.Fatalf("transient replacement with its own recoverable error: got %q, want waiting", got)
+	}
+}
+
 func TestTriageLeavesDismissedAgentsOut(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	gone := now.Add(-time.Hour)
@@ -148,6 +165,37 @@ func TestTriageLeavesDismissedAgentsOut(t *testing.T) {
 	if got := triageTodo(td, look, now, time.Time{}, time.UTC, false); got.Rule != ruleRest {
 		t.Fatalf("got %+v", got)
 	}
+}
+
+func TestExplicitParkOutranksStoppedExternalWait(t *testing.T) {
+	now := time.Now()
+	todo := listedTodo{Todo: Todo{ID: "example", Stage: "review",
+		Agents:      []TodoAgent{{MachineID: "box", SessionID: "worker"}},
+		Supervision: &Supervision{State: reviewParked}}}
+	session := proto.Session{MachineID: "box", SessionID: "worker", State: proto.StateIdle,
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal}}
+	check := func(want, rule string) {
+		t.Helper()
+		got := triageTodo(todo, lookupOf([]proto.Session{session}), now, time.Time{}, time.UTC, false)
+		if got.Section != want || got.Rule != rule {
+			t.Fatalf("got %s/%s, want %s/%s", got.Section, got.Rule, want, rule)
+		}
+	}
+	check(triagePR, ruleParked)
+	session.Background = []proto.BackgroundTask{{Kind: "command"}}
+	check(triageWorking, ruleAgentRunning)
+	session.Background = nil
+	session.Hierarchy = &proto.SessionHierarchy{Children: &proto.SessionChildren{Total: 1, Working: 1}}
+	check(triageWorking, ruleAgentRunning)
+	session.Hierarchy = nil
+	session.Work.Phase = proto.WorkWorking
+	check(triageWorking, ruleAgentRunning)
+	session.Work.Phase = proto.WorkBlocked
+	todo.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose a release track", AskedAt: now}}
+	check(triageWaiting, ruleOwnerDecides)
+	todo.Ask = nil
+	session.State = proto.StateNeedsYou
+	check(triageWaiting, ruleAgentAsks)
 }
 
 func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
@@ -175,16 +223,18 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 	if got := triageTodo(open, nil, now, time.Time{}, time.UTC, false); got.Section != triagePR || got.Rule != rulePROpen {
 		t.Fatalf("fresh open PR facts lost to the stage: %+v", got)
 	}
-	// Accepted or deployed work stays finished and out of the open count, whatever its PR facts say (#7614 review).
+	// Acceptance closes a task; an unaccepted live delivery still awaits review, whatever its PR facts say.
 	live := withFacts()
 	live.Delivery = &TodoDelivery{State: deliveryLive, At: now}
+	got := triageTodo(live, nil, now, time.Time{}, time.UTC, false)
+	if got.Section != triageJustDone || got.Rule != ruleFinishedUnseen || !triageCountsAsOpen(live.Todo, got) {
+		t.Errorf("unaccepted live task with a fresh open PR: %+v (counts as open: %v)", got, triageCountsAsOpen(live.Todo, got))
+	}
 	accepted := withFacts()
 	accepted.Supervision = &Supervision{Supervisor: "main", State: reviewAccepted, Reviews: []TaskReview{{At: now.Add(-time.Minute), Verdict: reviewAccepted}}}
-	for name, td := range map[string]listedTodo{"deployed": live, "accepted": accepted} {
-		got := triageTodo(td, nil, now, time.Time{}, time.UTC, false)
-		if got.Rule != name || triageCountsAsOpen(td.Todo, got) {
-			t.Errorf("%s task with a fresh open PR: %+v (counts as open: %v)", name, got, triageCountsAsOpen(td.Todo, got))
-		}
+	got = triageTodo(accepted, nil, now, time.Time{}, time.UTC, false)
+	if got.Section != triageDone || got.Rule != ruleAccepted || triageCountsAsOpen(accepted.Todo, got) {
+		t.Errorf("accepted task with a fresh open PR: %+v (counts as open: %v)", got, triageCountsAsOpen(accepted.Todo, got))
 	}
 
 	stale := withFacts()
@@ -222,7 +272,7 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 	decision.Supervision = &Supervision{State: reviewNeedsUser}
 	assertNotPR("owner review", decision, nil)
 	decision = withFacts()
-	decision.Ask = &todoAsk{Outcome: outcomeDecide}
+	decision.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide}}
 	assertNotPR("owner ask", decision, nil)
 }
 
@@ -286,7 +336,7 @@ func TestPRFactsCannotReopenCompletedTasks(t *testing.T) {
 		open                         bool
 	}{
 		{"accepted", reviewAccepted, deliveryPR, "", false, ruleAccepted, false},
-		{"deployed", "", deliveryLive, "", false, ruleDeployed, false},
+		{"deployed", "", deliveryLive, "", false, ruleFinishedUnseen, true},
 		{"closed", "", deliveryPR, "", true, ruleClosed, false},
 		{"unfinished PR", "", deliveryPR, "", false, rulePROpen, true},
 		{"accepted concern", reviewAccepted, deliveryPR, db.KindConcern, false, "", true},
@@ -314,5 +364,100 @@ func TestPRFactsCannotReopenCompletedTasks(t *testing.T) {
 				t.Fatalf("header open count=%d, want open=%v", list.Open, tc.open)
 			}
 		})
+	}
+}
+
+func TestTriageDeferredWorkCardNotInterrupted(t *testing.T) {
+	now := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+	td := Todo{
+		ID:        "t-deferred",
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now,
+		Origin:    "main",
+		Agents:    []TodoAgent{{MachineID: "m4", SessionID: "s1"}},
+	}
+	base := proto.Session{
+		MachineID:     "m4",
+		SessionID:     "s1",
+		State:         proto.StateIdle,
+		Status:        proto.StatusDone,
+		TurnError:     "There's an issue with the selected model (provider/missing-model).",
+		TurnErrorCode: proto.TurnErrorModelRoute,
+		Work: &proto.WorkState{
+			Phase:    proto.WorkBlocked,
+			On:       proto.WaitUser,
+			Deferred: false,
+		},
+	}
+	if !triageInterrupted(base, now) {
+		t.Fatalf("expected non-deferred session to report triageInterrupted=true")
+	}
+	if got := triageStatus(td, lookupOf([]proto.Session{base}), now); got != "interrupted" {
+		t.Fatalf("non-deferred status = %q, want interrupted", got)
+	}
+
+	deferred := base
+	deferred.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Deferred: true}
+	if triageInterrupted(deferred, now) {
+		t.Fatalf("expected deferred session to report triageInterrupted=false")
+	}
+	if got := triageStatus(td, lookupOf([]proto.Session{deferred}), now); got == "interrupted" {
+		t.Fatalf("deferred session kept triageStatus=interrupted")
+	}
+}
+
+func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
+	s, _ := newQuietService(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	failedAt, cancelAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	failedLogin := &Todo{ID: "todo_fail_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	failedDocs := &Todo{ID: "todo_fail_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	activeLogin := &Todo{ID: "todo_active_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: now.Add(-10 * time.Minute)}
+	cancelledDocs := &Todo{ID: "todo_cancel_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, CancelledAt: &cancelAt, DoneBy: db.DoneByCancelled}
+	openConcernDocs := &Todo{ID: "todo_concern_docs", Title: "Update account guide", Kind: db.KindConcern, CreatedAt: cancelAt, UpdatedAt: now.Add(-30 * time.Minute)}
+	failedClosedPlan := &Todo{ID: "todo_fail_closed_plan", Title: "Deploy billing service", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "no launcher"}
+	doneClosedPlan := &Todo{ID: "todo_done_closed_plan", Title: "Verify billing rollout", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, DoneBy: db.DoneByReview}
+
+	somedayUntil := now.Add(24 * time.Hour)
+	somedayDocs := &Todo{
+		ID: "todo_someday_docs", Title: "Update docs", SomedayUntil: &somedayUntil,
+		CreatedAt: now.Add(-20 * time.Minute), UpdatedAt: now,
+	}
+	all := []*Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, somedayDocs, failedClosedPlan, doneClosedPlan}
+	s.todos.mu.Lock()
+	s.todos.loaded = true
+	s.todos.todos = make(map[string]*Todo, len(all))
+	s.todos.childrenByTodo, s.todos.closedByRelation, s.todos.byWorkIdentity = nil, nil, nil
+	for _, td := range all {
+		s.todos.todos[td.ID] = td
+		s.todos.indexTodoLocked(td, true)
+	}
+	s.todos.mu.Unlock()
+
+	rows := make([]listedTodo, len(all))
+	for i, td := range all {
+		rows[i] = listedTodo{Todo: *td}
+	}
+	gotBook := s.todoSupersededFor(rows, now)
+	if target, ok := gotBook[failedLogin.ID]; !ok || target[0] != activeLogin.ID || target[1] != activeLogin.Title {
+		t.Fatalf("todoSupersededFor[failedLogin] = %v (%v), want %s", target, ok, activeLogin.ID)
+	}
+	if target, ok := gotBook[failedDocs.ID]; ok {
+		t.Fatalf("todoSupersededFor[failedDocs] = %v, want unsuperseded", target)
+	}
+	if target, ok := gotBook[failedClosedPlan.ID]; !ok || target[0] != doneClosedPlan.ID {
+		t.Fatalf("todoSupersededFor[failedClosedPlan] = %v (%v), want %s", target, ok, doneClosedPlan.ID)
+	}
+	gotTriage := triageSupersededFailedStarts(rows, now)
+	if !gotTriage[failedLogin.ID] || gotTriage[failedDocs.ID] || !gotTriage[failedClosedPlan.ID] {
+		t.Fatalf("triageSupersededFailedStarts = %v", gotTriage)
+	}
+	s.todos.mu.Lock()
+	s.todos.indexTodoLocked(activeLogin, false)
+	activeLogin.Title = "Completely unrelated follow-up"
+	s.todos.indexTodoLocked(activeLogin, true)
+	s.todos.mu.Unlock()
+	if target, ok := s.todoSupersededFor([]listedTodo{{Todo: *failedLogin}}, now)[failedLogin.ID]; ok {
+		t.Fatalf("after retitling activeLogin, failedLogin should no longer be superseded; got %v", target)
 	}
 }

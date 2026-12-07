@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -189,6 +191,9 @@ func TestTaskStartAnswerIsFullRoleOnly(t *testing.T) {
 	s, f := launcherRetryHub(t)
 	asked := answeredNode(f, nil)
 	todo, _ := failOnWork(t, s, f, shellWaitingRefusal(omzLine, "y,n,enter", time.Now().Add(5*time.Minute), nil))
+	// The conversation that handed it out, listed outside the health space: an extension is shown the to-do and is
+	// refused by the route itself (todo_scope.go).
+	f.setSessions("server", proto.Session{SessionID: "conv1", Title: "Persona", Assistant: true})
 	for _, role := range []string{"read", roleExtension} {
 		if status, body := postAnswer(t, s, todo.ID, role, `{"choice":"n"}`); status != http.StatusForbidden || body["code"] != proto.CodeReadOnly ||
 			body["error"] != "This device can’t answer a question in a computer’s terminal." {
@@ -295,7 +300,7 @@ func TestTaskStartAnswerNeedsANewerNode(t *testing.T) {
 		t.Fatalf("%d starts, to-do %+v", startsSoFar(f), onlyTodo(s))
 	}
 
-	old := &Service{devs: oldNodeDevs{}}
+	old := withKnowledge(&Service{devs: oldNodeDevs{}})
 	pt := PlanTask{ErrorCode: proto.CodeShellWaiting, ErrorArgs: map[string]string{"line": omzLine, "choices": "y,n,enter"}}
 	var refused answerRefused
 	if _, err := old.answerKeptTab(context.Background(), Device{ID: "box", Name: "box"}, pt, "w1:p2", "n"); !errors.As(err, &refused) ||

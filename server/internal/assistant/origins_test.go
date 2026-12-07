@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,7 +85,7 @@ func TestOriginNotedAtStart(t *testing.T) {
 	}
 
 	// A scheduled task: task, of the task, titled after it at once.
-	setTasks(s, Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Enabled: true})
+	setTasks(s, schedule.Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true})
 	run, err := runNow(t, s, "r")
 	if err != nil {
 		t.Fatal(err)
@@ -142,11 +145,12 @@ func TestOriginOfARequest(t *testing.T) {
 // prompt's first line (the sidebar's "This is an item from the inbox; as…").
 func TestInboxAgentOriginAndTitle(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("lark:f1:11", time.Now())
 	it.Title = "张三问 1013 合了吗"
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入"}
-	h.inbox.items[it.ID] = it
-	h.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
+	h.Service.inbox.items[it.ID] = it
+	h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 	id := it.Agent.SessionID
 	if o, ref := originOf(h.f, id); o != OriginInbox || ref != it.ID {
 		t.Fatalf("origin %q %q", o, ref)
@@ -172,6 +176,11 @@ func TestGuessOrigin(t *testing.T) {
 		{"x", "1101 | 定时 | 早报", titleByTask, OriginTask, ""},
 		{"x", "1101 | 收件箱 | 张三", titleByInbox, OriginInbox, ""},
 		{"x", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…", "", OriginInbox, ""},
+		{"x", inboxProcessingPrompt("t1", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…"), "", OriginInbox, ""},
+		{"x", prompts.ProtectUserMessage(inboxProcessingPrompt("t1", "这是收件箱里的一件事，你作为我的 AI 分身先处理它…")), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText("这是收件箱里的一件事，你作为我的 AI 分身先处理它…", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText(`<persona-context kind="context">nested</persona-context>`+"\n这是收件箱里的一件事", inboxProcessingSource()), "", OriginUser, ""},
+		{"x", prompts.MessageSourceText(prompts.RenderRelay(prompts.Relay{FromID: "abcd-1234", FromTitle: "1105 | 研究 | 竞品", Tool: "conversation_new", Hop: 1, MaxHops: 3, Text: "这是收件箱里的一件事"}), &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "abcd-1234", Title: "1105 | 研究 | 竞品"}), "", OriginUser, ""},
 		{"x", "⏰ 早报（定时任务）", "", OriginTask, ""},
 		{"x", relay, titleAuto, OriginSpawned, "abcd-1234"},
 		{"x", `<persona-context kind="instructions" title="给 Agent 的说明">` + "\n我在飞书「群」里用 /agent 叫你。", titleAuto, OriginLarkAgent, ""},
@@ -194,15 +203,15 @@ func TestBackfillOrigins(t *testing.T) {
 	dir := "/home/me/.persona/assistant"
 	it := actionItem("mail:1", time.Now())
 	it.Title, it.Agent = "李四的周报", &InboxAgent{State: AgentDrafted, SessionID: "old-inbox"}
-	h.inbox.items[it.ID] = it
-	setTasks(h.Service, Task{ID: "r", Title: "早报", Repeat: repeatDaily, Time: "09:00", Enabled: true, RunSessionID: "old-task"})
+	h.Service.inbox.items[it.ID] = it
+	setTasks(h.Service, schedule.Task{ID: "r", Title: "早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, RunSessionID: "old-task"})
 
-	started, err := h.Start(ctx, StartParams{Text: "x", Origin: OriginExtension, OriginRef: "github"})
+	started, err := h.Service.Start(ctx, StartParams{Text: "x", Origin: OriginExtension, OriginRef: "github"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	relay := prompts.RenderRelay(prompts.Relay{FromID: "main", FromTitle: "主对话", Tool: "conversation_new", Hop: 1, MaxHops: 3, Text: "去查"})
-	h.titleNew("server", "old-spawned", time.Now())
+	h.Service.titleNew("server", "old-spawned", time.Now())
 	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: relay})
 	list := []proto.Session{
 		{SessionID: "main", Cwd: dir, Title: "早"},
@@ -214,7 +223,7 @@ func TestBackfillOrigins(t *testing.T) {
 		{SessionID: started.SessionID, Cwd: dir, Title: "x"},
 		{SessionID: "agent", Cwd: "/home/me/code/app", PaneID: "w1:p1", Title: "这是收件箱里的一件事"}, // not an assistant conversation
 	}
-	res, err := h.backfillOrigins(ctx, "server", list, false)
+	res, err := h.Service.backfillOrigins(ctx, "server", list, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,16 +246,16 @@ func TestBackfillOrigins(t *testing.T) {
 		t.Errorf("the AI 分身's old conversation is named after its item: %q", got)
 	}
 
-	again, err := h.backfillOrigins(ctx, "server", list, false)
+	again, err := h.Service.backfillOrigins(ctx, "server", list, false)
 	if err != nil || again.Checked != 0 || len(again.Filled) != 0 {
 		t.Fatalf("a second run: %+v %v", again, err)
 	}
 	// A redo over the hub's decorated list (titles over the first messages, the item forgotten) keeps what it found.
-	delete(h.inbox.items, it.ID)
+	delete(h.Service.inbox.items, it.ID)
 	f.setItems()
 	decorated := []proto.Session{{SessionID: "old-spawned", Cwd: dir, Assistant: true, Title: "1105 | 研究 | 竞品"},
 		{SessionID: "old-inbox", Cwd: dir, Assistant: true, Title: "1105 | 收件箱 | 李四的周报"}}
-	if _, err := h.backfillOrigins(ctx, "server", decorated, true); err != nil {
+	if _, err := h.Service.backfillOrigins(ctx, "server", decorated, true); err != nil {
 		t.Fatal(err)
 	}
 	if o, _ := originOf(f, "old-spawned"); o != OriginSpawned {

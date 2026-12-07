@@ -17,6 +17,11 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	t.Helper()
 	cancel()
 
+	// A retry callback may still be restoring todos before it takes dedupMu. Mark timers stopped, wait for the whole
+	// callback, and disarm anything left; a callback that already fired observes the stop before any I/O.
+	s.stopSuperviseTimers()
+	s.stopQuietTimers()
+
 	names := &s.agentNames
 	names.mu.Lock()
 	if names.timer != nil {
@@ -40,6 +45,7 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	tree.mu.Unlock()
 
 	s.todoViewsStop()
+	s.todosCountStop()
 
 	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes the Add/Wait teardown window.
 	// Delayed turn completions use the same gate: stop pending timers and let an already running callback finish.
@@ -66,8 +72,9 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	waitFleetBackground(t, "agent naming", &names.runs)
 	waitFleetBackground(t, "direction tree", &tree.runs)
 	waitFleetBackground(t, "to-do views", &s.tview.runs)
+	waitFleetBackground(t, "to-do counts", &s.fleet.live.counts.todos.runs)
 	waitFleetBackground(t, "screen upgrades", &s.fleet.upgrades)
-	waitFleetBackground(t, "hub transcription", &s.hubTr.wg)
+	recWait(t, s) // the recording module's (hub transcription, questions)
 	waitFleetBackground(t, "work events", &s.work.eventWrites)
 }
 
@@ -79,7 +86,13 @@ func newRestartedService(t *testing.T, o Options) *Service {
 	s := New(o)
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.running.Store(&runCtx)
-	t.Cleanup(func() { drainFleetBackground(t, s, cancel) })
+	t.Cleanup(func() {
+		// Invalidate a delayed recovery retry before the fixture closes its store.
+		s.approvals.mu.Lock()
+		s.approvals.recoverySeq++
+		s.approvals.mu.Unlock()
+		drainFleetBackground(t, s, cancel)
+	})
 	return s
 }
 
@@ -153,15 +166,15 @@ func TestDrainFleetBackgroundStopsOrphanedInteractions(t *testing.T) {
 // delayedBackgroundStore lets a background database call finish only after its test has returned. A fixture that drains
 // the call before closing the database sees no error; without that drain, the closed-pool error logs through the ended T.
 type delayedBackgroundStore struct {
-	*db.DB
+	DB      *db.DB
 	release chan struct{}
 }
 
-func newDelayedBackgroundStore(t *testing.T) *delayedBackgroundStore {
+func newDelayedBackgroundStore(t *testing.T) Store {
 	t.Helper()
 	st := &delayedBackgroundStore{DB: taskRecoveryDatabase(t), release: make(chan struct{})}
 	time.AfterFunc(100*time.Millisecond, func() { close(st.release) })
-	return st
+	return overrideDB(st.DB, st)
 }
 
 func (s *delayedBackgroundStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -183,7 +196,7 @@ func (s *delayedBackgroundStore) AddWorkEvent(ctx context.Context, e db.WorkEven
 // acceptedSendStore pauses an accepted send record while it reads the conversation roles. The test can then stop new
 // scheduling before releasing the record, proving that the rest of that accepted operation still writes its event.
 type acceptedSendStore struct {
-	*db.DB
+	DB           *db.DB
 	rolesStarted chan struct{}
 	releaseRoles chan struct{}
 	startedOnce  sync.Once
@@ -199,6 +212,85 @@ func (s *acceptedSendStore) Setting(ctx context.Context, key string, out any) (b
 		}
 	}
 	return s.DB.Setting(ctx, key, out)
+}
+
+// digestLoadStore holds a digest in its todo restoration, before it takes the delivery lock. Draining still has to
+// wait for that callback; otherwise the database fixture can close while the callback is only getting started.
+type digestLoadStore struct {
+	DB      *db.DB
+	started chan struct{}
+	release chan struct{}
+	loaded  chan struct{}
+	once    sync.Once
+}
+
+func (s *digestLoadStore) ListTodos(context.Context) ([]db.TodoRow, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	close(s.loaded)
+	return nil, nil
+}
+
+func (s *digestLoadStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, error) {
+	return nil, nil
+}
+
+func (s *digestLoadStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	return nil, nil
+}
+
+func TestDrainFleetBackgroundDigestLifecycle(t *testing.T) {
+	t.Run("stops_retry", func(t *testing.T) {
+		s := New(Options{Hub: newFakeHub(), Store: func() Store { return &memStore{} }, Logf: t.Logf, Devices: newFleetDevs()})
+		runCtx, cancel := context.WithCancel(context.Background())
+		s.running.Store(&runCtx)
+		b := &s.supervise
+		b.mu.Lock()
+		b.init()
+		s.retryDigestLocked(time.Hour)
+		b.mu.Unlock()
+
+		drainFleetBackground(t, s, cancel)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.timer != nil {
+			t.Fatal("the digest retry remained armed after the service was drained")
+		}
+	})
+
+	t.Run("waits_for_callback_before_delivery_lock", func(t *testing.T) {
+		st := &digestLoadStore{DB: taskRecoveryDatabase(t), started: make(chan struct{}), release: make(chan struct{}), loaded: make(chan struct{})}
+		s := New(Options{Hub: newFakeHub(), Store: func() Store { return overrideDB(st.DB, st) }, Logf: t.Logf, Devices: newFleetDevs()})
+		runCtx, cancel := context.WithCancel(context.Background())
+		s.running.Store(&runCtx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.sendDigest(context.Background())
+		}()
+		select {
+		case <-st.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the digest did not reach its todo restoration")
+		}
+		time.AfterFunc(50*time.Millisecond, func() { close(st.release) })
+
+		drainFleetBackground(t, s, cancel)
+		early := false
+		select {
+		case <-st.loaded:
+		default:
+			early = true
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the digest did not finish after its restoration was released")
+		}
+		if early {
+			t.Fatal("drain returned while the digest was still restoring its todos")
+		}
+	})
 }
 
 // A database-backed fleet fixture must drain the service work it started before the test's database closes. Each case
@@ -234,7 +326,7 @@ func TestFleetDatabaseFixtureDrainsBackgroundWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := &acceptedSendStore{DB: database, rolesStarted: make(chan struct{}), releaseRoles: make(chan struct{})}
-		ft := newFleetTestOn(t, st)
+		ft := newFleetTestOn(t, overrideDB(st.DB, st))
 		ft.s.northStarOn.Store(true)
 		ft.s.recordSendAsync("mac", "s1", "resume", originManager, false, outcomeOK, "", "")
 		select {

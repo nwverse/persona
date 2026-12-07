@@ -6,6 +6,7 @@ vi.hoisted(() => { window.matchMedia ??= ((query: string) => ({ matches: false, 
 import { initI18n } from "../i18n";
 import { credentialOwner, setToken } from "../lib/api";
 import { createTodoWithRepositories, repositoryRequestContext, type RepositoryCatalog, type TaskRepositorySet } from "../lib/task-repositories";
+import type { PRFacts } from "../lib/todos";
 import { NewTodoRepositoryBindings, TodoRepositoryBindings } from "./TaskRepositoryBindingsEditor";
 import { Toasts } from "./atoms";
 
@@ -16,6 +17,7 @@ const identity = { provider: "github" as const, instance_url: "https://github.co
 const other = { provider: "github" as const, instance_url: "https://github.com", path: "example/docs", canonical_url: "https://github.com/example/docs" };
 const catalog: RepositoryCatalog = { manager: "assistant", catalog_revision: 4, repositories: [{ ...identity, id: "web", verified_at: "2026-01-01T00:00:00Z" }] };
 const set: TaskRepositorySet = { schema_version: 1, manager: "assistant", todo_id: "todo_example", revision: 1, repositories: [{ repo_id: "web", requested_ref: { kind: "default" }, source_snapshot: { identity, clone_url: identity.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" }, links: [{ kind: "pull_request", number: "7", canonical_url: identity.canonical_url + "/pull/7" }], catalog_state: "current" }] };
+const catalogPath = "/assistant/repositories?include_references=true";
 const emptySet: TaskRepositorySet = { schema_version: 1, manager: "assistant", todo_id: "todo_example", revision: 1, repositories: [] };
 const twoLinks: TaskRepositorySet = { ...set, revision: 2, repositories: [{ ...set.repositories[0], links: [
   { kind: "pull_request", number: "7", canonical_url: identity.canonical_url + "/pull/7" },
@@ -45,15 +47,26 @@ const typedSet: TaskRepositorySet = { ...set, repositories: [{ ...set.repositori
 
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label)!;
 const click = async (label: string) => act(async () => { expect(button(label), label).toBeTruthy(); button(label).click(); });
+/** Each repository's source options are a fold, mounted when it opens. */
+const openSourceOptions = async () => act(async () => {
+  document.querySelectorAll<HTMLButtonElement>('[data-repository-source-options] > button[aria-expanded="false"]').forEach((b) => b.click());
+});
 const answer = async (call: Call, body: unknown, status = 200) => { call.answered = true; await act(async () => call.answer(body, status)); };
 const pendingCall = (path: string) => [...calls].reverse().find((c) => c.path === path && !c.answered);
 /** The editor reads the catalog and the store in parallel: both are answered by their path, never by arrival order. */
-const answerEditor = async (catalogBody: unknown, setBody: unknown) => {
-  await answer(pendingCall("/assistant/repositories")!, catalogBody);
+const answerEditor = async (catalogBody: unknown, setBody: unknown, path = catalogPath) => {
+  await answer(pendingCall(path)!, catalogBody);
   await answer(pendingCall("/todos/todo_example/repositories")!, setBody);
 };
 const legacy = (url: string) => ({ url, text: url.endsWith("/3211") ? "PR #3211" : "PR" });
 const render = async (manager = "assistant", todoId = "todo_example", prURL?: string, version?: unknown) => act(async () => root.render(<><TodoRepositoryBindings manager={manager} todoId={todoId} owner={credentialOwner()} legacyPRs={prURL ? [legacy(prURL)] : []} version={version} /><Toasts /></>));
+const showPRs = (prStatus?: PRFacts, otherPRs?: PRFacts[]) => act(async () => root.render(
+  <TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" prStatus={prStatus} otherPRs={otherPRs} />));
+const observedPR: PRFacts = { url: identity.canonical_url + "/pull/7", title: "Original title", state: "open", draft: false,
+  conflicts: false, review: "pending", checks: "none", checked_at: "2026-01-01T00:00:00Z" };
+const savedWithTitle = (title: string, revision: number): TaskRepositorySet => ({ ...set, revision, repositories: [{
+  ...set.repositories[0], links: [{ ...set.repositories[0].links[0], title }],
+}] });
 const settle = async () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
 /** The editor's add-link field: named by its own label, not by a repository's link count. */
 const linkInput = () => document.querySelector<HTMLInputElement>('input[type="url"]')!;
@@ -85,11 +98,86 @@ it("shows the Agent's saved links without an editor, and the load rides on the d
   expect(document.querySelector("textarea")).toBeNull();
   // The revision to edit from is the one that was shown, not a guess.
   await click("Manage links");
-  expect(calls.slice(1).map((c) => c.path).sort()).toEqual(["/assistant/repositories", "/todos/todo_example/repositories"]);
+  expect(calls.slice(1).map((c) => c.path).sort()).toEqual([catalogPath, "/todos/todo_example/repositories"]);
   await answerEditor(catalog, twoLinks);
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("#7");
   expect(dialog.textContent).toContain("Pull request");
+});
+
+it("matches current and earlier PR facts to their own rows as observations change", async () => {
+  const base = identity.canonical_url + "/pull/";
+  const current: PRFacts = { url: base.toUpperCase() + "7/?view=1", state: "open", draft: false, conflicts: true,
+    title: "Observed title", review: "pending", checks: "none", checked_at: "2026-01-01T00:00:00Z" };
+  const earlier: PRFacts = { ...current, url: base + "8", title: "Earlier title", state: "merged", draft: true };
+  await showPRs(current, [earlier]);
+  const [first, second] = twoLinks.repositories[0].links;
+  await answer(calls[0], { ...twoLinks, repositories: [{ ...twoLinks.repositories[0], links: [
+    { ...first, title: "Saved title" }, second, { ...second, kind: "issue", canonical_url: identity.canonical_url + "/issues/8" },
+  ] }] });
+  const [one, two, issue] = host.querySelectorAll("[data-repository-link]");
+  expect(one.querySelector("a")?.textContent).toContain("Saved title");
+  expect(one.textContent).not.toContain("Observed title");
+  expect(one.textContent).toContain("Open");
+  expect(one.textContent).toContain("Conflict");
+  expect(two.querySelector("a")?.textContent).toContain("Earlier title");
+  expect(two.textContent).toContain("Merged");
+  expect(two.textContent).not.toMatch(/Conflict|Draft/);
+  expect(issue.textContent).not.toMatch(/Earlier title|Merged/);
+
+  await showPRs({ ...current, draft: true, conflicts: false }, [{ ...earlier, state: "closed", title: undefined }]);
+  expect(one.textContent).toContain("Draft");
+  expect(one.textContent).not.toMatch(/Conflict|Open/);
+  expect(two.querySelector("a")?.getAttribute("aria-label")).toContain("Pull request #8");
+  expect(two.textContent).toContain("Closed");
+  expect(two.textContent).not.toContain("Conflict");
+  await showPRs(current, [{ ...earlier, url: other.canonical_url + "/pull/8" }]);
+  expect(two.textContent).not.toMatch(/Merged|Earlier title|Closed/);
+  expect(calls).toHaveLength(1);
+});
+
+it.each(["current", "earlier"])("refreshes a renamed %s PR in an open detail without a to-do version change", async (which) => {
+  const show = (pr: PRFacts) => which === "current" ? showPRs(pr) : showPRs(undefined, [pr]);
+  await show(observedPR);
+  await answer(calls[0], savedWithTitle("Original title", 1));
+  const link = host.querySelector("[data-repository-link] a")!;
+  expect(link.textContent).toContain("Original title");
+
+  const renamed = { ...observedPR, title: "Renamed while reading", url: observedPR.url + "#discussion" };
+  await show(renamed);
+  expect(calls).toHaveLength(2);
+  expect(calls[1].path).toBe("/todos/todo_example/repositories");
+  await answer(calls[1], savedWithTitle("Renamed while reading", 2));
+  expect(link.textContent).toContain("Renamed while reading");
+  expect(link.getAttribute("aria-label")).not.toContain("Original title");
+
+  await show({ ...renamed, state: "merged", checked_at: "2026-01-01T00:05:00Z" });
+  expect(host.querySelector("[data-repository-link]")?.textContent).toContain("Merged");
+  expect(calls).toHaveLength(2);
+});
+
+it("keeps a late repository response from reverting a newer PR title", async () => {
+  await showPRs(observedPR);
+  await showPRs({ ...observedPR, title: "Renamed before the first read returned" });
+  expect(calls).toHaveLength(2);
+  await answer(calls[1], savedWithTitle("Renamed before the first read returned", 2));
+  await answer(calls[0], savedWithTitle("Original title", 1));
+  expect(host.querySelector("[data-repository-link] a")?.textContent).toContain("Renamed before the first read returned");
+});
+
+it("uses the newest earlier observation across URL variants and gives the current PR precedence", async () => {
+  const newest: PRFacts = { ...observedPR, url: observedPR.url.toUpperCase() + "/?view=all", title: "Ready", state: "merged" };
+  const oldest: PRFacts = { ...observedPR, url: observedPR.url + "#details", title: "In progress", conflicts: true };
+  await showPRs(undefined, [newest, oldest]);
+  await answer(calls[0], set);
+  const row = host.querySelector("[data-repository-link]")!;
+  expect(row.querySelector("a")?.textContent).toContain("Ready");
+  expect(row.textContent).toContain("Merged");
+  expect(row.textContent).not.toMatch(/In progress|Open|Conflict/);
+
+  await showPRs({ ...newest, state: "closed" }, [oldest, newest]);
+  expect(row.textContent).toContain("Closed");
+  expect(row.textContent).not.toMatch(/Merged|In progress|Conflict/);
 });
 
 it("adds a link by its URL, refuses another repository's, and saves the whole set with both revisions", async () => {
@@ -492,6 +580,7 @@ it("keeps an empty alias, default ref and a controlled creation draft without re
   await answer(calls[0], catalog);
   await act(async () => { button("Add repository").click(); });
   await act(async () => { document.querySelector<HTMLElement>('[role="option"]')!.click(); });
+  await openSourceOptions();
   expect(document.querySelector<HTMLInputElement>('input[maxlength="64"]')!.value).toBe("");
   await click("Add issue or PR");
   await typeInto(linkInput(), identity.canonical_url + "/pull/7");
@@ -513,6 +602,35 @@ it("creates the Todo and association draft in one request, preserving old defaul
   expect((await pending).id).toBe("new_todo");
 });
 
+it("selects an offline catalog reference as a repository source", async () => {
+  const reference = { provider: "reference", instance_url: "https://code.example.test", path: "Team/App", canonical_url: "https://code.example.test/Team/App" };
+  await render();
+  await answer(calls[0], emptySet);
+  await click("Add repository");
+  await answerEditor({
+    ...catalog, supports_repository_references: true,
+    repositories: [{ ...reference, id: "custom", name: "Custom app", verification_status: "unverified" }],
+  }, emptySet);
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const picker = [...dialog.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Add repository")!;
+  await act(async () => picker.click());
+  await act(async () => { document.querySelector<HTMLElement>('[role="option"]')!.click(); });
+  expect(dialog.textContent).toContain("code.example.test/Team/App");
+  expect(dialog.textContent).not.toContain("Add issue or PR");
+  expect(button("Save").disabled).toBe(false);
+  await click("Save");
+  const save = calls.find((call) => call.path === "/todos/todo_example/repositories" && call.init.method === "PUT")!;
+  expect(save).toBeDefined();
+  expect(JSON.parse(save.init.body as string)).toMatchObject({ repositories: [{ repo_id: "custom", requested_ref: { kind: "default" } }] });
+  await answer(save, {
+    ...emptySet, revision: 2, repositories: [{
+      repo_id: "custom", requested_ref: { kind: "default" }, links: [], catalog_state: "current",
+      source_snapshot: { identity: reference, clone_url: reference.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+    }],
+  });
+  expect(document.querySelector("[data-todo-repositories]")?.textContent).toContain("code.example.test/Team/App");
+});
+
 it("offers no empty-state sentence that promises an editor nobody can open", async () => {
   const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
   const { useState } = await import("react");
@@ -530,9 +648,10 @@ it("disables the editor save on an invalid source ref and recovers when it is co
   await click("Manage links");
   await answerEditor(catalog, set);
   await settle();
+  await openSourceOptions();
   const dialog = document.querySelector('[role="dialog"]')!;
-  await choose(dialog.querySelector("select")!, "branch");
-  const refInput = [...dialog.querySelectorAll<HTMLInputElement>("details input")].find((input) => input.maxLength !== 64)!;
+  await choose(dialog.querySelector("[data-repository-source-options] select")!, "branch");
+  const refInput = [...dialog.querySelectorAll<HTMLInputElement>("[data-repository-source-options] input")].find((input) => input.maxLength !== 64)!;
   expect(refInput).toBeTruthy();
   expect(dialog.textContent).toContain("Use a valid branch, tag, commit or Git ref.");
   expect((button("Save") as HTMLButtonElement).disabled).toBe(true);
@@ -552,6 +671,7 @@ it("rejects duplicate directory names case-insensitively before saving", async (
   await click("Manage links");
   await answerEditor(twoCatalog, twoSet);
   await settle();
+  await openSourceOptions();
   const aliases = [...document.querySelectorAll<HTMLInputElement>('[role="dialog"] input[maxlength="64"]')];
   expect(aliases).toHaveLength(2);
   await typeInto(aliases[0], "Web");
@@ -574,9 +694,10 @@ it("shows and preserves a saved tag ref instead of resetting it", async () => {
   await click("Manage links");
   await answerEditor(catalog, typedSet);
   await settle();
+  await openSourceOptions();
   const dialog = document.querySelector('[role="dialog"]')!;
-  expect(dialog.querySelector<HTMLSelectElement>("select")!.value).toBe("tag");
-  const refInput = [...dialog.querySelectorAll<HTMLInputElement>("details input")].find((input) => input.maxLength !== 64)!;
+  expect(dialog.querySelector<HTMLSelectElement>("[data-repository-source-options] select")!.value).toBe("tag");
+  const refInput = [...dialog.querySelectorAll<HTMLInputElement>("[data-repository-source-options] input")].find((input) => input.maxLength !== 64)!;
   expect(refInput.value).toBe("v1.0");
   expect((button("Save") as HTMLButtonElement).disabled).toBe(true);
 });
@@ -724,4 +845,257 @@ it("offers an extension's saved repository in the picker with the generic mark a
   await press(linkInput(), "Enter");
   expect(document.querySelector("[data-task-repository-editor] [data-link-pending]")).toBeTruthy();
   expect(calls).toHaveLength(1);
+});
+
+it("displays a node adapter repository with its computer mark, source name, custom link label, and pending pasted link", async () => {
+  const nodeIdentity = {
+    provider: "node:acme-code",
+    instance_url: "https://code.example.com",
+    path: "team/app",
+    canonical_url: "https://code.example.com/team/app",
+  };
+  const nodeReview = {
+    kind: "pull_request" as const,
+    number: "42",
+    canonical_url: `${nodeIdentity.canonical_url}/reviews/42`,
+  };
+  const nodeSet: TaskRepositorySet = {
+    schema_version: 1,
+    manager: "assistant",
+    todo_id: "todo_example",
+    revision: 1,
+    repositories: [{
+      repo_id: "node_acme",
+      requested_ref: { kind: "default" },
+      source_snapshot: {
+        identity: nodeIdentity,
+        clone_url: "ssh://git@code.example.com/team/app.git",
+        catalog_revision: 4,
+        transport_origin: "provider",
+        provider_name: "Acme Node",
+      },
+      links: [nodeReview],
+      catalog_state: "current",
+      provider_state: "available",
+      link_kinds: [{ kind: "pull_request", label: "Review" }],
+    }],
+  };
+
+  await render();
+  await answer(calls[0], nodeSet);
+  const section = document.querySelector("[data-todo-repositories]")!;
+  expect(section.querySelector('[data-repository-mark="node"]')?.getAttribute("aria-hidden")).toBe("true");
+  expect(section.querySelector("[data-repository-row] a")!.textContent).toBe("code.example.com/team/app · Acme Node");
+  expect(section.textContent).not.toContain("node:");
+  const link = section.querySelector<HTMLAnchorElement>("[data-repository-link] a")!;
+  expect(link.getAttribute("href")).toBe(nodeReview.canonical_url);
+  expect(link.textContent).toContain("Review");
+  expect(link.textContent).toContain("#42");
+  expect(link.getAttribute("aria-label")).toBe("Review #42 · team/app");
+});
+
+it("keeps repository detail DOM 100% pixel-identical when todosV2 is false or omitted", async () => {
+  const multiRepoSet: TaskRepositorySet = {
+    schema_version: 1,
+    manager: "assistant",
+    todo_id: "todo_example",
+    revision: 1,
+    repositories: [
+      {
+        repo_id: "docs",
+        requested_ref: { kind: "branch", value: "docs/guide" },
+        source_snapshot: { identity: other, clone_url: other.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+        links: [{ kind: "issue", number: "3", canonical_url: other.canonical_url + "/issues/3", title: "Spec", role: "reference" }],
+        catalog_state: "current",
+      },
+      {
+        repo_id: "web",
+        requested_ref: { kind: "tag", value: "v2.0" },
+        source_snapshot: { identity, clone_url: identity.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+        links: [{ kind: "pull_request", number: "7", canonical_url: identity.canonical_url + "/pull/7", title: "Ship feature", role: "delivery" }],
+        catalog_state: "current",
+      },
+    ],
+  };
+
+  await act(async () => root.render(<TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" />));
+  await answer(calls[0], multiRepoSet);
+  const legacyHtml = host.querySelector("[data-todo-repositories]")!.innerHTML;
+  expect(host.querySelector("[data-repo-matrix]")).toBeNull();
+  expect(host.querySelector("[data-repo-role-badge]")).toBeNull();
+  expect(host.querySelector("[data-repo-ref]")).toBeNull();
+  // Original order preserved when todosV2 is omitted
+  expect([...host.querySelectorAll("[data-repository-row] a")].map((a) => a.getAttribute("href"))).toEqual([other.canonical_url, identity.canonical_url]);
+
+  await act(async () => root.render(<TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" todosV2={false} />));
+  expect(host.querySelector("[data-todo-repositories]")!.innerHTML).toBe(legacyHtml);
+});
+
+it("renders Target Repo and Reference Repo matrix under todosV2, marks mixed reference links, keeps editing, and reverts immediately when turned off", async () => {
+  const apiIdentity = { provider: "github" as const, instance_url: "https://github.com", path: "example/api", canonical_url: "https://github.com/example/api" };
+  const multiRepoSet: TaskRepositorySet = {
+    schema_version: 1,
+    manager: "assistant",
+    todo_id: "todo_example",
+    revision: 2,
+    repositories: [
+      {
+        repo_id: "docs",
+        requested_ref: { kind: "branch", value: "docs/spec" },
+        source_snapshot: { identity: other, clone_url: other.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+        links: [{ kind: "issue", number: "3", canonical_url: other.canonical_url + "/issues/3", title: "Architecture spec", role: "reference" }],
+        catalog_state: "current",
+      },
+      {
+        repo_id: "web",
+        requested_ref: { kind: "tag", value: "v2.0" },
+        source_snapshot: { identity, clone_url: identity.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+        links: [
+          { kind: "pull_request", number: "7", canonical_url: identity.canonical_url + "/pull/7", title: "Ship UI", role: "delivery" },
+          { kind: "issue", number: "11", canonical_url: identity.canonical_url + "/issues/11", title: "Background note", role: "reference" },
+        ],
+        catalog_state: "current",
+      },
+      {
+        repo_id: "api",
+        requested_ref: { kind: "default" },
+        source_snapshot: { identity: apiIdentity, clone_url: apiIdentity.canonical_url, catalog_revision: 4, transport_origin: "canonical_default" },
+        links: [],
+        catalog_state: "current",
+      },
+    ],
+  };
+
+  await act(async () => root.render(<><TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" todosV2={true} /><Toasts /></>));
+  await answer(calls[0], multiRepoSet);
+
+  const matrix = host.querySelector("[data-repo-matrix]")!;
+  expect(matrix).toBeTruthy();
+
+  // Target Repos (web, api) appear before Reference Repos (docs), keeping intra-group order stable
+  const rows = [...matrix.querySelectorAll<HTMLElement>("[data-repository-row]")];
+  expect(rows.map((r) => `${r.dataset.repoRole}:${r.querySelector("a")?.getAttribute("href")}`)).toEqual([
+    `target:${identity.canonical_url}`,
+    `target:${apiIdentity.canonical_url}`,
+    `reference:${other.canonical_url}`,
+  ]);
+
+  // Role badges and non-blocking Reference Repo hint are shown, never colliding with "Delivered"
+  expect(matrix.querySelector('[data-repo-matrix-group="target"]')?.textContent).toContain("Target Repo (2)");
+  expect(matrix.querySelector('[data-repo-matrix-group="reference"]')?.textContent).toContain("Reference Repo (1)");
+  expect(matrix.querySelector('[data-repo-matrix-group="reference"]')?.textContent).toContain("Read-only context, does not block closure");
+  expect(rows[0].querySelector('[data-repo-role-badge="target"]')?.textContent).toBe("Target Repo");
+  expect(rows[2].querySelector('[data-repo-role-badge="reference"]')?.textContent).toBe("Reference Repo");
+  expect(matrix.textContent).not.toContain("Delivered");
+
+  // Non-default requested_ref is displayed compactly; default branch stays clean
+  expect(rows[0].querySelector('[data-repo-ref="v2.0"]')?.textContent).toContain("v2.0");
+  expect(rows[1].querySelector("[data-repo-ref]")).toBeNull();
+  expect(rows[2].querySelector('[data-repo-ref="docs/spec"]')?.textContent).toContain("docs/spec");
+
+  // Mixed links in Target Repo keep reference badge on the reference link only
+  const links = [...matrix.querySelectorAll("[data-repository-link]")];
+  expect(links).toHaveLength(3);
+  expect(links[0].querySelector('[data-link-role="reference"]')).toBeNull();
+  expect(links[1].querySelector('[data-link-role="reference"]')?.textContent).toBe("Reference");
+  expect(links[2].querySelector('[data-link-role="reference"]')).toBeNull();
+
+  // Existing "Manage links" edit flow still opens cleanly
+  await click("Manage links");
+  await answerEditor(twoCatalog, multiRepoSet);
+  await settle();
+  expect(document.querySelector('[role="dialog"]')).toBeTruthy();
+  await click("Cancel");
+
+  // Switching todosV2 off reverts immediately to legacy DOM
+  await act(async () => root.render(<><TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" todosV2={false} /><Toasts /></>));
+  expect(host.querySelector("[data-repo-matrix]")).toBeNull();
+  expect(host.querySelector("[data-repo-role-badge]")).toBeNull();
+  expect([...host.querySelectorAll("[data-repository-row] a")].map((a) => a.getAttribute("href"))).toEqual([
+    other.canonical_url,
+    identity.canonical_url,
+    apiIdentity.canonical_url,
+  ]);
+});
+
+it("compacts empty repositories under todosV2 and attaches a pasted PR URL in one step (#18345)", async () => {
+  await act(async () =>
+    root.render(
+      <>
+        <TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example" todosV2 compactEmpty />
+        <Toasts />
+      </>,
+    ),
+  );
+  await answer(pendingCall("/todos/todo_example/repositories")!, emptySet);
+  await settle();
+
+  // Empty state collapses to single-line compact strip with quick-paste input
+  expect(host.querySelector("[data-testid=todo-repo-compact-empty]")).toBeTruthy();
+  const pasteInput = host.querySelector<HTMLInputElement>("[data-testid=todo-repo-quick-paste-input]")!;
+  expect(pasteInput).toBeTruthy();
+
+  // Invalid URL shows inline error without PUT
+  await typeInto(pasteInput, "https://example.com/not-a-repo/pull/1");
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-repo-quick-paste-submit]")!.click());
+  await answerEditor(catalog, emptySet, "/assistant/repositories");
+  await settle();
+  expect(host.querySelector("[data-testid=todo-repo-quick-paste-error]")?.textContent).toBeTruthy();
+
+  // Valid catalog PR URL attaches the repository + PR link in one PUT
+  await typeInto(pasteInput, `${identity.canonical_url}/pull/7`);
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-repo-quick-paste-submit]")!.click());
+  await answerEditor(catalog, emptySet, "/assistant/repositories");
+  await settle();
+
+  const put = pendingCall("/todos/todo_example/repositories")!;
+  expect(put).toBeTruthy();
+  expect(put.init.method).toBe("PUT");
+  expect(JSON.parse(String(put.init.body))).toEqual({
+    expected_revision: emptySet.revision,
+    expected_catalog_revision: catalog.catalog_revision,
+    repositories: [
+      {
+        repo_id: catalog.repositories[0]!.id,
+        requested_ref: { kind: "default" },
+        links: [{ url: `${identity.canonical_url}/pull/7` }],
+      },
+    ],
+  });
+  await answer(put, { ...set, revision: emptySet.revision + 1 });
+  await settle();
+  expect(host.querySelector("[data-testid=todo-repo-compact-empty]")).toBeNull();
+  expect(host.querySelector("[data-repository-link]")?.textContent).toContain("#7");
+});
+
+// The classic to-do page (D-6): nothing linked draws no section, only what the page asked for in its place (its "+"
+// chip), which opens the same editor; once something is linked the section is drawn as before.
+it("draws emptyAs instead of an empty section, its action opening the editor, and the section once there are links", async () => {
+  const renderChip = () => act(async () => root.render(<TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example"
+    emptyAs={(add) => <button type="button" data-testid="repo-chip" onClick={add}>Repository</button>} />));
+  await renderChip();
+  // nothing while the store has not answered: no spinner, no chip
+  expect(document.querySelector("[data-todo-repositories]")).toBeNull();
+  expect(document.querySelector("[data-testid=repo-chip]")).toBeNull();
+  await answer(calls[0], emptySet);
+  expect(document.querySelector("[data-todo-repositories]")).toBeNull();
+  expect(document.body.textContent).not.toContain("No repositories linked");
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-testid=repo-chip]")!.click());
+  expect(calls.slice(1).map((c) => c.path).sort()).toEqual(["/assistant/repositories?include_references=true", "/todos/todo_example/repositories"]);
+  await answerEditor(catalog, emptySet);
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Add repository");
+
+  act(() => root.unmount()); root = createRoot(host); calls = [];
+  await renderChip();
+  await answer(calls[0], set);
+  expect(document.querySelector("[data-testid=repo-chip]")).toBeNull();
+  expect(document.querySelector("[data-todo-repositories]")!.textContent).toContain("#7");
+});
+
+it("draws the section, not emptyAs, when the read fails", async () => {
+  await act(async () => root.render(<TodoRepositoryBindings manager="assistant" owner={credentialOwner()} todoId="todo_example"
+    emptyAs={() => <span data-testid="repo-chip" />} />));
+  await answer(calls[0], { error: "boom" }, 500);
+  expect(document.querySelector("[data-testid=repo-chip]")).toBeNull();
+  expect(document.querySelector("[data-todo-repositories]")).toBeTruthy();
 });

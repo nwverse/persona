@@ -28,6 +28,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -49,11 +50,14 @@ internal class SettingsFocusRestoration {
 @Composable
 fun JPageSizedSettingsSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     val restoration = remember { SettingsFocusRestoration() }
+    val densities = currentTextDensities()
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        HardwareShortcutHost(Modifier.fillMaxSize(), requestFocusWhenLarge = false) {
-            Box(Modifier.fillMaxSize().hardwareShortcutDismiss(onDismiss)
-                .dismissKeyboardOnBlankTap { restoration.clearFocus() }) {
-                JSettingsPresentationFrame(SettingsPresentation.PageSized, onDismiss, restoration, content)
+        RetainedTextDensity(densities) {
+            HardwareShortcutHost(Modifier.fillMaxSize(), requestFocusWhenLarge = false) {
+                Box(Modifier.fillMaxSize().hardwareShortcutDismiss(onDismiss)
+                    .dismissKeyboardOnBlankTap { restoration.clearFocus() }) {
+                    JSettingsPresentationFrame(SettingsPresentation.PageSized, onDismiss, restoration, content)
+                }
             }
         }
     }
@@ -79,7 +83,7 @@ internal fun JSettingsPresentationFrame(
     val focusManager = LocalFocusManager.current
     LaunchedEffect(pageSized) {
         if (restoration.shouldRestoreFocus()) {
-            runCatching { focus.requestFocus() }
+            val _ = runCatching { focus.requestFocus() }
             focusManager.moveFocus(FocusDirection.Enter)
         }
     }
@@ -105,6 +109,8 @@ internal fun JSettingsPresentationFrame(
                         if (pageSized) Modifier.testTag("settings-page-card")
                             .clip(PersonaTheme.shapes.panelShape)
                             .background(container)
+                            // Stop taps and drags on non-interactive chrome (Brief/Board top bars) from falling through to the scrim.
+                            .pointerInput(Unit) {}
                         else Modifier,
                     )
                     .onFocusChanged {
