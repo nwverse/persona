@@ -497,7 +497,7 @@ type MessagingChangedEvent struct {
 	SettingsChanged bool               `json:"settings_changed,omitempty"`
 }
 
-// The collaboration routes' results (GET /api/v1/collab/groups and the rest) are collabwire's (collabwire.GroupsResult,
-// collabwire.MemberResult), not this package's: the hub links everything extwire imports, and collabwire is not a
-// package the hub may link (cmd/persona-hub TestPersonaHubDoesNotLinkTheManager). Put a new collaboration result in
-// collabwire or extmgr.
+// The collaboration routes' results (GET /api/v1/collab/groups and the rest) are collabwire's (GroupsResult,
+// MemberResult, RunResult, RelayResult), not this package's: the hub links everything extwire imports, and collabwire
+// is not a package the hub may link (cmd/persona-hub TestPersonaHubDoesNotLinkTheManager). Put a new collaboration
+// result in collabwire or extmgr.

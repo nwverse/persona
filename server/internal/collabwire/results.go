@@ -14,3 +14,17 @@ type GroupsResult struct {
 type MemberResult struct {
 	Member GroupMember `json:"member"`
 }
+
+// RunResult answers the owner's pause, takeover and end of a collaboration group's run: the group at its new epoch, and
+// the run it acted on (none when nothing was running).
+type RunResult struct {
+	Group Group     `json:"group"`
+	Run   *GroupRun `json:"run,omitempty"`
+}
+
+// RelayResult answers POST /api/v1/collab/groups/{id}/messages/{msg}/relay: the owner's words went to the personal
+// Agent (Duplicate: the same send was already made).
+type RelayResult struct {
+	Sent      bool `json:"sent"`
+	Duplicate bool `json:"duplicate,omitempty"`
+}
