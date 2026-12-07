@@ -13,11 +13,13 @@ struct SidebarPagesSettingsView: View {
     private var canEdit: Bool { controller.canEdit }
 
     private var availablePages: [SidebarNavigationCatalog.PageItem] {
-        SidebarNavigationCatalog.availablePages(
+        let features = model.hubFeatures
+        return SidebarNavigationCatalog.availablePages(
             hasMessages: MessagesPreference.shared.shows,
             hasStarred: StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
-            todosSplit: TodosSplit.isOn(features: AppModel.shared.hubFeatures),
+            todosSplit: TodosSplit.isOn(features: features),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(features: features),
             hasHealth: Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil,
             extensionPages: ExtensionSlots.shared.available ? ExtensionSlots.shared.pages : []
         )

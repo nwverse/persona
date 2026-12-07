@@ -1,15 +1,17 @@
 #if os(iOS)
 import Observation
 
-/// To-dos split into Personal To-dos and Tasks (#24893), as the web does it (`web/src/lib/todos-split.ts`): once the
-/// hub announces the Task Kernel contracts (Labs › Task Kernel on), the sidebar and the More page list Personal To-dos
-/// and Tasks in To-dos' place, under the same page keys as the web, and each opens the To-dos place on its own side
-/// with no switch between them there. Personal To-dos is there from the first moment: until its module is up, its page
-/// says how far it is (`PersonalTodosStartingView`), never To-dos again. With the Task Kernel off, To-dos stays.
+/// On supported hubs the Task Kernel is on by default (#25201). When the hub announces its contracts, Tasks replaces
+/// To-dos in navigation and Personal To-dos joins once its module loads, using the same page keys as the web.
+/// Item links and the calendar can still open Personal To-dos setup (`PersonalTodosStartingView`) while it is unavailable.
 enum TodosSplit {
     /// Whether To-dos has split, from the hub's features.
     nonisolated static func isOn(features: Set<String>) -> Bool {
         features.contains("tasks_contracts_v1")
+    }
+
+    nonisolated static func hasPersonalTodos(features: Set<String>) -> Bool {
+        features.contains("module.personal-todos")
     }
 
     /// Opens to-do `id` on its own side of the To-dos place when To-dos has split, for a link to it; false otherwise,

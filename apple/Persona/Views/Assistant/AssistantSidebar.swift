@@ -1497,11 +1497,13 @@ extension AssistantSidebar {
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
         let extensionPlaces = (onOpenExtension != nil && ExtensionSlots.shared.available) ? ExtensionSlots.shared.pages : []
         let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
+        let features = model.hubFeatures
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
             hasStarred: openStarred != nil && StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
-            todosSplit: TodosSplit.isOn(features: model.hubFeatures),
+            todosSplit: TodosSplit.isOn(features: features),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(features: features),
             hasHealth: openHealth != nil && hasHealth,
             extensionPages: extensionPlaces
         )

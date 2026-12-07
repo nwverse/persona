@@ -168,11 +168,13 @@ struct MorePage: View {
         let nav = SidebarNavigationController.shared
         let places = ExtensionSlots.shared.available ? ExtensionSlots.shared.pages : []
         let byID = Dictionary(uniqueKeysWithValues: places.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
+        let features = model.hubFeatures
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: false, // a tab of its own while it is on
             hasStarred: StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
-            todosSplit: TodosSplit.isOn(features: model.hubFeatures),
+            todosSplit: TodosSplit.isOn(features: features),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(features: features),
             hasHealth: Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil,
             extensionPages: places
         )
