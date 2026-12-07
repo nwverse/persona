@@ -20,12 +20,18 @@ struct TasksKernelPlaceView: View {
     @State private var pushedPersonalTodo: PersonalTodoDetailRoute? = nil
     @State private var scopeSnapshot: HostScopeSnapshot? = nil
     @State private var visitToken = 0
+    /// The side the sidebar's entry asked for, once To-dos has split (#24893).
+    @State private var requested = TodosSurfaceRequest.shared
+
+    /// To-dos has split: the sidebar opens each side, and this page has no switch between them (`TodosSplit`).
+    private var split: Bool { scopeSnapshot.map { TodosSplit.isOn(features: $0.helloFeatures) } ?? false }
 
     private var showsSurfaceSwitcher: Bool {
-        session.coreAccess.canRead && session.personalAccess == .available
+        !split && session.coreAccess.canRead && session.personalAccess == .available
     }
 
     private var effectiveSurface: TasksKernelSurface {
+        if split { return requested.surface }
         if showsSurfaceSwitcher { return surface }
         if !session.coreAccess.canRead && session.personalAccess == .available { return .personal }
         return .core
@@ -136,6 +142,9 @@ struct TasksKernelPlaceView: View {
                     },
                     showCreate: $showCreatePersonal
                 )
+            } else if effectiveSurface == .personal, split {
+                // Personal To-dos' module is not up yet: how far it is, not To-dos (#24893)
+                PersonalTodosStartingView(moduleSwitch: session.personalModuleSwitch(), onUp: { visitToken &+= 1 })
             } else if session.coreAccess == .offline {
                 offlineView
             } else if let coreStore = session.coreStore {
