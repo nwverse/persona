@@ -28,6 +28,5 @@
   "mentions_sent": "已 @：",
   "head_reply": "等你确认发回",
   "head_other": "等你确认",
-  "question_reply": "这样回复？",
-  "goes_out": "要发出去的话"
+  "question_send_back": "把这段发回去？"
 }
