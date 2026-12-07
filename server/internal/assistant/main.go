@@ -436,6 +436,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		OnEvent: func(machine, event string, params json.RawMessage) bool { return ext.NodeEvent(machine, event, params) },
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
 		HeldChanged: func(machine string) { svc.publishSessions(machine) },
+		// An automatic computer update that failed for good (devices deploy_notice.go): a push to the owner.
+		NodeUpdateFailed: func(machine, name, from, target string) {
+			if svc != nil {
+				svc.nodeUpdateFailed(machine, name, from, target)
+			}
+		},
 		// Manager-side checks appended to node.doctor / node.doctor.fix (execution_doctor.go).
 		DoctorChecks: func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
 			if svc == nil {
