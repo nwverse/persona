@@ -4086,6 +4086,7 @@ struct ChatView: View {
             #endif
         }
         .flippedBack() // the scroll view itself upside down; every row above is flipped back
+        .coordinateSpace(.named(CodeBarTop.list)) // the list's frame, margins and all: where a pinned code bar's line starts
         // Safe areas would land on the wrong ends of a flipped scroll view: ignore them and add the room ourselves.
         // (Content top = the composer side on screen, content bottom = the navigation side.) The newest end has the
         // room that says the conversation ends there (`endRoom`); it scrolls with the rows, so a little way up they still

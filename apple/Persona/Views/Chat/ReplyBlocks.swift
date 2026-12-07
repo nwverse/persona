@@ -75,8 +75,13 @@ struct ReplyCodeBlock: View {
 enum CodeBarTop: Equatable, Sendable {
     /// Under the Agents header as it is folded now (`ChatChrome.shownHeight`, from the environment).
     case header
-    /// This far under the top of the area that scrolls (a header that does not fold: the assistant's bar, the side header).
+    /// This far under the top of the list (a header that does not fold: the assistant's bar, the side header).
     case room(CGFloat)
+
+    /// The chat list's own frame (`ChatView.chatScroll`), which the header's room is measured from. Not the scroll
+    /// view's `.scrollView` space: that one leaves out the list's content margins, which hold the open header's whole
+    /// height, so a bar pinned from it sat that far below a folded header.
+    nonisolated static let list = "code-bar-list"
 }
 
 extension EnvironmentValues {
@@ -84,9 +89,9 @@ extension EnvironmentValues {
 }
 
 /// The bar drawn where `CodeBarPin` puts it: worked out from its geometry on each frame it moves (a visual effect), so
-/// pinning writes no state and draws nothing again (docs/apple/performance.md P7). Converting the scroll view's and the
-/// block's bounds into the bar's own coordinates goes through the chat's flips (the list and its rows are drawn upside
-/// down and back), so the line is the same on the screen either way. Only the Agents header's fold is read here: this
+/// pinning writes no state and draws nothing again (docs/apple/performance.md P7). Converting the list's and the block's
+/// bounds into the bar's own coordinates goes through the chat's flips (the list and its rows are drawn upside down and
+/// back), so the line is the same on the screen either way. Only the Agents header's fold is read here: this
 /// small view follows it as the finger folds the header, the bar's contents do not.
 private struct PinnedCodeBar: ViewModifier {
     var top: CodeBarTop?
@@ -111,7 +116,7 @@ private struct PinnedCodeBar: ViewModifier {
     }
 
     nonisolated private static func offset(_ geometry: GeometryProxy, room: CGFloat) -> CGFloat {
-        guard let list = geometry.bounds(of: .scrollView(axis: .vertical)),
+        guard let list = geometry.bounds(of: .named(CodeBarTop.list)),
               let block = geometry.bounds(of: .named(ReplyCodeBlock.space)) else { return 0 }
         return CodeBarPin.offset(bar: geometry.size.height, blockBottom: block.maxY, line: list.minY + room)
     }

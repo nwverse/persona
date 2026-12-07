@@ -34,14 +34,21 @@ final class CodeBarPinUITests: XCTestCase {
             XCTAssertLessThan(bar.frame.minY, window.height * 0.3, "\(scheme): the bar is not at the top of the chat")
             let line = bar.frame.minY
             save("middle-\(scheme)")
+            // Right under the header: its title is just above the bar.
+            let title = app.buttons["chat.compactTitle"]
+            if title.exists {
+                XCTAssertLessThan(bar.frame.minY - title.frame.maxY, 24, "\(scheme): the bar is not right under the header (\(title.frame), \(bar.frame))")
+            }
             bar.tap()
             XCTAssertTrue(toast("已拷贝代码").waitForExistence(timeout: 3), "\(scheme): Copy on the pinned bar copied nothing")
             sleep(3) // the notice gone before the next shot
 
-            // The block's bottom edge come up to the bar: the bar goes up with it.
-            drag(code, to: line + 12) { $0.maxY }
-            XCTAssertLessThan(longBlockCopy().frame.minY, line - 4, "\(scheme): the bar did not leave with the block's bottom edge")
+            // The block's bottom edge come up to where the bar was: the bar goes up with it.
+            drag(code, to: line) { $0.maxY }
             save("end-\(scheme)")
+            let gone = longBlockCopy().frame
+            XCTAssertLessThan(gone.minY, line - 10,
+                              "\(scheme): the bar did not leave with the block's bottom edge (code \(code.frame), bar \(gone), line \(line))")
 
             // The short block, at rest: its bar on its own top.
             let short = text("pip install -r requirements.txt")
