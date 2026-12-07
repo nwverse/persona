@@ -49,6 +49,7 @@ module weekly-review
 module personal-todos
 module task-workspace
 module second-opinion
+module web-publishing
 
 # Module roots: each directory below them is the module of that name.
 go server/internal/modules/*/... *
@@ -122,11 +123,13 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
+go server/internal/assistant/devicelist core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
 go server/internal/assistant/externalwatch core
 go server/internal/assistant/exttools core
+go server/internal/assistant/factbooks core
 go server/internal/assistant/feedwindow core
 go server/internal/assistant/feishutier core
 go server/internal/assistant/filetransfer core
@@ -134,6 +137,7 @@ go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetinventory core
+go server/internal/assistant/fleetstate core
 go server/internal/assistant/fleetview core
 go server/internal/assistant/foldadapt core
 go server/internal/assistant/handoffstats core
@@ -237,12 +241,14 @@ go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todocategory core
 go server/internal/assistant/todohandoff core
+go server/internal/assistant/todolist core
 go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
 go server/internal/assistant/webbundlereview core
+go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/writerlease core
 go server/internal/assistantskills core
 go server/internal/assistantshare core
@@ -374,6 +380,8 @@ go server/internal/node/transcripttail core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
 go server/internal/nodecmd/commandport core
+go server/internal/nodegraph core
+go server/internal/nodegraphwire core
 go server/internal/nodeproto core
 go server/internal/noderunner core
 go server/internal/noderunner/runnerproto core
@@ -605,6 +613,7 @@ web web/src/ui/model-panel core
 web web/src/ui/stream core
 web web/src/views core
 web web/src/views/agents core
+web web/src/views/artifacts core
 web web/src/views/assistant core
 web web/src/views/chat core
 web web/src/views/chat/sync core

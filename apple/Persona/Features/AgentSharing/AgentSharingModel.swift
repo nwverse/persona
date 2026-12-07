@@ -38,7 +38,10 @@ final class AgentSharingModel {
     var transportAcknowledged = false
     var publicURL: String?
     var copied = false
-    var ownershipExtensionSlot: AgentSharingOwnershipExtensionSlot = .none
+    var isAssistant = false
+    var claimPreview: AgentShareOwnershipClaimPreview?
+    var claimAcknowledged = false
+    private(set) var expiryTick = 0
 
     @ObservationIgnored private var transport: (any AgentSharingTransport)?
     @ObservationIgnored private var mainActorScopeCheck: (@MainActor () -> Bool)?
@@ -50,22 +53,29 @@ final class AgentSharingModel {
     @ObservationIgnored private var seenCatalogCursors: Set<String> = []
     @ObservationIgnored private var seenSealedCursors: Set<String> = []
     @ObservationIgnored private var seenPreviewCursors: Set<String> = []
+    @ObservationIgnored private var seenClaimPreviewCursors: Set<String> = []
 
     /// Trivial initializer for `@State` (P3).
     init() {}
 
     func configure(
         transport: any AgentSharingTransport,
+        isAssistant: Bool = false,
         mainActorScopeCheck: (@MainActor () -> Bool)? = nil,
         onInvalidateAuthority: (() -> Void)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.transport = transport
+        self.isAssistant = isAssistant
+        if isAssistant { self.showTools = false }
         self.mainActorScopeCheck = mainActorScopeCheck
         self.onInvalidateAuthority = onInvalidateAuthority
         self.nowProvider = now
         self.disposed = false
     }
+
+    var hasTransport: Bool { transport != nil }
+    var targetKind: AgentShareTargetKind { isAssistant ? .assistant : .agent }
 
     func setConfigurationError(_ code: String) {
         errorCode = code
@@ -86,6 +96,7 @@ final class AgentSharingModel {
         acknowledged = false
         transportAcknowledged = false
         removedIDs = []
+        invalidateClaim()
         seenCatalogCursors.removeAll()
         seenSealedCursors.removeAll()
         seenPreviewCursors.removeAll()
@@ -130,6 +141,7 @@ final class AgentSharingModel {
     }
 
     var currentPolicy: PreparedPolicy? {
+        _ = expiryTick
         let now = nowProvider()
         let selectionValid: Bool
         switch selection {
@@ -160,7 +172,7 @@ final class AgentSharingModel {
                     snapshotVersion: snapshotVersion,
                     selection: selection,
                     includeFuture: includeFuture,
-                    showTools: showTools,
+                    showTools: isAssistant ? false : showTools,
                     expiresInDays: lifetime
                 ))
             }
@@ -182,7 +194,7 @@ final class AgentSharingModel {
             update.includeFuture = includeFuture
             hasChange = true
         }
-        if showTools != target.showTools {
+        if !isAssistant, showTools != target.showTools {
             update.showTools = showTools
             hasChange = true
         }
@@ -240,8 +252,22 @@ final class AgentSharingModel {
         return true
     }
 
+    var isCatalogEmptyAfterFilter: Bool {
+        guard let catalog else { return false }
+        return !catalog.canShare && catalog.reason == "empty_after_filter"
+    }
+
+    var isPreviewEmptyAfterFilter: Bool {
+        guard let preview else { return false }
+        return !preview.canCreate || preview.reason == "empty_after_filter"
+    }
+
     var previewValid: Bool {
+        _ = expiryTick
         guard let preview,
+              !preview.previewID.isEmpty,
+              preview.canCreate,
+              preview.reason != "empty_after_filter",
               preview.nextCursor == nil,
               let expires = AgentShareDates.parseISO(preview.expiresAt),
               expires > nowProvider(),
@@ -264,8 +290,162 @@ final class AgentSharingModel {
     }
 
     var nextExpiryDeadline: Date? {
-        let dates = [preview?.expiresAt, catalog?.expiresAt].compactMap { $0.flatMap(AgentShareDates.parseISO) }
+        let dates = [preview?.expiresAt, catalog?.expiresAt, claimPreview?.expiresAt]
+            .compactMap { $0.flatMap(AgentShareDates.parseISO) }
         return dates.min()
+    }
+
+    var ownershipExtensionSlot: AgentSharingOwnershipExtensionSlot {
+        guard !isAssistant,
+              stage == .create,
+              let catalog,
+              !catalog.canShare,
+              catalog.reason == AgentSharingGuidance.Code.ownershipUnbound.rawValue,
+              catalog.canClaim else {
+            return .none
+        }
+        return .candidateClaim
+    }
+
+    var isClaimingCandidate: Bool {
+        ownershipExtensionSlot == .candidateClaim
+    }
+
+    var isClaimPreviewExpired: Bool {
+        _ = expiryTick
+        guard let claimPreview else { return false }
+        guard let expires = AgentShareDates.parseISO(claimPreview.expiresAt) else { return true }
+        return expires <= nowProvider()
+    }
+
+    var claimPreviewValid: Bool {
+        _ = expiryTick
+        guard !isAssistant,
+              let claimPreview,
+              !claimPreview.verificationID.isEmpty,
+              !claimPreview.verificationVersion.isEmpty,
+              claimPreview.nextCursor == nil,
+              claimPreview.complete,
+              let expires = AgentShareDates.parseISO(claimPreview.expiresAt),
+              expires > nowProvider(),
+              isCurrentlyValid() else {
+            return false
+        }
+        return true
+    }
+
+    var canConfirmClaim: Bool {
+        !busy && claimAcknowledged && claimPreviewValid
+    }
+
+    func markExpiryTick() {
+        expiryTick &+= 1
+    }
+
+    private func invalidateClaim() {
+        claimPreview = nil
+        claimAcknowledged = false
+        seenClaimPreviewCursors.removeAll()
+    }
+
+    func setClaimAcknowledged(_ value: Bool) {
+        guard !busy, !disposed else { return }
+        claimAcknowledged = value && claimPreviewValid
+    }
+
+    func loadClaimPreview() async {
+        guard !disposed else { return }
+        if isAssistant {
+            invalidateClaim()
+            errorCode = "source_unsupported"
+            return
+        }
+        guard isClaimingCandidate else { return }
+        await run {
+            let api = try requireTransport()
+            invalidateClaim()
+            let loaded = try await api.claimPreview(verificationID: nil, cursor: nil)
+            _ = try requireTransport()
+            claimPreview = loaded
+        }
+    }
+
+    func moreClaimPreview() async {
+        guard !disposed else { return }
+        if isAssistant {
+            invalidateClaim()
+            errorCode = "source_unsupported"
+            return
+        }
+        guard isClaimingCandidate,
+              let base = claimPreview,
+              let cursor = base.nextCursor else { return }
+        await run {
+            let api = try requireTransport()
+            guard seenClaimPreviewCursors.insert(cursor).inserted, base.preview.count < 10_000 else {
+                invalidateClaim()
+                throw AgentShareError(code: "source_limit")
+            }
+            let page = try await api.claimPreview(verificationID: base.verificationID, cursor: cursor)
+            _ = try requireTransport()
+            guard page.verificationID == base.verificationID,
+                  page.verificationVersion == base.verificationVersion,
+                  page.incarnation == base.incarnation,
+                  page.expiresAt == base.expiresAt,
+                  claimPreview == base else {
+                invalidateClaim()
+                throw AgentShareError(code: "inspection_changed")
+            }
+            var merged = page
+            merged.preview = base.preview + page.preview
+            if merged.preview.count > 10_000 {
+                invalidateClaim()
+                throw AgentShareError(code: "source_limit")
+            }
+            claimPreview = merged
+        }
+    }
+
+    func confirmClaim() async {
+        guard !disposed else { return }
+        if isAssistant {
+            invalidateClaim()
+            errorCode = "source_unsupported"
+            return
+        }
+        guard isClaimingCandidate,
+              let currentClaim = claimPreview,
+              claimAcknowledged,
+              !busy else { return }
+        guard isCurrentlyValid() else {
+            invalidateClaim()
+            invalidatePreview()
+            publicURL = nil
+            errorCode = "scope_changed"
+            return
+        }
+        guard claimPreviewValid else { return }
+        await run {
+            let api = try requireTransport()
+            do {
+                _ = try await api.claimConfirm(
+                    verificationID: currentClaim.verificationID,
+                    verificationVersion: currentClaim.verificationVersion
+                )
+                _ = try requireTransport()
+            } catch {
+                invalidateClaim()
+                throw error
+            }
+            invalidateClaim()
+            invalidatePreview()
+            catalog = nil
+            selection = .all
+            seenCatalogCursors.removeAll()
+            let loaded = try await api.catalog(snapshotID: nil, cursor: nil)
+            _ = try requireTransport()
+            catalog = loaded
+        }
     }
 
     // MARK: - Local Mutations
@@ -344,7 +524,7 @@ final class AgentSharingModel {
 
     func setShowTools(_ value: Bool) {
         guard !busy, !disposed else { return }
-        showTools = value
+        showTools = isAssistant ? false : value
         invalidatePreview()
     }
 
@@ -426,6 +606,7 @@ final class AgentSharingModel {
                 if error.code == "scope_changed" {
                     publicURL = nil
                     invalidatePreview()
+                    invalidateClaim()
                 }
             }
         } catch {
@@ -445,6 +626,7 @@ final class AgentSharingModel {
             publicURL = nil
             copied = false
             invalidatePreview()
+            invalidateClaim()
         }
     }
 
@@ -465,6 +647,7 @@ final class AgentSharingModel {
             lifetime = .threeDays
             seenCatalogCursors.removeAll()
             invalidatePreview()
+            invalidateClaim()
             let loaded = try await api.catalog(snapshotID: nil, cursor: nil)
             _ = try requireTransport()
             catalog = loaded
@@ -475,6 +658,7 @@ final class AgentSharingModel {
         await run {
             let api = try requireTransport()
             invalidatePreview()
+            invalidateClaim()
             selection = .all
             seenCatalogCursors.removeAll()
             let loaded = try await api.catalog(snapshotID: nil, cursor: nil)
@@ -501,6 +685,9 @@ final class AgentSharingModel {
             }
             var merged = page
             merged.messages = base.messages + page.messages
+            if merged.omissions.isEmpty { merged.omissions = base.omissions }
+            if merged.omissionCounts.isEmpty { merged.omissionCounts = base.omissionCounts }
+            merged.automatedSummaryWarning = merged.automatedSummaryWarning || base.automatedSummaryWarning
             if merged.messages.count > 10_000 { throw AgentShareError(code: "source_limit") }
             catalog = merged
         }
@@ -516,7 +703,7 @@ final class AgentSharingModel {
             canWiden = detail.canWiden
             widenReason = detail.reason
             includeFuture = detail.share.includeFuture
-            showTools = detail.share.showTools
+            showTools = isAssistant ? false : detail.share.showTools
             expiresAt = detail.share.expiresAt
             replacing = false
             removedIDs = []
@@ -526,6 +713,7 @@ final class AgentSharingModel {
             copied = false
             seenSealedCursors.removeAll()
             invalidatePreview()
+            invalidateClaim()
 
             let page = try await api.messages(shareID: shareID, cursor: nil)
             _ = try requireTransport()
@@ -567,6 +755,7 @@ final class AgentSharingModel {
             selection = .all
             seenCatalogCursors.removeAll()
             invalidatePreview()
+            invalidateClaim()
             let loaded = try await api.catalog(snapshotID: nil, cursor: nil)
             _ = try requireTransport()
             catalog = loaded
@@ -613,6 +802,9 @@ final class AgentSharingModel {
             }
             var merged = page
             merged.messages = base.messages + page.messages
+            if merged.omissions.isEmpty { merged.omissions = base.omissions }
+            if merged.omissionCounts.isEmpty { merged.omissionCounts = base.omissionCounts }
+            merged.automatedSummaryWarning = merged.automatedSummaryWarning || base.automatedSummaryWarning
             if merged.messages.count > 10_000 {
                 invalidatePreview()
                 throw AgentShareError(code: "source_limit")
@@ -658,8 +850,12 @@ final class AgentSharingModel {
                     invalidatePreview()
                     let preserve: Set<String> = [
                         "public_origin_unavailable", "revision_conflict",
-                        "owner_enrollment_required", "ownership_unbound",
-                        "not_owner", "scope_changed",
+                        "owner_enrollment_required", "ownership_unbound", "manager_owner_unbound",
+                        "empty_after_filter", "conversation_cleared", "conversation_archived",
+                        "hub_outdated", "not_owner", "scope_changed",
+                        "source_unsupported", "source_incomplete", "source_limit",
+                        "node_outdated", "machine_offline", "mesh_machine_unsupported",
+                        "manager_unsupported",
                     ]
                     if preserve.contains(error.code) { throw error }
                     throw AgentShareError(code: "lost")
@@ -682,7 +878,7 @@ final class AgentSharingModel {
                 removedIDs = []
                 replacing = false
                 includeFuture = result.share.includeFuture
-                showTools = result.share.showTools
+                showTools = isAssistant ? false : result.share.showTools
                 expiresAt = result.share.expiresAt
                 seenSealedCursors.removeAll()
                 let page = try await api.messages(shareID: result.share.shareID, cursor: nil)
@@ -716,6 +912,7 @@ final class AgentSharingModel {
             publicURL = nil
             copied = false
             invalidatePreview()
+            invalidateClaim()
         }
     }
 }

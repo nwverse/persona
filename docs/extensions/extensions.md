@@ -453,7 +453,7 @@ Extensions that use the Inbox **must** have `triage_rules`; see "General rules f
 Every extension that uses the Inbox (its connector declares `inbox`) must follow these three rules; extensions that don't use the Inbox are unaffected. How each extension does it (which kinds to hand over promptly, how often a round runs, e.g. the Lark extension's
 `immediate_kinds`, `period_minutes`) is the extension's own setting and not part of the protocol.
 
-1. **Wake-up** (already existed): when something changes, the connector sends `connector.changed {scope: "inbox"}`; the hub also pulls periodically per `poll_seconds` (`docs/protocol/connector-protocol.md`).
+1. **Wake-up**: when something changes, the connector sends `connector.changed {scope: "inbox"}` to request a collection of its own Inbox. The two-minute poll checks all Inbox connectors (`docs/protocol/connector-protocol.md`).
 2. **Its own triage rules**: the settings must have a top-level `triage_rules` (`string`, "Conventional settings" above), attached as `rules` when handing over items.
    **Checked on install and upgrade** (at the preview step: CLI, App, admin UI, browser upload, marketplace, including auto-upgrades of marketplace extensions): without it, it can't be installed ("settings have no triage_rules … can't be installed").
    Already installed ones are not rechecked and run as usual; rolling back to a previously installed version is not checked either. Built-in extensions are exempt.
@@ -874,10 +874,11 @@ which follows "Knowledge base" (`kb`) until the user picks another connection or
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
-| `model.complete` | `{system?, messages: [{role: user\|assistant, content}], max_tokens?, json_schema?, timeout_seconds?, label?, models?}` | `{text, json?, model, stop_reason, usage, candidate?, attempts?}` | `models` |
+| `model.complete` | `{system?, messages: [{role: user\|assistant, content?, parts?}], max_tokens?, json_schema?, timeout_seconds?, label?, models?}` | `{text, json?, model, stop_reason, usage, candidate?, attempts?}` | `models` |
 
 The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.Hub.ModelComplete`.
 
+- **Multimodal messages**: each message carries plain `content`, structured `parts` (`{type: "text", text}` or `{type: "image", mime_type, image_base64}` with `image/jpeg`, `image/png`, `image/webp` or `image/gif`), or both (`content` is prepended as text). Image parts are allowed only on `user` turns and bounded by the hub (at most 16 parts per message, 8 images per request, 4 MiB decoded per image, 8 MiB decoded total), with decoded image magic bytes checked against `mime_type`. When the selected model's metadata explicitly marks `image_input: false`, execution uses a headless CLI launcher (`model.run`), or the upstream rejects image parts, the hub returns `image_input_unsupported` (`{model, reason?}`) without inlining base64 into text prompts; with candidate `models`, an unsupported candidate is skipped to the next one.
 - **Messages** start and end with the user's turn and alternate; `max_tokens` defaults to 4096, at most 64000 (connections speaking the Responses API are sent none, as for the hub's own calls);
   `timeout_seconds` bounds the whole call (default 120, at most 600). Params are strict: an unknown field (`model`, `temperature`…) is `invalid_params`.
 - **Structured output**: with `json_schema` the hub appends the schema to the system prompt (`prompts/tools/json_schema.md`), takes the JSON value out of the reply (a code fence or a sentence around it is fine),
@@ -887,7 +888,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
 - **No budget and no cap** (the user's decision): there is no daily limit. Without `models` there is no fallback model. `usage` is what the call spent, every request of it together (`input_tokens`, `output_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `requests`); the manager logs one line per call with the extension, `label`, model and usage. Keep it in the extension's own report if the user should see it.
 - **Candidate models** (#10398): `models` is an optional ordered list of 1 to 8 distinct model IDs. Each candidate is a whole call of its own (the same prompt, `max_tokens` and
-  `json_schema` with its one retry); the next one is tried when a candidate fails (`model_failed`, `model_refused`, `model_paused`), runs past `timeout_seconds` (which then bounds
+  `json_schema` with its one retry); the next one is tried when a candidate fails (`model_failed`, `model_refused`, `model_paused`, `image_input_unsupported`), runs past `timeout_seconds` (which then bounds
   each candidate; the whole call stops at 600 seconds), answers with no text (`model_failed`, "the reply was empty") or still does not match `json_schema` (`invalid_output`).
   The extension only names models: each runs on a provider the user configured in Settings › Model providers that the hub calls directly (a direct API provider, or a Persona-managed
   Messages launcher with an address and a key; not hidden) that offers it (#10657): first the purpose's own provider when it lists the model (its default, tier, small, subagent or custom model,
@@ -904,7 +905,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
   Without `models` (and without a list of the user's) the call is exactly as before. A hub older than this field answers `invalid_params` (`unknown field "models"`): send the call again without it.
 - **A held connection**: when the connection is out of quota or busy (docs/assistant/model-config.md "Upstream rate limits") nothing is sent and the answer is `model_paused` with `{reason, until}`; try again after `until`.
 - **Errors**: `permission_denied` (`{scope: "models"}`), `invalid_params`, `assistant_offline`, `model_unavailable` (nothing callable for this extension: the user sets one up in Settings › Model configuration),
-  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause), `model_refused`, `timeout`, `invalid_output`,
+  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause), `model_refused`, `timeout`, `invalid_output`, `image_input_unsupported` (`{model, reason?}`),
   `model_candidates_failed` (with candidates, every one failed).
 - **A declined input**: when the model declines to answer (the Messages API's `stop_reason: "refusal"`, a Responses API refusal part, a Chat Completions refusal, or a response stopped by a `content_filter`)
   the answer is `model_refused` with `{stop_reason, usage}`; `usage` is what the declined call spent. Sending the same input again gets the same answer: split it into smaller pieces, drop
@@ -1500,6 +1501,7 @@ future increments; an empty result retains the incoming cursor. Source timestamp
 | `decision` | Required for decisions: `{options: string[], selected: string[], rejected: string[], reason: string, reversible: boolean|null}` |
 | `ext_id` | Optional publisher identity: a managed rulebook entry's stable reference from its extension |
 | `rule` | Managed rulebook entries only (`type: "rule"`): `{rulebook, key, group, priority?, compact_text?, review_by?, until_condition?, supersede_note?, provenance_note?}`; see "Managed rulebooks" |
+| `fact` | Managed factbook entries only (`type: "fact"`): `{book, slot?, kind?, value?, qual?, vt?: {f?, t?, p?, b?}, ch?, fp?, schema?}`; `book` is required (slug, ≤64) and mirrored as the tag `factbook:<book>`; every other string is length-bounded; see "Managed factbooks" |
 
 The four provenance/lifecycle fields `relayed_via`, `supersedes`, `expires_at`, `tag` are always serialized, including
 for `by=user`. Empty values are `[]`, `""`, `null`, `[]`. Selected/rejected values must occur in options and cannot
@@ -1558,6 +1560,35 @@ supersedes or replaces), answers `conflict` with data `{current_head_id, existin
 `superseded` record in the same transaction; a repeated `idempotency_key` answers the first write with
 `deduplicated: true`. A withdrawal appends a record superseding `id` with the given status, the reason in
 `rule.supersede_note`.
+
+#### Managed factbooks
+
+A managed factbook is a named ledger scope the owner sets up in the assistant setting `assistant.factbooks`
+(`docs/assistant/factbooks.md`); it is the generic mirror envelope for an extension's managed fact events. Its facts
+are `type: "fact"` entries carrying a `fact` part and the tag `factbook:<book>`; there is no new table, column or
+index — the part lives in the existing ledger body, and one idempotent migration widens the legacy `by` CHECK so the
+publisher may be the calling extension's id slug. The setting is a list of at most 16 books, each
+`{slug, title?, description?, scope?, extension_self_write, allowed_extensions?}`: `slug` follows the rulebook slug
+shape; `extension_self_write` must be `true` for the extension to write; `allowed_extensions` optionally restricts
+writers to manifest ids (empty means every extension with the live grant). `assistant.rulebooks.list` returns the
+books in its additive `factbooks` field.
+
+The same `assistant.entries.write` / `assistant.entries.withdraw` methods carry facts; the envelope and result shapes
+are unchanged. The hub accepts a fact write only when the entry has a `fact` part with `type: "fact"`, `fact.book`
+names a configured book whose self-write switch is on and whose allowlist (if any) contains the caller's authenticated
+extension id, and every `supersedes` / `replace_ids` entry is a fact of the same book. Unknown fields anywhere in the
+entry — including `fact` and `fact.vt` — fail the strict decode with `invalid_params`. The hub stamps `by` with the
+calling extension's authenticated id and forces `trust: "agent"`, whatever the request claims; an owner UI token does
+not make a fact write the owner's. A withdrawal appends a `superseded` or `wrong` record; its required reason (at most
+2000 bytes) is stored on the record's `text`. The same transaction guarantees apply: derived ids from
+`idempotency_key`, `expected_head_id` / chain checks with `conflict {current_head_id, existing_id}`, and same-book
+`replace_ids` retirement records. Facts have no one-active-per-key rule; deduplication is the write idempotency key and
+the extension's `fp` fingerprint.
+
+List facts with `assistant.entries.list` using `{"type":"fact","tag":"factbook:<slug>","status":"all"}`; the
+`event.assistant.entries.changed` payload carries the additive `factbook` name (ids and status only, best effort).
+The hub stores and notifies the mirror only: it does not interpret `kind`/`vt`/`ch`, project values, run settlement,
+or put facts into any assistant context in this slice.
 
 ### Question history
 

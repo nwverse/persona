@@ -26,9 +26,10 @@ import { acknowledgeLaunch } from "../../lib/new-agent";
 import { useRuntimeSession } from "../../lib/runtime-session";
 import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
-import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markSeenLocally, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
+import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
 import { useCodexThread, waitsForFirstMessage } from "../../lib/codex-waiting";
+import { useManualRead } from "../../lib/manual-read";
 import { foldRows } from "../../lib/folded-rows";
 import { PREVIEW_FEATURE } from "../../lib/preview-link";
 import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../lib/tasks";
@@ -68,9 +69,13 @@ import { Button, copyText, cx, Dialog, IconButton, Loading, Menu, toast, useMenu
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { Icon } from "../../ui/icons";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
+import { CodeTerminal } from "../../ui/code-terminal";
+import { HOME_FEATURE } from "../../lib/shell-entry";
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
+// Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
+const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
 import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
@@ -174,6 +179,7 @@ import { usageLimitLabel } from "../../lib/usage-limit";
 import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
+import { CardReplyPlaces, cardReplyPlaces } from "../../lib/card-reply-place";
 import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
@@ -961,6 +967,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
+  // the button checks the rest (docs/web/web.md "Put in terminal")
+  const homeTerminals = useStore((s) => s.features.includes(HOME_FEATURE)) && !readOnlySession;
+  const codeTerminal = useMemo(
+    () => (homeTerminals ? { assistant: isAssistantChat, mid, sid, Action: PutInTerminal } : null),
+    [homeTerminals, isAssistantChat, mid, sid],
+  );
   const canRewind = Boolean(
     canCompose &&
     !archivedHere &&
@@ -1621,11 +1634,35 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         setScrollTop(sc, sc.scrollHeight);
       }, UNFOLD_PAUSE);
     };
+    const onHtmlCardResize = (e: Event) => {
+      const target = e.target instanceof Element ? e.target : null;
+      const card = target?.closest("[data-assistant-card='html']") ?? target;
+      if (!card || !sc.contains(card)) return;
+      cancelNavigation();
+      atEnd.current = false;
+      scrollMode.current = "disclosure_anchored";
+      captureReadingAnchor(sc);
+      moved = false;
+      clearTimeout(anchor.current?.quiet);
+      const a = {
+        el: card,
+        edge: "top" as const,
+        at: card.getBoundingClientRect().top,
+        follow: false,
+        quiet: 0,
+      };
+      a.quiet = window.setTimeout(() => {
+        if (anchor.current === a) clearDisclosureAnchor();
+      }, 1000);
+      anchor.current = a;
+    };
     sc.addEventListener("click", onClick, true);
+    sc.addEventListener("persona:html-card-resize", onHtmlCardResize);
     for (const ev of ["wheel", "touchstart", "keydown", "pointerdown"]) sc.addEventListener(ev, readerMoves, { passive: true });
     return () => {
       clearDisclosureAnchor();
       sc.removeEventListener("click", onClick, true);
+      sc.removeEventListener("persona:html-card-resize", onHtmlCardResize);
       for (const ev of ["wheel", "touchstart", "keydown", "pointerdown"]) sc.removeEventListener(ev, readerMoves);
     };
   }, [follow, scrollEl, stopGlide, captureReadingAnchor, setScrollTop, cancelNavigation, clearDisclosureAnchor, clearKeptPlace]);
@@ -2629,6 +2666,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom],
   );
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
+  // where each card answer sits against its card (plan B, CardReplyNote): a day divider does not come between them
+  const cardPlaces = useMemo(() => cardReplyPlaces(groupedAssistantLines.flatMap((d) => (d.kind === "day" ? [] : [d.kind === "chat" ? d.line : null]))), [groupedAssistantLines]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -3988,6 +4027,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <ChatContext.Provider value={ctx}>
               <HandoffGroupStateContext.Provider value={handoffGroupState}>
               <CardConversation.Provider value={assistant ? sid : ""}>
+              <CardReplyPlaces.Provider value={cardPlaces}>
+              <CodeTerminal.Provider value={codeTerminal}>
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} offscreen={offscreen} /></Suspense>}
               {assistant
                 ? groupedAssistantLines.flatMap((d) => [
@@ -4052,6 +4093,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                 />
               )])}
+              </CodeTerminal.Provider>
+              </CardReplyPlaces.Provider>
               </CardConversation.Provider>
               </HandoffGroupStateContext.Provider>
             </ChatContext.Provider>
@@ -4651,6 +4694,9 @@ export const Header = memo(function Header({
   const allowed = session ? sessionMenuActions(session) : [];
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../lib/attach-live").then((m) => m.attachLive(session));
+  const manualRead = useManualRead();
+  const unread = Boolean(session && manualRead && activityOf(session) === "unread");
+  const readNow = () => session && markRead(session.machine_id, session.session_id);
   // Resume in terminal (#5521): a stopped Agent comes back in a terminal on its computer. The same action as its stopped
   // line's Resume: the terminal shown as that line's Terminal shows it, then the Resume both share.
   const resumeOffer = useStore((s) => onTerminal ? terminalResume(session, s.machines.find((m) => m.id === session?.machine_id)) : "hidden");
@@ -4762,10 +4808,13 @@ export const Header = memo(function Header({
           ? [{ key: "back-to-chat", label: t("agentmenus.back_to_chat"), icon: "chat" as const, onSelect: backToChat }]
           : []),
         ...(isAgentMenu && canMarkAgentSeen(session, muted)
-          ? [{ key: "seen", label: t("agentmenus.mark_seen"), icon: "check" as const, onSelect: () => markSeenLocally(session.machine_id, session.session_id) }]
+          // the user's own (#7356): it reads the agent with Manual mark as read on too, as the row's Mark as seen does
+          ? [{ key: "seen", label: t("agentmenus.mark_seen"), icon: "check" as const, onSelect: () => markRead(session.machine_id, session.session_id) }]
           : []),
         // the space's other agents (#5421: in ⋯ at every width, as cindy's header has no such button)
         ...(others.length > 0 ? [spaceAgentsItem(others, () => tabs.openAt(menu.anchor))] : []),
+        // not twice: an agent's ⋯ has its Mark as seen above, which is the same action
+        ...(unread && !(isAgentMenu && canMarkAgentSeen(session, muted)) ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check" as const, onSelect: readNow }] : []),
         ...assistantItems,
         ...(directionClear ? [{ key: "clear", label: t("assistant-assistantchat.clear"), icon: "retry" as const,
           disabled: directionClear.busy, onSelect: () => void directionClear.clear() }] : []),
@@ -4961,6 +5010,12 @@ export const Header = memo(function Header({
       </div>
       {topCenter && <div className="flex min-w-0 flex-1 justify-center lg:hidden">{topCenter}</div>}
       <div className={headerSlot(Boolean(topCenter), "end")}>
+      {/* Manual mark as read (#7356): opening it left it Unread; this is how it stops being */}
+      {unread && (
+        <Button tone="quiet" size="sm" icon="check" onClick={readNow} aria-label={t("mark-read.action")} testId="chat-mark-read">
+          <span className="max-sm:sr-only">{t("mark-read.action")}</span>
+        </Button>
+      )}
       {overview && (
         <button
           type="button"

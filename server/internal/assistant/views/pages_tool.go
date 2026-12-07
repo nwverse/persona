@@ -104,16 +104,17 @@ func (s *Component) PageCallerOf(ctx context.Context, machine, session string, l
 }
 
 // PageToolListed narrows tools for conversation session on machine:
-//   - a page-bound routine run gets no notify_user/inbox_post/phone_notify and gets page narrowed to get/patch of its own page
+//   - a page-bound routine run gets no notify_user/inbox_post/phone_notify/web_publish and gets page narrowed to get/patch of its own page
 //     while its grant and current-run checks pass;
-//   - any other conversation gets page only if it may write dashboards.
+//   - any other conversation gets page only if it may write dashboards, and web_publish only if it is not an excluded conversation
+//     (meeting/group guest, outward reader such as Inbox AI twin / Lark /agent / extension, or non-built-in manager).
 func (c *Component) PageToolListed(ctx context.Context, machine, session string, tools []proto.Tool) []proto.Tool {
 	if routine, routinePage, ok, err := c.host.PageRoutineOf(ctx, machine, session); err == nil && ok {
 		_, _, _, allowedErr := c.host.PageRoutineGrant(ctx, machine, session, routine, routinePage, "", "", true)
 		out := make([]proto.Tool, 0, len(tools))
 		for _, t := range tools {
 			switch t.Name {
-			case "notify_user", "inbox_post", "phone_notify":
+			case "notify_user", "inbox_post", "phone_notify", assistantwire.ArtifactToolName:
 				continue
 			case PageToolName:
 				if allowedErr == nil {
@@ -125,13 +126,35 @@ func (c *Component) PageToolListed(ctx context.Context, machine, session string,
 		}
 		return out
 	}
-	if !slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == PageToolName }) {
+	dropPage := slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == PageToolName })
+	if dropPage {
+		_, err := c.PageCallerOf(ctx, machine, session, true)
+		dropPage = err != nil
+	}
+	dropPublish := slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == assistantwire.ArtifactToolName }) &&
+		!c.WebPublishListed(ctx, machine, session)
+	if !dropPage && !dropPublish {
 		return tools
 	}
-	if _, err := c.PageCallerOf(ctx, machine, session, true); err == nil {
-		return tools
+	return slices.DeleteFunc(slices.Clone(tools), func(t proto.Tool) bool {
+		return (dropPage && t.Name == PageToolName) || (dropPublish && t.Name == assistantwire.ArtifactToolName)
+	})
+}
+
+// WebPublishListed reports whether conversation session on machine may see the web_publish drafting tool.
+// Excludes non-built-in managers, missing sessions, meeting/group guests (fail-closed on error), and outward
+// readers (Inbox AI twin, Lark /agent, extensions, or unreadable origin book).
+func (c *Component) WebPublishListed(ctx context.Context, machine, session string) bool {
+	if !c.PagesManager() || machine == "" || session == "" {
+		return false
 	}
-	return slices.DeleteFunc(slices.Clone(tools), func(t proto.Tool) bool { return t.Name == PageToolName })
+	if _, guest, err := c.host.GuestOf(ctx, machine, session); err != nil || guest {
+		return false
+	}
+	if c.host.OutwardReader(ctx, machine, session) {
+		return false
+	}
+	return true
 }
 
 // writes: the caller may write page p (its owner is the main conversation and the caller is it now, or the caller is
@@ -416,7 +439,7 @@ func (s *Component) pageUpdate(ctx context.Context, st PageStore, c PageCaller, 
 	if row.Status == db.AssistantPageDraft {
 		s.RedrawPageOffer(ctx, row, v)
 	} else {
-		s.pageWritten(row.ID)
+		s.pageWritten(row)
 	}
 	return assistantwire.ToolJSON(map[string]any{"version": row.Version})
 }
@@ -582,6 +605,7 @@ func (s *Component) pageRemove(ctx context.Context, st PageStore, c PageCaller, 
 	}
 	if changed {
 		s.host.PageRoutineRemoved(ctx, row.ID, row.RoutineID)
+		s.pageOverviewChanged(row)
 	}
 	s.pagesTold(ctx, row.ID, changed)
 	return assistantwire.ToolJSON(map[string]any{"status": row.Status})
@@ -701,12 +725,12 @@ func readOnlySection(sec wire.Section) (wire.Section, bool) {
 		if slices.Contains(readOnlyRefused, e.Type) {
 			continue
 		}
-		e.Action, e.Button, e.Actions, e.Buttons = nil, nil, nil, nil
+		e.Action, e.Button, e.Actions, e.Buttons, e.Control = nil, nil, nil, nil, nil
 		e.Expand, e.Load, e.Comment, e.Reply, e.Context, e.MarkViewed, e.Draft, e.Navigate = nil, nil, nil, nil, nil, nil, nil, nil
 		e.Crumbs, e.Threads = nil, nil
 		e.Tiles = slices.Clone(e.Tiles)
 		for i := range e.Tiles {
-			e.Tiles[i].Action, e.Tiles[i].Actions = nil, nil
+			e.Tiles[i].Action, e.Tiles[i].Actions, e.Tiles[i].Control = nil, nil, nil
 		}
 		e.Nodes = slices.Clone(e.Nodes)
 		for i := range e.Nodes {
@@ -928,6 +952,23 @@ func (c *Component) pageOffer(ctx context.Context, id string) bool {
 	}
 	_, err := ps.AssistantPageByOffer(ctx, id)
 	return err == nil
+}
+
+// conversationDeletionWriter is the legacy store's conversation-deletion operation.
+type conversationDeletionWriter interface {
+	PutConversationDeletion(context.Context, string, string, json.RawMessage) error
+}
+
+// DeleteConversationPages commits a conversation deletion and returns the kept page IDs to invalidate. New stores
+// return the transaction's actual IDs; the snapshot remains only as the compatibility path for older store adapters.
+func (c *Component) DeleteConversationPages(ctx context.Context, store conversationDeletionWriter, machine, id string, raw json.RawMessage) ([]string, error) {
+	if pages, ok := store.(interface {
+		PutConversationDeletionPages(context.Context, string, string, json.RawMessage) ([]string, error)
+	}); ok {
+		return pages.PutConversationDeletionPages(ctx, machine, id, raw)
+	}
+	kept := c.ConversationKeptPages(ctx, machine, id)
+	return kept, store.PutConversationDeletion(ctx, machine, id, raw)
 }
 
 // ConversationKeptPages are the ids of the pages conversation id on machine keeps, which go to Recently removed when

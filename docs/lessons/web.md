@@ -846,6 +846,25 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 
 - An animation-frame ref used as a coalescing guard must be reset to zero whenever cleanup cancels it, including the final unmount cleanup. React StrictMode replays initial effects: a cancelled nonzero marker can then prevent every later scroll, resize and transcript change from scheduling another measurement. Test the empty-to-loaded transition under StrictMode, and exercise the actual browser; non-StrictMode component tests can miss a navigator that never appears.
 
+## A "still mounted" ref is set on mount, not only cleared (#24423)
+
+- `const alive = useRef(true)` with `useEffect(() => () => { alive.current = false }, [])` breaks under StrictMode in
+  development: React mounts, runs the cleanup, and mounts again, so the ref stays false and every `if (!alive.current)
+  return` after an `await` drops the work. Put in terminal's button spun forever in the dev server (and so in every
+  Playwright run against vite) while its component tests, rendered without StrictMode, passed. Set the ref in the same
+  effect (`alive.current = true; return () => { alive.current = false }`), and render the component under `<StrictMode>`
+  in at least one test that awaits something before it acts.
+
+## A hand-over to another page keeps its own deadline (#24423)
+
+- Put in terminal leaves a command in memory for the Terminal page and navigates there. Its first fallback ("copy it
+  after 15 s") ran in the receiving page and started only once that page showed the command's terminal; a page that
+  never got there (the shell closed on another device, so the page showed another; the computer offline; the user
+  leaving) dropped the command after a minute without a word. The sender now starts the deadline when it hands over
+  (`lib/pending-paste.ts`), so it fires wherever the user is, and the receiver gives up at once when what it shows for
+  the address is final and is not that terminal (`missedBecause`). Test the hand-over with the receiver never mounted and
+  with the address's target gone.
+
 ## Hover ownership is not an idle-fade timer (#2168)
 
 - The navigation rail may linger after activity, but a hover card must leave in its mouse-leave handler. Connect rail/card hit zones with the card wrapper's padding rather than a grace timeout; clicking or selecting card text must not bubble into the rail's pointer-capture gesture. Keep captured drags and keyboard selections distinct from pointer-owned previews.
@@ -1503,7 +1522,7 @@ A narrow shell can unmount its sidebar list and mount the same list in the Agent
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
 - Keep the cached main reference outside the authoritative assistant store. The hub can change or remove it; apply `/assistant` independently of slow sidebar reads, discard superseded references, and remount the chat when its machine changes even if its session id stays the same.
 - Persist a separate latest-page snapshot. Saving the entire displayed transcript after pagination or fold expansion silently turns a first-screen cache into a history archive. Keep retries from resetting the visible cached items; reconcile matching ids, transcript rewrites, and pushes that arrived while HTTP was pending explicitly. Deleting a superseded cache alone does not fence a pending writer: check the current main conversation and manager immediately before every write, and invalidate rewritten transcript requests before React cleanup.
-- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. Let the mock socket hello through so the app still initiates its startup requests.
+- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. The `/assistant` and `/todos` startup reads begin while the socket connects (#24675). Let the mock socket deliver `hello` to trigger the remaining startup reads (`/sessions`, `/interactions`, and `/machines`) and allow the `loaded` gate to open.
 
 ## Third-party license list in the web build (#5840)
 

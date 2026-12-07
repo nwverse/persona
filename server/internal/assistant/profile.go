@@ -350,6 +350,10 @@ type Settings struct {
 	// rules an extension granted assistant.entries.write curates and every owner conversation reads with
 	// rulebook_read. Empty (the default): none, and the extensions' rulebook writes are refused.
 	Rulebooks []assistantwire.RulebookConfig `json:"rulebooks,omitempty"`
+	// Factbooks are the managed factbooks the owner set up (docs/assistant/factbooks.md, factbooks/): named ledger
+	// scopes of type fact entries an extension granted assistant.entries.write mirrors when the book's
+	// extension_self_write is on. Empty (the default): none, and fact writes are refused.
+	Factbooks []assistantwire.FactbookConfig `json:"factbooks,omitempty"`
 	// Leaders are the side conversations the user made leaders (#3133, supervise_leader.go): a task one hands out with
 	// task_plan is supervised by it instead of the main conversation. Empty (the default): only the main one supervises.
 	Leaders []string `json:"leaders,omitempty"`
@@ -468,11 +472,12 @@ type FormerMain struct {
 
 // settingsBook keeps the settings read last (with no database: the only copy).
 type settingsBook struct {
-	change sync.Mutex // one change at a time
-	mu     sync.Mutex
-	cached *Settings
-	at     time.Time
-	gen    uint64 // counts the changes saved: a read begun before one does not replace what it saved
+	change      sync.Mutex // one change at a time
+	mu          sync.Mutex
+	cached      *Settings
+	at          time.Time
+	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
+	mcpLanguage string
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -544,6 +549,13 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 			return Settings{}, err
 		}
 	}
+	mcpSettings := func(v Settings) settings.MCPToolSettings {
+		v = s.effective(ctx, v)
+		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.TodosV2, v.OwnerReplyApproval,
+			v.tasksKernelOn(), v.SettingsV2.enabled(), v.MachineID, v.Main, v.mainRouteMachine(),
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
+	}
+	before := mcpSettings(v)
 	if err := fn(&v); err != nil {
 		return Settings{}, err
 	}
@@ -569,6 +581,9 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	b.cached, b.at = &v, time.Now()
 	b.gen++
 	b.mu.Unlock()
+	if before.Changed(mcpSettings(v)) {
+		s.mcpChanges.Notify()
+	}
 	return v, nil
 }
 
@@ -1547,6 +1562,7 @@ func (s *Service) profileRoutes() {
 	s.handle("PUT /api/v1/assistant", s.putSettings)
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
+	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what
 	// the main conversation still needs.
