@@ -80,7 +80,9 @@ struct TasksKernelPlaceView: View {
             #if DEBUG
             applyDebugLaunchTarget()
             #endif
+            pushRequestedDetail()
         }
+        .onChange(of: requested.detail) { pushRequestedDetail() }
         .onTabVisibility(
             appear: {
                 if !session.discoveryLoaded {
@@ -222,6 +224,21 @@ struct TasksKernelPlaceView: View {
         }
         .themedGroupedPage()
         .accessibilityIdentifier("tasksKernel.core.offline")
+    }
+
+    /// A to-do a link, the widget or Overview asked for (`TodosSurfaceRequest.detail`): pushed on its side once the
+    /// place knows its assistant; on Personal To-dos only while its module is up (its page says how far it is).
+    private func pushRequestedDetail() {
+        guard split, let id = requested.detail, session.discoveryLoaded else { return }
+        requested.detail = nil
+        switch requested.surface {
+        case .core:
+            guard let manager = session.resolvedManager else { return }
+            pushedCoreTask = CoreTaskDetailRoute(address: TaskAddress(manager: manager, id: TaskID(id)))
+        case .personal:
+            guard session.personalStore != nil else { return }
+            pushedPersonalTodo = PersonalTodoDetailRoute(itemID: PersonalTodoID(rawValue: id))
+        }
     }
 
     private func openDelegatedCoreTask(_ address: TaskAddress) {

@@ -20,12 +20,22 @@ enum OverviewNavigation {
             #endif
         case .calendar:
             #if os(iOS)
+            // To-dos split (#24893): the day's calendar is Personal To-dos'
+            if TodosSplit.isOn(features: model.hubFeatures) {
+                return TodosSurfaceRequest.shared.openCalendar { model.showShellPage(.todos) }
+            }
             TodoWorkspace.shared.open(TodoPlaceKind.today)
             model.showShellPage(.todos)
             #else
             path.wrappedValue.append(ShellRoute.todos)
             #endif
         case .todo(let id):
+            #if os(iOS)
+            // To-dos split (#24893): on its own side of the To-dos place
+            if TodosSplit.isOn(features: model.hubFeatures) {
+                return TodosSurfaceRequest.shared.open(todo: id) { model.showShellPage(.todos) }
+            }
+            #endif
             path.wrappedValue.append(TodoDetailRoute(id: id))
         case .routine:
             #if os(iOS)
