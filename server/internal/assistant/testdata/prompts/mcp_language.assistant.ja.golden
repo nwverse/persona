@@ -260,7 +260,7 @@
         },
         "wake_on": {
           "type": "object",
-          "description": "one-off only: wake on reply in chat, else at `at`",
+          "description": "one-off: wake on chat reply, else at `at`",
           "required": [
             "source",
             "chat"
@@ -269,6 +269,7 @@
             "source": {
               "type": "string",
               "enum": [
+                "lark",
                 "larkx",
                 "larkcli"
               ]
@@ -4053,6 +4054,7 @@
                 "source": {
                   "type": "string",
                   "enum": [
+                    "lark",
                     "larkx",
                     "larkcli"
                   ]
@@ -4070,7 +4072,7 @@
                   }
                 }
               },
-              "description": "someone_else: auto-wake on chat reply (from req in groups)"
+              "description": "someone_else: wake on reply (from req in groups)"
             },
             "reply": {
               "type": "object",
