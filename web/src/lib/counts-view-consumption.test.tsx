@@ -6,12 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useScopedCounts } from "./current-assistant";
 import { currentCountsHub, type KeptCountsViews } from "./counts-view";
 import { countsEpoch, type CountsView } from "./counts-wire";
-import { openFirstScreenGate, openFirstScreenGateForRoute } from "./first-screen-gate";
+import { isMainFirstScreenPending, openFirstScreenGate, openFirstScreenGateForRoute } from "./first-screen-gate";
 import { useManagerBadges, useOthersWaiting } from "./manager-attention";
 import { chooseManager, resetManagerChoice } from "./manager-choice";
 import { resetRoster, setRoster, type ManagerList } from "./managers";
 import { useCounts } from "./sessions";
-import { getState, reset } from "./store";
+import { connect, getState, reset } from "./store";
 import type { Interaction, Session } from "./types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,6 +29,17 @@ const roster: ManagerList = { default: "assistant", managers: [
   { id: "m-two", name: "Studio", online: true, counts_view: true, inbox_needs_you: 2 },
 ] };
 const views = (): KeptCountsViews => ({ [currentCountsHub()]: { assistant: view(7), "m-two": view(3) } });
+
+class Socket {
+  static OPEN = 1;
+  static last: Socket;
+  readyState = Socket.OPEN;
+  onmessage?: (event: { data: string }) => void;
+  constructor() { Socket.last = this; }
+  send() {}
+  close() { this.readyState = 3; }
+  push(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
+}
 
 let host: HTMLDivElement;
 let root: Root;
@@ -90,6 +101,7 @@ afterEach(async () => {
   reset();
   resetRoster();
   resetManagerChoice();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.clear();
 });
@@ -162,7 +174,48 @@ describe("canonical counts view consumption", () => {
 });
 
 describe("navigation badge catalog reads", () => {
-  it("keeps a canonical zero badge without starting the complete catalog after first messages", async () => {
+  it("waits for advertised counts past first messages without reading the complete catalog", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", Socket);
+    hubRoster = { default: "m-two", managers: [
+      { ...roster.managers[1], default: true },
+      { ...roster.managers[0], builtin: true, hide: true, hidden: true },
+    ] };
+    setRoster(hubRoster);
+    Object.assign(getState(), { features: [], countsViews: {}, sessions: {}, loaded: false });
+    openFirstScreenGateForRoute({ name: "persona" });
+    try {
+      await render(<><WholeProbe /><ScopedProbe /></>);
+      await act(async () => {
+        connect();
+        Socket.last.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "agent_view", "counts_view"] });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(isMainFirstScreenPending()).toBe(true);
+      expect(completeReads).toEqual([]);
+
+      await act(async () => openFirstScreenGate());
+      expect(completeReads).toEqual([]);
+
+      await act(async () => {
+        Socket.last.push({ type: "counts", manager: "m-two", view: view(7) });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(scoped).toMatchObject({ badge: 7, quietCounted: false });
+      expect(whole.badge).toBe(0);
+
+      await act(async () => {
+        Socket.last.push({ type: "counts", manager: "assistant", view: view(0) });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(whole).toMatchObject({ badge: 7, quietCounted: false });
+      expect(completeReads).toEqual([]);
+    } finally {
+      await act(async () => openFirstScreenGate());
+    }
+  });
+
+  it("uses a canonical zero badge without reading the complete catalog", async () => {
     hubRoster = { ...roster, managers: roster.managers.slice(0, 1) };
     setRoster(hubRoster);
     Object.assign(getState(), {
@@ -170,17 +223,23 @@ describe("navigation badge catalog reads", () => {
       countsViews: { [currentCountsHub()]: { assistant: view(0) } },
       sessionSummaries: [typedAgent("summary", true)],
     });
-    openFirstScreenGateForRoute({ name: "persona" });
-    try {
-      await render(<><WholeProbe /><ScopedProbe /></>);
-      expect(completeReads).toEqual([]);
-      await act(async () => openFirstScreenGate());
-      expect(whole).toMatchObject({ badge: 0, quietCounted: false });
-      expect(scoped).toMatchObject({ badge: 0, quietCounted: false });
-      expect(completeReads).toEqual([]);
-    } finally {
-      await act(async () => openFirstScreenGate());
-    }
+    await render(<><WholeProbe /><ScopedProbe /></>);
+    expect(whole).toMatchObject({ badge: 0, quietCounted: false });
+    expect(scoped).toMatchObject({ badge: 0, quietCounted: false });
+    expect(completeReads).toEqual([]);
+  });
+
+  it("waits for the roster on a hub that advertises counts views", async () => {
+    setRoster(null);
+    Object.assign(getState(), {
+      features: ["sessions_list", "agent_view", "counts_view"],
+      countsViews: views(),
+    });
+    await render(<WholeProbe />);
+    expect(completeReads).toEqual([]);
+    await act(async () => setRoster(hubRoster));
+    expect(whole).toMatchObject({ badge: 10, quietCounted: false });
+    expect(completeReads).toEqual([]);
   });
 
   it("uses the selected assistant's canonical badge when another assistant is missing its view", async () => {
@@ -195,14 +254,20 @@ describe("navigation badge catalog reads", () => {
   });
 
   it.each([
-    { scenario: "an old hub", features: ["sessions_list"] },
-    { scenario: "a missing view", features: ["sessions_list", "counts_view"] },
-  ])("reads and counts the complete catalog with $scenario", async ({ features }) => {
-    hubRoster = { ...roster, managers: roster.managers.slice(0, 1) };
+    { scenario: "a paging hub without counts views", features: ["sessions_list"], countsView: true },
+    { scenario: "an online manager without counts views", features: ["sessions_list", "counts_view"], countsView: false },
+    { scenario: "an offline manager without a kept view", features: ["sessions_list", "counts_view"], countsView: false, online: false },
+    { scenario: "a view without the Agents count", features: ["sessions_list", "counts_view"], countsView: true, received: { ...view(0), counts: {} } },
+  ])("reads and counts the complete catalog with $scenario", async ({ features, countsView, online = true, received }) => {
+    hubRoster = { ...roster, managers: [{ ...roster.managers[0], online, counts_view: countsView }] };
     setRoster(hubRoster);
     const summary = typedAgent("summary", false);
     completeRows = [summary, typedAgent("beyond-first-page", true)];
-    Object.assign(getState(), { features, countsViews: {}, sessionSummaries: [summary] });
+    Object.assign(getState(), {
+      features,
+      countsViews: received ? { [currentCountsHub()]: { assistant: received } } : {},
+      sessionSummaries: [summary],
+    });
     await render(<><WholeProbe /><ScopedProbe /></>);
     expect(completeReads).toEqual(["?summary=0&limit=200"]);
     expect(whole).toMatchObject({ badge: 1, quietCounted: false });

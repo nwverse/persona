@@ -12,7 +12,7 @@ import { isMuted } from "./session-actions";
 import { sameValue } from "./stable-lines";
 import type { AgentMutes } from "./agent-groups";
 import { defaultManager } from "./manager-choice";
-import { agentsNeedsYouCount, currentCountsHub } from "./counts-view";
+import { agentsNeedsYouCountState, currentCountsHub } from "./counts-view";
 import { useRoster } from "./managers";
 import { agentKey } from "./pins";
 import { foldedState } from "./child-sessions";
@@ -359,15 +359,12 @@ export function hasAgentViews(s: Pick<State, "features" | "sessionSummaries">): 
   return s.features.includes("agent_view") || (s.features.includes(SESSIONS_LIST_FEATURE) && s.sessionSummaries.some(row => !!row.view));
 }
 
-/** The canonical Agents badge, or undefined while this scope must use its frozen local fallback. */
-export function useServerAgentsBadge(manager?: string): number | undefined {
-  const roster = useRoster();
-  return useStore((s) => agentsNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, manager));
-}
-
 /** Navigation's Agents badge, across all assistants or for the selected assistant when scoped. */
 export function useCounts(scope?: { id: string; has: (manager: string | undefined) => boolean }) {
-  const serverBadge = useServerAgentsBadge(scope?.id);
+  const roster = useRoster();
+  // The hub only relays counts views to full-role sockets.
+  const serverBadge = useStore((s) => s.readOnlySession ? undefined :
+    agentsNeedsYouCountState(s.countsViews, currentCountsHub(), s.features, roster, scope?.id));
   const all = useAgentSessions();
   const typed = useStore(hasAgentViews);
   const complete = useFullAgentSessions((typed || scope !== undefined) && serverBadge === undefined, true);
@@ -381,9 +378,9 @@ export function useCounts(scope?: { id: string; has: (manager: string | undefine
   const agentCounts = useSyncExternalStore(runtimeAgents.subscribe, scopedAgentCounts, scopedAgentCounts);
   const counts = pagedAgents ? agentCounts : aggregate;
   return useMemo(() => {
-    if (serverBadge !== undefined) return { badge: serverBadge, quietCounted: false };
+    if (typeof serverBadge === "number") return { badge: serverBadge, quietCounted: false };
     if (scope) {
-      const selectedRows = complete.sessions.filter((s) => scope.has(s.manager));
+      const selectedRows = (serverBadge === "pending" ? all : complete.sessions).filter((s) => scope.has(s.manager));
       return { badge: stateCounts(selectedRows, allInteractions, grading).badge, quietCounted: false };
     }
     if (!typed && bounded && counts) return { badge: boundedCounts(counts, grading).badge, quietCounted: true };
