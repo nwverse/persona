@@ -253,7 +253,19 @@ func TestDistBudget(t *testing.T) {
 	// adds 182 B (426,173 B -> 426,355 B).
 	// Letting an Antigravity Inbox conversation read its own spilled step outputs under the policy directory
 	// (antigravity/lib/inbox-policy.js inboxOwnSteps, runtime.js; #24923) adds 508 B (426,355 B -> 426,863 B).
-	const budget = 426_863
+	// The post-#24923 Antigravity merges on main (#25049 active-segment eviction protection, #25083 Inbox
+	// truncated step outputs, and the other runtime.js/desktop.js/history.js changes through main 8978f22673)
+	// already measure 430,709 B with Go 1.27.4: the committed 426,863 B constant was behind the generated
+	// set on origin/main, so the gate was red before this branch's change.
+	// Hardening zero-year timestamp handling against the space-separated Go zero form that V8 mis-parses as
+	// 2001-01-01: parseValidMs/historyMs trim input before the zero-year prefix guard; the Desktop live list
+	// selects the first priority candidate (conversation state.updateTime, trajectory lastModifiedTime /
+	// createdTime, conversation metadata.createTime, session meta.createdAt) whose historyMs is valid, so a
+	// non-empty zero-time string cannot short-circuit the later valid fallbacks, and emits a normalized
+	// updated_at only for a real time. The full hardening adds 390 B over the pristine main measurement
+	// (430,709 B -> 431,099 B; the parsing/trim pass was +154 B to 430,863 B, the fallback-chain fix +236 B).
+	// Raise the budget to the measured size rather than weakening the gate.
+	const budget = 431_099
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
