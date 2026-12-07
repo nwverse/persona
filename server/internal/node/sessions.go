@@ -240,6 +240,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if head := n.claudeDialogOn(id, a, resting); head != "" {
 				s.Status, s.AttentionReason = proto.StatusBlocked, head
 			}
+		} else if s.Status == proto.StatusBlocked && !onList[id] && !n.isDriving(id) {
+			n.lookForPluginAsk(id, a) // the read above skips it: only for "Turn on the plugin …?" (claudeplugin_ask.go)
 		}
 		// An allow its Claude did not take: the dialog it left holds the terminal, whatever herdr says (allowwatch.go).
 		if head := n.allowDialog(id); head != "" && !onList[id] && !n.isDriving(id) {
@@ -642,6 +644,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
+	dirs := newGuestDirMemo(own)                           // the guest-directory checks of CanFork, once per working directory
 	j = 0
 	for i := range out {
 		s := &out[i]
@@ -662,14 +665,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
 			s.ToolLoop = n.toolLoopOf(s.SessionID)
 		}
+		if s.Agent == "codex" && s.Goal != nil && s.PaneID != "" && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
+			n.guardCodexGoal(s.SessionID, s.PaneID, s.Goal, pass) // codex_goal_guard.go
+		}
 		// The row leaves with a title it can show (#16343): whatever source named it (a Codex thread name, a runtime's
 		// own title, a terminal's) may hold a whole opening prompt, which the list would otherwise carry everywhere.
 		// Every lookup by title above has read the whole one already.
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
-			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			s.CanFork = n.forkableIn(*s, dirs) // "Branch to New Chat" (fork.go)
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {

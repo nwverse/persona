@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -36,7 +35,9 @@ func (s *Service) schedule() *schedule.Component {
 	if c := s.scheduleComponent.Load(); c != nil {
 		return c
 	}
-	s.scheduleComponent.CompareAndSwap(nil, schedule.New(scheduleHost{s, s}))
+	c := schedule.New(scheduleHost{s, s, s, s, s})
+	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
+	s.scheduleComponent.CompareAndSwap(nil, c)
 	return s.scheduleComponent.Load()
 }
 
@@ -44,6 +45,9 @@ func (s *Service) schedule() *schedule.Component {
 // why).
 type scheduleHost struct {
 	platform.Base
+	platform.Routes
+	platform.SessionLookup
+	platform.Request
 	s *Service
 }
 
@@ -106,10 +110,6 @@ func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, 
 	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
 }
 
-func (h scheduleHost) DecoratedSession(machine string, sid string) (proto.Session, bool) {
-	return h.s.decoratedSession(machine, sid)
-}
-
 func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
@@ -135,8 +135,6 @@ func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[strin
 func (h scheduleHost) GateRun(ctx context.Context, t schedule.Task) error { return h.s.gateRun(ctx, t) }
 
 func (h scheduleHost) HandedOver(id string) bool { return h.s.handedOver(id) }
-
-func (h scheduleHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
 
 func (h scheduleHost) HumanSentFirst(session string, text string, line string) bool {
 	return h.s.humanSentFirst(session, text, line)
@@ -224,10 +222,6 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NodeSession(machine string, id string) (proto.Session, bool) {
-	return h.s.nodeSession(machine, id)
-}
-
 func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
 
 func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
@@ -293,8 +287,6 @@ func (h scheduleHost) RedactedNotice(ctx context.Context, l i18n.Lang, space str
 func (h scheduleHost) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow, v *wire.View) {
 	h.s.viewsComp().RedrawPageOffer(ctx, p, v)
 }
-
-func (h scheduleHost) RequestLang(r *http.Request) i18n.Lang { return h.s.requestLang(r) }
 
 func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Task, run *schedule.ScheduleRun) {
 	h.s.retargetFormerMainTask(ctx, t, run)
@@ -481,6 +473,10 @@ func (s *Service) ownQuestionOut(machine, id string) bool {
 // waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.
 // A card answered and a new one raised is another wait.
 func (s *Service) waitKey(machine, session string, c proto.Session) string {
+	local := s.fleetOn() && machine != DeviceAll // as localFleetDeviceCall handles session.get
+	if local && c.MachineID != "" {
+		machine = c.MachineID // the returned row uses the canonical machine id
+	}
 	s.fleet.mu.Lock()
 	var ids []string
 	for id, p := range s.fleet.interactions {
@@ -488,15 +484,20 @@ func (s *Service) waitKey(machine, session string, c proto.Session) string {
 			ids = append(ids, id)
 		}
 	}
-	mk, marked := s.fleet.stateSince[[2]string{machine, session}]
+	mk, marked := s.fleet.stateMarks.Get(machine, session)
 	s.fleet.mu.Unlock()
 	if len(ids) > 0 {
 		slices.Sort(ids)
 		return session + "|" + strings.Join(ids, ",")
 	}
+	// A local read can see a new wait before it is published. Its provisional time (or a mark for a different
+	// state) would name a second wait once publication gives this one its time. A hub read already has a wire time.
+	if local && (!marked || mk.State() != c.State) {
+		return ""
+	}
 	at := c.StateSince
-	if marked && !mk.at.IsZero() {
-		at = mk.at
+	if marked && !mk.At().IsZero() {
+		at = mk.At()
 	}
 	return session + "|" + c.State + "@" + at.UTC().Format(time.RFC3339Nano)
 }

@@ -550,7 +550,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	homeFor := func(id string) string {
 		m := s.directionMachine(ctx, cfg, id)
 		if s.devs != nil {
-			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads stateSince)
+			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads published marks)
 		}
 		return m
 	}
@@ -967,7 +967,8 @@ func (s *Service) askTick(now time.Time) {
 	}
 }
 
-// needsYouLocked: the conversation holding the card needs the user itself, so it cannot handle an owner-only card.
+// needsYouLocked: the published state says the conversation holding the card needs the user itself, so it cannot
+// handle an owner-only card.
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()
@@ -975,8 +976,8 @@ func (r *askRoute) needsYouLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateNeedsYou
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateNeedsYou
 }
 
 // busyLocked: the conversation the card waits with is on a turn now, as the state the apps show it says: it is working
@@ -987,8 +988,8 @@ func (r *askRoute) busyLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateWorking
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateWorking
 }
 
 // ringAsks tells the user of task todo's cards ids, still pending and not told yet, as one: the apps get each card
@@ -1193,8 +1194,8 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	d := proto.Delegate{Reason: reason, Recommend: recommend, Links: p.Links}
 	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
-	if interactionID != "" {
-		return s.escalateStandaloneAsk(ctx, self, interactionID, d, esc)
+	if _, card := s.pendingIx(todoID); card || interactionID != "" { // a card's id passed as todo_id escalates that card
+		return s.escalateStandaloneAsk(ctx, self, interactionID+todoID, d, esc) // parseAskEscalateArgs keeps one of the two
 	}
 	if s.ensureTodosLoaded(ctx) != nil {
 		return "", errTodosUnavailable
