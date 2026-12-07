@@ -31,6 +31,11 @@ type MCPData struct {
 	SettingsV2 bool
 }
 
+// MCPLanguageGuidance is the shared suffix used by localized tool descriptions.
+func MCPLanguageGuidance(lang string) string {
+	return render("shared/mcp_language", MCPData{Lang: lang})
+}
+
 func mcpForLanguage(lang string) map[string]MCPTool {
 	switch lang {
 	case "", "zh-Hans":
