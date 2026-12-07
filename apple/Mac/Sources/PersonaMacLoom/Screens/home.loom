@@ -63,16 +63,16 @@ exclusive on resolve(id, allow) {
     busy = ""
 }
 
-exclusive on choose(id, question, label) {
+exclusive on choose(id, occurrence, question, label) {
     let shown = first(where(cards, "id", id))
-    if canChoose(shown, question, label) {
+    if canChoose(shown, question, label) && (shown.created_at ?? "") == occurrence {
         busy = id
         try {
             // The question can change while its old button is still visible.
             let r = await hub.get("/api/v1/interactions")
             let current = filter(r.interactions ?? [], c => c.mirror_of == nil && !supervisorHeld(c))
             let latest = first(where(current, "id", id))
-            if canChoose(latest, question, label) && latest.created_at == shown.created_at {
+            if canChoose(latest, question, label) && (latest.created_at ?? "") == occurrence {
                 let resolved = await hub.post("/api/v1/interactions/\(seg(id))/resolve", ["answers": answers(question, label)])
                 cards = filter(cards, c => c.id != id)
             } else {
@@ -111,7 +111,7 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                                 Text(c.session_title ?? c.task_title ?? "").font(.headline).lineLimit(1).grow()
                                 Button(l10n("Common.Open")) {
                                     if hasQuestionBody(c) {
-                                        app.openWeb("/s/\(seg(c.machine_id))/\(seg(c.session_id))")
+                                        app.openWeb("/requests/\(seg(c.id))")
                                     } else {
                                         app.open("/s/\(seg(c.machine_id))/\(seg(c.session_id))")
                                     }
@@ -139,7 +139,7 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                                             }
                                             if usesInlineMarkdown(q) {
                                                 Text(visibleBody(questionBody(q), expandedBody == "\(c.id):\(i)")).font(.body).markdown(.rich)
-                                                    .lineLimit(expandedBody == "\(c.id):\(i)" ? 0 : 5)
+                                                    .lineLimit(expandedBody == "\(c.id):\(i)" || !canExpandBody(questionBody(q)) ? 0 : 5)
                                                     .accessibilityRole(canExpandBody(questionBody(q)) && expandedBody != "\(c.id):\(i)" ? "none" : "")
                                                     .onLink {
                                                         if !canExpandBody(questionBody(q)) || expandedBody == "\(c.id):\(i)" {
@@ -148,7 +148,7 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                                                     }.id("body-\(c.id)-\(i)")
                                             } else {
                                                 Text(visibleBody(questionBody(q), expandedBody == "\(c.id):\(i)")).font(.body).selectable()
-                                                    .lineLimit(expandedBody == "\(c.id):\(i)" ? 0 : 5)
+                                                    .lineLimit(expandedBody == "\(c.id):\(i)" || !canExpandBody(questionBody(q)) ? 0 : 5)
                                                     .id("body-\(c.id)-\(i)")
                                             }
                                         }
@@ -158,7 +158,9 @@ Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waitin
                                 Text(firstQuestion(c).question ?? "").selectable()
                                 VStack(spacing: 6, alignment: .leading) {
                                     for o, i in slice(firstQuestion(c).options ?? [], 0, 12) key i {
-                                        Button(o.label ?? str(o)) { emit("choose", c.id, firstQuestion(c).question ?? "", o.label ?? str(o)) }.disabled(busy == c.id).id("option-\(c.id)-\(i)")
+                                        Button(o.label ?? str(o)) {
+                                            emit("choose", c.id, c.created_at ?? "", firstQuestion(c).question ?? "", o.label ?? str(o))
+                                        }.disabled(busy == c.id).id("option-\(c.id)-\(i)")
                                     }
                                 }
                             } else {
