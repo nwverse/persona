@@ -219,10 +219,10 @@ describe.each([false, true])("Settings v2 reply search (narrow screen: %s)", (ph
     installApiMock();
     mediaState.phone = phone;
     history.replaceState(null, "", "/settings");
-    const scrolled: HTMLElement[] = [];
+    const scrolled: { element: HTMLElement; block?: ScrollLogicalPosition }[] = [];
     const originalScroll = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = function () {
-      scrolled.push(this);
+    HTMLElement.prototype.scrollIntoView = function (options) {
+      scrolled.push({ element: this, block: typeof options === "object" ? options.block : undefined });
     };
     onTestFinished(() => { HTMLElement.prototype.scrollIntoView = originalScroll; });
     await act(async () => {
@@ -245,7 +245,7 @@ describe.each([false, true])("Settings v2 reply search (narrow screen: %s)", (ph
     expect(host.querySelector("h1")?.textContent).toBe(t(`settings-v2.cat_${category}`));
     const target = host.querySelector<HTMLElement>(`[data-settings-row="${anchor}"], [data-settings-group="${anchor}"]`);
     expect(target).not.toBeNull();
-    expect(scrolled).toContain(target);
+    expect(scrolled).toContainEqual({ element: target, block: target?.hasAttribute("data-settings-row") ? "center" : "start" });
     expect((target?.querySelector<HTMLElement>(":scope > .rounded-card") ?? target)?.style.boxShadow).toContain("var(--accent)");
   });
 });

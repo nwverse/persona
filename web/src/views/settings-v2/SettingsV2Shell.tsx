@@ -272,8 +272,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     let observer: MutationObserver | undefined;
 
     const highlight = (el: HTMLElement) => {
-      el.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
-      card = el.hasAttribute("data-settings-row")
+      const row = el.hasAttribute("data-settings-row");
+      el.scrollIntoView?.({ block: row ? "center" : "start", behavior: scrollBehavior() });
+      card = row
         ? el
         : el.querySelector<HTMLElement>(":scope > .rounded-card") ?? el.querySelector<HTMLElement>(":scope > div") ?? el;
       prev = card.style.boxShadow;
@@ -398,7 +399,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     : `${routeCategory}/${sub ?? ""}`;
   const widePage = routeCategory === "integrations";
   const useTocLayout = !listed && !widePage && !streamActive;
-  const pageAnimation = { animation: `fade-up 240ms ${EASE} both` };
+  // An anchor scroll must measure the page without the entrance transform.
+  const pageAnimation = resolvedRoute?.anchor ? undefined : { animation: `fade-up 240ms ${EASE} both` };
   const agentSection: SettingsSection | null =
     routeCategory === "agents" && (loc.hash.startsWith("#settings-") || resolvedRoute?.anchor?.startsWith("settings-"))
       ? ((resolvedRoute?.anchor ?? loc.hash.slice(1)).slice("settings-".length) as SettingsSection)
