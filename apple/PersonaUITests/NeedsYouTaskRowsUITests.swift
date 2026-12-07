@@ -85,7 +85,7 @@ final class NeedsYouTaskRowsUITests: XCTestCase {
         }
     }
 
-    /// Finished work held for the owner's OK (the login task's pull request, "等你批准合并"): its opened row has Mark Done,
+    /// Finished work held for the owner's OK (the login task's pull request, 「等你批准合并」): its opened row has Mark Done,
     /// which takes two taps (the second says it closes without shipping), closes the task with Undo on the toast, and
     /// Undo brings it back to Needs You. In the main conversation, which lists every to-do.
     @MainActor func testHeldDeliveryMarksDoneWithUndo() {
