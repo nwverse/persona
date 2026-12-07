@@ -71,6 +71,13 @@ func (s *Service) setAgentCommunication(ctx context.Context, raw json.RawMessage
 	if json.Unmarshal(raw, &enabled) != nil || string(raw) == "null" {
 		return nil, errors.New("agent communication must be true or false")
 	}
+	before, err := s.agentCommunicationEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if before == enabled {
+		return &ownChange{summary: "assistant.agent_communication is unchanged."}, nil
+	}
 	return &ownChange{decisionClass: "outward", cardText: func(l i18n.Lang) string {
 		return i18n.T(l, "assistant-agent_communication.setting_change", i18n.Args{"enabled": fmt.Sprint(enabled)})
 	}, apply: func(ctx context.Context) (string, error) {

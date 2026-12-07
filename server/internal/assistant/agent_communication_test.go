@@ -183,6 +183,29 @@ func TestAgentCommunicationSwitchRequiresOwnerAndPersistsBoolean(t *testing.T) {
 	if enabled, err := s.agentCommunicationEnabled(t.Context()); err != nil || enabled {
 		t.Fatalf("disabled=%v err=%v", enabled, err)
 	}
+	for _, value := range []string{"true", "false"} {
+		change, err := s.setAgentCommunication(t.Context(), json.RawMessage(value))
+		if err != nil || change == nil || change.apply != nil {
+			t.Fatalf("unchanged=%s change=%+v err=%v", value, change, err)
+		}
+	}
+}
+
+func TestAgentCommunicationUnchangedSwitchNeedsNoApproval(t *testing.T) {
+	h, st, _, _ := communicationFixture(t)
+	for _, value := range []bool{true, false} {
+		if err := st.PutSetting(t.Context(), agentCommunicationKey, value); err != nil {
+			t.Fatal(err)
+		}
+		change, err := h.Service.setAgentCommunication(t.Context(), standingJSON(t, value))
+		if err != nil || change == nil || change.apply != nil {
+			t.Fatalf("unchanged=%v change=%+v err=%v", value, change, err)
+		}
+	}
+	change, err := h.Service.setAgentCommunication(t.Context(), standingJSON(t, true))
+	if err != nil || change == nil || change.apply == nil {
+		t.Fatalf("changed switch must still require approval: %+v %v", change, err)
+	}
 }
 
 func TestAgentCommunicationTaskCompletionAndEveryoneDeny(t *testing.T) {
