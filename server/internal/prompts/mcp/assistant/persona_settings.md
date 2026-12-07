@@ -2,8 +2,6 @@
 
 Model groups (`model_config.{kb,inbox.triage,agent.delegate,translate}`): `get` returns binding, revision, `purpose.provider_ids`; `set`/`test` take a listed provider ID (provider change clears model/effort/permission mode; `test` checks connectivity only).
 
-`assistant.agent_communication` defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of `assistant.standing_authorizations` at current revision. Delegation grants use `messages={channel,identity:user|bot,scenario:assistant_message,target:"agent_communication",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}`; actions `[send]`, reversible, no conditions and empty machine/directory. Task end sooner.
-
 `assistant.standing_authorizations`: main chat only, current revision, phone approval. Fields: `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact `quote`, `source`, `reversible`. Keep unchanged grants by ID; replace via remove+add without ID. Never invent quotes/expand scope; auto-answers need verifiable conditions. Revoke in Settings; never auto-approve tool permissions.{{end}}{{template "shared/mcp_language" .}}
 
 ```json

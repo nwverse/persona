@@ -171,12 +171,12 @@ func (s *Service) ownModuleSetting(key, cardKey, applied string) ownSetting {
 
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
+	communicationSetting := ownSetting{Setting: settings.ManagerEntry(agentCommunicationKey, getSet),
+		get: func(ctx context.Context) (string, error) {
+			v, err := s.agentCommunicationEnabled(ctx)
+			return fmt.Sprint(v), err
+		}, set: s.setAgentCommunication}
 	settings := []ownSetting{
-		{Setting: settings.ManagerEntry(agentCommunicationKey, getSet),
-			get: func(ctx context.Context) (string, error) {
-				v, err := s.agentCommunicationEnabled(ctx)
-				return fmt.Sprint(v), err
-			}, set: s.setAgentCommunication},
 		{Setting: settings.ManagerEntry(outboundPrivacyKey, getSet),
 			get: s.outboundPrivacyMode, set: s.setOutboundPrivacy,
 			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-outbound.privacy_title") }},
@@ -489,7 +489,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
-	return append(settings, s.idleAutoRotateSettings(getSet)...)
+	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
+	return append(settings, communicationSetting)
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
