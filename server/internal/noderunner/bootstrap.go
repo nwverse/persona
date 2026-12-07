@@ -1,6 +1,7 @@
 package noderunner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -156,8 +157,8 @@ func (p *Prepared) Launch(ctx context.Context, child runnerproto.Child) (*Client
 	if err != nil {
 		return nil, m, errors.New("runner child launch failed")
 	}
-	if m.LaunchError != "" {
-		return nil, m, fmt.Errorf("runner child launch failed: %s", m.LaunchError)
+	if f := m.LaunchFailure; f != nil {
+		return nil, m, fmt.Errorf("runner child launch failed: %s", cmp.Or(f.Message, string(f.Code)))
 	}
 	p.meta = m
 	// Commit startup before dialing the persistent control socket. If the caller
@@ -236,7 +237,11 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 	if err != nil && !ready {
 		// The node is waiting for the child's metadata: say why there is none, as a direct start's error does, rather
 		// than only closing the connection on it.
-		_ = json.NewEncoder(c).Encode(runnerproto.Metadata{LaunchError: err.Error()})
+		failure := runnerproto.LaunchFailure{Code: runnerproto.LaunchFailureRunnerSetup, Message: err.Error()}
+		if _, ok := errors.AsType[*childStartError](err); ok {
+			failure.Code = runnerproto.LaunchFailureChildStart
+		}
+		_ = json.NewEncoder(c).Encode(runnerproto.Metadata{LaunchFailure: &failure})
 	}
 	return err
 }

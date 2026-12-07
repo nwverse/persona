@@ -323,8 +323,8 @@ func TestLaunchSaysWhyTheChildCouldNotStart(t *testing.T) {
 	if !ok || cause == "" || runtime.GOOS != "windows" && !strings.Contains(cause, syscall.ENOENT.Error()) {
 		t.Fatalf("launch error %q, want why the child could not start", err)
 	}
-	if m.ChildPID != 0 {
-		t.Fatalf("a child that never started has a pid: %+v", m)
+	if m.ChildPID != 0 || m.LaunchFailure == nil || m.LaunchFailure.Code != runnerproto.LaunchFailureChildStart {
+		t.Fatalf("a child that never started: metadata %+v, failure %+v", m, m.LaunchFailure)
 	}
 	p.Wait() // the runner ends by itself
 }
