@@ -12,6 +12,7 @@ The assistant's `tasks_kernel` setting (Labs' switch, #24893) is served beside t
 for a named assistant: on with MOCK_CORE_TASKS=1, off otherwise, and PUT changes it."""
 import copy
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 
 MODE = os.environ.get("MOCK_PERSONAL_TODOS", "")
@@ -77,6 +78,9 @@ def register(d):
         if not state["up"] and state["at"] is not None and datetime.now().timestamp() >= state["at"]:
             state["up"] = True
             flag_managers()
+            # restarted: the roster says since when, as the clients wait for
+            for m in d.hub.MANAGERS["list"]:
+                m["since"] = _stamp(datetime.now())
         return state["up"]
 
     def reset():
@@ -118,6 +122,10 @@ def register(d):
     def restart(h, req):
         if state["enabled"]:
             state["at"] = datetime.now().timestamp() + 3
+            # comes up by itself, as a restarted assistant does, whoever asks next
+            timer = threading.Timer(3.1, up)
+            timer.daemon = True
+            timer.start()
         h.send_json({"ok": True, "manager": req.match["id"]})
 
     kernel = {"on": bool(os.environ.get("MOCK_CORE_TASKS"))}
