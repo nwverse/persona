@@ -33,6 +33,7 @@ import { HealthReadOnlyData } from "./HealthReadOnlyData";
 import { ConversationCategories } from "./ConversationCategories";
 import { categoryLabel } from "./labels";
 import { SpaceMdEditor } from "./SpaceMdEditor";
+import { SpaceEntriesSection } from "./entries/SpaceEntriesSection";
 import { t } from "../../i18n";
 
 const trackIcon = (track?: Track): IconName => track?.slug === HEALTH_TRACK ? "heart" : spaceIcon(track);
@@ -230,6 +231,8 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
               </p>
             </>
           )}
+
+          <SpaceEntriesSection slug={slug} spaceTitle={track.title || slug} readOnly={readOnly} />
 
           <section className="mt-7">
             <SectionTitle>{t("spaces.recent")}</SectionTitle>
