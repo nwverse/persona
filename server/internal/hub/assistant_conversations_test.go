@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,10 +170,15 @@ func TestConversationReadTool(t *testing.T) {
 	if !isErr || !strings.Contains(out, "no conversation") {
 		t.Fatalf("a prefix needs 8 characters: %s", out)
 	}
+	// Tool calls are a count by default (#24576); include_tools shows each one.
 	out, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":1}`)
 	if isErr || !strings.HasPrefix(out, "「1030 | 探索 | 周末出游」 trip-0002") || !strings.Contains(out, "User: 订周六的酒店") ||
-		!strings.Contains(out, "→ Bash ls") || !strings.Contains(out, "Agent: 订好了酒店") {
+		!strings.Contains(out, "[1 tool call]") || strings.Contains(out, "→ Bash") || !strings.Contains(out, "Agent: 订好了酒店") {
 		t.Fatalf("%s", out)
+	}
+	out, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":1,"include_tools":true}`)
+	if isErr || !strings.Contains(out, "→ Bash ls") || strings.Contains(out, "tool call]") || !strings.Contains(out, "Agent: 订好了酒店") {
+		t.Fatalf("include_tools: %s", out)
 	}
 	if _, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"agent-0005"}`); !isErr {
 		t.Fatal("a coding agent is not a conversation")
@@ -386,12 +392,14 @@ func TestCrossMachineAssistantConversationsDeduped(t *testing.T) {
 	h.machines = append(h.machines, remote)
 	h.byID["remote-old"] = remote
 	h.fleet.mu.Unlock()
+	// The former host is an older node: its assistant lives under the former state directory.
+	legacyDir := "/home/me/" + compat.StateDir + "/assistant"
 	now := time.Now().UTC()
 	editSessions(remote, func([]proto.Session) []proto.Session {
 		return []proto.Session{
-			{SessionID: "main-0001", Cwd: "/home/me/.jarvis/assistant", Assistant: true, Title: "stale main", UpdatedAt: now.Add(time.Minute)},
-			{SessionID: "trip-0002", Cwd: "/home/me/.jarvis/assistant", Assistant: true, Title: "stale trip", UpdatedAt: now.Add(time.Minute)},
-			{SessionID: "remote-only-0009", Cwd: "/home/me/.jarvis/assistant", Assistant: true, Title: "only on remote", UpdatedAt: now.Add(-time.Hour)},
+			{SessionID: "main-0001", Cwd: legacyDir, Assistant: true, Title: "stale main", UpdatedAt: now.Add(time.Minute)},
+			{SessionID: "trip-0002", Cwd: legacyDir, Assistant: true, Title: "stale trip", UpdatedAt: now.Add(time.Minute)},
+			{SessionID: "remote-only-0009", Cwd: legacyDir, Assistant: true, Title: "only on remote", UpdatedAt: now.Add(-time.Hour)},
 		}
 	})
 	mux := http.NewServeMux()

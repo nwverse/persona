@@ -428,7 +428,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                         val count = when (tray) {
                             AssistantTray.NeedsYou -> needsCount
                             AssistantTray.Running -> entries.runningCount
-                            AssistantTray.Parked -> entries.parked.size
+                            AssistantTray.Parked -> entries.parkedCount
                             AssistantTray.Finished -> entries.finished.size
                             AssistantTray.HeldPushes -> heldGroups.total
                         }
@@ -571,11 +571,15 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                 }
                             }
                             if (heldGroups.p2.isNotEmpty()) {
-                                item {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        JSectionHeader(stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size), modifier = Modifier.weight(1f))
-                                        JDisclosureButton(p2Open, { p2Open = !p2Open }, stringResource(R.string.chat_tray_held_p2_toggle))
-                                    }
+                                item(key = "held:p2-header") {
+                                    JCollapsibleSectionHeader(
+                                        title = stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size),
+                                        open = p2Open,
+                                        onToggle = { p2Open = !p2Open },
+                                        modifier = Modifier.testTag("assistant-held-p2-header"),
+                                        toggleTestTag = "assistant-held-p2-toggle",
+                                        iconTestTag = "assistant-held-p2-icon",
+                                    )
                                 }
                                 if (p2Open) items(heldGroups.p2, key = { it.id }) { item ->
                                     HeldPushRow(item, host, todos)
@@ -610,7 +614,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
             showHeldEntry = showHeldEntry,
             needsCount = needsCount,
             runningCount = entries.runningCount,
-            parkedCount = entries.parked.size,
+            parkedCount = entries.parkedCount,
             finishedCount = entries.finished.size,
             heldCount = heldGroups.total,
             leading = leading,
@@ -650,6 +654,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.runningTrayItems(
             now = maxOf(nowMs, System.currentTimeMillis()),
             pendingCards = indexPendingCards(requests),
             plans = plans,
+            parked = entries.parked,
         )
         runningOverviewItems(overview, runningOverviewState, host)
     } else {

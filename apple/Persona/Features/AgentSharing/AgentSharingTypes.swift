@@ -1,7 +1,13 @@
 import Foundation
 import PersonaWire
 
-// Frozen HTTP DTOs for Agent conversation sharing (`docs/server/agent-sharing.md`, `spec/fixtures/agent-sharing.json`).
+// Frozen HTTP DTOs for Agent and Assistant conversation sharing (`docs/server/agent-sharing.md`, `docs/server/assistant-sharing.md`, `spec/fixtures/agent-sharing.json`).
+
+/// Distinguishes computer Agent sessions from Persona assistant conversations so routes never mix.
+nonisolated enum AgentShareTargetKind: String, Codable, Equatable, Sendable {
+    case agent
+    case assistant
+}
 
 /// Mutually exclusive message selection shapes sent to preview, create, and update endpoints.
 nonisolated enum AgentShareSelection: Codable, Equatable, Sendable {
@@ -145,6 +151,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
     var canShare: Bool
     var reason: String?
     var canIncludeFuture: Bool
+    var canClaim: Bool
     var snapshotID: String?
     var snapshotVersion: String?
     var expiresAt: String?
@@ -152,6 +159,8 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
     var totalMessages: Int
     var omittedMessages: Int
     var omissions: [String]
+    var omissionCounts: [String: Int]
+    var automatedSummaryWarning: Bool
     var messages: [AgentShareCatalogMessage]
     var nextCursor: String?
 
@@ -159,23 +168,29 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         case canShare = "can_share"
         case reason
         case canIncludeFuture = "can_include_future"
+        case canClaim = "can_claim"
         case snapshotID = "snapshot_id"
         case snapshotVersion = "snapshot_version"
         case expiresAt = "expires_at"
         case complete
         case totalMessages = "total_messages"
         case omittedMessages = "omitted_messages"
-        case omissions, messages
+        case omissions
+        case omissionCounts = "omission_counts"
+        case automatedSummaryWarning = "automated_summary_warning"
+        case messages
         case nextCursor = "next_cursor"
     }
 
-    init(canShare: Bool, reason: String? = nil, canIncludeFuture: Bool = false, snapshotID: String? = nil,
+    init(canShare: Bool, reason: String? = nil, canIncludeFuture: Bool = false, canClaim: Bool = false, snapshotID: String? = nil,
          snapshotVersion: String? = nil, expiresAt: String? = nil, complete: Bool = false,
          totalMessages: Int = 0, omittedMessages: Int = 0, omissions: [String] = [],
+         omissionCounts: [String: Int] = [:], automatedSummaryWarning: Bool = false,
          messages: [AgentShareCatalogMessage] = [], nextCursor: String? = nil) {
         self.canShare = canShare
         self.reason = reason
         self.canIncludeFuture = canIncludeFuture
+        self.canClaim = canClaim
         self.snapshotID = snapshotID
         self.snapshotVersion = snapshotVersion
         self.expiresAt = expiresAt
@@ -183,6 +198,8 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         self.totalMessages = totalMessages
         self.omittedMessages = omittedMessages
         self.omissions = omissions
+        self.omissionCounts = omissionCounts
+        self.automatedSummaryWarning = automatedSummaryWarning
         self.messages = messages
         self.nextCursor = nextCursor
     }
@@ -192,6 +209,7 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         canShare = try c.decode(Bool.self, forKey: .canShare)
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
         canIncludeFuture = try c.decodeIfPresent(Bool.self, forKey: .canIncludeFuture) ?? false
+        canClaim = try c.decodeIfPresent(Bool.self, forKey: .canClaim) ?? false
         snapshotID = try c.decodeIfPresent(String.self, forKey: .snapshotID)
         snapshotVersion = try c.decodeIfPresent(String.self, forKey: .snapshotVersion)
         expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
@@ -199,8 +217,85 @@ nonisolated struct AgentShareCatalog: Codable, Equatable, Sendable {
         totalMessages = try c.decodeIfPresent(Int.self, forKey: .totalMessages) ?? 0
         omittedMessages = try c.decodeIfPresent(Int.self, forKey: .omittedMessages) ?? 0
         omissions = try c.decodeIfPresent([String].self, forKey: .omissions) ?? []
+        omissionCounts = try c.decodeIfPresent([String: Int].self, forKey: .omissionCounts) ?? [:]
+        automatedSummaryWarning = try c.decodeIfPresent(Bool.self, forKey: .automatedSummaryWarning) ?? false
         messages = try c.decodeIfPresent([AgentShareCatalogMessage].self, forKey: .messages) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+    }
+}
+
+/// Sealed ownership-claim preview checkpoint returned by `GET /api/v1/sessions/{mid}/{sid}/ownership-claim`.
+nonisolated struct AgentShareOwnershipClaimPreview: Codable, Equatable, Sendable {
+    var verificationID: String
+    var verificationVersion: String
+    var incarnation: String
+    var sourceKind: String
+    var complete: Bool
+    var messageCount: Int
+    var preview: [AgentSharePublicMessage]
+    var nextCursor: String?
+    var expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case verificationID = "verification_id"
+        case verificationVersion = "verification_version"
+        case incarnation
+        case sourceKind = "source_kind"
+        case complete
+        case messageCount = "message_count"
+        case preview
+        case nextCursor = "next_cursor"
+        case expiresAt = "expires_at"
+    }
+
+    init(
+        verificationID: String,
+        verificationVersion: String,
+        incarnation: String,
+        sourceKind: String,
+        complete: Bool,
+        messageCount: Int,
+        preview: [AgentSharePublicMessage],
+        nextCursor: String? = nil,
+        expiresAt: String
+    ) {
+        self.verificationID = verificationID
+        self.verificationVersion = verificationVersion
+        self.incarnation = incarnation
+        self.sourceKind = sourceKind
+        self.complete = complete
+        self.messageCount = messageCount
+        self.preview = preview
+        self.nextCursor = nextCursor
+        self.expiresAt = expiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        verificationID = try c.decode(String.self, forKey: .verificationID)
+        verificationVersion = try c.decode(String.self, forKey: .verificationVersion)
+        incarnation = try c.decodeIfPresent(String.self, forKey: .incarnation) ?? ""
+        sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind) ?? ""
+        complete = try c.decodeIfPresent(Bool.self, forKey: .complete) ?? false
+        messageCount = try c.decodeIfPresent(Int.self, forKey: .messageCount) ?? 0
+        preview = try c.decodeIfPresent([AgentSharePublicMessage].self, forKey: .preview) ?? []
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        expiresAt = try c.decode(String.self, forKey: .expiresAt)
+    }
+}
+
+/// Ownership confirmation result returned by `POST /api/v1/sessions/{mid}/{sid}/ownership-claim`.
+nonisolated struct AgentShareOwnershipClaimResult: Codable, Equatable, Sendable {
+    var ownerSubject: String
+    var ownerRevision: Int64
+    var incarnation: String
+    var auditID: String
+
+    enum CodingKeys: String, CodingKey {
+        case ownerSubject = "owner_subject"
+        case ownerRevision = "owner_revision"
+        case incarnation
+        case auditID = "audit_id"
     }
 }
 
@@ -311,8 +406,13 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
     var previewID: String
     var expiresAt: String
     var policyVersion: Int
+    var canCreate: Bool
+    var reason: String?
     var selectedCount: Int
     var omittedCount: Int
+    var omissions: [String]
+    var omissionCounts: [String: Int]
+    var automatedSummaryWarning: Bool
     var messages: [AgentSharePublicMessage]
     var nextCursor: String?
     var requiresInsecureTransportAck: Bool
@@ -322,22 +422,33 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
         case previewID = "preview_id"
         case expiresAt = "expires_at"
         case policyVersion = "policy_version"
+        case canCreate = "can_create"
+        case reason
         case selectedCount = "selected_count"
         case omittedCount = "omitted_count"
+        case omissions
+        case omissionCounts = "omission_counts"
+        case automatedSummaryWarning = "automated_summary_warning"
         case messages
         case nextCursor = "next_cursor"
         case requiresInsecureTransportAck = "requires_insecure_transport_ack"
         case transportWarning = "transport_warning"
     }
 
-    init(previewID: String, expiresAt: String, policyVersion: Int, selectedCount: Int, omittedCount: Int,
-         messages: [AgentSharePublicMessage], nextCursor: String? = nil,
+    init(previewID: String, expiresAt: String, policyVersion: Int, canCreate: Bool = true, reason: String? = nil,
+         selectedCount: Int, omittedCount: Int, omissions: [String] = [], omissionCounts: [String: Int] = [:],
+         automatedSummaryWarning: Bool = false, messages: [AgentSharePublicMessage], nextCursor: String? = nil,
          requiresInsecureTransportAck: Bool = false, transportWarning: String? = nil) {
         self.previewID = previewID
         self.expiresAt = expiresAt
         self.policyVersion = policyVersion
+        self.canCreate = canCreate
+        self.reason = reason
         self.selectedCount = selectedCount
         self.omittedCount = omittedCount
+        self.omissions = omissions
+        self.omissionCounts = omissionCounts
+        self.automatedSummaryWarning = automatedSummaryWarning
         self.messages = messages
         self.nextCursor = nextCursor
         self.requiresInsecureTransportAck = requiresInsecureTransportAck
@@ -346,11 +457,16 @@ nonisolated struct AgentSharePreview: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        previewID = try c.decode(String.self, forKey: .previewID)
+        previewID = try c.decodeIfPresent(String.self, forKey: .previewID) ?? ""
         expiresAt = try c.decode(String.self, forKey: .expiresAt)
         policyVersion = try c.decode(Int.self, forKey: .policyVersion)
+        canCreate = try c.decodeIfPresent(Bool.self, forKey: .canCreate) ?? true
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
         selectedCount = try c.decode(Int.self, forKey: .selectedCount)
         omittedCount = try c.decode(Int.self, forKey: .omittedCount)
+        omissions = try c.decodeIfPresent([String].self, forKey: .omissions) ?? []
+        omissionCounts = try c.decodeIfPresent([String: Int].self, forKey: .omissionCounts) ?? [:]
+        automatedSummaryWarning = try c.decodeIfPresent(Bool.self, forKey: .automatedSummaryWarning) ?? false
         messages = try c.decodeIfPresent([AgentSharePublicMessage].self, forKey: .messages) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
         requiresInsecureTransportAck = try c.decodeIfPresent(Bool.self, forKey: .requiresInsecureTransportAck) ?? false
