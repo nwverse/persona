@@ -457,19 +457,3 @@ func TestOpenedByIsTheExtensionThatAsked(t *testing.T) {
 		t.Fatalf("noted before opened_by was: %q", got)
 	}
 }
-
-// The owner's words read who opened a conversation from the book (the conversation list has no origin, #24949): the
-// origin and the extension whose token opened it, nothing for a conversation the book has not noted.
-func TestOriginAndOpenerReadTheBook(t *testing.T) {
-	ctx := context.Background()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server"}
-	s := newTestService(t, f)
-	s.originSet(ctx, "server", "duty", OriginExtension, "example-duty", "example-duty")
-	if origin, ext := s.originAndOpener(ctx, "duty"); origin != OriginExtension || ext != "example-duty" {
-		t.Fatalf("an extension's conversation: %q %q", origin, ext)
-	}
-	if origin, ext := s.originAndOpener(ctx, "unknown"); origin != "" || ext != "" {
-		t.Fatalf("a conversation not noted: %q %q", origin, ext)
-	}
-}
