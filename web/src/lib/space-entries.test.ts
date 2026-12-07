@@ -3,6 +3,7 @@
 // assistantwire/attention.go, recordingwire/recordings.go), and the space filters must keep only one track's rows.
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
+import type { Task } from "./routines";
 import {
   attentionActive,
   attentionRemainingMs,
@@ -16,7 +17,6 @@ import {
   type AttentionState,
   type Capture,
   type SpaceRecordingRow,
-  type Task,
 } from "./space-entries";
 
 const task = (over: Partial<Task> = {}): Task => ({

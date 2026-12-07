@@ -277,7 +277,9 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
                         testId="space-task-delete"
                         aria-label={t("space-entries.task_delete")}
                         onClick={() => setConfirmDeleteId(task.id)}
-                      />
+                      >
+                        {null}
+                      </Button>
                     )}
                   </div>
                 )}
