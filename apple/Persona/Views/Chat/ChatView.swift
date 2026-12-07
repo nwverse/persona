@@ -182,6 +182,7 @@ struct ChatView: View {
     @State private var renaming: Session?
     @State private var closing: Session?
     @State private var deleting: Session?
+    @State private var deletingAssistant = ConversationDeleteController()
     /// The plan sheet (`PlanSheet`), and whether the newest plan's line is on screen (if not, its pill shows).
     @State private var planOpen = Self.debugPlanSheet
     @State private var planLineShown = false
@@ -722,6 +723,8 @@ struct ChatView: View {
         #endif
         .confirmClose($closing) { closedAgent($0, order: []) }
         .confirmDeleteSession($deleting)
+        .confirmPermanentDelete(deletingAssistant)
+        .stackSegment()
         // Deleted here or from the list beside it: the chat goes (AppModel.deletedSession).
         .onChange(of: model.deletedSession) { _, gone in if let gone { closedAgent(gone, order: []) } }
         .stackSegment()
@@ -1420,8 +1423,12 @@ struct ChatView: View {
             guard TodosLogic.isOnTodosHub(sessionGroup: group, hubGroup: model.hub?.group) else { return false }
             #if os(iOS)
             if model.returnToStartIfHidden(.todos) { return true }
-            #endif
             Haptics.tap()
+            // To-dos split (#24893): on its own side of the To-dos place
+            if TodosSplit.openTodo(id, model: model) { return true }
+            #else
+            Haptics.tap()
+            #endif
             linkedTodo = TodoDetailRoute(id: id)
             return true
         case .agent(let machine, let session, let at):
@@ -4646,6 +4653,14 @@ struct ChatView: View {
                 if s.canDelete {
                     Button(role: .destructive) { deleting = s } label: { Label("Delete Chat…", systemImage: Theme.Icon.delete).lineLimit(1) }
                 }
+                if model.canDeleteAssistantConversation(s) {
+                    Button(role: .destructive) {
+                        deletingAssistant.requestConfirmation(for: s, canDelete: true)
+                    } label: {
+                        Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete).lineLimit(1)
+                    }
+                    .accessibilityIdentifier("chat-assistant-delete-conversation")
+                }
             }
         }
         #else
@@ -4750,6 +4765,14 @@ struct ChatView: View {
                     Button(role: .destructive) { deleting = s } label: {
                         Label("Delete Chat…", systemImage: Theme.Icon.delete).lineLimit(1)
                     }
+                }
+                if s.assistant, model.canDeleteAssistantConversation(s) {
+                    Button(role: .destructive) {
+                        deletingAssistant.requestConfirmation(for: s, canDelete: true)
+                    } label: {
+                        Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete).lineLimit(1)
+                    }
+                    .accessibilityIdentifier("chat-assistant-delete-conversation")
                 }
             }
     }
