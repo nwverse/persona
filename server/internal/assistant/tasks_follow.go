@@ -1572,7 +1572,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			owner, _ := ownerAnswerContext(ctx)
 			owner.relay, owner.answer = relay, answer
 			item, delivered, resumeErr := s.resumeForOwnerAnswer(ctx, t, last, text, guard, owner)
-			st.uncertain = resumeErr != nil && (sendUnknown(resumeErr) || startResultUnknown(resumeErr))
+			st.uncertain = answerResumeUncertain(resumeErr)
 			if delivered || !answerResumeCanTakeOver(resumeErr) {
 				agent := proto.Session{}
 				if delivered {

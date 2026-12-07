@@ -42,7 +42,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)}
 	}
 	if current, ok := s.todoNow(t.ID); ok {
-		if active := otherActiveOwnerAnswerAgent(current, c); active != nil {
+		if active := s.otherRunningOwnerAnswerAgent(ctx, current, c); active != nil {
 			return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
 				active.MachineID, active.SessionID)}
 		}
@@ -154,12 +154,18 @@ func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
 	return TodoAgent{}, false
 }
 
-// otherActiveOwnerAnswerAgent returns an active link other than the resumed candidate. IDs and aliases are compared
-// through the listed row when available; the stored link id itself always identifies the candidate.
-func otherActiveOwnerAnswerAgent(t Todo, c proto.Session) *TodoAgent {
+// otherRunningOwnerAnswerAgent returns another linked Agent that can actually receive a send. An unreleased link is
+// not proof that its process runs: a successor can leave the stopped predecessor's link active. A list/read failure
+// is not treated as a running competitor; the existing node resume guards still reject real conflicts.
+func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c proto.Session) *TodoAgent {
 	for i := range t.Agents {
 		a := &t.Agents[i]
-		if !a.active() || a.MachineID != c.MachineID || a.SessionID == c.SessionID || sessionNamesID(c, a.SessionID) {
+		if a.DismissedAt != nil || a.MachineID != c.MachineID || a.SessionID == c.SessionID || sessionNamesID(c, a.SessionID) {
+			continue
+		}
+		row, _, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
+		if !ok || stoppedAgent(row) || row.Status == proto.StatusOffline || row.Status == proto.StatusInterrupted ||
+			row.Capabilities != nil && !row.Capabilities.Send {
 			continue
 		}
 		return a
@@ -176,7 +182,7 @@ func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	if active := otherActiveOwnerAnswerAgent(t, c); active != nil {
+	if active := s.otherRunningOwnerAnswerAgent(ctx, t, c); active != nil {
 		return answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
 			active.MachineID, active.SessionID)}
 	}
@@ -219,10 +225,19 @@ func (e answerResumePreflightError) Unwrap() error { return e.error }
 
 // answerResumeCanTakeOver excludes state/store failures and uncertain writes from the supervisor fallback. A coded
 // node refusal is a definite "nothing started" for session.start and is exactly when a replacement may be considered.
-func answerResumeCanTakeOver(err error) bool {
+func answerResumeUncertain(err error) bool {
+	if err == nil {
+		return false
+	}
 	var preflight answerResumePreflightError
-	isPreflight := errors.As(err, &preflight)
-	if err == nil || !isPreflight && (sendUnknown(err) || startResultUnknown(err)) {
+	if errors.As(err, &preflight) {
+		return false // session.start was never attempted, even when the preflight lookup timed out
+	}
+	return sendUnknown(err) || startResultUnknown(err)
+}
+
+func answerResumeCanTakeOver(err error) bool {
+	if err == nil || answerResumeUncertain(err) {
 		return false
 	}
 	var notKept errSendNotKept

@@ -259,6 +259,32 @@ func TestOwnerAnswerPreflightTimeoutCanFallBack(t *testing.T) {
 	}
 }
 
+func TestPreflightTimeoutIsNotAnUncertainStart(t *testing.T) {
+	err := answerResumePreflightError{error: context.DeadlineExceeded}
+	if answerResumeUncertain(err) {
+		t.Fatal("a preflight timeout was classified as an uncertain start")
+	}
+	if !answerResumeCanTakeOver(err) {
+		t.Fatal("a definite pre-start failure should retain the original fallback")
+	}
+}
+
+func TestArchivedAgentInfoTimeoutCanFallBack(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	c.Archived = true
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
+		return nil, context.DeadlineExceeded
+	})
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer", "Apply", nil)
+	if !noAgentCanTake(err) {
+		t.Fatalf("preflight timeout did not use the original fallback: %v", err)
+	}
+}
+
 func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -310,25 +336,49 @@ func TestOwnerAnswerAliasedOwnAgentResumes(t *testing.T) {
 func TestOwnerAnswerActiveOtherAgentDoesNotStartSuccessor(t *testing.T) {
 	s, f := newQuietService(t)
 	stopped := stoppedBoxAgent("stop0001")
-	f.setSessions("box", stopped)
-	todo := onBoxTask(t, s, stopped.SessionID, "conv1", false)
 	live := boxAgent("live0002")
+	f.setSessions("box", stopped, live)
+	todo := onBoxTask(t, s, stopped.SessionID, "conv1", false)
 	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", live.SessionID, "other", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	// The competing link appears after routing selected the stopped candidate, as a concurrent handoff would.
-	s.todos.mu.Lock()
-	current := s.todos.todos[todo.ID]
-	current.Agents = append(current.Agents, TodoAgent{MachineID: "box", SessionID: live.SessionID})
-	s.todos.mu.Unlock()
-	beforeStarts := len(startCalls(f))
-	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
-		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+	current := todoNow(s, todo.ID)
+	_, _, err := s.resumeForOwnerAnswer(ownerAnswerRoute(t.Context(), time.Now()), current, stopped,
+		"Please continue", nil, &ownerDecisionAnswer{})
 	if !errors.Is(err, errOwnerAnswerActiveAgent) || answerResumeCanTakeOver(err) {
 		t.Fatalf("active-agent conflict was eligible for takeover: %v", err)
 	}
-	if len(startCalls(f)) != beforeStarts || len(sentToAgent(f)) != 0 {
+	if len(startCalls(f)) != 0 || len(sentToAgent(f)) != 0 {
 		t.Fatalf("conflict started %v and sent %v", startCalls(f), sentToAgent(f))
+	}
+}
+
+func TestOwnerAnswerStoppedPredecessorDoesNotBlockResume(t *testing.T) {
+	s, f := newQuietService(t)
+	old := stoppedBoxAgent("stop-old")
+	old.UpdatedAt = time.Now().Add(-time.Hour)
+	newer := stoppedBoxAgent("stop-new")
+	newer.UpdatedAt = time.Now()
+	f.setSessions("box", old, newer)
+	resumingNode(f)
+	todo := onBoxTask(t, s, old.SessionID, "conv1", false)
+	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", newer.SessionID, "successor", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	// Same-todo successor links leave the stopped predecessor unreleased. That is not a running competitor.
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer to the newest stopped session", "Apply", nil)
+	if err != nil {
+		t.Fatalf("stopped predecessor blocked resume: %v", err)
+	}
+	var resumes []map[string]any
+	for _, start := range startCalls(f) {
+		if start["resume_session_id"] != nil {
+			resumes = append(resumes, start)
+		}
+	}
+	if len(resumes) != 1 || resumes[0]["resume_session_id"] != newer.SessionID {
+		t.Fatalf("resumes = %v, want only %s", resumes, newer.SessionID)
 	}
 }
 
