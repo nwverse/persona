@@ -856,6 +856,12 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
+func (s *Service) fleetTakeSnapshot(snap Snapshot) {
+	if finish := s.fleetKeepSnapshot(snap); finish != nil {
+		finish()
+	}
+}
+
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
 func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
@@ -3305,9 +3311,11 @@ func fleetOf300(logf func(string, ...any)) *Service {
 	return s
 }
 
-// markStates is fillStateMarks with the machine's whole list.
-func (s *Service) markStates(machine string, list []proto.Session, now time.Time) {
-	s.fillStateMarks(machine, list, now, true)
+// clearReadStateTimes lets two independent reads be compared when an unpublished row gets each read's own time.
+func clearReadStateTimes(rows []proto.Session) {
+	for i := range rows {
+		rows[i].StateSince = time.Time{}
+	}
 }
 
 func listed(t *testing.T, s *Service, machine, sid string) proto.Session {

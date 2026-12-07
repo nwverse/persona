@@ -5,11 +5,11 @@ import { resolveSettingsV2Route, SETTINGS_CATEGORY_GROUPS } from "./compat-route
 const resolve = (path: string) => resolveSettingsV2Route(new URL(path, "https://example.invalid"));
 
 describe("Settings v2 destinations", () => {
-  it("keeps the sixteen canonical categories in sidebar order", () => {
+  it("keeps the eighteen canonical categories in sidebar order", () => {
     expect(SETTINGS_CATEGORY_GROUPS).toEqual({
       preferences: ["general", "appearance", "notifications", "shortcuts"],
       intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
-      capabilities: ["models", "agents", "integrations"],
+      capabilities: ["models", "agents", "repositories", "skills", "integrations"],
       system: ["modules", "devices", "hub", "labs"],
     });
     for (const category of Object.values(SETTINGS_CATEGORY_GROUPS).flat()) {
@@ -33,7 +33,7 @@ describe("Settings v2 destinations", () => {
     ["persona", "assistant", undefined],
     ["managers", "assistant", "managers"],
     ["avatar", "assistant", "avatar"],
-    ["prompts", "memory", "saved-prompts"],
+    ["prompts", "skills", "saved-prompts"],
     ["advanced", "safety", undefined],
     ["translate", "general", "settings-translation"],
     ["model-config", "models", "settings-model-config"],
@@ -69,9 +69,16 @@ describe("Settings v2 destinations", () => {
     ["/settings?tab=advanced#glass-translucency", { category: "appearance", anchor: "glass-translucency" }],
     ["/settings?tab=advanced#outward-confirmation", { category: "safety", anchor: "outward-confirmation" }],
     ["/settings?tab=persona&manager=work#default-permissions", { category: "safety", anchor: "default-permissions" }],
-    ["/settings/persona#repositories", { category: "assistant", anchor: "repositories" }],
+    ["/settings/persona#repositories", { category: "repositories", anchor: "repositories" }],
+    ["/settings?tab=persona#skills", { category: "skills", anchor: "skills" }],
+    ["/settings#cli-skills", { category: "skills", anchor: "cli-skills" }],
+    ["/settings#saved-prompts", { category: "skills", anchor: "saved-prompts" }],
+    ["/settings?tab=persona#knows", { category: "memory", anchor: "knows" }],
     ["/settings?tab=persona#standing-memory", { category: "memory", anchor: "standing-memory" }],
     ["/settings?tab=persona#watches", { category: "automation", anchor: "watches" }],
+    ["/settings?tab=persona#inbox-todo-forward", { category: "automation", anchor: "inbox-todo-forward" }],
+    ["/settings?tab=integrations&integration=-sources%3Arules#inbox-todo-forward", { category: "integrations", anchor: "inbox-todo-forward" }],
+    ["/settings?tab=general#configuration-features-example", { category: "modules", anchor: "configuration-features-example" }],
     ["/settings?tab=persona#recordings", { category: "modules", subpage: "voice-meetings", anchor: "recordings" }],
     ["/settings?tab=general#optional-features", { category: "modules", anchor: "optional-features" }],
     ["/settings?tab=task-workspace#attention-prefs", { category: "modules", subpage: "task-workspace", anchor: "attention-prefs" }],
@@ -99,6 +106,14 @@ describe("Settings v2 destinations", () => {
     ["/settings/sent", { category: "integrations" }],
   ])("resolves %s", (path, destination) => {
     expect(resolve(path)).toEqual(destination);
+  });
+
+  it("opens direction notes in Task Workspace when it owns them", () => {
+    const url = new URL("https://example.invalid/settings?tab=persona#direction-notes");
+    expect(resolveSettingsV2Route(url)).toEqual({ category: "memory", anchor: "direction-notes" });
+    expect(resolveSettingsV2Route(url, { taskWorkspace: true })).toEqual({
+      category: "modules", subpage: "task-workspace", anchor: "direction-notes",
+    });
   });
 
   it("leaves detail queries and non-anchor fragments for their existing owners", () => {

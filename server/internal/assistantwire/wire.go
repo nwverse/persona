@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,6 +69,10 @@ type Hello struct {
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// ContextViewPush means input notifications with visual evidence open the question for an answer.
+	ContextViewPush bool `json:"context_view_push,omitempty"`
+	// QuestionBodyPush means input notifications with a question body open the question for an answer.
+	QuestionBodyPush bool `json:"question_body_push,omitempty"`
 	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
 	// to the owner request and supports jobs executed entirely by the manager.
 	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
@@ -182,9 +187,10 @@ type Placement struct {
 
 // DeviceCall is device.call's params. Device is a machine id, or DeviceAll for DeviceDevicesList and fleet-wide DeviceInteractionsList.
 type DeviceCall struct {
-	Device string          `json:"device"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params,omitempty"`
+	Device          string                             `json:"device"`
+	Method          string                             `json:"method"`
+	Params          json.RawMessage                    `json:"params,omitempty"`
+	ShareDelegation *devicewire.ShareDelegationRequest `json:"share_delegation,omitempty"`
 }
 
 // The machine methods the assistant calls. The node's own methods go to the machine's node as they are; the hub
@@ -245,6 +251,8 @@ type Device struct {
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
 	StartIdempotency bool `json:"start_idempotency,omitempty"`
+	// TodoCreationID: this node accepts todo_creation_id separately from sharing creation receipts.
+	TodoCreationID bool `json:"todo_creation_id,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
@@ -468,14 +476,12 @@ type Broadcast struct {
 	Message json.RawMessage `json:"message"`
 }
 
-// Snapshot is manager.snapshot's params: the whole of what the assistant shows, every time (the hub keeps the
-// newest by Seq and shows nothing it did not report).
+// Snapshot is manager.snapshot's params. The hub orders reports by Seq within each Epoch.
 type Snapshot struct {
 	Epoch string    `json:"epoch"` // this run of the assistant
 	Seq   uint64    `json:"seq"`   // increasing within Epoch
 	At    time.Time `json:"at"`
-	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
-	// used to ask again with manager.resync.
+	// Partial means some state could not be read. Keep the previous session views if available.
 	Partial bool `json:"partial,omitempty"`
 	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
 	TasksKernel bool `json:"tasks_kernel,omitempty"`

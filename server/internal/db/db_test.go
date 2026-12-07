@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -995,6 +996,32 @@ func TestNodeSessionOriginRoundTrip(t *testing.T) {
 	}
 }
 
+// A compaction checkpoint the next input still owes its recovery block comes back with state.load, and the node's
+// next put without it (delivered) clears it (#24652).
+func TestNodeSessionRecoveryPendingRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	pending := NodeSession{Launcher: "agy", Cwd: "/x", RecoveryPending: "checkpoint-1", RecoveryHookPending: true}
+	if err := d.PutNodeSession(ctx, "server", "compacted", pending); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.NodeSessions(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := got["compacted"]; s.RecoveryPending != "checkpoint-1" || !s.RecoveryHookPending {
+		t.Fatalf("reloaded checkpoint=%q hook=%v, want checkpoint-1/true", s.RecoveryPending, s.RecoveryHookPending)
+	}
+	if err := d.PutNodeSession(ctx, "server", "compacted", NodeSession{Launcher: "agy", Cwd: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = d.NodeSessions(ctx, "server"); err != nil {
+		t.Fatal(err)
+	}
+	if s := got["compacted"]; s.RecoveryPending != "" || s.RecoveryHookPending {
+		t.Fatalf("delivered checkpoint came back: %q hook=%v", s.RecoveryPending, s.RecoveryHookPending)
+	}
+}
+
 // state.load reaches node_sessions through node_sessions_started, so it reads only the 60-day window instead of every
 // session the machine ever had, both planned for its machine and as the generic plan a cached statement may switch to.
 func TestNodeSessionsStartedIndexed(t *testing.T) {
@@ -1159,9 +1186,16 @@ func TestMailAccountsReplace(t *testing.T) {
 func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	at := time.Now()
+	const title = "Start the pilot?"
+	body := "**Pilot**\n\n" + strings.Repeat("\U0001F680", 4093) + "!" // A full 16 KiB of UTF-8.
 	for _, id := range []string{"ixheld", "ixended", "ixkept"} {
-		if err := d.InsertInteraction(ctx, proto.Interaction{ID: id, MachineID: "server", SessionID: "s", Kind: proto.IxQuestion,
-			ToolName: "ask_user", CreatedAt: at, ExpiresAt: at.Add(time.Hour)}); err != nil {
+		ix := proto.Interaction{ID: id, MachineID: "server", SessionID: "s", Kind: proto.IxQuestion,
+			ToolName: "ask_user", CreatedAt: at, ExpiresAt: at.Add(time.Hour)}
+		if id == "ixheld" {
+			ix.ContextView = wire.ContextViewJSON(`{"fallback":"The pilot covers one region.","sections":[{"items":[{"type":"text","text":"One region"}]}]}`)
+			ix.Questions = []proto.Question{{Question: title, Body: body, BodyFormat: "markdown"}}
+		}
+		if err := d.InsertInteraction(ctx, ix); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1173,13 +1207,39 @@ func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
 			t.Fatalf("mark %s: %v, %v; want %v", id, ok, err, want)
 		}
 	}
+	d.Close()
+	d = connectTestDB(t)
 	kept, cancelled, err := d.ExpireStaleInteractions(ctx)
-	if err != nil || len(kept) != 1 || kept[0].ID != "ixheld" || !kept[0].Resumable || kept[0].ToolName != "ask_user" ||
-		len(kept[0].Questions) != 0 {
+	if err != nil || len(kept) != 1 || kept[0].ID != "ixheld" || !kept[0].Resumable || kept[0].ToolName != "ask_user" {
 		t.Fatalf("kept %+v, %v", kept, err)
+	}
+	checkQuestion := func(questions []proto.Question) {
+		t.Helper()
+		if len(questions) != 1 {
+			t.Fatalf("restored %d questions, want one", len(questions))
+		}
+		q := questions[0]
+		if q.Question != title || q.Body != body || q.BodyFormat != "markdown" {
+			t.Fatalf("restored question %q has %d bytes of body in format %q", q.Question, len(q.Body), q.BodyFormat)
+		}
+	}
+	checkQuestion(kept[0].Questions)
+	if view, _, err := wire.ParseContextView(kept[0].ContextView); err != nil || view.Fallback != "The pilot covers one region." {
+		t.Fatalf("restored context_view = %s, %v", kept[0].ContextView, err)
 	}
 	if len(cancelled) != 1 || cancelled[0].ID != "ixkept" || !cancelled[0].CreatedAt.Equal(at) {
 		t.Fatalf("cancelled %v: only the one never marked, with its occurrence", cancelled)
+	}
+	if err := d.FinishInteraction(ctx, "ixheld", "resolved", &proto.Resolution{Answers: map[string]string{title: "Yes"}}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := d.InteractionRecord(ctx, "ixheld")
+	if err != nil || history == nil {
+		t.Fatalf("read resolved question history: %v", err)
+	}
+	checkQuestion(history.Interaction.Questions)
+	if history.Status != "resolved" || history.Resolution == nil || len(history.Resolution.Answers) != 1 || history.Resolution.Answers[title] != "Yes" {
+		t.Fatalf("history status %q, resolution %+v", history.Status, history.Resolution)
 	}
 }
 

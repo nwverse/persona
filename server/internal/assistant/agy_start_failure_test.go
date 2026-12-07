@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -25,6 +26,9 @@ func TestAgyCodedStartRefusalsSurfaceLocalizedCardsWithoutAutoRetry(t *testing.T
 		{proto.CodeAgyPoolFull, true},
 		{proto.CodeAgyUpgrading, true},
 		{proto.CodeAgyColdStartTimeout, true},
+		// A post-dispatch registration timeout is a launcher/runtime failure (health record and launcher switch),
+		// not a pre-run request refusal; it still fails the card without auto-retry via the coded-error rule.
+		{proto.CodeAgyStartTimeout, false},
 		{proto.CodeAgyIncompatible, false},
 	}
 	for _, tc := range cases {
@@ -44,19 +48,19 @@ func TestAgyCodedStartRefusalsSurfaceLocalizedCardsWithoutAutoRetry(t *testing.T
 			if code != tc.code {
 				t.Fatalf("codedStartRefusal(%s) = %q, want %q", tc.code, code, tc.code)
 			}
-			gotDefault := s.startFailureText(context.Background(), "workstation", err)
+			gotDefault := s.startFailureText(context.Background(), "workstation", "", err)
 			if wantDefault := apierr.Sentence(i18n.Default, tc.code, nil); wantDefault == "" || gotDefault != wantDefault {
 				t.Fatalf("%s default startFailureText = %q, want %q", tc.code, gotDefault, wantDefault)
 			}
 			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-				text := startErrorText(lang, "workstation", proto.Session{
+				text := startfailure.Text(lang, "workstation", proto.Session{
 					StartError:     err.Error(),
 					StartErrorCode: code,
 					StartErrorArgs: args,
 				})
 				want := apierr.Sentence(lang, tc.code, nil)
 				if want == "" || text != want {
-					t.Fatalf("%s (%s): startErrorText = %q, want %q", tc.code, lang, text, want)
+					t.Fatalf("%s (%s): startfailure.Text = %q, want %q", tc.code, lang, text, want)
 				}
 				if strings.Contains(text, "context deadline exceeded") || strings.Contains(text, "raw runtime diagnostic") {
 					t.Fatalf("%s (%s): leaked raw transport text in failure card: %q", tc.code, lang, text)

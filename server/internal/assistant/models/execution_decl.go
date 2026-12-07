@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -174,6 +175,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		modelAliases:         map[execModelScope]execModelAliases{},
 		noAliasContextMarker: map[string]bool{},
 		machineChannels:      map[string]map[string]proto.ChannelSupply{},
+		readonlyUnsupported:  map[string][]string{},
 		unhydratedChannels:   map[string]proto.ChannelSupply{},
 		skippedOwnService:    map[execModelScope]bool{},
 	}
@@ -304,6 +306,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			mr.Known = len(z.Launchers) > 0 || z.Sync.SyncedAt != nil
 			devSeen = append(devSeen, z.Launchers...)
 			for _, l := range z.Launchers {
+				if l.ReadonlyUnsupported && snapshotRuntime(l) == "codex" {
+					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
+				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
 				}
@@ -376,9 +381,11 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		d.Aliases = append(d.Aliases, aliases[name])
 	}
 	if computers {
+		now := time.Now()
 		for _, rec := range s.HealthRecords(ctx, "", "") {
 			if rec.State == HealthNotLoggedIn {
-				if rec.ChannelKind == proto.ChannelNative && rec.Channel != "" {
+				// Only a sign-in check's recent "signed out" blocks the channel; words alone wait for one (#24277).
+				if rec.ChannelKind == proto.ChannelNative && rec.Channel != "" && rec.SignedOut(now) {
 					if d.channelNotLoggedIn == nil {
 						d.channelNotLoggedIn = map[string]map[string]bool{}
 					}

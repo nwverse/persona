@@ -223,10 +223,10 @@ func (k *asker) look(ctx context.Context) {
 }
 
 // voiceAnswerable: ix is a question voice can answer (docs/assistant/voice.md "Questions and cards"): not one with fields to fill in or a
-// secret to type, not one requiring sender-identity or outbound-text confirmation, nor two questions alike (an answer goes by its question).
+// secret to type, a preview to review, a sender identity or outbound text to confirm, or duplicate answer keys.
 func voiceAnswerable(ix proto.Interaction) bool {
 	return ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 && len(ix.Fields) == 0 && !ix.Secret &&
-		!requiresScreenConfirm(ix) && !proto.HasDuplicateQuestionText(ix.Questions)
+		!ix.HasQuestionBody() && !requiresScreenConfirm(ix) && !proto.HasDuplicateQuestionText(ix.Questions)
 }
 
 // next asks the next question waiting, when none is being asked.
@@ -262,9 +262,10 @@ func (k *asker) question(again bool) words {
 	l := c.language()
 	q := cur.a.Questions[min(cur.a.Step, len(cur.a.Questions)-1)]
 	spoken := func(s string, most int) string { return clipRunes(oneLine(speakable(l, s)), most) }
-	d := prompts.VoiceAsk{Lang: string(l), To: k.to(), Tool: c.handTool(), Bound: k.v2, Question: spoken(q.Question, questionMost),
+	qText := questionVoiceText(cur.ix, q)
+	d := prompts.VoiceAsk{Lang: string(l), To: k.to(), Tool: c.handTool(), Bound: k.v2, Question: spoken(qText, questionMost),
 		Multi: q.MultiSelect, N: cur.a.Step + 1, Total: len(cur.a.Questions), Again: again}
-	if h := strings.TrimSpace(q.Header); h != "" && h != strings.TrimSpace(q.Question) {
+	if h := strings.TrimSpace(q.Header); h != "" && h != strings.TrimSpace(qText) {
 		d.Header = spoken(h, labelMost)
 	}
 	for i, o := range q.Options {

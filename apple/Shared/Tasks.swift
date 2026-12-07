@@ -13,6 +13,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var cwd: String
     var launcher: String?
     var model: String?
+    var effort: String?
     var permission: String?
     /// Claude Code's ultracode for this task (#12): the assistant's choice; on start, true / false replaces it and left
     /// out keeps it (PlanUltracode.swift).
@@ -53,20 +54,22 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var dispatch: Dispatch?
 
     enum CodingKeys: String, CodingKey {
-        case title, prompt, machine, cwd, launcher, model, permission, ultracode, readonly, why, error, queue, brief, schedule, dispatch
+        case title, prompt, machine, cwd, launcher, model, effort, permission, ultracode, readonly, why, error, queue, brief, schedule, dispatch
         case todoID = "todo_id", scheduleTitle = "schedule_title", tier, continues, errorCode = "error_code", errorArgs = "error_args", retryWith = "retry_with"
     }
 
     init(title: String, prompt: String, machine: String, cwd: String, launcher: String? = nil, model: String? = nil,
          permission: String? = nil, ultracode: Bool? = nil, readonly: Bool? = nil, why: String? = nil, todoID: String? = nil,
          error: String? = nil, errorCode: String? = nil, errorArgs: [String: String]? = nil, retryWith: [String]? = nil,
-         brief: TaskBrief? = nil, schedule: String? = nil, scheduleTitle: String? = nil, tier: String? = nil) {
+         brief: TaskBrief? = nil, schedule: String? = nil, scheduleTitle: String? = nil, tier: String? = nil,
+         effort: String? = nil) {
         self.title = title
         self.prompt = prompt
         self.machine = machine
         self.cwd = cwd
         self.launcher = launcher
         self.model = model
+        self.effort = effort
         self.permission = permission
         self.ultracode = ultracode
         self.readonly = readonly
@@ -90,6 +93,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         cwd = try c.decode(String.self, forKey: .cwd)
         launcher = try c.decodeIfPresent(String.self, forKey: .launcher)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
         permission = try c.decodeIfPresent(String.self, forKey: .permission)
         ultracode = try c.decodeIfPresent(Bool.self, forKey: .ultracode)
         readonly = try c.decodeIfPresent(Bool.self, forKey: .readonly)
@@ -116,6 +120,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         try c.encode(cwd, forKey: .cwd)
         try c.encodeIfPresent(launcher, forKey: .launcher)
         try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
         try c.encodeIfPresent(permission, forKey: .permission)
         try c.encodeIfPresent(ultracode, forKey: .ultracode)
         try c.encodeIfPresent(readonly, forKey: .readonly)
@@ -129,6 +134,21 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var isReadOnly: Bool { readonly ?? false }
     /// The directory's last part, which is how the user names a project.
     var project: String { (cwd as NSString).lastPathComponent }
+
+    /// Canonical draft task projection for Second Opinion hashing and `draft_tasks` payloads.
+    var secondOpinionDraftTask: SecondOpinionDraftTask {
+        SecondOpinionDraftTask(
+            title: title,
+            prompt: prompt,
+            machine: machine,
+            cwd: cwd,
+            launcher: launcher,
+            model: model,
+            effort: effort,
+            permission: permission,
+            readonly: isReadOnly
+        )
+    }
 }
 
 nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
@@ -428,6 +448,20 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// A per-card decision; it does not file the Inbox item or stop the task's Agent.
     var dismissedAt: Date? { string("dismissed_at").flatMap(JSON.parseDate) }
     var dismissalID: String? { string("dismissal_id") }
+    /// `message`, `inbox_suggestion`: the card's class and its secondary actions as the hub declares them (#24198,
+    /// `CardActions`); nil from a hub before it, and for one in a shape this build cannot read.
+    /// Read off the body as it is (no decoder in a card's `body`, docs/apple/performance.md P4), as `PendingCard` decodes
+    /// it: a value of another shape is left out.
+    var pendingCard: PendingCard? {
+        guard case .object(let o)? = body, let card = o["card"]?.object else { return nil }
+        let actions = card["actions"]?.array.map { list in
+            list.map { v in
+                PendingCardAction(key: v.object?["key"]?.string.map(PendingCardActionKey.init(rawValue:)) ?? .unknown(""),
+                                  disabled: v.object?["disabled"]?.bool)
+            }
+        }
+        return PendingCard(cardClass: card["card_class"]?.string.map(PendingCardClass.init(rawValue:)), actions: actions)
+    }
 
     /// `review`: the supervisor's verdict (accepted / rework / needs_user / cancelled), the rework round, its note.
     var verdict: String? { string("verdict") }
@@ -681,6 +715,33 @@ nonisolated enum TodoRevisionAnswer: Equatable, Sendable {
     case changed(String?)
 }
 
+/// Read-only goal review for a task with no formal criteria (`goal_review`, schema/wire/criterion-evidence.schema.json).
+nonisolated struct TodoGoalReview: Codable, Hashable, Sendable {
+    var text: String
+    var checked: Bool?
+    var met: Bool?
+    var evidence: String?
+    var artifacts: [TaskSupervision.Artifact]?
+
+    init(text: String, checked: Bool? = nil, met: Bool? = nil, evidence: String? = nil,
+         artifacts: [TaskSupervision.Artifact]? = nil) {
+        self.text = text
+        self.checked = checked
+        self.met = met
+        self.evidence = evidence
+        self.artifacts = artifacts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        checked = try? c.decodeIfPresent(Bool.self, forKey: .checked)
+        met = try? c.decodeIfPresent(Bool.self, forKey: .met)
+        evidence = try? c.decodeIfPresent(String.self, forKey: .evidence)
+        artifacts = (try? c.decodeIfPresent([TaskSupervision.Artifact].self, forKey: .artifacts)) ?? nil
+    }
+}
+
 /// A todo (docs/assistant/todos.md); a task is one whose `origin` is an assistant conversation.
 nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     nonisolated struct Space: Codable, Hashable, Sendable {
@@ -705,14 +766,16 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         var linkedAt: Date?
         var source: String?
         var via: String?
+        var dismissedAt: Date? = nil
 
         enum CodingKeys: String, CodingKey {
             case title, cwd, agent, source, via
             case machineID = "machine_id", sessionID = "session_id", startError = "start_error",
-                 releasedAt = "released_at", linkedAt = "linked_at"
+                 releasedAt = "released_at", linkedAt = "linked_at", dismissedAt = "dismissed_at"
         }
 
         var isActive: Bool { releasedAt == nil }
+        var isDismissed: Bool { dismissedAt != nil }
     }
 
     var id: String
@@ -810,11 +873,13 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// Strongly-typed waiting reason computed by the server (`wait`, #16168): non-nil while the task is projected into
     /// Waiting, nil otherwise and on older hubs. Clients render it directly without deriving waiting state themselves.
     var wait: TodoWait?
+    /// Read-only goal review for tasks without formal `done_when` criteria (`goal_review`); nil on older hubs.
+    var goalReview: TodoGoalReview?
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
         case audience, brief
-        case decisionReview = "decision_review", itemType = "item_type"
+        case decisionReview = "decision_review", itemType = "item_type", goalReview = "goal_review"
         case doneAt = "done_at", createdAt = "created_at", updatedAt = "updated_at", reopenedAt = "reopened_at", seenAt = "seen_at", planID = "plan_id", startError = "start_error",
              doneBy = "done_by", doneReason = "done_reason", cancelledAt = "cancelled_at", cancelledReason = "cancelled_reason", prURL = "pr_url", dueAt = "due_at", dueDate = "due_date",
              prStatus = "pr_status", otherPRs = "other_prs", remindAt = "remind_at", remindedAt = "reminded_at", partOf = "part_of", restoredAt = "restored_at",
@@ -831,7 +896,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
          delivery: TodoDelivery? = nil, lineage: [TodoLineageStep]? = nil, manager: String? = nil, seenAt: Date? = nil,
          decisionReview: DecisionReview? = nil, orphaned: TodoOrphaned? = nil, project: String? = nil, kind: String? = nil, check: TodoCheck? = nil,
          partOf: String? = nil, after: [String]? = nil, restoredAt: Date? = nil, somedayUntil: Date? = nil,
-         stageKind: String? = nil, stageDone: Bool = false, wait: TodoWait? = nil) {
+         stageKind: String? = nil, stageDone: Bool = false, wait: TodoWait? = nil, goalReview: TodoGoalReview? = nil) {
         self.id = id
         self.title = title
         self.notes = notes
@@ -876,6 +941,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         self.stageKind = stageKind
         self.stageDone = stageDone
         self.wait = wait
+        self.goalReview = goalReview
     }
 
     init(from decoder: Decoder) throws {
@@ -941,6 +1007,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         stageDone = (try? c.decodeIfPresent(Bool.self, forKey: .stageDone)) ?? false
         // New (#16168): server-computed waiting reason; absent on non-waiting rows and older hubs.
         wait = (try? c.decodeIfPresent(TodoWait.self, forKey: .wait)) ?? nil
+        goalReview = (try? c.decodeIfPresent(TodoGoalReview.self, forKey: .goalReview)) ?? nil
     }
 
     /// An ended task cannot keep an old decision card alive.

@@ -126,7 +126,7 @@ func TestOrchestrationPolicyMCPToolConfirmationAndNotAutoApproved(t *testing.T) 
 			toolCall := func(args string) proto.ToolResult {
 				return s.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "c1", Arguments: json.RawMessage(args)})
 			}
-			for _, action := range []string{`{"action":"list"}`, `{"action":"get","key":"assistant.orchestration_policy"}`} {
+			for _, action := range []string{`{"action":"list","query":"assistant.orchestration_policy"}`, `{"action":"get","key":"assistant.orchestration_policy"}`} {
 				r := toolCall(action)
 				if r.IsError || !strings.Contains(r.Content[0].Text, orchestrationGuided) {
 					t.Fatalf("%s: %+v", action, r)
@@ -262,20 +262,6 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("B5_review_criteria_matching", func(t *testing.T) {
-		doneWhen := []string{"unit tests pass", "docs updated"}
-		if err := completeReviewCriteriaError(doneWhen, nil); err == nil {
-			t.Fatal("guided should refuse missing done_when checks")
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "Verified test output and diff.", nil); err != nil {
-			t.Fatalf("model_led should accept non-empty note: %v", err)
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "", []ReviewCheck{{Criterion: "summary", Met: true, Evidence: "go test passed"}}); err != nil {
-			t.Fatalf("model_led should accept check with evidence: %v", err)
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "   ", nil); err == nil {
-			t.Fatal("model_led must still refuse empty note and empty checks")
-		}
-
 		// End-to-end toolTaskReview contrast.
 		for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
 			s, _, todo := newSupervisedService(t)

@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const conversationSegmentsKey = "assistant.segments"
@@ -850,6 +849,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 				if err != nil {
 					return err
 				}
+				h.OpenTodos = s.handoffOpenTodos(ctx, c.SessionID)
 				handoff, err = json.Marshal(boundLogicalHandoff(h))
 				if err != nil {
 					return err
@@ -864,9 +864,10 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		}
 		method := "assistant.segment.receipt"
 		var policy string
+		var wireRole assistantwire.SupervisionRole
 		if !claimed {
 			var policyErr error
-			policy, policyErr = s.supervisionInstructions(ctx, c.MachineID, c.SessionID)
+			policy, wireRole, policyErr = s.supervisionInstructionsWithRole(ctx, c.MachineID, c.SessionID)
 			var preparedPolicy string
 			if s.isLeader(ctx, c.SessionID) {
 				preparedPolicy = policy
@@ -910,6 +911,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			// A policy change on the first send would recycle a prepared Codex thread before it has a resumable turn.
 			if policy != "" {
 				params["supervision_instructions"] = policy
+			}
+			if wireRole != assistantwire.SupervisionRoleNone {
+				params["supervision_role"] = string(wireRole)
 			}
 		}
 		// The durable claim allows one start. A saved positive receipt survives
@@ -1230,7 +1234,25 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 	if queued.Wake != nil {
 		ctx = context.WithValue(ctx, routedWakeKey{}, *queued.Wake)
 	}
-	if err = s.putSupervisionInstructions(ctx, c.MachineID, c.SessionID, queued.Params); err != nil {
+	handoff, err := conversationInputHandoff(ctx, st, c, a.ID)
+	if err != nil {
+		return err
+	}
+	var h segmentHandoff
+	hasHandoff := c.Switch != nil || len(handoff) > 0
+	if hasHandoff {
+		if err = json.Unmarshal(handoff, &h); err != nil {
+			return err
+		}
+	}
+	notesTaken := false
+	pctx := ctx
+	if h.PreparedSupervision == "" || !s.isLeader(ctx, c.SessionID) {
+		var carry *notesCarry
+		pctx, carry = withNotesCarry(ctx)
+		defer func() { s.notesSendOutcome(ctx, carry, notesTaken) }()
+	}
+	if err = s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, queued.Params); err != nil {
 		return err
 	}
 	if a.Ordinal > 1 {
@@ -1263,16 +1285,9 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 			delete(queued.Params, assistantwire.DefaultPermissionModeParam)
 		}
 	}
-	handoff, err := conversationInputHandoff(ctx, st, c, a.ID)
-	if err != nil {
-		return err
-	}
-	if c.Switch != nil || len(handoff) > 0 {
-		var h segmentHandoff
-		if err = json.Unmarshal(handoff, &h); err != nil {
-			return err
-		}
-		s.applyPreparedLeadPolicy(ctx, c.SessionID, queued.Params, h)
+	preparedApplied := false
+	if hasHandoff {
+		preparedApplied = s.applyPreparedLeadPolicy(ctx, c.SessionID, queued.Params, h)
 		if !h.Clear {
 			text, _ := queued.Params["text"].(string)
 			queued.Params["text"] = renderLogicalHandoff(string(s.lang(ctx)), h.mainHandoff, text)
@@ -1322,6 +1337,9 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		}
 		dispatched = true
 		_, sendErr = s.logicalPhysical(lease.physical(), a.MachineID, queued.Method, cloneLogicalParams(queued.Params, a))
+		if !preparedApplied && (sendErr == nil || (!errors.Is(sendErr, errStandalonePermissionStale) && !logicalNotTaken(sendErr))) {
+			notesTaken = true
+		}
 		return nil
 	}()
 	if err != nil {
@@ -1388,7 +1406,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 	for _, t := range h.Recent {
 		turns = append(turns, prompts.HandoffTurn{Role: t.Role, Text: t.Text})
 	}
-	return segmentrotate.RenderBoundedHandoff(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.Partial, text)
+	return segmentrotate.RenderBoundedHandoff(language, h.FromLauncher, h.FromModel, h.Summary, turns, h.OpenTodos, h.Partial, text)
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
@@ -1411,53 +1429,47 @@ func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items
 }
 
 func logicalHandoffTurn(item proto.Item) (prompts.HandoffTurn, bool, bool) {
-	switch item.Kind {
-	case proto.KindText:
-		if item.Role != "user" && item.Role != "assistant" {
-			return prompts.HandoffTurn{}, false, false
-		}
-		if item.Stored != nil && !item.Stored.Complete {
-			return prompts.HandoffTurn{}, false, true
-		}
-		text := strings.TrimSpace(transcript.StripInjected(item.Text))
-		if text == "" {
-			return prompts.HandoffTurn{}, false, false
-		}
-		return prompts.HandoffTurn{Role: item.Role, Text: text}, true, false
-	case proto.KindToolUse:
-		name := strings.TrimSpace(item.ToolName)
-		raw := strings.TrimSpace(string(item.ToolInput))
-		if name == "" && raw == "" {
-			return prompts.HandoffTurn{}, false, false
-		}
-		text := name
-		if raw != "" {
-			text = name + "(" + clip(oneLine(raw), 400) + ")"
-		}
-		return prompts.HandoffTurn{Role: "tool_use", Text: text}, true, item.Stored != nil && !item.Stored.Complete
-	case proto.KindToolResult:
-		name := strings.TrimSpace(item.ToolName)
-		body := strings.TrimSpace(transcript.StripInjected(item.Text))
-		if name == "" && body == "" {
-			return prompts.HandoffTurn{}, false, false
-		}
-		var b strings.Builder
-		if item.IsError {
-			b.WriteString("[error] ")
-		}
-		if name != "" {
-			b.WriteString(name)
-			if body != "" {
-				b.WriteString(": ")
-			}
-		}
-		if body != "" {
-			b.WriteString(clip(body, 800))
-		}
-		return prompts.HandoffTurn{Role: "tool_result", Text: b.String()}, true, item.Stored != nil && !item.Stored.Complete
-	default:
-		return prompts.HandoffTurn{}, false, false
+	return segmentrotate.HandoffTurnFromItem(item)
+}
+
+func (s *Service) handoffOpenTodos(ctx context.Context, sid string) string {
+	if sid == "" || s.ensureTodosLoaded(ctx) != nil {
+		return ""
 	}
+	var ptrs []segmentrotate.OpenTodoPointer
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t.DoneAt != nil || t.CancelledAt != nil {
+			continue
+		}
+		sup := ""
+		if t.Supervision != nil {
+			sup = t.Supervision.Supervisor
+		}
+		if sid != sup && sid != t.Origin && sid != t.DirectionID && sid != t.ConversationID {
+			continue
+		}
+		status := string(t.Phase)
+		if status == "" && t.Supervision != nil {
+			status = t.Supervision.State
+		}
+		blocker := ""
+		switch {
+		case t.WaitState != nil:
+			blocker = cmp.Or(t.WaitState.Reason, t.WaitState.Target.Summary, t.WaitState.Target.Ref, string(t.WaitState.WaitingOn))
+		case t.Supervision != nil && t.Supervision.Parked != nil:
+			blocker = cmp.Or(t.Supervision.Parked.Reason, t.Supervision.Parked.WaitingOn)
+		case t.WaitingOn != "" || t.WaitingKind != "":
+			blocker = cmp.Or(t.WaitingOn, t.WaitingKind)
+		}
+		at := t.UpdatedAt
+		if at.IsZero() {
+			at = t.CreatedAt
+		}
+		ptrs = append(ptrs, segmentrotate.NewOpenTodoPointer(t.ID, t.Title, cmp.Or(status, t.Stage, "open"), blocker, at))
+	}
+	s.todos.mu.RUnlock()
+	return segmentrotate.FormatOpenTodoPointers(string(s.lang(ctx)), ptrs)
 }
 
 func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation) (mainHandoff, error) {
@@ -1576,13 +1588,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 // ignores its output-token budget.
 const logicalHandoffSummaryMaxBytes = segmentrotate.SummaryMaxBytes
 
-func sanitizeLogicalHandoffText(s string) string {
-	return segmentrotate.SanitizeText(s)
-}
-
-func boundLogicalHandoffSummary(h mainHandoff) mainHandoff {
-	return boundLogicalHandoff(h)
-}
+func sanitizeLogicalHandoffText(s string) string { return segmentrotate.SanitizeText(s) }
 
 func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	turns := make([]prompts.HandoffTurn, 0, len(h.Recent))
@@ -1591,6 +1597,7 @@ func boundLogicalHandoff(h mainHandoff) mainHandoff {
 	}
 	var outRecent []prompts.HandoffTurn
 	h.FromLauncher, h.FromModel, h.Summary, outRecent, h.Partial = segmentrotate.BoundHandoff(h.FromLauncher, h.FromModel, h.Summary, turns, h.Partial)
+	h.OpenTodos = segmentrotate.BoundOpenTodos(h.OpenTodos)
 	if len(outRecent) == 0 {
 		h.Recent = nil
 	} else {

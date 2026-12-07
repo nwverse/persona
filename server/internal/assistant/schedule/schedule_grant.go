@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -226,7 +228,7 @@ func (c *Component) ScheduleGrantRoutes() {
 	// The schedule's page removes one kind (body {"kind": "machine|folder|edit"}) or the whole grant (no body). There is
 	// no route that adds one: only the owner's Start on a round's card does (startPlan).
 	c.host.Handle("DELETE /api/v1/assistant/tasks/{id}/start-grant", func(w http.ResponseWriter, r *http.Request) {
-		if !c.host.FullRole(r) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change scheduled tasks"))
 			return
 		}
@@ -398,7 +400,7 @@ func RoundTurn(turn []proto.Item, at time.Time, label string) bool {
 		return false
 	}
 	for _, it := range turn[1:] {
-		if it.Role == "user" && it.Kind != proto.KindToolResult {
+		if it.Role == "user" && it.Kind != proto.KindToolResult && !schedulewatch.IsToolResultMedia(it) {
 			return false // a message that came in while it worked, a picture, a notice injected into the turn
 		}
 	}

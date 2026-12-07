@@ -226,7 +226,7 @@ func (n *Node) decorateCodexSessionIn(s *proto.Session, src codexSource, legacy 
 	}
 	if !origin.desktopThread(src, pass) {
 		// An App chat whose rollout is gone is grouped as one with a rollout (codex_appdb.go).
-		if _, app := codexAppThreadOf(src); !app {
+		if _, app := codexAppThreadOfIn(src, pass); !app {
 			return
 		}
 	}
@@ -315,8 +315,11 @@ func resolveCodexHierarchy(sessions []proto.Session) {
 			s.RootSessionID = ""
 		}
 		if rootIndex >= 0 {
+			// The whole place, so a sub-Agent's space id, name, role and parent always agree (a root in the home
+			// space makes its sub-Agents' space the home space too, role included).
 			root := sessions[rootIndex]
 			s.RepoRoot, s.SpaceID, s.SpaceKind, s.SpaceName, s.SpaceIndex = root.RepoRoot, root.SpaceID, root.SpaceKind, root.SpaceName, root.SpaceIndex
+			s.SpaceRole, s.ParentSpaceID = root.SpaceRole, root.ParentSpaceID
 		}
 	}
 }

@@ -358,6 +358,15 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 			}
 		}
+		var activeCarry *notesCarry
+		if method == assistantwire.DeviceAssistantAnswerAgain || logicalSendMethod(method) {
+			if c, _ := ctx.Value(notesCarryKey{}).(*notesCarry); c != nil {
+				activeCarry = c
+			} else if found := s.notesInFlightCarry(ctx, id, notesCarryMsg(p)); found != nil {
+				activeCarry = found
+				ctx = context.WithValue(ctx, notesCarryKey{}, found)
+			}
+		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
 			if current.Switch != nil {
 				return logicalRefusal(ctx, "busy")
@@ -420,6 +429,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 							return e
 						}
 					}
+					s.notesSendOutcome(ctx, activeCarry, false)
 					reply := logicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected" && seen != db.ConversationInputDismissed, Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						// Not gone in yet: the sender sees its bubble with why at once (logical_undelivered.go), and so does
@@ -506,6 +516,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return err
 				}
 				if applied {
+					s.notesSendOutcome(ctx, activeCarry, false)
 					directPolicyStore = switches
 				}
 			}
@@ -597,6 +608,7 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (json.RawMessage, error) {
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
+	delete(params, "supervision_role")
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake

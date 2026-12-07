@@ -568,11 +568,12 @@
       "required": ["data"]
     },
     "ConnectorAction": {
-      "description": "A write as the card names it: visible says who will see it.",
+      "description": "A write as the card names it: visible says who will see it, and format how the card draws its text.",
       "type": "object",
       "properties": {
         "name": {"type": "string"},
-        "visible": {"type": "string"}
+        "visible": {"type": "string"},
+        "format": {"type": "string", "description": "\"markdown\": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty or any other value: the text as written."}
       }
     },
     "ConnectorDescribeResult": {
@@ -946,6 +947,7 @@
         "last": {"type": "string", "description": "Marks the newest move: a different last adds to the open item."},
         "url": {"type": "string"},
         "thread_state": {"type": "string", "description": "The observed lifecycle of a GitHub pull request: open, closed or merged."},
+        "head_oid": {"$ref": "#/$defs/ConnectorCommitOID", "description": "The pull request's current head when the source already read its details; absent means unknown and must not be inferred from prose."},
         "open_url": {"type": "string", "description": "A link the system opens instead (sms:…)."},
         "reply_to": {"type": "string", "description": "Where a reply goes and who sees it."},
         "can_reply": {"type": "boolean"},
@@ -962,11 +964,18 @@
         "id": {"type": "string"},
         "meta": {"description": "An event's own state, kept and handed back by the hub as it is."},
         "parent": {"$ref": "#/$defs/ConnectorThingParent"},
+        "release_entity": {"$ref": "#/$defs/ConnectorReleaseEntity"},
+        "release_legacy_threads": {"type": "array", "items": {"type": "string"}, "description": "Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery ledgers."},
         "owner_promise": {"$ref": "#/$defs/ConnectorOwnerPromise"},
         "owner_response": {"$ref": "#/$defs/ConnectorOwnerResponse"},
         "channel": {"$ref": "#/$defs/ConnectorThingChannel"}
       },
       "required": ["thread", "kind"]
+    },
+    "ConnectorCommitOID": {
+      "type": "string",
+      "x-id": "ConnectorCommitOID",
+      "description": "An observed Git commit object ID (SHA), not an entity identifier; empty means unknown."
     },
     "ConnectorChannelID": {
       "type": "string",
@@ -1068,6 +1077,24 @@
         "new": {"type": "array", "items": {"type": "string"}}
       },
       "required": ["batch", "new"]
+    },
+    "ConnectorReleaseID": {
+      "type": "string",
+      "x-id": "ConnectorReleaseID",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The original provider release identifier, kept as a string: leading zeroes and values larger than a JavaScript integer are preserved."
+    },
+    "ConnectorReleaseEntity": {
+      "type": "object",
+      "description": "A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.",
+      "required": ["platform", "site", "scope", "id"],
+      "properties": {
+        "platform": {"type": "string"},
+        "site": {"type": "string"},
+        "scope": {"type": "string"},
+        "id": {"$ref": "#/$defs/ConnectorReleaseID"}
+      }
     },
     "ConnectorThingParent": {
       "description": "What the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).",
@@ -1251,7 +1278,8 @@
       "properties": {
         "id": {"type": "string"},
         "name": {"type": "string"},
-        "kind": {"type": "string", "description": "The selection's kind rules match dm, group, bot, official (an official or service account) and system (the service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule."},
+        "kind": {"type": "string", "description": "The selection's kind rules match dm, group, bot, official (an official or service account) and system (the service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr, subscription…), which match no kind rule and keep the pre-selection full archive."},
+        "bot": {"type": "boolean", "description": "The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out."},
         "topic": {"type": "boolean"},
         "muted": {"type": "boolean", "description": "The owner muted it (a source's automatic muting of large groups included)."},
         "collapsed": {"type": "boolean", "description": "The owner folded it away (a chat box, folded groups)."},

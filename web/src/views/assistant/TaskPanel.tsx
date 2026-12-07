@@ -2,9 +2,12 @@
 // agent's own chat — everything the Agents page does works here — and, with several agents, a switch between them. Opened
 // while Agents open in the side panel (lib/agent-open.ts, #5424); loaded with the first one (SidePanel).
 
-import { lazy, Suspense, useId, useState } from "react";
-import { isRemovable, mostUrgentAgent, openAsk, todoStatusLabel } from "../../lib/todos";
-import { taskChatAgents } from "../../lib/handoff";
+import { lazy, Suspense, useId, useState, useSyncExternalStore } from "react";
+import { isRemovable, isSupersededFailedStart, mostUrgentAgent, openAsk, todoStatusLabel } from "../../lib/todos";
+import { openTask, taskChatAgents } from "../../lib/handoff";
+import { supersededSummary } from "../../lib/todo-details";
+import { supersededFailedStartTargets } from "../../lib/todo-triage";
+import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { statusWord } from "../../lib/todo-wait-reason";
 import { TodoAskLine } from "../TodoAsk";
@@ -44,9 +47,12 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const todo = todoWithDetail(listed, detail);
   const st = useTaskState(todo);
   const sessions = useStore((s) => s.sessions);
+  const todos = useStore((s) => s.todos);
   const retrying = useRetrying(todoId);
   const { task: failedTask, instead } = useFailedStart(todo);
   const [showDetails, setShowDetails] = useState(false);
+  const [lastAgent, setLastAgent] = useState<TaskPanelAgent>();
+  const compactReport = useSyncExternalStore(subscribeReviewReportLab, reviewReportLab, () => false);
   const detailsId = useId();
   const agents = todo ? taskChatAgents(todo) : [];
   const defaultAgent = useStore((s) => todo ? mostUrgentAgent({ ...todo, agents }, taskSessionLookup(s))?.agent : undefined);
@@ -84,7 +90,13 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const owner = todo.manager ?? manager;
   const linked = agent && todo.agents?.find((a) => a.machine_id === agent.mid && a.session_id === agent.sid);
   const awaitingLink = agent?.awaitingLink && !linked;
-  const chosen = awaitingLink ? undefined : (linked && agents.includes(linked) ? linked : defaultAgent);
+  // Rank workers when opening the task or replacing a departed worker. Live status updates can reorder them
+  // while the reader is typing in the current conversation.
+  const previous = lastAgent && agents.find((a) => a.machine_id === lastAgent.mid && a.session_id === lastAgent.sid);
+  const chosen = awaitingLink ? undefined : (linked && agents.includes(linked) ? linked : previous ?? defaultAgent);
+  if (chosen && (chosen.machine_id !== lastAgent?.mid || chosen.session_id !== lastAgent.sid)) {
+    setLastAgent({ mid: chosen.machine_id, sid: chosen.session_id });
+  }
   const target = awaitingLink ? agent : chosen && { mid: chosen.machine_id, sid: chosen.session_id };
   const starting = st.status === "not_started" && (todo.view?.reason === "starting" || !todo.view && startInFlight(todo, plans));
   // the header also stands for the agent shown: after ⌄ picks another, its machine and project, not the lead's
@@ -92,9 +104,16 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   // The chat header prepends the usage-limit line of the agent it shows, so the status word is not said twice.
   const ask = openAsk(todo);
   const hasStepAction = todo.part_of && todo.view?.section === "needs_you" && ask && !deferred && !decisionDismissed(todo);
+  const supersededTarget = todo.start_error ? supersededFailedStartTargets(todos, Date.now()).get(todo.id) : undefined;
+  const supersededInfo = supersededSummary(todo, {
+    superseded: Boolean(supersededTarget) || isSupersededFailedStart(todo),
+    target: supersededTarget,
+    todosById: new Map(todos.map((td) => [td.id, td])),
+  });
+  const effectiveStatus = supersededInfo ? "done" : st.status;
   const head = hasStepAction ? todoStatusLabel(todo, "needs_you") :
-    st.status === "usage_limit" && usageLimitLabel(shown ?? lead) ? "" : starting ? t("assistant-tasks.status_starting") :
-      st.supervisorLabel ?? (st.wait ? statusWord(st.status, st.wait) : todoStatusLabel(todo, st.status));
+    effectiveStatus === "usage_limit" && usageLimitLabel(shown ?? lead) ? "" : starting ? t("assistant-tasks.status_starting") :
+      st.supervisorLabel ?? (st.wait ? statusWord(effectiveStatus, st.wait) : todoStatusLabel(todo, effectiveStatus));
   const subtitle = [head, chosen ? place({ ...todo, agents: [chosen] }, shown ?? lead) : place(todo, shown ?? lead)].filter(Boolean).join(" · ");
   const page: Route | undefined = target && { name: "session", mid: target.mid, sid: target.sid };
   const taskItems: MenuItem[] = [
@@ -143,7 +162,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
             <>
               {detailFeedback}
               {waitInfo}
-              {planned?.workspace && <div className="border-b border-line px-4 py-2"><TaskWorkspaceLine task={planned} /></div>}
+              {planned?.workspace && <div className={compactReport ? "border-b border-line px-4 py-1.5" : "border-b border-line px-4 py-2"}><TaskWorkspaceLine task={planned} compact={compactReport} /></div>}
               {stepAction ?? (ask && <TodoAskLine todo={todo} className="border-b border-line bg-inset px-4 py-2.5" />)}
               <LatestReport todo={todo} banner />
             </>
@@ -152,7 +171,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
       </div>
     );
   }
-  const failure = st.failure ?? todo.agents?.find((a) => a.start_error)?.start_error;
+  const failure = supersededInfo ? undefined : (st.failure ?? todo.agents?.find((a) => a.start_error)?.start_error);
   return (
     <>
       <PanelHeader icon="todo" title={todo.title} subtitle={subtitle} actions={<PanelMore items={taskItems} />} onClose={onClose} />
@@ -160,6 +179,16 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
         {detailFeedback}
         {planned?.workspace && <div className="border-b border-line px-4 py-2"><TaskWorkspaceLine task={planned} /></div>}
         {stepAction ?? (ask && <TodoAskLine todo={todo} className="border-b border-line bg-inset px-4 py-2.5" />)}
+        {supersededInfo && (
+          <div data-testid="task-panel-superseded" className="flex flex-col items-start gap-2 p-6 text-meta text-ink-2">
+            <div>{supersededInfo.text}</div>
+            {supersededInfo.todoId && (
+              <Button size="sm" tone="secondary" testId="task-panel-superseded-open" onClick={() => openTask(supersededInfo.todoId!)}>
+                {t("todos.open_covering_todo")}
+              </Button>
+            )}
+          </div>
+        )}
         {failure && (
           <div role="alert" className="flex flex-col items-start gap-3 p-6 text-[13px]">
             <div className="font-semibold text-red">{t("assistant-taskpanel.start_failed")}</div>

@@ -709,7 +709,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
 		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending, AutoDegraded: s.AutoDegraded,
-		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex,
+		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex, SpaceRole: s.SpaceRole,
 		ParentSpaceID: s.ParentSpaceID, SlotID: s.SlotID, SlotName: s.SlotName, SlotIndex: s.SlotIndex, PaneIndex: s.PaneIndex,
 		WorkspaceID: s.WorkspaceID, TabID: s.TabID, PaneID: s.PaneID,
 		Assistant: s.Assistant, Archived: s.Archived, ArchiveChangedAt: s.ArchiveChangedAt, Space: s.Space, ModelPick: s.ModelPick,
@@ -724,7 +724,16 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		ContextRestartRecommended: s.ContextRestartRecommended,
 		Hierarchy:                 s.Hierarchy, // folded_under, children, started_at: the child cards and the parent's state (#5120)
 	}
-	out.SetBackgroundEnded(nil)
+	// Complete session rows carry context_breakdown, context_sample_at, and output_tokens for usage detail.
+	// Summary rows still carry prompt_cache because a list refresh can update a chat's cache warning.
+	if h := out.Hierarchy; h != nil && (len(h.BackgroundEnded) != 0 || h.ContextBreakdown != nil || !h.ContextSampleAt.IsZero() || h.OutputTokens != 0) {
+		hierarchy := *h
+		hierarchy.BackgroundEnded = nil
+		hierarchy.ContextBreakdown = nil
+		hierarchy.ContextSampleAt = time.Time{}
+		hierarchy.OutputTokens = 0
+		out.Hierarchy = &hierarchy
+	}
 	if s.Work != nil {
 		out.Work = &proto.WorkState{Phase: s.Work.Phase, On: s.Work.On, Line: rowText(s.Work.Line, 180),
 			Wait: rowText(s.Work.Wait, 180), Then: rowText(s.Work.Then, 180), WakeAt: s.Work.WakeAt, ResetsAt: s.Work.ResetsAt,

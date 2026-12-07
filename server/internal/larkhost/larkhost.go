@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -340,7 +341,9 @@ type Host interface {
 	Location(ctx context.Context) *time.Location
 	ClipFallback(text string) string
 	WorkbenchAgents(ctx context.Context, now time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent)
-	WorkbenchInbox() []assistantwire.WorkbenchItem
+	// WorkbenchInbox returns the open non-noise Inbox in workbench order; projectLimit controls read-time
+	// task status projection (0 skips projection, >0 projects the first projectLimit items, <0 projects all).
+	WorkbenchInbox(ctx context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem
 	WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool)
 	WorkbenchBoard(ctx context.Context, l i18n.Lang, web string, now time.Time) []assistantwire.WorkbenchBoardRow
 	NextMeeting(ctx context.Context, now time.Time) *assistantwire.WorkbenchMeeting
@@ -353,6 +356,8 @@ type Host interface {
 	// OverviewDigest exposes the server-owned read-only projection; no module imports its builder.
 	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
 	FeishuCardChartsEnabled(ctx context.Context) bool
+	// SecondOpinion returns the opt-in second-opinion port while the second-opinion module is loaded; nil otherwise.
+	SecondOpinion() modapi.SecondOpinionPort
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error

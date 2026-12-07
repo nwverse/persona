@@ -108,6 +108,7 @@ export interface InboxTodoForward {
 export type TaskLinkState = "suggested" | "confirmed";
 export type TaskLinkSourceKind = "manual" | "url" | "judge" | "forward" | "handoff" | "plan" | "binding";
 export type TaskLinkConfidence = "high" | "medium" | "low";
+export type TaskProgressState = "working" | "waiting_on_you" | "done_for_review" | "stuck";
 
 export interface InboxLinkedTask {
   id: TaskID;
@@ -120,6 +121,15 @@ export interface InboxLinkedTask {
   link_state?: TaskLinkState | (string & {});
   source_kind?: TaskLinkSourceKind | (string & {});
   confidence?: TaskLinkConfidence | (string & {});
+  /** Read-time task progress projection (absent on older hubs). */
+  progress_state?: TaskProgressState | (string & {});
+  progress_summary?: string;
+  progress_on?: string;
+  progress_at?: string;
+  leader_name?: string;
+  leader_machine_id?: string;
+  leader_session_id?: string;
+  status_line?: string;
 }
 
 export interface InboxLinkedPersonalTodo {
@@ -128,10 +138,14 @@ export interface InboxLinkedPersonalTodo {
   done: boolean;
 }
 
+export type InboxFollowTargetKind = "counterparty" | "task" | "external_entity";
+
 export interface InboxExternalEntity {
   ref: ExternalRef;
   kind: string;
   label: string;
+  name?: string;
+  detail?: string;
   default_bind: boolean;
   delivery_route: "agent_if_live" | "supervisor_first";
 }
@@ -212,7 +226,14 @@ export interface InboxItem extends InboxItemOffers {
   /** The section of an open item; absent: by `tier` as before. */
   status?: InboxStatus;
   /** What or whom it waits on, the next step, and when to look again. */
-  follow?: { who?: string; next?: string; check_at?: string };
+  follow?: {
+    who?: string;
+    next?: string;
+    check_at?: string;
+    target_kind?: InboxFollowTargetKind | (string & {});
+    task_id?: string;
+    external_ref?: string;
+  };
   /** The manager's state key; apps translate it with the shared table in spec/fixtures/inbox/now.json. */
   now?: string;
   /** Urgent: stays in "Needs you" while the AI prepares a suggestion. */
@@ -282,6 +303,8 @@ export interface InboxConnector {
   label?: string;
   /** The thread on the web. */
   url?: string;
+  /** Observed external thread lifecycle (e.g. GitHub PR "open" | "closed" | "merged"), independent of Inbox filing. */
+  thread_state?: "open" | "closed" | "merged" | (string & {});
   /** A link the system opens instead (sms:…, tg://…): where the user answers it. */
   open_url?: string;
   /** Where a reply goes and who sees it. */
@@ -879,9 +902,11 @@ let fullInbox = false;
 let lastList: { etag: string; cursor: string; items: InboxItem[]; triage: InboxTriage | null; storedSources: InboxStoredSources | null } | null = null;
 /** What a reload sends before it has a validator: a tag no list has, which asks the hub for its own. */
 const NO_LIST_TAG = 'W/"i1-"';
-/** Until when reloads ask without `since`: an answer had no cursor (an older hub or manager, or one that failed), so the
- * validator does the work, and deltas are tried again ten minutes later. */
-let deltasOff = 0;
+/** Without a cursor, use the validator between probes. Retry soon after a transient manager failure and back off
+ * when the hub or a manager still cannot supply a cursor. Probes only happen on a reload. */
+const DELTA_RETRY_MIN_MS = 5_000;
+const DELTA_RETRY_MAX_MS = 60_000;
+let deltaRetry: { at: number; delay: number } | undefined;
 
 function start() {
   if (stopWatching) return;
@@ -910,7 +935,7 @@ export function needFullInbox() {
   if (fullInbox) return;
   fullInbox = true;
   lastList = null;
-  deltasOff = 0;
+  deltaRetry = undefined;
   set({ fullPending: true });
   if (deferredRead) deferredRead.launch();
   else if (stopWatching) void reloadInbox();
@@ -951,7 +976,7 @@ export function reloadInbox(): Promise<void> {
           const held = lastList;
           const observed = state.uncertainReplies;
           // "0" until a list is held: one no list has, so the hub answers the whole list and its cursor
-          const since = Date.now() < deltasOff ? "" : held?.cursor || "0";
+          const since = deltaRetry && Date.now() < deltaRetry.at ? "" : held?.cursor || "0";
           // If-None-Match too: a hub that knows no `since` still answers a list it has with a 304
           const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${full ? "" : "&folded=omit"}${since && `&since=${enc(since)}`}`, {
             headers: { "If-None-Match": held?.etag || NO_LIST_TAG },
@@ -965,10 +990,15 @@ export function reloadInbox(): Promise<void> {
           let list = held;
           if (status !== 304) {
             const cursor = r.cursor ?? "";
-            if (since && !cursor) deltasOff = Date.now() + 600_000;
             // a delta answers only the cursor sent, so the list it changes is the one held
             list = { etag, cursor, items: r.delta && held ? applyInboxDelta(held.items, r.items ?? [], r.removed ?? []) : r.items ?? [], triage: r.triage ?? null, storedSources: r.stored_sources ?? null };
             lastList = etag || cursor ? list : null;
+          }
+          if (list?.cursor) {
+            deltaRetry = undefined;
+          } else if (since) {
+            const delay = deltaRetry ? Math.min(deltaRetry.delay * 2, DELTA_RETRY_MAX_MS) : DELTA_RETRY_MIN_MS;
+            deltaRetry = { at: Date.now() + delay, delay };
           }
           if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, fullPending: false, error: "",
             uncertainReplies: replyHintsAfterRead(status === 304 ? [] : r.items ?? [], observed) });
@@ -1567,7 +1597,7 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
       toast(t("lib-inbox-events.handoff_unavailable"), "error");
     } else {
       if (confirmation) {
-        if (r.delivered === "none" && (r.code === "invalid_sender_selection" || r.code === "outbound_sender_changed")) {
+        if (r.delivered === "none") {
           if (r.item) reconcileSuggestionItem(current, r.item);
         } else {
           set({ uncertainReplies: { ...state.uncertainReplies, [uncertainKey]: {
@@ -1575,6 +1605,8 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
           } } });
           if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
         }
+      } else if (r.item) {
+        reconcileSuggestionItem(current, r.item);
       }
       if (r.code === "inbox_item_done") void reloadInbox();
       onError?.(r.code);
@@ -1667,7 +1699,7 @@ export function resetInboxForTests() {
   inFlight = null;
   again = false;
   lastList = null;
-  deltasOff = 0;
+  deltaRetry = undefined;
   pendingDone.clear();
   listsOut.clear();
   listSeq = 0;

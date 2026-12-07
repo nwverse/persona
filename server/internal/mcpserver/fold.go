@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -28,6 +32,13 @@ const (
 	// legacyAgyCallName is the Antigravity proxy's historical dispatch name, accepted as an input alias.
 	legacyAgyCallName = "persona_call"
 )
+
+// foldAliasMode reports whether this process is the legacy alias MCP registration
+// (the node injects compat.FoldAliasEnv=1 only on the alias entry, ST3c #23568).
+// In alias mode tools/list advertises exactly the two meta-tools and every
+// permitted tool is kept in the local fold snapshot, so the old namespace never
+// duplicates the full catalog while search/call by original name still work.
+func foldAliasMode() bool { return os.Getenv(compat.FoldAliasEnv) == "1" }
 
 // foldMetaNames are the discovery/dispatch names that must never be reached through persona_tool_call (recursion
 // guard) and are never part of the folded search set.
@@ -97,7 +108,7 @@ func foldGroup(name string) string {
 		return "health"
 	case strings.HasPrefix(name, "cloud_") || strings.HasPrefix(name, "machine"):
 		return "machines"
-	case strings.HasPrefix(name, "computer_") || strings.HasPrefix(name, "browser_"):
+	case strings.HasPrefix(name, "computer_") || strings.HasPrefix(name, "browser_") || name == "home_terminal_read":
 		return "computer"
 	case strings.HasPrefix(name, "space_"):
 		return "spaces"
@@ -112,7 +123,7 @@ func foldGroup(name string) string {
 		name == "owner_action_prepare" || name == "owner_messages" || name == "view_show" || name == "view_update" ||
 		name == "view_get" || name == "urgent_call":
 		return "settings"
-	case name == "file_transfer":
+	case name == "file_transfer" || name == "web_publish":
 		return "files"
 	case name == "report_to_supervisor" || name == "supervision_finish" || name == "interaction_answer" ||
 		name == "ask_user" || name == "ask_user_withdraw" || name == "notify_user" || name == "ask_escalate" ||
@@ -197,6 +208,7 @@ type foldRoute struct {
 	rpcErr  *rpcError      // a JSON-RPC invalid-params error (-32602)
 	inner   string         // validated original tool name to continue the ordinary mcp.call chain
 	args    json.RawMessage
+	schema  []byte
 	via     bool // mark the outgoing mcp.call envelope with via:"fold"
 }
 
@@ -251,7 +263,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tool_call: invalid arguments: " + err.Error()}}
 	}
 	inner := strings.TrimSpace(env.Name)
-	if inner == "" {
+	if inner == "" && metaName != legacyAgyCallName {
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: "persona_tool_call: name is required"}}
 	}
 	innerArgs := bytes.TrimSpace(env.Arguments)
@@ -269,6 +281,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			"Tool folding is not active for this session, so "+metaName+" cannot dispatch a folded tool; call the original tool by name.", true))}
 	}
+	if inner == "" {
+		return foldRoute{matched: true, answer: renderFoldSearch(st, "", nil, 0)}
+	}
 	// ④ No meta-tool recursion.
 	if foldMetaNames[inner] {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
@@ -280,11 +295,60 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call.", true))}
 	}
 	// ③ The inner name must be in this session's permitted folded set.
-	if _, ok := st.byName[inner]; !ok {
+	entry, ok := st.byName[inner]
+	if !ok {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			"Unknown folded tool "+inner+": it is not in this session's permitted folding set. Use persona_tools_search to discover available tools.", true))}
 	}
-	return foldRoute{matched: true, inner: inner, args: innerArgs, via: true}
+	return foldRoute{matched: true, inner: inner, args: innerArgs, schema: entry.Schema(), via: true}
+}
+
+// appendFoldParams adds a bounded signature to unclassified tool errors. Many
+// handlers return argument validation as plain text with no structured code.
+func appendFoldParams(res *proto.ToolResult, rawSchema []byte) {
+	if !res.IsError || res.ErrorKind != "" || len(rawSchema) == 0 {
+		return
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage
+		Required   []string
+	}
+	if json.Unmarshal(rawSchema, &schema) != nil {
+		return
+	}
+	required := make(map[string]bool, len(schema.Required))
+	var params []string
+	for _, name := range schema.Required {
+		if !required[name] {
+			required[name] = true
+			params = append(params, name+"*")
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(schema.Properties)) {
+		if !required[name] {
+			params = append(params, name)
+		}
+	}
+	if len(params) == 0 {
+		return
+	}
+	hint := "params: "
+	for i, param := range params {
+		if len(hint)+len(param) > 240 {
+			hint += "..."
+			break
+		}
+		hint += param
+		if i+1 < len(params) {
+			hint += ", "
+		}
+	}
+	for i := len(res.Content) - 1; i >= 0; i-- {
+		if res.Content[i].Type == "text" {
+			res.Content[i].Text += "\n" + hint
+			return
+		}
+	}
 }
 
 // renderFoldSearch produces the persona_tools_search tool result. An empty query with no names returns the bounded

@@ -68,12 +68,16 @@ export function signInIdentity(text: unknown): string {
   return parseToken(text).identity;
 }
 
-async function readTokenFileState(agyDir: string): Promise<{ stamp: string; valid: boolean } | null> {
+async function readTokenFileState(
+  agyDir: string,
+): Promise<{ identity: string | null; stamp: string; valid: boolean } | null> {
   try {
     const { identity, valid } = parseToken(await readFile(join(agyDir, "antigravity-oauth-token"), "utf8"));
-    return { stamp: `file:${identity}`, valid };
+    return { identity, stamp: `file:${identity}`, valid };
   } catch (error) {
-    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? { stamp: "file:none", valid: false } : null;
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT"
+      ? { identity: null, stamp: "file:none", valid: false }
+      : null;
   }
 }
 
@@ -92,7 +96,7 @@ export function keychainStamp({ program = "/usr/bin/security", timeoutMs = 5e3 }
     execFile(
       program,
       ["find-generic-password", "-s", "gemini", "-a", "antigravity"],
-      { timeout: timeoutMs, maxBuffer: 65536, encoding: "utf8" },
+      { timeout: timeoutMs, maxBuffer: 65536, encoding: "utf8", windowsHide: true },
       (error, stdout) => {
         if (error) {
           resolve(isKeychainItemMissing(error) ? "keychain:none" : null);
@@ -120,7 +124,7 @@ export function keychainIdentity({
     execFile(
       program,
       ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
-      { timeout: timeoutMs, maxBuffer: 65536, encoding: "utf8" },
+      { timeout: timeoutMs, maxBuffer: 65536, encoding: "utf8", windowsHide: true },
       (error, stdout) => {
         if (error) {
           resolve(isKeychainItemMissing(error) ? "keychain:none" : null);
@@ -130,6 +134,14 @@ export function keychainIdentity({
       },
     );
   });
+}
+
+function canonicalKeychainStamp(item: string): string {
+  if (item === "keychain:none") return "none";
+  if (item.startsWith("keychain:account:") || item.startsWith("keychain:content:")) {
+    return item.slice("keychain:".length);
+  }
+  return item;
 }
 
 export function credentialStampReader({
@@ -172,16 +184,26 @@ export function credentialStampReader({
   };
 
   return async (): Promise<string | null> => {
+    const mode = fileStorageMode(env);
+    if (mode === "off" && useKeychain) {
+      const item = await keychainItem();
+      return item === null ? null : canonicalKeychainStamp(item);
+    }
     const file = await readTokenFileState(agyDir);
     if (file === null) return null;
-    const mode = fileStorageMode(env);
     if (mode === "force" || (mode === "auto" && file.valid)) {
       seenDates = undefined;
       seenIdentity = undefined;
-      return `${file.stamp} keychain:off`;
+      return file.identity ?? "none";
     }
-    const item = useKeychain ? await keychainItem() : "keychain:off";
-    return item === null ? null : `${file.stamp} ${item}`;
+    if (!useKeychain) {
+      return file.identity ?? "none";
+    }
+    const item = await keychainItem();
+    if (item === null) return null;
+    const canonical = canonicalKeychainStamp(item);
+    if (file.identity === null) return canonical;
+    return canonical === "none" ? file.identity : `${file.identity} ${canonical}`;
   };
 }
 

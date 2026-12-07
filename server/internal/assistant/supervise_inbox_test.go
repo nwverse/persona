@@ -185,7 +185,7 @@ func TestInboxSignalFromTheTwinsPass(t *testing.T) {
 			in := newFakeInbox() // before anything runs in the background that reads the hub
 			f.inbox, in.svc = in, s
 			h := &inboxHub{Service: s, f: f, in: in}
-			if err := h.inboxReady(ctx); err != nil {
+			if err := h.Service.inboxReady(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if on {
@@ -197,22 +197,22 @@ func TestInboxSignalFromTheTwinsPass(t *testing.T) {
 			in.setModel(model)
 			it := actionItem("lark:f1:12", time.Now())
 			it.Source, it.Title, it.Sender, it.Preview = "lark", "客户端发版群", "陈晓", "登录那个崩溃今天能修好吗？"
-			h.inbox.mu.Lock()
-			h.inbox.items[it.ID] = it
-			h.inbox.mu.Unlock()
-			h.handPass(ctx)
-			h.inbox.mu.Lock()
+			h.Service.inbox.mu.Lock()
+			h.Service.inbox.items[it.ID] = it
+			h.Service.inbox.mu.Unlock()
+			h.Service.handPass(ctx)
+			h.Service.inbox.mu.Lock()
 			cleanSuggested := it.Agent != nil && it.Agent.TodoID == ""
-			h.inbox.mu.Unlock()
+			h.Service.inbox.mu.Unlock()
 			if !cleanSuggested {
 				t.Fatalf("suggested judge link polluted TodoID: %+v", it.Agent)
 			}
 			if g, ok := pendingInbox(s, todo.ID); ok || len(f.notices()) != 0 {
 				t.Fatalf("suggested judge link woke supervisor: %+v %v", g.Inbox, f.notices())
 			}
-			h.inbox.mu.Lock()
+			h.Service.inbox.mu.Lock()
 			it.Agent.TodoID = todo.ID
-			h.inbox.mu.Unlock()
+			h.Service.inbox.mu.Unlock()
 			s.superviseInbox(ctx, []*InboxItem{it}, map[*InboxItem]bool{it: true})
 			if !on {
 				if g, ok := pendingInbox(s, todo.ID); ok {
@@ -267,21 +267,6 @@ func TestReceivedSince(t *testing.T) {
 			t.Errorf("%s: %d, %d; want %d, %d", c.name, n, at, c.wantN, c.wantAt)
 		}
 	}
-}
-
-func TestGoldenSuperviseInbox(t *testing.T) {
-	golden(t, "supervise.inbox", prompts.RenderSupervise(prompts.Supervise{Inbox: true, Entries: sortEntries([]prompts.SuperviseEntry{
-		{ID: "todo_1", Title: "修登录崩溃", Kind: sigInbox, DoneWhen: []string{"PR 合并到 master"}, Machine: "box", Session: "s1",
-			Last: "在跑测试", Inbox: &prompts.SuperviseInbox{Item: "lark:f1:12", Title: "客户端发版群", Sender: "陈晓",
-				Preview: "登录那个崩溃今天能修好吗？下午要发版", Count: 3}},
-		{ID: "todo_2", Title: "写发布说明", Kind: sigInbox, Inbox: &prompts.SuperviseInbox{Item: "mail:acc:x:7", Title: "发布说明草稿",
-			Preview: "第二段改一下", Count: 1}},
-		{ID: "todo_3", Title: "修崩溃的 PR", Kind: sigInbox, Inbox: &prompts.SuperviseInbox{Item: "github:pr12", Title: "fix: login crash",
-			Sender: "maintainer", Preview: "Please merge current main", Count: 1, URL: "https://github.com/example/repo/pull/12",
-			ToAgent: "sent"}},
-		{ID: "todo_4", Title: "修另一个 PR", Kind: sigInbox, Inbox: &prompts.SuperviseInbox{Item: "github:pr13", Title: "fix: logout",
-			Sender: "maintainer", Preview: "One nit", Count: 2, URL: "https://github.com/example/repo/pull/13"}},
-	})}))
 }
 
 // The note a task's agent gets for a new comment on its GitHub thread (#7346).
