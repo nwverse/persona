@@ -187,10 +187,10 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
             </button>
           )}
         />
-        {st.state === "live" && reply && <CardQuestion>{t("assistant-handoffcard.question_reply")}</CardQuestion>}
+        {st.state === "live" && reply && <CardQuestion>{t("assistant-handoffcard.question_send_back")}</CardQuestion>}
       </div>
       <CardBlock tone={st.state === "sent" ? "sent" : resolved && st.state !== "failed" ? "settled" : "neutral"} labelId={headingId}
-        label={<><Icon name={icon} size={12} className={cx("shrink-0", ink)} /><span className={cx("min-w-0 truncate", ink)}>{st.state === "live" ? t(reply ? "assistant-handoffcard.goes_out" : "assistant-handoffcard.conclusion") : heading}</span></>}>
+        label={<><Icon name={icon} size={12} className={cx("shrink-0", ink)} /><span className={cx("min-w-0 truncate", ink)}>{st.state === "live" ? t(reply ? "assistant-handoffcard.reply_as_you" : "assistant-handoffcard.conclusion", { title: card.title }) : heading}</span></>}>
         {live && reply ? (
           <>
             <textarea

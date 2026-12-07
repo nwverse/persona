@@ -28,6 +28,5 @@
   "mentions_sent": "@ mentioned:",
   "head_reply": "Waiting for you to send",
   "head_other": "Waiting for your OK",
-  "question_reply": "Reply like this?",
-  "goes_out": "What goes out"
+  "question_send_back": "Send this back?"
 }
