@@ -2,7 +2,11 @@
 (GET / POST /api/v1/modules/personal-todos/items, GET / PATCH /items/{id}, GET /calendar) over a few made-up items
 around today, one done, one a task with a personal schedule, one without a date, and the hello's `modules` and
 `module.personal-todos`. With MOCK_CORE_TASKS=1 the clients show Personal To-dos beside Tasks. Edits change the items
-until /mock/reset."""
+until /mock/reset.
+
+=off and =restart: the module not loaded yet (#24893), the hello's `modules` without it: switched off, or switched on
+and waiting for the assistant's restart (GET / PUT /api/v1/assistant/modules). POST /api/v1/managers/{id}/restart
+loads it three seconds later, after which a new hello names it and its routes answer."""
 import copy
 import os
 from datetime import datetime, timedelta, timezone
@@ -55,13 +59,48 @@ def _calendar_day(item):
 
 
 def register(d):
-    d.help("MOCK_PERSONAL_TODOS=1  Personal To-dos module routes and items around today (#24892); with MOCK_CORE_TASKS=1 beside Tasks")
+    d.help("MOCK_PERSONAL_TODOS=1|off|restart  Personal To-dos module routes and items around today (#24892), with MOCK_CORE_TASKS=1 beside Tasks; off / restart: not loaded yet, switched off or waiting for a restart, which loads it (#24893)")
     if not MODE:
         return
 
-    d.feature("modules", "module.personal-todos")
-    state = {"items": _items()}
-    d.on_reset(lambda: state.update(items=_items()))
+    state = {"items": _items(), "enabled": MODE != "off", "up": MODE not in ("off", "restart"), "at": None}
+
+    def up():
+        if not state["up"] and state["at"] is not None and datetime.now().timestamp() >= state["at"]:
+            state["up"] = True
+        return state["up"]
+
+    d.feature("modules")
+    d.feature("module.personal-todos", when=up)
+    d.on_reset(lambda: state.update(items=_items(), enabled=MODE != "off", up=MODE not in ("off", "restart"), at=None))
+
+    def modules_view():
+        loaded = ["personal-todos"] if up() else []
+        return {"enabled": ["personal-todos"] if state["enabled"] else [], "disabled": [], "opt_in": ["personal-todos", "task-workspace"],
+                "loaded": loaded, "restart_required": state["enabled"] != bool(loaded)}
+
+    def switch(h, req):
+        body = req.json()
+        if body.get("module") == "personal-todos":
+            state["enabled"] = body.get("state") == "enabled"
+        h.send_json(modules_view())
+
+    def restart(h, req):
+        if state["enabled"]:
+            state["at"] = datetime.now().timestamp() + 3
+        h.send_json({"ok": True, "manager": req.match["id"]})
+
+    d.route("GET", r"/api/v1/assistant/modules", lambda h, req: h.send_json(modules_view()))
+    d.route("PUT", r"/api/v1/assistant/modules", switch)
+    d.route("POST", r"/api/v1/managers/(?P<id>[^/]+)/restart", restart)
+
+    def served(handler):
+        """The module's routes answer only once it is loaded, as the real assistant's do."""
+        def answer(h, req):
+            if not up():
+                return h.send_json({"error": "not found", "code": "not_found"}, 404)
+            return handler(h, req)
+        return answer
 
     def find(item_id):
         return next((x for x in state["items"] if x["id"] == item_id), None)
@@ -122,8 +161,8 @@ def register(d):
         zone = datetime.now().astimezone().tzname() or "UTC"
         h.send_json({"time_zone": zone, "entries": copy.deepcopy(entries)})
 
-    d.route("GET", PREFIX + r"/items", listed)
-    d.route("POST", PREFIX + r"/items", create)
-    d.route("GET", PREFIX + r"/items/(?P<id>[^/?]+)", one)
-    d.route("PATCH", PREFIX + r"/items/(?P<id>[^/?]+)", edit)
-    d.route("GET", PREFIX + r"/calendar", calendar)
+    d.route("GET", PREFIX + r"/items", served(listed))
+    d.route("POST", PREFIX + r"/items", served(create))
+    d.route("GET", PREFIX + r"/items/(?P<id>[^/?]+)", served(one))
+    d.route("PATCH", PREFIX + r"/items/(?P<id>[^/?]+)", served(edit))
+    d.route("GET", PREFIX + r"/calendar", served(calendar))
