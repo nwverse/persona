@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -60,14 +61,14 @@ const DismissedCleared = "cleared"
 func (ix Interaction) AskedWithoutWaiting() bool { return ix.ToolName == "ask_user" && ix.Resumable }
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
-// options, a to-do's row): a question card with exactly one question, options to choose from and no fields to fill in,
+// options, a to-do's row): a question card with exactly one question, options to choose from and no fields or visual evidence,
 // not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
 // cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
 // is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
 // checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		ix.Private || ix.cannotUndo() {
+		len(ix.ContextView) > 0 || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -102,6 +103,15 @@ const (
 	CodexAnswerGone   = "codex_answer_gone"
 	AnswerQueued      = "queued"
 	AnswerUnconfirmed = "unconfirmed"
+)
+
+// ReviewKind distinguishes independent code review cards from plan and decision second-opinion cards.
+type ReviewKind string
+
+const (
+	ReviewKindCode     ReviewKind = "code"
+	ReviewKindPlan     ReviewKind = "plan"
+	ReviewKindDecision ReviewKind = "decision"
 )
 
 // GatedCommandRisk is the node's static assessment for display on a permission card.
@@ -164,6 +174,9 @@ type Interaction struct {
 	ToolUseID      string     `json:"tool_use_id,omitempty"`
 	Questions      []Question `json:"questions,omitempty"`
 	Plan           string     `json:"plan,omitempty"`
+	// ContextView is optional read-only UI v14 evidence validated and attached by the manager's ask_user tool.
+	// Older clients ignore it and still decode the ordinary question and its options.
+	ContextView wire.ContextViewJSON `json:"context_view,omitempty"`
 	// An explicit independent session review (tool persona_session_review) keeps the report beside its ordinary
 	// question-card fallback. Older clients ignore these additive fields and retain every other card's decoding.
 	ReviewReport        string          `json:"review_report,omitempty"`
@@ -172,6 +185,8 @@ type Interaction struct {
 	ReviewerSessionID   string          `json:"reviewer_session_id,omitempty"`
 	ReviewerLauncher    string          `json:"reviewer_launcher,omitempty"`
 	ReviewerModel       string          `json:"reviewer_model,omitempty"`
+	ReviewKind          ReviewKind      `json:"review_kind,omitempty"`
+	ReviewContentHash   string          `json:"review_content_hash,omitempty"`
 	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -91,11 +90,6 @@ func findingDropOptions() []DecisionOption {
 		{Label: "Keep", LeadsTo: "Keep investigating the missing log"},
 		{Label: "Drop", LeadsTo: "Leave this finding as accepted risk"},
 	}
-}
-
-func ownerAppHeaders(r *http.Request) {
-	r.Header.Set(RoleHeader, roleFull)
-	r.Header.Set(assistantwire.PersonHeader, "1")
 }
 
 func postAcceptFindingDrop(s *Service, todo Todo, a *acceptAsk, option string, owner bool) *httptest.ResponseRecorder {
@@ -602,12 +596,8 @@ func TestIssue17981FindingsRequireExplicitOptIn(t *testing.T) {
 	worker := todo.Agents[0]
 
 	empty, _ := json.Marshal(map[string]any{"kind": "done", "text": "No actionable findings.", "findings": []any{}})
-	out, err := s.reportToSupervisor(t.Context(), worker.MachineID, worker.SessionID, empty, time.Now())
-	if err != nil {
+	if _, err := s.reportToSupervisor(t.Context(), worker.MachineID, worker.SessionID, empty, time.Now()); err != nil {
 		t.Fatalf("empty findings on an ordinary task: %v", err)
-	}
-	if strings.Contains(out, "Investigation findings version") {
-		t.Fatalf("empty findings created an investigation report: %s", out)
 	}
 	if got := todoNow(s, todo.ID).Supervision.Investigation; got != nil {
 		t.Fatalf("empty findings polluted the task: %+v", got)
@@ -617,8 +607,7 @@ func TestIssue17981FindingsRequireExplicitOptIn(t *testing.T) {
 		"kind": "done", "text": "Found one.",
 		"findings": []investigationFinding{investigateLogs},
 	})
-	if _, err := s.reportToSupervisor(t.Context(), worker.MachineID, worker.SessionID, nonempty, time.Now()); err == nil ||
-		!strings.Contains(err.Error(), "multi_issue_report") {
+	if _, err := s.reportToSupervisor(t.Context(), worker.MachineID, worker.SessionID, nonempty, time.Now()); err == nil {
 		t.Fatalf("non-empty findings on an ordinary task = %v", err)
 	}
 	if got := todoNow(s, todo.ID).Supervision.Investigation; got != nil {

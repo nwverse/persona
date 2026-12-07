@@ -330,7 +330,7 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 					t.Errorf("%s list phase = %q, wait = %+v, want %q with no wait", row.Title, row.Phase, row.Wait, want)
 				}
 				detail := decodeTaskReply[taskDetails](t, e.must(http.MethodGet, "/api/v1/tasks/"+row.ID.String(), ""))
-				if detail.Task.TaskSummary != row {
+				if !bytes.Equal(mustJSON(detail.Task.TaskSummary), mustJSON(row)) { // by value: Idle is a pointer (#24352)
 					t.Errorf("%s detail summary = %+v, list summary = %+v", row.Title, detail.Task.TaskSummary, row)
 				}
 			}
@@ -383,10 +383,7 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 	if _, err := dbase.TaskLinks().CreateLink(ctx, link); err != nil {
 		t.Fatal(err)
 	}
-	gate, err := e.s.AddTodoBlocker(ctx, task.ID, todoBlockerKindTodoDone, prerequisite.ID, "{}")
-	if err != nil || gate == nil {
-		t.Fatalf("add gate: %v, %v", gate, err)
-	}
+	gate := mustAddTodoBlocker(t, ctx, e.s, task.ID, todoBlockerKindTodoDone, prerequisite.ID, "{}")
 	brief, err := e.s.putTaskBrief(ctx, briefRecord{Goal: task.Title, StartedBy: briefByOwner, DoneWhen: []string{"Record the results"}}, task.ID)
 	if err != nil {
 		t.Fatal(err)

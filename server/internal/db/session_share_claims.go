@@ -103,6 +103,44 @@ func (d *DB) SessionShareClaimCandidate(ctx context.Context, machine, session st
 	return &c, nil
 }
 
+// AdminSessionClaimCandidates returns bounded pending-claim candidate rows for
+// one authority (optionally narrowed to a single machine) in a single query,
+// excluding sessions that already have immutable ownership.
+func (d *DB) AdminSessionClaimCandidates(ctx context.Context, issuer, machine string) ([]SessionShareClaimCandidate, error) {
+	if issuer == "" {
+		return []SessionShareClaimCandidate{}, nil
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if machine != "" {
+		rows, err = d.pool.Query(ctx,
+			`SELECT c.machine_id,c.session_id,c.issuer,c.candidate_subject::text,c.incarnation,c.assignment_generation,c.creation_id,c.recorded_at
+			 FROM session_share_claim_candidates c
+			 WHERE c.issuer=$1 AND c.machine_id=$2
+			   AND NOT EXISTS (SELECT 1 FROM session_share_ownership o WHERE o.machine_id=c.machine_id AND o.session_id=c.session_id)
+			 ORDER BY c.recorded_at DESC, c.session_id
+			 LIMIT 5000`, issuer, machine)
+	} else {
+		rows, err = d.pool.Query(ctx,
+			`SELECT c.machine_id,c.session_id,c.issuer,c.candidate_subject::text,c.incarnation,c.assignment_generation,c.creation_id,c.recorded_at
+			 FROM session_share_claim_candidates c
+			 WHERE c.issuer=$1
+			   AND NOT EXISTS (SELECT 1 FROM session_share_ownership o WHERE o.machine_id=c.machine_id AND o.session_id=c.session_id)
+			 ORDER BY c.recorded_at DESC, c.machine_id, c.session_id
+			 LIMIT 5000`, issuer)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (SessionShareClaimCandidate, error) {
+		var c SessionShareClaimCandidate
+		err := r.Scan(&c.Machine, &c.SessionID, &c.Issuer, &c.CandidateSubject, &c.Incarnation, &c.Generation, &c.CreationID, &c.RecordedAt)
+		return c, err
+	})
+}
+
 // ConfirmSessionClaim atomically promotes a pending-claim candidate to immutable
 // session_share_ownership with a candidate_device audit row, serialized against
 // AttributeSession via the same session advisory lock.
@@ -297,6 +335,133 @@ func (d *DB) VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID,
 			`UPDATE share_delegation_turns SET claim_count = claim_count + 1
 			 WHERE token_hash=$1 AND claim_count < max_claims AND revoked_at IS NULL AND expires_at > now()`,
 			hash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return nil
+		}
+		out = ShareDelegationTurnIdentity{
+			Issuer:          row.issuer,
+			CredentialID:    row.credID,
+			OwnerSubject:    row.ownerSubject,
+			BindingRevision: row.bindingRev,
+			AdmissionID:     row.admissionID,
+		}
+		verified = true
+		return nil
+	})
+	return out, verified, err
+}
+
+// SharePlanStartGrant is a one-time, short-lived center-hub grant minted when
+// an enrolled owner device personally taps Start on a task plan card (Step 2).
+type SharePlanStartGrant struct {
+	RawToken        string
+	ManagerID       string
+	PlanID          string
+	TaskIndex       int
+	TodoID          string
+	Issuer          string
+	CredentialID    string
+	OwnerSubject    string
+	BindingRevision int64
+	AdmissionID     string
+	ExpiresAt       time.Time
+}
+
+// PutSharePlanStartGrants atomically persists the SHA-256 hashes of one-time
+// plan-item grants issued for a single owner plan-card Start click.
+func (d *DB) PutSharePlanStartGrants(ctx context.Context, grants []SharePlanStartGrant) error {
+	if len(grants) == 0 {
+		return nil
+	}
+	for _, g := range grants {
+		if g.RawToken == "" || g.ManagerID == "" || g.PlanID == "" || g.TaskIndex < 0 || g.TodoID == "" ||
+			g.Issuer == "" || g.CredentialID == "" || g.OwnerSubject == "" || g.BindingRevision < 1 || g.AdmissionID == "" {
+			return ErrOwnerAdmission
+		}
+	}
+	_, _ = d.pool.Exec(ctx, `DELETE FROM share_plan_start_grants WHERE expires_at <= now() - interval '1 hour'`)
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		for _, g := range grants {
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO share_plan_start_grants(
+				     token_hash,manager_id,plan_id,task_index,todo_id,
+				     issuer,credential_id,owner_subject,binding_revision,admission_id,expires_at)
+				 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+				shareDelegationHash(g.RawToken), g.ManagerID, g.PlanID, g.TaskIndex, g.TodoID,
+				g.Issuer, g.CredentialID, g.OwnerSubject, g.BindingRevision, g.AdmissionID, g.ExpiresAt,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ConsumeSharePlanStartGrant atomically validates and single-use consumes a
+// Step 2 plan-item grant, performing live device revocation (device_tokens FOR
+// SHARE) and owner_bindings liveness checks inside the same transaction.
+func (d *DB) ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (ShareDelegationTurnIdentity, bool, error) {
+	var out ShareDelegationTurnIdentity
+	if rawToken == "" || managerID == "" || planID == "" || taskIndex < 0 || todoID == "" || issuer == "" || machineID == "" {
+		return out, false, nil
+	}
+	hash := shareDelegationHash(rawToken)
+	verified := false
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		var row struct {
+			managerID, planID, todoID                 string
+			taskIndex                                 int
+			issuer, credID, ownerSubject, admissionID string
+			bindingRev                                int64
+			active                                    bool
+		}
+		err := tx.QueryRow(ctx,
+			`SELECT manager_id,plan_id,task_index,todo_id,
+			        issuer,credential_id,owner_subject::text,binding_revision,admission_id,
+			        (consumed_at IS NULL AND expires_at > now())
+			 FROM share_plan_start_grants WHERE token_hash=$1 FOR UPDATE`,
+			hash).Scan(
+			&row.managerID, &row.planID, &row.taskIndex, &row.todoID,
+			&row.issuer, &row.credID, &row.ownerSubject, &row.bindingRev, &row.admissionID,
+			&row.active)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !row.active || row.managerID != managerID || row.planID != planID ||
+			row.taskIndex != taskIndex || row.todoID != todoID || row.issuer != issuer {
+			return nil
+		}
+		var role, kind string
+		err = tx.QueryRow(ctx,
+			`SELECT role,kind FROM device_tokens WHERE id=$1 AND revoked_at IS NULL FOR SHARE`,
+			row.credID).Scan(&role, &kind)
+		if errors.Is(err, pgx.ErrNoRows) || !ordinaryOwnerCredential(role, kind) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		binding, err := bindingIn(ctx, tx, issuer, row.credID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if binding.Subject == nil || binding.Revoked || *binding.Subject != row.ownerSubject || binding.Revision != row.bindingRev {
+			return nil
+		}
+		tag, err := tx.Exec(ctx,
+			`UPDATE share_plan_start_grants
+			 SET consumed_at=now(), consumed_machine_id=$2
+			 WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at > now()`,
+			hash, machineID)
 		if err != nil {
 			return err
 		}

@@ -1,0 +1,48 @@
+test "shows this Mac's settings" {
+    handle("appear")
+    advance(20)
+    expect(state("settings").hub == "https://hub.example.com:18662")
+}
+
+test "a switch asks the app to change the setting" {
+    handle("appear")
+    advance(20)
+    tap("switch-launchAtLogin")
+    advance(20)
+    expectCall("app.setSetting", args: ["launchAtLogin", true])
+}
+
+test "sign out asks first" {
+    tap("sign-out")
+    expect(element("sign-out-dialog").exists)
+    tap("cancel-sign-out")
+    expect(!element("sign-out-dialog").exists)
+    expectCall("app.signOut", count: 0)
+}
+
+test "dictation shows its key, language and permissions" {
+    handle("appear")
+    advance(20)
+    expect(element("dictation-key").exists)
+    expect(element("dictation-language").exists)
+    expect(element("granted-microphone").exists)
+    expect(element("grant-accessibility").exists)
+}
+
+test "choosing a dictation key stores its name" {
+    handle("appear")
+    advance(20)
+    select("dictation-key", 2)
+    advance(20)
+    expectCall("app.setSetting", args: ["dictationKey", "function"])
+}
+
+test "grant asks for that permission" {
+    handle("appear")
+    advance(20)
+    expect(element("grant-accessibility").exists)
+    handle("grant", args: ["accessibility"])
+    advance(20)
+    expectCall("app.requestDictationPermission", args: ["accessibility"])
+    expect(element("granted-accessibility").exists)
+}

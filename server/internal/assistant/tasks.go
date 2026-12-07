@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -129,9 +131,10 @@ type PlanTask struct {
 	Ultracode *bool `json:"ultracode,omitempty"`
 	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
 	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
-	AgyMode          *string `json:"agy_mode,omitempty"`
-	Readonly         bool    `json:"readonly,omitempty"`
-	MultiIssueReport bool    `json:"multi_issue_report,omitempty"`
+	AgyMode             *string `json:"agy_mode,omitempty"`
+	Readonly            bool    `json:"readonly,omitempty"`
+	ReadonlyScopeChange bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
+	MultiIssueReport    bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested bool `json:"user_requested,omitempty"`
@@ -345,11 +348,11 @@ type PlanTask struct {
 // Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
 // Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior in either mode.
 func (t *PlanTask) normalizeReadonlyPermission(mode string) {
+	if t.Readonly {
+		t.Capability = "readonly"
+	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = "plan"
-		if mode == readonlyPrompt {
-			t.Permission = "default"
-		}
+		t.Permission = taskapp.ReadonlyPermission(mode == readonlyPrompt, t.CallerPermission)
 	}
 }
 
@@ -819,7 +822,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 			if err != nil || !inserted {
 				return FeedItem{}, true, err
 			}
-		} else if err := st.AppendFeed(ctx, row); err != nil {
+		} else if err := topicprogress.AppendFeed(ctx, st, row, body); err != nil {
 			if have, lookErr := st.FeedItem(ctx, id); once && lookErr == nil && have != nil {
 				return FeedItem{}, false, nil // written meanwhile by another look at the same turn
 			}
@@ -1463,6 +1466,7 @@ func (s *Service) taskRoutes() {
 			s.writePlanStartErr(w, r, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(ctx, p, modapi.SecondOpinionActionApprovedAsIs)
 		out := map[string]any{"plan": s.planWithSpace(r.Context(), p)}
 		if p.State == planDismissed && p.Resolution == planResolutionCovered {
 			out["auto_covered"] = true
@@ -1490,6 +1494,7 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
+		s.recordSecondOpinionPlanOutcome(r.Context(), p, modapi.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
