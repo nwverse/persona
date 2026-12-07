@@ -42,9 +42,10 @@ function draw(open: boolean, onClose = vi.fn(), chats: Session[] = []) {
   return onClose;
 }
 
-/** A conversation as the hub lists it, with only what a row reads. */
+/** A conversation as the hub lists it, with only what a row reads. The times are set apart on purpose: the panel lists
+ *  them newest first, and equal times would leave the rows in whatever order the clock happened to give them. */
 function chat(id: string, title: string, extra: Partial<Session> = {}): Session {
-  return { machine_id: "m1", session_id: id, title, assistant: true, updated_at: new Date().toISOString(), ...extra } as Session;
+  return { machine_id: "m1", session_id: id, title, assistant: true, updated_at: "2026-12-01T10:00:00Z", ...extra } as Session;
 }
 
 describe("All Persona chats beside the sidebar", () => {
@@ -72,9 +73,9 @@ describe("All Persona chats beside the sidebar", () => {
 
   it("carries each row's state and what opened it, as the sidebar row beside it does (#25035)", () => {
     draw(true, vi.fn(), [
-      chat("a", "群里的需求", { origin: "lark_agent" }),
-      chat("b", "晨间简报", { origin: "task", state: "unread" }),
-      chat("c", "给物业的报修邮件", { origin: "user" }),
+      chat("a", "群里的需求", { origin: "lark_agent", updated_at: "2026-12-01T10:03:00Z" }),
+      chat("b", "晨间简报", { origin: "task", state: "unread", updated_at: "2026-12-01T10:02:00Z" }),
+      chat("c", "给物业的报修邮件", { origin: "user", updated_at: "2026-12-01T10:01:00Z" }),
     ]);
     const rows = panel()!.querySelectorAll<HTMLElement>('[role="option"]');
     expect(rows).toHaveLength(3);
