@@ -193,7 +193,6 @@ import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
 import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
-import { PinnedCardSlot } from "./PinnedCardSlot";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
 import type { ReturnPosition } from "./PinnedAnchorBar";
 import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../lib/message-pins";
@@ -654,7 +653,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing });
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
-  const clearTarget = useStore((s) => s.machines.find((m) => m.id === displayMachineId));
+  const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
+  const clearTargetSupport = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.session_clear);
+  const clearTarget = useMemo(
+    () => clearTargetOnline === undefined ? undefined : { online: clearTargetOnline, session_clear: clearTargetSupport },
+    [clearTargetOnline, clearTargetSupport],
+  );
   const canUseSessionClear = !assistant && !readOnlySession && !archivedHere;
   const sessionClearAvailable = canUseSessionClear && canClearTerminalSession(session, hubFeatures, clearTarget);
   const [sessionClearingKey, setSessionClearingKey] = useState<string>();
@@ -4102,7 +4106,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && !notFound && <PinnedCardSlot conversation={sid} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
           key={`${mid}/${sid}`}
