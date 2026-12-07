@@ -136,6 +136,13 @@ func (c *Component) priceOf(id string) *proto.ModelPrice {
 	return nil
 }
 
+// UpkeepLoop runs the component's own loops until ctx ends: each machine's launchers' health (HealthLoop, in this
+// goroutine) and the reference prices (ReferencePricesLoop). The root starts it as one, so it gains no line for them.
+func (c *Component) UpkeepLoop(ctx context.Context) {
+	go c.ReferencePricesLoop(ctx)
+	c.HealthLoop(ctx)
+}
+
 // ReferencePricesLoop keeps the reference prices until ctx ends: the stored list at once, then a read a minute after
 // start and once a day, a failed one tried again sooner (referenceReads).
 func (c *Component) ReferencePricesLoop(ctx context.Context) {
