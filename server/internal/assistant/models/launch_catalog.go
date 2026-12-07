@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -26,7 +28,7 @@ func (d ExecDecl) launchFacts() (launch.LaunchFacts, bool) {
 }
 
 func (d ExecDecl) factsSnapshot() assistantwire.LaunchFactsSnapshot {
-	var snap assistantwire.LaunchFactsSnapshot
+	snap := assistantwire.LaunchFactsSnapshot{ReadonlyUnsupported: d.readonlyUnsupported}
 	for _, name := range slices.Sorted(maps.Keys(d.Runtimes)) {
 		snap.Runtimes = append(snap.Runtimes, d.Runtimes[name])
 	}
@@ -124,9 +126,25 @@ func FormatLaunchFailure(f launch.Fail, lang i18n.Lang, reqArgs ...string) error
 	if len(reqArgs) > 1 {
 		rawModel = reqArgs[1]
 	}
+	return formatLaunchFailure(f, lang, asked, rawModel, nil)
+}
+
+func formatLaunchFailure(f launch.Fail, lang i18n.Lang, asked, rawModel string, decl *ExecDecl) error {
 	d := launchadapt.InspectFailure(f)
+	var launchers []string
+	if decl != nil && d.BlockReason == "readonly_unsupported" && d.Runtime == "codex" {
+		launchers = []string{}
+		blocked := decl.readonlyUnsupported[string(d.Machine)]
+		for _, alias := range decl.Aliases {
+			if alias.Spec.Runtime == d.Runtime && !slices.Contains(blocked, alias.Name) && slices.ContainsFunc(d.Alternatives, func(a assistantwire.LaunchAlternative) bool {
+				return a.Runtime == alias.Spec.Runtime && a.Channel == alias.Spec.Channel
+			}) {
+				launchers = append(launchers, alias.Name)
+			}
+		}
+	}
 	err := launchadapt.FormatFailureWithContext(f, assistantwire.LaunchFailureContext{
-		Lang: string(lang), Asked: asked, RawModel: rawModel, AgentLabel: KindName(d.Runtime),
+		Lang: string(lang), Asked: asked, RawModel: rawModel, AgentLabel: KindName(d.Runtime), ReadonlyLaunchers: launchers,
 	})
 	if d.Code == assistantwire.LaunchFailMachineUnavailable && d.BlockReason == "offline" {
 		return fmt.Errorf("%w: %s", apierr.ErrOffline, err.Error())
@@ -136,6 +154,21 @@ func FormatLaunchFailure(f launch.Fail, lang i18n.Lang, reqArgs ...string) error
 
 func FormatLaunchNotices(r assistantwire.ResolvedLaunchWire, lang i18n.Lang) string {
 	return launchadapt.FormatNoticesForReceipt(r, string(lang)).Text
+}
+
+// PreflightUnplacedTask validates the draft and refuses a known read-only conflict before the task is queued.
+func (c *Component) PreflightUnplacedTask(ctx context.Context, in assistantwire.LaunchDraftInput, lang i18n.Lang) error {
+	if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(in)); df != nil {
+		return FormatLaunchFailure(df, lang)
+	}
+	if strings.TrimSpace(in.Launcher) != "" {
+		_, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{Draft: in, DraftFn: launchadapt.DraftFromTaskPlan, Lang: lang})
+		var refusal *rpc.Error
+		if errors.As(err, &refusal) && refusal.Code == "readonly_unsupported" {
+			return err
+		}
+	}
+	return nil
 }
 
 type LaunchResolveReq struct {
@@ -281,8 +314,12 @@ func (c *Component) hydrateExecDeclTarget(
 				d.machineChannels[machine] = map[string]proto.ChannelSupply{}
 			}
 			items := make([]assistantwire.LiveLauncherInput, 0, len(list))
+			delete(d.readonlyUnsupported, machine)
 			for _, l := range list {
 				rt := snapshotRuntime(l)
+				if rt == "codex" && l.ReadonlyUnsupported {
+					d.readonlyUnsupported[machine] = append(d.readonlyUnsupported[machine], l.Name)
+				}
 				ch, kind := snapshotChannel(l, rt)
 				if existing, ok := d.Alias(l.Name); l.Source == "persona" && ok {
 					ch, kind = existing.Spec.Channel, proto.ChannelManaged
@@ -342,6 +379,16 @@ func companionRuns(list []proto.LauncherEnvelope, name string, managed bool) boo
 	}
 	return slices.ContainsFunc(list, func(l proto.LauncherEnvelope) bool {
 		return l.Name == name && l.Agent == "agy" && compat.Source(l.Source) == proto.HostAgy
+	})
+}
+
+// runtimeRuns: a runtime on the node owns its agy launcher name (the list names that runtime as the source, as for
+// Antigravity ACP; node runtimes_registry.go), so the launcher starts there and not in a pane, and the runtime holds
+// plan itself, as it does for a managed launcher. A shell or PATH entry with the same name still shadows it
+// (shellLauncherShadows).
+func runtimeRuns(list []proto.LauncherEnvelope, name string) bool {
+	return slices.ContainsFunc(list, func(l proto.LauncherEnvelope) bool {
+		return l.Name == name && l.Agent == "agy" && RuntimeSource(l.Source)
 	})
 }
 
@@ -468,7 +515,9 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	}
 	d := c.ExecDeclOf(ctx, true, "", preloaded)
 	wantModel := cmp.Or(selModel, spaceDefs.Model, modelDefs.Model)
-	wantRO := draftIn.ReadonlyWork || draftIn.Capability == "readonly" || draftIn.LegacyPermissionMode == "plan" || modelDefs.Capability == "plan"
+	wantRO := draftIn.ReadonlyWork || draftIn.Capability == "readonly" || draftIn.LegacyPermissionMode == "plan" ||
+		presetPerm == "plan" || presetPerm == "readonly" || spaceDefs.Capability == "plan" || spaceDefs.Capability == "readonly" ||
+		modelDefs.Capability == "plan" || modelDefs.Capability == "readonly" || req.Caller.Ceiling == "readonly"
 	aliases := []string{draftIn.Launcher, presetLauncher, spaceDefs.Launcher, modelDefs.Launcher}
 	if strings.TrimSpace(draftIn.Runtime) != "" && selLauncher == "" {
 		aliases = append(aliases, draftIn.Runtime)
@@ -493,6 +542,21 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			d.Machines[targetMachine] = mr
 		}
 		swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteDesktop, Machine: targetName, From: defDesktop, Model: strings.TrimSpace(draftIn.Model), Lang: string(lang)})
+	}
+	if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); personStart(ctx) && selLauncher == "" && draftIn.Runtime == "" && draftIn.Channel == "" &&
+		defL != "" && hasTargetDev && !hostRuntime && len(swapNotes) == 0 {
+		// New Agent kept the default, which a sign-in check found signed out here: the start runs what the form showed
+		// instead (SignedInStandIn, #24277), and says so. A start no person makes is left as before: the resolver runs
+		// it on a ready channel of the same runtime, unsaid.
+		here := list
+		if r, ok := c.LauncherHealth(ctx, targetMachine, defL); ok && r.SignedOut(time.Now()) && here == nil {
+			here, _ = c.LaunchersHere(ctx, targetMachine) // not read for a plain claude default: only once it is signed out
+		}
+		if to := c.SignedInStandIn(ctx, targetMachine, defL, here); to != "" {
+			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{}, assistantwire.LaunchDefaultsInput{Launcher: to}
+			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: defL, To: to,
+				Text: i18n.T(lang, "assistant-tasks.launcher_signed_out_default", i18n.Args{"launcher": defL, "machine": targetName, "to": to})})
+		}
 	}
 	if hostRuntime && liveKnown && strings.TrimSpace(draftIn.Channel) == "" {
 		if asked := cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher); asked == "" {
@@ -594,7 +658,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)
 		caller.PromptReadonly = companionRuns(nodeLaunchers, exp, managed) ||
-			(req.AllowManagedAgyReadonly && managed && !shellLauncherShadows(nodeLaunchers, exp))
+			(req.AllowManagedAgyReadonly && (managed || runtimeRuns(nodeLaunchers, exp)) && !shellLauncherShadows(nodeLaunchers, exp))
 	}
 
 	snap := d.factsSnapshot()
@@ -604,7 +668,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		Draft: draftIn, Facts: snap, SwapNotes: swapNotes, PresetPerm: presetPerm,
 	}))
 	if rf != nil {
-		return assistantwire.ResolvedLaunchWire{}, pick, FormatLaunchFailure(rf, lang, draftIn.Launcher, draftIn.Model)
+		return assistantwire.ResolvedLaunchWire{}, pick, formatLaunchFailure(rf, lang, draftIn.Launcher, draftIn.Model, &d)
 	}
 	if !personStart(ctx) && !shellChannel && wire.Runtime == "agy" && wire.Host == "" {
 		name := cmp.Or(wire.LegacyLauncher, wire.Runtime)

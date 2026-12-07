@@ -36,6 +36,7 @@ export function ReviewChecklist({
   compact = false,
   hideWaitInfo = false,
   verificationDetails = false,
+  itemPass = false,
   wrapHeader = false,
 }: {
   todo: Todo;
@@ -43,6 +44,8 @@ export function ReviewChecklist({
   compact?: boolean;
   hideWaitInfo?: boolean;
   verificationDetails?: boolean;
+  /** Show revision-bound Pass on each row in a full task/report view. Compact conversation cards keep one footer. */
+  itemPass?: boolean;
   wrapHeader?: boolean;
 }) {
   const cachedDirectionNames = useCachedDirectionNames();
@@ -86,7 +89,7 @@ export function ReviewChecklist({
     mainConversationId: assistantMatchesTodo ? assistant?.main : undefined,
     lookup,
   };
-  const criterionRows = list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} verificationDetails={verificationDetails} />);
+  const criterionRows = list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} verificationDetails={verificationDetails} itemPass={itemPass || verificationDetails} />);
   if (verificationDetails) return list.length > 0 && (
     <DisclosureSection data-verify-drawer-checks bodyId={detailsId} lazy chevron="end"
       className="min-w-0 rounded-control border border-line text-meta"
@@ -131,7 +134,7 @@ export function ReviewChecklist({
 }
 
 /** Only an owner's current pass folds by default; unresolved or expired proof stays visible. */
-function CriterionRow({ todo, entry: c, authorCtx, verificationDetails = false }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext; verificationDetails?: boolean }) {
+function CriterionRow({ todo, entry: c, authorCtx, verificationDetails = false, itemPass = false }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext; verificationDetails?: boolean; itemPass?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
   const passed = c.mark === "met" && c.by?.trim() === "user";
@@ -161,7 +164,7 @@ function CriterionRow({ todo, entry: c, authorCtx, verificationDetails = false }
           </>}
           {c.at && <><span aria-hidden>·</span><time dateTime={c.at} title={c.at}>{formatDate(c.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></>}
         </span>}
-        {verificationDetails && <span className="ml-auto"><CriterionPassButton todo={todo} entry={c} /></span>}
+        {itemPass && <span className="ml-auto"><CriterionPassButton todo={todo} entry={c} /></span>}
       </div>
     </li>
   );

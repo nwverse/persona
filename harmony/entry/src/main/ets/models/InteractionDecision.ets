@@ -31,6 +31,7 @@ export const SECRET_HANDOFF_FEATURE: string = 'secret_handoff';
 export const SECRET_RUN_ENV_FEATURE: string = 'secret_run_env';
 export const SECRET_HANDOFF_REFUSED_CODE: string = 'secret_handoff_elsewhere';
 export const SECRET_RUN_ENV_REFUSED_CODE: string = 'secret_run_env_elsewhere';
+export const SESSION_REVIEW_TOOL: string = 'persona_session_review';
 export const DELEGATED_KEPT_MAX: number = 50;
 
 export function secretResolveFeaturesHeader(
@@ -201,6 +202,62 @@ export function interactionIsSecretRun(request: Decision): boolean {
   return request.kind === 'permission' && interactionToolName(request) === SECRET_RUN_TOOL;
 }
 
+export function interactionIsSessionReview(request: Decision): boolean {
+  return request.kind === 'question' && interactionToolName(request) === SESSION_REVIEW_TOOL;
+}
+
+export function interactionSummary(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'summary').trim();
+}
+
+export function interactionReviewKind(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_kind').trim();
+}
+
+export function interactionReviewReport(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_report');
+}
+
+export function interactionReviewCount(request: Decision): number | undefined {
+  const value = rawInteraction(request)['review_count'];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+export function interactionBlockingCount(request: Decision): number | undefined {
+  const value = rawInteraction(request)['blocking_count'];
+  return typeof value === 'number' && Number.isFinite(value as number) ? Math.trunc(value as number) : undefined;
+}
+
+export function interactionReviewerSessionId(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_session_id').trim();
+}
+
+export function interactionReviewerLauncher(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_launcher').trim();
+}
+
+export function interactionReviewerModel(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reviewer_model').trim();
+}
+
+export function interactionReviewerLabel(request: Decision): string {
+  const launcher = interactionReviewerLauncher(request);
+  const model = interactionReviewerModel(request);
+  if (launcher && model && model !== launcher) return launcher + ' (' + model + ')';
+  return launcher || model;
+}
+
+export function interactionReviewContentHash(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'review_content_hash').trim();
+}
+
+export function interactionSessionReviewUid(request: Decision): string {
+  const data = rawInteraction(request);
+  const machine = request.machine || Wire.text(data, 'machine_id');
+  const session = request.session || Wire.text(data, 'session_id');
+  return [machine, session, request.id, interactionCreatedAt(request), interactionReviewContentHash(request)].join('|');
+}
+
 export function interactionSenderOptions(request: Decision): SenderOption[] {
   if (request.kind !== 'permission') return [];
   return parseSenderOptions(rawInteraction(request)['sender_options']);
@@ -266,6 +323,7 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   const data = rawInteraction(request);
   const tool = Wire.text(data, 'tool_name');
   if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  if (request.kind === 'question' && request.contextView) return true;
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
 }
@@ -1037,6 +1095,8 @@ export function decodeInteractionDecision(input: Record<string, Object>): Decisi
   decision.status = Wire.text(input, 'status', Wire.text(interaction, 'status', 'open'));
   decision.raw = JSON.stringify(input);
   if (decision.kind === 'question') {
+    const context = Wire.object(interaction, 'context_view');
+    if (Object.keys(context).length > 0) decision.contextView = context;
     decision.fields = Wire.rows(interaction, 'questions').map((question: Record<string, Object>) =>
       decisionField(Wire.text(question, 'question'), Wire.text(question, 'question'), true,
         Wire.bool(question, 'multi_select') ? 'multi_choice' : 'choice', Wire.rows(question, 'options').map((option: Record<string, Object>) => Wire.text(option, 'label'))));

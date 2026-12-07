@@ -2,13 +2,15 @@
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
 import { Fragment, memo, useContext, useId, useMemo, useState } from "react";
 import { field, itemPlan, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
-import { interruption, todoStatus } from "../../lib/todos";
+import { interruption, isSupersededFailedStart, todoStatus } from "../../lib/todos";
+import { supersededFailedStarts, supersededFailedStartTargets, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
 import { stateCount } from "../../lib/state-labels";
 import { taskPlacementWait } from "../../lib/start-retry";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
 import { cx } from "../../ui/atoms";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import {
@@ -24,13 +26,10 @@ import {
   type Handoff,
 } from "./Handoff";
 
-/** Maximum urgent attention cards surfaced directly beneath a collapsed summary bar. */
-export const HANDOFF_MAX_SURFACED = 2;
-
 /** Live summary bucket of a single hand-off card, mirroring HandoffCard's own precedence. */
-export type HandoffBucket = "failed" | "interrupted" | "needs_you" | "starting" | "working" | "done";
+export type HandoffBucket = "failed" | "interrupted" | "needs_you" | "starting" | "working" | "done" | "covered";
 
-export function handoffLiveBucket(h: Handoff, s: State): HandoffBucket {
+export function handoffLiveBucket(h: Handoff, s: State, superseded?: ReadonlySet<string>): HandoffBucket {
   if (h.mid && h.sid) {
     const session = sessionIn(s, h.mid, h.sid);
     const closed = Boolean(h.todo && s.todos.find((x) => x.id === h.todo)?.done_at);
@@ -42,9 +41,15 @@ export function handoffLiveBucket(h: Handoff, s: State): HandoffBucket {
     if (phase === "working") return "working";
     return "done";
   }
-  if (h.failure) return "failed";
+  if (h.covered) return "covered";
+  const todoItem = h.todo ? s.todos.find((x) => x.id === h.todo) : undefined;
+  if (todoItem && isSupersededFailedStart(todoItem)) return "covered";
+  if (h.failure) {
+    if (h.todo && (superseded ?? supersededFailedStarts(s.todos, Date.now())).has(h.todo)) return "covered";
+    return "failed";
+  }
   if (h.ended) return "done";
-  if (h.todo && s.todos.find((x) => x.id === h.todo)?.done_at) return "done";
+  if (todoItem?.done_at) return "done";
   return "starting";
 }
 
@@ -55,7 +60,7 @@ export interface HandoffSummarySegment {
   tone: "danger" | "attention" | "muted";
 }
 
-const BUCKET_ORDER: readonly HandoffBucket[] = ["failed", "interrupted", "needs_you", "starting", "working", "done"];
+const BUCKET_ORDER: readonly HandoffBucket[] = ["failed", "interrupted", "needs_you", "starting", "working", "done", "covered"];
 
 function summarySegment(bucket: HandoffBucket, count: number): HandoffSummarySegment {
   switch (bucket) {
@@ -71,12 +76,14 @@ function summarySegment(bucket: HandoffBucket, count: number): HandoffSummarySeg
       return { bucket, count, label: stateCount("working", count), tone: "muted" };
     case "done":
       return { bucket, count, label: stateCount("done", count), tone: "muted" };
+    case "covered":
+      return { bucket, count, label: t("assistant-tasks.multi_handoff_covered", { count }), tone: "muted" };
   }
 }
 
 /** Ordered non-zero live status breakdown segments for a collapsed hand-off group, urgent states first. */
 export function handoffStatusSummary(buckets: readonly HandoffBucket[]): HandoffSummarySegment[] {
-  const counts: Record<HandoffBucket, number> = { failed: 0, interrupted: 0, needs_you: 0, starting: 0, working: 0, done: 0 };
+  const counts: Record<HandoffBucket, number> = { failed: 0, interrupted: 0, needs_you: 0, starting: 0, working: 0, done: 0, covered: 0 };
   for (const b of buckets) counts[b]++;
   const out: HandoffSummarySegment[] = [];
   for (const bucket of BUCKET_ORDER) {
@@ -85,28 +92,16 @@ export function handoffStatusSummary(buckets: readonly HandoffBucket[]): Handoff
   return out;
 }
 
-/** Up to HANDOFF_MAX_SURFACED urgent cards (failed / interrupted / needs_you) to keep visible while collapsed, with
- *  failures and interruptions prioritized ahead of needs_you and relative order preserved within each tier. */
-export function surfacedAttentionHandoffs(handoffs: readonly Handoff[], buckets: readonly HandoffBucket[], max = HANDOFF_MAX_SURFACED): Handoff[] {
-  const critical: Handoff[] = [];
-  const waiting: Handoff[] = [];
-  for (let i = 0; i < handoffs.length; i++) {
-    const b = buckets[i];
-    if (b === "failed" || b === "interrupted") critical.push(handoffs[i]!);
-    else if (b === "needs_you") waiting.push(handoffs[i]!);
-  }
-  return [...critical, ...waiting].slice(0, max);
-}
+/** How many of a group's rows show before **Show all N** (P6 N3, the owner 2026-12-06): a long dispatch keeps the chat
+ *  readable, and the head's counts say what the rest are doing. */
+export const HANDOFF_ROWS_SHOWN = 5;
 
-function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]; groupKey: string; carriedOver?: boolean }) {
+/** The tasks a handover carried into this conversation (the main conversation's handover): one row that opens to them,
+ *  folded at first, each with its task's own state. Not progress the conversation started, so not P6's group. */
+function CarriedOverGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
   const groupState = useContext(HandoffGroupStateContext);
   const [expanded, setExpanded] = useState(() => groupState?.get(groupKey) ?? false);
   const listId = useId();
-  // Primitive string selector so unrelated store pushes never re-render the summary group.
-  const bucketKey = useStore((s) => carriedOver ? "" : handoffs.map((h) => handoffLiveBucket(h, s)).join(","));
-  const buckets = bucketKey ? (bucketKey.split(",") as HandoffBucket[]) : [];
-  const segments = handoffStatusSummary(buckets);
-  const surfaced = expanded ? [] : surfacedAttentionHandoffs(handoffs, buckets);
   const toggle = () => {
     setExpanded((prev) => {
       const next = !prev;
@@ -115,7 +110,6 @@ function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
     });
   };
   return (
-    // one card: the summary as its head, the hand-offs as its rows (no card inside a card, the owner 2026-12-04)
     <div data-handoff-cards={handoffs.length} data-handoff-group={expanded ? "expanded" : "collapsed"} className="w-full min-w-0 overflow-hidden rounded-card bg-surface shadow-card">
       <button
         type="button"
@@ -123,63 +117,130 @@ function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
         onClick={toggle}
-        className="group flex w-full min-w-0 items-center gap-3 px-3.5 py-3 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:bg-hover"
+        className="group flex min-h-11 w-full min-w-0 items-center gap-3 px-3.5 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:bg-hover"
       >
-        {!carriedOver && (
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-2">
-            <Icon name="layers" size={15} stroke={2} />
-          </span>
-        )}
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="min-w-0 truncate text-sm leading-5 font-semibold text-ink tabular-nums">
-            {carriedOver
-              ? t("assistant-tasks.carried_over_tasks", { count: handoffs.length })
-              : t("assistant-tasks.multi_handoff_title", { count: handoffs.length })}
-          </span>
-          {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
-          {!carriedOver && (
-            <span data-handoff-group-summary className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs leading-4 tabular-nums">
-              {segments.map((seg, i) => (
-                <Fragment key={seg.bucket}>
-                  {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
-                  <span
-                    data-handoff-summary-state={seg.bucket}
-                    className={cx(
-                      "whitespace-nowrap",
-                      seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-2",
-                    )}
-                  >
-                    {seg.label}
-                  </span>
-                </Fragment>
-              ))}
-            </span>
-          )}
+        <span className="min-w-0 flex-1 truncate text-meta leading-5 font-medium text-ink tabular-nums">
+          {t("assistant-tasks.carried_over_tasks", { count: handoffs.length })}
         </span>
         {/* Show all / Collapse: said to assistive technology, drawn as the chevron alone */}
         <span className="sr-only">{expanded ? t("chat-interactions.collapse") : t("assistant-tasks.multi_handoff_expand")}</span>
         <Icon name="chevron" size={14} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-200 group-hover:text-ink", expanded && "rotate-180")} />
       </button>
-      {expanded ? (
+      {expanded && (
         <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
-          {handoffs.map((h) => <HandoffCard key={h.key} handoff={h} carriedOver={carriedOver} row />)}
+          {handoffs.map((h) => <HandoffCard key={h.key} handoff={h} carriedOver row />)}
         </div>
-      ) : surfaced.length > 0 ? (
-        <div data-handoff-surfaced className="divide-y divide-line border-t border-line">
-          {surfaced.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
-        </div>
-      ) : null}
+      )}
     </div>
   );
 }
 
-function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, state: State, since?: string): Handoff[] {
+function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]; groupKey: string; carriedOver?: boolean }) {
+  if (carriedOver) return <CarriedOverGroup handoffs={handoffs} groupKey={groupKey} />;
+  return <DispatchGroup handoffs={handoffs} groupKey={groupKey} />;
+}
+
+function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
+  const groupState = useContext(HandoffGroupStateContext);
+  const [all, setAll] = useState(() => groupState?.get(groupKey) ?? false);
+  const listId = useId();
+  // Primitive string selector so unrelated store pushes never re-render the summary group.
+  const bucketKey = useStore((s) => {
+    const needSup = handoffs.some((h) => !h.covered && Boolean(h.failure) && Boolean(h.todo));
+    const sup = needSup ? supersededFailedStarts(s.todos, Date.now()) : undefined;
+    return handoffs.map((h) => handoffLiveBucket(h, s, sup)).join(",");
+  });
+  const buckets = bucketKey ? (bucketKey.split(",") as HandoffBucket[]) : [];
+  const segments = handoffStatusSummary(buckets);
+  const dispatchedCount = handoffs.filter((h) => !h.planSkipped).length;
+  const showSummary = (dispatchedCount > 0 || segments.length > 1 || segments[0]?.bucket !== "covered");
+  const folds = handoffs.length > HANDOFF_ROWS_SHOWN;
+  const shown = folds && !all ? handoffs.slice(0, HANDOFF_ROWS_SHOWN) : handoffs;
+  const toggle = () => {
+    setAll((prev) => {
+      const next = !prev;
+      groupState?.set(groupKey, next);
+      return next;
+    });
+  };
+  return (
+    // one card: a one-line head counting the hand-offs, then each as a progress row (P6 Q3; no card inside a card, the
+    // owner 2026-12-04)
+    <div data-handoff-cards={handoffs.length} data-handoff-group={folds ? (all ? "expanded" : "collapsed") : "open"} className="w-full min-w-0 overflow-hidden rounded-card bg-surface shadow-card">
+      <div data-handoff-group-head className="flex min-h-8 min-w-0 items-center gap-2 px-3.5 pt-2 pb-1.5 text-label text-ink-2">
+        <Icon name="cornerDownRight" size={13} stroke={2} className="shrink-0" />
+        <span className="min-w-0 truncate font-medium tabular-nums">
+          {dispatchedCount > 0
+            ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
+            : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
+        </span>
+        {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
+        {showSummary && (
+          <span data-handoff-group-summary className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 tabular-nums">
+            {segments.map((seg, i) => (
+              <Fragment key={seg.bucket}>
+                {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
+                <span
+                  data-handoff-summary-state={seg.bucket}
+                  className={cx(
+                    "whitespace-nowrap",
+                    seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-3",
+                  )}
+                >
+                  {seg.label}
+                </span>
+              </Fragment>
+            ))}
+          </span>
+        )}
+      </div>
+      <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
+        {shown.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
+      </div>
+      {folds && (
+        <div className="border-t border-line px-2 py-1">
+          <DisclosureButton kind="all" count={handoffs.length} open={all} onToggle={toggle} controls={listId} testId="handoff-group-more" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, state: State, since?: string, supersededTargets?: ReadonlyMap<string, SupersededTarget>): Handoff[] {
+  const targets = supersededTargets ?? supersededFailedStartTargets(state.todos, Date.now());
   return plan.tasks.flatMap((task, i) => {
-    if (task.skipped) return [];
+    if (task.covered_by) {
+      const targetId = String(task.covered_by.todo_id ?? "").trim() || undefined;
+      const targetTitle = task.covered_by.todo_title?.trim()
+        || (targetId ? state.todos.find((todo) => todo.id === targetId)?.title?.trim() : undefined)
+        || undefined;
+      return [{
+        key: `${plan.id}/${i}`,
+        title: task.title,
+        wake: task.continues ? "continuation" : "created",
+        covered: true,
+        planSkipped: true,
+        coveredTodoId: targetId,
+        coveredTodoTitle: targetTitle,
+      }];
+    }
+    if (task.skipped) {
+      return [{
+        key: `${plan.id}/${i}`,
+        title: task.title,
+        wake: task.continues ? "continuation" : "created",
+        covered: true,
+        skipped: true,
+        planSkipped: true,
+      }];
+    }
     const id = planTaskTodo(plan, i, state.todos);
+    const todo = id ? state.todos.find((x) => x.id === id) : undefined;
     const superseded = Boolean(id && !task.todo_id && Object.values(plans).some((p) => p.id !== plan.id && p.tasks.some((x) => x.todo_id === id)));
-    return taskHandoffs(id ? state.todos.find((todo) => todo.id === id) : undefined, {
+    const coveredBy = todo ? targets.get(todo.id) : undefined;
+    return taskHandoffs(todo, {
       key: `${plan.id}/${i}`, title: task.title, error: task.error, todoId: id, superseded,
+      coveredBy,
       placementWait: taskPlacementWait(task), quotaNote: task.dispatch?.quota_note,
     }, task.continues ? "continuation" : "started", plans, state.todosLoaded, since);
   });
@@ -209,6 +270,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
     const seen = new Set<string>();
     const out: Handoff[] = [];
     const lookup = carriedOver ? taskSessionLookup(s) : undefined;
+    const supersededTargets = carriedOver ? undefined : supersededFailedStartTargets(s.todos, Date.now());
     for (const item of items) {
       if (carriedOver) {
         const id = item.ref;
@@ -224,7 +286,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
       if (item.kind === "plan") {
         const plan = (item.ref ? plans[item.ref] : undefined) ?? itemPlan(item);
         if (!plan || plan.state !== "started") continue;
-        for (const h of planHandoffs(plan, plans, s, item.at)) {
+        for (const h of planHandoffs(plan, plans, s, item.at, supersededTargets)) {
           const key = seen.has(h.key) ? `${item.id}:${h.key}` : h.key;
           seen.add(key);
           out.push(key === h.key ? h : { ...h, key });
@@ -233,7 +295,8 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         const planned = Object.values(plans).some((p) => p.conversation === item.conversation && p.tasks.some((task) => task.todo_id === item.ref));
         if (planned) continue;
         const wake = feedWake(field(item, "wake"));
-        for (const h of taskHandoffs(s.todos.find((x) => x.id === item.ref), { key: item.id, title: "", todoId: item.ref }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS)) {
+        const todo = s.todos.find((x) => x.id === item.ref);
+        for (const h of taskHandoffs(todo, { key: item.id, title: "", todoId: item.ref, coveredBy: todo ? supersededTargets?.get(todo.id) : undefined }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS)) {
           const key = seen.has(h.key) ? `${item.id}:${h.key}` : h.key;
           seen.add(key);
           out.push(key === h.key ? h : { ...h, key });

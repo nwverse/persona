@@ -88,6 +88,11 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 			return nil
 		}
 		observation.VersionChangedAt = old.VersionChangedAt
+		// A review/comment notification does not carry mergeability. On the same head, retain a conflict observed by
+		// the explicit conflict event rather than claiming it cleared; a new head is a new revision and starts unknown.
+		if old.ObservedState == "conflicts" && observation.ObservedState == "review" && old.CurrentHeadOid == observation.CurrentHeadOid {
+			observation.ObservedState = old.ObservedState
+		}
 		if old.Kind == assistantwire.CriterionArtifactKindPr && old.ObservedState != "merged" && observation.ObservedState != "merged" && old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid {
 			observation.VersionChangedAt = observation.ObservedAt
 		}

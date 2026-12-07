@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -910,7 +911,7 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 
 // mergeTwoSignals merges a newer signal g over an older signal cur with the same id().
 func mergeTwoSignals(cur, g superviseSignal) superviseSignal {
-	if g.Kind == sigReport && cur.Key != g.Key {
+	if g.Kind == sigReport {
 		g = joinReports(cur, g)
 	}
 	if g.Kind == sigInbox && cur.Key != g.Key {
@@ -1170,6 +1171,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false
 	}
 	st := v.state(t)
+	if park := v.parking(); g.Kind == sigReport && park != nil && supervisequeue.StaleParkedReport(
+		g.Key, g.LatestReportAt, park.At, g.Report == upReportQuestion || g.DeliveryAssociationPR != "",
+		v.Progress != nil && v.Progress.At.After(park.At)) {
+		return prompts.SuperviseEntry{}, false
+	}
 	var replyAsk acceptAsk
 	var draft *TodoPRStatus
 	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
@@ -1268,6 +1274,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if len(v.Reviews) > 0 {
 			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
 				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.failureMessage(), o.Result.Summary)
+			} else if e := v.Reviews[len(v.Reviews)-1].Evidence; g.Detail == "" && e != nil && e.WakeOn != nil && e.WakeOn.Woke != nil {
+				g.Detail = schedule.ParkWakeDetail(e.WakeOn)
 			}
 		}
 		if detail := v.parkDeploymentDetail(); detail != "" {

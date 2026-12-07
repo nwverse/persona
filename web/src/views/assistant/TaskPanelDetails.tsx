@@ -41,7 +41,7 @@ export default function TaskPanelDetails({ todo, verification = false }: { todo:
       {due && <p className={overdue ? "text-meta text-red" : "text-meta text-ink-2"}>{t(overdue ? "todos.was_due" : "todos.due", { when: due })}</p>}
       {(wait || legacyWait) && <TaskWaitInfo todo={wait ? { ...todo, wait } : todo} merges={legacyWait ? openMergePRs(todo, Date.now()) : undefined} expanded />}
       <TaskBriefPanel todo={todo} />
-      {!verification && <ReviewChecklist todo={todo} lookup={lookup} compact hideWaitInfo />}
+      {!verification && <ReviewChecklist todo={todo} lookup={lookup} compact hideWaitInfo itemPass />}
       <ExternalSourcesEntry manager={manager} kind="todo" id={todo.id} title={todo.title} hideWhenEmpty>
         <TodoRepositoryBindings manager={manager} owner={owner} todoId={todo.id}
           prStatus={todo.pr_status} otherPRs={todo.other_prs} legacyPRs={legacyPR ? [legacyPR] : []}

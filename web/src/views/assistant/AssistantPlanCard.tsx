@@ -22,6 +22,8 @@ import {
 import { todoID } from "../../lib/ids-wire";
 import { getState, hubHas, useStore } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
+import { isSupersededFailedStart, type Todo } from "../../lib/todos";
+import { supersededFailedStartTargets } from "../../lib/todo-triage";
 import type { Machine } from "../../lib/types";
 import { namedLauncher, providerIdNote, providerTitle, useProviderNames } from "../../lib/provider-names";
 import { useChosenManager, useLinkManager } from "../../lib/manager-choice";
@@ -37,6 +39,9 @@ import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
 // The plan's brief and editor remain separate intent-loaded chunks inside this on-demand card implementation.
 const PlanBrief = lazy(() => import("./TaskBrief").then((m) => ({ default: m.PlanBrief })));
 const PlanEditDialog = lazyPage(() => import("./PlanEdit").then((m) => m.PlanEditDialog));
+const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
+
+const EMPTY_TODOS: Todo[] = [];
 
 const PERMISSION: Record<string, string> = { acceptEdits: t("assistant-tasks.perm_accept_edits"), plan: t("assistant-tasks.perm_plan"), auto: t("assistant-tasks.perm_auto"), bypassPermissions: t("assistant-tasks.perm_bypass"), default: t("assistant-tasks.perm_default") };
 
@@ -154,6 +159,13 @@ type PlanCardViewProps = {
 export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoice, workspaceChoice, setRemember, setScheduleGrant, setEditing, setUltraChoice, setWorkspaceChoice, numberClass, rememberClass, rule }: PlanCardViewProps) {
   const busy = useFeed((s) => s.busy[plan.id]);
   const machines = useStore((s) => s.machines);
+  const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
+  const chatManager = useLinkManager();
+  const chosen = useChosenManager();
+  const [secondOpinionPlanId, setSecondOpinionPlanId] = useState<string | null>(null);
+  const secondOpinionOpen = secondOpinionPlanId === plan.id;
+  const checkSuperseded = plan.state === "started" && plan.tasks.some((task) => !task.skipped && !task.covered_by && Boolean(task.error) && Boolean(task.todo_id));
+  const todosForSuperseded = useStore((s) => (checkSuperseded ? s.todos : EMPTY_TODOS));
   const grantId = useId();
   const blocked = usePlanUltracodeBlocked(plan);
   const [legacyOverlap, setLegacyOverlap] = useState<{ planId: string; message: string; todoId: string; todoUrl: string }>({ planId: "", message: "", todoId: "", todoUrl: "" });
@@ -207,9 +219,26 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         </div>
       );
     }
-    const skippedTasks = plan.tasks.filter((task) => task.skipped);
+    const supersededByTask = new Map<number, { id?: string; title?: string }>();
+    if (checkSuperseded && todosForSuperseded.length > 0) {
+      const targets = supersededFailedStartTargets(todosForSuperseded, Date.now());
+      plan.tasks.forEach((task, i) => {
+        if (task.skipped || task.covered_by || !task.error || !task.todo_id) return;
+        const todo = todosForSuperseded.find((row) => row.id === task.todo_id);
+        if (!todo) return;
+        const target = targets.get(todo.id);
+        if (!isSupersededFailedStart(todo) && !target) return;
+        const id = todo.view?.line?.args?.todo_id?.trim() || target?.id || undefined;
+        const title = todo.view?.line?.args?.todo_title?.trim()
+          || (id ? todosForSuperseded.find((row) => row.id === id)?.title?.trim() : undefined)
+          || target?.title
+          || undefined;
+        supersededByTask.set(i, { id, title });
+      });
+    }
+    const skippedTasks = plan.tasks.filter((task) => task.skipped || Boolean(task.covered_by));
     const startedCount = plan.tasks.length - skippedTasks.length;
-    const failed = plan.tasks.filter((t) => !t.skipped && t.error);
+    const failed = plan.tasks.filter((task, i) => !task.skipped && !task.covered_by && task.error && !supersededByTask.has(i));
     return (
       <div className="flex flex-col gap-1 text-meta text-ink-2">
         <span className="flex items-center gap-1.5">
@@ -223,25 +252,38 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         {failed.map((task) => (
           <PlanTaskFailed key={task.title} task={task} />
         ))}
-        {plan.tasks.map((task, i) => (
-          task.skipped ? (
-            <div key={i} data-plan-task-covered={i} className="flex items-center justify-between gap-2 rounded-control bg-inset px-2.5 py-1.5 text-label text-ink-2">
-              <span className="truncate">{task.title} · {task.covered_by ? t("assistant-tasks.plan_covered_running") : t("assistant-tasks.plan_overlap_skipped_label")}</span>
-              {task.covered_by?.todo_id && (
-                <button
-                  type="button"
-                  data-plan-overlap-open={i}
-                  onClick={() => openOverlapTarget(String(task.covered_by!.todo_id), safeTodoUrl(task.covered_by!.todo_url))}
-                  className="shrink-0 whitespace-nowrap font-medium text-ink underline underline-offset-2 hover:opacity-80"
-                >
-                  {t("assistant-tasks.plan_overlap_open")}
-                </button>
-              )}
-            </div>
-          ) : (
-            <TaskWorkspaceLine key={i} task={task} />
-          )
-        ))}
+        {plan.tasks.map((task, i) => {
+          const sup = supersededByTask.get(i);
+          if (task.skipped || task.covered_by || sup) {
+            const coverTitle = task.covered_by?.todo_title?.trim() || sup?.title;
+            const coverId = task.covered_by?.todo_id ? String(task.covered_by.todo_id) : sup?.id;
+            const coverUrl = task.covered_by?.todo_url ? safeTodoUrl(task.covered_by.todo_url) : "";
+            return (
+              <div key={i} data-plan-task-covered={i} className="flex items-center justify-between gap-2 rounded-control bg-inset px-2.5 py-1.5 text-label text-ink-2">
+                <span className="truncate">
+                  {task.title} · {coverTitle
+                    ? t("assistant-tasks.plan_covered_by_title", { title: coverTitle })
+                    : task.covered_by
+                      ? t("assistant-tasks.plan_covered_running")
+                      : sup
+                        ? t("assistant-tasks.handoff_covered")
+                        : t("assistant-tasks.plan_overlap_skipped_label")}
+                </span>
+                {coverId && (
+                  <button
+                    type="button"
+                    data-plan-overlap-open={i}
+                    onClick={() => openOverlapTarget(coverId, coverUrl)}
+                    className="shrink-0 whitespace-nowrap font-medium text-ink underline underline-offset-2 hover:opacity-80"
+                  >
+                    {t("assistant-tasks.plan_overlap_open")}
+                  </button>
+                )}
+              </div>
+            );
+          }
+          return <TaskWorkspaceLine key={i} task={task} />;
+        })}
       </div>
     );
   }
@@ -467,6 +509,27 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
               {t("assistant-tasks.plan_dismiss")}
             </button>
           </div>
+        </div>
+      )}
+      {secondOpinionOn && (
+        <div data-plan-second-opinion className="flex flex-col gap-2">
+          {!secondOpinionOpen ? (
+            <div className="flex items-center">
+              <Button tone="quiet" disabled={busy} onClick={() => setSecondOpinionPlanId(plan.id)} className="whitespace-nowrap">
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            </div>
+          ) : (
+            <Suspense fallback={<Loading />}>
+              <SecondOpinionPanel
+                key={plan.id}
+                kind="plan"
+                plan={editedPlan}
+                manager={chatManager ?? chosen ?? undefined}
+                onClose={() => setSecondOpinionPlanId(null)}
+              />
+            </Suspense>
+          )}
         </div>
       )}
       {/* Start stays in reach (#3822): a card taller than the tray it scrolls in (several tasks, an opened brief) keeps

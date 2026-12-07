@@ -65,6 +65,37 @@ func TestCriterionObservationPRsDoNotJoinDeliveryPolling(t *testing.T) {
 	}
 }
 
+func TestCriterionInboxCommentDoesNotClearConflictOnSameHead(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	task = seedCriterionEvidence(t, s, task)
+	const reference = "https://github.com/example/demo/pull/12"
+	at := time.Now().UTC()
+	observation := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: reference,
+		CurrentHeadOid: "current-head", ObservedState: "conflicts", ObservedAt: at.Format(time.RFC3339Nano)}
+	if err := s.recordCriterionObservation(context.Background(), task.ID, observation); err != nil {
+		t.Fatal(err)
+	}
+	comment := observation
+	comment.ObservedState = "review"
+	comment.ObservedAt = at.Add(time.Minute).Format(time.RFC3339Nano)
+	if err := s.recordCriterionObservation(context.Background(), task.ID, comment); err != nil {
+		t.Fatal(err)
+	}
+	got := formatTodo(todoNow(s, task.ID)).Supervision.Criteria[0]
+	if got.Artifacts[0].ObservedState != "conflicts" {
+		t.Fatalf("an ordinary comment cleared a known conflict on the same head: %+v", got.Artifacts[0])
+	}
+	comment.CurrentHeadOid = "new-head"
+	comment.ObservedAt = at.Add(2 * time.Minute).Format(time.RFC3339Nano)
+	if err := s.recordCriterionObservation(context.Background(), task.ID, comment); err != nil {
+		t.Fatal(err)
+	}
+	got = formatTodo(todoNow(s, task.ID)).Supervision.Criteria[0]
+	if got.Artifacts[0].ObservedState != "review" || got.Artifacts[0].CurrentHeadOid != "new-head" {
+		t.Fatalf("a new head inherited the old conflict state: %+v", got.Artifacts[0])
+	}
+}
+
 func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *testing.T) {
 	st := &criterionObservationCountingStore{planUpdateStore: &planUpdateStore{planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
 	s, f, task := newSupervisedServiceOn(t, st)
