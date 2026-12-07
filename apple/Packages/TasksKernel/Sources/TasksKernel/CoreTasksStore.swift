@@ -8,6 +8,9 @@ public final class CoreTasksStore {
     public enum Action: Sendable {
         case refresh
         case setFilter(CoreTaskFilter)
+        /// The manager's search (#24893): the list read again with these words, "" for none. Send it only where
+        /// `TasksDiscovery.searches` says the scope takes it.
+        case setSearch(String)
         case loadNextPage
         case openDetail(TaskAddress)
         case closeDetail
@@ -26,6 +29,8 @@ public final class CoreTasksStore {
 
     public let scope: TaskScope
     public private(set) var filter: CoreTaskFilter
+    /// The words the list was read with, trimmed; "" is no search.
+    public private(set) var search = ""
     public private(set) var list: TaskLoadState<List> = .idle
     public private(set) var selectedTask: TaskAddress?
     public private(set) var detail: TaskLoadState<CoreTaskDetail> = .idle
@@ -52,6 +57,15 @@ public final class CoreTasksStore {
             self.filter = filter
             clearList()
             await refresh()
+        case .setSearch(let words):
+            let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard words != search else { return }
+            search = words
+            // Another search's first page and its validator are not this one's; the rows shown stay until it answers.
+            listRequest = UUID()
+            firstPage = nil
+            firstETag = nil
+            await refresh()
         case .loadNextPage: await loadNextPage()
         case .openDetail(let address): await openDetail(address)
         case .closeDetail: clearDetail()
@@ -67,7 +81,9 @@ public final class CoreTasksStore {
         listRequest = request
         list = .loading(previous: previous)
         do {
-            let result = try await client.list(scope: scope, filter: filter, limit: Self.pageSize, ifNoneMatch: firstETag)
+            let result = try await client.list(
+                scope: scope, filter: filter, limit: Self.pageSize, search: search, ifNoneMatch: firstETag
+            )
             guard listRequest == request else { return }
             switch result {
             case .updated(let page, let validators):
@@ -102,7 +118,7 @@ public final class CoreTasksStore {
         listRequest = request
         list = .loading(previous: previous)
         do {
-            let result = try await client.list(scope: scope, filter: filter, limit: Self.pageSize, cursor: cursor)
+            let result = try await client.list(scope: scope, filter: filter, limit: Self.pageSize, cursor: cursor, search: search)
             guard listRequest == request else { return }
             guard case .updated(let page, let validators) = result, page.nextCursor != cursor else {
                 throw TaskRequestError.invalidResponse
