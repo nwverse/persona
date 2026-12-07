@@ -212,9 +212,10 @@ type AssistantEntryPlace struct {
 // value, Places the set of places the entry was said in or used at, and
 // Excluded the places the owner corrected as not applicable.
 type AssistantEntryWhere struct {
-	Mode     AssistantEntryApplicabilityMode `json:"mode"`
-	Places   []AssistantEntryPlace           `json:"places,omitempty"`
-	Excluded []AssistantEntryPlace           `json:"excluded,omitempty"`
+	Mode       AssistantEntryApplicabilityMode `json:"mode"`
+	Places     []AssistantEntryPlace           `json:"places,omitempty"`
+	Excluded   []AssistantEntryPlace           `json:"excluded,omitempty"`
+	Reincluded []AssistantEntryPlace           `json:"reincluded,omitempty"`
 }
 
 // AssistantEntryWho is the "who" applicability block: the actor roles the entry

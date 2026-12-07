@@ -78,12 +78,13 @@
       "required": ["kind", "id"]
     },
     "MemoryWhere": {
-      "description": "The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not applicable to it. With the opt-in H2 assembly switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail open. Off or absent, the block never filters.",
+      "description": "The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not applicable to it; reincluded names places where a later correction restores applicability and lifts excluded for a matching assembly. With the opt-in H2 assembly switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail open. Off or absent, the block never filters.",
       "type": "object",
       "properties": {
         "mode": {"$ref": "#/$defs/MemoryApplicabilityMode"},
         "places": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/MemoryPlaceRef"}, "description": "Places where the entry was said or used, most specific evidence first; duplicates are the decoder's to normalize."},
-        "excluded": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/MemoryPlaceRef"}, "description": "Places the owner said the entry does not apply to; corrections are evidence on the entry itself."}
+        "excluded": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/MemoryPlaceRef"}, "description": "Places the owner said the entry does not apply to; corrections are evidence on the entry itself."},
+        "reincluded": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/MemoryPlaceRef"}, "description": "Places where a later correction restores applicability after an exclusion. When one covers the current session, this block's excluded set does not hide the entry for this assembly; the limited places positive check still applies. Left out: no reinstatement and fully backward compatible."}
       },
       "required": ["mode"]
     },

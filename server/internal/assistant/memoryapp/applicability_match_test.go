@@ -137,3 +137,53 @@ func TestWhenAllowsDatePrecisionsAndTodoEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestWhereReincludedLiftsExclusionButNotPositivePlaces(t *testing.T) {
+	projectP := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-p")
+	spaceS := qaPlace(proto.AssistantEntryPlaceSpace, "qa-space-s")
+	taskT := qaPlace(proto.AssistantEntryPlaceTask, "qa-task-t")
+	taskZ := qaPlace(proto.AssistantEntryPlaceTask, "qa-task-z")
+	at := func(space, task string) [4]string {
+		return CurrentPlace(SystemPersona, space, "qa-project-p", task)
+	}
+	unstated := func(reincluded ...proto.AssistantEntryPlace) *proto.AssistantEntryWhere {
+		return &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityUnstated,
+			Excluded: []proto.AssistantEntryPlace{projectP}, Reincluded: reincluded}
+	}
+	if got := Allows(unstated(taskT), nil, nil, at("qa-space-s", "qa-task-t"), false, "leader", qaNow, nil); !got {
+		t.Fatal("reincluded task T did not lift project P's exclusion")
+	}
+	if got := Allows(unstated(taskT), nil, nil, at("qa-space-s", "qa-task-z"), false, "leader", qaNow, nil); got {
+		t.Fatal("task Z was carried by an unrelated reincluded task T")
+	}
+	if got := Allows(unstated(), nil, nil, at("qa-space-s", "qa-task-t"), false, "leader", qaNow, nil); got {
+		t.Fatal("empty reincluded changed the existing exclusion behavior")
+	}
+
+	limited := &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityLimited,
+		Places: []proto.AssistantEntryPlace{spaceS}, Excluded: []proto.AssistantEntryPlace{projectP},
+		Reincluded: []proto.AssistantEntryPlace{taskT}}
+	if got := Allows(limited, nil, nil, at("qa-space-s", "qa-task-t"), false, "leader", qaNow, nil); !got {
+		t.Fatal("T in space S should match both reincluded and the positive space limit")
+	}
+	// T is reinstated, but its current space Q is outside the positive places=[S]:
+	// lifting excluded must not bypass the limited places check.
+	if got := Allows(limited, nil, nil, at("qa-space-q", "qa-task-t"), false, "leader", qaNow, nil); got {
+		t.Fatal("reincluded bypassed the positive places set")
+	}
+	if got := Allows(limited, nil, nil, at("qa-space-s", "qa-task-z"), false, "leader", qaNow, nil); got {
+		t.Fatal("Z was not stopped by the still-active project exclusion")
+	}
+}
+
+func TestPlaceCoordCollapsesInternalWhitespace(t *testing.T) {
+	if got := placeCoord(" QA  Project\tA "); got != "qa project a" {
+		t.Fatalf("placeCoord = %q", got)
+	}
+	w := qaWhere(proto.AssistantEntryApplicabilityLimited,
+		[]proto.AssistantEntryPlace{{Kind: proto.AssistantEntryPlaceProject, ID: "QA  Project\tA"}}, nil)
+	place := CurrentPlace(SystemPersona, "", "qa project a", "")
+	if !Allows(w, nil, nil, place, false, "leader", qaNow, nil) {
+		t.Fatal("whitespace-normalized place ids did not match")
+	}
+}

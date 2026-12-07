@@ -74,14 +74,31 @@ func whereAllows(w *proto.AssistantEntryWhere, place [4]string, main bool) bool 
 		return true
 	}
 	session := sessionPlaceNode(place, main)
-	for _, x := range w.Excluded {
-		xn := referencePlaceNode(x, place[PlaceSystem])
-		if mainExplicitlyExcludes(x, place, main) {
-			return false
+	reinstated := false
+	for _, r := range w.Reincluded {
+		rn := referencePlaceNode(r, place[PlaceSystem])
+		if mainExplicitlyNames(r, place, main) {
+			reinstated = true
+			break
 		}
-		switch placeCompare(xn, session) {
+		switch placeCompare(rn, session) {
 		case placeEqual, placeAncestor:
-			return false
+			reinstated = true
+		}
+		if reinstated {
+			break
+		}
+	}
+	if !reinstated {
+		for _, x := range w.Excluded {
+			xn := referencePlaceNode(x, place[PlaceSystem])
+			if mainExplicitlyNames(x, place, main) {
+				return false
+			}
+			switch placeCompare(xn, session) {
+			case placeEqual, placeAncestor:
+				return false
+			}
 		}
 	}
 	if w.Mode != proto.AssistantEntryApplicabilityLimited || len(w.Places) == 0 {
@@ -104,11 +121,12 @@ func whereAllows(w *proto.AssistantEntryWhere, place [4]string, main bool) bool 
 	return matched || indeterminate
 }
 
-// mainExplicitlyExcludes covers the two ways a flat place ref can name the
-// main conversation below the system root: the main-space alias (or the
+// mainExplicitlyNames covers the two ways a flat place ref can name the main
+// conversation below the system root: the main-space alias (or the
 // conversation's actual known space slug) and the main session/task id.
-// An ordinary lower project/space exclusion does not cover the main root.
-func mainExplicitlyExcludes(x proto.AssistantEntryPlace, place [4]string, main bool) bool {
+// An ordinary lower project/space ref does not cover the main root. It is
+// shared by excluded and reincluded so the two are symmetric.
+func mainExplicitlyNames(x proto.AssistantEntryPlace, place [4]string, main bool) bool {
 	if !main {
 		return false
 	}
@@ -170,7 +188,9 @@ func dateShapeOK(s string) bool {
 	return false
 }
 
-func placeCoord(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+func placeCoord(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
 
 // sessionPlaceNode projects the receiving conversation's facts. Main is the
 // top of the current system's line and ignores its own space slug for positive

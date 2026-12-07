@@ -8750,6 +8750,9 @@ type AssistantEntryWhere struct {
 	Places []AssistantEntryPlace `json:"places,omitempty"`
 	// Places the owner corrected as not applicable.
 	Excluded []AssistantEntryPlace `json:"excluded,omitempty"`
+	// Places where a later correction restores applicability after an exclusion; a matching node lifts excluded for this
+	// assembly, while the limited places check still applies.
+	Reincluded []AssistantEntryPlace `json:"reincluded,omitempty"`
 }
 
 type AssistantEntryWho struct {
@@ -10481,7 +10484,8 @@ type MemoryPlaceRef struct {
 
 // MemoryWhere: the where dimension of applicability. mode is the three-way value; places is the set of places the
 // entry was said in or has been used at (evidence that it holds there); excluded is the set of places the owner
-// corrected as not applicable to it. With the opt-in H2 assembly switch on, the hub matches the receiving
+// corrected as not applicable to it; reincluded names places where a later correction restores applicability and
+// lifts excluded for a matching assembly. With the opt-in H2 assembly switch on, the hub matches the receiving
 // conversation's place on the same wide-to-narrow line; unknown facts fail open. Off or absent, the block never
 // filters.
 type MemoryWhere struct {
@@ -10490,6 +10494,10 @@ type MemoryWhere struct {
 	Places []MemoryPlaceRef `json:"places,omitempty"`
 	// Places the owner said the entry does not apply to; corrections are evidence on the entry itself.
 	Excluded []MemoryPlaceRef `json:"excluded,omitempty"`
+	// Places where a later correction restores applicability after an exclusion. When one covers the current session,
+	// this block's excluded set does not hide the entry for this assembly; the limited places positive check still
+	// applies. Left out: no reinstatement and fully backward compatible.
+	Reincluded []MemoryPlaceRef `json:"reincluded,omitempty"`
 }
 
 // MemoryWho: the who dimension of applicability: which kind of actor the entry is for. executors lists the roles the

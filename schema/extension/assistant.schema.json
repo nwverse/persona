@@ -794,6 +794,14 @@
             "$ref": "#/$defs/AssistantEntryPlace"
           },
           "description": "Places the owner corrected as not applicable."
+        },
+        "reincluded": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/AssistantEntryPlace"
+          },
+          "description": "Places where a later correction restores applicability after an exclusion; a matching node lifts excluded for this assembly, while the limited places check still applies."
         }
       },
       "required": [
