@@ -211,6 +211,10 @@ struct TasksKernelLabSection: View {
         .task(id: scopeToken) {
             configureLiveDeps()
             await model.load()
+            #if DEBUG
+            // `-turnOnTasksKernel YES`: the switch turned on once loaded, as a tap would (screenshots of the split's start)
+            if UserDefaults.standard.bool(forKey: "turnOnTasksKernel"), !model.isEnabled { await model.setEnabled(true) }
+            #endif
         }
     }
 
