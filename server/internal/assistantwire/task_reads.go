@@ -36,6 +36,9 @@ const (
 	CodeTaskNotFound             = "task_not_found"
 	CodeTaskContractsUnavailable = "tasks_contracts_unavailable"
 	CodeTaskRevisionUnavailable  = "task_revision_unavailable"
+	// CodeTaskSearchUnavailable: the hub refused a list read with `q` because a manager it would ask does not search
+	// (#24893); its rows would come back unfiltered. The client searches the rows it has loaded instead.
+	CodeTaskSearchUnavailable = "task_search_unavailable"
 )
 
 func init() {

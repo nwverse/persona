@@ -331,7 +331,7 @@ connected manager does. Clients decide from the roster entries of the managers t
 | Pair | Behavior |
 | --- | --- |
 | New hub, new managers, new client | The client sends `q`; every page of the read and the counts come from the managers' search. |
-| New hub, a manager without it | Its roster entry has no `tasks_search_v1` and the hello drops the feature. The client searches only the rows it has loaded and says so. A `q` sent anyway is ignored by that manager, which then answers unfiltered rows. |
+| New hub, a manager without it | Its roster entry has no `tasks_search_v1` and the hello drops the feature. The client searches only the rows it has loaded and says so. A `q` sent anyway (a manager that connected after the client read the roster) never reaches it: the hub answers `409 task_search_unavailable` when any manager the read would ask does not search, and the client falls back to the rows it has loaded, as without the feature. |
 | Older hub, new managers | The older hub's roster has no `tasks_search_v1`, so clients do not send `q`. (It may still list `tasks_search_v1` in the hello, forwarded from the default manager.) |
 | Older client | Sends no `q` and reads the list as before. |
 | A cursor from another search | `400 invalid_task_cursor`: the client reads the first page again. |
