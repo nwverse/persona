@@ -167,7 +167,9 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		}
 	}
 
-	// Engine isolation & guardrail ignore reasons.
+	// Engine isolation & guardrail ignore reasons. The read-only/plan-on-agy cases now fail closed at the
+	// unified resolve (G19) and are asserted with the readonly_unsupported payload in
+	// TestStartDefaultsPreviewReadonlyAgyFailsClosed; this table keeps the non-readonly guardrails.
 	for _, tc := range []struct {
 		name       string
 		body       string
