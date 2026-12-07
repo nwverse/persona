@@ -494,7 +494,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 				return false
 			}
 		}
-		if err := n.saveFinishedTerminalTail(ctx, again[0]); err != nil {
+		if err := n.saveFinishedTerminalTail(ctx, c.h, n.hosts.Ref(p.PaneID), c.id); err != nil {
 			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)
 			return false
 		}
@@ -520,12 +520,12 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	return true
 }
 
-func (n *Node) saveFinishedTerminalTail(ctx context.Context, c finishedPane) error {
-	tail, err := c.h.Read(ctx, n.hosts.Ref(c.p.PaneID), host.ReadOpts{Source: "recent", Lines: 24})
+func (n *Node) saveFinishedTerminalTail(ctx context.Context, h host.Host, ref host.PaneRef, id string) error {
+	tail, err := h.Read(ctx, ref, host.ReadOpts{Source: "recent", Lines: 24})
 	if err != nil {
 		return err
 	}
-	return n.writeFinishedTerminalTail(c.id, c.p.PaneID, tail)
+	return n.writeFinishedTerminalTail(id, ref.String(), tail)
 }
 
 func (n *Node) writeFinishedTerminalTail(id, pane, tail string) error {
