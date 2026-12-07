@@ -6041,6 +6041,9 @@ type ConnectorInboxThing struct {
 	URL  string `json:"url,omitempty"`
 	// The observed lifecycle of a GitHub pull request: open, closed or merged.
 	ThreadState string `json:"thread_state,omitempty"`
+	// The pull request's current head when the source already read its details; absent means unknown and must not be
+	// inferred from prose.
+	HeadOid string `json:"head_oid,omitempty"`
 	// A link the system opens instead (sms:…).
 	OpenURL string `json:"open_url,omitempty"`
 	// Where a reply goes and who sees it.
