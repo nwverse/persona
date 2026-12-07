@@ -28,6 +28,7 @@ const nodeEventCheckWait = 3 * time.Second
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
 		s.models().LaunchersChanged(machine)
+		s.resumeSetupRelays(context.Background(), machine, "", false)
 		return false
 	}
 	// Bounded (#18578): a stalled database drops this event after a few seconds instead of holding the node's read loop.
