@@ -11,9 +11,11 @@ import {
   isAutonomousConfirmationRequiredError,
   isKnownOrchestrationPolicy,
   managerHeader,
+  mergeModelLedBundleApplyIntoAssistant,
   type ModelLedBundleDirectoryItem,
   type ModelLedBundlePreview,
   type ModelLedBundleSettingItem,
+  modelLedBundleSettingLabelKey,
   ORCHESTRATION_POLICY_TIERS,
   type OrchestrationPolicyTier,
   orchestrationPolicyDescKey,
@@ -70,6 +72,14 @@ export struct PhoneAgentSettingsPage {
   aboutToAppear():void { this.govMounted = true; this.open(); }
   aboutToDisappear():void { this.govMounted = false; this.textDraft.close(); this.form.close(); }
   @Monitor('page','model.profile','model.connected') reset():void { this.open(); }
+  @Monitor('model.assistantSettingsRevision')
+  onAssistantSettingsRevisionChanged():void {
+    if (!this.govMounted || !this.model.connected || this.model.demo) return;
+    if (this.page === 'phone_agent_followup') {
+      void this.loadReadSettings();
+      this.form.open(this.model, this.page, this.form.machine).catch(() => undefined);
+    }
+  }
   private textTarget():string { return JSON.stringify([this.model.scope(),this.page,this.form.machine]); }
   private open(machine:string=''):void {
     const current=JSON.stringify([this.model.scope(),this.page]), sameOwner=this.ownerContext===current;
@@ -256,10 +266,10 @@ export struct PhoneAgentSettingsPage {
         managerHeader(manager)
       );
       if (!this.govMounted) return;
-      const assistant = Wire.object(res, 'assistant');
-      if (assistant && Object.keys(assistant).length > 0) {
-        this.form.data = assistant;
-        settingsV2StateStore.ingestAssistantRecord(this.model, assistant);
+      const nextAssistant = mergeModelLedBundleApplyIntoAssistant(this.form.data, res);
+      if (nextAssistant && Object.keys(nextAssistant).length > 0) {
+        this.form.data = nextAssistant;
+        settingsV2StateStore.ingestAssistantRecord(this.model, nextAssistant);
       }
       this.bundleSheetOpen = false;
       this.model.refreshAssistantSettings().catch(() => undefined);
@@ -416,10 +426,11 @@ export struct PhoneAgentSettingsPage {
                     Checkbox()
                       .select(this.selectedSettingKeys.includes(item.key))
                       .selectedColor(Colors.action)
+                      .accessibilityText(tr(modelLedBundleSettingLabelKey(item.key)))
                       .onChange(() => this.toggleBundleSetting(item.key))
                   }
                   Column({ space: Tokens.spaceXxs }) {
-                    Text(item.key)
+                    Text(tr(modelLedBundleSettingLabelKey(item.key)))
                       .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('bodyUi'))
                       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -457,6 +468,7 @@ export struct PhoneAgentSettingsPage {
                     Checkbox()
                       .select(this.selectedDirectoryKeys.includes(dir.key))
                       .selectedColor(Colors.action)
+                      .accessibilityText(dir.directory)
                       .onChange(() => this.toggleBundleDirectory(dir.key))
                   }
                   Column({ space: Tokens.spaceXxs }) {
@@ -465,8 +477,8 @@ export struct PhoneAgentSettingsPage {
                       .minFontScale(Tokens.typeMinScale('bodyUi'))
                       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                       .fontColor(Colors.ink)
-                    if (dir.machine_id) {
-                      Text(dir.machine_id)
+                    if (dir.machine_name || dir.machine_id) {
+                      Text(dir.machine_name || dir.machine_id)
                         .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('caption'))
                         .maxFontScale(Tokens.typeMaxScale('caption'))

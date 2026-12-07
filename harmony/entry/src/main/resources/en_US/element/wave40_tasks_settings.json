@@ -149,6 +149,18 @@
     { "name": "read_settings_manual_title", "value": "Manual mark as read" },
     { "name": "read_settings_manual_hint", "value": "Opening a conversation or Agent won't clear Unread automatically; only an explicit Mark as read clears it." },
     { "name": "read_settings_manual_unsupported", "value": "Update this Hub to support Manual mark as read." },
-    { "name": "read_settings_manual_readonly", "value": "A read-only device can't change this." }
+    { "name": "read_settings_manual_readonly", "value": "A read-only device can't change this." },
+    { "name": "model_led_setting_agent_card_supervision", "value": "Card supervision scope" },
+    { "name": "model_led_setting_task_lessons", "value": "Task lessons" },
+    { "name": "model_led_setting_auto_supervision_mode", "value": "Auto supervision" },
+    { "name": "model_led_setting_autopull_idle_directions", "value": "Autopull idle directions" },
+    { "name": "model_led_setting_supervision_batch_minutes", "value": "Supervision batch interval (minutes)" },
+    { "name": "core_tasks_observed_merged", "value": "Merged" },
+    { "name": "core_tasks_observed_closed", "value": "Closed" },
+    { "name": "core_tasks_observed_review", "value": "In review" },
+    { "name": "core_tasks_observed_conflicts", "value": "Has conflicts" },
+    { "name": "core_tasks_observed_included", "value": "Included in service" },
+    { "name": "core_tasks_observed_not_in", "value": "Not in service" },
+    { "name": "core_tasks_observed_unknown", "value": "Unverified" }
   ]
 }

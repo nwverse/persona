@@ -80,7 +80,7 @@ import { PersonaSkeleton } from './PersonaSkeleton';
 import { CoreTasksView } from './CoreTasksView';
 import { TODO_SCOPE_OPTIONS, todoScopeLabelKey } from '../core/TodoScopeFilter';
 import type { TodoScopeChoice } from '../core/TodoScopeFilter';
-import { CORE_TASKS_SPLIT_TABS, resolveSplitTodoSide, resolveCoreTasksTitleKey, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
+import { CORE_TASKS_SPLIT_TABS, resolveCoreTasksTitleKey, resolveSplitTodoSide, resolveTodoRowSplitSide, shouldShowCoreTasksSwitcher } from '../core/TasksKernel';
 import type { CoreTasksSplitTab, TasksKernelManagerEntry } from '../core/TasksKernel';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
@@ -339,21 +339,30 @@ export struct TodoWorkspacePage {
   }
 
   private applySplitRouteForRow(): void {
-    if (!this.list || !this.row || !this.row.id || !this.coreTasksSwitcherEnabled()) return;
+    if (!this.row || !this.row.id || !this.coreTasksSwitcherEnabled()) return;
     const loaded = this.workspace.items.find((item: TodoWorkspaceItem) => item.id === this.row?.id);
-    if (loaded) {
-      this.tasksKernelSplitTab = loaded.splitSurface();
-      return;
-    }
     const rawData = this.row.data();
     const itemType = Wire.text(rawData, 'item_type').trim();
     const hasAgent = Wire.rows(rawData, 'agents').length > 0;
     const isAgentFlag = Wire.has(rawData, 'is_agent_task') ? Wire.bool(rawData, 'is_agent_task') : undefined;
-    this.tasksKernelSplitTab = resolveSplitTodoSide({
-      itemType,
-      isAgentTask: isAgentFlag,
-      hasActiveAgent: hasAgent
-    });
+    const hasWorkFlag = Wire.has(rawData, 'supervision') ||
+      Wire.has(rawData, 'brief') ||
+      Wire.has(rawData, 'external_run') ||
+      !!Wire.text(rawData, 'plan_id').trim() ||
+      !!Wire.text(rawData, 'part_of').trim() ||
+      !!Wire.text(rawData, 'session_id').trim() ||
+      !!Wire.text(rawData, 'worker').trim() ||
+      !!Wire.text(rawData, 'agent').trim();
+    this.tasksKernelSplitTab = resolveTodoRowSplitSide(
+      {
+        kind: this.row.kind,
+        itemType,
+        isAgentTask: isAgentFlag,
+        hasActiveAgent: hasAgent,
+        hasWorkFlag
+      },
+      loaded ? loaded.splitSurface() : undefined
+    );
   }
 
   @Monitor('row', 'list') routeChanged(): void {
@@ -392,7 +401,8 @@ export struct TodoWorkspacePage {
   }
   @Monitor('model.tasksKernel', 'model.features', 'model.managers')
   tasksKernelCapabilityChanged(): void {
-    if (!this.pageAvailable || !this.list) return;
+    if (!this.pageAvailable) return;
+    if (!this.list) this.applySplitRouteForRow();
     if (!this.isCoreTasksTabActive() && !this.workspaceInitialized && !this.workspaceOpening) {
       this.openWorkspace();
     }
@@ -547,7 +557,9 @@ export struct TodoWorkspacePage {
   }
 
   private isCoreTasksTabActive(): boolean {
-    return this.list && this.coreTasksSwitcherEnabled() && this.tasksKernelSplitTab === 'core_tasks';
+    if (!this.coreTasksSwitcherEnabled()) return false;
+    if (this.list) return this.tasksKernelSplitTab === 'core_tasks';
+    return !!this.row && !!this.row.id && this.tasksKernelSplitTab === 'core_tasks';
   }
 
   private selectKernelSplitTab(tab: CoreTasksSplitTab): void {
@@ -4035,6 +4047,20 @@ export struct TodoWorkspacePage {
             createRevision: this.coreTaskCreateRevision,
             initialTaskId: this.row?.id || '',
             initialTaskManager: this.row?.manager || '',
+            directDetailOnly: !this.list,
+            onTitle: (title: string) => {
+              if (!this.list && title) {
+                this.onTitle(title);
+              }
+            },
+            onFallbackPersonal: () => {
+              if (!this.list && this.row && this.row.kind !== 'task' && Wire.text(this.row.data(), 'item_type').trim().toLowerCase() !== 'task') {
+                this.tasksKernelSplitTab = 'personal_todos';
+                if (this.pageAvailable && !this.workspaceInitialized && !this.workspaceOpening) {
+                  this.openWorkspace();
+                }
+              }
+            },
             onLink: (address: string) => { this.onLink(address); },
             onScopedLink: (address: string, manager: string) => { this.openDeliverableLink(address, manager); },
             onHandOffNewAgent: (taskRow: ResourceRow) => { this.onCreateAgent(taskRow); }

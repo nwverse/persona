@@ -149,6 +149,18 @@
     { "name": "read_settings_manual_title", "value": "手動で既読にする" },
     { "name": "read_settings_manual_hint", "value": "スレッドやエージェントを開いても自動で未読が解除されなくなり、明示的に「既読にする」を実行したときだけ既読になります。" },
     { "name": "read_settings_manual_unsupported", "value": "この機能を使うには Hub をアップデートしてください。" },
-    { "name": "read_settings_manual_readonly", "value": "読み取り専用デバイスでは変更できません。" }
+    { "name": "read_settings_manual_readonly", "value": "読み取り専用デバイスでは変更できません。" },
+    { "name": "model_led_setting_agent_card_supervision", "value": "カード監督範囲" },
+    { "name": "model_led_setting_task_lessons", "value": "タスクの振り返り" },
+    { "name": "model_led_setting_auto_supervision_mode", "value": "自動監督モード" },
+    { "name": "model_led_setting_autopull_idle_directions", "value": "アイドル方向の自動取得" },
+    { "name": "model_led_setting_supervision_batch_minutes", "value": "監督バッチ間隔（分）" },
+    { "name": "core_tasks_observed_merged", "value": "マージ済み" },
+    { "name": "core_tasks_observed_closed", "value": "クローズ済み" },
+    { "name": "core_tasks_observed_review", "value": "レビュー中" },
+    { "name": "core_tasks_observed_conflicts", "value": "競合あり" },
+    { "name": "core_tasks_observed_included", "value": "稼働中に含まれます" },
+    { "name": "core_tasks_observed_not_in", "value": "稼働中に含まれていません" },
+    { "name": "core_tasks_observed_unknown", "value": "未確認" }
   ]
 }

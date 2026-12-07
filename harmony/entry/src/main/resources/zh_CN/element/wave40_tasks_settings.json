@@ -149,6 +149,18 @@
     { "name": "read_settings_manual_title", "value": "手动标为已读" },
     { "name": "read_settings_manual_hint", "value": "开启后，打开对话或 Agent 不会自动清除未读状态，仅显式点击「标为已读」才清除。" },
     { "name": "read_settings_manual_unsupported", "value": "当前 Hub 尚未支持此设置，请更新 Hub 后使用。" },
-    { "name": "read_settings_manual_readonly", "value": "只读设备无法修改此设置。" }
+    { "name": "read_settings_manual_readonly", "value": "只读设备无法修改此设置。" },
+    { "name": "model_led_setting_agent_card_supervision", "value": "任务卡片监督范围" },
+    { "name": "model_led_setting_task_lessons", "value": "任务经验总结" },
+    { "name": "model_led_setting_auto_supervision_mode", "value": "自动监督模式" },
+    { "name": "model_led_setting_autopull_idle_directions", "value": "自动拉取空闲方向" },
+    { "name": "model_led_setting_supervision_batch_minutes", "value": "监督批处理间隔（分钟）" },
+    { "name": "core_tasks_observed_merged", "value": "已合并" },
+    { "name": "core_tasks_observed_closed", "value": "已关闭" },
+    { "name": "core_tasks_observed_review", "value": "审核中" },
+    { "name": "core_tasks_observed_conflicts", "value": "存在冲突" },
+    { "name": "core_tasks_observed_included", "value": "仍在服务中" },
+    { "name": "core_tasks_observed_not_in", "value": "已不在服务中" },
+    { "name": "core_tasks_observed_unknown", "value": "暂无法核实" }
   ]
 }

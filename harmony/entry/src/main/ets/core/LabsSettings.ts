@@ -491,8 +491,10 @@ export interface ModelLedBundleSettingItem {
 export interface ModelLedBundleDirectoryItem {
   readonly key: string;
   readonly machine_id: string;
+  readonly machine_name: string;
   readonly directory: string;
   readonly already_trusted: boolean;
+  readonly default_checked: boolean;
 }
 
 export interface ModelLedBundlePreview {
@@ -557,14 +559,19 @@ export function parseModelLedBundlePreview(raw: Record<string, Object> | null | 
   const directories: ModelLedBundleDirectoryItem[] = [];
   for (const item of dirsRaw) {
     const d = asRec(item);
-    const key = recStr(d, 'key') || (recStr(d, 'machine_id') + ':' + recStr(d, 'directory'));
+    const machineId = recStr(d, 'machine') || recStr(d, 'machine_id');
+    const key = recStr(d, 'key') || (machineId + ':' + recStr(d, 'directory'));
     const dir = recStr(d, 'directory');
     if (!d || !dir) continue;
+    const alreadyTrusted = recBool(d, 'already_trusted');
+    const defaultChecked = d['default_checked'] !== undefined ? recBool(d, 'default_checked') : !alreadyTrusted;
     directories.push({
       key,
-      machine_id: recStr(d, 'machine_id'),
+      machine_id: machineId,
+      machine_name: recStr(d, 'machine_name'),
       directory: dir,
-      already_trusted: recBool(d, 'already_trusted')
+      already_trusted: alreadyTrusted,
+      default_checked: defaultChecked
     });
   }
   return {
@@ -590,7 +597,7 @@ export function defaultSelectedModelLedSettings(preview: ModelLedBundlePreview):
 
 export function defaultSelectedModelLedDirectories(preview: ModelLedBundlePreview): string[] {
   return preview.directories
-    .filter((d: ModelLedBundleDirectoryItem) => !d.already_trusted)
+    .filter((d: ModelLedBundleDirectoryItem) => !d.already_trusted && d.default_checked)
     .map((d: ModelLedBundleDirectoryItem) => d.key);
 }
 
@@ -604,26 +611,82 @@ export function buildModelLedBundleApplyPayload(
   return payload;
 }
 
+export function modelLedBundleSettingLabelKey(key: string): string {
+  switch ((key || '').trim()) {
+    case 'agent_card_supervision':
+      return 'model_led_setting_agent_card_supervision';
+    case 'task_lessons':
+      return 'model_led_setting_task_lessons';
+    case 'auto_supervision_mode':
+      return 'model_led_setting_auto_supervision_mode';
+    case 'autopull_idle_directions':
+      return 'model_led_setting_autopull_idle_directions';
+    case 'supervision_batch_minutes':
+      return 'model_led_setting_supervision_batch_minutes';
+    default:
+      return key;
+  }
+}
+
 export function countUnmetModelLedCompanions(raw: Record<string, Object> | undefined): number {
   if (!raw) return 0;
   let unmet = 0;
-  if (raw['agent_card_supervision_scope'] !== undefined &&
-      raw['agent_card_supervision_scope'] !== 'supervised' &&
-      raw['agent_card_supervision_scope'] !== 'all') {
+  const cardScope = raw['agent_card_supervision'] !== undefined
+    ? raw['agent_card_supervision']
+    : raw['agent_card_supervision_scope'];
+  if (cardScope !== undefined && cardScope !== 'supervised') {
     unmet++;
   }
   if (raw['task_lessons'] === false) unmet++;
-  if (raw['auto_supervision_mode'] !== undefined &&
-      raw['auto_supervision_mode'] !== 'outcomes' &&
-      raw['auto_supervision_mode'] !== 'all') {
+  if (raw['auto_supervision_mode'] !== undefined && raw['auto_supervision_mode'] !== 'all') {
     unmet++;
   }
   if (raw['autopull_idle_directions'] === false) unmet++;
-  if (typeof raw['supervision_batch_minutes'] === 'number' &&
-      (raw['supervision_batch_minutes'] as number) <= 0) {
-    unmet++;
+  if (typeof raw['supervision_batch_minutes'] === 'number') {
+    const minutes = raw['supervision_batch_minutes'] as number;
+    if (minutes <= 0 || minutes > 15) unmet++;
   }
   return unmet;
+}
+
+const MODEL_LED_APPLY_ASSISTANT_FIELDS: readonly string[] = [
+  'orchestration_policy',
+  'agent_card_supervision',
+  'task_lessons',
+  'auto_supervision_mode',
+  'autopull_idle_directions',
+  'supervision_batch_minutes'
+];
+
+/**
+ * Merges `POST /api/v1/assistant/settings/model-led-bundle` top-level `ModelLedBundleApplyResult`
+ * (or legacy `res['assistant']`) onto the active assistant record.
+ */
+export function mergeModelLedBundleApplyIntoAssistant(
+  prev: Record<string, Object> | null | undefined,
+  applyRes: Record<string, Object> | null | undefined
+): Record<string, Object> | undefined {
+  const resObj = asRec(applyRes);
+  if (!resObj) return undefined;
+  const nestedAssistant = asRec(resObj['assistant']);
+  if (nestedAssistant && Object.keys(nestedAssistant).length > 0) {
+    return nestedAssistant;
+  }
+  let sawBundleField = false;
+  const next: Record<string, Object> = {};
+  const prevObj = asRec(prev);
+  if (prevObj) {
+    for (const k of Object.keys(prevObj)) {
+      next[k] = prevObj[k];
+    }
+  }
+  for (const field of MODEL_LED_APPLY_ASSISTANT_FIELDS) {
+    if (resObj[field] !== undefined) {
+      next[field] = resObj[field];
+      sawBundleField = true;
+    }
+  }
+  return sawBundleField ? next : undefined;
 }
 
 export interface ReadSettingsState {
@@ -948,4 +1011,39 @@ export function parseSharedSkillImportResult(raw: Record<string, Object> | null 
 }
 
 export const MAX_SKILL_IMPORT_ZIP_BYTES: number = 4 * 1024 * 1024;
+
+/** Exact JSON contract for `POST /api/v1/skills/import` (`skillImportInput` with `DisallowUnknownFields`). */
+export function buildSkillImportPreviewPayload(archiveBase64: string): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['op'] = 'preview';
+  payload['archive'] = archiveBase64;
+  return payload;
+}
+
+export function buildSkillImportInstallPayload(
+  reference: string,
+  archiveBase64: string,
+  environment: string = ''
+): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['op'] = 'install';
+  payload['reference'] = reference;
+  payload['archive'] = archiveBase64;
+  const cleanEnv = (environment || '').trim();
+  if (cleanEnv) payload['environment'] = cleanEnv;
+  return payload;
+}
+
+export function buildSkillImportRefOpPayload(
+  op: 'cancel' | 'undo',
+  reference: string,
+  environment: string = ''
+): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['op'] = op;
+  payload['reference'] = reference;
+  const cleanEnv = (environment || '').trim();
+  if (cleanEnv) payload['environment'] = cleanEnv;
+  return payload;
+}
 

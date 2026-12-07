@@ -524,6 +524,11 @@ export class TodoWorkspaceItem {
   externalEntityDisplays(): ExternalEntityDisplayInfo[] {
     return this.externalEntities.map((item: ExternalEntityLike) => formatLocalExternalEntityDisplay(item));
   }
+  progressEntryCount(): number | undefined {
+    const view = Wire.object(this.data(), 'view');
+    const count = view['entry_count'];
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? Math.trunc(count) : undefined;
+  }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
 }
 

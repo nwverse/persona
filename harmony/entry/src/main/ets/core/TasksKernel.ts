@@ -254,6 +254,8 @@ export interface TasksKernelDetailResponse {
   readonly criteria: TasksKernelCriterionItem[];
   readonly agents: TasksKernelAgentRef[];
   readonly roundsCount: number;
+  readonly progressView?: Record<string, Object>;
+  readonly progressEntryCount?: number;
   readonly decisions: TasksKernelDecisionItem[];
   readonly links: TasksKernelLinkItem[];
   readonly gates: TasksKernelGateItem[];
@@ -437,11 +439,15 @@ export function isTaskManagerOffline(status: number, code: string = ''): boolean
 
 export function buildTasksManagerHeaders(
   manager?: string,
-  extra?: Record<string, string>
+  extra?: Record<string, string>,
+  defaultOwner?: string
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   const clean = (manager || '').trim();
-  if (clean) headers[TASKS_MANAGER_HEADER] = clean;
+  const def = (defaultOwner || '').trim();
+  if (clean) {
+    headers[TASKS_MANAGER_HEADER] = (clean === '__default__' || (def && clean === def)) ? '' : clean;
+  }
   if (extra) {
     for (const k of Object.keys(extra)) {
       if (extra[k]) headers[k] = extra[k];
@@ -889,6 +895,7 @@ export function parseCoreTaskDetailResponse(
   }
   const deliverableLinks = extractTodoDetailDeliverables(taskObj, askObj, rawLinksObjs);
 
+  const viewObj = asObj(raw ? raw['view'] : undefined);
   return {
     task: {
       id,
@@ -916,6 +923,8 @@ export function parseCoreTaskDetailResponse(
     criteria,
     agents,
     roundsCount: roundsRaw.length,
+    progressView: viewObj || undefined,
+    progressEntryCount: parseProgressEntryCount(viewObj),
     decisions,
     links,
     gates,
@@ -1878,6 +1887,46 @@ export function buildCoreTaskHandOffMessage(
   return instr ? tag + '\n\n' + instr : tag;
 }
 
+/** Maps known criterion artifact `observed_state` codes to localized resource keys (#19534). */
+export function criterionObservedStateLabelKey(raw: string | undefined | null): string | undefined {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!clean) return undefined;
+  switch (clean) {
+    case 'merged':
+      return 'core_tasks_observed_merged';
+    case 'closed':
+      return 'core_tasks_observed_closed';
+    case 'review':
+      return 'core_tasks_observed_review';
+    case 'conflicts':
+      return 'core_tasks_observed_conflicts';
+    case 'included':
+      return 'core_tasks_observed_included';
+    case 'not_in':
+      return 'core_tasks_observed_not_in';
+    case 'unknown':
+      return 'core_tasks_observed_unknown';
+    default:
+      return undefined;
+  }
+}
+
+/** Builds serialized JSON `ResourceRow.raw` for new-agent task handoff so `Index.ets` `prepareAgent` preserves notes (#25556). */
+export function buildNewAgentHandOffRawJson(
+  id: string,
+  title: string,
+  notes: string,
+  manager: string = ''
+): string {
+  const payload: Record<string, Object> = {};
+  payload['id'] = (id || '').trim();
+  payload['title'] = title || '';
+  payload['notes'] = notes || '';
+  const cleanMgr = (manager || '').trim();
+  if (cleanMgr) payload['manager'] = cleanMgr;
+  return JSON.stringify(payload);
+}
+
 /** Builds `POST /api/v1/sessions/{machine}/{session}/messages` payload tagged with `todo_id`. */
 export function buildHandOffToExistingAgentRequest(
   machineId: string,
@@ -1885,7 +1934,8 @@ export function buildHandOffToExistingAgentRequest(
   taskId: string,
   text: string,
   clientMsgId: string,
-  manager?: string
+  manager?: string,
+  defaultOwner?: string
 ): TasksKernelHttpRequest {
   const body: Record<string, Object> = {};
   body['text'] = text;
@@ -1896,17 +1946,18 @@ export function buildHandOffToExistingAgentRequest(
   return {
     path: '/api/v1/sessions/' + enc((machineId || '').trim()) + '/' + enc((sessionId || '').trim()) + '/messages',
     method: 'POST',
-    headers: buildTasksManagerHeaders(manager),
+    headers: buildTasksManagerHeaders(manager, undefined, defaultOwner),
     body
   };
 }
 
 /**
  * Resolves which side of split To-dos an item belongs to (`#25208`/`#25216`):
- * Agent tasks (or unknown/unloaded IDs) open on `'core_tasks'`, personal items on `'personal_todos'`.
+ * `rowKind === 'task'` or agent tasks (or unknown/unloaded IDs) open on `'core_tasks'`, personal items on `'personal_todos'`.
  */
 export function resolveSplitTodoSide(
   item: {
+    readonly rowKind?: string;
     readonly itemType?: string;
     readonly isAgentTask?: boolean;
     readonly hasActiveAgent?: boolean;
@@ -1914,6 +1965,9 @@ export function resolveSplitTodoSide(
   } | null | undefined
 ): CoreTasksSplitTab {
   if (!item) return 'core_tasks';
+  if ((item.rowKind || '').trim().toLowerCase() === 'task') {
+    return 'core_tasks';
+  }
   const itemType = (item.itemType || '').trim().toLowerCase();
   if (item.isAgentTask === true || itemType === 'task' || item.hasActiveAgent === true || item.hasWorkFlag === true) {
     return 'core_tasks';
@@ -1922,6 +1976,27 @@ export function resolveSplitTodoSide(
     return 'personal_todos';
   }
   return item.isAgentTask === false ? 'personal_todos' : 'core_tasks';
+}
+
+export function resolveTodoRowSplitSide(
+  row: {
+    readonly kind?: string;
+    readonly itemType?: string;
+    readonly isAgentTask?: boolean;
+    readonly hasActiveAgent?: boolean;
+    readonly hasWorkFlag?: boolean;
+  } | null | undefined,
+  loadedSide?: CoreTasksSplitTab
+): CoreTasksSplitTab {
+  if (loadedSide) return loadedSide;
+  if (!row) return 'core_tasks';
+  return resolveSplitTodoSide({
+    rowKind: row.kind,
+    itemType: row.itemType,
+    isAgentTask: row.isAgentTask,
+    hasActiveAgent: row.hasActiveAgent,
+    hasWorkFlag: row.hasWorkFlag
+  });
 }
 
 export function resolveCoreTasksTitleKey(tasksKernelEnabled: boolean): string {

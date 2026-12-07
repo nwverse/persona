@@ -17,7 +17,10 @@ import {
 import {
   buildCoreTaskHandOffMessage,
   buildHandOffToExistingAgentRequest,
+  buildNewAgentHandOffRawJson,
+  buildTasksManagerHeaders,
   coreTaskIdleCueKey,
+  criterionObservedStateLabelKey,
   formatCoreTaskStatusLabelKey,
   formatCoreTaskContextTag,
   hasActiveCoreTaskAgent,
@@ -28,7 +31,8 @@ import {
   projectCoreTaskCriterion,
   resolveCoreTasksTitleKey,
   resolveProgressNoNewKey,
-  resolveSplitTodoSide
+  resolveSplitTodoSide,
+  resolveTodoRowSplitSide
 } from '../entry/src/main/ets/core/TasksKernel.ts';
 import {
   buildExternalEntityBindingHints,
@@ -56,6 +60,9 @@ import {
   buildReadSettingsUpdatePayload,
   buildRepositorySavePayload,
   buildSettingsV2ResetPayload,
+  buildSkillImportInstallPayload,
+  buildSkillImportPreviewPayload,
+  buildSkillImportRefOpPayload,
   buildTasksKernelResetPayload,
   classifySkillSource,
   countUnmetModelLedCompanions,
@@ -66,6 +73,8 @@ import {
   isKnownOrchestrationPolicy,
   isSettingsV2OptedOut,
   isTasksKernelOptedOut,
+  mergeModelLedBundleApplyIntoAssistant,
+  modelLedBundleSettingLabelKey,
   orchestrationPolicyDescKey,
   orchestrationPolicyTitleKey,
   parseCLISkillCatalogResponse,
@@ -202,9 +211,23 @@ test('TasksKernel decodes CoreTaskIdle, criteria (read-only expiry), handoff & p
   assert.equal(req.body.text, msg);
   assert.equal(req.headers['X-Persona-Manager'], 'assistant_a');
 
-  // Detail parser parses criteria + agents + idle cleanly
+  // Handoff row.raw JSON preserves notes & manager normalization (#25556)
+  const handOffRaw = buildNewAgentHandOffRawJson('task_9', 'Fix bug', 'Run full test suite first', 'assistant_a');
+  const handOffParsed = JSON.parse(handOffRaw);
+  assert.equal(handOffParsed.id, 'task_9');
+  assert.equal(handOffParsed.title, 'Fix bug');
+  assert.equal(handOffParsed.notes, 'Run full test suite first');
+  assert.equal(handOffParsed.manager, 'assistant_a');
+
+  assert.deepEqual(buildTasksManagerHeaders('assistant_default', undefined, 'assistant_default'), { 'X-Persona-Manager': '' });
+  assert.deepEqual(buildTasksManagerHeaders('__default__'), { 'X-Persona-Manager': '' });
+  const existingDefaultReq = buildHandOffToExistingAgentRequest('mac-1', 's-1', 'task_9', 'hi', 'msg_1', 'assistant_default', 'assistant_default');
+  assert.equal(existingDefaultReq.headers['X-Persona-Manager'], '');
+
+  // Detail parser parses criteria + agents + idle + progress view cleanly
   const detail = parseCoreTaskDetailResponse({
-    criteria: [{ criterion: 'Passes tests', state: 'met' }],
+    criteria: [{ criterion: 'Passes tests', state: 'met', observed_state: 'merged' }],
+    view: { entry_count: 3 },
     task: {
       id: 'task_1',
       title: 'Ship Wave 40B',
@@ -218,11 +241,18 @@ test('TasksKernel decodes CoreTaskIdle, criteria (read-only expiry), handoff & p
   assert.equal(detail.criteria.length, 1);
   assert.equal(detail.agents.length, 1);
   assert.equal(detail.task.idle?.reason, 'stopped');
+  assert.equal(detail.progressEntryCount, 3);
+  assert.equal(criterionObservedStateLabelKey('merged'), 'core_tasks_observed_merged');
+  assert.equal(criterionObservedStateLabelKey('not_in'), 'core_tasks_observed_not_in');
 
-  // Split routing + progress count (#25208, #25549)
+  // Split routing + direct-row routing + progress count (#25208, #25549)
   assert.equal(resolveSplitTodoSide({ isAgentTask: true }), 'core_tasks');
+  assert.equal(resolveSplitTodoSide({ rowKind: 'task' }), 'core_tasks');
   assert.equal(resolveSplitTodoSide({ itemType: 'personal', isAgentTask: false }), 'personal_todos');
   assert.equal(resolveSplitTodoSide(undefined), 'core_tasks');
+  assert.equal(resolveTodoRowSplitSide({ kind: 'task' }), 'core_tasks');
+  assert.equal(resolveTodoRowSplitSide({ kind: 'todo', itemType: 'personal' }), 'personal_todos');
+  assert.equal(resolveTodoRowSplitSide({ kind: 'todo', hasActiveAgent: true }), 'core_tasks');
   assert.equal(resolveCoreTasksTitleKey(true), 'core_tasks_tab_tasks');
   assert.equal(parseProgressEntryCount({ entry_count: 0 }), 0);
   assert.equal(parseProgressEntryCount({ entry_count: 4 }), 4);
@@ -404,6 +434,69 @@ test('Orchestration policy 3-tier, model_led bundle, manual mark as read, Reposi
     directory_keys: ['m1:/work']
   });
   assert.equal(countUnmetModelLedCompanions({ task_lessons: false, autopull_idle_directions: false }), 2);
+  assert.equal(
+    countUnmetModelLedCompanions({
+      agent_card_supervision: 'main_only',
+      task_lessons: false,
+      auto_supervision_mode: 'outcomes',
+      autopull_idle_directions: false,
+      supervision_batch_minutes: 30
+    }),
+    5
+  );
+  assert.equal(
+    countUnmetModelLedCompanions({
+      agent_card_supervision: 'supervised',
+      task_lessons: true,
+      auto_supervision_mode: 'all',
+      autopull_idle_directions: true,
+      supervision_batch_minutes: 15
+    }),
+    0
+  );
+
+  // Model-led bundle apply top-level ModelLedBundleApplyResult & Go preview machine/default_checked parsing (#25097)
+  const goPreview = parseModelLedBundlePreview({
+    manager: 'assistant_1',
+    current_policy: 'guided',
+    settings: [],
+    directories: [
+      { key: 'm1|/repo|edit', machine: 'm1', machine_name: 'Mac Studio', directory: '/repo', online: true, default_checked: true }
+    ]
+  });
+  assert.equal(goPreview?.directories[0].machine_id, 'm1');
+  assert.equal(goPreview?.directories[0].machine_name, 'Mac Studio');
+  assert.deepEqual(defaultSelectedModelLedDirectories(goPreview), ['m1|/repo|edit']);
+
+  const mergedTopLevel = mergeModelLedBundleApplyIntoAssistant(
+    { orchestration_policy: 'guided', notes: 'keep notes', task_lessons: false },
+    {
+      manager: 'assistant_1',
+      orchestration_policy: 'model_led',
+      agent_card_supervision: 'supervised',
+      task_lessons: true,
+      auto_supervision_mode: 'all',
+      autopull_idle_directions: true,
+      supervision_batch_minutes: 15,
+      applied_settings: ['task_lessons']
+    }
+  );
+  assert.ok(mergedTopLevel);
+  assert.equal(mergedTopLevel.orchestration_policy, 'model_led');
+  assert.equal(mergedTopLevel.agent_card_supervision, 'supervised');
+  assert.equal(mergedTopLevel.auto_supervision_mode, 'all');
+  assert.equal(mergedTopLevel.supervision_batch_minutes, 15);
+  assert.equal(mergedTopLevel.notes, 'keep notes');
+
+  for (const k of [
+    'agent_card_supervision',
+    'task_lessons',
+    'auto_supervision_mode',
+    'autopull_idle_directions',
+    'supervision_batch_minutes'
+  ]) {
+    assert.ok(modelLedBundleSettingLabelKey(k).startsWith('model_led_setting_'));
+  }
 
   const rs = parseReadSettingsResponse({ manual: true, can_write: false });
   assert.deepEqual(rs, { manual: true, can_write: false });
@@ -460,6 +553,81 @@ test('Orchestration policy 3-tier, model_led bundle, manual mark as read, Reposi
   assert.equal(shared.skills[0].name, 'deploy');
   const imp = parseSharedSkillImportResult({ status: 'preview', name: 'deploy', reference: 'ref_1' });
   assert.equal(imp?.reference, 'ref_1');
+
+  // Skill import Go contract (skillImportInput with DisallowUnknownFields): exact keys & no machine_id
+  const allowedKeys = new Set(['op', 'archive', 'reference', 'environment']);
+  const previewReq = buildSkillImportPreviewPayload('ZIPBASE64==');
+  assert.deepEqual(previewReq, { op: 'preview', archive: 'ZIPBASE64==' });
+  assert.equal('machine_id' in previewReq, false);
+
+  const installReq = buildSkillImportInstallPayload('ref_1', 'ZIPBASE64==', 'shared');
+  assert.deepEqual(installReq, {
+    op: 'install',
+    reference: 'ref_1',
+    archive: 'ZIPBASE64==',
+    environment: 'shared'
+  });
+  assert.equal('machine_id' in installReq, false);
+
+  const cancelReq = buildSkillImportRefOpPayload('cancel', 'ref_1', '');
+  assert.deepEqual(cancelReq, { op: 'cancel', reference: 'ref_1' });
+  assert.equal('archive' in cancelReq, false);
+
+  const undoReq = buildSkillImportRefOpPayload('undo', 'ref_1', 'shared');
+  assert.deepEqual(undoReq, { op: 'undo', reference: 'ref_1', environment: 'shared' });
+  assert.equal('archive' in undoReq, false);
+
+  for (const payload of [previewReq, installReq, cancelReq, undoReq]) {
+    assert.equal('machine_id' in payload, false);
+    for (const key of Object.keys(payload)) {
+      assert.ok(allowedKeys.has(key), `Unexpected skillImportInput field: ${key}`);
+    }
+  }
+});
+
+test('Blocking defect & medium fix structural contracts hold across Harmony UI components', () => {
+  const coreTasksViewSrc = readFileSync(path.join(ETS_ROOT, 'components/CoreTasksView.ets'), 'utf8');
+  assert.match(coreTasksViewSrc, /row\.raw\s*=\s*buildNewAgentHandOffRawJson\(/);
+  assert.match(coreTasksViewSrc, /directDetailOnly/);
+  assert.match(coreTasksViewSrc, /this\.activeLocale\(\)/);
+  assert.match(coreTasksViewSrc, /crit\.observed_state/);
+  assert.match(coreTasksViewSrc, /parseProgressEntryCount/);
+  assert.match(coreTasksViewSrc, /resolveProgressNoNewKey/);
+  assert.match(coreTasksViewSrc, /setTextFieldFocused/);
+  assert.match(coreTasksViewSrc, /owner\.repo\(\)\.call\(req\.path,\s*req\.method,\s*req\.body,\s*clientMsgId/);
+
+  const todoPageSrc = readFileSync(path.join(ETS_ROOT, 'components/TodoWorkspacePage.ets'), 'utf8');
+  assert.match(todoPageSrc, /resolveTodoRowSplitSide/);
+  assert.match(todoPageSrc, /directDetailOnly:\s*!this\.list/);
+  assert.equal(
+    /applySplitRouteForRow\(\):\s*void\s*\{\s*if\s*\(\s*!this\.list\s*\|\|/.test(todoPageSrc),
+    false,
+    'applySplitRouteForRow must support list === false direct rows'
+  );
+  assert.equal(
+    /isCoreTasksTabActive\(\):\s*boolean\s*\{\s*return\s+this\.list\s*&&/.test(todoPageSrc),
+    false,
+    'isCoreTasksTabActive must support list === false direct task rows'
+  );
+
+  const subpagesSrc = readFileSync(path.join(ETS_ROOT, 'components/SettingsV2Subpages.ets'), 'utf8');
+  assert.match(subpagesSrc, /buildSkillImportPreviewPayload/);
+  assert.match(subpagesSrc, /buildSkillImportInstallPayload/);
+  assert.match(subpagesSrc, /buildSkillImportRefOpPayload/);
+  assert.equal(subpagesSrc.includes('/api/v1/skills?machine_id='), false, 'GET /api/v1/skills must not append ?machine_id=');
+  assert.equal(/Toggle\([\s\S]{0,180}\.accessibilityText\(/.test(subpagesSrc), true, 'Toggle must have .accessibilityText(...)');
+
+  const settingsPageSrc = readFileSync(path.join(ETS_ROOT, 'components/SettingsPage.ets'), 'utf8');
+  assert.match(settingsPageSrc, /SavedPromptsSheet\(/);
+  assert.equal(settingsPageSrc.includes("onOpen('saved_prompts')"), false, 'SettingsPage must host SavedPromptsSheet locally instead of calling onOpen("saved_prompts")');
+
+  const agentSettingsSrc = readFileSync(path.join(ETS_ROOT, 'components/PhoneAgentSettingsPage.ets'), 'utf8');
+  assert.match(agentSettingsSrc, /mergeModelLedBundleApplyIntoAssistant/);
+  assert.match(agentSettingsSrc, /modelLedBundleSettingLabelKey/);
+  assert.match(agentSettingsSrc, /@Monitor\('model\.assistantSettingsRevision'\)/);
+
+  const inboxPageSrc = readFileSync(path.join(ETS_ROOT, 'components/InboxWorkspacePage.ets'), 'utf8');
+  assert.match(inboxPageSrc, /setSuggestionInputFocused/);
 });
 
 // ── 4. 4-Locale Parity, Key Collision & ArkTS Safety Guards ─────────────────────────────

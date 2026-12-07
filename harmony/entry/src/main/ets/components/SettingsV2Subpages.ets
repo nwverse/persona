@@ -3,6 +3,9 @@ import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import {
   buildRepositorySavePayload,
+  buildSkillImportInstallPayload,
+  buildSkillImportPreviewPayload,
+  buildSkillImportRefOpPayload,
   type CLISkillCatalogResult,
   type CLISkillItem,
   MAX_SKILL_IMPORT_ZIP_BYTES,
@@ -126,6 +129,23 @@ export struct RepositoriesSettingsPage {
 
   private mounted: boolean = false;
   private loadSeq: number = 0;
+  private activeTextInputs: Set<string> = new Set<string>();
+
+  private setTextFieldFocused(fieldKey: string, focused: boolean): void {
+    const hadFocus = this.activeTextInputs.size > 0;
+    if (focused) this.activeTextInputs.add(fieldKey);
+    else this.activeTextInputs.delete(fieldKey);
+    const hasFocus = this.activeTextInputs.size > 0;
+    if (!hadFocus && hasFocus) this.env.enterTextInput();
+    else if (hadFocus && !hasFocus) this.env.leaveTextInput();
+  }
+
+  private clearTextInputsFocus(): void {
+    if (this.activeTextInputs.size > 0) {
+      this.activeTextInputs.clear();
+      this.env.leaveTextInput();
+    }
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -133,6 +153,7 @@ export struct RepositoriesSettingsPage {
   }
 
   aboutToDisappear(): void {
+    this.clearTextInputsFocus();
     this.mounted = false;
     this.loadSeq++;
   }
@@ -401,6 +422,7 @@ export struct RepositoriesSettingsPage {
         title: this.editingId ? tr('repos_edit') : tr('repos_add'),
         closeIdentity: 'settings.repositories.editor.close',
         onClose: () => {
+          this.clearTextInputsFocus();
           this.editorOpen = false;
         }
       })
@@ -426,6 +448,8 @@ export struct RepositoriesSettingsPage {
                 .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('bodyUi'))
                 .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .onFocus(() => { this.setTextFieldFocused('repo_url', true); })
+                .onBlur(() => { this.setTextFieldFocused('repo_url', false); })
                 .onChange((v: string) => {
                   this.draftUrl = v;
                   this.previewResult = undefined;
@@ -542,6 +566,7 @@ export struct RepositoriesSettingsPage {
                 .layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.draftSaveAsReference })
                 .selectedColor(Colors.action)
+                .accessibilityText(tr('repos_save_reference'))
                 .onChange((on: boolean) => {
                   Haptics.tap();
                   this.draftSaveAsReference = on;
@@ -562,6 +587,8 @@ export struct RepositoriesSettingsPage {
               .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .onFocus(() => { this.setTextFieldFocused('repo_name', true); })
+              .onBlur(() => { this.setTextFieldFocused('repo_name', false); })
               .onChange((v: string) => { this.draftName = v; })
               .backgroundColor(Colors.card(true))
               .borderRadius(Tokens.radiusControl)
@@ -573,6 +600,8 @@ export struct RepositoriesSettingsPage {
               .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .onFocus(() => { this.setTextFieldFocused('repo_aliases', true); })
+              .onBlur(() => { this.setTextFieldFocused('repo_aliases', false); })
               .onChange((v: string) => { this.draftAliases = v; })
               .backgroundColor(Colors.card(true))
               .borderRadius(Tokens.radiusControl)
@@ -584,6 +613,8 @@ export struct RepositoriesSettingsPage {
               .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .onFocus(() => { this.setTextFieldFocused('repo_purpose', true); })
+              .onBlur(() => { this.setTextFieldFocused('repo_purpose', false); })
               .onChange((v: string) => { this.draftPurpose = v; })
               .backgroundColor(Colors.card(true))
               .borderRadius(Tokens.radiusControl)
@@ -851,7 +882,7 @@ export struct RepositoriesSettingsPage {
           ListItem() {
             Column({ space: Tokens.spaceXs }) {
               PersonaSectionLabel({ text: tr('repos_sources_section') })
-              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                 ForEach(this.providers, (prov: RepositoryProviderInfo) => {
                   PersonaStatusPill({
                     tone: prov.state === 'configured' || prov.builtin ? 'teal' : 'neutral',
@@ -879,7 +910,11 @@ export struct RepositoriesSettingsPage {
         height: SheetSize.LARGE,
         showClose: false,
         dragBar: true,
-        backgroundColor: Colors.sheetBackground
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.clearTextInputsFocus();
+          this.editorOpen = false;
+        }
       })
     }
     .width('100%')
@@ -908,6 +943,7 @@ export struct SkillsSettingsPage {
   @Local private importBusy: boolean = false;
   @Local private importError: string = '';
   @Local private pickedArchiveName: string = '';
+  @Local private pendingImportArchiveBase64: string = '';
   @Local private importResult: SharedSkillImportResult | undefined = undefined;
 
   private mounted: boolean = false;
@@ -921,6 +957,7 @@ export struct SkillsSettingsPage {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.pendingImportArchiveBase64 = '';
     this.loadSeq++;
   }
 
@@ -960,11 +997,6 @@ export struct SkillsSettingsPage {
     if (!this.mounted || !this.model.connected || this.model.demo) return;
     this.ensureDefaultMachine();
     const machineId = this.selectedMachineId;
-    if (!machineId) {
-      this.cliCatalog = undefined;
-      this.sharedInventory = undefined;
-      return;
-    }
     let repo: HubRepository;
     try {
       repo = this.model.repo();
@@ -974,53 +1006,57 @@ export struct SkillsSettingsPage {
     const seq = ++this.loadSeq;
     const manager = this.activeManager();
     const headers = managerHeader(manager);
-    this.loadingCli = true;
+    this.loadingCli = !!machineId;
     this.loadingShared = true;
     this.cliError = '';
     this.sharedError = '';
 
-    try {
-      const launchers: SessionLauncher[] = await repo.sessionLaunchers(machineId);
-      if (this.mounted && seq === this.loadSeq && launchers.length > 0) {
-        const names = launchers.map((l: SessionLauncher) => l.name).filter((n: string) => !!n);
-        if (names.length > 0) {
-          this.availableLaunchers = names;
-          if (!names.includes(this.selectedLauncher)) {
-            this.selectedLauncher = names[0];
+    if (machineId) {
+      try {
+        const launchers: SessionLauncher[] = await repo.sessionLaunchers(machineId);
+        if (this.mounted && seq === this.loadSeq && launchers.length > 0) {
+          const names = launchers.map((l: SessionLauncher) => l.name).filter((n: string) => !!n);
+          if (names.length > 0) {
+            this.availableLaunchers = names;
+            if (!names.includes(this.selectedLauncher)) {
+              this.selectedLauncher = names[0];
+            }
           }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
 
-    try {
-      const cliRaw = await repo.call(
-        '/api/v1/assistant/skills?machine_id=' + segment(machineId) + '&launcher=' + segment(this.selectedLauncher),
-        'GET',
-        undefined,
-        '',
-        undefined,
-        false,
-        undefined,
-        false,
-        undefined,
-        headers
-      );
-      if (this.mounted && seq === this.loadSeq) {
-        this.cliCatalog = parseCLISkillCatalogResponse(cliRaw);
+      try {
+        const cliRaw = await repo.call(
+          '/api/v1/assistant/skills?machine_id=' + segment(machineId) + '&launcher=' + segment(this.selectedLauncher),
+          'GET',
+          undefined,
+          '',
+          undefined,
+          false,
+          undefined,
+          false,
+          undefined,
+          headers
+        );
+        if (this.mounted && seq === this.loadSeq) {
+          this.cliCatalog = parseCLISkillCatalogResponse(cliRaw);
+        }
+      } catch (err) {
+        if (this.mounted && seq === this.loadSeq) {
+          this.cliError = trError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (this.mounted && seq === this.loadSeq) {
+          this.loadingCli = false;
+        }
       }
-    } catch (err) {
-      if (this.mounted && seq === this.loadSeq) {
-        this.cliError = trError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (this.mounted && seq === this.loadSeq) {
-        this.loadingCli = false;
-      }
+    } else {
+      this.cliCatalog = undefined;
     }
 
     try {
       const sharedRaw = await repo.call(
-        '/api/v1/skills?machine_id=' + segment(machineId),
+        '/api/v1/skills',
         'GET',
         undefined,
         '',
@@ -1046,7 +1082,7 @@ export struct SkillsSettingsPage {
   }
 
   private async pickAndPreviewZip(): Promise<void> {
-    if (this.importBusy || !this.selectedMachineId || !this.model.connected || this.model.demo) return;
+    if (this.importBusy || !this.model.connected || this.model.demo) return;
     this.importError = '';
     const selectOptions = new picker.DocumentSelectOptions();
     selectOptions.maxSelectNumber = 1;
@@ -1069,13 +1105,12 @@ export struct SkillsSettingsPage {
       this.importError = tr('skills_import_too_large');
       return;
     }
+    this.pendingImportArchiveBase64 = payload.base64;
     this.pickedArchiveName = payload.name;
+    this.importResult = undefined;
     this.importBusy = true;
     try {
-      const body: Record<string, Object> = {};
-      body['op'] = 'preview';
-      body['archive'] = payload.base64;
-      body['machine_id'] = this.selectedMachineId;
+      const body = buildSkillImportPreviewPayload(payload.base64);
       const res = await this.model.repo().call(
         '/api/v1/skills/import',
         'POST',
@@ -1092,6 +1127,7 @@ export struct SkillsSettingsPage {
       this.importResult = parseSharedSkillImportResult(res);
     } catch (err) {
       if (!this.mounted) return;
+      this.pendingImportArchiveBase64 = '';
       this.importError = trError(err instanceof Error ? err.message : String(err));
     } finally {
       if (this.mounted) this.importBusy = false;
@@ -1101,14 +1137,16 @@ export struct SkillsSettingsPage {
   private async runImportOp(op: 'install' | 'cancel' | 'undo'): Promise<void> {
     const res = this.importResult;
     if (!res || !res.reference || this.importBusy || !this.model.connected || this.model.demo) return;
+    if (op === 'install' && !this.pendingImportArchiveBase64) {
+      this.importError = trError('skill_import_changed');
+      return;
+    }
     this.importBusy = true;
     this.importError = '';
     try {
-      const body: Record<string, Object> = {};
-      body['op'] = op;
-      body['reference'] = res.reference;
-      if (res.environment) body['environment'] = res.environment;
-      if (this.selectedMachineId) body['machine_id'] = this.selectedMachineId;
+      const body = op === 'install'
+        ? buildSkillImportInstallPayload(res.reference, this.pendingImportArchiveBase64, res.environment)
+        : buildSkillImportRefOpPayload(op, res.reference, res.environment);
       const raw = await this.model.repo().call(
         '/api/v1/skills/import',
         'POST',
@@ -1124,15 +1162,18 @@ export struct SkillsSettingsPage {
       if (!this.mounted) return;
       const parsed = parseSharedSkillImportResult(raw);
       if (op === 'cancel') {
+        this.pendingImportArchiveBase64 = '';
         this.importResult = undefined;
         this.pickedArchiveName = '';
         this.importOpen = false;
       } else if (op === 'undo') {
+        this.pendingImportArchiveBase64 = '';
         this.importResult = undefined;
         this.pickedArchiveName = '';
         toastCenter.info(tr('skills_import_undone'));
         await this.loadAll();
       } else {
+        this.pendingImportArchiveBase64 = '';
         this.importResult = parsed;
         toastCenter.success(tr('skills_import_done').replace('{dest}', parsed?.destination || parsed?.name || ''));
         await this.loadAll();
@@ -1176,7 +1217,7 @@ export struct SkillsSettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .width('100%')
           .constraintSize({ minHeight: Tokens.controlBar })
-          .enabled(!this.importBusy && !!this.selectedMachineId)
+          .enabled(!this.importBusy)
           .accessibilityText(tr('skills_import_pick_zip'))
           .onClick(() => {
             Haptics.tap();
@@ -1316,7 +1357,7 @@ export struct SkillsSettingsPage {
           ListItem() {
             PersonaEmptyState({
               symbol: $r('sys.symbol.wand_and_stars'),
-              title: tr('skills_title'),
+              title: tr('skills_cli_section'),
               message: tr('skills_offline_empty'),
               compact: true
             })
@@ -1453,8 +1494,9 @@ export struct SkillsSettingsPage {
             .backgroundColor(Colors.card(this.elevated))
             .borderRadius(PhoneStyle.cardRadius)
           }
+        }
 
-          ListItem() {
+        ListItem() {
             Column({ space: Tokens.spaceS }) {
               Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
                 PersonaSectionLabel({
@@ -1535,7 +1577,6 @@ export struct SkillsSettingsPage {
             .padding(Tokens.spaceM)
             .backgroundColor(Colors.card(this.elevated))
             .borderRadius(PhoneStyle.cardRadius)
-          }
         }
       }
       .cachedCount(5)

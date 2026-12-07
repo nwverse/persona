@@ -333,6 +333,7 @@ export struct InboxWorkspacePage {
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
   private searchInputFocused: boolean = false;
+  private suggestionInputFocused: boolean = false;
   @Local workspace: InboxWorkspace = new InboxWorkspace();
   @Local grouping: InboxGroupingPreference = inboxGrouping;
   @Local itemRowBindings: BoundRow<ResourceRow>[] = [];
@@ -404,8 +405,16 @@ export struct InboxWorkspacePage {
     else this.environment.leaveTextInput();
   }
 
+  private setSuggestionInputFocused(focused: boolean): void {
+    if (this.suggestionInputFocused === focused) return;
+    this.suggestionInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
   aboutToDisappear(): void {
     this.setInboxSearchFocused(false);
+    this.setSuggestionInputFocused(false);
     this.shiftHeld = false;
     this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
   }
@@ -3208,7 +3217,12 @@ export struct InboxWorkspacePage {
         title: tr('inbox_suggestion_instruct_title'),
         closeIdentity: 'inbox.suggestion.instruct.close',
         showDivider: true,
-        onClose: () => { if (!this.workspace.suggestionBusy) this.suggestionInstructOpen = false; }
+        onClose: () => {
+          if (!this.workspace.suggestionBusy) {
+            this.setSuggestionInputFocused(false);
+            this.suggestionInstructOpen = false;
+          }
+        }
       })
       Column({ space: Tokens.spaceM }) {
         TextArea({ text: this.suggestionInstructText, placeholder: tr('inbox_suggestion_instruct_placeholder') })
@@ -3218,6 +3232,8 @@ export struct InboxWorkspacePage {
           .minFontScale(Tokens.typeMinScale('bodyReading'))
           .maxFontScale(Tokens.typeMaxScale('bodyReading'))
           .enabled(!this.workspace.suggestionBusy)
+          .onFocus(() => { this.setSuggestionInputFocused(true); })
+          .onBlur(() => { this.setSuggestionInputFocused(false); })
           .onChange((v: string) => { this.suggestionInstructText = v; })
           .id('inbox.suggestion.instruct.input')
 
@@ -3327,7 +3343,10 @@ export struct InboxWorkspacePage {
           showClose: false,
           dragBar: true,
           backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.suggestionInstructOpen = false; }
+          onDisappear: () => {
+            this.setSuggestionInputFocused(false);
+            this.suggestionInstructOpen = false;
+          }
         })
     }.width('100%').height('100%')
   }
