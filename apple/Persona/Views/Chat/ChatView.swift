@@ -5097,6 +5097,86 @@ struct ChatView: View {
         return s.state.label + " " + (m < 60 ? String(localized: "\(m) min [Chat View a38788]") : String(localized: "\(m / 60) hr \(m % 60) min"))
     }
 
+    // The header's rows, each made in a function of its own (#24562): unoptimized, the header's builders reserved the
+    // stack for every row at once (over 250 KB), the session page's deepest path (`MainPagesStackTests`). What shows,
+    // and in which order, is unchanged.
+
+    @inline(never) private func headerRowOne() -> AnyView {
+        // One container for the row's glass (back, the terminal, ⋯): drawn together instead of as separate glasses.
+        GlassGroup(spacing: 8) {
+            HStack(spacing: Theme.Space.s) {
+                headerBack
+                if pane == .chat, let expand = host?.expand { hostedExpandButton(expand) }
+                Spacer(minLength: 0)
+                titleButton
+                Spacer(minLength: 0)
+                // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
+                // the header stays one row (#3255).
+                if host != nil { hostedMarks }
+                // Files (a swipe to the left now quotes a message, #1058), the terminal (it comes up from the
+                // bottom, TerminalCover) and Git are in ···: one button there (#1205).
+                moreMenu {
+                    ThemedIcon(Theme.Icon.more).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                        .contentShape(.circle)
+                }
+                .surface(interactive: true, in: .circle)
+            }
+        }
+        .padding(.horizontal, Theme.Space.l)
+        // A hosting sheet's grabber is over the row (#3255): it starts below it.
+        .padding(.top, host?.closes == true ? Theme.Space.m : Theme.Space.xxs)
+        .padding(.bottom, Theme.Space.sm)
+        .stackSegment()
+    }
+
+    @inline(never) private func headerContextRow(tabs: Bool, activity: Bool, mode: Session?, sides: SideSessions) -> AnyView {
+        contextRow(tabs: tabs, activity: activity, mode: mode, sides: sides)
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.bottom, Theme.Space.s)
+            .stackSegment()
+    }
+
+    @inline(never) private func headerGoal(_ goal: GoalInfo) -> AnyView {
+        GoalBar(goal: goal)
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.bottom, Theme.Space.s)
+            .stackSegment()
+    }
+
+    @inline(never) private func headerWorkflows() -> AnyView {
+        workflowBar
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.bottom, Theme.Space.s)
+            .stackSegment()
+    }
+
+    @inline(never) private func headerCloseout() -> AnyView {
+        closeoutCard
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.bottom, Theme.Space.s)
+            .stackSegment()
+    }
+
+    @inline(never) private func headerPorts(_ ports: [ListeningPort]) -> AnyView {
+        SessionPortChips(machine: key.machineRef, ports: ports)
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.bottom, Theme.Space.s)
+            .stackSegment()
+    }
+
+    @inline(never) private func headerStatus() -> AnyView {
+        Group {
+            if host == nil {
+                statusLine
+                    .padding(.horizontal, Theme.Space.page)
+                    .padding(.bottom, Theme.Space.sm)
+            } else {
+                hostedAgentStrip
+            }
+        }
+        .stackSegment()
+    }
+
     /// The Agents header: back, title (with the state), the terminal and ⋯; under them, when there are any, the other
     /// agents of the space (a menu) and a /loop or background work. It folds into a slim bar as the list scrolls (not on the Mac: `ChatChrome.folds`).
     private var devChrome: some View {
@@ -5105,30 +5185,7 @@ struct ChatView: View {
                 // The bar: its two rows. In a screenshot the banner stands there instead (`ChromeBar`, #9508); the rows
                 // under it stay in screenshots as on screen (#21246).
                 VStack(spacing: 0) {
-                    // One container for the row's glass (back, the terminal, ⋯): drawn together instead of as separate glasses.
-                    GlassGroup(spacing: 8) {
-                        HStack(spacing: Theme.Space.s) {
-                            headerBack
-                            if pane == .chat, let expand = host?.expand { hostedExpandButton(expand) }
-                            Spacer(minLength: 0)
-                            titleButton
-                            Spacer(minLength: 0)
-                            // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
-                            // the header stays one row (#3255).
-                            if host != nil { hostedMarks }
-                            // Files (a swipe to the left now quotes a message, #1058), the terminal (it comes up from the
-                            // bottom, TerminalCover) and Git are in ···: one button there (#1205).
-                            moreMenu {
-                                ThemedIcon(Theme.Icon.more).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                                    .contentShape(.circle)
-                            }
-                            .surface(interactive: true, in: .circle)
-                        }
-                    }
-                    .padding(.horizontal, Theme.Space.l)
-                    // A hosting sheet's grabber is over the row (#3255): it starts below it.
-                    .padding(.top, host?.closes == true ? Theme.Space.m : Theme.Space.xxs)
-                    .padding(.bottom, Theme.Space.sm)
+                    headerRowOne()
                     // Row two, only when there is something for it. Hosted (a task's sheet, #3255) it is one agent's page:
                     // no strip of the space's tabs, and its activity is a mark in row one.
                     let hasActivity = host == nil && (session?.loop != nil || !(session?.background ?? []).isEmpty)
@@ -5136,44 +5193,18 @@ struct ChatView: View {
                     let mode = headerModeSession
                     let sides = self.sides
                     if tabs || hasActivity || mode != nil || !sides.isEmpty {
-                        contextRow(tabs: tabs, activity: hasActivity, mode: mode, sides: sides)
-                            .padding(.horizontal, Theme.Space.l)
-                            .padding(.bottom, Theme.Space.s)
+                        headerContextRow(tabs: tabs, activity: hasActivity, mode: mode, sides: sides)
                     }
                 }
                 .modifier(ChromeBar(chrome: chrome) { scratch.lastActivity = .now })
                 // The goal it works toward (docs/integrations/agent-goal.md): a tap shows all of it.
-                if host == nil, let goal = session?.goal {
-                    GoalBar(goal: goal)
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.bottom, Theme.Space.s)
-                }
-                if hasWorkflows {
-                    workflowBar
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.bottom, Theme.Space.s)
-                }
+                if host == nil, let goal = session?.goal { headerGoal(goal) }
+                if hasWorkflows { headerWorkflows() }
                 // What the agent said of its own work as it stopped (#3612): above the transcript, never inside it.
-                if shownCloseout != nil {
-                    closeoutCard
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.bottom, Theme.Space.s)
-                }
+                if shownCloseout != nil { headerCloseout() }
                 // The ports it listens on (its dev servers, docs/operations/ports.md): a tap opens the page.
-                if let ports = session?.ports, !ports.isEmpty {
-                    SessionPortChips(machine: key.machineRef, ports: ports)
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.bottom, Theme.Space.s)
-                }
-                if pane == .chat {
-                    if host == nil {
-                        statusLine
-                            .padding(.horizontal, Theme.Space.page)
-                            .padding(.bottom, Theme.Space.sm)
-                    } else {
-                        hostedAgentStrip
-                    }
-                }
+                if let ports = session?.ports, !ports.isEmpty { headerPorts(ports) }
+                if pane == .chat { headerStatus() }
             }
         } compact: {
             compactChrome.modifier(ChromeBar(chrome: chrome) { scratch.lastActivity = .now })
