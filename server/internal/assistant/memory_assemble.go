@@ -56,8 +56,9 @@ const (
 	// as before the choice existed (#15312); a larger choice raises the cap to itself.
 	memoryExtensionStandingMost = 8192
 	// memoryExtensionStandingCeiling is the largest standing budget there is: the largest of
-	// memoryExtensionStandingOptions.
-	memoryExtensionStandingCeiling = 16384
+	// memoryExtensionStandingOptions (the fourth tier, 32768; H5). The owner's choice and an extension's stated
+	// budget are both capped to it.
+	memoryExtensionStandingCeiling = 32768
 	memoryExtensionHandOffMax      = 1536
 	// memoryAssemblePages bounds how many pages of the ledger an assembly reads, newest first: past them only older
 	// entries are left, which no budget would take before the newer ones.
