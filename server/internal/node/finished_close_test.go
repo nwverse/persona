@@ -61,6 +61,16 @@ func reclaimManagerReplies(t *testing.T, n *Node, grace time.Duration) {
 	go manager.Serve(t.Context(), b)
 }
 
+func TestFinishedHerdrTerminalKeepsPaneWithConflictingSessionBinding(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	bindPane(n, "w1:p1", sidB)
+	got := rounds(t, n, time.Now(), 0, testGrace)
+	if len(got[1]) != 0 {
+		t.Fatalf("closed a pane with conflicting session ownership: %v", got[1])
+	}
+	closesNothing(t, f)
+}
+
 func TestFinishedHerdrTerminalKeepsPaneThatBecameBusyDuringCapture(t *testing.T) {
 	n, f, _ := keptAgent(t)
 	f.after(func(call herdrCall) {
