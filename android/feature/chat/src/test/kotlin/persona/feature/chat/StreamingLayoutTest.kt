@@ -35,6 +35,8 @@ import persona.core.contracts.SessionKey
 import persona.core.designsystem.*
 import persona.core.domain.lines.ChatLine
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.coroutines.CoroutineContext
 
 /** Replay both hosts' real chat rows and reverse list; hold only the parser executor between UI frames. */
 @RunWith(AndroidJUnit4::class)
@@ -47,8 +49,13 @@ class StreamingLayoutTest {
     @Test fun agentStreamingLayout() = replay(ChatRenderStyle.Agent, "agent")
 
     @Test fun streamingParseSkipsSupersededInputsWhileItsDispatcherIsBusy() {
-        val scheduler = TestCoroutineScheduler()
-        val parserScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler))
+        val queued = ConcurrentLinkedQueue<Runnable>()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                queued.add(block)
+            }
+        }
+        val parserScope = CoroutineScope(SupervisorJob() + dispatcher)
         val parsed = mutableListOf<String>()
         val cache = ChatMarkdownCache(parseWhole = { text ->
             parsed += text
@@ -66,6 +73,14 @@ class StreamingLayoutTest {
             repeat(3) { rule.mainClock.advanceTimeByFrame() }
             rule.waitForIdle()
         }
+        fun awaitQueuedParse() {
+            repeat(12) {
+                if (queued.isNotEmpty()) return
+                rule.mainClock.advanceTimeByFrame()
+                rule.waitForIdle()
+            }
+            assertTrue("The renderer queued a parse at a frame boundary", queued.isNotEmpty())
+        }
         fun revision(value: String) {
             rule.runOnIdle { text = definition + value }
             frames()
@@ -80,14 +95,18 @@ class StreamingLayoutTest {
             }
             frames()
             revision(active)
+            awaitQueuedParse() // The parser is busy before either superseding revision is posted.
             revision(skipped)
             revision(latest)
             assertEquals(listOf(definition + initial), parsed)
 
-            scheduler.runCurrent()
+            assertEquals(1, queued.size)
+            queued.remove().run()
             frames()
             assertEquals(listOf(definition + initial, definition + active), parsed)
-            scheduler.runCurrent()
+            awaitQueuedParse()
+            assertEquals(1, queued.size)
+            queued.remove().run()
             frames()
             rule.onNodeWithText(latest).assertExists()
             assertEquals(listOf(definition + initial, definition + active, definition + latest), parsed)
