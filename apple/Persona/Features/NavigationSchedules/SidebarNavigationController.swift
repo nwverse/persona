@@ -59,6 +59,9 @@ enum SidebarNavigationCatalog {
     /// pinned for), one pin staying one pin; Tasks or Personal To-dos as To-dos once the Task Kernel is off; nil when no
     /// page there answers to it (its module off, its extension gone), for the caller to drop quietly. The web has no
     /// pinned pages and its sidebar keeps a missing page's place (`keepAbsent`), so this is the iPhone's rule for now.
+    /// Read-time only: what is saved stays the key the user chose. Written back as the page it resolved to, a pinned
+    /// To-dos saved as `tasks` would not come back as To-dos once the Task Kernel is off. Two saved keys may resolve to
+    /// the same page (Tasks and Personal To-dos both as To-dos); the caller keeps the first.
     nonisolated static func resolve(_ saved: NavigationPageID, in available: [PageItem]) -> PageItem? {
         if let page = available.first(where: { $0.id == saved }) { return page }
         let stand: NavigationPageID? = switch saved {
