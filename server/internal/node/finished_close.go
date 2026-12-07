@@ -513,7 +513,11 @@ func (n *Node) saveFinishedTerminalTail(ctx context.Context, c finishedPane) err
 	if err != nil {
 		return err
 	}
-	key := sha256.Sum256([]byte(c.id + "\x00" + c.p.PaneID))
+	return n.writeFinishedTerminalTail(c.id, c.p.PaneID, tail)
+}
+
+func (n *Node) writeFinishedTerminalTail(id, pane, tail string) error {
+	key := sha256.Sum256([]byte(id + "\x00" + pane))
 	dir := filepath.Join(n.dir, "finished-terminal-tails")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err

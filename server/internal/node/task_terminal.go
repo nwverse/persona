@@ -119,6 +119,10 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 	if pid != target.PID || process != target.Process || !taskTerminalProcessesIdle(ctx, pid) {
 		return skipped
 	}
+	tail, err := route.c.PaneRead(ctx, route.id, "recent", 24)
+	if err != nil || n.writeFinishedTerminalTail(id, target.PaneID, tail) != nil {
+		return skipped
+	}
 	attempted, err := route.c.PaneCloseIf(ctx, route.id, func() bool {
 		if !n.taskTerminalAtRest(ctx, target, agent) || !authorize() {
 			return false
