@@ -74,6 +74,21 @@ func write(t *testing.T, path string, data []byte) string {
 	return path
 }
 
+// checked is remoteimage's Fetcher.Check, as the assistant hands it over.
+func checked(t *testing.T) func([]byte) error {
+	f := remoteimage.New(remoteimage.Options{})
+	return func(data []byte) error { return f.Check(t.Context(), data) }
+}
+
+// code is err's remoteimage.Error code, "" when it is not one.
+func code(err error) string {
+	var e *remoteimage.Error
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return ""
+}
+
 // noFit fails the test when asked: the picture should not have needed making smaller.
 func noFit(t *testing.T) func([]byte) (*remoteimage.Image, error) {
 	return func([]byte) (*remoteimage.Image, error) {
@@ -115,16 +130,16 @@ func TestReadSendsPicturesInTheDirectory(t *testing.T) {
 		shot: "image/png", photo: "image/jpeg", "~/.persona/assistant/tmp-img/shot.png": "image/png", spaced: "image/png",
 		filepath.Join(dir, "latest.png"): "image/png", filepath.Join(dir, "absolute.png"): "image/png", full: "image/png",
 	} {
-		blob, err := root.Read(path, noFit(t))
+		blob, err := root.Read(path, checked(t), noFit(t))
 		if err != nil || blob.MIME != mime || len(blob.Data) == 0 {
 			t.Errorf("%s: %s %d bytes, %v", path, blob.MIME, len(blob.Data), err)
 		}
 	}
-	if blob, _ := root.Read(full, noFit(t)); len(blob.Data) != channel.ImageMost {
+	if blob, _ := root.Read(full, checked(t), noFit(t)); len(blob.Data) != channel.ImageMost {
 		t.Errorf("the full one: %d bytes", len(blob.Data))
 	}
 	text, blobs := Take("![截图](<~/.persona/assistant/tmp-img/Screen Shot (1).png>)", func(_, address string) (channel.Blob, bool) {
-		blob, err := root.Read(address, nil)
+		blob, err := root.Read(address, checked(t), nil)
 		return blob, err == nil
 	}, func(alt, address string) string { return alt + " " + address })
 	if len(blobs) != 1 || text != "" {
@@ -155,14 +170,15 @@ func TestReadThroughLinkedDirectories(t *testing.T) {
 	}
 	for _, path := range []string{filepath.Join(home, ".persona", "assistant", "shot.png"), shot, "~/.persona/assistant/shot.png",
 		filepath.Join(vars, "real", "assistant", "shot.png")} {
-		if blob, err := root.Read(path, noFit(t)); err != nil || blob.MIME != "image/png" {
+		if blob, err := root.Read(path, checked(t), noFit(t)); err != nil || blob.MIME != "image/png" {
 			t.Errorf("%s: %+v %v", path, blob.MIME, err)
 		}
 	}
 }
 
 // A file within channel.ImageMost that starts as a PNG or JPEG but does not decode whole (cut short, or nothing past
-// its signature) is not sent, nor one whose header says more than remoteimage.Pictures.MaxPixels.
+// its signature) is not sent, nor one whose header says more than remoteimage.Pictures.MaxPixels, as remoteimage's
+// Fetcher.Check finds them; with nothing to check it, a whole one is not sent either.
 func TestReadRefusesPicturesThatDoNotDecode(t *testing.T) {
 	home, dir := assistantDir(t)
 	root := NewRoot(dir, home)
@@ -171,15 +187,19 @@ func TestReadRefusesPicturesThatDoNotDecode(t *testing.T) {
 	ihdr := append([]byte("IHDR\x00\x01\x00\x00\x00\x01\x00\x00"), 8, 6, 0, 0, 0) // 65536 × 65536
 	huge := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"), ihdr...)
 	huge = binary.BigEndian.AppendUint32(huge, crc32.ChecksumIEEE(ihdr))
-	for name, data := range map[string][]byte{
-		"cut.png": good[:len(good)/2], "cut.jpg": photo[:len(photo)/2], "signature.png": []byte("\x89PNG\r\n\x1a\nchart"), "huge.png": huge,
+	for name, c := range map[string]struct {
+		data []byte
+		code string
+	}{
+		"cut.png": {good[:len(good)/2], remoteimage.CodeBadImage}, "cut.jpg": {photo[:len(photo)/2], remoteimage.CodeBadImage},
+		"signature.png": {[]byte("\x89PNG\r\n\x1a\nchart"), remoteimage.CodeBadImage}, "huge.png": {huge, remoteimage.CodeTooLarge},
 	} {
-		if _, err := root.Read(write(t, filepath.Join(dir, name), data), noFit(t)); !errors.Is(err, errBroken) && !errors.Is(err, errPixels) {
-			t.Errorf("%s: %v", name, err)
+		if _, err := root.Read(write(t, filepath.Join(dir, name), c.data), checked(t), noFit(t)); code(err) != c.code {
+			t.Errorf("%s: %v, want %s", name, err, c.code)
 		}
 	}
-	if _, err := root.Read(filepath.Join(dir, "huge.png"), noFit(t)); !errors.Is(err, errPixels) {
-		t.Errorf("huge.png: %v", err)
+	if _, err := root.Read(write(t, filepath.Join(dir, "good.png"), good), nil, noFit(t)); !errors.Is(err, errNoCheck) {
+		t.Errorf("with no check: %v", err)
 	}
 }
 
@@ -196,18 +216,18 @@ func TestReadMakesLargePicturesSmaller(t *testing.T) {
 	fit := func(data []byte) (*remoteimage.Image, error) {
 		return fetcher.Fit(t.Context(), data, channel.ImageMost)
 	}
-	blob, err := root.Read(write(t, filepath.Join(dir, "page.png"), big), fit)
+	blob, err := root.Read(write(t, filepath.Join(dir, "page.png"), big), checked(t), fit)
 	if err != nil || len(blob.Data) > channel.ImageMost || (blob.MIME != "image/jpeg" && blob.MIME != "image/png") {
 		t.Fatalf("the big one: %s %d bytes, %v", blob.MIME, len(blob.Data), err)
 	}
 	over := write(t, filepath.Join(dir, "over.png"), padded(channel.ImageMost+1))
-	if _, err := root.Read(over, fit); err == nil {
+	if _, err := root.Read(over, checked(t), fit); err == nil {
 		t.Error("a picture that does not decode was made smaller")
 	}
-	if _, err := root.Read(over, nil); !errors.Is(err, errTooLarge) {
+	if _, err := root.Read(over, checked(t), nil); !errors.Is(err, errTooLarge) {
 		t.Errorf("with no fit: %v", err)
 	}
-	if _, err := root.Read(write(t, filepath.Join(dir, "huge.png"), padded(localimage.MaxBytes+1)), noFit(t)); err == nil {
+	if _, err := root.Read(write(t, filepath.Join(dir, "huge.png"), padded(localimage.MaxBytes+1)), checked(t), noFit(t)); err == nil {
 		t.Error("one over localimage.MaxBytes was read")
 	}
 }
@@ -242,14 +262,14 @@ func TestReadRefuses(t *testing.T) {
 		"the dir":     dir,
 	}
 	for name, path := range cases {
-		if blob, err := root.Read(path, noFit(t)); err == nil {
+		if blob, err := root.Read(path, checked(t), noFit(t)); err == nil {
 			t.Errorf("%s (%s) was read: %s", name, path, blob.MIME)
 		}
 	}
-	if _, err := NewRoot(dir, "").Read("~/.persona/assistant/inside.png", noFit(t)); !errors.Is(err, errNoHome) {
+	if _, err := NewRoot(dir, "").Read("~/.persona/assistant/inside.png", checked(t), noFit(t)); !errors.Is(err, errNoHome) {
 		t.Errorf("no home: %v", err)
 	}
-	if _, err := (Root{}).Read(filepath.Join(dir, "inside.png"), noFit(t)); !errors.Is(err, errNoRoot) || (Root{}).Reads() || NewRoot("", home).Reads() {
+	if _, err := (Root{}).Read(filepath.Join(dir, "inside.png"), checked(t), noFit(t)); !errors.Is(err, errNoRoot) || (Root{}).Reads() || NewRoot("", home).Reads() {
 		t.Errorf("the zero Root: %v", err)
 	}
 }
@@ -280,7 +300,7 @@ func TestTakeWithFilesOnThisComputer(t *testing.T) {
 	take := func(root Root, text string) (string, []channel.Blob) {
 		return Take(text, func(_, address string) (channel.Blob, bool) {
 			if IsLocal(address) {
-				blob, err := root.Read(address, nil)
+				blob, err := root.Read(address, checked(t), nil)
 				return blob, err == nil
 			}
 			return channel.Blob{MIME: "image/jpeg", Data: []byte(address)}, true

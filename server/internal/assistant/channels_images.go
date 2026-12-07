@@ -48,14 +48,16 @@ func (s *Service) channelLocalRoot(ctx context.Context, machine string) channeli
 	return channelimages.Root{}
 }
 
-// channelLocalImage is the picture at path on this computer as a channel sends it (channelimages.Root.Read), one over
-// ImageMost made smaller by remoteimage; false when local reads none or it is not a picture to send.
+// channelLocalImage is the picture at path on this computer as a channel sends it (channelimages.Root.Read), decoded
+// whole or made smaller by remoteimage in its decode slots; false when local reads none or it is not one to send.
 func (s *Service) channelLocalImage(ctx context.Context, id string, local channelimages.Root, path string) (channel.Blob, bool) {
+	var check func([]byte) error
 	var fit func([]byte) (*remoteimage.Image, error)
 	if s.remoteImages != nil {
+		check = func(data []byte) error { return s.remoteImages.Check(ctx, data) }
 		fit = func(data []byte) (*remoteimage.Image, error) { return s.remoteImages.Fit(ctx, data, channel.ImageMost) }
 	}
-	blob, err := local.Read(path, fit)
+	blob, err := local.Read(path, check, fit)
 	if err != nil {
 		s.logf("channels: %s: a picture of the answer on this computer was not sent: %v", id, err)
 		return channel.Blob{}, false

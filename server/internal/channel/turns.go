@@ -155,7 +155,8 @@ func (m Message) PluginRunExt(v View) map[string]string {
 // PrivateReply reports whether a run whose routing is ext (PluginRunExt) answers the owner alone: a direct chat, or a
 // message that names no chat kind and no chat, topic or thread either, as a channel of private chats only sends (a
 // personal WeChat bot). A mention in someone else's chat, a group, a topic, and a chat of unknown kind that has a name
-// or an id are not: what the answer carries is seen by others there (#14462).
+// or an id are not: what the answer carries is seen by others there (#14462). docs/extensions/channels.md ("Writing a
+// channel extension") states this default for extensions: one whose messages can come from a group or a topic names it.
 func PrivateReply(ext map[string]string) bool {
 	if ext["public"] != "" {
 		return false

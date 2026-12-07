@@ -15,7 +15,7 @@ func TestReadRefusesAFIFO(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Skip(err)
 	}
-	if _, err := NewRoot(dir, home).Read(fifo, noFit(t)); err == nil {
+	if _, err := NewRoot(dir, home).Read(fifo, checked(t), noFit(t)); err == nil {
 		t.Fatal("a FIFO was read")
 	}
 }
