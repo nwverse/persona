@@ -161,9 +161,7 @@ type memoryExtensionEntry struct {
 	Standing bool
 	// Rank is the extension's importance rank (0..1000), used to order recall and entity-triggered matches.
 	Rank int
-	// Where, Who and When are the optional applicability triple decoded from the entry (H1 protocol layer,
-	// schema/extension/memory.schema.json). Nil when the extension omits the blocks; this package only carries them
-	// onto proto.AssistantEntry for the later assembly check (H2), never filters or rewrites on them here.
+	// Where, Who and When are the optional applicability triple decoded by memoryapp (H1); nil when the extension omits the blocks. Carried onto proto.AssistantEntry for the later H2 assembly check; never filtered here.
 	Where *proto.AssistantEntryWhere
 	Who   *proto.AssistantEntryWho
 	When  *proto.AssistantEntryWhen
@@ -220,9 +218,7 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 	return b
 }
 
-// assistantEntries are b's entries as the assembler carries them: personal, for any executor, ids prefixed. The
-// applicability triple is carried through untouched (H1); the assembler keeps the hardcoded scope line until the H2
-// assembly check reads the blocks.
+// assistantEntries are b's entries as the assembler carries them: personal, for any executor, ids prefixed. The applicability triple is carried through untouched (H1); the hardcoded scope line stays until H2 reads the blocks.
 func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
 	out := make([]proto.AssistantEntry, 0, len(b.Entries))
 	for _, e := range b.Entries {

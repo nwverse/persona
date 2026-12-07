@@ -3,7 +3,9 @@ package assistant
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -14,9 +16,9 @@ import (
 // (memoryExtensionBatch, memory_assemble_entry.go). Pure: the extensions' manager calls the extension
 // (extmgr/memory_sources.go) and memory_extension_source.go maps what it answered with memoryExtensionBatchOf.
 //
-// The per-entry schema rules and the optional where/who/when applicability triple are decoded and validated in the
-// pure component package server/internal/assistant/memoryapp (H1); this file keeps the page-read bounds and the
-// batch ordering, and adapts memoryapp.Entry to the root assembler's memoryExtensionEntry.
+// The per-entry schema rules and the optional where/who/when applicability triple are validated in the pure
+// component package server/internal/assistant/memoryapp (H1, memoryapp.Validate); this file keeps the page-read
+// bounds and the batch ordering, and maps the validated wire entry to the root assembler's memoryExtensionEntry.
 
 // The bounds of reading one complete memory_sources contribution into the shared cache.
 const (
@@ -92,15 +94,27 @@ func memoryExtensionBatchOf(pages []wire.MemoryEntriesResult) memoryExtensionBat
 	return b
 }
 
-// memoryExtensionEntryOf adapts memoryapp.DecodeEntry (the pure schema and
-// applicability validation component) to the root assembler's
-// memoryExtensionEntry. ok is false when the entry is not active or breaks a
-// schema rule; the caller drops that one entry alone.
+// memoryExtensionEntryOf maps a memory.entries wire entry to the root
+// assembler's memoryExtensionEntry. The schema rules and the applicability
+// triple are validated in memoryapp.Validate (the pure component); this keeps
+// the trimmed text and the subjects-as-tags normalization the assembler uses.
+// ok is false when the entry must be dropped alone.
 func memoryExtensionEntryOf(w wire.MemoryEntry) (memoryExtensionEntry, bool) {
-	e, ok := memoryapp.DecodeEntry(w)
+	where, who, when, ok := memoryapp.Validate(w)
 	if !ok {
 		return memoryExtensionEntry{}, false
 	}
-	return memoryExtensionEntry{ID: e.ID, Text: e.Text, OriginSpace: e.OriginSpace, Categories: e.Categories,
-		Tags: e.Tags, Facet: e.Facet, Standing: e.Standing, Rank: e.Rank, Where: e.Where, Who: e.Who, When: e.When}, true
+	text := strings.TrimSpace(w.Text)
+	var tags []string
+	for _, s := range w.Subjects {
+		s = strings.Join(strings.Fields(s), " ")
+		if s == "" || utf8.RuneCountInString(s) > memoryapp.EntrySubjectMost || slices.Contains(tags, s) {
+			continue
+		}
+		if tags = append(tags, s); len(tags) == memoryapp.EntrySubjectsMost {
+			break
+		}
+	}
+	return memoryExtensionEntry{ID: w.ID, Text: text, OriginSpace: w.OriginSpace, Categories: slices.Clone(w.Categories),
+		Tags: tags, Facet: w.Facet, Standing: w.Standing, Rank: w.Rank, Where: where, Who: who, When: when}, true
 }

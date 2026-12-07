@@ -8593,6 +8593,58 @@ type AssistantLedgerEntry struct {
 	Rule        *AssistantEntryRule     `json:"rule,omitempty"`
 	// The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
 	Fact *AssistantFactEntry `json:"fact,omitempty"`
+	// Optional applicability location (where the entry's rule or fact holds), decoded by the memory source component;
+	// absent on legacy entries.
+	Where *AssistantEntryWhere `json:"where,omitempty"`
+	// Optional applicability actor (main conversation, direction supervisor, dispatched worker, background).
+	Who *AssistantEntryWho `json:"who,omitempty"`
+	// Optional validity window (start/end dates or a closing event).
+	When *AssistantEntryWhen `json:"when,omitempty"`
+}
+
+// AssistantApplicabilityMode: three-way applicability value: limited names the places/actors/window; any states the
+// dimension is unrestricted; unstated means the entry never says how far it reaches.
+const (
+	AssistantApplicabilityModeLimited  = "limited"
+	AssistantApplicabilityModeAny      = "any"
+	AssistantApplicabilityModeUnstated = "unstated"
+)
+
+// AssistantApplicabilityModes are the values of AssistantApplicabilityMode, in order.
+var AssistantApplicabilityModes = []string{"limited", "any", "unstated"}
+
+type AssistantEntryPlace struct {
+	// One level of the wide-to-narrow place line.
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	// Human-readable place name rendered with the entry.
+	Name string `json:"name,omitempty"`
+}
+
+type AssistantEntryWhere struct {
+	Mode string `json:"mode"`
+	// Places where the entry was said or used.
+	Places []AssistantEntryPlace `json:"places,omitempty"`
+	// Places the owner corrected as not applicable.
+	Excluded []AssistantEntryPlace `json:"excluded,omitempty"`
+}
+
+type AssistantEntryWho struct {
+	Mode      string   `json:"mode"`
+	Executors []string `json:"executors,omitempty"`
+}
+
+type AssistantEntryWhenEnd struct {
+	Date  string `json:"date,omitempty"`
+	Event string `json:"event,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+	Label string `json:"label,omitempty"`
+}
+
+type AssistantEntryWhen struct {
+	Mode  string                 `json:"mode"`
+	Start string                 `json:"start,omitempty"`
+	End   *AssistantEntryWhenEnd `json:"end,omitempty"`
 }
 
 type AssistantEntriesParams struct {
@@ -12750,6 +12802,11 @@ var newDef = map[string]func() any{
 	"AssistantEntryScopeFilter":      func() any { return new(AssistantEntryScopeFilter) },
 	"AssistantEntryDecision":         func() any { return new(AssistantEntryDecision) },
 	"AssistantLedgerEntry":           func() any { return new(AssistantLedgerEntry) },
+	"AssistantEntryPlace":            func() any { return new(AssistantEntryPlace) },
+	"AssistantEntryWhere":            func() any { return new(AssistantEntryWhere) },
+	"AssistantEntryWho":              func() any { return new(AssistantEntryWho) },
+	"AssistantEntryWhenEnd":          func() any { return new(AssistantEntryWhenEnd) },
+	"AssistantEntryWhen":             func() any { return new(AssistantEntryWhen) },
 	"AssistantEntriesParams":         func() any { return new(AssistantEntriesParams) },
 	"AssistantEntriesResult":         func() any { return new(AssistantEntriesResult) },
 	"AssistantEntryRule":             func() any { return new(AssistantEntryRule) },

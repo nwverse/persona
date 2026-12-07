@@ -2,7 +2,6 @@ package memoryapp
 
 import (
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -13,7 +12,7 @@ import (
 // H1: the optional where/who/when applicability triple decodes and validates at
 // the entry boundary. Absent blocks decode as nil with ok; a well-formed triple
 // maps to the proto contract; every malformed / unknown-enum / over-bounds block
-// makes DecodeEntry reject that one entry (the root batch then drops it alone).
+// makes Validate reject the entry (the root batch then drops it alone).
 
 // A well-formed triple with every collection and both date and event ends maps
 // through with its values intact.
@@ -49,13 +48,12 @@ func TestDecodeApplicabilityValidTriple(t *testing.T) {
 		when.End == nil || when.End.Date != "2026-12-31" {
 		t.Errorf("when mapped wrong: %+v", when)
 	}
-	e, ok := DecodeEntry(w)
-	if !ok {
-		t.Fatal("DecodeEntry rejected a fully valid entry")
-	}
-	if e.ID != "qa-triple" || e.Text != "qa: project rule carrying the full applicability triple" ||
-		!reflect.DeepEqual(e.Where, where) || !reflect.DeepEqual(e.Who, who) || !reflect.DeepEqual(e.When, when) {
-		t.Errorf("DecodeEntry did not carry the decoded triple: %+v", e)
+	// Validate runs the scalar rules too and returns the same decoded triple.
+	vWhere, vWho, vWhen, vOK := Validate(w)
+	if !vOK || vWhere == nil || vWho == nil || vWhen == nil ||
+		vWhere.Mode != where.Mode || len(vWhere.Places) != len(where.Places) ||
+		vWho.Mode != who.Mode || vWhen.End == nil || vWhen.End.Date != when.End.Date {
+		t.Errorf("Validate did not return the decoded triple: ok=%v %+v %+v %+v", vOK, vWhere, vWho, vWhen)
 	}
 
 	// The event-ended and the two open three-way modes are valid too.
@@ -78,9 +76,9 @@ func TestDecodeApplicabilityValidTriple(t *testing.T) {
 	}
 }
 
-// Every malformed applicability block makes DecodeEntry reject the entry: the
-// root batch drops that one entry while the page and siblings survive.
-func TestDecodeEntryMalformedApplicability(t *testing.T) {
+// Every malformed applicability block makes Validate reject the entry: the root
+// batch drops that one entry while the page and siblings survive.
+func TestValidateMalformedApplicability(t *testing.T) {
 	tooManyPlaces := make([]wire.MemoryPlaceRef, applicabilityPlacesMost+1)
 	for i := range tooManyPlaces {
 		tooManyPlaces[i] = wire.MemoryPlaceRef{Kind: "space", ID: fmt.Sprintf("qa-place-%02d", i)}
@@ -126,7 +124,7 @@ func TestDecodeEntryMalformedApplicability(t *testing.T) {
 	}
 	for name, bad := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, ok := DecodeEntry(bad); ok {
+			if _, _, _, ok := Validate(bad); ok {
 				t.Fatal("malformed applicability block was accepted; the entry must be dropped alone")
 			}
 		})
@@ -147,9 +145,9 @@ func TestDateOK(t *testing.T) {
 	}
 }
 
-// The scalar schema rules still hold after the move: a non-active status and an
-// out-of-range rank reject the entry before the applicability decode.
-func TestDecodeEntryScalarRules(t *testing.T) {
+// The scalar schema rules still hold after the move: a non-active status or an
+// out-of-range bound rejects the entry before the applicability decode.
+func TestValidateScalarRules(t *testing.T) {
 	for _, w := range []wire.MemoryEntry{
 		{ID: "qa-x", Text: "qa: candidate", Status: "candidate"},
 		{ID: "", Text: "qa: no id", Status: "active"},
@@ -161,18 +159,13 @@ func TestDecodeEntryScalarRules(t *testing.T) {
 		{ID: "qa-x", Text: "qa: space", Status: "active", OriginSpace: "QA Finance"},
 		{ID: "qa-x", Text: "qa: cats", Status: "active", Categories: make([]string, EntryCategoriesMost+1)},
 	} {
-		if _, ok := DecodeEntry(w); ok {
+		if _, _, _, ok := Validate(w); ok {
 			t.Errorf("scalar rule violation accepted: %+v", w)
 		}
 	}
 	valid := wire.MemoryEntry{ID: "qa-ok", Text: "  qa: kept, trimmed  ", Status: "active", OriginSpace: "qa-finance",
-		Categories: []string{"finance"}, Facet: "world", Subjects: []string{" budget\n envelope ", "", strings.Repeat("y", EntrySubjectMost+1)}}
-	e, ok := DecodeEntry(valid)
-	if !ok {
+		Categories: []string{"finance"}, Facet: "world", Subjects: []string{"budget envelope"}}
+	if _, _, _, ok := Validate(valid); !ok {
 		t.Fatal("a valid entry was rejected")
-	}
-	if e.Text != "qa: kept, trimmed" || e.OriginSpace != "qa-finance" || e.Facet != "world" ||
-		len(e.Categories) != 1 || len(e.Tags) != 1 || e.Tags[0] != "budget envelope" {
-		t.Errorf("mapped entry wrong: %+v", e)
 	}
 }

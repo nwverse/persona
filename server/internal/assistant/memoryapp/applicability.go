@@ -2,6 +2,7 @@ package memoryapp
 
 import (
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -12,8 +13,7 @@ import (
 
 // The bounds of the optional applicability triple, as memory.schema.json states
 // them. A block that breaks one of these, or carries an unknown enum, makes the
-// entry drop alone (DecodeEntry), exactly like the entry's other rule
-// violations.
+// entry drop alone (Validate), exactly like the entry's other rule violations.
 const (
 	applicabilityPlacesMost    = 32
 	applicabilityExecutorsMost = 4
@@ -38,6 +38,24 @@ var executorRoles = map[string]bool{
 // endEvents are the closed when-end events (MemoryWhenEnd.event enum).
 var endEvents = map[string]bool{
 	"todo_closed": true,
+}
+
+// Validate runs every MemoryEntry rule (the scalar bounds and the optional
+// applicability blocks) and returns the decoded triple. It is the entry
+// boundary's single validation call: ok is false when the entry is not active or
+// breaks any schema rule, so the caller drops that one entry alone, never the
+// page. The normalized text/tags mapping stays in the assistant root package,
+// which owns its assembler DTO.
+func Validate(w wire.MemoryEntry) (*proto.AssistantEntryWhere, *proto.AssistantEntryWho, *proto.AssistantEntryWhen, bool) {
+	text := strings.TrimSpace(w.Text)
+	switch {
+	case w.Status != "active", !entryIDPattern.MatchString(w.ID), text == "",
+		utf8.RuneCountInString(w.Text) > EntryTextMost,
+		w.OriginSpace != "" && !entrySpacePattern.MatchString(w.OriginSpace),
+		len(w.Categories) > EntryCategoriesMost, w.Rank < 0, w.Rank > EntryRankMost:
+		return nil, nil, nil, false
+	}
+	return Decode(w)
 }
 
 // Decode validates and maps the optional where/who/when blocks of a

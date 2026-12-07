@@ -8953,6 +8953,56 @@ export interface AssistantLedgerEntry {
    * The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
    */
   fact?: AssistantFactEntry;
+  /**
+   * Optional applicability location (where the entry's rule or fact holds), decoded by the memory source component;
+   * absent on legacy entries.
+   */
+  where?: AssistantEntryWhere;
+  /** Optional applicability actor (main conversation, direction supervisor, dispatched worker, background). */
+  who?: AssistantEntryWho;
+  /** Optional validity window (start/end dates or a closing event). */
+  when?: AssistantEntryWhen;
+}
+
+/**
+ * Three-way applicability value: limited names the places/actors/window; any states the dimension is unrestricted;
+ * unstated means the entry never says how far it reaches.
+ */
+export type AssistantApplicabilityMode = "limited" | "any" | "unstated" | (string & {});
+export const ASSISTANT_APPLICABILITY_MODES = ["limited", "any", "unstated"] as const;
+
+export interface AssistantEntryPlace {
+  /** One level of the wide-to-narrow place line. */
+  kind: string;
+  id: string;
+  /** Human-readable place name rendered with the entry. */
+  name?: string;
+}
+
+export interface AssistantEntryWhere {
+  mode: AssistantApplicabilityMode;
+  /** Places where the entry was said or used. */
+  places?: AssistantEntryPlace[];
+  /** Places the owner corrected as not applicable. */
+  excluded?: AssistantEntryPlace[];
+}
+
+export interface AssistantEntryWho {
+  mode: AssistantApplicabilityMode;
+  executors?: string[];
+}
+
+export interface AssistantEntryWhenEnd {
+  date?: string;
+  event?: string;
+  ref?: string;
+  label?: string;
+}
+
+export interface AssistantEntryWhen {
+  mode: AssistantApplicabilityMode;
+  start?: string;
+  end?: AssistantEntryWhenEnd;
 }
 
 export interface AssistantEntriesParams {
