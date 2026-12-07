@@ -80,9 +80,7 @@ struct TasksKernelPlaceView: View {
             #if DEBUG
             applyDebugLaunchTarget()
             #endif
-            pushRequestedDetail()
         }
-        .onChange(of: requested.detail) { pushRequestedDetail() }
         .onTabVisibility(
             appear: {
                 if !session.discoveryLoaded {
@@ -198,6 +196,8 @@ struct TasksKernelPlaceView: View {
                 PersonalTodoDetailView(itemID: route.itemID, store: personalStore, session: session)
             }
         }
+        // a to-do a link asked for, pushed once the workspace (and its destinations) is up and its side can show it
+        .task(id: detailReadiness) { pushRequestedDetail() }
         .accessibilityIdentifier("tasksKernel.workspace")
     }
 
@@ -226,17 +226,25 @@ struct TasksKernelPlaceView: View {
         .accessibilityIdentifier("tasksKernel.core.offline")
     }
 
-    /// A to-do a link, the widget or Overview asked for (`TodosSurfaceRequest.detail`): pushed on its side once the
-    /// place knows its assistant; on Personal To-dos only while its module is up (its page says how far it is).
+    /// What decides whether a requested to-do can be pushed now: the request, and what the side needs to show it.
+    private var detailReadiness: String {
+        "\(requested.detail ?? "")|\(requested.surface.rawValue)|\(session.resolvedManager?.rawValue ?? "")|\(session.personalStore != nil)"
+    }
+
+    /// A to-do a link, the widget or Overview asked for (`TodosSurfaceRequest.detail`): pushed on its side from the
+    /// workspace itself (its destinations are there), once the side can show it — Tasks once the place knows its
+    /// assistant, Personal To-dos once its module is up (until then its page says how far it is, and the request
+    /// waits). Taken only once pushed.
     private func pushRequestedDetail() {
         guard split, let id = requested.detail, session.discoveryLoaded else { return }
-        requested.detail = nil
         switch requested.surface {
         case .core:
             guard let manager = session.resolvedManager else { return }
+            requested.detail = nil
             pushedCoreTask = CoreTaskDetailRoute(address: TaskAddress(manager: manager, id: TaskID(id)))
         case .personal:
             guard session.personalStore != nil else { return }
+            requested.detail = nil
             pushedPersonalTodo = PersonalTodoDetailRoute(itemID: PersonalTodoID(rawValue: id))
         }
     }
