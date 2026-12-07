@@ -718,6 +718,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	}
 	label = strings.TrimSpace(label)
 	i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == label })
+	asked = a.AskedAt.Format(timeKeyLayout)
 	if a.OutsideID != "" {
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
@@ -747,7 +748,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	l := s.botLang(ctx)
 	s.deadlineAnswered(ctx, id, a.AskedAt) // their own answer: no default at its deadline, even if the send fails
 	msg := i18n.T(l, "assistant-reports.decision_chosen_to_agent", i18n.Args{"option": label, "leads_to": fullOptionLeadsTo(a, i)})
-	if a.Check == "" {
+	if a.Check == "" && !supervisorDecisionSettlement(ctx) {
 		at := decisionNow()
 		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),

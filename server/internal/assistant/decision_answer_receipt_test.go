@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, acceptAsk) {
@@ -196,6 +198,21 @@ func TestRecordedRecoverySkipsASendAlreadyInFlight(t *testing.T) {
 	close(release)
 	if rec := <-done; rec.Code != http.StatusOK {
 		t.Fatalf("first send: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestBlockedAsksRouteReceiptStaysPendingOnFirstAnswerAndReplay(t *testing.T) {
+	s, f, todo, _, a := recordedDecisionFixture(t)
+	failSends(f, &rpc.Error{Code: "dialog_open", Message: "a dialog is open"})
+	asked := ownAsk{todo: todo.ID, kind: assistantwire.OwnerAskKindDecision, round: a.AskedAt.Format(timeKeyLayout)}
+	for attempt := 0; attempt < 2; attempt++ {
+		out := assistantwire.TodoAskAnswered{}
+		if err := s.answerDecision(context.Background(), asked, assistantwire.TodoAskAnswer{Option: "Ryokan Hanami"}, &out); err != nil {
+			t.Fatalf("answer %d: %v", attempt+1, err)
+		}
+		if out.Delivered != "pending" {
+			t.Fatalf("answer %d delivered = %q, want pending", attempt+1, out.Delivered)
+		}
 	}
 }
 

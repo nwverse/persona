@@ -60,7 +60,13 @@ func (s *Service) todoAcceptRoute() {
 			if in.Response != "" || in.Answers != nil || isAskTodo(r.PathValue("id")) {
 				return acceptResult{}, false, nil
 			}
-			return s.replayDecisionAnswer(ctx, r.PathValue("id"), in.AskedAt, in.Option)
+			result, found, err := s.replayDecisionAnswer(ctx, r.PathValue("id"), in.AskedAt, in.Option)
+			if found && errors.Is(err, errDecisionOption) {
+				// The round is already settled: a different option is stale, not a validation error against options that
+				// no longer need to be actionable.
+				return acceptResult{}, true, errAskStale
+			}
+			return result, found, err
 		}(); found {
 			result, err = replay, replayErr
 		} else {

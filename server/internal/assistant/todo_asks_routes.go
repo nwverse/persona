@@ -220,8 +220,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 			}
 			if result.delivery == "pending" || result.delivery == "blocked" {
 				out.Delivered = "pending"
-			}
-			if result.undelivered != nil || result.supervisorHandled {
+			} else if result.undelivered != nil || result.supervisorHandled {
 				out.Delivered = "none"
 			}
 			return nil
@@ -275,8 +274,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	}
 	if result.delivery == "pending" || result.delivery == "blocked" {
 		out.Delivered = "pending"
-	}
-	if result.undelivered != nil || result.supervisorHandled {
+	} else if result.undelivered != nil || result.supervisorHandled {
 		out.Delivered = "none"
 	}
 	return nil

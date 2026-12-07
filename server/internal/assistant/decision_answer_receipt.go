@@ -212,7 +212,31 @@ func (s *Service) saveAnsweredDecision(ctx context.Context, id string, a acceptA
 // takeRecordedRecommendation commits the owner's recommendation before waiting for the Agent. The initial send stays
 // synchronous for the usual fast path; any failure leaves the durable receipt for the background retry instead of
 // rolling the owner's answer back. Automatic defaults deliberately retain their separate rollback behavior.
+type supervisorDecisionSettlementKey struct{}
+
+func withSupervisorDecisionSettlement(ctx context.Context) context.Context {
+	return context.WithValue(ctx, supervisorDecisionSettlementKey{}, true)
+}
+
+func supervisorDecisionSettlement(ctx context.Context) bool {
+	ok, _ := ctx.Value(supervisorDecisionSettlementKey{}).(bool)
+	return ok
+}
+
 func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t Todo, a *acceptAsk, row db.TodoDecisionRow, relayText, answer string) (acceptResult, string, error) {
+	// The send used to perform this guard before any durable write. Re-read the todo now: the owner may have closed or
+	// reopened it while the session lookup was in flight, after the caller's earlier snapshot.
+	// Perform the potentially slow Agent lookup before committing, then re-read the round. The relay repeats its own
+	// guard immediately before typing; this preflight closes the usual close/reopen-during-lookup window so a stale
+	// answer is not inserted and only then refused.
+	s.taskAgents(ctx, t)
+	cur, ok := s.todoNow(id)
+	if !ok {
+		return acceptResult{}, "", db.ErrTodoNotFound
+	}
+	if acceptAskStale(a, cur) || cur.DoneAt != nil && cur.DoneBy != db.DoneByAuto && cur.DoneBy != db.DoneByReview {
+		return acceptResult{}, "", db.ErrTodoCompleted
+	}
 	askID := decisionReceiptKey(a.AskedAt)
 	at := decisionNow()
 	if row.ID == "" {

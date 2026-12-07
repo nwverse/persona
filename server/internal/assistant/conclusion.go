@@ -937,7 +937,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}
 	var sendErr error
-	if a.Check == "" && a.OutsideID == "" && !a.ByDefault {
+	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {
 		return s.takeRecordedRecommendation(ctx, id, t, &a, row, msg)
 	}
 	if a.Check == "" && a.OutsideID == "" {
