@@ -13,13 +13,12 @@ struct SidebarPagesSettingsView: View {
     private var canEdit: Bool { controller.canEdit }
 
     private var availablePages: [SidebarNavigationCatalog.PageItem] {
-        let features = model.hubFeatures
-        return SidebarNavigationCatalog.availablePages(
+        SidebarNavigationCatalog.availablePages(
             hasMessages: MessagesPreference.shared.shows,
             hasStarred: StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
-            todosSplit: TodosSplit.isOn(features: features),
-            hasPersonalTodos: TodosSplit.hasPersonalTodos(features: features),
+            todosSplit: TodosSplit.isOn(in: model),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(in: model),
             hasHealth: Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil,
             extensionPages: ExtensionSlots.shared.available ? ExtensionSlots.shared.pages : []
         )
@@ -320,12 +319,12 @@ private struct SidebarPageArrangementRow: View {
                 Text(page.title)
                     .font(Theme.Font.body)
                     .foregroundStyle(visibility == .hidden ? Color.secondary : Color.primary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let subtitle = page.subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(Theme.Font.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: Theme.Space.s)

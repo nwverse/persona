@@ -34,6 +34,21 @@ struct TodosSplitTests {
         #expect(!TodosSplit.hasPersonalTodos(features: []))
     }
 
+    @Test func liveAssistantCapabilitiesSupersedeTheConnectionHello() throws {
+        let enabled = try JSONDecoder().decode(HubManager.self, from: Data(
+            #"{"id":"assistant","online":true,"tasks_contracts_v1":true,"module_features":["modules","module.personal-todos"]}"#.utf8
+        ))
+        let disabled = try JSONDecoder().decode(HubManager.self, from: Data(
+            #"{"id":"assistant","online":true,"module_features":["modules"]}"#.utf8
+        ))
+        let staleHello: Set<String> = ["tasks_contracts_v1", "modules", "module.personal-todos"]
+        #expect(TodosSplit.isOn(features: [], assistant: enabled))
+        #expect(TodosSplit.hasPersonalTodos(features: [], assistant: enabled))
+        #expect(!TodosSplit.isOn(features: staleHello, assistant: disabled))
+        #expect(!TodosSplit.hasPersonalTodos(features: staleHello, assistant: disabled))
+        #expect(!TodosSplit.hasPersonalTodos(features: staleHello, isDefaultAssistant: false))
+    }
+
     @Test func splitListsOnlyTasksWhilePersonalToDosIsUnavailable() {
         let expected = ["inbox", "tasks", "routines", "kb", "machines"]
         #expect(catalog(todosSplit: true, hasPersonalTodos: false).map(\.id.rawValue) == expected)

@@ -5,19 +5,39 @@ import Observation
 /// To-dos in navigation and Personal To-dos joins once its module loads, using the same page keys as the web.
 /// Item links and the calendar can still open Personal To-dos setup (`PersonalTodosStartingView`) while it is unavailable.
 enum TodosSplit {
-    /// Whether To-dos has split, from the hub's features.
-    nonisolated static func isOn(features: Set<String>) -> Bool {
-        features.contains("tasks_contracts_v1")
+    /// The live roster reflects Labs updates without waiting for the hub's next hello.
+    nonisolated static func isOn(features: Set<String>, assistant: HubManager? = nil) -> Bool {
+        assistant.map { $0.tasksContracts == true } ?? features.contains("tasks_contracts_v1")
     }
 
-    nonisolated static func hasPersonalTodos(features: Set<String>) -> Bool {
-        features.contains("module.personal-todos")
+    nonisolated static func hasPersonalTodos(
+        features: Set<String>, assistant: HubManager? = nil, isDefaultAssistant: Bool = true
+    ) -> Bool {
+        if let flags = assistant?.moduleFeatures, flags.contains("modules") {
+            return flags.contains("module.personal-todos")
+        }
+        return isDefaultAssistant && features.contains("module.personal-todos")
+    }
+
+    @MainActor static func isOn(in model: AppModel) -> Bool {
+        isOn(features: model.hubFeatures, assistant: liveAssistant(in: model))
+    }
+
+    @MainActor static func hasPersonalTodos(in model: AppModel) -> Bool {
+        hasPersonalTodos(features: model.hubFeatures, assistant: liveAssistant(in: model),
+                         isDefaultAssistant: model.assistantManagerID == nil)
+    }
+
+    /// A roster cached by an older app may lack these capabilities. Use the live hello until the roster refreshes.
+    @MainActor private static func liveAssistant(in model: AppModel) -> HubManager? {
+        guard let group = model.hub?.group, !model.rostersKept.contains(group) else { return nil }
+        return model.currentAssistant
     }
 
     /// Opens to-do `id` on its own side of the To-dos place when To-dos has split, for a link to it; false otherwise,
     /// for the caller to open its detail as it always has.
     @MainActor static func openTodo(_ id: String, model: AppModel = .shared) -> Bool {
-        guard isOn(features: model.hubFeatures) else { return false }
+        guard isOn(in: model) else { return false }
         TodosSurfaceRequest.shared.open(todo: id) { model.showShellPage(.todos) }
         return true
     }
