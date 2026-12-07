@@ -1029,8 +1029,10 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 		return w
 	}
 
-	// 60-byte HTML uploaded twice fits within 100-byte hub quota because blobs deduplicate.
-	html60 := "<!doctype html><html><body>" + strings.Repeat("x", 18) + "</body></html>"
+	// 60-byte HTML uploaded twice fits within 100-byte hub quota because blobs deduplicate. Blobs deduplicate across the
+	// whole database, earlier runs included (go test -count=N), so each run's bodies are its own: a body an earlier run
+	// stored would already count in existingBytes and cost nothing here.
+	html60 := "<!doctype html><html><body>" + randomHex(9) + "</body></html>"
 	w1 := postDraft(html60)
 	if w1.Code != http.StatusCreated {
 		t.Fatalf("draft 1 = %d %s", w1.Code, w1.Body.String())
@@ -1040,7 +1042,7 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 		t.Fatalf("dedup draft 2 = %d %s", w2.Code, w2.Body.String())
 	}
 	// Distinct 60-byte HTML exceeds 100-byte hub quota -> 409 quota_exceeded.
-	html60Other := "<!doctype html><html><body>" + strings.Repeat("y", 18) + "</body></html>"
+	html60Other := "<!doctype html><html><body>" + randomHex(9) + "</body></html>"
 	if w3 := postDraft(html60Other); w3.Code != http.StatusConflict {
 		t.Fatalf("hub storage quota exceeded = %d, want 409 (body=%s)", w3.Code, w3.Body.String())
 	}
