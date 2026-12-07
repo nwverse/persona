@@ -763,7 +763,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   same rule on every client. Pictures are thumbnails in a row that wraps, the composer's picture tiles (web 52 px
   `AttachmentTray`, control radius, inset `line` ring); a tap opens what the picture's card opened, and a picture whose
   thumbnail does not load is a card again. Every other file (documents, videos, sounds, the rest) keeps its card, but
-  two or more of them fold into one "N files" row with a chevron that opens them in place; one alone shows its card.
+  two or more of them fold under one "N files" row that opens them in place, a header that names what it holds
+  (3.10.1: web `DisclosureHeader`, the shared chevron turning down once open); one alone shows its card.
   No name under a thumbnail: it is on hover, on a long press and in the viewer.
 - Pictures in replies (#9474; web #9475, Android #9476; iOS `ReplyPictureRun`, rules in PersonaKit `ReplyImages` and
   `ReplyImageLayout`, tokens `Theme.Size.replyPicture` / `replyPictures` / `replyPictureFailed`): a web picture on a
@@ -4137,7 +4138,7 @@ The progress summary ("While you were away", `docs/assistant/owner-utterances.md
 keeps current and marks pinned (`AssistantView.pin`, `docs/assistant/assistant-views.md`). What it summarizes stays
 relevant until the next one, so it is never only a card that scrolls away. The owner first chose a card pinned to the
 top of the main chat (option B, 12-05). They then chose to fold it into the capsule row instead (option A, 12-08: "it
-takes room and looks out of place"). Web follows A since #25535; the iPhone keeps the pinned card until its half lands.
+takes room and looks out of place"). Web follows A since #25535, the iPhone since #25581.
 
 **Web (#25535)**
 - **The entry**: the capsule row above the composer (`DOCK_CAPSULE`, `views/assistant/Tasks.tsx`) ends with
@@ -4167,15 +4168,22 @@ takes room and looks out of place"). Web follows A since #25535; the iPhone keep
   without one its title as a tag on a 14% wash of its color (New task in purple), and a button is the accent's words on a
   14% accent wash the card's width (Review and confirm).
 
-**iPhone (until it follows #25535)**: the card is pinned under the top bar (and a space's categories), in the
-assistant's bubble gray (`Theme.ChatBox.persona`, `Theme.Radius.card`). Folded, it shows the title and status in a
-`Theme.Size.pinnedCardLead` column and the hub's counts (`View.counts`, at most four) as large numbers in their colors
-over their labels, then a chevron, all one button. Open, it grows in place to at most `Theme.Size.pinnedCardShare` of
-the page. Its height ends between two rows (`pinnedCardBreak()`), and it scrolls inside, resting on whole rows
-(`pinnedCardScrollStops`). The conversation leaves its height free, with the top bar's fog under it. The transcript
-leaves the pinned card out. Tokens: `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`,
-`Theme.Size.pinnedCardLead` and `pinnedCardShare`, `Theme.Font.secondaryStrong`, `label`, `title`, `sectionHeader`,
-`secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` / `collapse`, `Theme.Motion.standard`.
+**iPhone (#25581)**: the same entry, tray and line (`ActionTray.summary` in `AssistantActionBar.swift`,
+`SummaryCard.swift`); nothing is pinned under the top bar any more.
+- **The entry** is the capsule row's last, after Wrap Up (the computer's pill, not an entry, may follow it). It is a plain
+  `DockCapsule` led by a `Theme.Hue.purple` dot (`Theme.Size.dot`), grey (`Theme.Hue.gray`) with no number, then
+  Summary and `View.entry_count`. While `View.needs_look` holds, a `Theme.Hue.purple` ring (`Theme.Size.lineMedium`)
+  inside the capsule and a `Theme.accent` dot (`Theme.Size.dotXS`) after the number; VoiceOver's value is "New".
+  Opening it from the entry or the transcript's line sends `opened` (`SummaryCard.opened`) only while new.
+- **The tray** is the other trays' frame: the header is the card's title · `entry_count` and ×, with no All Tasks and no
+  Finished link. Under it, the status line (`Theme.Font.label`, monospaced digits, secondary), then the card in the
+  pinned look (`assistantCardPinned`: no title, status or frame of its own; buttons through `pinnedCardButton()`),
+  scrolling inside the tray past `Theme.Size.box380`.
+- **The transcript's line** (`SummaryLine`) is one button on `Theme.ChatBox.persona`, `Theme.Radius.card`: the accent
+  dot while new, the title (`Theme.Font.secondaryStrong`), the counts in a `FlowLayoutRow` (each number in
+  `Theme.Font.labelStrong` and `pinnedInk`, its label in `label` secondary) and `Theme.Icon.disclosure`. It asks the
+  conversation's bar for the tray (`TasksStore.trayRequest`); the tray never opens by itself. VoiceOver reads
+  "Open “title”", each count and "New".
 
 Anywhere a client draws no entry (an embedded chat, a client without it), the card stays where it was shown, which is
 also how an older hub's cards look. Accessibility (web): the entry and the line are buttons named for the summary, the
