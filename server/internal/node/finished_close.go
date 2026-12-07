@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -477,6 +478,15 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		return false
 	}
 	p := again[0].p
+	if c.h.Kind() == host.Herdr {
+		if again[0].id != c.id {
+			return false
+		}
+		if err := n.saveFinishedTerminalTail(ctx, again[0]); err != nil {
+			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)
+			return false
+		}
+	}
 	if err := org.Close(ctx, n.hosts.Ref(p.PaneID), p.WorkspaceID, p.TabID); err != nil {
 		if herdr.IsPaneNotFound(err) || errors.Is(err, errTerminalFinished) {
 			n.mu.Lock()
@@ -496,4 +506,17 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	n.mu.Unlock()
 	log.Printf("finished terminal %s (session %s): closed after its grace period", p.PaneID, c.id)
 	return true
+}
+
+func (n *Node) saveFinishedTerminalTail(ctx context.Context, c finishedPane) error {
+	tail, err := c.h.Read(ctx, n.hosts.Ref(c.p.PaneID), host.ReadOpts{Source: "recent", Lines: 24})
+	if err != nil {
+		return err
+	}
+	key := sha256.Sum256([]byte(c.id + "\x00" + c.p.PaneID))
+	dir := filepath.Join(n.dir, "finished-terminal-tails")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, fmt.Sprintf("%x.txt", key)), []byte(tail))
 }

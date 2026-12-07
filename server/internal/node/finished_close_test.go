@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,26 @@ import (
 )
 
 const testGrace = 10 * time.Minute
+
+func TestFinishedHerdrTerminalSavesTailBeforeClose(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	n.dir = t.TempDir()
+	f.setScreen("w1:p1", "terminal tail")
+	t0 := time.Now()
+	rounds(t, n, t0, 0, testGrace)
+	calls := f.trace("pane.read", "tab.close", "pane.close")
+	if len(calls) < 2 || !strings.Contains(calls[len(calls)-2], `"source":"recent"`) {
+		t.Fatalf("expected recent tail read immediately before close: %v", calls)
+	}
+	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one tail file: %v, %v", files, err)
+	}
+	got, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(got), "terminal tail") {
+		t.Fatalf("unexpected tail %q: %v", got, err)
+	}
+}
 
 // zshInFront answers pane.process_info with a login zsh alone in front.
 func zshInFront(f *fakeHerdr) {
