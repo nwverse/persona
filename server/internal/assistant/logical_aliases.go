@@ -79,7 +79,6 @@ func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
 	return logicalrow.ExplicitOwner(sid, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID, dirMachine)
 }
 
-// listsAssistantSession reports whether machine's node lists sid as an assistant conversation now.
 func (s *Service) listsAssistantSession(machine, sid string) bool {
 	if machine == "" || sid == "" || s.devs == nil {
 		return false
