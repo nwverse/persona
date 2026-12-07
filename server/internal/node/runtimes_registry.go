@@ -2523,6 +2523,36 @@ func (b *runtimeRegistry) launcherOwners() map[string]*runtimeConn {
 	return owners
 }
 
+// modelCatalogLauncher is a runtime that serves a catalog without necessarily owning session.start: either a
+// models-only runtime advertising its launcher, or a start-capable runtime with an independent models_launcher.
+func (b *runtimeRegistry) modelCatalogLauncher(name string) *runtimeConn {
+	if b == nil || name == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conns := make([]*runtimeConn, 0, len(b.conns))
+	for _, h := range b.conns {
+		conns = append(conns, h)
+	}
+	sort.Slice(conns, func(i, j int) bool { return conns[i].serial < conns[j].serial })
+	for _, h := range conns {
+		h.mu.Lock()
+		runtime, available := h.hello.Runtime, h.ready && h.hello.Caps.Models
+		modelLauncher := h.hello.ModelsLauncher
+		start := h.hello.Caps.Start
+		h.mu.Unlock()
+		if !available || b.hostOff != nil && b.hostOff(runtime) {
+			continue
+		}
+		_, startLauncher := h.launcherNamed(name)
+		if modelLauncher == name || !start && startLauncher {
+			return h
+		}
+	}
+	return nil
+}
+
 // launchers are the runtimes' entries for the new-session form.
 func (b *runtimeRegistry) launchers() []proto.Launcher {
 	if b == nil {

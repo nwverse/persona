@@ -148,10 +148,26 @@ func (h *runtimeConn) setLaunchers(list []runtimeLauncher) {
 	h.mu.Unlock()
 }
 
-// runtimeLauncherModels is launchers.models for a runtime's launcher: the models it said (none: an empty list, the
-// form offers no choice); false for a launcher no runtime runs (runtimeOf).
+// runtimeLauncherModels is launchers.models for a runtime's launcher: the models it said (none: an empty list); false
+// for a launcher no runtime runs it for.
 func (n *Node) runtimeLauncherModels(name string) (proto.LauncherModels, bool) {
-	return launcherModelsOf(n.runtimeOf(name), name)
+	return launcherModelsOf(n.modelCatalogRuntime(name), name)
+}
+
+// modelCatalogRuntime is a runtime that can answer for launcher's models. A models-only runtime may supply the catalog of a
+// discovered shell fallback without taking ownership of session.start; a start-capable runtime can name an independent
+// catalog with models_launcher.
+func (n *Node) modelCatalogRuntime(name string) *runtimeConn {
+	if h := n.runtimeOf(name); h != nil {
+		return h
+	}
+	if shellLauncherNames()[name] {
+		return nil
+	}
+	if _, managed := n.managedLauncher(name); managed {
+		return nil
+	}
+	return n.runtimes.modelCatalogLauncher(name)
 }
 
 // agyRuntimeModels is the Antigravity companion's advertised catalog for settings.

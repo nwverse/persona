@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -903,6 +904,10 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return nil, fmt.Errorf("runtime.hello: bad agent %q", hello.Agent)
 		}
 		hello.Instance = strings.TrimSpace(hello.Instance)
+		hello.ModelsLauncher = strings.TrimSpace(hello.ModelsLauncher)
+		if hello.ModelsLauncher != "" && (!hello.Caps.Models || !shellcmd.NameRe.MatchString(hello.ModelsLauncher)) {
+			return nil, errors.New("runtime.hello: models_launcher requires caps.models and a valid launcher name")
+		}
 		hello.Launchers = cleanLaunchers(hello.Launchers)
 		h.mu.Lock()
 		h.hubHolders++
