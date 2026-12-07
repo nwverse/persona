@@ -1790,7 +1790,13 @@ export struct KnowledgeWorkspacePage {
     Stack({alignContent:Alignment.Top}) {
       this.recordingDetailScroll()
       this.recordingUndoNotice()
-      Column().width(0).height(0).bindContentCover($$this.artifactPreviewOpen, this.artifactImagePreviewCover())
+      Column().width(0).height(0).bindContentCover($$this.artifactPreviewOpen, this.artifactImagePreviewCover(), {
+        onDisappear: () => {
+          if (!this.artifactPreviewOpen) {
+            this.closeArtifactImagePreview();
+          }
+        }
+      })
     }.width('100%').height('100%')
   }
 
@@ -2519,6 +2525,35 @@ export struct KnowledgeWorkspacePage {
     return this.previewArtifact ? this.artifactTitle(this.previewArtifact) : '';
   }
 
+  private artifactRowKey(artifact: RecordingArtifact): string {
+    const body = artifact.content || '';
+    const head = body.slice(0, 24);
+    const tail = body.length > 24 ? body.slice(-24) : '';
+    return [
+      String(artifact.n),
+      artifact.id,
+      artifact.kind,
+      artifact.source,
+      String(Math.round(artifact.at * 10)),
+      artifact.sharer || '',
+      artifact.title || '',
+      artifact.url || '',
+      artifact.caption || '',
+      artifact.note || '',
+      artifact.unreadableReason || '',
+      artifact.cited ? '1' : '0',
+      artifact.hasImage ? '1' : '0',
+      String(body.length) + ':' + head + ':' + tail
+    ].join('|');
+  }
+
+  private topicRowKey(gIdx: number, tIdx: number, topic: MinutesTopic): string {
+    const bulletSig = topic.bullets
+      .map((b: MinutesCitationLine) => String(b.artifact || 0) + ':' + String(b.strong.length) + ':' + b.text.slice(0, 24))
+      .join('|');
+    return 't:' + String(gIdx) + ':' + String(tIdx) + ':' + topic.title + ':' + String(topic.bullets.length) + ':' + bulletSig;
+  }
+
   private artifactCacheKey(recordingId: string, n: number): string {
     return recordingId.trim().toLowerCase() + ':' + String(n);
   }
@@ -3241,11 +3276,11 @@ export struct KnowledgeWorkspacePage {
               .borderRadius(PhoneStyle.cardRadius)
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
-            }, (topic: MinutesTopic, tIdx: number) => 't:' + String(gIdx) + ':' + String(tIdx) + ':' + topic.title)
+            }, (topic: MinutesTopic, tIdx: number) => this.topicRowKey(gIdx, tIdx, topic))
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
-        }, (group: MinutesTopicGroup, gIdx: number) => 'g:' + String(gIdx) + ':' + group.title)
+        }, (group: MinutesTopicGroup, gIdx: number) => 'g:' + String(gIdx) + ':' + group.title + ':' + String(group.topics.length))
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -3648,7 +3683,7 @@ export struct KnowledgeWorkspacePage {
               }
               this.recordingArtifactRow(artifact)
             },
-            (artifact: RecordingArtifact) => String(artifact.n) + ':' + artifact.id + ':' + String(artifact.cited) + ':' + String(artifact.hasImage) + ':' + (artifact.title || '') + ':' + (artifact.url || '') + ':' + (artifact.content ? '1' : '0')
+            (artifact: RecordingArtifact) => this.artifactRowKey(artifact)
           )
         }
         .width('100%')
@@ -3763,7 +3798,7 @@ export struct KnowledgeWorkspacePage {
                 .width('100%')
                 .alignItems(HorizontalAlign.Start)
                 .id('knowledge.minutes.action.' + Wire.text(action, 'id'))
-              }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what'))
+              }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what') + ':' + Wire.text(action, 'text') + ':' + String(parsePositiveArtifactRef(action) || 0))
               if (this.selectedActions.length) {
                 Button({ type: ButtonType.Capsule }) {
                   Row({ space: Tokens.spaceXs }) {

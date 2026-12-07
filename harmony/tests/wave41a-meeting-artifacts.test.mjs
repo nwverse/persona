@@ -444,6 +444,10 @@ test('KnowledgeWorkspacePage and 4-locale wave41_meeting_artifacts.json satisfy 
   assert.equal(pageSrc.includes('recording_artifact_excerpt'), true);
   assert.equal(pageSrc.includes("'[M' + String(n) + '] '"), true);
   assert.equal(pageSrc.includes("'[M' + String(ref.n) + ']'"), true);
+  assert.equal(pageSrc.includes('artifactRowKey('), true);
+  assert.equal(pageSrc.includes('topicRowKey('), true);
+  assert.equal(/bindContentCover\(\$\$this\.artifactPreviewOpen,\s*this\.artifactImagePreviewCover\(\),\s*\{[\s\S]*?onDisappear:\s*\(\)\s*=>[\s\S]*?closeArtifactImagePreview\(\)/.test(pageSrc), true);
+  assert.equal(/Wire\.text\(action,\s*'text'\)[\s\S]*?parsePositiveArtifactRef\(action\)/.test(pageSrc), true);
   assert.equal(/#[0-9a-fA-F]{6,8}\b/.test(artifactsSrc), false);
 
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
