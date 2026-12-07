@@ -3,6 +3,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, panelOpener, popPanel, SidePanelBackContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
+import { ComposerSurfaceContext } from "../lib/composer-collapse";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
 import { CHAT_MIN, PANEL_MIN, useLayout } from "../lib/layout";
@@ -41,6 +42,7 @@ const SubagentPanel = lazy(() => import("./chat/SessionOverview").then((m) => ({
 const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
 // an Inbox chat item's conversation, beside the item (views/inbox/chat-panel.ts)
 const InboxChatPanel = lazy(() => import("./inbox/InboxChatPanel").then((m) => ({ default: m.InboxChatPanel })));
+const CardDetailsPanel = lazy(() => import("./chat/CardDetailsPanel").then((m) => ({ default: m.CardDetailsPanel })));
 
 const WIDTH_KEY = "persona.panelWidth";
 const DEFAULT_WIDTH = 600;
@@ -363,6 +365,7 @@ export function SidePanelView({
       />
       <div className="flex min-h-0 flex-1 flex-col">
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
+        <ComposerSurfaceContext.Provider value="side-panel">
         <SidePanelBackContext.Provider value={back}>
           <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
             <Suspense fallback={fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>}>
@@ -370,6 +373,7 @@ export function SidePanelView({
             </Suspense>
           </PageBoundary>
         </SidePanelBackContext.Provider>
+        </ComposerSurfaceContext.Provider>
       </div>
     </aside>
   );
@@ -740,6 +744,7 @@ function panelLabel(p: Panel) {
   if (p.kind === "subagent") return t("sidepanel.subagent");
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
+  if (p.kind === "card-details") return t("ui-disclosure.details");
   if (p.kind === "screen") return t("sidepanel.screen");
   return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
 }
@@ -777,6 +782,8 @@ function body(p: Panel, onClose: () => void) {
       return <SubagentPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} parentMid={p.parentMid} parentSid={p.parentSid} call={p.call} from={p.from} onClose={onClose} />;
     case "inbox-chat":
       return <InboxChatPanel key={p.key} chatKey={p.key} onClose={onClose} />;
+    case "card-details":
+      return <CardDetailsPanel key={p.key} detailsKey={p.key} onClose={onClose} />;
     case "preview":
       return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
     case "usage":

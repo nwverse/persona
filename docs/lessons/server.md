@@ -1544,7 +1544,7 @@ with stale inputs.
 - User instances have no `network-online.target`; `After=/Wants=network-online.target` in a user unit waits for nothing. The program must retry itself.
 - With nonpersistent journals (`/run/log/journal`), ordinary users' `journalctl --user` can't see their services' logs: persona-link writes and rotates its own files,
   and `persona-link logs` reads them; journal is only a fallback.
-- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection is a new attach and displaces the hub's active one. Use only hub reports.
+- To check whether resident node exists, **don't** connect to `~/.persona/node-attach.sock`: each connection that says a first line is a new attach and displaces the hub's active one. Use only hub reports. (A dial closed before its first line is dropped since #10663; that is how a stdio node looks for one, #24268.)
 - For a systemd container in Docker Desktop (Mac): `--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`,
   with `/lib/systemd/systemd` as PID 1. The image needs `libpam-systemd`, or `user@<uid>.service` won't start (log:
   `Trying to run as user instance, but $XDG_RUNTIME_DIR is not set`). A host service listening only on 127.0.0.1 is reachable through `host.docker.internal`,
@@ -1912,7 +1912,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## File preview foundations (2026-11-04, #1292)
 
-- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail; re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version, but clients must reach that validator: revalidate persisted disk thumbnails once per launch even when a listing's size/time match, and give browser thumbnail URLs a new page-load identity. Test both upgrade orders with a seeded old image; a new client may see an old node first. Unupdated clients can retain their private caches until they refresh or upgrade.
+- **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail. Re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version. Revalidate persisted disk thumbnails once per launch even when a listing's size and modification time match, and change the browser URL when the node upgrades so a fresh cache entry cannot hide a processing change. The web Files panel keys the URL by file version and node version. A version read from browser storage may predate an upgrade. Replace it once on the current page when a different version arrives, and keep the last known version for offline machines still on the list. Callers with only the path, and machines without a known node version, still use a page-load identity. Test both upgrade orders with a seeded old image. A new client may see an old node first, and unupdated clients can retain their private caches until they refresh or upgrade.
 - **Go `mime.TypeByExtension` varies by machine**: it reads `/etc/mime.types` and other system files; docx / xlsx / ipynb / heic may be known on one machine and empty on another, making MIME-selected viewers differ for the same file. Keep a fixed preview-type table in node (`node/filemime.go`); outside it, consult the system, then sniff initial bytes.
 - **An extension can name two formats** (#7974): `.ts` is TypeScript and MPEG transport stream, `.mts` TypeScript and AVCHD video. The system tables pick one (a Mac's `/etc/apache2/mime.types` says `video/mp2t`, Linux shared-mime-info lists `text/vnd.qt.linguist` first), so a fixed table entry would be wrong half the time too: such names are typed by their first bytes (`proto.ScriptOrStream`: sync byte `0x47` every 188 bytes, binary; else text). Older nodes keep answering by the name until their computer updates, so the hub's `file.read` relay re-checks a streamed `video/mp2t` through `file.chunk`; a type fix that lives only in the node reaches nobody whose files are on another computer.
 - **`qlmanage -t` hangs on locked Macs** (still running after 30 seconds measured), without errors. System thumbnail tools need timeouts, cooldown after a timeout, and one concurrent execution: a file list may request dozens, otherwise node fills with stuck processes waiting on every thumbnail.
@@ -3566,3 +3566,24 @@ interrupted, read it in a goroutine of its own and hand the bytes on through a r
 ends (`readUntilDone`, `server/internal/node/stdio_stop.go`): the read loop then sees the usual end of a connection, and
 the goroutine is left in its read until the process exits. Test it with a reader that has no `Close` and whose read
 does not return, cancelling once the node has answered a call, not after a sleep.
+
+## A node the hub started before the resident node never moved to it (#24268)
+
+`node --stdio` looked for the resident node once, when it started (`node.Relay`, waiting up to 8 s while the socket
+refused), and otherwise served the connection itself for as long as that connection lasted. On a Mac the resident
+node is a LaunchAgent, which runs only once someone signs in to the desktop: after a restart nobody signed in to for
+most of a day, the hub's ssh nodes served themselves, the resident node started at the sign-in, and the ssh node then
+serving never moved to it. Its connection had no `node_resume_v1`, `secret_env` or `browser_secret_fill_v1`, and the
+assistant read that as "no resident node", so every fill told the user to install Persona Link, which was installed
+and running. Killing the ssh node fixed it, which is what a node that starts after the hub connected needs to do by
+itself: a stdio node serving itself now keeps looking and, once a resident node listens and nothing would be cut,
+ends its connection as a planned restart (`node.restarting` and the restart barrier, so the hub holds calls rather
+than failing them); it announces `resident_pending_v1` while a resident node's socket file is there
+(`server/internal/node/attach_watch.go`). Two things to read before blaming a deploy for such an order: the hub's
+connect line says `resume=off` for a stdio node serving itself and `resume=on` for one relayed to a resident node, and
+on the Mac `last` shows the boot and the console sign-in (LaunchAgents start at the latter). Waiting in Redeploy for
+the resident node would not have helped: it can start hours later. And a Redeploy while it is not running replaces
+`personad` only, so the resident node comes up on its older build and `node_mismatch` returns after the move.
+That record of a success then kept automatic updates away from the machine: `updateOnConnect` skipped any record
+for the hub's build, a succeeded one too, so the machine waited for a person. A record says what an update did,
+not what the machine runs now; since #24544 a succeeded build the machine no longer answers on is sent once more.

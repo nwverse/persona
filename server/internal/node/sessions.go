@@ -240,6 +240,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if head := n.claudeDialogOn(id, a, resting); head != "" {
 				s.Status, s.AttentionReason = proto.StatusBlocked, head
 			}
+		} else if s.Status == proto.StatusBlocked && !onList[id] && !n.isDriving(id) {
+			n.lookForPluginAsk(id, a) // the read above skips it: only for "Turn on the plugin …?" (claudeplugin_ask.go)
 		}
 		// An allow its Claude did not take: the dialog it left holds the terminal, whatever herdr says (allowwatch.go).
 		if head := n.allowDialog(id); head != "" && !onList[id] && !n.isDriving(id) {
@@ -489,6 +491,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if n.codexBlocked(id) {
 			markCodexConflict(&s)
 		}
+		if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+			if a.Agent == "codex" && !isCodexWaitID(id) && (pass == nil || !pass.unavailable[id]) && n.codexSessionArchived(id, pass) {
+				settleDownstreamArchived(&s)
+			} else if a.Agent == traexAgent && cachedCodexArchivedInDB(n.traexHome(), id) {
+				settleDownstreamArchived(&s)
+			}
+		}
 		n.decorateIn(&s, pass)
 		if a.Agent == "codex" && !isCodexWaitID(id) && pass != nil && !pass.unavailable[id] {
 			if pass.liveRows == nil {
@@ -635,6 +644,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
+	dirs := newGuestDirMemo(own)                           // the guest-directory checks of CanFork, once per working directory
 	j = 0
 	for i := range out {
 		s := &out[i]
@@ -655,14 +665,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
 			s.ToolLoop = n.toolLoopOf(s.SessionID)
 		}
+		if s.Agent == "codex" && s.Goal != nil && s.PaneID != "" && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
+			n.guardCodexGoal(s.SessionID, s.PaneID, s.Goal, pass) // codex_goal_guard.go
+		}
 		// The row leaves with a title it can show (#16343): whatever source named it (a Codex thread name, a runtime's
 		// own title, a terminal's) may hold a whole opening prompt, which the list would otherwise carry everywhere.
 		// Every lookup by title above has read the whole one already.
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
-			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			s.CanFork = n.forkableIn(*s, dirs) // "Branch to New Chat" (fork.go)
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -688,6 +701,14 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			return nil // as above
 		}
 	}
+	for i := range out {
+		s := &out[i]
+		if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && (s.Agent == "" || s.Agent == "claude") &&
+			(s.SourceKind == proto.SourceClaudeDesktop || s.AgentSurface == transcript.SurfaceDesktop) &&
+			n.offlineDesktopArchived(s.SessionID) {
+			settleDownstreamArchived(s)
+		}
+	}
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
 	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
@@ -706,6 +727,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	sortNewestFirst(out)
 	return out
+}
+
+// settleDownstreamArchived marks a resting session archived in its downstream harness as archived and idle,
+// clearing any pending question markers so decorateAwaits / archiveread.Settle never leave it unread or awaiting reply (#23113).
+func settleDownstreamArchived(s *proto.Session) {
+	if s.Status == proto.StatusDone {
+		s.Status = proto.StatusIdle
+	}
+	s.Archived = true
+	s.Asks, s.AsksRead = "", true
+	s.CanFork = false
 }
 
 // sortNewestFirst sorts list by UpdatedAt, newest first, rows that tie in the order they came (a stable sort): it sorts
@@ -794,7 +826,7 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if st.InheritedTitle != "" && !s.TitleManual && s.TitleSource != proto.TitleSourceManual {
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle, true, proto.TitleSourceManual
 		}
-		s.SetCreationID(st.CreationID)
+		s.SetCreationID(cmp.Or(st.TodoCreationID, legacyTodoCreationID(st.CreationID)))
 		s.OffLauncher = n.offLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
 		if st.TaskExecution {
 			classifyTaskTurnFailure(s)
@@ -819,6 +851,16 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		}
 	}
 	return st, ok
+}
+
+// legacyTodoCreationID keeps to-do auto-linking working on pre-upgrade records
+// where agent_start stored the todo_ ID in CreationID, while preventing opaque
+// sharing creation IDs from leaking onto proto.Session.Hierarchy.CreationID.
+func legacyTodoCreationID(id string) string {
+	if strings.HasPrefix(id, "todo_") {
+		return id
+	}
+	return ""
 }
 
 func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin string) {

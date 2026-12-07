@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,6 +43,7 @@ type taskDetailRow struct {
 	ReopenedAt      *time.Time                     `json:"reopened_at,omitempty"`
 	SeenAt          *time.Time                     `json:"seen_at,omitempty"`
 	StartError      string                         `json:"start_error,omitempty"`
+	StartFailure    *startfailure.Failure          `json:"start_failure,omitempty"`
 	RetryWith       []string                       `json:"retry_with,omitempty"`
 	Quiet           bool                           `json:"quiet"`
 	Agents          []TodoAgent                    `json:"agents"`
@@ -58,6 +60,19 @@ type taskDetailRow struct {
 	RuntimePhase    assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState       *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
 	ExternalRun     *assistantwire.TaskExternalRun `json:"external_run,omitempty"`
+}
+
+// taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
+func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure.Failure, []string) {
+	if t.StartError == "" {
+		return nil, nil
+	}
+	var pt PlanTask
+	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil && p != nil && i >= 0 && i < len(p.Tasks) {
+		pt = p.Tasks[i]
+	}
+	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.failedStart(), t.Origin != "")
+	return f.SignedInAgain(ctx, s.models(), pt.Machine, t.DoneAt), with // Retry once signed in there again (#24471)
 }
 
 func writeTaskNotFound(w http.ResponseWriter) {
@@ -101,6 +116,10 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	result := taskDetails{
 		Task: taskDetailOf(t, ext), Rounds: nonNilSlice(history.Rounds), Results: history.Results, Recap: history.Recap,
 		Decisions: nonNilSlice(decisions), Criteria: taskCriteria(t.Todo),
+	}
+	if !ext {
+		// why its Agent did not start, by code, and what Retry can do (#24265): the task page's card
+		result.Task.StartFailure, result.Task.RetryWith = s.taskStartFailureOf(ctx, t.Todo)
 	}
 	if fullRole(r) {
 		if err := s.readTaskRecords(ctx, id, &result); err != nil {

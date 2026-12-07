@@ -2269,7 +2269,9 @@ describe("TaskWorkspaceDetailContext", () => {
     // Open filter popover: >5 repos automatically shows compact repository search input.
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
     await flush();
-    const repoSearch = host.querySelector<HTMLInputElement>('[data-testid="tw-filter-repo-search"]')!;
+    // the shared SearchField, named by its placeholder
+    const popover = host.querySelector<HTMLElement>('[data-testid="tw-filter-popover"]')!;
+    const repoSearch = popover.querySelector<HTMLInputElement>(`input[aria-label="${t("task-workspace.filter_repository_search")}"]`)!;
     expect(repoSearch).not.toBeNull();
     expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
 
@@ -2284,9 +2286,22 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(host.querySelector('[data-testid="tw-filter-repo-no-match"]')).not.toBeNull();
 
     // Clear search and select two repositories via checkboxes.
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-repo-search-clear"]')!.click());
+    act(() => popover.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-searchfield.clear")}"]`)!.click());
     await flush();
     expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
+
+    // The popover sits under the toolbar row, outside the funnel's own box (#24360): a press inside it is still inside.
+    expect(host.querySelector('[data-testid="tw-filter-trigger"]')!.parentElement!.contains(popover)).toBe(false);
+    act(() => popover.querySelector('[data-testid="tw-filter-repo-option"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).not.toBeNull();
+    // a press anywhere else puts it away; the funnel opens it again
+    act(() => document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).not.toBeNull();
 
     const checkRepo = (id: string) =>
       host.querySelector<HTMLInputElement>(`[data-testid="tw-filter-repo-option"][data-repo-id="${id}"] input[type="checkbox"]`)!;

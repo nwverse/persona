@@ -1,4 +1,5 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
+import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
 import type { UsageCard } from "./tokens";
@@ -396,6 +397,10 @@ export interface Session {
   started_by_persona?: boolean;
   space_id?: string;
   space_name?: string;
+  /** What the node keeps the space for, when it is more than an ordinary one: "home" for the computer's home space, the
+   *  user's own shells (My terminals, docs/integrations/terminal.md §19). The web draws that space as My terminals, never
+   *  by `space_name` (lib/space-name.ts); left out for every other space and by an older hub. */
+  space_role?: string;
   space_index?: number;
   /** The space this one is nested under in its host, same machine and kind (Orca: a child worktree's parent, #2073). */
   parent_space_id?: string;
@@ -422,6 +427,15 @@ export interface Session {
   /** Its latest step when that is a tool call no text came after ("running tests", "reading tasks.go"), and when it started. */
   activity?: string;
   activity_at?: string;
+  /** That step in the owner's language, without the Agent's own words, worked out by the manager (#24549): a fixed
+   *  line or a step on something named is itself ("Running tests", "Reading tasks.go"); one that quotes the Agent
+   *  says only what kind of step it is ("Running a command"). Absent for a line the manager does not know, and from
+   *  an older hub: the row then says its step count alone (docs/protocol/rolling-upgrade-compatibility.md). */
+  activity_summary?: string;
+  /** The Agent's own words that step quotes (a command or its description, a gh command, a subtask, a search), as
+   *  the node clipped them (#24549, within 40 characters, a long one ending in "…"); shown only in an opened row,
+   *  never on a folded line. Absent when the line quotes nothing, and from an older hub. */
+  activity_original?: string;
   /** Its latest turn ended in a model API error (the hub sets it while it is stopped, #1516): its task is interrupted. */
   turn_error?: string;
   /** What the agent's record says of turn_error: "transient" (worth a "Continue"), "user" (the user must act),
@@ -864,6 +878,11 @@ export interface Item {
   /** The client_msg_id of the message this came from, as the hub tied it (every item of it: the text, its images, a
    *  queued copy, or the notice it became); older hubs never send it (lib/echo.ts). */
   client_msg_id?: string;
+  /** Claude Code took this message back before answering it (Esc before any reply, #24231): set by the node on every
+   *  item of the message (its words, its pictures); absent otherwise and from older nodes. It stays in the transcript for
+   *  history and search, but is never drawn as a sent message nor starts a turn (lib/turns.ts), and only the tab that sent
+   *  it gets the words back in its composer (lib/own-sends.ts). docs/protocol/protocol.md "Withdrawn messages". */
+  withdrawn?: boolean;
   /** This notice is where the context was compacted (Claude Code's compact_boundary). */
   compact?: CompactInfo;
   /** A notice for a Claude Code model_refusal_* record (#2289), kept as recorded. */
@@ -1188,6 +1207,8 @@ export interface Interaction {
   /** The transcript call that raised this card, when its runtime supplies one. */
   tool_use_id?: string;
   questions?: Question[];
+  /** Optional read-only evidence from ask_user. Decoded independently of the question. */
+  context_view?: unknown;
   /** The hub accepts a bare cancellation for this question. */
   can_cancel?: boolean;
   plan?: string;
@@ -1214,6 +1235,8 @@ export interface Interaction {
   reviewer_session_id?: string;
   reviewer_launcher?: string;
   reviewer_model?: string;
+  review_kind?: "code" | "plan" | "decision";
+  review_content_hash?: string;
   screen?: string;
   secret?: boolean;
   dialog?: ScreenDialog;
@@ -1263,6 +1286,9 @@ export interface Interaction {
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
+  /** The card's class and its secondary actions as the hub declares them (#24104, lib/card-actions.ts); absent from a
+   *  hub before it, where each card works its actions out as before. */
+  card?: PendingCard;
   /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
   detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
@@ -1286,6 +1312,7 @@ export interface Interaction {
 
 /** The assistant's context on a question it left to the user (Interaction.delegate). */
 export interface Delegate {
+  links?: import("./card-links-wire").TodoCardLink[];
   what?: string;
   why_now?: string;
   /** The answer it recommends: an option's label when the question has options. */

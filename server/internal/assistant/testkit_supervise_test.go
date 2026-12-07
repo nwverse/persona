@@ -743,6 +743,12 @@ func reviewChangeOf() proto.GitReview {
 func reviewConfigured(f *fakeHub) {
 	f.mu.Lock()
 	f.hello.Agents.Review = assistantwire.ReviewConfig{Launcher: "claude-review", Model: "review-model"}
+	if f.hello.Models.Launchers == nil {
+		f.hello.Models.Launchers = map[string][]ConfiguredLauncher{}
+	}
+	if !slices.ContainsFunc(f.hello.Models.Launchers["box"], func(l ConfiguredLauncher) bool { return l.Name == "claude-review" }) {
+		f.hello.Models.Launchers["box"] = append(f.hello.Models.Launchers["box"], ConfiguredLauncher{Launcher: proto.Launcher{Name: "claude-review", Agent: "claude"}, AgentType: "claude"})
+	}
 	f.mu.Unlock()
 }
 
@@ -2198,4 +2204,9 @@ func wakeRound(s *Service, gs ...superviseSignal) {
 	b.last = time.Time{}
 	b.mu.Unlock()
 	s.sendDigest(context.Background())
+}
+
+func ownerAppHeaders(r *http.Request) {
+	r.Header.Set(RoleHeader, roleFull)
+	r.Header.Set(assistantwire.PersonHeader, "1")
 }

@@ -164,6 +164,10 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
   const ink = st.state === "sent" ? "text-green" : st.state === "failed" ? "text-red" : resolved ? "text-ink-2" : "text-accent";
   const icon = st.state === "sent" || st.state === "self" ? "check" : st.state === "failed" || st.state === "uncertain" ? "alertCircle" : st.state === "sending" ? "clock" : resolved ? "archive" : reply ? "pencil" : "flag";
   const hasNewer = !!item?.suggestion && (item.suggestion.version !== card.version || item.suggestion.conversation?.session_id !== feed.conversation);
+  // Later where the suggestion's actions list it, once the hub declares the card (`body.card`, #24104): a manager
+  // between #19151 and then lists the buttons without Later, which every live card offered
+  const declared = Boolean(feed.body?.card && typeof feed.body.card === "object");
+  const offersLater = !declared || Boolean(item?.suggestion?.actions?.includes("later"));
   return (
     <div className="flex flex-col gap-2.5 rounded-card bg-surface p-4 shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       tabIndex={-1} role="group" aria-labelledby={headingId} data-testid="handoff-card" data-state={st.state}
@@ -232,9 +236,9 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
           <Button tone="accent" busy={sending} disabled={reply && (!draft.trim() || !sender.canSend || toneAdapt.converting)} onClick={() => void confirm()} className="min-h-11 flex-1" testId="handoff-card-confirm">
             {suggestionButtons({ version: card.version, kind: card.kind, text: card.text }).confirm}
           </Button>
-          {/* Later is in ⋯, as on a decision and a draft (#23314) */}
-          <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={sending} size={44} />
-          {menu.anchor && (
+          {/* Later is in ⋯, as on a decision and a draft (#23314), where the hub offers it (#24222) */}
+          {offersLater && <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={sending} size={44} />}
+          {offersLater && menu.anchor && (
             <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={264} items={[
               { key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), onSelect: () => later(feed.id) },
             ]} />
@@ -253,7 +257,8 @@ export const WrapUpChips = memo(function WrapUpChips({ conversation }: { convers
   const scope = useScope();
   const items = useInbox((s) => {
     const routed = s.history.filter((it) => !isDone(it) && !s.items.some((row) => sameItem(row, it)));
-    return wrapUpItems(scoped(routed.length ? [...s.items, ...routed] : s.items, scope), conversation);
+    const rows = scoped(routed.length ? [...s.items, ...routed] : s.items, scope);
+    return wrapUpItems(rows.filter((row, i) => rows.findIndex((other) => sameItem(other, row)) === i), conversation);
   });
   const [busy, setBusy] = useState<string | null>(null);
   if (!items.length) return null;
@@ -275,21 +280,30 @@ export const WrapUpChips = memo(function WrapUpChips({ conversation }: { convers
     }
   };
   return (
-    <div className="flex min-w-0 flex-wrap gap-1.5">
-      {items.map((it) => (
-        <button
-          key={it.id}
-          type="button"
-          disabled={busy !== null}
-          onClick={() => void wrapUp(it)}
-          data-testid="wrap-up-chip"
-          className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full bg-accent-tint px-3 text-xs font-semibold text-accent hover:brightness-95 disabled:opacity-60"
-        >
-          <Icon name={busy === it.id ? "clock" : "inbox"} size={12} className="shrink-0" />
-          <span className="min-w-0 truncate whitespace-nowrap">{t("assistant-handoffcard.wrap_up", { title: it.title })}</span>
-          <WrapUpBadge it={it} />
-        </button>
-      ))}
+    <div className="flex min-w-0 flex-wrap gap-1.5 px-1">
+      {items.map((it) => {
+        const matches = items.filter((other) => other.title === it.title);
+        const source = [it.where, it.sender, it.account_name].find((label) => label && label !== it.title);
+        return (
+          <button
+            key={itemKey(it)}
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void wrapUp(it)}
+            data-testid="wrap-up-chip"
+            className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full bg-accent-tint px-3 text-xs font-semibold text-accent hover:brightness-95 disabled:opacity-60"
+          >
+            <Icon name={busy === it.id ? "clock" : "inbox"} size={12} className="shrink-0" />
+            <span className="min-w-0 truncate whitespace-nowrap">{t("assistant-handoffcard.wrap_up", { title: it.title })}</span>
+            {matches.length > 1 && (
+              <span className="min-w-0 truncate text-submeta font-medium text-ink-2">
+                #{matches.indexOf(it) + 1}{source && ` · ${source}`}
+              </span>
+            )}
+            <WrapUpBadge it={it} />
+          </button>
+        );
+      })}
     </div>
   );
 });

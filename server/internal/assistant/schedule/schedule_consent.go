@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -85,6 +86,13 @@ var commonRoutineNouns = []string{
 	"巡检", // i18n-ignore: matches owner's Chinese routine noun
 }
 
+// IsUnattended reports whether (machine, session) is currently executing in an
+// unattended or non-owner context (scheduled round, external watch wake,
+// handover, inbox, page routine, or guest conversation).
+func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
+	return c.recurringCallUnattended(ctx, machine, session)
+}
+
 // recurringCallUnattended reports whether the calling conversation is in an
 // unattended or non-owner execution context where direct cardless recurring
 // task creation/modification is never permitted.
@@ -113,14 +121,39 @@ func (c *Component) recurringCallUnattended(ctx context.Context, machine, sessio
 	return false
 }
 
-// VerifiedOwnerTurnTexts reads the latest turn of (machine, session) and
-// returns the hub-vouched owner message texts only when:
+// VerifiedOwnerTurnTexts is the words of the latest turn of (machine, session)
+// when verifiedOwnerTurn vouches for that turn and it has words; false for a
+// turn of pictures alone, which no word in it can authorize.
+func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session string) ([]string, bool) {
+	texts, ok := c.verifiedOwnerTurn(ctx, machine, session)
+	return texts, ok && len(texts) > 0
+}
+
+// VerifiedOwnerTurn says whether verifiedOwnerTurn vouches for the latest turn
+// of (machine, session), with words or without (a later message's pictures
+// alone; never a new conversation's first message with a picture): the same walk
+// as VerifiedOwnerTurnTexts, for a caller that asks who sent the turn, not what
+// it says (home_terminal_read's OwnerSentTurn).
+func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session string) bool {
+	_, ok := c.verifiedOwnerTurn(ctx, machine, session)
+	return ok
+}
+
+// verifiedOwnerTurn reads the latest turn of (machine, session) and returns
+// its hub-vouched owner message texts, ok only when:
 //  1. the conversation is user-opened (OriginUser, originByStart, no extension);
 //  2. no unattended activity (scheduled round, handover, inbox, page routine,
 //     guest) is active before OR after the transcript RPC;
 //  3. every non-tool-result user item in the current turn is a hub-vouched owner
-//     message with no scheduled/supervision/relay/injected/task/wake provenance.
-func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session string) ([]string, bool) {
+//     message (a picture too) with no scheduled/supervision/relay/injected/task/
+//     wake provenance.
+//
+// A vouched turn may have no words (a picture alone, a context block alone):
+// texts is then empty and ok true. A new conversation's first message is the
+// exception: the node gives its line no client_msg_id, so only its words are
+// vouched (HumanSentFirst, Start's record of them) and a picture on that line,
+// with words or alone, is vouched by nothing: the turn is refused.
+func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session string) ([]string, bool) {
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
@@ -135,7 +168,7 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return nil, false
 	}
-	if len(res.Items) == 0 || len(res.Items) >= c.host.HandoffTurnMost() {
+	if len(res.Items) == 0 || len(res.Items) >= sharedelegation.HandoffTurnMost {
 		return nil, false
 	}
 	if scheduledTurn(res.Items) {
@@ -152,7 +185,7 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 		if it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || it.Wake || prompts.ItemSource(it) != nil {
 			return nil, false
 		}
-		line := c.host.HandoffLine(it.ID)
+		line := sharedelegation.HandoffLine(it.ID)
 		if it.Kind == proto.KindImage {
 			if !c.host.HumanSentHas(session, it.ClientMsgID, "", true, line) {
 				return nil, false
@@ -169,7 +202,7 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 		} else if idx != 0 || !c.host.HumanSentFirst(session, it.Text, line) {
 			return nil, false
 		}
-		if cleaned := strings.TrimSpace(c.host.WithoutContext(it.Text)); cleaned != "" {
+		if cleaned := strings.TrimSpace(sharedelegation.WithoutContext(it.Text)); cleaned != "" {
 			texts = append(texts, cleaned)
 		}
 	}
@@ -178,7 +211,7 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
-	return texts, len(texts) > 0
+	return texts, true
 }
 
 // ownerExplicitlyRequestedRecurring verifies on the server that the current
@@ -266,6 +299,7 @@ type taskDefinitionSnapshot struct {
 	RunIf              *RoutineCheck `json:"run_if,omitempty"`
 	FreshEachRun       bool          `json:"fresh_each_run,omitempty"`
 	TodoID             string        `json:"todo_id,omitempty"`
+	StallPolicy        string        `json:"stall_policy,omitempty"`
 	PageID             string        `json:"page_id,omitempty"`
 	Tier               string        `json:"tier,omitempty"`
 	Delivery           *TaskDelivery `json:"delivery,omitempty"`
@@ -306,6 +340,7 @@ func canonicalTaskDefinition(t Task) []byte {
 		RunIf:              t.RunIf,
 		FreshEachRun:       t.FreshEachRun,
 		TodoID:             t.TodoID,
+		StallPolicy:        t.StallPolicy,
 		PageID:             t.PageID,
 		Tier:               t.Tier,
 		Delivery:           t.Delivery,

@@ -32,6 +32,7 @@ import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.generated.TodoDecisionCauseKind
 import persona.core.designsystem.ContentTokens
 import persona.core.designsystem.JButton
+import persona.core.designsystem.TodoCardLinks
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
 import persona.core.designsystem.JCard
@@ -55,6 +56,7 @@ import persona.core.designsystem.Tone
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.tasks.ClusteredDecisionGroup
 import persona.core.domain.tasks.PendingDecisionItem
+import persona.feature.chat.DecisionSecondOpinionSection
 
 /**
  * Compact entry banner at the top of `TodosScreen` (mirrors Web `TodoDecisionQueueTrigger`).
@@ -283,6 +285,13 @@ private fun FocusDecisionContent(
                 choice = choice,
                 enabled = !state.submitting,
                 onToggleOption = { option -> state.toggleOption(current.roundKey, option) },
+            )
+            DecisionSecondOpinionSection(
+                todoId = current.todoId,
+                title = current.title,
+                ask = current.ask,
+                manager = current.manager,
+                enabled = !state.submitting,
             )
             val replyText = (choice as? DecisionDraftChoice.Reply)?.text.orEmpty()
             JTextField(
@@ -646,6 +655,13 @@ private fun BatchDecisionItemCard(
                         enabled = !state.submitting,
                         onToggleOption = { option -> state.toggleOption(key, option) },
                     )
+                    DecisionSecondOpinionSection(
+                        todoId = item.todoId,
+                        title = item.title,
+                        ask = item.ask,
+                        manager = item.manager,
+                        enabled = !state.submitting,
+                    )
                 }
                 if (willUseShared) {
                     Row(
@@ -766,7 +782,8 @@ private fun DecisionCardContextBody(item: PendingDecisionItem) {
     item.ask.costOfWaiting?.trim()?.takeIf(String::isNotEmpty)?.let { cost ->
         Text(cost, style = PersonaTheme.type.caption, color = palette.cautionText)
     }
-    item.safeLink?.let { url ->
+    if (!item.ask.links.isNullOrEmpty()) TodoCardLinks(item.ask.links)
+    else item.safeLink?.let { url ->
         Row(
             modifier = Modifier
                 .clip(PersonaTheme.shapes.controlShape)

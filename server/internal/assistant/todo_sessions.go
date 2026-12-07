@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -46,6 +47,7 @@ func (s *Service) todosSessionsChanged(ctx context.Context, d DeviceSessions) {
 		s.todosChanged(ctx)
 	}
 	s.updateTodoAgentSnapshots(ctx, d.MachineID, d.Sessions)
+	s.drainStoppedWorkspaceHolders(ctx, d.MachineID, d.Sessions)
 	s.syncTodoTokens(d.MachineID, d.Connected, tokenRows(d.Sessions))
 }
 
@@ -975,7 +977,7 @@ func (s *Service) startErrorsOf(machine string, list []proto.Session) sessionSta
 		if out == nil {
 			out, lang = sessionStartErrors{}, s.lang(context.Background())
 		}
-		out[c.SessionID] = startErrorText(lang, s.machineName(machine), c)
+		out[c.SessionID] = startfailure.Text(lang, s.machineName(machine), c)
 	}
 	return out
 }

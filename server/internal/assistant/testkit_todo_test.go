@@ -1181,7 +1181,7 @@ func newOutboxHub(t *testing.T) *outboxHub {
 				if err := json.Unmarshal(params, &n); err != nil {
 					return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
 				}
-				h.take("push " + n.Notification.ID)
+				h.take(itemString(assistantwire.OutboxItem{Notification: &n.Notification}))
 				return h.notifyReply, nil
 			case assistantwire.MethodOutbox:
 				if h.legacy {
@@ -1215,8 +1215,11 @@ func newOutboxHub(t *testing.T) *outboxHub {
 }
 
 func itemString(it assistantwire.OutboxItem) string {
-	if it.Notification != nil {
-		return "push " + it.Notification.ID
+	if n := it.Notification; n != nil {
+		if n.Kind == assistantwire.NotifyReply {
+			return "reply " + n.ID
+		}
+		return "push " + n.ID
 	}
 	var m struct {
 		Type string `json:"type"`
@@ -3108,6 +3111,35 @@ func manyTodosOn(n int, o Options) *Service {
 	return s
 }
 
+func mustCreateTodo(t testing.TB, ctx context.Context, s *Service, title, notes string) Todo {
+	t.Helper()
+	todo, err := s.createTodo(ctx, title, notes, "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return todo
+}
+
+func mustAddTodoBlocker(t testing.TB, ctx context.Context, s *Service, todoID, kind, targetRef, condition string) *db.TodoBlockerRow {
+	t.Helper()
+	row, err := s.AddTodoBlocker(ctx, todoID, kind, targetRef, condition)
+	if err != nil || row == nil {
+		t.Fatalf("add blocker for %s: row=%+v err=%v", todoID, row, err)
+	}
+	return row
+}
+
+type blockerUpsertTestStore interface {
+	UpsertTodoBlocker(context.Context, db.TodoBlockerRow) (*db.TodoBlockerRow, error)
+}
+
+func mustUpsertTodoBlocker(t testing.TB, ctx context.Context, st blockerUpsertTestStore, row db.TodoBlockerRow) {
+	t.Helper()
+	if _, err := st.UpsertTodoBlocker(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // todoTestDB is a clean database for the tests that need Postgres; they skip without one.
 func todoTestDB(t testing.TB) *db.DB {
 	t.Helper()
@@ -4189,4 +4221,57 @@ func (st *planStartInfoStore) RemoveInfoCategories(ctx context.Context, kind, re
 
 func (st *planStartInfoStore) InfoCategories(ctx context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
 	return st.info.InfoCategories(ctx, kind, refs)
+}
+
+// directionFilingEnv has two current directions, a main chat, a background supervisor, ordinary chats in this
+// manager's own and health spaces, and a chat belonging to another manager. All ids and titles are placeholders.
+func directionFilingEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv {
+	t.Helper()
+	if st == nil {
+		st = &memStore{}
+	}
+	e := newTodoEventEnv(t, st, modulesOff...)
+	if err := e.s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	setSettings(t, e.s, func(v *Settings) {
+		v.MachineID, v.Main = "server", treeMain
+		v.Leaders = []string{"conv_lead_a", "conv_lead_b"}
+		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "conv_background", "server"
+	})
+	e.title("conv_lead_a", "1110 | 功能 | Android parity")
+	e.title("conv_lead_b", "1110 | 功能 | Push relay")
+	e.syncLeaders()
+	directionFilingSetSessions(e)
+	return e
+}
+
+func directionFilingSetSessions(e *todoEventEnv, extra ...proto.Session) {
+	list := []proto.Session{
+		{MachineID: "server", SessionID: treeMain, Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+		{MachineID: "server", SessionID: "conv_lead_a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Android parity"},
+		{MachineID: "server", SessionID: "conv_lead_b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Push relay"},
+		{MachineID: "server", SessionID: "conv_background", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Background"},
+		{MachineID: "server", SessionID: "chat-a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Original chat title"},
+		{MachineID: "server", SessionID: "chat-b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Second chat"},
+		{MachineID: "server", SessionID: "chat-opened", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Opened by a leader"},
+		{MachineID: "server", SessionID: "chat-health", Cwd: "/home/u/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle, Title: "Health chat"},
+		{MachineID: "server", SessionID: "chat-other-manager", Cwd: "/home/u/.persona/assistant-m-0d0d0d", Assistant: true, Status: proto.StatusIdle, Title: "Another manager's chat"},
+	}
+	list = append(list, extra...)
+	e.f.setSessions("server", list...)
+}
+
+func releaseDecision() map[string]any {
+	return map[string]any{
+		"verdict":   "needs_user",
+		"why_owner": "priority",
+		"reason":    "When should we ship?",
+		"recommend": "Ship Friday",
+		"options": []map[string]string{
+			{"label": "Ship Friday", "leads_to": "Goes out before the weekend"},
+			{"label": "Wait for Monday", "leads_to": "Safer monitoring window"},
+		},
+		"cost_of_waiting": "Release train slips by three days",
+	}
 }

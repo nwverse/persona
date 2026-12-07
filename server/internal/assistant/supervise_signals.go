@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -175,8 +176,10 @@ type superviseSignal struct {
 	DeliveryAssociationPR string // exact PR whose association failure is rechecked before delivery
 	SourcePermission      proto.SourcePermission
 	Report                string
-	Evidence              []string
-	Step, Steps           int
+	// LatestReportAt preserves the newest Agent report time when At keeps a merged report's place in the queue.
+	LatestReportAt time.Time `json:"latest_report_at,omitzero"`
+	Evidence       []string
+	Step, Steps    int
 	// no_progress: the tool calls the hub saw in the stretch, and how many were waits or repeats (supervise_progress.go).
 	Calls, Waits int
 	// Orphan: why nobody works on it (sigOrphaned): orphanError, orphanClosed or orphanOffline.
@@ -452,7 +455,8 @@ type superviseBook struct {
 	noMainSince, noMainLogged               time.Time
 	holds                                   map[string]supervisionHold
 	holdsLoaded, holdsDirty                 bool
-	pendingHolds                            map[string]supervisionHold
+	activeHolds                             map[string]map[time.Time]supervisionHold
+	pendingHolds                            map[string]map[string]pendingSupervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
 	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
@@ -1180,6 +1184,80 @@ func preserveIdleHandoff(cur, next superviseSignal) superviseSignal {
 // messages a couple of minutes apart. An Agent that goes on working past it has its report told on its own.
 var reportStopHold = 2 * time.Minute
 
+// activeAutoReviewDeadlines returns effective deadlines for todos with an actively running auto-review.
+// Callers MUST invoke this before locking s.supervise.mu (lock order: todos.mu -> supervise.mu).
+func (s *Service) activeAutoReviewDeadlines(now time.Time, fallbackTimeout time.Duration) map[string]time.Time {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	var out map[string]time.Time
+	for id, t := range s.todos.todos {
+		if t == nil || t.DoneAt != nil || t.Supervision == nil || t.Supervision.AutoReview == nil {
+			continue
+		}
+		a := t.Supervision.AutoReview
+		if !codereview.IsActivelyRunning(a.State, a.StartedAt, a.DeadlineAt, now, fallbackTimeout) {
+			continue
+		}
+		until := a.DeadlineAt
+		if until.IsZero() {
+			until = a.StartedAt.Add(fallbackTimeout)
+		}
+		if out == nil {
+			out = map[string]time.Time{}
+		}
+		out[id] = until
+	}
+	return out
+}
+
+func (s *Service) holdDoneReportForAutoReview(todoID string, until time.Time) {
+	if todoID == "" || until.IsZero() {
+		return
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	var updated []string
+	for id, g := range b.pending {
+		if g.Todo == todoID && g.Kind == sigReport && g.Report == upReportDone && g.NotBefore.Before(until) {
+			g.NotBefore = until
+			b.pending[id] = g
+			updated = append(updated, id)
+		}
+	}
+	if len(updated) > 0 {
+		s.updateSupervisePending(func(pending map[string]superviseSignal) {
+			for _, id := range updated {
+				if cur, ok := pending[id]; ok && cur.NotBefore.Before(until) {
+					cur.NotBefore = until
+					pending[id] = cur
+				}
+			}
+		})
+	}
+	b.mu.Unlock()
+}
+
+func (s *Service) dropDoneReportForAutoReview(todoID string) {
+	if todoID == "" {
+		return
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	for id, g := range b.pending {
+		if g.Todo == todoID && g.Kind == sigReport && g.Report == upReportDone {
+			delete(b.pending, id)
+		}
+	}
+	s.updateSupervisePending(func(pending map[string]superviseSignal) {
+		for id, cur := range pending {
+			if cur.Todo == todoID && cur.Kind == sigReport && cur.Report == upReportDone {
+				delete(pending, id)
+			}
+		}
+	})
+	b.mu.Unlock()
+}
+
 // releaseReportsLocked: g ends its task's turn, so the reports of that task held for it (reportStopHold) are due now
 // and go out with it. It returns their ids for the durable outbox; s.supervise.mu is held.
 func (s *Service) releaseReportsLocked(g superviseSignal) []string {
@@ -1247,6 +1325,10 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 					g.NotBefore = cur.NotBefore
 				}
 			}
+		} else if g.Kind == sigReport {
+			// Keep the queue position and the newer report's own timestamp.
+			g = joinReports(cur, g)
+			g.At = cur.At
 		} else if g.Key == cur.Key || (g.Kind != sigParkedSummary && g.Kind != sigAgentSendReplies) {
 			g.At = cur.At // still waiting: it keeps its place; a new summary day or batch keeps its own date
 		}
@@ -1266,9 +1348,6 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 			g.Recipient = cur.Recipient
 		}
 		g = preserveIdleHandoff(cur, g)
-		if g.Kind == sigReport && cur.Key != g.Key {
-			g = joinReports(cur, g) // two questions before the message went: both are asked
-		}
 		if g.Kind == sigInbox {
 			if cur.Key != g.Key {
 				g = joinInbox(cur, g) // more messages before the message went: the newest, with how many came
@@ -1422,6 +1501,9 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	if v == nil || t.DoneAt != nil {
 		return nil
 	}
+	if v.AutoReview != nil && v.AutoReview.State == autoRunning {
+		return nil
+	}
 	switch v.state(t) {
 	case reviewClosing, reviewUserCheck:
 		return nil
@@ -1573,6 +1655,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.checkInboxReplyApprovals(ctx, now)
 	s.autoReviewTick(ctx, now)
 	s.sessionReviewTick(ctx, now)
+	s.pruneCodeReviewBudgets(ctx)
 	s.recheckOutageHolds(ctx, now)
 	s.askTick(now)                 // cards held past their time go up a rung (ask_route.go)
 	s.handOverUnreviewed(ctx, now) // a review a side conversation left waiting goes to the main one's follow-up (side_handover.go)
