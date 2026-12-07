@@ -1572,8 +1572,13 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			owner, _ := ownerAnswerContext(ctx)
 			owner.relay, owner.answer = relay, answer
 			item, delivered, resumeErr := s.resumeForOwnerAnswer(ctx, t, last, text, guard, owner)
+			st.uncertain = resumeErr != nil && (sendUnknown(resumeErr) || startResultUnknown(resumeErr))
 			if delivered || !answerResumeCanTakeOver(resumeErr) {
-				s.endTaskStart(todoID, st, proto.Session{})
+				agent := proto.Session{}
+				if delivered {
+					agent = last
+				}
+				s.endTaskStart(todoID, st, agent)
 				return item, resumeErr
 			}
 			// A definite refusal started nothing. Record why before the original fallback: a decision answer goes to

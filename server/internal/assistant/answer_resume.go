@@ -11,11 +11,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+var errOwnerAnswerActiveAgent = errors.New("another Agent is already active on this task")
+
 // resumeForOwnerAnswer tries the task's stopped Agent before an explicit owner answer is handed to its supervisor.
 // The second result says the answer was written to the task feed after a successful resume. A returned error may be
 // uncertain; the router then stops rather than risking a second start or a successor.
 func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, text string,
 	guard func(Todo) bool, answer *ownerDecisionAnswer) (FeedItem, bool, error) {
+	link, ok := ownerAnswerLink(t, c)
+	if !ok {
+		return FeedItem{}, false, agentUnavailable("assistant-tasks.route_no_agent")
+	}
+	// The listed row may use a companion id while the task link keeps the pane/placeholder id. The node resolves
+	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
+	c.SessionID = link.SessionID
 	if guard != nil {
 		cur, ok := s.todoNow(t.ID)
 		if !ok {
@@ -33,10 +42,9 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)}
 	}
 	if current, ok := s.todoNow(t.ID); ok {
-		for _, a := range current.Agents {
-			if a.active() && (a.MachineID != c.MachineID || a.SessionID != c.SessionID) {
-				return FeedItem{}, false, fmt.Errorf("another Agent is still active on task %s", t.ID)
-			}
+		if active := otherActiveOwnerAnswerAgent(current, c); active != nil {
+			return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
+				active.MachineID, active.SessionID)}
 		}
 	}
 	// A stopped row usually retains its task link. A released link must be reactivated before resumeAllowed's
@@ -45,7 +53,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	// "latest released Agent" restriction does not apply here.
 	relinked := false
 	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
-		if err := s.relinkAgentForOwnerAnswer(ctx, t, c); err != nil {
+		if err := s.relinkAgentForOwnerAnswer(ctx, t, c, link); err != nil {
 			return FeedItem{}, false, err
 		}
 		relinked = true
@@ -120,11 +128,11 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 		if a.DismissedAt != nil {
 			continue
 		}
-		c, id, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
+		c, _, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
 		if !ok || c.IsSubagent {
 			continue
 		}
-		c.MachineID, c.SessionID = a.MachineID, id
+		c.MachineID, c.SessionID = a.MachineID, a.SessionID
 		if c.Cwd == "" {
 			c.Cwd = a.Cwd
 		}
@@ -136,30 +144,41 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 	return proto.Session{}, false
 }
 
-// relinkAgentForOwnerAnswer reactivates the exact session selected by the router. It deliberately does not revive a
-// dismissed link: dismissal is an explicit removal. The normal task-state and ownership guards still apply.
-func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session) error {
-	var link *TodoAgent
-	for i := range t.Agents {
-		a := &t.Agents[i]
-		if a.MachineID == c.MachineID && a.SessionID == c.SessionID && a.DismissedAt == nil {
-			link = a
-			break
+// ownerAnswerLink finds the task link represented by c, including a listed companion/alias row.
+func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
+	for _, a := range t.Agents {
+		if a.DismissedAt == nil && a.MachineID == c.MachineID && sessionNamesID(c, a.SessionID) {
+			return a, true
 		}
 	}
-	if link == nil {
-		return agentUnavailable("assistant-tasks.route_no_agent")
+	return TodoAgent{}, false
+}
+
+// otherActiveOwnerAnswerAgent returns an active link other than the resumed candidate. IDs and aliases are compared
+// through the listed row when available; the stored link id itself always identifies the candidate.
+func otherActiveOwnerAnswerAgent(t Todo, c proto.Session) *TodoAgent {
+	for i := range t.Agents {
+		a := &t.Agents[i]
+		if !a.active() || a.MachineID != c.MachineID || a.SessionID == c.SessionID || sessionNamesID(c, a.SessionID) {
+			continue
+		}
+		return a
 	}
+	return nil
+}
+
+// relinkAgentForOwnerAnswer reactivates the exact session selected by the router. It deliberately does not revive a
+// dismissed link: dismissal is an explicit removal. The normal task-state and ownership guards still apply.
+func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, link TodoAgent) error {
 	if err := othersTask(c, t, t.Origin); err != nil {
 		return err
 	}
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	for _, a := range t.Agents {
-		if a.active() && (a.MachineID != c.MachineID || a.SessionID != c.SessionID) {
-			return fmt.Errorf("another Agent is still active on this task; do not resume a second one")
-		}
+	if active := otherActiveOwnerAnswerAgent(t, c); active != nil {
+		return answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
+			active.MachineID, active.SessionID)}
 	}
 	agentName := c.Agent
 	if agentName == "" {
@@ -210,7 +229,8 @@ func answerResumeCanTakeOver(err error) bool {
 	if errors.As(err, &notKept) {
 		return false
 	}
-	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) {
+	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) ||
+		errors.Is(err, errOwnerAnswerActiveAgent) {
 		return false
 	}
 	return true

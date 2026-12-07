@@ -275,6 +275,173 @@ func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
 	}
 }
 
+func TestOwnerAnswerAliasedOwnAgentResumes(t *testing.T) {
+	s, f := newQuietService(t)
+	const placeholder = "agy-w1-p1"
+	c := stoppedBoxAgent("agy-real-uuid")
+	c.Agent = "agy"
+	c.SetAliases([]string{placeholder})
+	f.setSessions("box", c)
+	resumingNode(f)
+	todo := onBoxTask(t, s, placeholder, "conv1", false)
+	item, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer to the aliased session", "Apply", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.ID == "" {
+		t.Fatal("no answer feed item")
+	}
+	var resume map[string]any
+	for _, start := range startCalls(f) {
+		if start["resume_session_id"] != nil {
+			resume = start
+		}
+	}
+	if resume == nil || resume["resume_session_id"] != placeholder {
+		t.Fatalf("resume = %v, want stored alias %s", resume, placeholder)
+	}
+	current := todoNow(s, todo.ID)
+	if len(current.Agents) != 1 || current.Agents[0].SessionID != placeholder || current.Agents[0].ReleasedAt != nil {
+		t.Fatalf("aliased link was not restored: %+v", current.Agents)
+	}
+}
+
+func TestOwnerAnswerActiveOtherAgentDoesNotStartSuccessor(t *testing.T) {
+	s, f := newQuietService(t)
+	stopped := stoppedBoxAgent("stop0001")
+	f.setSessions("box", stopped)
+	todo := onBoxTask(t, s, stopped.SessionID, "conv1", false)
+	live := boxAgent("live0002")
+	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", live.SessionID, "other", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	// The competing link appears after routing selected the stopped candidate, as a concurrent handoff would.
+	s.todos.mu.Lock()
+	current := s.todos.todos[todo.ID]
+	current.Agents = append(current.Agents, TodoAgent{MachineID: "box", SessionID: live.SessionID})
+	s.todos.mu.Unlock()
+	beforeStarts := len(startCalls(f))
+	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+	if !errors.Is(err, errOwnerAnswerActiveAgent) || answerResumeCanTakeOver(err) {
+		t.Fatalf("active-agent conflict was eligible for takeover: %v", err)
+	}
+	if len(startCalls(f)) != beforeStarts || len(sentToAgent(f)) != 0 {
+		t.Fatalf("conflict started %v and sent %v", startCalls(f), sentToAgent(f))
+	}
+}
+
+func TestUncertainOwnerAnswerWakesWaiterWithoutAnotherDelivery(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	started, release := make(chan struct{}), make(chan struct{})
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
+		close(started)
+		<-release
+		return nil, nodeAfterWrite
+	})
+	type routeResult struct{ err error }
+	leader := make(chan routeResult, 1)
+	go func() {
+		_, err := s.relayToTask(ownerAnswerRoute(context.Background(), time.Now()), todo.Origin, todo.ID,
+			"same answer", "Apply", nil)
+		leader <- routeResult{err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader did not reach session.start")
+	}
+	s.tasks.mu.Lock()
+	st := s.tasks.retrying[todo.ID]
+	s.tasks.mu.Unlock()
+	if st == nil {
+		t.Fatal("leader has no in-flight taskStart")
+	}
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := s.routeAfterStart(context.Background(), todo.Origin, todo.ID,
+			"same answer", routedRelay, "Apply", nil, st)
+		waiter <- err
+	}()
+	close(release)
+	leaderErr := (<-leader).err
+	if leaderErr == nil || !sendUnknown(leaderErr) {
+		t.Fatalf("leader uncertain error = %v", leaderErr)
+	}
+	select {
+	case waitErr := <-waiter:
+		if waitErr == nil || !strings.Contains(waitErr.Error(), "没有再发消息") {
+			t.Fatalf("waiter error = %v, want uncertain-start refusal", waitErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent waiter did not wake")
+	}
+	if starts := startCalls(f); len(starts) != 1 {
+		t.Fatalf("waiter caused another start: %v", starts)
+	}
+	if sends := sentToAgent(f); len(sends) != 0 {
+		t.Fatalf("waiter resent the answer: %v", sends)
+	}
+}
+
+func TestDeliveredOwnerAnswerLetsWaiterSendToResumedSession(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	started, release := make(chan struct{}), make(chan struct{})
+	f.answerNode(DeviceSessionStart, func(_ string, raw json.RawMessage) (any, error) {
+		close(started)
+		<-release
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		return map[string]any{"session": proto.Session{SessionID: p["resume_session_id"].(string), Agent: "claude", Status: proto.StatusIdle}}, nil
+	})
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	leader := make(chan error, 1)
+	go func() {
+		_, err := s.relayToTask(ownerAnswerRoute(context.Background(), time.Now()), todo.Origin, todo.ID,
+			"first answer", "Apply", nil)
+		leader <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader did not reach session.start")
+	}
+	s.tasks.mu.Lock()
+	st := s.tasks.retrying[todo.ID]
+	s.tasks.mu.Unlock()
+	if st == nil {
+		t.Fatal("leader has no in-flight taskStart")
+	}
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := s.routeAfterStart(context.Background(), todo.Origin, todo.ID,
+			"second answer", routedRelay, "Apply", nil, st)
+		waiter <- err
+	}()
+	close(release)
+	if err := <-leader; err != nil {
+		t.Fatalf("leader: %v", err)
+	}
+	select {
+	case err := <-waiter:
+		if err != nil {
+			t.Fatalf("waiter: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent waiter did not wake")
+	}
+	sent := sentToAgent(f)
+	if len(sent) != 1 || sent[0] != "second answer" {
+		t.Fatalf("waiter sends = %v, want one second answer", sent)
+	}
+}
+
 func TestAnswerResumeTakeOverClassification(t *testing.T) {
 	if answerResumeCanTakeOver(nil) || answerResumeCanTakeOver(nodeAfterWrite) ||
 		answerResumeCanTakeOver(db.ErrTodoCompleted) || answerResumeCanTakeOver(db.ErrTodoNotFound) ||
