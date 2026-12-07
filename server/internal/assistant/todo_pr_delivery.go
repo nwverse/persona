@@ -33,6 +33,9 @@ type prRouteAnswer struct {
 func (s *Service) routePREvent(ctx context.Context, t Todo, ev prRoutedEvent, held *TaskReview) (prRouteAnswer, error) {
 	box, ok := s.todoOutbox()
 	if !ok {
+		if !ev.ParkAt.IsZero() {
+			return prRouteAnswer{cause: errors.New("PR event delivery store unavailable")}, nil
+		}
 		return prRouteAnswer{}, errors.New("PR event delivery store unavailable")
 	}
 	key := prEventDeliveryKey(ev)
