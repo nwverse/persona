@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -298,8 +299,7 @@ func TestDriftCheckContinueIsSilentAndReadOnlyOverHTTP(t *testing.T) {
 		t.Fatalf("action=continue must be silent with zero [Drift Check] injection, got:\n%s", sent)
 	}
 	if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-		t.Fatalf("drift check must never emit user cards/pushes: cards=%d pushes=%d asks=%d",
-			len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+		t.Fatalf("drift check must never emit user cards/pushes: cards=%d pushes=%d asks=%d", len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 	}
 }
 
@@ -343,8 +343,7 @@ func TestDriftCheckPivotInjectsQuietLeaderAdvisoryWithZeroUserCards(t *testing.T
 		}
 	}
 	if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-		t.Fatalf("pivot must never emit direct user cards/pushes: cards=%d pushes=%d asks=%d",
-			len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+		t.Fatalf("pivot must never emit direct user cards/pushes: cards=%d pushes=%d asks=%d", len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 	}
 }
 
@@ -425,8 +424,7 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 				}
 			}
 			if len(s.pendingQuestions()) != 0 || len(f.pushed()) != 0 || len(s.todoAsks(ctx)) != 0 {
-				t.Fatalf("%s: must never send direct user spam cards: cards=%d pushes=%d asks=%d",
-					tc.name, len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
+				t.Fatalf("%s: must never send direct user spam cards: cards=%d pushes=%d asks=%d", tc.name, len(s.pendingQuestions()), len(f.pushed()), len(s.todoAsks(ctx)))
 			}
 		})
 	}
@@ -725,7 +723,9 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 		var serverHits atomic.Int32
 		done := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			serverHits.Add(1)
+			if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "slow ") { // not a Persona node's port probe (GET /)
+				serverHits.Add(1)
+			}
 			select {
 			case <-r.Context().Done():
 			case <-done:

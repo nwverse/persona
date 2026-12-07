@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
@@ -91,10 +92,13 @@ func ReplayReports(ctx context.Context, send Dialer) error {
 	if err != nil {
 		return err
 	}
+	type queuedReport struct {
+		path string
+		req  Request
+		at   time.Time
+	}
+	var reports []queuedReport
 	for _, entry := range entries {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
@@ -107,9 +111,30 @@ func ReplayReports(ctx context.Context, send Dialer) error {
 		if json.Unmarshal(raw, &req) != nil || req.Name != "report_to_supervisor" || req.Assistant || req.Guest || req.Kind != "cli.call" {
 			continue
 		}
-		line, err := send(ctx, req)
+		var args struct {
+			ReportedAt time.Time `json:"reported_at"`
+		}
+		_ = json.Unmarshal(req.Args, &args)
+		reports = append(reports, queuedReport{path: path, req: req, at: args.ReportedAt})
+	}
+	// The hub's RuntimeAt guard rejects an older report after a newer one commits. Replay in occurrence order;
+	// legacy records without a timestamp retain the filename order and go after timestamped reports.
+	sort.SliceStable(reports, func(i, j int) bool {
+		if reports[i].at.IsZero() != reports[j].at.IsZero() {
+			return !reports[i].at.IsZero()
+		}
+		if reports[i].at.Equal(reports[j].at) {
+			return filepath.Base(reports[i].path) < filepath.Base(reports[j].path)
+		}
+		return reports[i].at.Before(reports[j].at)
+	})
+	for _, report := range reports {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line, err := send(ctx, report.req)
 		if reportAcknowledged(line, err) {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := os.Remove(report.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}

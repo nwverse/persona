@@ -51,9 +51,16 @@ extension Interaction {
             default: break
             }
         }
-        if kind == .question, agent == "claude" { return String(localized: "Claude Has a Question") }
+        // Claude Code's own question tool, from a card that names no other agent (#24745): Claude asks, not Persona,
+        // whose questions are its ask_user and its manager's cards (persona_triage, persona_tool_loop, a follow-up).
+        if kind == .question, agent == "claude" || toolName == Self.claudeQuestionTool {
+            return String(localized: "Claude Has a Question")
+        }
         return kind.title
     }
+
+    /// Claude Code's tool for asking the user (`AskUserQuestion`).
+    static let claudeQuestionTool = "AskUserQuestion"
 
     /// The one post-plan mode the card may approve (#3784). Absent, empty, `plan`, and unknown modes keep the legacy choices.
     var recordedPlanThen: String? {
@@ -139,6 +146,25 @@ struct InteractionPreviewCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
+            if let context = interaction.contextView {
+                Button(action: open) { previewHeader }
+                    .buttonStyle(.plain)
+                QuestionContextEvidence(context: context).id(interaction.uid)
+            } else {
+                previewHeader
+            }
+            quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
+            if let delivery = interaction.answerDeliveryState {
+                AnswerDeliveryRow(delivery: delivery)
+            }
+        }
+        .modifier(PreviewChrome(on: !inCell))
+        .contentShape(.rect)
+        .gesture(TapGesture().onEnded { _ in open() }, isEnabled: interaction.contextView == nil)
+    }
+
+    private var previewHeader: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(interaction.symbol)
                     .foregroundStyle(StatusPalette.needsYou.dot)
@@ -172,14 +198,8 @@ struct InteractionPreviewCard: View {
                     .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
                     .modifier(UnderTitle())
             }
-            quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
-            if let delivery = interaction.answerDeliveryState {
-                AnswerDeliveryRow(delivery: delivery)
-            }
         }
-        .modifier(PreviewChrome(on: !inCell))
         .contentShape(.rect)
-        .onTapGesture(perform: open)
     }
 
     /// The Mac: the summary and the command under the title, on its leading edge (after the icon's column), as a list
@@ -945,6 +965,9 @@ struct QuestionForm: View {
                     Text(q.question)
                         .font(Theme.Font.heading)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let context = interaction.contextView {
+                    QuestionContextEvidence(context: context).id(interaction.uid)
                 }
                 options(q)
                     .id(page)
@@ -2442,33 +2465,24 @@ struct BUIQuestionForm: View {
                     send(answers)
                 }
             }
-            if interaction.format == "markdown" {
-                ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil, markdown: true,
-                                                                              custom: actions.writeOther != nil) },
-                             startAt: startAt, answers: kept,
-                             skipLabel: nil,
-                             continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
-                             customPlaceholder: String(localized: "Other answer…"),
-                             sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: cardOptions,
-                             onSubmit: submit) { qIndex in
-                    if questions.indices.contains(qIndex) {
-                        InteractionMarkdown(text: questions[qIndex].question)
-                    }
+            let markdown = interaction.format == "markdown"
+            ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil,
+                                                                          markdown: markdown, custom: actions.writeOther != nil) },
+                         startAt: startAt, answers: kept,
+                         skipLabel: !markdown && canSkip ? String(localized: "Skip [Question Card]") : nil,
+                         continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
+                         customPlaceholder: String(localized: "Other answer…"),
+                         sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
+                         options: cardOptions,
+                         onSkip: markdown ? nil : skipCard, onSubmit: submit) { qIndex in
+                if markdown, questions.indices.contains(qIndex) {
+                    InteractionMarkdown(text: questions[qIndex].question)
                 }
-                .id(round)
-            } else {
-                ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil,
-                                                                              custom: actions.writeOther != nil) },
-                             startAt: startAt, answers: kept,
-                             skipLabel: canSkip ? String(localized: "Skip [Question Card]") : nil,
-                             continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
-                             customPlaceholder: String(localized: "Other answer…"),
-                             sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: cardOptions,
-                             onSkip: skipCard, onSubmit: submit)
-                .id(round)
+                if let context = interaction.contextView {
+                    QuestionContextEvidence(context: context).id(interaction.uid)
+                }
             }
+            .id(round)
         }
     }
 

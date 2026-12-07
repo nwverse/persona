@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -1084,55 +1084,20 @@ const (
 	reportWindow = 10 * time.Minute
 )
 
-// reportRate counts each session's recent reports.
-type reportRate struct {
-	mu   sync.Mutex
-	seen map[[2]string][]time.Time
-}
-
-// allow records a report of mid/sid at now, false when it has reportLimit within reportWindow already.
-func (r *reportRate) allow(mid, sid string, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.seen == nil {
-		r.seen = map[[2]string][]time.Time{}
-	}
-	k := [2]string{mid, sid}
-	kept := r.seen[k][:0]
-	for _, at := range r.seen[k] {
-		if now.Sub(at) < reportWindow {
-			kept = append(kept, at)
-		}
-	}
-	if len(kept) >= reportLimit {
-		r.seen[k] = kept
-		return false
-	}
-	r.seen[k] = append(kept, now)
-	for other, list := range r.seen { // sessions that reported long ago are forgotten
-		if other != k && (len(list) == 0 || now.Sub(list[len(list)-1]) >= reportWindow) {
-			delete(r.seen, other)
-		}
-	}
-	return true
-}
-
 // joinReports is two reports of the same kind waiting together (cur first, then g): what both said and showed, so
 // a second question does not push the first one out.
 func joinReports(cur, g superviseSignal) superviseSignal {
+	g.LatestReportAt = supervisequeue.FoldReportTime(cur.Key, g.Key, cur.LatestReportAt, g.LatestReportAt)
+	if g.Key != "" && cur.Key == g.Key {
+		return g
+	}
 	g.At = cur.At
 	// A call's permission observation cannot vouch for a report made by another call.
 	g.SourcePermission = proto.SourcePermission{}
 	if cur.Detail != "" && cur.Detail != g.Detail {
 		g.Detail = clipMiddle(cur.Detail+"\n—\n"+g.Detail, 3000)
 	}
-	ev := slices.Clone(cur.Evidence)
-	for _, e := range g.Evidence {
-		if !slices.Contains(ev, e) && len(ev) < 12 {
-			ev = append(ev, e)
-		}
-	}
-	g.Evidence = ev
+	g.Evidence = supervisequeue.JoinReportEvidence(cur.Evidence, g.Evidence)
 	if g.Step == 0 {
 		g.Step, g.Steps = cur.Step, cur.Steps
 	}
@@ -1176,6 +1141,21 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 }
 
 type queuedReportDeliveryKey struct{}
+
+// Report receipts are immutable once committed. A small lock set serializes the initial read/write race without
+// retaining one mutex for every report UUID over the manager's lifetime.
+var reportReceiptLocks [64]sync.Mutex
+
+func lockReportReceipt(key string) func() {
+	var hash uint64 = 1469598103934665603
+	for i := 0; i < len(key); i++ {
+		hash ^= uint64(key[i])
+		hash *= 1099511628211
+	}
+	lock := &reportReceiptLocks[hash%uint64(len(reportReceiptLocks))]
+	lock.Lock()
+	return lock.Unlock
+}
 
 // reportToSupervisor turns agent machine/session's report into a signal for the supervisor of the task it works
 // for: in the next Supervision message (a question, a block or a finish soon: they are urgent). A question with urgent
@@ -1290,7 +1270,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return "", errors.New("invalid report receipt identity")
 		}
 		receiptKey := "assistant.worker_report." + t.ID + "." + machine + "." + session + "." + a.ReportID
-		unlock := s.lockTaskSpace(receiptKey)
+		unlock := lockReportReceipt(receiptKey)
 		defer unlock()
 		if st := s.store(); st != nil {
 			var previous string
@@ -1331,7 +1311,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
-	if !s.upReports.allow(machine, session, now) {
+	if !s.upReports.Allow(machine, session, now, reportLimit, reportWindow) {
 		return "", fmt.Errorf("too many reports: at most %d in %d minutes; put what is left into one report later", reportLimit, int(reportWindow.Minutes()))
 	}
 	if a.Findings != nil {
