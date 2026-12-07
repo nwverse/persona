@@ -17,13 +17,22 @@ export interface MachineRemovalTarget {
 
 export interface ConversationDeleteTarget {
   readonly conversationId: string;
+  readonly machineId?: string;
   readonly kind?: string;
+  readonly assistant?: boolean;
   readonly isMain?: boolean;
   readonly isBackgroundSupervisor?: boolean;
   readonly isDirectionLead?: boolean;
   readonly state?: string;
+  readonly status?: string;
   readonly busy?: boolean;
+  readonly starting?: boolean;
+  readonly listWaiting?: boolean;
+  readonly pendingInteractions?: number;
   readonly queued?: boolean;
+  readonly queuedRelayed?: number;
+  readonly backgroundWaiting?: boolean;
+  readonly compactionState?: string;
   readonly working?: boolean;
   readonly deleted?: boolean;
 }
@@ -105,15 +114,31 @@ export function canDeleteAssistantConversation(
   isDemo: boolean = false
 ): boolean {
   if (isDemo || !target || !target.conversationId.trim()) return false;
+  if (target.machineId !== undefined && !target.machineId.trim()) return false;
   if (!features.includes(ASSISTANT_CONVERSATION_DELETE_FEATURE)) return false;
   if (target.kind && target.kind !== 'conversation') return false;
+  if (target.assistant === false) return false;
   if (target.deleted === true) return false;
   if (target.isMain === true) return false;
   if (target.isBackgroundSupervisor === true) return false;
   if (target.isDirectionLead === true) return false;
-  if (target.busy === true || target.queued === true || target.working === true) return false;
+  if (
+    target.busy === true ||
+    target.starting === true ||
+    target.listWaiting === true ||
+    (target.pendingInteractions !== undefined && target.pendingInteractions > 0) ||
+    target.queued === true ||
+    (target.queuedRelayed !== undefined && target.queuedRelayed > 0) ||
+    target.backgroundWaiting === true ||
+    (target.compactionState || '').trim().toLowerCase() === 'running' ||
+    target.working === true
+  ) {
+    return false;
+  }
   const st = (target.state || '').trim().toLowerCase();
-  if (['working', 'running', 'queued', 'starting'].includes(st)) return false;
+  const status = (target.status || '').trim().toLowerCase();
+  if (['working', 'running', 'streaming', 'thinking', 'queued', 'starting', 'needs_you', 'needs-you', 'blocked', 'busy', 'active'].includes(st)) return false;
+  if (['working', 'running', 'streaming', 'thinking', 'queued', 'starting', 'needs_you', 'needs-you', 'blocked', 'busy', 'active'].includes(status)) return false;
   return true;
 }
 
@@ -133,17 +158,20 @@ export function filterOutDeletedConversations<T>(
   return items.filter((item: T) => !isDeletedConversation(readRowData(item)));
 }
 
-export function assistantConversationDeletePath(conversationId: string, machineId: string = ''): string {
-  const base = '/api/v1/assistant/conversations/' + encodeURIComponent(conversationId.trim());
-  const cleanMachine = machineId.trim();
-  return cleanMachine ? base + '?machine_id=' + encodeURIComponent(cleanMachine) : base;
+export function assistantConversationDeletePath(conversationId: string): string {
+  return '/api/v1/assistant/conversations/' + encodeURIComponent(conversationId.trim());
+}
+
+export function buildAssistantConversationDeleteBody(machineId: string): Record<string, Object> {
+  return { machine_id: machineId.trim() };
 }
 
 export function parseMachineRemoveResult(raw: Object | undefined | null): MachineRemoveResult {
   const rec = asRecord(raw);
+  const restart = asRecord(rec['restart']);
   return {
     deleted: readBool(rec, 'deleted') || readBool(rec, 'ok'),
-    restartRequired: readBool(rec, 'restart_required'),
+    restartRequired: readBool(restart, 'required') || readBool(rec, 'restart_required'),
     offline: readBool(rec, 'offline'),
     hub: readBool(rec, 'hub')
   };

@@ -535,6 +535,14 @@ export function countForIntegrationFilter(
   }
 }
 
+export function countDeduplicatedIntegrations(
+  items: readonly HarmonyIntegrationItem[],
+  filter: HarmonyIntegrationFilterKey
+): number {
+  if (filter === 'all') return items.length;
+  return items.filter((item: HarmonyIntegrationItem) => item.capabilities.includes(filter)).length;
+}
+
 export function integrationLegacyTargetForRef(ref: HarmonyIntegrationRef): HarmonyLegacyTargetRoute {
   if (ref.kind === 'extension') return { page: 'extension_detail', id: ref.id };
   if (ref.kind === 'channel') return { page: 'channel_detail', id: ref.id };
@@ -722,7 +730,7 @@ export function connectorsHostedByExtension(
     if (!cleanId) continue;
     const match = connectors.find((c: LegacyHubConnector) =>
       c.id === cleanId &&
-      (connectorHostingExtensionId(c) === cleanExt || (!c.extensionId && (c.hasInbox || c.id === 'imessage')))
+      (!c.extensionId || c.extensionId === cleanExt)
     );
     if (match && !seen.has(match.id)) {
       seen.add(match.id);

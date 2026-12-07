@@ -1,8 +1,8 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import type { PaneSpace, TabRenameTarget } from '../core/FleetTerminals';
+import type { TabRenameTarget } from '../core/FleetTerminals';
 import {
-  buildNewTerminalBody,
   buildTabRenameBody,
+  canSaveTabName,
   cleanTabName,
   machinePaneClosePath,
   machinePanesPath,
@@ -16,13 +16,17 @@ import type {
 } from '../core/HomeTerminal';
 import {
   buildHomeShellOpenRequest,
+  buildHomeTabCloseBody,
+  buildSavedCommandKeysBody,
   DEFAULT_HOME_SAVED_COMMANDS,
   homeShellPostPath,
+  homeTabClosePath,
   isPlainShellRunning,
   mapHomeTerminalHttpFailure,
   nextShellAfterClosing,
   parseSavedCommands,
-  resolveHomeTerminal
+  resolveHomeTerminal,
+  sessionKeysInputPath
 } from '../core/HomeTerminal';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
@@ -70,6 +74,24 @@ export struct HomeTerminalPage {
   @Local private stagedCommand: string = '';
   private mounted: boolean = false;
   private loadSeq: number = 0;
+  private focusedInputCount: number = 0;
+
+  private updateTextFocus(focused: boolean): void {
+    if (focused) {
+      this.focusedInputCount++;
+      nativeEnvironment.enterTextInput();
+    } else if (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
+
+  private releaseTextFocus(): void {
+    while (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -81,6 +103,7 @@ export struct HomeTerminalPage {
   aboutToDisappear(): void {
     this.mounted = false;
     this.loadSeq++;
+    this.releaseTextFocus();
   }
 
   private computers(): HomeTerminalMachine[] {
@@ -198,21 +221,16 @@ export struct HomeTerminalPage {
     this.onOpenSession(synthetic);
   }
 
-  private async openHomeShell(reuse: boolean, command: string = ''): Promise<void> {
+  private async openHomeShell(reuse: boolean, navigateOnSuccess: boolean = true): Promise<string> {
     const computer = this.resolution?.computer;
-    if (!computer || this.busy || (!this.model.connected && !this.model.demo)) return;
+    if (!computer || this.busy || (!this.model.connected && !this.model.demo)) return '';
     this.busy = true;
     this.errorText = '';
     try {
-      const payload = buildHomeShellOpenRequest(reuse, '~', command);
-      const body = Wire.payload(
-        ['home', 'reuse', 'cwd'],
-        [payload.home, payload.reuse, payload.cwd]
-      );
-      if (payload.command) {
-        body['kind'] = 'shell';
-        body['command'] = payload.command;
-      }
+      const payload = buildHomeShellOpenRequest(reuse);
+      const body = payload.cwd
+        ? Wire.payload(['home', 'reuse', 'cwd'], [payload.home, payload.reuse, payload.cwd])
+        : Wire.payload(['home', 'reuse'], [payload.home, payload.reuse]);
       const res = await this.model.repo().call(homeShellPostPath(computer.id), 'POST', body);
       Haptics.success();
       const paneId = Wire.text(res, 'pane', Wire.text(res, 'terminal', Wire.text(res, 'session_id')));
@@ -220,39 +238,58 @@ export struct HomeTerminalPage {
       if (paneId) {
         const hit = this.resolution?.space.shells.find((s: HomeTerminalShell) => s.id === paneId || s.paneId === paneId);
         if (hit) {
-          this.openShellRow(hit);
-          return;
+          this.selectedShellId = hit.id;
+          if (navigateOnSuccess) this.openShellRow(hit);
+          return hit.id;
         }
       }
-      if (!reuse && !this.resolution?.space.shells.length) {
-        // Fallback body via fleet panes when server needs workspace context.
-        const fallbackSpace: PaneSpace = {
-          id: '',
-          label: '',
-          number: 0,
-          cwd: '~',
-          branch: '',
-          kind: ''
-        };
-        await this.model.repo().call(homeShellPostPath(computer.id), 'POST', buildNewTerminalBody(fallbackSpace));
-        await this.loadTerminal(false);
-      }
+      return paneId;
     } catch (err) {
       Haptics.error();
       const key = mapHomeTerminalHttpFailure(err as Object);
       this.errorText = tr(key);
       toastCenter.error(this.errorText);
+      return '';
     } finally {
       this.busy = false;
     }
   }
 
-  private confirmCloseShell(shell: HomeTerminalShell): void {
-    const paneTarget = shell.paneId || shell.id;
+  private async sendSavedCommand(cmd: HomeTerminalSavedCommand): Promise<void> {
+    this.stagedCommand = cmd.command;
+    Haptics.selection();
     const computer = this.resolution?.computer;
-    if (!computer || !paneTarget) return;
+    if (!computer || !computer.online || (!this.model.connected && !this.model.demo)) return;
+    let target = (this.resolution?.space.shells || []).find((s: HomeTerminalShell) => s.id === this.selectedShellId) ||
+      this.resolution?.space.shells[0];
+    if (!target && this.resolution?.space.canNewTab) {
+      const openedId = await this.openHomeShell(false, false);
+      if (openedId) {
+        target = (this.resolution?.space.shells || []).find((s: HomeTerminalShell) => s.id === openedId || s.paneId === openedId) ||
+          this.resolution?.space.shells[0];
+      }
+    }
+    if (!target || !target.id) return;
+    try {
+      await this.model.repo().call(
+        sessionKeysInputPath(computer.id, target.id),
+        'POST',
+        buildSavedCommandKeysBody(cmd.command)
+      );
+      Haptics.success();
+    } catch (err) {
+      Haptics.error();
+      toastCenter.error(tr(mapHomeTerminalHttpFailure(err as Object)));
+    }
+  }
+
+  private confirmCloseShell(shell: HomeTerminalShell): void {
+    const canTabClose = !!(this.resolution?.space.canCloseTab && shell.tabId);
+    const canPaneClose = !!(this.resolution?.space.canClosePane && (shell.paneId || shell.id));
+    const computer = this.resolution?.computer;
+    if (!computer || (!canTabClose && !canPaneClose)) return;
     if (!isPlainShellRunning(shell)) {
-      void this.performCloseShell(computer.id, paneTarget, shell.id);
+      void this.performCloseShell(computer.id, shell);
       return;
     }
     this.getUIContext().showAlertDialog({
@@ -262,19 +299,30 @@ export struct HomeTerminalPage {
       secondaryButton: {
         value: tr('terminals_close_confirm_action'),
         fontColor: Colors.danger,
-        action: () => { void this.performCloseShell(computer.id, paneTarget, shell.id); }
+        action: () => { void this.performCloseShell(computer.id, shell); }
       }
     });
   }
 
-  private async performCloseShell(machineId: string, paneId: string, closingId: string): Promise<void> {
+  private async performCloseShell(machineId: string, shell: HomeTerminalShell): Promise<void> {
     if (this.busy) return;
+    const useTabClose = !!(this.resolution?.space.canCloseTab && shell.tabId);
+    const paneTarget = shell.paneId || shell.id;
+    const hostKind = shell.kind || this.resolution?.space.hostKind || 'herdr';
     this.busy = true;
     try {
-      await this.model.repo().call(machinePaneClosePath(machineId), 'POST', Wire.payload(['pane'], [paneId]));
+      if (useTabClose) {
+        await this.model.repo().call(
+          homeTabClosePath(machineId),
+          'POST',
+          buildHomeTabCloseBody(shell.tabId, hostKind)
+        );
+      } else {
+        await this.model.repo().call(machinePaneClosePath(machineId), 'POST', Wire.payload(['pane'], [paneTarget]));
+      }
       Haptics.success();
       const currentShells = this.resolution?.space.shells || [];
-      const next = nextShellAfterClosing(currentShells, closingId);
+      const next = nextShellAfterClosing(currentShells, shell.id, useTabClose);
       this.selectedShellId = next ? next.id : '';
       await this.loadTerminal(false);
     } catch (err) {
@@ -289,12 +337,12 @@ export struct HomeTerminalPage {
     const target = this.renameShell;
     const computer = this.resolution?.computer;
     const clean = cleanTabName(this.renameDraft);
-    if (!target || !computer || !target.tabId || !clean || this.busy) return;
+    if (!target || !computer || !target.tabId || !canSaveTabName(this.renameDraft, target.title) || this.busy) return;
     this.busy = true;
     try {
       const renameTarget: TabRenameTarget = {
         machineId: computer.id,
-        host: 'herdr',
+        host: target.kind || this.resolution?.space.hostKind || 'herdr',
         tabId: target.tabId,
         currentName: target.title
       };
@@ -304,6 +352,7 @@ export struct HomeTerminalPage {
         buildTabRenameBody(renameTarget, clean)
       );
       Haptics.success();
+      this.releaseTextFocus();
       this.renameShell = undefined;
       this.renameDraft = '';
       await this.loadTerminal(false);
@@ -350,7 +399,7 @@ export struct HomeTerminalPage {
       Scroll() {
         Column({ space: Tokens.spaceM }) {
           if (this.computers().length > 0) {
-            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+            Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
               ForEach(this.computers(), (comp: HomeTerminalMachine) => {
                 Button(comp.name, { type: ButtonType.Capsule })
                   .constraintSize({ minHeight: Tokens.controlBar })
@@ -383,11 +432,15 @@ export struct HomeTerminalPage {
 
           if (this.loading && !this.resolution) {
             Row() { LoadingProgress().width(28).height(28) }.width('100%').justifyContent(FlexAlign.Center).padding(Tokens.spaceL)
-          } else if (this.resolution && this.resolution.availability.kind !== 'available') {
+          } else if (this.resolution && (this.resolution.availability.kind !== 'available' || !this.resolution.space.available)) {
             PersonaEmptyState({
               symbol: $r('sys.symbol.code'),
-              title: tr(this.resolution.availability.reasonKey || 'home_terminal_unsupported'),
-              message: this.resolution.availability.detail || tr('home_terminal_unavailable_detail'),
+              title: tr(this.resolution.availability.kind !== 'available'
+                ? (this.resolution.availability.reasonKey || 'home_terminal_unsupported')
+                : (this.resolution.space.reasonKey || 'home_terminal_unsupported')),
+              message: this.resolution.availability.kind !== 'available'
+                ? (this.resolution.availability.detail || tr('home_terminal_unavailable_detail'))
+                : tr('home_terminal_unavailable_detail'),
               identity: 'home_terminal.unavailable',
               actionLabel: tr('retry'),
               onAction: () => { void this.loadTerminal(false); }
@@ -428,8 +481,8 @@ export struct HomeTerminalPage {
                   title: tr('home_terminal_empty_title'),
                   message: tr('home_terminal_empty_body'),
                   identity: 'home_terminal.empty',
-                  actionLabel: tr('home_terminal_new_shell'),
-                  onAction: () => { void this.openHomeShell(false); }
+                  actionLabel: this.resolution?.space.canNewTab ? tr('home_terminal_new_shell') : '',
+                  onAction: () => { if (this.resolution?.space.canNewTab) void this.openHomeShell(false); }
                 })
               } else {
                 ForEach((this.resolution?.space.shells || []).slice(), (shell: HomeTerminalShell) => {
@@ -483,7 +536,8 @@ export struct HomeTerminalPage {
                       .id('home_terminal.rename.' + shell.id)
                     }
 
-                    if (this.resolution?.space.canCloseTab) {
+                    if ((this.resolution?.space.canCloseTab && shell.tabId) ||
+                      (this.resolution?.space.canClosePane && (shell.paneId || shell.id))) {
                       Button({ type: ButtonType.Circle }) {
                         SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.danger]).accessibilityLevel('no')
                       }
@@ -517,6 +571,8 @@ export struct HomeTerminalPage {
                     .backgroundColor(Colors.control)
                     .borderRadius(Tokens.radiusControl)
                     .onChange((val: string) => { this.renameDraft = val; })
+                    .onFocus(() => { this.updateTextFocus(true); })
+                    .onBlur(() => { this.updateTextFocus(false); })
                     .id('home_terminal.rename.input')
                   Button(tr('save'), { type: ButtonType.Capsule })
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -526,7 +582,7 @@ export struct HomeTerminalPage {
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .backgroundColor(Colors.action)
                     .fontColor(Colors.onAction)
-                    .enabled(!!cleanTabName(this.renameDraft) && !this.busy)
+                    .enabled(canSaveTabName(this.renameDraft, this.renameShell.title) && !this.busy)
                     .onClick(() => { void this.submitRenameShell(); })
                     .id('home_terminal.rename.save')
                   Button(tr('cancel'), { type: ButtonType.Capsule })
@@ -537,7 +593,7 @@ export struct HomeTerminalPage {
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .backgroundColor(Colors.control)
                     .fontColor(Colors.secondary)
-                    .onClick(() => { this.renameShell = undefined; this.renameDraft = ''; })
+                    .onClick(() => { this.releaseTextFocus(); this.renameShell = undefined; this.renameDraft = ''; })
                     .id('home_terminal.rename.cancel')
                 }.width('100%')
               }
@@ -572,6 +628,8 @@ export struct HomeTerminalPage {
                     .backgroundColor(Colors.control)
                     .borderRadius(Tokens.radiusControl)
                     .onChange((v: string) => { this.newCommandTitle = v; })
+                    .onFocus(() => { this.updateTextFocus(true); })
+                    .onBlur(() => { this.updateTextFocus(false); })
                     .id('home_terminal.saved.title_input')
                   TextInput({ text: this.newCommandText, placeholder: tr('home_terminal_command_text_hint') })
                     .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
@@ -581,6 +639,8 @@ export struct HomeTerminalPage {
                     .backgroundColor(Colors.control)
                     .borderRadius(Tokens.radiusControl)
                     .onChange((v: string) => { this.newCommandText = v; })
+                    .onFocus(() => { this.updateTextFocus(true); })
+                    .onBlur(() => { this.updateTextFocus(false); })
                     .id('home_terminal.saved.cmd_input')
                   Row({ space: Tokens.spaceXs }) {
                     Button(tr('save'), { type: ButtonType.Capsule })
@@ -592,7 +652,7 @@ export struct HomeTerminalPage {
                       .backgroundColor(Colors.action)
                       .fontColor(Colors.onAction)
                       .enabled(!!this.newCommandText.trim())
-                      .onClick(() => this.addSavedCommand())
+                      .onClick(() => { this.releaseTextFocus(); this.addSavedCommand(); })
                       .id('home_terminal.saved.save')
                     Button(tr('cancel'), { type: ButtonType.Capsule })
                       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -602,7 +662,7 @@ export struct HomeTerminalPage {
                       .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                       .backgroundColor(Colors.control)
                       .fontColor(Colors.secondary)
-                      .onClick(() => { this.newCommandOpen = false; })
+                      .onClick(() => { this.releaseTextFocus(); this.newCommandOpen = false; })
                       .id('home_terminal.saved.cancel')
                   }
                 }
@@ -622,7 +682,7 @@ export struct HomeTerminalPage {
                   .id('home_terminal.saved.staged')
               }
 
-              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+              Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                 ForEach(this.savedCommands, (cmd: HomeTerminalSavedCommand) => {
                   Row({ space: 4 }) {
                     Button(cmd.title, { type: ButtonType.Capsule })
@@ -634,8 +694,7 @@ export struct HomeTerminalPage {
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))
                       .onClick(() => {
-                        this.stagedCommand = cmd.command;
-                        Haptics.selection();
+                        void this.sendSavedCommand(cmd);
                       })
                       .gesture(LongPressGesture({ repeat: false, duration: 400 }).onAction(() => { this.removeSavedCommand(cmd.id); }))
                       .id('home_terminal.saved.' + cmd.id)

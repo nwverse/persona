@@ -138,7 +138,7 @@
     },
     {
       "name": "removal_machine_restart_required",
-      "value": "コンピュータを削除しました。完了するにはそのコンピュータでノードサービスを再起動してください。"
+      "value": "コンピュータを削除しました。完了するには Hub を再起動してください。"
     },
     {
       "name": "removal_machine_removed_toast",

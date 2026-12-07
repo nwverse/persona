@@ -39,6 +39,7 @@ export interface HomeTerminalShell {
   readonly tabId: string;
   readonly paneId: string;
   readonly title: string;
+  readonly foreground: string;
   readonly command: string;
   readonly status: string;
   readonly tabNumber: number;
@@ -62,9 +63,12 @@ export interface HomeTerminalSavedCommand {
 export interface HomeTerminalSpace {
   readonly available: boolean;
   readonly reasonKey: string;
+  readonly workspaceId: string;
+  readonly hostKind: string;
   readonly shells: readonly HomeTerminalShell[];
   readonly canNewTab: boolean;
   readonly canCloseTab: boolean;
+  readonly canClosePane: boolean;
   readonly canRenameTab: boolean;
   readonly savedCommands: readonly HomeTerminalSavedCommand[];
 }
@@ -88,9 +92,7 @@ export interface HomeTerminalResolveOptions {
 export interface HomeShellOpenPayload {
   readonly home: true;
   readonly reuse: boolean;
-  readonly cwd: string;
-  readonly kind?: string;
-  readonly command?: string;
+  readonly cwd?: string;
 }
 
 function asRecord(value: Object | undefined | null): Record<string, Object> {
@@ -148,12 +150,14 @@ export function parseHomeTerminalShell(raw: Object, tabRec?: Record<string, Obje
   const tabNumber = readNumber(rec, 'tab_number', readNumber(tab, 'tab_number', 0));
   const paneNumber = readNumber(rec, 'pane_number', 0);
   const status = readText(rec, 'status', readText(rec, 'state'));
+  const foreground = readText(rec, 'foreground');
   const title = readText(rec, 'title') || readText(tab, 'title') || readText(rec, 'command') || 'Terminal';
   return {
     id: readText(rec, 'id') || paneId || tabId,
     tabId,
     paneId,
     title,
+    foreground,
     command: readText(rec, 'command'),
     status,
     tabNumber,
@@ -175,15 +179,25 @@ export function sortHomeShells(shells: readonly HomeTerminalShell[]): HomeTermin
   });
 }
 
+const PLAIN_SHELL_PROGRAMS: readonly string[] = ['zsh', 'bash', 'fish', 'sh', 'pwsh', 'cmd'];
+
+export function homeShellProgramName(foreground: string | undefined): string {
+  const firstWord = (foreground || '').trim().split(/\s+/)[0] || '';
+  const tail = firstWord.split('/').pop() || '';
+  return tail.replace(/^-/, '').toLowerCase();
+}
+
 export function isPlainShellRunning(shell: HomeTerminalShell): boolean {
-  const st = (shell.status || '').trim().toLowerCase();
-  if (!st) return true;
-  return !['exited', 'closed', 'idle', 'done', 'stopped'].includes(st);
+  if (shell.agent || shell.agentSession) return true;
+  const fg = homeShellProgramName(shell.foreground);
+  if (!fg) return true;
+  return !PLAIN_SHELL_PROGRAMS.includes(fg);
 }
 
 export function homeTerminalAvailability(
   machine: HomeTerminalMachine | undefined,
-  opts: HomeTerminalResolveOptions = {}
+  opts: HomeTerminalResolveOptions = {},
+  panesPayload?: Object
 ): HomeTerminalAvailability {
   if (!machine || !machine.id) {
     return { kind: 'offline', reasonKey: 'home_terminal_no_computer', detail: '' };
@@ -197,13 +211,29 @@ export function homeTerminalAvailability(
   if (opts.engineOnline === false) {
     return { kind: 'noEngine', reasonKey: 'home_terminal_no_engine', detail: opts.engineName || '' };
   }
-  const engine = (opts.engineName || machine.engine || '').trim().toLowerCase();
-  if (engine && !['wezterm', 'tmux', 'pty', 'local', 'shell'].includes(engine)) {
-    return { kind: 'otherEngine', reasonKey: 'home_terminal_other_engine', detail: opts.engineName || machine.engine || '' };
-  }
   const supported = supportsHomeTerminal(opts.features || [], !!opts.isDemo);
   if (!supported) {
     return { kind: 'unsupported', reasonKey: 'home_terminal_unsupported', detail: machine.name || machine.id };
+  }
+  if (panesPayload !== undefined) {
+    const hosts = asArray(asRecord(panesPayload)['hosts']);
+    if (hosts.length > 0) {
+      const hasHome = hosts.some((h: Object) => asRecord(asRecord(h)['abilities'])['home_space'] === true);
+      if (hasHome) {
+        return { kind: 'available', reasonKey: '', detail: '' };
+      }
+      const tabHosts = hosts.filter((h: Object) => asRecord(h)['new_tab'] === true);
+      if (tabHosts.some((h: Object) => {
+        const k = readText(asRecord(h), 'kind').toLowerCase();
+        return k === '' || k === 'herdr';
+      })) {
+        return { kind: 'nodeOutdated', reasonKey: 'home_terminal_node_outdated', detail: machine.name || machine.id };
+      }
+      if (tabHosts.length > 0) {
+        return { kind: 'otherEngine', reasonKey: 'home_terminal_other_engine', detail: readText(asRecord(tabHosts[0]), 'kind') };
+      }
+      return { kind: 'noEngine', reasonKey: 'home_terminal_no_engine', detail: machine.name || machine.id };
+    }
   }
   return { kind: 'available', reasonKey: '', detail: '' };
 }
@@ -220,6 +250,26 @@ export function homeShellPostPath(machineId: string): string {
   return '/api/v1/machines/' + encodeURIComponent(machineId.trim()) + '/panes';
 }
 
+export function homeTabClosePath(machineId: string): string {
+  return '/api/v1/machines/' + encodeURIComponent(machineId.trim()) + '/tabs/close';
+}
+
+export function buildHomeTabCloseBody(tabId: string, hostKind: string = ''): Record<string, Object> {
+  const body: Record<string, Object> = { tab_id: tabId };
+  const cleanKind = (hostKind || '').trim();
+  if (cleanKind) body['kind'] = cleanKind;
+  return body;
+}
+
+export function sessionKeysInputPath(machineId: string, sessionId: string): string {
+  return '/api/v1/sessions/' + encodeURIComponent(machineId.trim()) + '/' + encodeURIComponent(sessionId.trim()) + '/keys';
+}
+
+export function buildSavedCommandKeysBody(command: string): Record<string, Object> {
+  const clean = (command || '').replace(/[\r\n]+$/g, '');
+  return { keys: [], text: clean };
+}
+
 export function homePaneNumber(rawPaneId: string): number {
   const match = /(\d+)$/.exec((rawPaneId || '').trim());
   if (!match) return Number.MAX_SAFE_INTEGER;
@@ -234,72 +284,100 @@ export function parseHomeTerminalSpace(
   const root = asRecord(panesPayload);
   const hosts = asArray(root['hosts']);
 
-  for (const rawHost of hosts) {
-    const hostRec = asRecord(rawHost);
-    const abilities = asRecord(hostRec['abilities']);
-    const workspaces = asArray(hostRec['workspaces']);
-    const homeWs = workspaces.find((ws: Object) => readText(asRecord(ws), 'role') === 'home');
-    if (!homeWs) continue;
-
-    const homeWsRec = asRecord(homeWs);
-    const homeWsId = readText(homeWsRec, 'id');
-    const homeSpaceAbility = abilities['home_space'] !== false;
-    const canRenameTab = abilities['rename'] !== false;
-    const canCloseTab = abilities['close_tab'] !== false || abilities['close_pane'] !== false;
-
-    const tabMap = new Map<string, Record<string, Object>>();
-    for (const rawTab of asArray(hostRec['tabs'])) {
-      const tabRec = asRecord(rawTab);
-      const tabWs = readText(tabRec, 'workspace_id');
-      if (homeWsId && tabWs && tabWs !== homeWsId) continue;
-      const tid = readText(tabRec, 'id');
-      if (tid && !tabMap.has(tid)) tabMap.set(tid, tabRec);
+  if (hosts.length > 0) {
+    let chosenHostRec: Record<string, Object> | undefined = undefined;
+    for (const rawHost of hosts) {
+      const hostRec = asRecord(rawHost);
+      const abilities = asRecord(hostRec['abilities']);
+      if (abilities['home_space'] === true) {
+        chosenHostRec = hostRec;
+        break;
+      }
+    }
+    if (!chosenHostRec) {
+      return {
+        available: false,
+        reasonKey: 'home_terminal_unsupported',
+        workspaceId: '',
+        hostKind: '',
+        shells: [],
+        canNewTab: false,
+        canCloseTab: false,
+        canClosePane: false,
+        canRenameTab: false,
+        savedCommands: savedCommands.slice()
+      };
     }
 
+    const abilities = asRecord(chosenHostRec['abilities']);
+    const hostKind = readText(chosenHostRec, 'kind', 'herdr') || 'herdr';
+    const workspaces = asArray(chosenHostRec['workspaces']);
+    const homeWs = workspaces.find((ws: Object) => readText(asRecord(ws), 'role') === 'home');
+    const homeWsId = homeWs ? readText(asRecord(homeWs), 'id') : '';
+    const canRenameTab = abilities['rename'] === true;
+    const canCloseTab = abilities['close_tab'] === true;
+    const canClosePane = abilities['close_pane'] === true;
     const hostShells: HomeTerminalShell[] = [];
-    for (const rawPane of asArray(hostRec['panes'])) {
-      const paneRec = asRecord(rawPane);
-      const pWs = readText(paneRec, 'workspace_id');
-      if (homeWsId && pWs !== homeWsId) continue;
-      if (!isPlainHomeShellRecord(paneRec)) continue;
-      const tabId = readText(paneRec, 'tab_id');
-      const tabRec = tabId ? tabMap.get(tabId) : undefined;
-      const parsed = parseHomeTerminalShell(paneRec, tabRec);
-      const paneNum = parsed.paneNumber || homePaneNumber(parsed.paneId || readText(paneRec, 'pane'));
-      const tabNum = parsed.tabNumber || (tabRec ? readNumber(tabRec, 'number', 0) : 0);
-      const title = readText(tabRec || {}, 'label') || parsed.title;
-      hostShells.push({
-        id: readText(paneRec, 'terminal') || parsed.id,
-        tabId: parsed.tabId,
-        paneId: readText(paneRec, 'pane') || parsed.paneId,
-        title,
-        command: parsed.command || readText(paneRec, 'foreground'),
-        status: parsed.status || (readBool(paneRec, 'exited', false) ? 'exited' : 'running'),
-        tabNumber: tabNum,
-        paneNumber: paneNum,
-        workingDir: parsed.workingDir,
-        home: true,
-        kind: readText(hostRec, 'kind') || parsed.kind,
-        agent: '',
-        agentSession: ''
-      });
+
+    if (homeWsId) {
+      const tabMap = new Map<string, Record<string, Object>>();
+      for (const rawTab of asArray(chosenHostRec['tabs'])) {
+        const tabRec = asRecord(rawTab);
+        const tabWs = readText(tabRec, 'workspace_id');
+        if (tabWs && tabWs !== homeWsId) continue;
+        const tid = readText(tabRec, 'id');
+        if (tid && !tabMap.has(tid)) tabMap.set(tid, tabRec);
+      }
+
+      for (const rawPane of asArray(chosenHostRec['panes'])) {
+        const paneRec = asRecord(rawPane);
+        const pWs = readText(paneRec, 'workspace_id');
+        if (pWs !== homeWsId) continue;
+        if (!isPlainHomeShellRecord(paneRec)) continue;
+        const tabId = readText(paneRec, 'tab_id');
+        const tabRec = tabId ? tabMap.get(tabId) : undefined;
+        const parsed = parseHomeTerminalShell(paneRec, tabRec);
+        const paneNum = parsed.paneNumber || homePaneNumber(parsed.paneId || readText(paneRec, 'pane'));
+        const tabNum = parsed.tabNumber || (tabRec ? readNumber(tabRec, 'number', 0) : 0);
+        const title = readText(tabRec || {}, 'label') || parsed.title;
+        hostShells.push({
+          id: readText(paneRec, 'terminal') || parsed.id,
+          tabId: parsed.tabId,
+          paneId: readText(paneRec, 'pane') || parsed.paneId,
+          title,
+          foreground: parsed.foreground,
+          command: parsed.command || parsed.foreground,
+          status: parsed.status || (readBool(paneRec, 'exited', false) ? 'exited' : 'running'),
+          tabNumber: tabNum,
+          paneNumber: paneNum,
+          workingDir: parsed.workingDir,
+          home: true,
+          kind: hostKind,
+          agent: '',
+          agentSession: ''
+        });
+      }
     }
 
     return {
-      available: homeSpaceAbility,
-      reasonKey: homeSpaceAbility ? '' : 'home_terminal_unsupported',
+      available: true,
+      reasonKey: '',
+      workspaceId: homeWsId,
+      hostKind,
       shells: sortHomeShells(hostShells),
-      canNewTab: homeSpaceAbility && readBool(hostRec, 'new_tab', true),
+      canNewTab: readBool(chosenHostRec, 'new_tab', true),
       canCloseTab,
+      canClosePane,
       canRenameTab,
       savedCommands: savedCommands.slice()
     };
   }
 
   const abilities = asRecord(root['abilities']);
-  const homeSpaceAbility = abilities['home_space'] !== false;
-  const canRenameTab = abilities['rename'] !== false;
-  const canCloseTab = abilities['close_tab'] !== false || abilities['close_pane'] !== false;
+  const homeSpaceAbility = abilities['home_space'] === true;
+  const canRenameTab = abilities['rename'] === true;
+  const canCloseTab = abilities['close_tab'] === true;
+  const canClosePane = abilities['close_pane'] === true;
   const spaces = asArray(root['spaces']);
 
   const collected: HomeTerminalShell[] = [];
@@ -338,11 +416,14 @@ export function parseHomeTerminalSpace(
   }
 
   return {
-    available: foundHomeSpace ? homeSpaceAbility : false,
-    reasonKey: foundHomeSpace && homeSpaceAbility ? '' : 'home_terminal_unsupported',
+    available: homeSpaceAbility,
+    reasonKey: homeSpaceAbility ? '' : 'home_terminal_unsupported',
+    workspaceId: '',
+    hostKind: 'herdr',
     shells: sortHomeShells(collected),
-    canNewTab: foundHomeSpace && homeSpaceAbility,
+    canNewTab: homeSpaceAbility,
     canCloseTab,
+    canClosePane,
     canRenameTab,
     savedCommands: savedCommands.slice()
   };
@@ -368,7 +449,7 @@ export function resolveHomeTerminal(
   opts: HomeTerminalResolveOptions = {}
 ): HomeTerminalResolution {
   const computer = pickHomeTerminalComputer(computers, preferredId);
-  const availability = homeTerminalAvailability(computer, opts);
+  const availability = homeTerminalAvailability(computer, opts, panesPayload);
   const space = parseHomeTerminalSpace(panesPayload, opts.savedCommands || []);
   return {
     computer,
@@ -378,9 +459,12 @@ export function resolveHomeTerminal(
       ? {
           available: false,
           reasonKey: space.reasonKey,
+          workspaceId: space.workspaceId,
+          hostKind: space.hostKind,
           shells: space.shells,
           canNewTab: false,
           canCloseTab: space.canCloseTab,
+          canClosePane: space.canClosePane,
           canRenameTab: space.canRenameTab,
           savedCommands: space.savedCommands
         }
@@ -390,50 +474,60 @@ export function resolveHomeTerminal(
 
 export function buildHomeShellOpenRequest(
   reuse: boolean,
-  cwd: string = '~',
-  command: string = ''
+  cwd: string = ''
 ): HomeShellOpenPayload {
-  const cleanCwd = (cwd || '').trim() || '~';
-  const cleanCommand = (command || '').trim();
-  if (cleanCommand) {
+  const cleanCwd = (cwd || '').trim();
+  if (cleanCwd) {
     return {
       home: true,
       reuse: !!reuse,
-      cwd: cleanCwd,
-      kind: 'shell',
-      command: cleanCommand
+      cwd: cleanCwd
     };
   }
   return {
     home: true,
-    reuse: !!reuse,
-    cwd: cleanCwd
+    reuse: !!reuse
   };
 }
 
 export function closedShellIDs(
   shells: readonly HomeTerminalShell[],
-  closingId: string
+  closingId: string,
+  closeTab: boolean = true
 ): string[] {
-  const removed = shells.find((item: HomeTerminalShell) => item.id === closingId || item.paneId === closingId || item.tabId === closingId);
+  const removed = shells.find((item: HomeTerminalShell) =>
+    item.id === closingId || item.paneId === closingId || item.tabId === closingId
+  );
   if (!removed) return [closingId];
-  const ids: string[] = [removed.id];
-  if (removed.paneId && !ids.includes(removed.paneId)) ids.push(removed.paneId);
-  if (removed.tabId && !ids.includes(removed.tabId)) ids.push(removed.tabId);
-  return ids;
+  if (closeTab && removed.tabId) {
+    const ids: string[] = [];
+    for (const s of shells) {
+      if (s.tabId === removed.tabId && !ids.includes(s.id)) {
+        ids.push(s.id);
+      }
+    }
+    if (ids.length > 0) return ids;
+  }
+  return [removed.id];
 }
 
 export function nextShellAfterClosing(
   shells: readonly HomeTerminalShell[],
-  closingId: string
+  closingId: string,
+  closeTab: boolean = true
 ): HomeTerminalShell | undefined {
   const idx = shells.findIndex((item: HomeTerminalShell) =>
     item.id === closingId || item.paneId === closingId || item.tabId === closingId
   );
-  if (idx < 0) return shells[0];
-  const remaining = shells.filter((_item: HomeTerminalShell, i: number) => i !== idx);
-  if (!remaining.length) return undefined;
-  return remaining[Math.min(idx, remaining.length - 1)];
+  if (idx < 0) return shells[shells.length - 1];
+  const closedSet = new Set<string>(closedShellIDs(shells, closingId, closeTab));
+  for (let i = idx; i < shells.length; i++) {
+    if (!closedSet.has(shells[i].id)) return shells[i];
+  }
+  for (let i = idx - 1; i >= 0; i--) {
+    if (!closedSet.has(shells[i].id)) return shells[i];
+  }
+  return undefined;
 }
 
 export function mapHomeTerminalHttpFailure(error: Object | undefined | null): string {

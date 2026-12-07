@@ -2236,6 +2236,7 @@ struct Index {
   private openPhoneConnectorSettings(): void {
     this.spacesShown = false;
     this.phoneSettingsShown = false;
+    this.phoneSettingsDepth = -1;
     this.openSettings('phone');
   }
   private async exitDemoMode(): Promise<void> {
@@ -2247,7 +2248,9 @@ struct Index {
   private onMachineRemoved(removedId: string): void {
     if (this.phoneSettingsMachine?.id === removedId) this.phoneSettingsMachine = undefined;
     if (this.terminalsMachine.id === removedId) this.terminalsMachine = new ResourceRow();
+    if (this.detailModel.selected.machine === removedId) { this.detailModel.hideConversation(); this.detailModel.selected = new ResourceRow(); }
     if (this.shownName === 'machine_agents' && this.routeRow(this.shownParam).id === removedId) { this.stack.pop(); this.savePath(); }
+    if ((this.shownName === 'session' || this.shownName === 'tools') && this.routeRow(this.shownParam).machine === removedId) void this.openMain();
     this.model.refresh().catch(() => {});
   }
   @Builder terminalsSheetContent() {
@@ -4494,8 +4497,8 @@ struct Index {
     if (!deviceFeatures.canStartVoice() && !this.model.demo && deviceFeatures.voiceCallsOffer) this.speechSetupSheetOpen = true;
     else this.openSettings('voice', true);
   }
-  private appendWave40ChatActions(owner: ClientModel, valid: () => boolean, sheets: ChatActionEntry[], isMainChat: boolean, isSubagentChat: boolean): void {
-    buildWave40ChatActions(this.getUIContext(), this.model, owner, valid, sheets, isMainChat, isSubagentChat,
+  private appendWave40ChatActions(owner: ClientModel, valid: () => boolean, sheets: ChatActionEntry[], _isMainChat: boolean, isSubagentChat: boolean): void {
+    buildWave40ChatActions(this.getUIContext(), owner, valid, sheets, isSubagentChat,
       (row: ResourceRow) => { this.agentSharingRow = row; this.agentSharingSheetOpen = true; },
       (deletedId: string) => { this.onConversationDeleted(deletedId); });
   }

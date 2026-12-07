@@ -1,6 +1,12 @@
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
-import { resolveBackgroundCommandStallSinceMs, resolveBackgroundStallQuiet } from '../core/HomeTerminal';
+import {
+  formatBackgroundCommandElapsed,
+  isBackgroundTaskStalled,
+  parseMeaningfulTimestampMs,
+  resolveBackgroundCommandStallSinceMs,
+  resolveBackgroundStallQuiet
+} from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { relativeActivityDate } from '../core/PhoneDate';
@@ -49,12 +55,14 @@ export struct PhoneBackgroundActivity {
   @Local cursor: string = '';
   @Local busy: boolean = true;
   @Local error: string = '';
+  @Local private stallTickNow: number = Date.now();
 
   private transcript: TranscriptModel | undefined = undefined;
   private ticket: number = 0;
   private generation: number = -1;
   private scope: string = '';
   private target: string = '';
+  private stallTimer: number = -1;
 
   private current(ticket: number): boolean {
     const main = this.model.mainActivityRow();
@@ -65,8 +73,29 @@ export struct PhoneBackgroundActivity {
   @Monitor('model.profile', 'model.connected', 'model.mainId', 'model.mainMachineId')
   accountChanged(): void { if (!this.current(this.ticket)) this.onClose(); }
 
-  aboutToAppear(): void { this.load(); }
-  aboutToDisappear(): void { this.ticket++; this.transcript?.close(); this.transcript = undefined; }
+  aboutToAppear(): void {
+    this.stallTickNow = Date.now();
+    if (this.stallTimer !== -1) clearInterval(this.stallTimer);
+    this.stallTimer = setInterval(() => {
+      if (!this.model.isAppInForeground()) return;
+      if (this.feed.some((entry: Record<string, Object>) =>
+        this.isActiveDispatchStage(entry) &&
+        this.agents(entry).some((ag: TodoWorkspaceAgent) => !!this.dispatchStallText(entry, ag))
+      )) {
+        this.stallTickNow = Date.now();
+      }
+    }, 1000);
+    this.load();
+  }
+  aboutToDisappear(): void {
+    this.ticket++;
+    this.transcript?.close();
+    this.transcript = undefined;
+    if (this.stallTimer !== -1) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = -1;
+    }
+  }
 
   private async load(): Promise<void> {
     const ticket = ++this.ticket;
@@ -238,16 +267,34 @@ export struct PhoneBackgroundActivity {
     return relativeActivityDate(at, Date.now(), locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday')) || tr('activity_no_motion');
   }
 
-  private dispatchStallText(agent?: TodoWorkspaceAgent): string {
-    if (!agent) return '';
+  private isActiveDispatchStage(item: Record<string, Object>): boolean {
+    const task = this.task(item);
+    if (!task) return false;
+    const todo = new TodoWorkspaceItem(task.data(), task.manager);
+    if (todo.doneAt) return false;
+    const stage = todoWorkspaceStatus(todo, this.model.sessions);
+    return stage !== 'done' && stage !== 'cancelled';
+  }
+
+  private dispatchStallText(item: Record<string, Object>, agent?: TodoWorkspaceAgent): string {
+    if (!agent || !this.isActiveDispatchStage(item)) return '';
     const row = this.listed(agent);
     if (!row) return '';
     const data = row.data();
-    if (!Wire.bool(data, 'background_working')) return '';
     const stallMs = resolveBackgroundCommandStallSinceMs(data);
     if (stallMs <= 0) return '';
-    const quiet = resolveBackgroundStallQuiet(stallMs);
-    return tr(quiet.key).replace('{n}', String(quiet.value));
+    const tasks = Wire.rows(data, 'background_tasks');
+    const stalledTask = tasks.find((t: Record<string, Object>) => isBackgroundTaskStalled(Wire.text(t, 'kind'), stallMs));
+    if (!Wire.bool(data, 'background_working') && !stalledTask) return '';
+    const quiet = resolveBackgroundStallQuiet(stallMs, this.stallTickNow);
+    const base = tr(quiet.key).replace('{n}', String(quiet.value));
+    if (stalledTask) {
+      const startedMs = parseMeaningfulTimestampMs(Wire.text(stalledTask, 'started_at'));
+      if (startedMs > 0) {
+        return base + ' · ' + formatBackgroundCommandElapsed(startedMs, stallMs);
+      }
+    }
+    return base;
   }
 
   @Builder disclosure(label: string, key: string, identity: string) {
@@ -301,8 +348,8 @@ export struct PhoneBackgroundActivity {
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary).maxLines(2)
           }
-          if (this.dispatchStallText(agent)) {
-            Text(this.dispatchStallText(agent))
+          if (this.dispatchStallText(item, agent)) {
+            Text(this.dispatchStallText(item, agent))
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))

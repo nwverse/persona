@@ -665,22 +665,35 @@ export class HubRepository {
     const cleanId = machineId.trim();
     if (!cleanId) throw new Error('invalid_machine');
     const result = await this.call('/api/v1/machines/' + segment(cleanId), 'DELETE', {}, util.generateRandomUUID());
-    const deleted = Wire.bool(result, 'deleted') || Wire.bool(result, 'ok');
-    const restartRequired = Wire.bool(result, 'restart_required');
+    const deleted = Wire.bool(result, 'ok') || Wire.bool(result, 'deleted');
+    if (!deleted) throw new Error('unconfirmed');
+    const restartObj = Wire.object(result, 'restart');
+    const restartRequired = Wire.bool(restartObj, 'required') || Wire.bool(result, 'restart_required');
     const offline = Wire.bool(result, 'offline');
     const hub = Wire.bool(result, 'hub');
-    return Wire.payload(['deleted', 'restart_required', 'offline', 'hub'], [deleted, restartRequired, offline, hub]);
+    return Wire.payload(
+      ['ok', 'deleted', 'restart_required', 'restart', 'offline', 'hub'],
+      [deleted, deleted, restartRequired, Wire.payload(['required'], [restartRequired]), offline, hub]
+    );
   }
-  async deleteAssistantConversation(conversationId: string, machineId: string = ''): Promise<Record<string, Object>> {
+  async deleteAssistantConversation(conversationId: string, machineId: string = '', manager: string = ''): Promise<Record<string, Object>> {
     const cleanId = conversationId.trim();
-    if (!cleanId) throw new Error('invalid_conversation');
     const cleanMachine = machineId.trim();
-    const deletePath = '/api/v1/assistant/conversations/' + segment(cleanId) + (cleanMachine ? '?machine_id=' + segment(cleanMachine) : '');
+    if (!cleanId || !cleanMachine) throw new Error('invalid_conversation');
+    const deletePath = '/api/v1/assistant/conversations/' + segment(cleanId);
+    const body = Wire.payload(['machine_id'], [cleanMachine]);
+    const cleanManager = manager.trim();
+    let headers: Record<string, string> | undefined = undefined;
+    if (cleanManager) {
+      headers = {};
+      headers['X-Persona-Manager'] = cleanManager;
+    }
     try {
-      const result = await this.call(deletePath, 'DELETE', {}, util.generateRandomUUID());
+      const result = await this.call(deletePath, 'DELETE', body, util.generateRandomUUID(), undefined, false, undefined, false, undefined, headers);
       const code = Wire.text(result, 'code');
       const alreadyDeleted = Wire.bool(result, 'already_deleted') || code === 'conversation_deleted';
       const deleted = Wire.bool(result, 'deleted') || Wire.bool(result, 'ok') || alreadyDeleted;
+      if (!deleted) throw new Error('unconfirmed');
       return Wire.payload(['deleted', 'already_deleted', 'code'], [deleted, alreadyDeleted, code]);
     } catch (error) {
       if (error instanceof HttpFailure && error.code === 'conversation_deleted') {

@@ -44,13 +44,56 @@ interface MachineTargetInfo {
   readonly linkSwitchRunning: boolean;
 }
 
+export function canDeleteConversationRecord(
+  owner: ClientModel,
+  row: ResourceRow | undefined,
+  extraBusy: boolean = false
+): boolean {
+  if (!row) return false;
+  const data = row.data();
+  const sid = row.session || row.id;
+  const cfg = Wire.parse(owner.sidebarConfig);
+  const bgSupervisor = Wire.text(cfg, 'background_supervisor');
+  const leaders = Wire.strings(cfg, 'leaders');
+  const mainId = owner.mainId || Wire.text(cfg, 'main');
+  const mainMachineId = owner.mainMachineId || Wire.text(cfg, 'main_machine_id');
+  const isMain = (!!mainId && sid === mainId && (!mainMachineId || row.machine === mainMachineId)) ||
+    (!!bgSupervisor && sid === bgSupervisor);
+  const isBgSupervisor = (!!bgSupervisor && sid === bgSupervisor) ||
+    Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor');
+  const isDirLead = leaders.includes(sid) || Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead';
+  const rawQueued = data['queued'];
+  const hasQueued = (Array.isArray(rawQueued) && (rawQueued as Object[]).length > 0) ||
+    Wire.number(data, 'queued', 0) > 0 || Wire.bool(data, 'queued');
+  const compactionState = Wire.text(Wire.object(data, 'compaction'), 'state');
+  return canDeleteAssistantConversation(owner.features, {
+    conversationId: sid,
+    machineId: row.machine,
+    kind: row.kind,
+    assistant: row.kind === 'conversation' || Wire.bool(data, 'assistant'),
+    isMain,
+    isBackgroundSupervisor: isBgSupervisor,
+    isDirectionLead: isDirLead,
+    state: row.state || Wire.text(data, 'state'),
+    status: Wire.text(data, 'status'),
+    busy: extraBusy,
+    starting: Wire.bool(data, 'starting'),
+    listWaiting: Wire.bool(data, 'list_waiting'),
+    pendingInteractions: Wire.number(data, 'pending_interactions', 0),
+    queued: hasQueued,
+    queuedRelayed: Wire.number(data, 'queued_relayed', 0),
+    backgroundWaiting: Wire.bool(data, 'background_waiting'),
+    compactionState,
+    working: Wire.bool(data, 'working') || Wire.bool(data, 'background_working'),
+    deleted: isDeletedConversation(data)
+  }, owner.demo);
+}
+
 export function buildWave40ChatActions(
   ui: UIContext,
-  model: ClientModel,
   owner: ClientModel,
   valid: () => boolean,
   sheets: ChatActionEntry[],
-  isMainChat: boolean,
   isSubagentChat: boolean,
   onOpenShare: (row: ResourceRow) => void,
   onDeleted: (deletedId: string) => void
@@ -74,17 +117,7 @@ export function buildWave40ChatActions(
       action: () => { if (valid()) onOpenShare(owner.selected); }
     });
   }
-  if (canDeleteAssistantConversation(owner.features, {
-    conversationId: sid,
-    kind: owner.selected.kind,
-    isMain: isMainChat,
-    isBackgroundSupervisor: Wire.text(selectedData, 'role') === 'background_supervisor' || Wire.bool(selectedData, 'background_supervisor'),
-    isDirectionLead: Wire.bool(selectedData, 'direction_lead') || Wire.text(selectedData, 'role') === 'direction_lead',
-    state: owner.selected.state || Wire.text(selectedData, 'state'),
-    working: Wire.bool(selectedData, 'working') || Wire.bool(selectedData, 'background_working'),
-    queued: Wire.bool(selectedData, 'queued'),
-    deleted: isDeletedConversation(selectedData)
-  }, owner.demo)) {
+  if (canDeleteConversationRecord(owner, owner.selected)) {
     sheets.push({
       title: tr('removal_delete_conversation_action'),
       identity: 'chat.actions.delete',
@@ -92,7 +125,7 @@ export function buildWave40ChatActions(
       symbol: $r('sys.symbol.trash'),
       action: () => {
         if (valid()) {
-          confirmAndDeleteAssistantConversation(ui, model, owner.selected, {
+          confirmAndDeleteAssistantConversation(ui, owner, owner.selected, {
             onDeleted: (deletedId: string) => onDeleted(deletedId)
           });
         }
@@ -127,7 +160,8 @@ export function confirmAndDeleteAssistantConversation(
       action: () => {
         if (!owner.owns(generation, scope)) return;
         callbacks?.onBusyChange?.(true);
-        owner.repo().deleteAssistantConversation(convId, row.machine || '').then((res: Record<string, Object>) => {
+        const manager = (row.manager || owner.profile.manager || '').trim();
+        owner.repo().deleteAssistantConversation(convId, row.machine || '', manager).then((res: Record<string, Object>) => {
           const parsed = parseConversationDeleteResult(res);
           if (!owner.owns(generation, scope)) return;
           Haptics.success();

@@ -15,6 +15,7 @@ import type {
 } from '../core/AgentSharing';
 import {
   buildShareCreatePayload,
+  buildSharePatchPayload,
   isInsecureShareOrigin,
   mapShareHttpCode,
   omissionLabelKey,
@@ -105,9 +106,9 @@ export struct AgentSharingSheet {
   private resolvedManager(): string {
     const machineRow = this.model.machines.find((m: ResourceRow) => m.id === this.machineId());
     return resolveSharingManager({
-      sessionManager: this.sessionRow.manager || this.model.profile.manager,
+      sessionManager: this.sessionRow.manager,
       machineManager: machineRow?.manager,
-      rosterDefaultId: this.model.rosterDefaultId,
+      rosterDefaultId: this.model.profile.manager || this.model.rosterDefaultId,
       rosterConfirmed: this.model.managers.length > 0 || !!this.model.profile.manager
     });
   }
@@ -341,8 +342,8 @@ export struct AgentSharingSheet {
         undefined,
         this.shareHeaders()
       );
-      const url = Wire.text(res, 'url');
       const share = parseShareMetadata(Wire.object(res, 'share'));
+      const url = Wire.text(res, 'public_url', Wire.text(res, 'url', share.public_url || ''));
       const redactedLog = redactedCreateSummary(share.share_id, url);
       if (!url && redactedLog) {
         this.errorCode = 'invalid_response';
@@ -367,10 +368,16 @@ export struct AgentSharingSheet {
     this.busy = true;
     this.errorCode = '';
     try {
-      const body = Wire.payload(
-        ['expected_revision', 'include_future', 'show_tools'],
-        [share.revision, this.includeFuture, this.isAssistantMode() ? false : this.showTools]
-      );
+      const body = buildSharePatchPayload({
+        expectedRevision: share.revision,
+        expectedContentVersion: share.content_version,
+        includeFuture: this.includeFuture,
+        showTools: this.showTools,
+        targetKind: this.targetKind(),
+        insecureTransportAck: this.needsHttpRiskAck() && this.httpRiskAck,
+        previewId: this.preview?.preview_id,
+        policyVersion: this.preview?.policy_version
+      });
       const res = await this.model.repo().call(
         shareBasePath(this.targetKind(), share.share_id),
         'PATCH',
@@ -618,7 +625,7 @@ export struct AgentSharingSheet {
             if (this.catalog && this.omissionItems(this.catalog.omission_counts).length > 0) {
               Column({ space: Tokens.spaceXs }) {
                 PersonaSectionLabel({ text: tr('share_omissions_heading') })
-                Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                   ForEach(this.omissionItems(this.catalog.omission_counts), (item: OmissionBadgeItem) => {
                     Text(tr(omissionLabelKey(item.category)) + ' · ' + String(item.count))
                       .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
@@ -650,7 +657,7 @@ export struct AgentSharingSheet {
               Column({ space: Tokens.spaceM }) {
                 if (this.phase === 'form') {
                   PersonaSectionLabel({ text: tr('share_selection_heading') })
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                  Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                     ForEach(['all', 'from', 'individual'], (modeStr: string) => {
                       Button(tr('share_mode_' + modeStr), { type: ButtonType.Capsule })
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -663,6 +670,7 @@ export struct AgentSharingSheet {
                         .onClick(() => {
                           this.selectionMode = modeStr === 'from' ? 'from' : (modeStr === 'individual' ? 'individual' : 'all');
                           this.preview = undefined;
+                          this.previewExpanded = false;
                         })
                         .id('agent_share.mode.' + modeStr)
                     }, (modeStr: string) => modeStr)
@@ -685,6 +693,8 @@ export struct AgentSharingSheet {
                               } else if (!checked) {
                                 this.pickedMessageIds = this.pickedMessageIds.filter((id: string) => id !== msg.message_id);
                               }
+                              this.preview = undefined;
+                              this.previewExpanded = false;
                             })
                           Text((msg.role === 'user' ? tr('voice_you') : tr('assistant')) + ': ' + (msg.text || '...'))
                             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -700,7 +710,7 @@ export struct AgentSharingSheet {
                   }
 
                   PersonaSectionLabel({ text: tr('share_lifetime_heading') })
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                  Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                     ForEach([1, 3, 7, 30], (days: number) => {
                       Button(tr('share_days_' + String(days)), { type: ButtonType.Capsule })
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -710,7 +720,11 @@ export struct AgentSharingSheet {
                         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                         .backgroundColor(this.lifetimeDays === days ? Colors.action : Colors.control)
                         .fontColor(this.lifetimeDays === days ? Colors.onAction : Colors.ink)
-                        .onClick(() => { this.lifetimeDays = days === 1 ? 1 : (days === 7 ? 7 : (days === 30 ? 30 : 3)); })
+                        .onClick(() => {
+                          this.lifetimeDays = days === 1 ? 1 : (days === 7 ? 7 : (days === 30 ? 30 : 3));
+                          this.preview = undefined;
+                          this.previewExpanded = false;
+                        })
                         .id('agent_share.days.' + String(days))
                     }, (days: number) => String(days))
                   }.width('100%')
@@ -720,7 +734,7 @@ export struct AgentSharingSheet {
                   Row({ space: Tokens.spaceS }) {
                     Text(tr('share_include_future')).layoutWeight(1).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
                     Toggle({ type: ToggleType.Switch, isOn: this.includeFuture })
-                      .onChange((v: boolean) => { this.includeFuture = v; })
+                      .onChange((v: boolean) => { this.includeFuture = v; this.preview = undefined; this.previewExpanded = false; })
                       .id('agent_share.include_future')
                   }.width('100%').constraintSize({ minHeight: Tokens.touch })
                 }
@@ -729,7 +743,7 @@ export struct AgentSharingSheet {
                   Row({ space: Tokens.spaceS }) {
                     Text(tr('share_show_tools')).layoutWeight(1).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
                     Toggle({ type: ToggleType.Switch, isOn: this.showTools })
-                      .onChange((v: boolean) => { this.showTools = v; })
+                      .onChange((v: boolean) => { this.showTools = v; this.preview = undefined; this.previewExpanded = false; })
                       .id('agent_share.show_tools')
                   }.width('100%').constraintSize({ minHeight: Tokens.touch })
                 }

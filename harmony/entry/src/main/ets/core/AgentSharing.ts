@@ -41,6 +41,7 @@ export interface ShareMetadata {
   readonly selection: { readonly mode: ShareSelectionMode; readonly count: number };
   readonly include_future: boolean;
   readonly show_tools: boolean;
+  readonly public_url?: string;
   readonly created_at: string;
   readonly updated_at: string;
   readonly expires_at: string;
@@ -340,6 +341,7 @@ export function parseShareMetadata(raw: Object | undefined | null): ShareMetadat
     },
     include_future: readBool(rec, 'include_future'),
     show_tools: readBool(rec, 'show_tools'),
+    public_url: readText(rec, 'public_url') || undefined,
     created_at: readText(rec, 'created_at'),
     updated_at: readText(rec, 'updated_at'),
     expires_at: readText(rec, 'expires_at'),
@@ -357,15 +359,42 @@ export function parseShareListResponse(raw: Object | undefined | null): ShareMet
 
 export function parseOwnershipClaimPreview(raw: Object | undefined | null): OwnershipClaimPreview {
   const rec = asRecord(raw);
+  const rawList = rec['preview'] !== undefined ? rec['preview'] : rec['messages'];
   return {
     verification_id: readText(rec, 'verification_id'),
     verification_version: readText(rec, 'verification_version'),
     expires_at: readText(rec, 'expires_at'),
     complete: readBool(rec, 'complete', true),
     message_count: readNumber(rec, 'message_count', 0),
-    messages: parsePublicMessages(rec['messages']),
+    messages: parsePublicMessages(rawList),
     next_cursor: readText(rec, 'next_cursor') || null
   };
+}
+
+export function buildSharePatchPayload(opts: {
+  readonly expectedRevision: number;
+  readonly expectedContentVersion?: number;
+  readonly includeFuture: boolean;
+  readonly showTools: boolean;
+  readonly targetKind: ShareTargetKind;
+  readonly insecureTransportAck?: boolean;
+  readonly previewId?: string;
+  readonly policyVersion?: number;
+}): Record<string, Object> {
+  const acknowledgement: Record<string, Object> = { sensitive_content: true };
+  if (opts.insecureTransportAck) acknowledgement['insecure_transport'] = true;
+  if (opts.previewId) acknowledgement['preview_id'] = opts.previewId;
+  if (opts.policyVersion !== undefined) acknowledgement['policy_version'] = opts.policyVersion;
+  const payload: Record<string, Object> = {
+    expected_revision: opts.expectedRevision,
+    include_future: opts.includeFuture,
+    show_tools: opts.targetKind === 'assistant' ? false : opts.showTools,
+    acknowledgement: acknowledgement as Object
+  };
+  if (opts.expectedContentVersion !== undefined && opts.expectedContentVersion > 0) {
+    payload['expected_content_version'] = opts.expectedContentVersion;
+  }
+  return payload;
 }
 
 export function buildShareCreatePayload(opts: {

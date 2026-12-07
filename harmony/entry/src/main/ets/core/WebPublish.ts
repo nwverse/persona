@@ -199,10 +199,10 @@ export function parseWebPublishArtifact(raw: Object | undefined | null): WebPubl
     totalBytes: computedBytes,
     networkLevel: parseNetworkLevel(readText(rec, 'network_level')),
     allowDownloads: readBool(rec, 'allow_downloads'),
-    autoUpdate: readBool(rec, 'auto_update'),
+    autoUpdate: rec['auto_update_enabled'] !== undefined ? readBool(rec, 'auto_update_enabled') : readBool(rec, 'auto_update'),
     autoUpdateSourceKind: readText(rec, 'auto_update_source_kind'),
     autoUpdateMachineId: readText(rec, 'auto_update_machine_id'),
-    views: readNumber(rec, 'views', 0),
+    views: readNumber(rec, 'view_count', readNumber(rec, 'views', 0)),
     expiresAt: readText(rec, 'expires_at'),
     createdAt: readText(rec, 'created_at'),
     updatedAt: readText(rec, 'updated_at'),
@@ -232,6 +232,8 @@ export function parseWebPublishDraft(raw: Object | undefined | null, previewUrl:
   for (const r of asArray(rec['fallback_reasons'])) {
     if (typeof r === 'string' && r.trim()) reasons.push(r.trim());
   }
+  const singleReason = readText(rec, 'fallback_reason');
+  if (singleReason && !reasons.includes(singleReason)) reasons.push(singleReason);
   const files = asArray(rec['files']);
   let bytes = readNumber(rec, 'total_bytes');
   if (!bytes && files.length) {
@@ -261,7 +263,7 @@ export function parseWebPublishDraft(raw: Object | undefined | null, previewUrl:
 
 export function parseWebPublishVersion(raw: Object | undefined | null): WebPublishVersion {
   const rec = asRecord(raw);
-  const k = readText(rec, 'kind', 'owner').toLowerCase();
+  const k = readText(rec, 'by_kind', readText(rec, 'kind', 'owner')).toLowerCase();
   const kind: WebPublishVersion['kind'] =
     ['owner', 'restore', 'assistant_confirmed', 'assistant_auto', 'agent_confirmed', 'agent_auto'].includes(k)
       ? (k as WebPublishVersion['kind'])
@@ -287,7 +289,7 @@ interface ParsedOriginParts {
 function parseOriginParts(rawUrl: string): ParsedOriginParts | undefined {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed || /[\s\\<>]/.test(trimmed)) return undefined;
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#:]+)(?::(\d+))?([^?#]*)?(?:\?[^#]*)?(?:#.*)?$/.exec(trimmed);
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(\[[0-9a-fA-F:]+\]|[^/?#:]+)(?::(\d+))?([^?#]*)?(?:\?[^#]*)?(?:#.*)?$/.exec(trimmed);
   if (!match) return undefined;
   const scheme = match[1].toLowerCase();
   if (scheme !== 'https' && scheme !== 'http') return undefined;
@@ -297,6 +299,15 @@ function parseOriginParts(rawUrl: string): ParsedOriginParts | undefined {
   if (!Number.isFinite(port) || port <= 0) return undefined;
   const path = match[4] || '/';
   return { scheme, host, port, path };
+}
+
+export function webPublishLifetimeDays(lifetime: WebPublishLifetime): number {
+  switch (lifetime) {
+    case '1d': return 1;
+    case '7d': return 7;
+    case '30d': return 30;
+    case 'long_term': return 0;
+  }
 }
 
 function validateOriginUrl(
@@ -487,6 +498,13 @@ export function hubSourceOptions(raw: Record<string, Object>): HubSourceOption[]
 export function hubShortCommit(commit: string): string {
   const clean = (commit || '').trim();
   return clean.length > 12 ? clean.slice(0, 12) : clean;
+}
+
+export function canShowHubUpdateSourcePicker(raw: Record<string, Object>): boolean {
+  if (parseHubDevelopment(raw) !== undefined) return true;
+  const src = readText(raw, 'source').toLowerCase();
+  const ch = readText(raw, 'channel').toLowerCase();
+  return src === 'beta' || src === 'web-dev' || ch === 'beta';
 }
 
 export function buildHubUpdateSourcePayload(source: HubUpdateSource): Record<string, Object> {

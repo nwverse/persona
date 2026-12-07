@@ -73,8 +73,8 @@ test('HomeTerminal resolves home workspace shells, filters out Agent panes, and 
           { id: 'tab-1', workspace_id: 'ws-home', label: 'First', number: 1 }
         ],
         panes: [
-          { workspace_id: 'ws-home', tab_id: 'tab-2', pane: 'pane:w1:p2', terminal: 'term-2', cwd: '~', foreground: 'zsh', exited: false },
-          { workspace_id: 'ws-home', tab_id: 'tab-1', pane: 'pane:w1:p1', terminal: 'term-1', cwd: '~', foreground: 'bash', exited: true },
+          { workspace_id: 'ws-home', tab_id: 'tab-2', pane: 'pane:w1:p2', terminal: 'term-2', cwd: '~', foreground: 'vim', exited: false },
+          { workspace_id: 'ws-home', tab_id: 'tab-1', pane: 'pane:w1:p1', terminal: 'term-1', cwd: '~', foreground: 'bash', exited: false },
           { workspace_id: 'ws-home', tab_id: 'tab-1', pane: 'pane:w1:p3', terminal: 'agent-1', agent: 'claude', session_id: 's1' },
           { workspace_id: 'ws-home', tab_id: 'tab-1', pane: 'pane:w1:p4', terminal: 'done-1', agent_session: 's0' },
           { workspace_id: 'ws-project', tab_id: 'tab-x', pane: 'pane:w2:p1', terminal: 'proj-1', cwd: '/repo' }
@@ -103,8 +103,40 @@ test('HomeTerminal resolves home workspace shells, filters out Agent panes, and 
   assert.equal(onlineResolved.space.shells[1].id, 'term-2');
   assert.equal(homeTerminal.isPlainShellRunning(onlineResolved.space.shells[1]), true);
 
-  assert.deepEqual(homeTerminal.buildHomeShellOpenRequest(true), { home: true, reuse: true, cwd: '~' });
+  // 'herdr' engine is allowed and capabilities are ready before the first home workspace exists when abilities.home_space === true.
+  const herdrCapableOnly = homeTerminal.resolveHomeTerminal(
+    [{ id: 'm-herdr', name: 'Herdr Box', online: true, kind: 'mac', os: 'macos', group: 'g1', manager: 'mgr', engine: 'herdr' }],
+    'm-herdr',
+    { hosts: [{ kind: 'herdr', abilities: { home_space: true } }] },
+    { features: ['pane_home_space'] }
+  );
+  assert.equal(herdrCapableOnly.availability.kind, 'available');
+  assert.equal(herdrCapableOnly.space.available, true);
+  assert.equal(herdrCapableOnly.space.canNewTab, true);
+  assert.equal(herdrCapableOnly.space.canCloseTab, false);
+  assert.equal(herdrCapableOnly.space.canRenameTab, false);
+
+  // Omitted abilities default strictly to false.
+  const omittedAbilities = homeTerminal.parseHomeTerminalSpace({ hosts: [{ kind: 'wezterm', workspaces: [{ id: 'ws-h', role: 'home' }] }] });
+  assert.equal(omittedAbilities.available, false);
+  assert.equal(omittedAbilities.canCloseTab, false);
+  assert.equal(omittedAbilities.canRenameTab, false);
+
+  // Multi-pane tab closing removes all panes sharing tabId and falls back across tabs cleanly.
+  const splitShells = [
+    { id: 's-1', tabId: 'tab-a', paneId: 'p1', title: 'A1', foreground: 'zsh', command: '', status: 'running', tabNumber: 1, paneNumber: 1, workingDir: '~', home: true, kind: 'wezterm', agent: '', agentSession: '' },
+    { id: 's-2', tabId: 'tab-a', paneId: 'p2', title: 'A2', foreground: 'zsh', command: '', status: 'running', tabNumber: 1, paneNumber: 2, workingDir: '~', home: true, kind: 'wezterm', agent: '', agentSession: '' },
+    { id: 's-3', tabId: 'tab-b', paneId: 'p3', title: 'B1', foreground: 'zsh', command: '', status: 'running', tabNumber: 2, paneNumber: 1, workingDir: '~', home: true, kind: 'wezterm', agent: '', agentSession: '' }
+  ];
+  assert.deepEqual(homeTerminal.closedShellIDs(splitShells, 's-1', true), ['s-1', 's-2']);
+  assert.equal(homeTerminal.nextShellAfterClosing(splitShells, 's-1', true)?.id, 's-3');
+
+  assert.deepEqual(homeTerminal.buildHomeShellOpenRequest(true), { home: true, reuse: true });
   assert.deepEqual(homeTerminal.buildHomeShellOpenRequest(false, '/tmp'), { home: true, reuse: false, cwd: '/tmp' });
+  assert.equal(homeTerminal.homeTabClosePath('m/1'), '/api/v1/machines/m%2F1/tabs/close');
+  assert.deepEqual(homeTerminal.buildHomeTabCloseBody('tab-a', 'wezterm'), { tab_id: 'tab-a', kind: 'wezterm' });
+  assert.equal(homeTerminal.sessionKeysInputPath('m/1', 's/1'), '/api/v1/sessions/m%2F1/s%2F1/keys');
+  assert.deepEqual(homeTerminal.buildSavedCommandKeysBody('git status\n\r'), { keys: [], text: 'git status' });
   assert.equal(homeTerminal.nextShellAfterClosing(onlineResolved.space.shells, 'term-1')?.id, 'term-2');
   assert.equal(homeTerminal.mapHomeTerminalHttpFailure({ status: 409, code: 'node_outdated' }), 'home_terminal_node_outdated');
   assert.equal(homeTerminal.mapHomeTerminalHttpFailure({ status: 403 }), 'home_terminal_unsupported');
@@ -166,16 +198,41 @@ test('RemovalRules enforces hub protection, link switch guard, conversation guar
     conversationId: 'c5', kind: 'conversation', queued: true
   }), false);
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
-    conversationId: 'c6', kind: 'conversation', deleted: true
+    conversationId: 'c6', kind: 'conversation', machineId: 'mac-1', deleted: true
   }), false);
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
-    conversationId: 'c7', kind: 'conversation', state: 'idle'
+    conversationId: 'c-busy-1', kind: 'conversation', machineId: 'mac-1', starting: true
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c-busy-2', kind: 'conversation', machineId: 'mac-1', pendingInteractions: 1
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c-busy-3', kind: 'conversation', machineId: 'mac-1', compactionState: 'running'
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c-no-mid', kind: 'conversation', machineId: '', state: 'idle'
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c7', kind: 'conversation', machineId: 'mac-1', state: 'idle'
   }), true);
 
+  assert.deepEqual(removalRules.parseMachineRemoveResult({ deleted: true, restart: { required: true } }), {
+    deleted: true,
+    restartRequired: true,
+    offline: false,
+    hub: false
+  });
+  assert.deepEqual(removalRules.parseMachineRemoveResult({ ok: true, restart: { required: false } }), {
+    deleted: true,
+    restartRequired: false,
+    offline: false,
+    hub: false
+  });
   assert.equal(
-    removalRules.assistantConversationDeletePath('conv-1', 'mac-1'),
-    '/api/v1/assistant/conversations/conv-1?machine_id=mac-1'
+    removalRules.assistantConversationDeletePath('conv-1'),
+    '/api/v1/assistant/conversations/conv-1'
   );
+  assert.deepEqual(removalRules.buildAssistantConversationDeleteBody('mac-1'), { machine_id: 'mac-1' });
   assert.deepEqual(removalRules.parseConversationDeleteResult({ code: 'conversation_deleted' }), {
     deleted: true,
     alreadyDeleted: true
@@ -224,6 +281,8 @@ test('IntegrationsV2 decodes extension_id and deduplicates hosted connectors und
 
   const hosted = integrationsV2.connectorsHostedByExtension(connectors, 'com.nwverse.apple');
   assert.deepEqual(hosted.map((c) => c.id), ['cal-sync']);
+  const hostedWithDeclared = integrationsV2.connectorsHostedByExtension(connectors, 'com.nwverse.apple', ['legacy-same-id']);
+  assert.deepEqual(hostedWithDeclared.map((c) => c.id), ['legacy-same-id', 'cal-sync']);
 
   const catalog = integrationsV2.parseHarmonyIntegrationCatalog({
     counts: { all: 2, channels: 0, data: 2, tools: 0 },
@@ -261,6 +320,8 @@ test('IntegrationsV2 decodes extension_id and deduplicates hosted connectors und
   }, 'm1');
   const deduped = integrationsV2.deduplicateCatalogWithHostedConnectors(catalog.items, ['com.nwverse.apple']);
   assert.deepEqual(deduped.map((i) => i.ref.id), ['com.nwverse.apple', 'imap-standalone']);
+  assert.equal(integrationsV2.countDeduplicatedIntegrations(deduped, 'all'), 2);
+  assert.equal(integrationsV2.countDeduplicatedIntegrations(deduped, 'data'), 2);
 });
 
 // ============================================================================
@@ -310,6 +371,28 @@ test('AgentSharing routes agent vs assistant, enforces manager fencing, HTTP ris
   assert.equal(agentSharing.resolveShareGuidance('owner_enrollment_required', false, false).kind, 'owner_enrollment_required');
   assert.equal(agentSharing.resolveShareGuidance('empty_after_filter', false, true).kind, 'empty_after_filter');
   assert.equal(agentSharing.redactedCreateSummary('sh-1', 'https://hub.example/s/secret-tok').includes('secret-tok'), false);
+
+  const meta = agentSharing.parseShareMetadata({ share_id: 'sh-1', content_version: 5, public_url: 'https://hub.example/s/pub' });
+  assert.equal(meta.public_url, 'https://hub.example/s/pub');
+  assert.equal(meta.content_version, 5);
+  const claimPreview = agentSharing.parseOwnershipClaimPreview({
+    verification_id: 'ver-1',
+    verification_version: '1',
+    preview: [{ message_id: 'm-1', role: 'user', text: 'hello' }]
+  });
+  assert.equal(claimPreview.messages.length, 1);
+  assert.equal(claimPreview.messages[0].text, 'hello');
+  const patchBody = agentSharing.buildSharePatchPayload({
+    expectedRevision: 3,
+    expectedContentVersion: 5,
+    includeFuture: true,
+    showTools: false,
+    targetKind: 'agent',
+    insecureTransportAck: true
+  });
+  assert.equal(patchBody.expected_content_version, 5);
+  assert.equal(patchBody.acknowledgement.sensitive_content, true);
+  assert.equal(patchBody.acknowledgement.insecure_transport, true);
 });
 
 // ============================================================================
@@ -381,6 +464,29 @@ test('WebPublish validates publishing origin, permanent deletion, and Hub web-de
   assert.equal(webPublish.hubShortCommit('0123456789abcdef'), '0123456789ab');
   assert.deepEqual(webPublish.buildHubCheckPayload('web-dev'), { preview: true });
   assert.equal(webPublish.parseHubDevelopmentProgress(devStatus)?.percent, 55);
+  assert.equal(webPublish.canShowHubUpdateSourcePicker(devStatus), true);
+  assert.equal(webPublish.canShowHubUpdateSourcePicker({ source: 'release', channel: 'release' }), false);
+
+  assert.equal(webPublish.webPublishLifetimeDays('1d'), 1);
+  assert.equal(webPublish.webPublishLifetimeDays('7d'), 7);
+  assert.equal(webPublish.webPublishLifetimeDays('30d'), 30);
+  assert.equal(webPublish.webPublishLifetimeDays('long_term'), 0);
+
+  const wireArt = webPublish.parseWebPublishArtifact({ artifact_id: 'art-w', auto_update_enabled: true, view_count: 42 });
+  assert.equal(wireArt.autoUpdate, true);
+  assert.equal(wireArt.views, 42);
+  const wireDraft = webPublish.parseWebPublishDraft({ draft_id: 'dr-1', fallback_reason: 'strict_port_blocked' });
+  assert.deepEqual(wireDraft.fallbackReasons, ['strict_port_blocked']);
+  const wireVer = webPublish.parseWebPublishVersion({ version: 2, by_kind: 'agent_auto' });
+  assert.equal(wireVer.kind, 'agent_auto');
+  assert.equal(
+    webPublish.validatedPreviewURL(
+      'https://[::1]:8443/p/tok_1/',
+      { enabled: true, publicOrigin: 'https://[::1]:8443', mode: 'subdomain', limits: { maxSiteBytes: 1, maxFileBytes: 1, maxFilesPerSite: 1 } },
+      'https://app.example.com'
+    ),
+    'https://[::1]:8443/p/tok_1/'
+  );
 });
 
 // ============================================================================

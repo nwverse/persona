@@ -1159,7 +1159,7 @@ export struct MachineDirectory {
             }
             ListItem() {
               MachineRemoveSection({
-                model: this.model,
+                model: this.model.directoryOwnerFor(this.cards[0].row) || this.model,
                 machine: this.cards[0].row,
                 onRemoved: (machineId: string): void => {
                   this.onRemoved(machineId);

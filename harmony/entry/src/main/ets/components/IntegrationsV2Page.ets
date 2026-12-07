@@ -19,6 +19,7 @@ import type {
 } from '../core/IntegrationsV2';
 import {
   connectorsHostedByExtension,
+  countDeduplicatedIntegrations,
   countForIntegrationFilter,
   deduplicateCatalogWithHostedConnectors,
   degradedHarmonyIntegrationSources,
@@ -63,6 +64,7 @@ export struct IntegrationsV2Page {
   @Local private query: string = '';
   @Local private codeIntelProviders: HarmonyCodeIntelProviderMeta[] = [];
   @Local private extensionClientsById: Record<string, string[]> = {};
+  @Local private extensionDeclaredConnectors: Record<string, string[]> = {};
   @Local private installedExtensionIds: string[] = [];
   @Local private hubConnectors: LegacyHubConnector[] = [];
 
@@ -77,6 +79,24 @@ export struct IntegrationsV2Page {
   private loadedScope: string = '';
   private loadedGeneration: number = -1;
   private loadedManager: string = '';
+  private focusedInputCount: number = 0;
+
+  private updateTextFocus(focused: boolean): void {
+    if (focused) {
+      this.focusedInputCount++;
+      nativeEnvironment.enterTextInput();
+    } else if (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
+
+  private releaseTextFocus(): void {
+    while (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -87,6 +107,7 @@ export struct IntegrationsV2Page {
     this.mounted = false;
     this.listSeq++;
     this.detailSeq++;
+    this.releaseTextFocus();
   }
 
   private effectiveManager(owner: ClientModel): string {
@@ -94,11 +115,13 @@ export struct IntegrationsV2Page {
   }
 
   private resetForOwnerChange(): void {
+    this.releaseTextFocus();
     this.listSeq++;
     this.detailSeq++;
     this.catalog = undefined;
     this.codeIntelProviders = [];
     this.extensionClientsById = {};
+    this.extensionDeclaredConnectors = {};
     this.installedExtensionIds = [];
     this.hubConnectors = [];
     this.selectedItem = undefined;
@@ -243,6 +266,7 @@ export struct IntegrationsV2Page {
       const fallback = rows.length > 0 ? rows : Wire.rows(raw, 'plugins');
       this.codeIntelProviders = extractCodeIntelligenceProviders(fallback);
       const clientMap: Record<string, string[]> = {};
+      const declaredMap: Record<string, string[]> = {};
       const installedIds: string[] = [];
       for (const row of fallback) {
         const id = Wire.text(row, 'id');
@@ -250,8 +274,12 @@ export struct IntegrationsV2Page {
         installedIds.push(id);
         const clients = readExtensionClientsField(row);
         if (clients.length > 0) clientMap[id] = clients;
+        const contributes = Wire.object(row, 'contributes');
+        const declared = Wire.strings(contributes, 'connectors');
+        if (declared.length > 0) declaredMap[id] = declared;
       }
       this.extensionClientsById = clientMap;
+      this.extensionDeclaredConnectors = declaredMap;
       this.installedExtensionIds = installedIds;
       try {
         const connectorsRaw = await owner.repo().call(
@@ -277,6 +305,7 @@ export struct IntegrationsV2Page {
   }
 
   private async openDetail(item: HarmonyIntegrationItem): Promise<void> {
+    this.releaseTextFocus();
     Haptics.selection();
     this.selectedItem = item;
     this.detail = undefined;
@@ -340,7 +369,11 @@ export struct IntegrationsV2Page {
   private filterLabel(key: HarmonyIntegrationFilterKey): string {
     const base = tr('integrations_v2_filter_' + key);
     if (!this.catalog) return base;
-    return base + ' (' + String(countForIntegrationFilter(this.catalog.counts, key)) + ')';
+    const deduped = deduplicateCatalogWithHostedConnectors(this.catalog.items, this.installedExtensionIds);
+    const count = this.installedExtensionIds.length > 0 || deduped.length !== this.catalog.items.length
+      ? countDeduplicatedIntegrations(deduped, key)
+      : countForIntegrationFilter(this.catalog.counts, key);
+    return base + ' (' + String(count) + ')';
   }
 
   @Computed get visibleItems(): HarmonyIntegrationItem[] {
@@ -351,7 +384,8 @@ export struct IntegrationsV2Page {
 
   private hostedConnectorsForItem(item: HarmonyIntegrationItem | undefined): LegacyHubConnector[] {
     if (!item || item.ref.kind !== 'extension') return [];
-    return connectorsHostedByExtension(this.hubConnectors, item.ref.id);
+    const declaredIds = this.extensionDeclaredConnectors[item.ref.id] || [];
+    return connectorsHostedByExtension(this.hubConnectors, item.ref.id, declaredIds);
   }
 
   @Computed get degradedSources(): HarmonyIntegrationSourceStatus[] {
@@ -444,7 +478,7 @@ export struct IntegrationsV2Page {
             }
             .width('100%')
 
-            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+            Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
               ForEach((this.detail?.item || this.selectedItem).capabilities, (cap: HarmonyIntegrationCapability) => {
                 PersonaStatusPill({
                   label: tr('integrations_v2_filter_' + cap),
@@ -564,7 +598,7 @@ export struct IntegrationsV2Page {
               .width('100%')
 
               if (section.configuration_groups.length > 0) {
-                Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                   ForEach(section.configuration_groups, (group: string) => {
                     Text(group)
                       .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
@@ -695,6 +729,8 @@ export struct IntegrationsV2Page {
               .backgroundColor(Color.Transparent)
               .layoutWeight(1)
               .onChange((val: string) => { this.query = val; })
+              .onFocus(() => { this.updateTextFocus(true); })
+              .onBlur(() => { this.updateTextFocus(false); })
               .id('integrations.v2.search')
           }
           .layoutWeight(1)
@@ -720,7 +756,7 @@ export struct IntegrationsV2Page {
       }
 
       ListItem() {
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+        Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
           ForEach(HARMONY_INTEGRATION_FILTERS.slice(), (key: HarmonyIntegrationFilterKey) => {
             Button(this.filterLabel(key), { type: ButtonType.Capsule })
               .constraintSize({ minHeight: Tokens.controlBar })
@@ -735,7 +771,7 @@ export struct IntegrationsV2Page {
                 this.filter = key;
               })
               .id('integrations.v2.filter.' + key)
-          }, (key: HarmonyIntegrationFilterKey) => key + ':' + (this.catalog ? String(countForIntegrationFilter(this.catalog.counts, key)) : '0'))
+          }, (key: HarmonyIntegrationFilterKey) => key + ':' + this.filterLabel(key))
         }
         .width('100%')
       }
@@ -813,7 +849,7 @@ export struct IntegrationsV2Page {
                         }
                         .width('100%')
 
-                        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                        Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                           ForEach(item.capabilities, (cap: HarmonyIntegrationCapability) => {
                             Text(tr('integrations_v2_filter_' + cap))
                               .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))

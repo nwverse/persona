@@ -138,7 +138,7 @@
     },
     {
       "name": "removal_machine_restart_required",
-      "value": "已移除电脑。请在该电脑上重启节点服务以完成清理。"
+      "value": "已移除电脑。请重启 Hub 以完成清理。"
     },
     {
       "name": "removal_machine_removed_toast",

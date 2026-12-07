@@ -138,7 +138,7 @@
     },
     {
       "name": "removal_machine_restart_required",
-      "value": "Computer removed. Restart the node service on that computer to finish cleanup."
+      "value": "Computer removed. Restart the Hub to finish removing it from hub.json."
     },
     {
       "name": "removal_machine_removed_toast",

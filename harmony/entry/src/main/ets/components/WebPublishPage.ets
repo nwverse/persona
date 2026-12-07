@@ -25,7 +25,8 @@ import {
   parseWebPublishVersion,
   permanentDeleteArtifactPath,
   validatedPreviewURL,
-  validatedPublishedURL
+  validatedPublishedURL,
+  webPublishLifetimeDays
 } from '../core/WebPublish';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
@@ -75,6 +76,24 @@ export struct WebPublishPage {
   @Local private uploadOpen: boolean = false;
   private mounted: boolean = false;
   private reqSeq: number = 0;
+  private focusedInputCount: number = 0;
+
+  private updateTextFocus(focused: boolean): void {
+    if (focused) {
+      this.focusedInputCount++;
+      nativeEnvironment.enterTextInput();
+    } else if (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
+
+  private releaseTextFocus(): void {
+    while (this.focusedInputCount > 0) {
+      this.focusedInputCount--;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -84,6 +103,7 @@ export struct WebPublishPage {
   aboutToDisappear(): void {
     this.mounted = false;
     this.reqSeq++;
+    this.releaseTextFocus();
   }
 
   private async loadAll(): Promise<void> {
@@ -158,8 +178,8 @@ export struct WebPublishPage {
     this.errorText = '';
     try {
       const body = Wire.payload(
-        ['expected_revision', 'content_sha256', 'expires_in_days', 'auto_update'],
-        [draft.revision, draft.contentSha256, this.draftLifetime, this.draftAutoUpdate]
+        ['expected_revision', 'content_sha256', 'confirmed', 'expires_in_days', 'auto_update'],
+        [draft.revision, draft.contentSha256, true, webPublishLifetimeDays(this.draftLifetime), this.draftAutoUpdate]
       );
       await this.model.repo().call(
         '/api/v1/artifact-drafts/' + encodeURIComponent(draft.id) + '/publish',
@@ -240,6 +260,7 @@ export struct WebPublishPage {
       const path = '/api/v1/artifact-drafts' + (queryParams.length ? '?' + queryParams.join('&') : '');
       const res = await this.model.repo().uploadArtifactDraft(path, bytes, contentType);
       const parsed = parseWebPublishDraft(Wire.object(res, 'draft'), Wire.text(res, 'preview_url'));
+      this.releaseTextFocus();
       this.uploadOpen = false;
       this.uploadTitle = '';
       this.uploadSummary = '';
@@ -340,7 +361,7 @@ export struct WebPublishPage {
       await this.model.repo().call(
         '/api/v1/artifacts/' + encodeURIComponent(artifact.id),
         'PATCH',
-        Wire.payload(['expected_revision', 'auto_update'], [artifact.revision, nextVal]),
+        Wire.payload(['expected_revision', 'auto_update_enabled'], [artifact.revision, nextVal]),
         util.generateRandomUUID()
       );
       Haptics.selection();
@@ -394,7 +415,7 @@ export struct WebPublishPage {
       await this.model.repo().call(
         '/api/v1/artifacts/' + encodeURIComponent(artifact.id) + '/republish',
         'POST',
-        Wire.payload(['expected_revision', 'expires_in_days'], [artifact.revision, '7d']),
+        Wire.payload(['expected_revision', 'expires_in_days'], [artifact.revision, 7]),
         util.generateRandomUUID()
       );
       Haptics.success();
@@ -555,7 +576,18 @@ export struct WebPublishPage {
                   .borderRadius(Tokens.radiusControl)
                   .width('100%')
               }, (w: WebPublishWarning, idx: number) => w.kind + ':' + w.file + ':' + String(idx))
-              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+              ForEach(this.activeDraft.fallbackReasons.slice(), (reason: string, idx: number) => {
+                Text(reason)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.working)
+                  .padding(Tokens.spaceS)
+                  .backgroundColor(Colors.workingWash)
+                  .borderRadius(Tokens.radiusControl)
+                  .width('100%')
+              }, (reason: string, idx: number) => reason + ':' + String(idx))
+              Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                 ForEach(['1d', '7d', '30d', 'long_term'], (lt: string) => {
                   Button(tr('web_publish_life_' + lt), { type: ButtonType.Capsule })
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -654,6 +686,8 @@ export struct WebPublishPage {
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusCapsule)
                 .onChange((v: string) => { this.query = v; })
+                .onFocus(() => { this.updateTextFocus(true); })
+                .onBlur(() => { this.updateTextFocus(false); })
                 .id('web_publish.search')
               Button(tr('web_publish_upload_action'), { type: ButtonType.Capsule })
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -663,7 +697,10 @@ export struct WebPublishPage {
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .backgroundColor(Colors.action)
                 .fontColor(Colors.onAction)
-                .onClick(() => { this.uploadOpen = !this.uploadOpen; })
+                .onClick(() => {
+                  if (this.uploadOpen) this.releaseTextFocus();
+                  this.uploadOpen = !this.uploadOpen;
+                })
                 .id('web_publish.upload_toggle')
             }.width('100%')
 
@@ -677,6 +714,8 @@ export struct WebPublishPage {
                   .backgroundColor(Colors.control)
                   .borderRadius(Tokens.radiusControl)
                   .onChange((v: string) => { this.uploadTitle = v; })
+                  .onFocus(() => { this.updateTextFocus(true); })
+                  .onBlur(() => { this.updateTextFocus(false); })
                 TextInput({ text: this.uploadSummary, placeholder: tr('web_publish_summary_hint') })
                   .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -685,6 +724,8 @@ export struct WebPublishPage {
                   .backgroundColor(Colors.control)
                   .borderRadius(Tokens.radiusControl)
                   .onChange((v: string) => { this.uploadSummary = v; })
+                  .onFocus(() => { this.updateTextFocus(true); })
+                  .onBlur(() => { this.updateTextFocus(false); })
                 Button(tr('web_publish_choose_bundle'), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('buttonPrimary'))
@@ -703,7 +744,7 @@ export struct WebPublishPage {
               .borderRadius(PhoneStyle.cardRadius)
             }
 
-            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+            Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
               ForEach(['all', 'active', 'expired', 'revoked'], (fk: string) => {
                 Button(tr('web_publish_filter_' + fk), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -840,7 +881,7 @@ export struct WebPublishPage {
                     }.width('100%')
                   }
 
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+                  Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
                     if (item.effectiveStatus === 'active' && item.url) {
                       Button(tr('open'), { type: ButtonType.Capsule })
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))

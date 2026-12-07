@@ -9,8 +9,8 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
-import { canDeleteAssistantConversation, isDeletedConversation } from '../core/RemovalRules';
-import { confirmAndDeleteAssistantConversation } from './RemovalActions';
+import { isDeletedConversation } from '../core/RemovalRules';
+import { canDeleteConversationRecord, confirmAndDeleteAssistantConversation } from './RemovalActions';
 
 @ComponentV2
 export struct AssistantDetailPage {
@@ -165,22 +165,7 @@ export struct AssistantDetailPage {
   }
 
   private canDeleteCurrentConversation(): boolean {
-    const row = this.selectedConversation();
-    if (!row) return false;
-    const data = row.data();
-    const sid = row.session || row.id;
-    const isMain = sid === this.model.mainId && (!this.model.mainMachineId || row.machine === this.model.mainMachineId);
-    return canDeleteAssistantConversation(this.model.features, {
-      conversationId: sid,
-      kind: row.kind,
-      isMain,
-      isBackgroundSupervisor: Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor'),
-      isDirectionLead: Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead',
-      state: row.state || Wire.text(data, 'state'),
-      working: Wire.bool(data, 'working') || Wire.bool(data, 'background_working'),
-      queued: Wire.bool(data, 'queued'),
-      deleted: isDeletedConversation(data)
-    }, this.model.demo);
+    return canDeleteConversationRecord(this.model, this.selectedConversation());
   }
 
   build() {

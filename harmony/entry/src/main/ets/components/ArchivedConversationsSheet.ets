@@ -1,9 +1,9 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { sidebarConversationTitle } from '../models/AssistantRecentChats';
-import { canDeleteAssistantConversation, isDeletedConversation } from '../core/RemovalRules';
+import { isDeletedConversation } from '../core/RemovalRules';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
-import { confirmAndDeleteAssistantConversation } from './RemovalActions';
+import { canDeleteConversationRecord, confirmAndDeleteAssistantConversation } from './RemovalActions';
 import { IconActions } from '../design/IconActions';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -263,23 +263,7 @@ export struct ArchivedConversationsSheet {
   }
 
   private canDeleteConversationRow(row: ResourceRow): boolean {
-    const data = row.data();
-    const sid = this.rowSessionId(row);
-    const isMain = sid === this.model.mainId && (!this.model.mainMachineId || row.machine === this.model.mainMachineId);
-    const isBgSup = Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor');
-    const isDirLead = Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead';
-    return canDeleteAssistantConversation(this.model.features, {
-      conversationId: sid,
-      kind: 'conversation',
-      isMain,
-      isBackgroundSupervisor: isBgSup,
-      isDirectionLead: isDirLead,
-      state: Wire.text(data, 'state'),
-      busy: this.isBusy(row),
-      working: Wire.bool(data, 'working') || Wire.bool(data, 'background_working'),
-      queued: Wire.bool(data, 'queued'),
-      deleted: isDeletedConversation(data)
-    }, this.model.demo);
+    return canDeleteConversationRecord(this.model, row, this.isBusy(row));
   }
 
   @Builder rowContextMenu(row: ResourceRow, isAgent: boolean = false) {

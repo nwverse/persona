@@ -60,6 +60,7 @@ export struct TerminalsSheet {
   @Local private hosts: PaneHost[] = [];
   @Local private rows: TerminalDirectoryRow[] = [];
   @Local private spaces: PaneSpace[] = [];
+  @Local private homeWorkspaceIds: string[] = [];
   @Local private hasHomeSpace: boolean = false;
   @Local private homeShellCount: number = 0;
   @Local private filterKind: 'all' | 'agent' | 'plain' | 'finished' = 'all';
@@ -110,8 +111,12 @@ export struct TerminalsSheet {
 
   private spaceLabelFor(row: TerminalDirectoryRow): string {
     if (!row.pane.workspace_id) return '';
+    if (this.homeWorkspaceIds.includes(row.pane.workspace_id)) {
+      return tr('home_terminal_my_terminals');
+    }
     const found = this.spaces.find((s: PaneSpace) => s.id === row.pane.workspace_id && s.kind === row.host);
-    return found ? (found.label || found.cwd) : row.pane.workspace_id;
+    if (!found) return row.pane.workspace_id;
+    return found.label === 'Persona ~/' ? tr('home_terminal_my_terminals') : (found.label || found.cwd);
   }
 
   private rowDisplayTitle(row: TerminalDirectoryRow): string {
@@ -128,6 +133,16 @@ export struct TerminalsSheet {
       if (!this.mounted || seq !== this.loadSeq || !this.model.owns(gen, scope)) return;
       const parsed = parsePanesResponse(raw);
       const homeSpace = parseHomeTerminalSpace(raw);
+      const nextHomeIds: string[] = [];
+      for (const host of Wire.rows(raw, 'hosts')) {
+        for (const ws of Wire.rows(host, 'workspaces')) {
+          if (Wire.text(ws, 'role') === 'home') {
+            const wsId = Wire.text(ws, 'id');
+            if (wsId && !nextHomeIds.includes(wsId)) nextHomeIds.push(wsId);
+          }
+        }
+      }
+      this.homeWorkspaceIds = nextHomeIds;
       this.hasHomeSpace = homeSpace.available;
       this.homeShellCount = homeSpace.shells.length;
       this.hosts = parsed.hosts;

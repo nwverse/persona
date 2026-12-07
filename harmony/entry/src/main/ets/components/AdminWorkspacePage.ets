@@ -12,8 +12,8 @@ import type {
   HubUpdateSource
 } from '../core/WebPublish';
 import {
-  buildHubCheckPayload,
   buildHubUpdateSourcePayload,
+  canShowHubUpdateSourcePicker,
   formatWebPublishBytes,
   hubShortCommit,
   hubSourceOptions,
@@ -389,20 +389,11 @@ export struct AdminWorkspacePage {
   private confirmHubCheck(): void {
     const path = '/api/v1/hub/update/check', snapshot = this.workspace.capture(path);
     const detail = Wire.bool(this.workspace.hubUpdate, 'auto') ? 'admin_hub_check_auto_note' : 'admin_hub_check_note';
-    const src = parseHubUpdateSource(this.workspace.hubUpdate);
     this.confirmWrite('admin_hub_check', this.model.profile.name, path, snapshot,
       () => {
-        const body = buildHubCheckPayload(src);
-        if (Object.keys(body).length > 0) {
-          this.model.repo().call(path, 'POST', body).then((res: Record<string, Object>) => {
-            if (this.workspace.admits(snapshot)) {
-              this.workspace.hubUpdate = res;
-              this.workspace.refresh().catch(() => undefined);
-            }
-          }).catch(() => undefined);
-        } else {
-          this.workspace.checkHubUpdate(snapshot).then((ok: boolean) => { if (ok && this.workspace.admits(snapshot)) this.workspace.refresh().catch(() => undefined); }).catch(() => undefined);
-        }
+        this.workspace.checkHubUpdate(snapshot).then((ok: boolean) => {
+          if (ok && this.workspace.admits(snapshot)) this.workspace.refresh().catch(() => undefined);
+        }).catch(() => undefined);
       }, detail);
   }
 
@@ -1869,36 +1860,38 @@ export struct AdminWorkspacePage {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary).width('100%')
-          Row({ space: Tokens.gap }) {
-            Text(tr('hub_update_source_label')).layoutWeight(1)
-              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('bodyUi'))
-              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .fontColor(Colors.ink)
-          }.width('100%')
-          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-            ForEach(hubSourceOptions(this.workspace.hubUpdate), (opt: HubSourceOption) => {
-              Button(tr(opt.titleKey), { type: ButtonType.Capsule })
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .backgroundColor(opt.selected ? Colors.action : Colors.control)
-                .fontColor(opt.selected ? Colors.onAction : (opt.enabled ? Colors.ink : Colors.secondary))
+          if (canShowHubUpdateSourcePicker(this.workspace.hubUpdate)) {
+            Row({ space: Tokens.gap }) {
+              Text(tr('hub_update_source_label')).layoutWeight(1)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink)
+            }.width('100%')
+            Flex({ wrap: FlexWrap.Wrap, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+              ForEach(hubSourceOptions(this.workspace.hubUpdate), (opt: HubSourceOption) => {
+                Button(tr(opt.titleKey), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(opt.selected ? Colors.action : Colors.control)
+                  .fontColor(opt.selected ? Colors.onAction : (opt.enabled ? Colors.ink : Colors.secondary))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .enabled(opt.enabled && !this.savingHubSource && !this.workspace.hubUpdateWorking() && this.writeAllowed())
+                  .onClick(() => { void this.switchHubUpdateSource(opt.source); })
+                  .id('admin.hub_update.source.' + opt.source)
+              }, (opt: HubSourceOption) => opt.source + ':' + (opt.selected ? '1' : '0') + ':' + (opt.enabled ? '1' : '0'))
+            }.width('100%')
+            if (parseHubDevelopment(this.workspace.hubUpdate) && !parseHubDevelopment(this.workspace.hubUpdate)!.configured && parseHubDevelopment(this.workspace.hubUpdate)!.why) {
+              Text(parseHubDevelopment(this.workspace.hubUpdate)!.why)
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .enabled(opt.enabled && !this.savingHubSource && !this.workspace.hubUpdateWorking() && this.writeAllowed())
-                .onClick(() => { void this.switchHubUpdateSource(opt.source); })
-                .id('admin.hub_update.source.' + opt.source)
-            }, (opt: HubSourceOption) => opt.source + ':' + (opt.selected ? '1' : '0') + ':' + (opt.enabled ? '1' : '0'))
-          }.width('100%')
-          if (parseHubDevelopment(this.workspace.hubUpdate) && !parseHubDevelopment(this.workspace.hubUpdate)!.configured && parseHubDevelopment(this.workspace.hubUpdate)!.why) {
-            Text(parseHubDevelopment(this.workspace.hubUpdate)!.why)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
-              .width('100%')
-              .id('admin.hub_update.source.why')
+                .fontColor(Colors.secondary)
+                .width('100%')
+                .id('admin.hub_update.source.why')
+            }
           }
           Row({ space: Tokens.gap }) {
             Text(tr('admin_auto_update')).layoutWeight(1)
