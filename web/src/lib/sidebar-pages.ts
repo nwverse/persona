@@ -17,9 +17,10 @@ import { useSyncExternalStore } from "react";
 
 const KEY = "sidebar.pages";
 
-/** Everyday pages that stay in the sidebar list by default (unless moved to a group or put under More): To-dos, and
- *  Tasks and Personal To-dos, the two that take its place when it splits (lib/todos-split.ts, #24893). */
-export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox", "todos", "tasks", "personal-todos"]);
+/** Everyday built-in pages that stay in the sidebar list by default (unless moved to a group or put under More). A page
+ *  can also be one by itself (`top`): Tasks and Personal To-dos while they stand in To-dos' place (lib/todos-split.ts,
+ *  #24893). */
+export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox", "todos"]);
 
 /** How many extension pages the list takes before the next ones wait under More (the user's own choices aside). */
 export const EXTENSION_CAP = 3;
@@ -79,13 +80,13 @@ export function ordered(keys: readonly string[], order: readonly string[]): stri
 }
 
 /** A page entry (or bare key) accepted by `inList`. */
-export type SidebarPageLike = string | { k: string; group?: { id: string; title: string } };
+export type SidebarPageLike = string | { k: string; group?: { id: string; title: string }; top?: boolean };
 
 /** Whether each page is in the sidebar list rather than waiting under More: explicit hidden/shown choices win, then a
  *  page assigned to a valid group stays in the list, then `TOP_PAGES`, then extension pages whose manifest names an
  *  active group while fewer than `EXTENSION_CAP` extension pages are in the list (counted in the order shown). */
 export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): Set<string> {
-  const items = pages.map((p) => (typeof p === "string" ? { k: p } : p));
+  const items: { k: string; group?: { id: string; title: string }; top?: boolean }[] = pages.map((p) => (typeof p === "string" ? { k: p } : p));
   const ids = new Set(pageGroups(items, prefs).map((g) => g.id));
   const shown = new Set(prefs.shown);
   const hidden = new Set(prefs.hidden);
@@ -98,7 +99,7 @@ export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): 
   for (const p of items) {
     const { k } = p;
     if (hidden.has(k)) continue;
-    if (shown.has(k) || placed(k) || TOP_PAGES.has(k)) {
+    if (shown.has(k) || placed(k) || TOP_PAGES.has(k) || p.top) {
       out.add(k);
     } else if (isExtensionPage(k) && p.group && ids.has(p.group.id) && extensions < EXTENSION_CAP) {
       out.add(k);

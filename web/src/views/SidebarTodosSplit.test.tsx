@@ -92,8 +92,10 @@ describe.runIf(withPersonalTodos)("To-dos split into Personal To-dos and Tasks",
   });
 
   it("keeps To-dos while the Personal To-dos module is not there yet", async () => {
-    const { all } = await render(["tasks_contracts_v1", "modules"]);
+    const { all, more } = await render(["tasks_contracts_v1", "modules"]);
     expect(keys(all)).toEqual(expect.arrayContaining(["todos", "tasks"]));
+    // where it waited before: under More
+    expect(keys(more)).toContain("tasks");
     expect(keys(all)).not.toContain("personal-todos");
     expect(all.find((p) => p.k === "todos")!.badge).toBe(2);
     expect(all.find((p) => p.k === "tasks")!.badge).toBeUndefined();
