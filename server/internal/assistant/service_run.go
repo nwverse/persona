@@ -61,6 +61,8 @@ func (s *Service) Run(ctx context.Context) {
 	go s.placementFallbackLoop(ctx)        // plan tasks waiting for automatic machine placement (placement_queue.go)
 	// The leaders' tasks that got stuck (leader_reports.go).
 	go s.leaderReportsLoop(ctx)
+	// OpenRouter's list prices for models the catalog has none for, daily (models/models_reference_prices.go).
+	go s.models().ReferencePricesLoop(ctx)
 	go s.models().HealthLoop(ctx) // each machine's launchers (launcher_health.go)
 	go s.repoMirrorSyncLoop(ctx)  // opt-in low-frequency managed bare repository mirrors (repo_mirrors.go)
 	go s.instructionsLoop(ctx)    // the CLAUDE.md on the assistant's machine (start.go)
