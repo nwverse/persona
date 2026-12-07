@@ -5,7 +5,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -140,6 +142,61 @@ func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 		return got != nil && got.Answer != nil && got.Answer.Delivery == decisionAnswerSent
 	})
 	assertDecisionRecorded(t, restarted, database, todo.ID, a)
+}
+
+func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
+	s, f, todo, database, a := recordedDecisionFixture(t)
+	text := "Use the smaller rollout and watch the error budget"
+	round := viewRound(t, s, todo.ID, askDecisionPrefix)
+	body := map[string]string{"text": text}
+	raw, _ := json.Marshal(body)
+	failSends(f, errors.New("temporary network break"))
+	rec := answerTodoAsk(s, todo.ID, askDecisionPrefix+round, string(raw))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("record text: %d %s", rec.Code, rec.Body)
+	}
+	if got := askOf(s, todo.ID).Answer; got == nil || got.Answer != "" || got.Delivery != decisionAnswerPending {
+		t.Fatalf("free-text receipt: %+v", got)
+	}
+	failSends(f, nil)
+	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
+		t.Fatal(err)
+	}
+	assertDecisionRecorded(t, s, database, todo.ID, a)
+	feedBody, rawBody := latestRoutedForTodo(t, s, todo.Origin, todo.ID)
+	if feedBody.Text != text || feedBody.Relay != "" || feedBody.Answer != "" {
+		t.Fatalf("retry changed the owner's words into a relay: %+v", feedBody)
+	}
+	if _, found := rawBody["relay"]; found {
+		t.Fatalf("direct retry feed has relay marker: %v", rawBody)
+	}
+}
+
+func TestRecordedRecoverySkipsASendAlreadyInFlight(t *testing.T) {
+	s, f, todo, _, _ := recordedDecisionFixture(t)
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	f.mu.Lock()
+	f.beforeSend = func() {
+		close(inFlight)
+		<-release
+	}
+	f.mu.Unlock()
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- answerAsk(s, todo.ID, map[string]string{}) }()
+	<-inFlight
+	// The periodic sweep must not be able to claim this round while its first send is still blocked.
+	key := decisionAnswerSendKey(todo.ID, askOf(s, todo.ID).AskedAt)
+	if s.beginDecisionAnswerSend(key) {
+		s.endDecisionAnswerSend(key)
+		close(release)
+		t.Fatal("recovery could claim a round whose initial send is still in flight")
+	}
+	close(release)
+	if rec := <-done; rec.Code != http.StatusOK {
+		t.Fatalf("first send: %d %s", rec.Code, rec.Body)
+	}
 }
 
 var _ = time.Second

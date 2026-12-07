@@ -248,6 +248,10 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if err := s.finishDecisionAnswerRecord(ctx, id, *a, row, at, inserted); err != nil {
 		return acceptResult{}, "", err
 	}
+	if !s.beginDecisionAnswerSend(decisionAnswerSendKey(id, a.AskedAt)) {
+		return acceptResult{taken: true, delivery: "pending"}, row.ID, nil
+	}
+	defer s.endDecisionAnswerSend(decisionAnswerSendKey(id, a.AskedAt))
 	result, err := s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
 	return result, row.ID, err
 }
@@ -404,51 +408,32 @@ func (s *Service) runDecisionAnswerDelivery(ctx context.Context, id string, aske
 	return true, err
 }
 
-// deliverRecordedDecision retries only the exact answer already committed to the ask. relayToTask derives the stable
-// client_msg_id from the round and text; an unknown outcome is reconciled by sendToTaskAgent before it is retried.
+// deliverRecordedDecision retries the exact committed answer through the same route as the first attempt. In
+// particular, free-text answers use the direct owner route; they must not become hub-relayed capsules on retry.
 func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedAt time.Time) error {
 	a, err := s.storedDecisionAnswer(ctx, id, askedAt.Format(timeKeyLayout))
 	if err != nil || a == nil || a.Answer == nil || a.Answer.Delivery != decisionAnswerPending {
 		return err
 	}
-	t, ok := s.todoNow(id)
-	if !ok {
-		return db.ErrTodoNotFound
-	}
-	receipt := *a.Answer
-	if receipt.NeedsReconcile {
+	if a.Answer.NeedsReconcile {
 		seen, unknown, echoErr := s.decisionAnswerEcho(ctx, id, a)
 		if echoErr != nil || unknown {
 			return echoErr
 		}
 		if seen {
+			receipt := *a.Answer
 			receipt.Delivery, receipt.NeedsReconcile, receipt.LastError = decisionAnswerSent, false, ""
 			return s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt)
 		}
 	}
-	sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
-	item, sendErr := s.relayToTask(sendCtx, t.Origin, id, receipt.RelayText, receipt.Answer, func(cur Todo) bool {
-		return cur.DoneAt == nil && !acceptAskStale(a, cur)
-	})
-	if sendErr == nil {
-		receipt.Delivery = decisionAnswerSent
-		receipt.LastError = ""
-		receipt.NeedsReconcile = false
-		receipt.FeedItemID = item.ID
-		return s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt)
+	result, err := s.deliverDecisionAnswerOnce(ctx, id, askedAt)
+	if err != nil {
+		return err
 	}
-	s.logf("task %s: recorded conclusion to agent: %v", id, sendErr)
-	if decisionWaitsForSupervisor(sendErr) {
-		result, handoffErr := s.decisionNotDelivered(ctx, id, askedAt, receipt.Choice, sendErr)
-		if handoffErr != nil {
-			return handoffErr
-		}
-		receipt.Delivery = decisionAnswerNone
-		receipt.LastError = decisionNotDeliveredReason(result.undelivered, s.botLang(ctx))
-		return s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt)
+	if result.delivery == "pending" || result.delivery == "blocked" {
+		return nil // the receipt holds the outcome; the next sweep or explicit owner retry may resume it
 	}
-	receipt.LastError = clip(oneLine(sendErr.Error()), 300)
-	return s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt)
+	return nil
 }
 
 func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt) error {
