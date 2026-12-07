@@ -87,6 +87,9 @@ func taskTerminalProcess(ctx context.Context, route herdrRoute) (int, string) {
 // resumes and launcher switches while the node checks and closes the pane.
 func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerminal, authorize func() bool) string {
 	const skipped = devicewire.TaskTerminalSkipped
+	if agentTerminalGrace() <= 0 {
+		return skipped
+	}
 	id := target.SessionID
 	if !validID(id) || !validID(target.Token) || target.PID <= 0 || target.Process == "" {
 		return skipped
