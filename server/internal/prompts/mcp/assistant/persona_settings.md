@@ -1,9 +1,10 @@
-List keys/inputs; get reads one: inbox sorting/task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. set/add/remove: before→after; wait for phone approval. Enter secrets there, never in chat. Change only asked settings.
+Read/change Persona settings (inbox, 关于我, launcher, mail, exclusions, extensions). `list` shows keys; `get` reads one; `set`/`add`/`remove` ask phone approval (secrets there, never in chat). Batch changes (incl. `tasks.trust`) via `changes`/`batch` in one card (omit single-item fields); for `model_led`, `get` `assistant.model_led_bundle` first. Change only what was asked.
 
-Model groups model_config.{kb,inbox.triage,agent.delegate,translate}: get: effective binding/revision, compatible purpose.provider_ids. set/test use one listed provider ID. Provider changes clear model/effort/permission mode. test checks connection only (no approval/save); offline/unverified providers may still be saved.
+Model groups (`model_config.{kb,inbox.triage,agent.delegate,translate}`): `get` returns binding, revision, `purpose.provider_ids`; `set`/`test` take a listed provider ID (provider change clears model/effort/permission mode; `test` checks connectivity only).
 
-assistant.agent_communication defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of assistant.standing_authorizations at current revision. Fields: machine_id, absolute directory, actions[merge,push,deploy-test,deploy-production,send,delete,spend], conditions, exact user quote, source, reversible. Keep unchanged IDs; replace via remove+ID-less add. Never invent quotes/expand scope. Auto-answer only independently verifiable conditions, never tool permissions. Revoke in Settings.
-Agent messages: messages={channel,identity:user|bot,scenario:assistant_message,target:"agent_communication",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}; actions[send],reversible=true,conditions[],machine_id/directory:"". Task end sooner.{{if .SettingsV2}}
+`assistant.agent_communication` defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of `assistant.standing_authorizations` at current revision. Delegation grants use `messages={channel,identity:user|bot,scenario:assistant_message,target:"agent_communication",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}`; actions `[send]`, reversible, no conditions and empty machine/directory. Task end sooner.
+
+`assistant.standing_authorizations`: main chat only, current revision, phone approval. Fields: `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact `quote`, `source`, `reversible`. Keep unchanged grants by ID; replace via remove+add without ID. Never invent quotes/expand scope; auto-answers need verifiable conditions. Revoke in Settings; never auto-approve tool permissions.{{if .SettingsV2}}
 
 {{if eq .Lang "ja"}}ブラウザーやデスクトップアプリの設定は `list` と `scope: "device"` で対象とキーを確認し、選んだ `target` を `get`、`set`、または一項目の `reset` に渡します。変更の前に所有者が確認します。 `ok` は端末から読み取った結果です。 `offline` は対象に接続できず、 `user_gesture_required` は対象で本人の操作が必要です。 `conflict` は確認後に値が変わったことを示します。 `unconfirmed` の時は再試行の前に値を確認してください。{{else if or (eq .Lang "") (eq .Lang "zh-Hans")}}浏览器或桌面应用的设置先用 `list` 和 `scope: "device"` 查找在线目标及键，再将选定的 `target` 用于 `get`、`set` 或单项 `reset`。变更须经所有者确认。 `ok` 表示查验了设备上的值，`offline` 表示目标不在线，`user_gesture_required` 表示需要在目标端手动操作，`conflict` 表示当前值已变动。遇到 `unconfirmed` 时先查验当前值再重试。{{else}}For browser or desktop preferences, use `list` with `scope: "device"` to find live targets and keys, then pass the selected `target` to `get`, `set` or a one-key `reset`. The owner confirms changes. `ok` includes the read-back value. Explain `offline`, `user_gesture_required` or `conflict` to the user. For `unconfirmed`, read the current value before retrying.{{end}}{{end}}{{template "shared/mcp_language" .}}
 
@@ -13,12 +14,12 @@ Agent messages: messages={channel,identity:user|bot,scenario:assistant_message,t
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["list", "get", "set", "test", "add", "remove"{{if .SettingsV2}}, "reset"{{end}}],
+      "enum": ["list", "get", "set", "test", "add", "remove", "batch"{{if .SettingsV2}}, "reset"{{end}}],
       "description": "default list"
     },
     "key": {
       "type": "string",
-      "description": "Key from list"
+      "description": "key from list"
     },{{if .SettingsV2}}
     "scope": {
       "type": "string",
@@ -39,18 +40,34 @@ Agent messages: messages={channel,identity:user|bot,scenario:assistant_message,t
     },{{end}}
     "value": {
       "type": ["string", "number", "integer", "boolean", "object", "array", "null"],
-      "description": "set:value; test:provider ID; add:item from list"
+      "description": "new value, provider ID, or item"
     },
     "id": {
       "type": "string",
-      "description": "remove:ID from get"
+      "description": "remove item ID"
+    },
+    "changes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["action", "key"],
+        "properties": {
+          "action": {"type": "string", "enum": ["set", "add", "remove"]},
+          "key": {"type": "string"},
+          "value": {"type": ["string", "number", "integer", "boolean", "object", "array", "null"]},
+          "id": {"type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "description": "atomic batch changes in one card"
     },
     "reason": {
       "type": "string"
     },
     "user_quote": {
       "type": "string",
-      "description": "Exact owner's words; never invent"
+      "description": "exact owner words; never invent"
     }
   },
   "additionalProperties": false

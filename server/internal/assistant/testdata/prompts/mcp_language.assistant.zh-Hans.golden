@@ -210,7 +210,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake yourself later with `prompt`; `new_conversation: true` uses its own chat. Wakes reset message hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. For repeats set `every` (5m-7d) once (never chain) or 5-field `cron` in user's zone (\u003e=5m; @hourly/@daily/@weekly/@monthly/@yearly; 0/7=Sun, day OR; check next runs). `until` cannot be a bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode stays user's. `fresh_each_run: true` starts a new chat each run with state note.\n\nFor recurring work on a supervised to-do, pass `todo_id` (don't guess; omit keeps, \"\" clears; one-shots refuse). From run 2, progress is new Agent answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`. Recurring paths (`every`, `cron`, promoting a one-off, or editing a repeating task) run directly only when owner explicitly asked this turn (`user_requested: true`, server-verified); inferred, unattended, or cross-turn calls show a phone confirmation card (75s wait, card stays pending). One-offs need no card.",
+    "description": "Wake yourself later with `prompt`; `new_conversation: true` uses its own chat. Wakes reset message hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. For repeats set `every` (5m-7d) once (never chain) or 5-field `cron` in user's zone (\u003e=5m; @hourly/@daily/@weekly/@monthly/@yearly; 0/7=Sun, day OR; check next runs). `until` cannot be a bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode stays user's. `fresh_each_run: true` starts a new chat each run with state note.\n\nFor recurring work on a supervised to-do, pass `todo_id` (don't guess; omit keeps, \"\" clears; one-shots refuse). From run 2, progress is new Agent answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds that ask (no signal either) only while the to-do's `waiting_kind` is `external` (quota queue, stock, remote build), up to 72h. Recurring paths (`every`, `cron`, promoting a one-off, or editing a repeating task) run directly only when owner explicitly asked this turn (`user_requested: true`, server-verified); inferred, unattended, or cross-turn calls show a phone confirmation card (75s wait, card stays pending). One-offs need no card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -219,6 +219,14 @@
       "properties": {
         "todo_id": {
           "type": "string"
+        },
+        "stall_policy": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "keep_waiting"
+          ],
+          "description": "needs todo_id; ask (default) or keep_waiting; omit keeps; a new todo_id resets"
         },
         "fresh_each_run": {
           "type": "boolean"
@@ -252,7 +260,7 @@
         },
         "wake_on": {
           "type": "object",
-          "description": "one-off only: wake on reply in chat, else at `at`",
+          "description": "one-off: wake on chat reply, else at `at`",
           "required": [
             "source",
             "chat"
@@ -261,6 +269,7 @@
             "source": {
               "type": "string",
               "enum": [
+                "lark",
                 "larkx",
                 "larkcli"
               ]
@@ -691,7 +700,7 @@
   },
   {
     "name": "agent_send",
-    "description": "Main only: `communication_scope` asks phone approval without dispatch; retry after approval without it, optionally with `communication_authorization_id`. Bind the exact Agent, recipients, topic and expiry within 24h; format: `assistant.standing_authorizations`. Grants: `agent_communication`. Never invent consent.\n\nBusy Agents may queue. resume/resume_why resume stopped or unknown Agents; user/exit stops need owner's Resume. Compact full contexts first; unused branches start on first send. /exit or /quit stops, keeps tab; only owner closes other chats' Agents. Unrelated work: agent_start; ask_user if unsure.\n\nNew work: done_when in text; give task unless already your open task. Keep own title/update criteria; scope changes restart user_check. Other titles/owners refused; failed sends create no task. Replies omit task; blank fields omitted. Reuse Agent/task for same-feature follow-ups.\n\ndialog_open: dismiss_notice only for Enter-only notices; permissions/pickers need user or interaction_answer.\nUse handoff for your stopped to-do; node ack starts result wait. Resume its open unassigned todo_id, never task.\nwait_seconds observes up to 50s after dispatch. Inline observation: completed=this input's reply; question=pending interaction_id; timeout/cancelled/unavailable/interrupted/failed plus known input/session IDs. Never answers questions, accepts tasks, resends or cancels. Normal task_review applies; older nodes may time out instead of returning unrelated replies.",
+    "description": "Main only: `communication_scope` asks phone approval without dispatch; retry after approval without it, optionally with `communication_authorization_id`. Bind the exact Agent, recipients, topic and expiry within 24h; format: `assistant.standing_authorizations`. Grants: `agent_communication`. Never invent consent.\n\nSend the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).\n\n`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out rather than return an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -723,11 +732,11 @@
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link; omit to skip."
+          "description": "Inbox ID to link to the task. Omit to skip linking."
         },
         "resume": {
           "type": "boolean",
-          "description": "Resume with context; text is first message"
+          "description": "resume this stopped agent with its context, text as its first message"
         },
         "resume_why": {
           "type": "string",
@@ -735,11 +744,11 @@
         },
         "todo_id": {
           "type": "string",
-          "description": "resume: own open unassigned to-do; omit for task adoption"
+          "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
         },
         "dismiss_notice": {
           "type": "boolean",
-          "description": "Enter-only notice, no options: press Enter before send; other dialogs refuse."
+          "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
         },
         "attachments": {
           "type": "array",
@@ -747,7 +756,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Only owner-given absolute image/file paths from this conversation; copy to Agent, append to text and update mentions."
+          "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
         },
         "handoff": {
           "type": "object",
@@ -784,7 +793,7 @@
             "object",
             "null"
           ],
-          "description": "New work: main/lead adopts first; null for reply",
+          "description": "new work: make it your supervised task first (main or a lead); null for a reply",
           "additionalProperties": false,
           "properties": {
             "title": {
@@ -797,11 +806,11 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable results: merged PR, sheet link, live answer"
+              "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
             },
             "expect_minutes": {
               "type": "integer",
-              "description": "Minutes from now; overrun without progress is stuck"
+              "description": "how long it should take from now; longer without progress counts as stuck"
             }
           }
         }
@@ -2144,7 +2153,7 @@
   },
   {
     "name": "persona_settings",
-    "description": "List keys/inputs; get reads one: inbox sorting/task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. set/add/remove: before→after; wait for phone approval. Enter secrets there, never in chat. Change only asked settings.\n\nModel groups model_config.{kb,inbox.triage,agent.delegate,translate}: get: effective binding/revision, compatible purpose.provider_ids. set/test use one listed provider ID. Provider changes clear model/effort/permission mode. test checks connection only (no approval/save); offline/unverified providers may still be saved.\n\nassistant.agent_communication defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of assistant.standing_authorizations at current revision. Fields: machine_id, absolute directory, actions[merge,push,deploy-test,deploy-production,send,delete,spend], conditions, exact user quote, source, reversible. Keep unchanged IDs; replace via remove+ID-less add. Never invent quotes/expand scope. Auto-answer only independently verifiable conditions, never tool permissions. Revoke in Settings.\nAgent messages: messages={channel,identity:user|bot,scenario:assistant_message,target:\"agent_communication\",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}; actions[send],reversible=true,conditions[],machine_id/directory:\"\". Task end sooner.",
+    "description": "Read/change Persona settings (inbox, 关于我, launcher, mail, exclusions, extensions). `list` shows keys; `get` reads one; `set`/`add`/`remove` ask phone approval (secrets there, never in chat). Batch changes (incl. `tasks.trust`) via `changes`/`batch` in one card (omit single-item fields); for `model_led`, `get` `assistant.model_led_bundle` first. Change only what was asked.\n\nModel groups (`model_config.{kb,inbox.triage,agent.delegate,translate}`): `get` returns binding, revision, `purpose.provider_ids`; `set`/`test` take a listed provider ID (provider change clears model/effort/permission mode; `test` checks connectivity only).\n\n`assistant.agent_communication` defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of `assistant.standing_authorizations` at current revision. Delegation grants use `messages={channel,identity:user|bot,scenario:assistant_message,target:\"agent_communication\",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}`; actions `[send]`, reversible, no conditions and empty machine/directory. Task end sooner.\n\n`assistant.standing_authorizations`: main chat only, current revision, phone approval. Fields: `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact `quote`, `source`, `reversible`. Keep unchanged grants by ID; replace via remove+add without ID. Never invent quotes/expand scope; auto-answers need verifiable conditions. Revoke in Settings; never auto-approve tool permissions.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2156,13 +2165,14 @@
             "set",
             "test",
             "add",
-            "remove"
+            "remove",
+            "batch"
           ],
           "description": "default list"
         },
         "key": {
           "type": "string",
-          "description": "Key from list"
+          "description": "key from list"
         },
         "value": {
           "type": [
@@ -2174,18 +2184,58 @@
             "array",
             "null"
           ],
-          "description": "set:value; test:provider ID; add:item from list"
+          "description": "new value, provider ID, or item"
         },
         "id": {
           "type": "string",
-          "description": "remove:ID from get"
+          "description": "remove item ID"
+        },
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "action",
+              "key"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "set",
+                  "add",
+                  "remove"
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "number",
+                  "integer",
+                  "boolean",
+                  "object",
+                  "array",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "atomic batch changes in one card"
         },
         "reason": {
           "type": "string"
         },
         "user_quote": {
           "type": "string",
-          "description": "Exact owner's words; never invent"
+          "description": "exact owner words; never invent"
         }
       },
       "additionalProperties": false
@@ -3582,12 +3632,17 @@
           "items": {
             "type": "object",
             "required": [
-              "criterion",
               "met"
             ],
             "properties": {
               "criterion": {
-                "type": "string"
+                "type": "string",
+                "description": "Exact text or unique prefix ending in … or ..."
+              },
+              "index": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based done_when index"
               },
               "met": {
                 "type": "boolean"
@@ -3599,7 +3654,6 @@
               "artifacts": {
                 "type": "array",
                 "maxItems": 8,
-                "description": "artifacts",
                 "items": {
                   "type": "object",
                   "required": [
@@ -3733,8 +3787,7 @@
             ],
             "properties": {
               "label": {
-                "type": "string",
-                "description": "label"
+                "type": "string"
               },
               "leads_to": {
                 "type": "string",
@@ -3809,8 +3862,7 @@
         },
         "deferred_scope": {
           "type": "string",
-          "maxLength": 600,
-          "description": "deferred scope"
+          "maxLength": 600
         },
         "follow_up_todo_id": {
           "type": "string",
@@ -3837,13 +3889,11 @@
                 "external_event",
                 "date",
                 "watch"
-              ],
-              "description": "wait kind"
+              ]
             },
             "target": {
               "type": "string",
-              "maxLength": 200,
-              "description": "wait target"
+              "maxLength": 200
             },
             "wake": {
               "type": "string",
@@ -3860,8 +3910,7 @@
             },
             "url": {
               "type": "string",
-              "maxLength": 2000,
-              "description": "URL"
+              "maxLength": 2000
             },
             "interaction_id": {
               "type": "string",
@@ -4011,6 +4060,7 @@
                 "source": {
                   "type": "string",
                   "enum": [
+                    "lark",
                     "larkx",
                     "larkcli"
                   ]
@@ -4028,7 +4078,7 @@
                   }
                 }
               },
-              "description": "someone_else: auto-wake on chat reply (from req in groups)"
+              "description": "someone_else: wake on reply (from req in groups)"
             },
             "reply": {
               "type": "object",

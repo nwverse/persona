@@ -7,6 +7,7 @@ import type { ErrorReport } from "./lib/extension-wire";
 
 let root: Root | undefined;
 let finishDiagnostics: (() => void) | undefined;
+let finishCatalog: (() => void) | undefined;
 let listen: ReturnType<typeof spyOnWindow>;
 let unlisten: ReturnType<typeof spyOnWindowRemoval>;
 let hub: { conn: string; features: string[] };
@@ -21,7 +22,7 @@ vi.mock("./lib/pwa", () => ({ startPWA: () => {} }));
 vi.mock("./app-after-render", () => ({}));
 vi.mock("./lib/dev-mode", () => ({ startDevMode: () => {} }));
 vi.mock("./ui/extension-theme-provider", () => ({ ExtensionThemeProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("./lib/api", () => ({ api: posted, ApiError: class extends Error {} }));
+vi.mock("./lib/api", async (load) => ({ ...await load<typeof import("./lib/api")>(), api: posted }));
 vi.mock("./lib/store", () => ({ getState: () => hub, subscribe: () => () => {} }));
 
 function spyOnWindow() {
@@ -74,6 +75,7 @@ class TestSocket extends EventTarget {
 beforeEach(() => {
   vi.resetModules();
   localStorage.clear();
+  history.replaceState(null, "", "/");
   document.body.innerHTML = '<div id="root"></div>';
   hub = { conn: "connecting", features: [] };
   posted.mockClear();
@@ -86,14 +88,49 @@ beforeEach(() => {
 afterEach(async () => {
   vi.useRealTimers();
   finishDiagnostics?.();
+  finishCatalog?.();
   await vi.dynamicImportSettled();
   root?.unmount();
   root = undefined;
   finishDiagnostics = undefined;
+  finishCatalog = undefined;
+  vi.doUnmock("./App");
+  vi.doUnmock("./lib/error-reports-start");
   for (const [type, listener] of listen.mock.calls) window.removeEventListener(type, listener);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
+
+it.each([["/persona", 1], ["/settings", 0]] as const)(
+  "at %s starts %i early assistant reads while startup strings are loading",
+  async (address, expected) => {
+    history.replaceState(null, "", address);
+    localStorage.setItem("persona.token", "saved-token");
+    vi.stubEnv("DEV", false);
+    const i18n = await import("./i18n");
+    let catalogStarted!: () => void;
+    const called = new Promise<void>((resolve) => { catalogStarted = resolve; });
+    const held = new Promise<void>((resolve) => { finishCatalog = resolve; });
+    vi.spyOn(i18n, "startI18n").mockImplementation(async () => {
+      catalogStarted();
+      await held;
+      return i18n.initI18n("zh-Hans");
+    });
+
+    vi.doMock("./App", () => ({ App: () => null }));
+    vi.doMock("./lib/error-reports-start", () => ({ startDiagnostics: () => {} }));
+    const main = import("./main");
+    try {
+      await Promise.race([called, main.then(() => { throw new Error("main finished without starting the catalog"); })]);
+      expect(i18n.startI18n).toHaveBeenCalledOnce();
+      expect(posted.mock.calls.filter(([path]) => path === "/assistant")).toHaveLength(expected);
+    } finally {
+      finishCatalog?.();
+      await main;
+    }
+  },
+);
 
 it("mounts the app while the diagnostics import is held", async () => {
   const { main, requesting } = start();
