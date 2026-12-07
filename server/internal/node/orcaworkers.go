@@ -129,22 +129,33 @@ func linkOrcaWorkers(list []proto.Session, signs orcaWorkerSigns) {
 	if len(list) == 0 {
 		return
 	}
-	parent := map[string]string{} // pane → the Orca pane that dispatched it
+	var parent map[string]string // pane → the Orca pane that dispatched it
 	for _, a := range signs.agents {
 		if a.PaneID != "" && a.ParentPaneID != "" && host.ParsePane(a.ParentPaneID).Kind == host.Orca {
+			if parent == nil {
+				parent = map[string]string{}
+			}
 			parent[a.PaneID] = a.ParentPaneID
 		}
 	}
 	if len(parent) == 0 && signs.dispatched == nil {
 		return
 	}
-	listed := make(map[string]bool, len(list))
-	byPane := make(map[string]int, len(list))
-	for i := range list {
-		listed[list[i].SessionID] = true
-		if p := list[i].PaneID; p != "" {
-			if _, ok := byPane[p]; !ok {
-				byPane[p] = i
+	// The rows by id and by pane, made at the first worker: most lists have none, and the list is read every second.
+	var listed map[string]bool
+	var byPane map[string]int
+	index := func() {
+		if listed != nil {
+			return
+		}
+		listed = make(map[string]bool, len(list))
+		byPane = make(map[string]int, len(list))
+		for i := range list {
+			listed[list[i].SessionID] = true
+			if p := list[i].PaneID; p != "" {
+				if _, ok := byPane[p]; !ok {
+					byPane[p] = i
+				}
 			}
 		}
 	}
@@ -159,9 +170,18 @@ func linkOrcaWorkers(list []proto.Session, signs orcaWorkerSigns) {
 		if s.Assistant || s.ParentSessionID != "" || s.ParentAgentID() != "" || s.AskingParentSessionID() != "" {
 			continue
 		}
-		worker, coordinator := false, ""
-		if _, ok := parent[s.PaneID]; ok && s.PaneID != "" && !loopsBack(s.PaneID, parent) {
-			worker = true
+		_, byOrca := parent[s.PaneID]
+		byOrca = byOrca && s.PaneID != "" && !loopsBack(s.PaneID, parent)
+		orca, dispatched := "", false
+		if signs.dispatched != nil {
+			orca, dispatched = signs.dispatched(s)
+		}
+		if !byOrca && !dispatched {
+			continue
+		}
+		index()
+		coordinator := ""
+		if byOrca {
 			seen := map[string]bool{s.PaneID: true}
 			for p := parent[s.PaneID]; p != "" && !seen[p]; p = parent[p] {
 				seen[p] = true
@@ -169,21 +189,16 @@ func linkOrcaWorkers(list []proto.Session, signs orcaWorkerSigns) {
 					coordinator = list[j].SessionID
 					break
 				}
-				if orca, ok := orcart.SessionOf(host.ParsePane(p).ID); ok {
-					coordinator = chat(orca) // an Orca chat dispatched it: no pane above it
+				if chatID, ok := orcart.SessionOf(host.ParsePane(p).ID); ok {
+					coordinator = chat(chatID) // an Orca chat dispatched it: no pane above it
 					break
 				}
 			}
 		}
-		if signs.dispatched != nil {
-			if orca, ok := signs.dispatched(s); ok {
-				worker = true
-				if coordinator == "" && orca != "" {
-					coordinator = chat(orca)
-				}
-			}
+		if coordinator == "" && orca != "" {
+			coordinator = chat(orca)
 		}
-		if !worker || coordinator == s.SessionID {
+		if coordinator == s.SessionID {
 			continue
 		}
 		s.SetAgentIntroduced(true)

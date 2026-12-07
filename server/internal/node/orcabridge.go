@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -327,7 +328,10 @@ func (b *orcaBridge) refresh(ctx context.Context) {
 		closed[e.Persona] = true
 	}
 	b.book.flush(now, false)
-	if b.onChats != nil {
+	b.mu.Lock()
+	changed := !maps.Equal(b.orcaOf, orcaOf)
+	b.mu.Unlock()
+	if changed && b.onChats != nil {
 		chats := make(map[string]string, len(orcaOf))
 		for persona, orca := range orcaOf {
 			chats[orca] = persona
