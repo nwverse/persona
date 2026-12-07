@@ -57,6 +57,12 @@ func ResolvedLevel(capabilityRaw, legacyMode string) Record {
 	return Level(false, legacyMode)
 }
 
+// ResolvedLevelName is ResolvedLevel's canonical level string as a function value matching dispatchcap.LevelOf, so the
+// root custody wiring can inject it without a local closure.
+func ResolvedLevelName(capabilityRaw, legacyMode string) string {
+	return ResolvedLevel(capabilityRaw, legacyMode).Level
+}
+
 // Rule is capability.Decide for a card of kind and tool that a session at level raised, as a Record. persona says tool
 // is one of Persona's own MCP tools, named by its identity without the MCP prefix; otherwise it is the agent's own tool
 // (Bash, Read, WebFetch...). A report counts only from Persona's tools and a built-in tool only when it is not one, so

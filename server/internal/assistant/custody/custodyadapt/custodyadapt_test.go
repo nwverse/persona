@@ -61,6 +61,29 @@ func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
 	}
 }
 
+func TestChainKindsSessionsMirrorsLevels(t *testing.T) {
+	chain := domaintest.Ok(t, world().Resolve("main", agent("helper")))
+	kinds, sessions := custodyadapt.ChainKindsSessions(chain, true)
+	levels := custodyadapt.Levels(chain)
+	if len(kinds) != len(levels) || len(sessions) != len(levels) {
+		t.Fatalf("slices lengths %d/%d vs levels %d", len(kinds), len(sessions), len(levels))
+	}
+	for i, l := range levels {
+		if kinds[i] != l.Kind || sessions[i] != l.Session {
+			t.Errorf("row %d = (%q,%q), want (%q,%q)", i, kinds[i], sessions[i], l.Kind, l.Session)
+		}
+	}
+	if !slices.Equal(kinds, []string{"agent", "session", "lead", "main"}) {
+		t.Errorf("kinds = %v", kinds)
+	}
+	if !slices.Equal(sessions, []string{"researcher", "research", "lead", "main"}) {
+		t.Errorf("sessions = %v", sessions)
+	}
+	if k, s := custodyadapt.ChainKindsSessions(custody.Chain{}, false); k != nil || s != nil {
+		t.Errorf("failed lookup must project nil slices, got %v/%v", k, s)
+	}
+}
+
 func TestResolveFailsForAnAgentNoLinkNames(t *testing.T) {
 	for _, who := range []string{"stranger", "broken", "self"} {
 		if got, want := domaintest.Fails(t, world().Resolve("main", agent(who))), "missing custody.agent.unowned"; got != want {

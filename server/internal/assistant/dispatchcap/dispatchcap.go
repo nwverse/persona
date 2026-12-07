@@ -7,6 +7,7 @@
 package dispatchcap
 
 import (
+	"cmp"
 	"encoding/json"
 	"strings"
 
@@ -93,4 +94,18 @@ func LinkPromotesReadonly(origin string, resolved *assistantwire.ResolvedLaunchW
 		return false
 	}
 	return NonTaskPlanReadonly(origin, levelOf(resolved.Capability, resolved.LegacyMode))
+}
+
+// ExplicitCallerPermission reports whether a task carries a non-blank caller-named permission pointer (X3/G20): the
+// caller named a mode, so the settlement must not absorb it into an allow-all default. Read-only tasks leave the
+// pointer empty and keep the readonly ceiling settlement.
+func ExplicitCallerPermission(p *string) bool {
+	return p != nil && strings.TrimSpace(*p) != ""
+}
+
+// EchoLaunchPermission renders the capability/mode suffix for an agent-start receipt. The tool params carry the
+// permission mode the start applied to the node; when it is absent or not a string the resolved legacy mode is used.
+func EchoLaunchPermission(params map[string]any, capability, resolvedLegacyMode string) string {
+	mode, _ := params["permission_mode"].(string)
+	return Echo(capability, cmp.Or(mode, resolvedLegacyMode))
 }

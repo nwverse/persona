@@ -147,6 +147,19 @@ func ActorFromChain(self string, kinds, sessions []string) string {
 	return ActorDispatcher
 }
 
+// ActorForCard is the root card-route composition over a projected custody chain: an empty self is the owner; a
+// failed chain lookup (chainOK false) attributes an assistant answer to the dispatching side; otherwise the chain
+// classification applies. kinds and sessions are custodyadapt's parallel projection (nil when the lookup failed).
+func ActorForCard(self string, chainOK bool, kinds, sessions []string) string {
+	if self == "" {
+		return ActorOwner
+	}
+	if !chainOK {
+		return ActorDispatcher
+	}
+	return ActorFromChain(self, kinds, sessions)
+}
+
 // DenyResolution renders the unified receipt for a plan/permission denial carried by r for card kind. It returns ""
 // when r already carries a hub-rendered ReceiptMessage (the precise policy/supervisor paths stamped it), when the
 // resolution is not a denial of kind, or when there is nothing to render. It is the pure boundary helper the
@@ -184,4 +197,16 @@ func PolicyDenyResolution(lang i18n.Lang, kind, policyText string) proto.Resolut
 		return proto.Resolution{Approve: &deny, Feedback: policyText, ReceiptMessage: receipt}
 	}
 	return proto.Resolution{Allow: &deny, Message: policyText, ReceiptMessage: receipt}
+}
+
+// StampDenyResolution stamps r.ReceiptMessage with the rendered denial receipt for kind when the interaction call
+// succeeded (err is nil); a failed call leaves r untouched. It is the boundary helper the node interaction route
+// calls so the root keeps one statement per interaction.
+func StampDenyResolution(lang i18n.Lang, kind string, r *proto.Resolution, err error) {
+	if err != nil {
+		return
+	}
+	if msg := DenyResolution(lang, kind, r); msg != "" {
+		r.ReceiptMessage = msg
+	}
 }

@@ -25,3 +25,29 @@ func TestCanCloseSpaceConsumedReadonly(t *testing.T) {
 		})
 	}
 }
+
+func TestCanCloseSpaceReadonlyResult(t *testing.T) {
+	cases := []struct {
+		name                      string
+		space                     string
+		inSpace, origin, readonly bool
+		reason, note              string
+		want                      bool
+	}{
+		{"space origin readonly with reason", "trip", true, true, true, "verified", "", true},
+		{"evidence in note", "trip", true, true, true, "", "checked", true},
+		{"blank space refuses", "   ", true, true, true, "ok", "", false},
+		{"not a space track", "trip", false, true, true, "ok", "", false},
+		{"reviewer not origin", "trip", true, false, true, "ok", "", false},
+		{"writable task", "trip", true, true, false, "ok", "", false},
+		{"no evidence", "trip", true, true, true, "  ", "", false},
+		{"empty everything", "", false, false, false, "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CanCloseSpaceReadonlyResult(tc.space, tc.inSpace, tc.origin, tc.readonly, tc.reason, tc.note); got != tc.want {
+				t.Fatalf("CanCloseSpaceReadonlyResult = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

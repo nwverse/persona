@@ -76,7 +76,6 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
 	}
 	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
-	lang := s.lang(ctx)
 	policyText := prompts.RenderReadonlyTaskPlanExit()
 	var r proto.Resolution
 	switch {
@@ -84,9 +83,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(lang, cardreceipt.KindPlan, policyText)
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, policyText)
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(lang, cardreceipt.KindPermission, policyText)
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, policyText)
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -96,7 +95,6 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	return r, true, nil
 }
 
-// sessionLevel returns the card session level: a started plan's readonly wins; a dispatched non-assistant session maps its live mode; a non-task_plan dispatch with explicit readonly custody is promoted (X1/G4). Empty for owner/assistant sessions.
 func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
 	if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
 		plans, err := s.conversationPlans(ctx, todo.Origin)
@@ -122,44 +120,20 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 	if !ok || s.listedAssistant(machine, ix.SessionID) {
 		return "", nil
 	}
-	if s.custodyDispatchReadonly(ctx, machine, ix.SessionID) {
+	if st := s.custodyStore(); st != nil {
+		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, capabilityadapt.ResolvedLevelName) {
+			return capabilityadapt.Level(true, "").Level, nil
+		}
+	}
+	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, capabilityadapt.ResolvedLevelName) {
 		return capabilityadapt.Level(true, "").Level, nil
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
 }
-
-// custodyDispatchReadonly reports the X1/G4 promotion from a custody resolved-launch row or the in-memory subagent link.
-func (s *Service) custodyDispatchReadonly(ctx context.Context, machine, session string) bool {
-	lvl := func(capability, legacyMode string) string {
-		return capabilityadapt.ResolvedLevel(capability, legacyMode).Level
-	}
-	if st := s.custodyStore(); st != nil {
-		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil &&
-			dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
-			return true
-		}
-	}
-	if link, ok := s.lookupSubagentLink(ctx, machine, session); ok {
-		return dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl)
-	}
-	return false
-}
-
-// cardAnswerActor classifies the answering conversation via cardreceipt.ActorFromChain over the custody chain.
 func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, self string) string {
-	if self == "" {
-		return cardreceipt.ActorOwner
-	}
 	chain, ok := s.custodyChain(ctx, ix.MachineID, ix.SessionID)
-	if !ok {
-		return cardreceipt.ActorDispatcher
-	}
-	levels := custodyadapt.Levels(chain)
-	kinds, sessions := make([]string, len(levels)), make([]string, len(levels))
-	for i, lvl := range levels {
-		kinds[i], sessions[i] = lvl.Kind, lvl.Session
-	}
-	return cardreceipt.ActorFromChain(self, kinds, sessions)
+	kinds, sessions := custodyadapt.ChainKindsSessions(chain, ok)
+	return cardreceipt.ActorForCard(self, ok, kinds, sessions)
 }
 
 // dispatchedAgent says whether a party (a conversation or another agent) started the agent machine/session, so a

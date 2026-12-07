@@ -117,10 +117,7 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
 		return nil, errOwnerResultNeedsReview
 	}
-	// X5/G9: an evidence-backed read-only space-dispatch result closes with bare accepted; main/ordinary chats keep the delivery proof below (#15566/#17728).
-	if space, inSpace := s.selfSpace(ctx, self); inSpace && strings.TrimSpace(space) != "" &&
-		reviewgate.CanCloseSpaceConsumedReadonly(self == t.Origin, true, p.Tasks[i].Readonly,
-			strings.TrimSpace(in.Reason) != "" || strings.TrimSpace(in.Note) != "") {
+	if space, inSpace := s.selfSpace(ctx, self); reviewgate.CanCloseSpaceReadonlyResult(space, inSpace, self == t.Origin, p.Tasks[i].Readonly, in.Reason, in.Note) {
 		return nil, nil
 	}
 	delivery := s.ownerResultDelivery(ctx, self, t, in)

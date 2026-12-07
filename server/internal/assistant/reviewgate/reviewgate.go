@@ -13,6 +13,8 @@
 //persona:layer library
 package reviewgate
 
+import "strings"
+
 // CanCloseSpaceConsumedReadonly reports whether a bare accepted may close the task through the space
 // dispatcher-self-consumption path. The arguments are the trusted facts the root review flow gathered:
 // reviewerIsOrigin says the calling conversation is the task's Origin; reviewerInSpace says that origin is a
@@ -21,4 +23,16 @@ package reviewgate
 // surrounding review flow.
 func CanCloseSpaceConsumedReadonly(reviewerIsOrigin, reviewerInSpace, readonly, hasReviewEvidence bool) bool {
 	return reviewerIsOrigin && reviewerInSpace && readonly && hasReviewEvidence
+}
+
+// CanCloseSpaceReadonlyResult is the full X5/G9 gate the root owner-result check evaluates from its gathered facts:
+// the reviewing conversation is a non-empty space track, it is the task's Origin, the assignment is read-only, and
+// the conclusion carries a non-empty reason or note as the verified evidence. Main and ordinary chats fail the space
+// part and keep the visible-result delivery proof in the root flow (#15566/#17728).
+func CanCloseSpaceReadonlyResult(space string, inSpace, reviewerIsOrigin, readonly bool, reason, note string) bool {
+	if !inSpace || strings.TrimSpace(space) == "" {
+		return false
+	}
+	hasEvidence := strings.TrimSpace(reason) != "" || strings.TrimSpace(note) != ""
+	return CanCloseSpaceConsumedReadonly(reviewerIsOrigin, true, readonly, hasEvidence)
 }

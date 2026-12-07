@@ -1,10 +1,12 @@
 package cardreceipt
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestDenyNamesTheActualActorInEveryLocale(t *testing.T) {
@@ -105,5 +107,49 @@ func TestActorFromAnsweredBy(t *testing.T) {
 				t.Fatalf("ActorFromAnsweredBy(%q,%v,%v) = %q, want %q", tc.answeredBy, tc.dispatcher, tc.chain, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestActorForCard(t *testing.T) {
+	kinds := []string{"agent", "session", "lead", "main"}
+	sessions := []string{"researcher", "research", "lead", "main"}
+	cases := []struct {
+		name            string
+		self            string
+		ok              bool
+		kinds, sessions []string
+		want            string
+	}{
+		{"empty self is owner", "", true, kinds, sessions, ActorOwner},
+		{"missing chain defaults dispatcher", "research", false, nil, nil, ActorDispatcher},
+		{"direct dispatcher rung", "research", true, kinds, sessions, ActorDispatcher},
+		{"upper chain rung", "lead", true, kinds, sessions, ActorChain},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ActorForCard(tc.self, tc.ok, tc.kinds, tc.sessions); got != tc.want {
+				t.Fatalf("ActorForCard(%q,%v) = %q, want %q", tc.self, tc.ok, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStampDenyResolution(t *testing.T) {
+	deny := false
+	denied := &proto.Resolution{Approve: &deny, Feedback: "stay readonly"}
+	StampDenyResolution(i18n.En, KindPlan, denied, nil)
+	if denied.ReceiptMessage == "" {
+		t.Fatal("successful denied interaction must stamp a receipt")
+	}
+	failed := &proto.Resolution{Approve: &deny, Feedback: "stay readonly"}
+	StampDenyResolution(i18n.En, KindPlan, failed, errors.New("rpc failed"))
+	if failed.ReceiptMessage != "" {
+		t.Fatalf("failed interaction must not stamp a receipt, got %q", failed.ReceiptMessage)
+	}
+	allow := true
+	allowed := &proto.Resolution{Approve: &allow}
+	StampDenyResolution(i18n.En, KindPlan, allowed, nil)
+	if allowed.ReceiptMessage != "" {
+		t.Fatalf("allowed resolution must not stamp a receipt, got %q", allowed.ReceiptMessage)
 	}
 }
