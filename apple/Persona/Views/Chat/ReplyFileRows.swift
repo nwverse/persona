@@ -39,7 +39,7 @@ nonisolated struct ReplyFileSplit: Equatable {
 /// composer's picture tiles (`box56`, `Radius.control`, the hairline `cardStroke`: `ViewedImageThumb`) in a row that
 /// wraps (`FlowLayoutRow`), a tap opening the file as its chip did and a long press showing it larger with its name;
 /// every other file as its chip (`FileChips`) or card (`DocumentCards`), two or more of them behind one "N Files" chip
-/// that opens them in place. A picture whose thumbnail does not come (the computer cannot draw it, an older hub) is a
+/// that opens them in place, a header that names what it holds with the shared fold's chevron (3.10.1). A picture whose thumbnail does not come (the computer cannot draw it, an older hub) is a
 /// chip again. No name under a thumbnail.
 struct ReplyFileRows: View {
     @Environment(AppModel.self) private var model
@@ -98,8 +98,7 @@ struct ReplyFileRows: View {
         Button {
             withAnimation(Theme.Motion.state) { unfolded.toggle() }
         } label: {
-            LinkBadge(symbol: Theme.Icon.file, text: String(localized: "\(count) Files [Reply Files]"),
-                      trailing: unfolded ? Theme.Icon.expand : Theme.Icon.disclosure)
+            LinkBadge(symbol: Theme.Icon.file, text: String(localized: "\(count) Files [Reply Files]"), disclosure: unfolded)
         }
         .buttonStyle(.plain)
         .accessibilityValue(unfolded ? Text("Expanded") : Text("Collapsed"))
