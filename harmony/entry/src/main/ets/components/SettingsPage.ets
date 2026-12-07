@@ -41,6 +41,7 @@ import { LabsSettingsPage } from './LabsSettingsPage';
 import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
 import { SettingsV2View } from './SettingsV2View';
+import { RepositoriesSettingsPage, SkillsSettingsPage } from './SettingsV2Subpages';
 import { isSettingsV2CategoryPage, parseSettingsV2CategoryPage } from '../core/SettingsV2Registry';
 import { settingsV2StateStore, SettingsV2StateStore } from '../models/SettingsV2State';
 import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
@@ -290,6 +291,7 @@ export struct SettingsPage {
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
     if (this.page === 'integrations' || this.page === 'assistant_watches' || this.page === 'settings_v2' ||
+      this.page === 'repositories' || this.page === 'skills' ||
       isSettingsV2CategoryPage(this.page) || (this.page === '' && this.settingsV2Store.isEnabled(this.model))) return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
@@ -4723,6 +4725,11 @@ export struct SettingsPage {
       else if (this.page === 'urgent_calls') UrgentCallSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
+      else if (this.page === 'repositories') RepositoriesSettingsPage({ model: this.model })
+      else if (this.page === 'skills') SkillsSettingsPage({
+        model: this.model,
+        onOpenSavedPrompts: () => this.onOpen('saved_prompts')
+      })
       else if (this.page === 'settings_v2' || isSettingsV2CategoryPage(this.page) ||
         (this.page === '' && this.settingsV2Store.isEnabled(this.model))) {
         SettingsV2View({
@@ -4733,7 +4740,7 @@ export struct SettingsPage {
         })
       }
       else this.delegatedPage()
-      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'repositories', 'skills', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
