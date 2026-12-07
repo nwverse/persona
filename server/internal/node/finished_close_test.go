@@ -61,6 +61,22 @@ func reclaimManagerReplies(t *testing.T, n *Node, grace time.Duration) {
 	go manager.Serve(t.Context(), b)
 }
 
+func TestFinishedHerdrTerminalKeepsPaneThatBecameBusyDuringCapture(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	f.after(func(call herdrCall) {
+		if call.Method == "pane.read" && call.Params["source"] == "recent" {
+			f.reply("pane.process_info", map[string]any{"process_info": map[string]any{
+				"foreground_processes": []any{map[string]any{"pid": 1234, "name": "vim", "argv0": "vim"}},
+			}})
+		}
+	})
+	got := rounds(t, n, time.Now(), 0, testGrace)
+	if len(got[1]) != 0 {
+		t.Fatalf("closed a pane that became busy during capture: %v", got[1])
+	}
+	closesNothing(t, f)
+}
+
 func TestFinishedHerdrTerminalSavesTailBeforeClose(t *testing.T) {
 	n, f, _ := keptAgent(t)
 	n.dir = t.TempDir()
