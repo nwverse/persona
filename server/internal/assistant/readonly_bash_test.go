@@ -20,8 +20,6 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 			f.launcherList = companionLaunchers()
 			setSettings(t, s, func(v *Settings) { v.Main = "readonly-chat" })
 			task := readonlyTestTask("")
-			// G19: agy cannot enforce read-only and now fails closed at plan resolution; this test covers the
-			// read-only bash routing, so it uses Claude Code, whose plan/sandbox mode enforces read-only strongly.
 			task.Launcher = "claude"
 			if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
 				t.Fatal(err)
@@ -88,8 +86,6 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 					f.launcherList = companionLaunchers()
 					setSettings(t, s, func(v *Settings) { v.Main = "readonly-chat" })
 					task := readonlyTestTask("")
-					// Same read-only bash routing coverage as the sibling subtest: use a strong-readonly runtime
-					// (Claude Code) because agy read-only now fails closed under G19.
 					task.Launcher = "claude"
 					ctx := context.Background()
 					if _, err := s.toolTaskPlan(ctx, "readonly-chat", readonlyTaskArgs(t, task)); err != nil {

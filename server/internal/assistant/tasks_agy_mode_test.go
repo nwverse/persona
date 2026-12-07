@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func strp(v string) *string { return &v }
@@ -124,19 +123,13 @@ func TestStartDefaultsAgyModeRouteValidationAndMerge(t *testing.T) {
 		t.Fatalf("task.AgyMode = %v, want goal", task.AgyMode)
 	}
 
-	// G19: a read-only agy task is refused at the unified resolve (agy cannot enforce read-only strongly), so the
-	// rule-0 boost prefix is no longer reachable for it. The writable first-match merge above (goal) still proves
-	// the rule merge; the preview-side equivalent is covered by TestStartDefaultsPreviewReadonlyAgyFailsClosed.
 	ro := agyDefaultsTask()
 	ro.Readonly = true
 	ro.DoneWhen = nil
 	if _, _, err := s.startTaskAgent(ctx, &ro, false); err == nil {
 		t.Fatal("read-only agy task started; want readonly_unsupported")
 	} else {
-		var re *rpc.Error
-		if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-			t.Fatalf("read-only agy start = %v, want readonly_unsupported", err)
-		}
+		assertReadonlyUnsupported(t, err)
 	}
 	if starts := startsOf(f); len(starts) != 1 {
 		t.Fatalf("refused read-only agy added a start: %v", starts)
@@ -205,10 +198,6 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 			body:       `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`,
 			wantReason: agyModeIgnoredGuestSession,
 		},
-		// Read-only intent on agy (readonly flag, permission=plan, or a plan-permission tier/candidate) now fails
-		// closed at the shared resolve before the agy_mode guardrail runs: see
-		// TestStartDefaultsPreviewReadonlyAgyFailsClosed. The teamwork guardrail reason itself stays covered by the
-		// research work_mode case below and by start_defaults.go's guardrail unit coverage.
 		{
 			name:       "research work_mode blocks teamwork",
 			body:       `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
@@ -237,9 +226,6 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		})
 	}
 
-	// Read-only agy boost is no longer a soft prompt-mode start: it fails closed with readonly_unsupported,
-	// covered by TestStartDefaultsPreviewReadonlyAgyFailsClosed. The writable/research cases below keep asserting
-	// the agy_mode values the policy would apply on a runnable agy start.
 	for _, tc := range []struct {
 		name, body, want string
 	}{
@@ -276,36 +262,14 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 	}
 }
 
-// G19 at the preview boundary: every way a preview can express a read-only intent that lands on agy (explicit
-// readonly flag, permission=plan, a caller-named plan tier, or a rule candidate resolving to the plan tier) is refused
-// by the same unified resolve a real task_plan uses, with the coded readonly_unsupported payload and the machine's
-// strong-read-only alternatives. The preview must never advertise an agy agy_mode for such a task.
 func TestStartDefaultsPreviewReadonlyAgyFailsClosed(t *testing.T) {
 	s, _ := agyDefaultsHub(t)
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{
-			name: "readonly flag with explicit agy and teamwork rule",
-			body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-		},
-		{
-			name: "permission plan with explicit agy",
-			body: `{"task":{"machine":"box","permission":"plan"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-		},
-		{
-			name: "caller tier agy-plan",
-			body: `{"task":{"machine":"box"},"caller":{"tier":"agy-plan"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-		},
-		{
-			name: "rule candidate agy-plan",
-			body: `{"task":{"machine":"box"},"start_defaults":{"rules":[{"when":{},"then":{"candidates":[{"name":"agy-plan"}],"agy_mode":"teamwork"}}]}}`,
-		},
-		{
-			name: "readonly flag with boost rule",
-			body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`,
-		},
+	for _, tc := range []struct{ name, body string }{
+		{name: "readonly flag with explicit agy and teamwork rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
+		{name: "permission plan with explicit agy", body: `{"task":{"machine":"box","permission":"plan"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
+		{name: "caller tier agy-plan", body: `{"task":{"machine":"box"},"caller":{"tier":"agy-plan"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
+		{name: "rule candidate agy-plan", body: `{"task":{"machine":"box"},"start_defaults":{"rules":[{"when":{},"then":{"candidates":[{"name":"agy-plan"}],"agy_mode":"teamwork"}}]}}`},
+		{name: "readonly flag with boost rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -995,12 +959,9 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 					if !tc.wantRefused {
 						t.Fatal(err)
 					}
-					var re *rpc.Error
-					if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-						t.Fatalf("%s start = %v, want readonly_unsupported", tc.name, err)
-					}
-					if starts := startsOf(f); len(starts) != 0 {
-						t.Fatalf("%s G19 refusal started %d agent(s): %v", tc.name, len(starts), starts)
+					assertReadonlyUnsupported(t, err)
+					if n := len(startsOf(f)); n != 0 {
+						t.Fatalf("%s G19 refusal started %d agent(s): %v", tc.name, n, startsOf(f))
 					}
 					return
 				}
@@ -1016,8 +977,6 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 			})
 		}
 
-		// G19: a read-only agy task with a boost policy is refused at resolution instead of receiving /boost;
-		// the writable boost/goal/teamwork injection paths are covered by the other agy_mode tests.
 		s, f := agyDefaultsHub(t)
 		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
 			return StartDefaults{AgyMode: "boost", By: "Policy"}, true
@@ -1028,10 +987,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		if _, _, err := s.startTaskAgent(ctx, &ro, false); err == nil {
 			t.Fatal("read-only agy boost task started; want readonly_unsupported")
 		} else {
-			var re *rpc.Error
-			if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-				t.Fatalf("read-only agy boost start = %v, want readonly_unsupported", err)
-			}
+			assertReadonlyUnsupported(t, err)
 		}
 		if starts := startsOf(f); len(starts) != 0 {
 			t.Fatalf("refused read-only agy boost added a start: %v", starts)

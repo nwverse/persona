@@ -1732,15 +1732,9 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 					}
 					res, err := e.s.toolTaskPlan(ctx, "m1", raw)
 					if tc.readonly && tc.target == "agy" {
-						// G19: the read-only plan retry onto agy is refused at resolution (agy cannot enforce
-						// read-only strongly); the authorized-switch audit path is only reachable for strong
-						// runtimes or writable switches covered by the other table rows.
-						var re *rpc.Error
-						if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-							t.Fatalf("readonly agy plan retry = %s %v, want readonly_unsupported", res, err)
-						}
+						assertReadonlyUnsupported(t, err)
 						if starts := e.f.started(); len(starts) != 0 {
-							t.Fatalf("G19-refused readonly agy retry started %d agent(s): %v", len(starts), starts)
+							t.Fatalf("G19-refused readonly agy retry started %d agent(s)", len(starts))
 						}
 						return
 					}

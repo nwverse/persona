@@ -131,14 +131,8 @@ func TestContinuationStopsAndReleasesNativeAgyRuntimeSession(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			})
 
-			// 1. A failed runtime close stays fail-closed: no release, no replacement start.
-			// The OLD native agy session is the close/release target under test; the replacement runs on Claude
-			// Code (a strong-readonly runtime) because G19 refuses a read-only agy replacement at resolution.
-			// runContinues confirms the card Start that the threadEnv default (mainPlansWait) produces and returns
-			// the continuation's task error, which carries the injected session.close failure.
 			res, err := runContinues(t, e, "todo_agy", "claude")
-			if !strings.Contains(res, "Antigravity runtime is disconnected") &&
-				(err == nil || !strings.Contains(err.Error(), "Antigravity runtime is disconnected")) {
+			if !strings.Contains(res, "Antigravity runtime is disconnected") && (err == nil || !strings.Contains(err.Error(), "Antigravity runtime is disconnected")) {
 				t.Fatalf("failed runtime close: result=%q err=%v", res, err)
 			}
 			if len(e.f.started()) != 0 || !todoNow(e.s, "todo_agy").Agents[0].active() {

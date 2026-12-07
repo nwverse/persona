@@ -873,9 +873,6 @@ func TestStartDefaultsPermissionOfThePolicysAgentNotStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the start", func() bool { return len(startsOf(f)) == 1 })
-	// The policy's "plain" preset selects the Claude Code agent (launcher/model below), but X3/G20 keeps the task's
-	// caller-explicit acceptEdits as the effective permission instead of absorbing it into the Claude Allow-all
-	// bypass mode; the policy's agent is still not persisted as the task's own choice (asserted below).
 	if st := startsOf(f)[0]; st["launcher"] != "claude" || st["model"] != "claude-plain" || st["permission_mode"] != "acceptEdits" {
 		t.Fatalf("the policy's Claude Code preset did not run with the caller's explicit mode: %v", st)
 	}

@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // agy workers run in Allow all, as Claude Code's do: in a terminal pane nobody answers agy's own approval prompt, and
@@ -41,12 +39,7 @@ func TestPlannedAgyTaskAllowsAll(t *testing.T) {
 					if !tc.wantRefused {
 						t.Fatal(err)
 					}
-					// An explicit permission:"plan" is a read-only intent; the shared plan resolution refuses agy
-					// at planning time (before the plan card/start), so there is no plan or start to inspect.
-					var re *rpc.Error
-					if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-						t.Fatalf("named plan agy plan = %v, want readonly_unsupported", err)
-					}
+					assertReadonlyUnsupported(t, err) // G19: permission:"plan" on agy is refused at plan resolution
 					return
 				}
 				synctest.Wait()
@@ -55,23 +48,7 @@ func TestPlannedAgyTaskAllowsAll(t *testing.T) {
 					t.Fatalf("card = %+v, want permission %s", p.Tasks[0], tc.want)
 				}
 				if _, err := s.startPlan(context.Background(), p.ID, nil, false); err != nil {
-					if !tc.wantRefused {
-						t.Fatal(err)
-					}
-					var re *rpc.Error
-					if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
-						t.Fatalf("named plan agy start = %v, want readonly_unsupported", err)
-					}
-					f.mu.Lock()
-					n := len(f.starts)
-					f.mu.Unlock()
-					if n != 0 {
-						t.Fatalf("G19-refused named-plan agy start launched %d agent(s): %v", n, f.starts)
-					}
-					return
-				}
-				if tc.wantRefused {
-					t.Fatal("named plan agy start succeeded; want readonly_unsupported")
+					t.Fatal(err)
 				}
 				synctest.Wait()
 				f.mu.Lock()

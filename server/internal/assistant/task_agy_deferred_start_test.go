@@ -293,9 +293,6 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 		mutate func(map[string]any)
 	}{
 		{
-			// G19: a read-only agy leader is refused at the unified resolve (covered by
-			// TestReadonlyAgyTaskStartsOnCompanion); this case keeps the deferred Companion role/tool-boundary
-			// coverage on a writable agy leader, which the Companion runs with defer_mcp.
 			name: "writable leader keeps role and boundaries",
 			mutate: func(task map[string]any) {
 				task["goal"] = "Audit the repository structure and hand the edits to workers."
@@ -356,8 +353,6 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 			}
 
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Launcher: "agy", Status: proto.StatusIdle})
-			// The worker is writable agy too: this assertion covers the deferred Companion worker link and the
-			// leader/worker tool boundary, not read-only dispatch (read-only agy now fails closed under G19).
 			worker := planWorker(t, s, f, map[string]any{
 				"launcher": "agy",
 				"readonly": false,

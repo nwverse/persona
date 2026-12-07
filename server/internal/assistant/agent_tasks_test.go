@@ -170,7 +170,6 @@ func TestAgentStartIsATaskFromAnyConversation(t *testing.T) {
 	}
 	const mainTold = ": session s1, a task of this conversation (its card is in the conversation; " +
 		"you are told here when it is done or waits for the user, nothing else notifies the user)."
-	// The X3/G20 dispatch receipt appends the resolved capability/mode echo after the legacy sentence.
 	if !strings.HasPrefix(res, "Started on ") || !strings.Contains(res, mainTold) ||
 		!strings.Contains(res, "[capability=") {
 		t.Fatalf("main: %q", res)

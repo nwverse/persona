@@ -431,9 +431,7 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 		{
 			name:     "runtime launcher in list (Antigravity ACP)",
 			launcher: "agy",
-			// G19: the implicit plan mode is a read-only intent agy cannot enforce and is refused at resolve; this
-			// case covers ACP prompt/executable handling, so run the launch writable with the caller's bypass attestation.
-			mode: "bypassPermissions",
+			mode:     "bypassPermissions",
 			setup: func(_ *testing.T, _ *Service, h *a2aExecTestHub) context.Context {
 				h.launcherList = []proto.Launcher{{Name: "agy", Agent: "agy", Source: "antigravity"}}
 				return t.Context()

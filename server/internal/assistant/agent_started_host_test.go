@@ -67,10 +67,6 @@ func failedWith(task *a2aTask) string {
 	return ""
 }
 
-// A writable agy launch starts on the computer's Antigravity companion where that runs its launcher, naming the
-// companion host; another launcher names no host. A read-only agy launch is G19-refused at the a2a_send entry (see
-// TestA2ALaunchRefusesAReadOnlyStartNoPaneHolds and the read-only subtests below), because agy cannot enforce
-// read-only strongly; the Claude Code launch keeps its implicit plan, which Claude holds strongly.
 func TestA2ALaunchStartsAgyOnTheCompanion(t *testing.T) {
 	s, h, st, parent := startedHostFixture(t, companionLaunchers())
 	ctx := t.Context()
@@ -135,8 +131,6 @@ func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 		h.failStart = &rpc.Error{Code: "launcher_kind_missing", Message: "agy is not installed on this computer, so nothing was started.",
 			Data: json.RawMessage(`{"delivered":"none"}`)}
 		h.mu.Unlock()
-		// Writable agy reaches the node start, whose refusal is reported on the failed task; a read-only agy is
-		// already refused at resolve under G19 (covered by the next subtest).
 		raw := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","permission_mode":"bypassPermissions","message_id":"m-refused","text":"Review the change."}`
 		ctx := devicewire.WithSourcePermission(t.Context(), testSourcePermission(parent.Ref.Session, "a2a_send", json.RawMessage(raw), "bypass"))
 		task := startedLaunch(t, ctx, s, st, parent, raw)
@@ -149,8 +143,6 @@ func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 		h.mu.Lock()
 		h.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
 		h.mu.Unlock()
-		// The implicit plan makes this a read-only launch: G19 refuses it at the unified resolve with the machine's
-		// strong-readonly alternatives, records no task and names no host, so the companion-away node path is never reached.
 		raw := launch("m-away")
 		res := startedCall(t.Context(), s, parent, "a2a_send", raw)
 		if text := resultText(res); !res.IsError || !strings.Contains(text, "no read-only mode") ||
@@ -215,14 +207,9 @@ func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 	})
 }
 
-// A retry by message_id is answered as before and not checked again: a writable launch accepted while the companion
-// ran its launcher still finds its task once the companion is gone, and so does a dispatch. A read-only agy launch is
-// refused under G19, and a refused one is refused again and records nothing.
 func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	s, h, st, parent := startedHostFixture(t, companionLaunchers())
 	ctx := t.Context()
-	// The idempotency setup needs two accepted launches; use writable agy with the caller's bypass attestation.
-	// The read-only refusal path is the m-refused loop at the end (implicit plan via DraftFromA2ASend).
 	a2aRaw := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","permission_mode":"bypassPermissions","message_id":"m-retry","text":"Review the change."}`
 	a2aCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", json.RawMessage(a2aRaw), "bypass"))
 	first := startedLaunch(t, a2aCtx, s, st, parent, a2aRaw)
@@ -304,10 +291,6 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 	t.Run("read-only", func(t *testing.T) {
 		s, h, st, parent := startedHostFixture(t, companionLaunchers())
 		ctx := t.Context()
-		// A model-configuration plan binding on agy is a DEFAULT layer: the resolver's readonly filter safely reroutes
-		// the dispatch to a strong-readonly pair (claude/native:claude, permission plan) with a switch notice, so agy
-		// never starts read-only. This is the accepted default-layer downgrade; a named (explicit/tier) agy selection
-		// instead fails closed below.
 		setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy", PermissionMode: "plan"})
 		if res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","message_id":"d-plan"}`); res.IsError {
 			t.Fatalf("dispatch_start in plan: %s", resultText(res))
@@ -320,8 +303,6 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		h.launcherList = paneLaunchers()
 		h.mu.Unlock()
 		s.models().InvalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
-		// An EXPLICIT agy launcher carrying the plan capability is a named selection: G19 refuses it with the
-		// machine's strong-readonly alternatives before its task is recorded, on a pane list too.
 		res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","launcher":"agy","prompt":"Review the change.","message_id":"d-pane"}`)
 		if text := resultText(res); !res.IsError || !strings.Contains(text, "no read-only mode") || !strings.HasSuffix(text, "launchers: claude") {
 			t.Fatalf("read-only dispatch to a pane: %s", text)
@@ -329,9 +310,6 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		if row, err := st.A2ARequest(ctx, parent.Owner, "d-pane"); err != nil || row != nil {
 			t.Fatalf("a refused dispatch recorded a task: %+v %v", row, err)
 		}
-		// The same explicit read-only agy on the connected companion hits the same capability gate; the companion-going-
-		// away node path for a read-only launch is no longer reachable because the gate fires first. The writable
-		// companion-away fallback stays covered by the table case above and TestA2ALaunchSaysWhyItDidNotStart.
 		h.mu.Lock()
 		h.launcherList = companionLaunchers()
 		h.mu.Unlock()
