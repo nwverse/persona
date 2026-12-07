@@ -327,6 +327,8 @@ func (n *Node) finishedAgentPaneLocked(h host.Host, p host.Agent, inUse map[stri
 		}
 		if id == "" || id == "agent" {
 			id = bound
+		} else if h.Kind() == host.Herdr && id != bound {
+			return finishedPane{}, false
 		}
 	}
 	otherLive := false
