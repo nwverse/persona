@@ -2,6 +2,7 @@ package memoryapp
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func TestDecodeApplicabilityValidTriple(t *testing.T) {
 		t.Fatal("DecodeEntry rejected a fully valid entry")
 	}
 	if e.ID != "qa-triple" || e.Text != "qa: project rule carrying the full applicability triple" ||
-		e.Where != where || e.Who != who || e.When != when {
+		!reflect.DeepEqual(e.Where, where) || !reflect.DeepEqual(e.Who, who) || !reflect.DeepEqual(e.When, when) {
 		t.Errorf("DecodeEntry did not carry the decoded triple: %+v", e)
 	}
 
@@ -164,9 +165,9 @@ func TestDecodeEntryScalarRules(t *testing.T) {
 			t.Errorf("scalar rule violation accepted: %+v", w)
 		}
 	}
-	ok := wire.MemoryEntry{ID: "qa-ok", Text: "  qa: kept, trimmed  ", Status: "active", OriginSpace: "qa-finance",
+	valid := wire.MemoryEntry{ID: "qa-ok", Text: "  qa: kept, trimmed  ", Status: "active", OriginSpace: "qa-finance",
 		Categories: []string{"finance"}, Facet: "world", Subjects: []string{" budget\n envelope ", "", strings.Repeat("y", EntrySubjectMost+1)}}
-	e, ok := DecodeEntry(ok)
+	e, ok := DecodeEntry(valid)
 	if !ok {
 		t.Fatal("a valid entry was rejected")
 	}
