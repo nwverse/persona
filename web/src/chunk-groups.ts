@@ -1,4 +1,4 @@
-// How Rolldown (Vite 8) cuts the main bundle into chunks beyond its automatic split (#24981; docs/web/web.md "Chunks").
+// How Rolldown (Vite 8) cuts the main bundle into chunks beyond its automatic split (#24981; docs/web/web.md "Vite 8 and its chunks").
 // Left alone, Rolldown cuts what the first screen loads into hundreds of small files where Rollup made a few dozen:
 // the same code, but small files compress worse one by one and each names its imports by hash, so the first screen
 // came out 155 KB over FIRST_SCREEN_BUDGET (src/startup-preload.ts). These groups put back what Rollup's split gave:
