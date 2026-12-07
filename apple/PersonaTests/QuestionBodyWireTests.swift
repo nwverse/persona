@@ -63,6 +63,21 @@ struct QuestionBodyWireTests {
         #expect(!interaction.hasQuestionBody)
     }
 
+    @Test func toolHistoryPreservesTheBodyAndLooksUpAnswersByHeadline() {
+        let questions = AskUserAnswers.questions(.object(["questions": .array([
+            .object([
+                "question": .string("Send the draft?"),
+                "body": .string("**Weekend itinerary**"),
+                "body_format": .string("markdown"),
+                "options": .array([.object(["label": .string("Send")])]),
+            ]),
+        ])]))
+        #expect(questions.first?.body == "**Weekend itinerary**")
+        #expect(questions.first?.bodyFormat == "markdown")
+        let answers = AskUserAnswers.parse("The user answered:\n- Send the draft? → Send", questions: questions)
+        #expect(answers == ["Send the draft?": "Send"])
+    }
+
     @Test func watchSummaryRetainsTheBodyThatRequiresReview() throws {
         let headlineOnly = Question(question: "Continue?", header: nil, multiSelect: false, options: [])
         let withBody = Question(question: "Send the draft?", header: nil, multiSelect: false, options: [], body: "Read the draft first.")
