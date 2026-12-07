@@ -2,20 +2,9 @@
 // (/api/v1/modules/task-workspace/*, #19908 P4-6). Kept inside src/modules/task-workspace so
 // zero bytes ship on the first screen or while the module is off.
 import type { TaskSummary } from "../../features/tasks";
-import { api, ApiError, credentialOwner, enc, onCredentialChange, pastHub } from "../../lib/api";
+import { api, ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
-import {
-  BUILTIN_REPOSITORY_PROVIDERS,
-  InvalidRepositoryReply,
-  repositoryRequestOptions,
-  validRepositoryBinding,
-  type RepositoryBinding,
-  type RepositoryCatalog,
-  type RepositoryPreview,
-  type RepositoryProvider,
-  type RepositoryRequestContext,
-  type RepositorySaveInput,
-} from "../../lib/task-repositories";
+import type { RepositoryBinding } from "../../lib/task-repositories";
 import type { TodosV2DigestWindowMinutes } from "../../lib/types";
 import type {
   TodoBoardCounts,
@@ -26,7 +15,6 @@ import type {
 } from "../../lib/todo-board-wire";
 import type { WorkspaceRules, WorkspaceRulesPatch } from "../../lib/workspace-naming";
 import type { DirectionNotesDeps, DirectionNotesEntry } from "../../views/settings/DirectionNotes";
-import type { RepositoriesTransport } from "../../views/settings/Repositories";
 
 const PREFIX = "/modules/task-workspace";
 
@@ -1481,125 +1469,6 @@ export function workspaceDirectionNotesDeps(manager: string, owner?: string): Di
       });
       notesAtById.set(id, res.notes_at ?? null);
       return res.notes ?? "";
-    },
-  };
-}
-
-function isSafeRevision(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function validProviderRow(value: unknown): value is RepositoryProvider {
-  if (!value || typeof value !== "object") return false;
-  const p = value as Partial<RepositoryProvider>;
-  return typeof p.id === "string" && p.id.length > 0
-    && typeof p.name === "string" && p.name.length > 0
-    && typeof p.builtin === "boolean"
-    && Array.isArray(p.hosts) && p.hosts.every((h) => typeof h === "string")
-    && (p.state === "available" || p.state === "off");
-}
-
-/**
- * Repositories CRUD transport backed by `/api/v1/modules/task-workspace/repositories*`,
- * adapting the module's flattened preview response and receipt-only delete response to
- * match `Repositories`'s expected contracts.
- */
-export function createWorkspaceRepositoriesTransport(): RepositoriesTransport {
-  const repoPrefix = `${PREFIX}/repositories`;
-  return {
-    loadCatalog: async (context: RepositoryRequestContext): Promise<RepositoryCatalog> => {
-      const result = await api<RepositoryCatalog>(repoPrefix, repositoryRequestOptions(context));
-      if (!context.isCurrent() || result?.manager !== context.manager || !isSafeRevision(result.catalog_revision)
-        || !Array.isArray(result.repositories)
-        || !result.repositories.every((r) => validRepositoryBinding(r, true))) {
-        throw new InvalidRepositoryReply("Invalid workspace repository catalog response");
-      }
-      return {
-        ...result,
-        supports_repository_references: result.supports_repository_references ?? true,
-      };
-    },
-    loadProviders: async (context: RepositoryRequestContext): Promise<readonly RepositoryProvider[]> => {
-      let result: { manager?: string; providers?: RepositoryProvider[] };
-      try {
-        result = await api<typeof result>(`${repoPrefix}/providers`, repositoryRequestOptions(context));
-      } catch (failure) {
-        if (failure instanceof ApiError && failure.status === 404 && context.isCurrent()) {
-          return BUILTIN_REPOSITORY_PROVIDERS;
-        }
-        throw failure;
-      }
-      if (!context.isCurrent() || result.manager !== context.manager || !Array.isArray(result.providers)
-        || !result.providers.every(validProviderRow)) {
-        throw new Error("Invalid workspace repository providers response");
-      }
-      return result.providers;
-    },
-    preview: async (context: RepositoryRequestContext, input: RepositorySaveInput, signal?: AbortSignal): Promise<RepositoryPreview> => {
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/preview`, {
-        ...repositoryRequestOptions(context),
-        method: "POST",
-        json: input,
-        timeout: pastHub(8_000),
-        signal,
-      });
-      const repo = result?.repository;
-      if (!context.isCurrent() || result?.manager !== context.manager || !repo
-        || typeof repo.provider !== "string" || typeof repo.instance_url !== "string"
-        || typeof repo.path !== "string" || typeof repo.canonical_url !== "string") {
-        throw new InvalidRepositoryReply("Invalid workspace repository preview");
-      }
-      const identity = {
-        provider: repo.provider,
-        instance_url: repo.instance_url,
-        path: repo.path,
-        canonical_url: repo.canonical_url,
-      };
-      if (input.save_mode === "reference" && (identity.provider !== "reference" || typeof repo.name !== "string" || !repo.name.trim())) {
-        throw new InvalidRepositoryReply("Invalid workspace reference preview");
-      }
-      return {
-        identity,
-        name: repo.name,
-        provider_name: repo.provider_name,
-        agent_check_url: repo.agent_check_url,
-      };
-    },
-    save: async (context: RepositoryRequestContext, input: RepositorySaveInput, id?: string): Promise<RepositoryBinding> => {
-      const path = id ? `${repoPrefix}/${enc(id)}` : repoPrefix;
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(path, {
-        ...repositoryRequestOptions(context),
-        method: id ? "PUT" : "POST",
-        json: input,
-        timeout: pastHub(8_000),
-      });
-      const reference = input.save_mode === "reference";
-      if (!context.isCurrent() || result?.manager !== context.manager || !validRepositoryBinding(result.repository, true)
-        || (id && result.repository.id !== id) || (reference && result.repository.provider !== "reference")) {
-        throw new InvalidRepositoryReply("Invalid saved workspace repository");
-      }
-      return result.repository;
-    },
-    unbind: async (context: RepositoryRequestContext, id: string): Promise<{ receipt?: string }> => {
-      const result = await api<{ receipt?: string }>(`${repoPrefix}/${enc(id)}`, {
-        ...repositoryRequestOptions(context),
-        method: "DELETE",
-        timeout: pastHub(8_000),
-      });
-      if (!context.isCurrent()) throw new Error("The editor connection changed");
-      return { receipt: result?.receipt };
-    },
-    restore: async (context: RepositoryRequestContext, id: string, receipt: string): Promise<{ repository?: RepositoryBinding }> => {
-      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/${enc(id)}/restore`, {
-        ...repositoryRequestOptions(context),
-        method: "POST",
-        json: { receipt },
-        timeout: pastHub(8_000),
-      });
-      if (!context.isCurrent() || result?.manager !== context.manager) {
-        throw new InvalidRepositoryReply("Invalid restored workspace repository");
-      }
-      return { repository: result.repository };
     },
   };
 }
