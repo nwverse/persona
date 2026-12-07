@@ -64,6 +64,7 @@ type Client interface {
 	BotEvents(ctx context.Context, meetingID, pageToken string, pageSize int) (larkmeetingwire.EventsPage, error)
 	MeetingGet(ctx context.Context, meetingID string) (larkmeetingwire.MeetingInfo, error)
 	RealtimeEndpoint(ctx context.Context, meetingID string) (larkmeetingwire.RealtimeEndpoint, error)
+	ReadSharedDoc(ctx context.Context, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
 }
 
 // Conn is the long connection that delivers the app's events to a handler.
@@ -130,6 +131,8 @@ type MeetingClient = interface {
 	BotEvents(ctx context.Context, meetingID, pageToken string, pageSize int) (larkmeetingwire.EventsPage, error)
 	MeetingGet(ctx context.Context, meetingID string) (larkmeetingwire.MeetingInfo, error)
 	RealtimeEndpoint(ctx context.Context, meetingID string) (larkmeetingwire.RealtimeEndpoint, error)
+	ReadSharedDoc(ctx context.Context, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+	Resource(ctx context.Context, messageID, key, kind string, limit int64) ([]byte, string, error)
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	UpdateCard(ctx context.Context, messageID, card string) error
@@ -155,6 +158,9 @@ type MeetingHost interface {
 	RunContext() context.Context
 	Logf(format string, args ...any)
 	UserLang() i18n.Lang
+	UserLocation() *time.Location
+	WebBase() string
+	DecorateOwnerCard(ctx context.Context, cardJSON string) string
 	Audit(ctx context.Context, action string, detail map[string]any)
 	IsMember() bool
 }

@@ -49,6 +49,26 @@ type fakeFeishuServer struct {
 	realtimeEndpoint   string
 	realtimeEndpointFn func(call int) string
 	endpointHits       atomic.Int32
+
+	cardSeq      int
+	sentCards    []sentCardCall
+	updatedCards []updatedCardCall
+	sendCardFn   func(call int, req sentCardCall) (int, int, string)    // (httpStatus, code, msg)
+	updateCardFn func(call int, req updatedCardCall) (int, int, string) // (httpStatus, code, msg)
+}
+
+type sentCardCall struct {
+	ReceiveIDType string
+	ReceiveID     string
+	MsgType       string
+	Content       string
+	UUID          string
+	MessageID     string
+}
+
+type updatedCardCall struct {
+	MessageID string
+	Content   string
 }
 
 func newFakeFeishuServer(t *testing.T) *fakeFeishuServer {
@@ -168,6 +188,78 @@ func (f *fakeFeishuServer) handle(w http.ResponseWriter, r *http.Request) {
 			"code": 0,
 			"data": map[string]any{"websocket_url": epURL},
 		})
+	case r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages":
+		var body struct {
+			ReceiveID string `json:"receive_id"`
+			MsgType   string `json:"msg_type"`
+			Content   string `json:"content"`
+			UUID      string `json:"uuid"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.cardSeq++
+		msgID := fmt.Sprintf("om_live_%d", f.cardSeq)
+		call := sentCardCall{
+			ReceiveIDType: r.URL.Query().Get("receive_id_type"),
+			ReceiveID:     body.ReceiveID,
+			MsgType:       body.MsgType,
+			Content:       body.Content,
+			UUID:          body.UUID,
+			MessageID:     msgID,
+		}
+		fn := f.sendCardFn
+		n := len(f.sentCards) + 1
+		if fn == nil {
+			f.sentCards = append(f.sentCards, call)
+		}
+		f.mu.Unlock()
+		if fn != nil {
+			status, code, msg := fn(n, call)
+			if code != 0 || status >= 400 {
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "msg": msg})
+				return
+			}
+			f.mu.Lock()
+			f.sentCards = append(f.sentCards, call)
+			f.mu.Unlock()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{"message_id": msgID, "chat_id": "oc_owner_dm"},
+		})
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
+		msgID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		call := updatedCardCall{MessageID: msgID, Content: body.Content}
+		f.mu.Lock()
+		fn := f.updateCardFn
+		n := len(f.updatedCards) + 1
+		if fn == nil {
+			f.updatedCards = append(f.updatedCards, call)
+		}
+		f.mu.Unlock()
+		if fn != nil {
+			status, code, msg := fn(n, call)
+			if code != 0 || status >= 400 {
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "msg": msg})
+				return
+			}
+			f.mu.Lock()
+			f.updatedCards = append(f.updatedCards, call)
+			f.mu.Unlock()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 	default:
 		http.NotFound(w, r)
 	}
@@ -276,6 +368,14 @@ type fakeCapturePort struct {
 	actives        map[string]recordingwire.ActiveCapture
 	feeds          map[string]*fakeCaptureFeed
 	lastFeedOpened chan *fakeCaptureFeed
+	artifacts      map[string][]recordingwire.Artifact
+	artifactUpsert []recordingwire.ArtifactUpsert
+	cardIDs        map[string]recordingwire.CaptureCardID
+	cardChatIDs    map[string]recordingwire.CaptureChatID
+	liveSegs       map[string][]recordingwire.LiveSegment
+	liveTopics     map[string][]recordingwire.LiveTopic
+	liveHighlights map[string][]recordingwire.LiveHighlight
+	liveTitle      map[string]string
 }
 
 func newFakeCapturePort(hubReady bool) *fakeCapturePort {
@@ -287,6 +387,13 @@ func newFakeCapturePort(hubReady bool) *fakeCapturePort {
 		actives:        map[string]recordingwire.ActiveCapture{},
 		feeds:          map[string]*fakeCaptureFeed{},
 		lastFeedOpened: make(chan *fakeCaptureFeed, 8),
+		artifacts:      map[string][]recordingwire.Artifact{},
+		cardIDs:        map[string]recordingwire.CaptureCardID{},
+		cardChatIDs:    map[string]recordingwire.CaptureChatID{},
+		liveSegs:       map[string][]recordingwire.LiveSegment{},
+		liveTopics:     map[string][]recordingwire.LiveTopic{},
+		liveHighlights: map[string][]recordingwire.LiveHighlight{},
+		liveTitle:      map[string]string{},
 	}
 }
 
@@ -322,6 +429,17 @@ func (c *fakeCapturePort) Put(_ context.Context, id string, u recordingwire.Reco
 			cp.Attendees = slices.Clone(u.Calendar.Attendees)
 			cal = &cp
 		}
+		capCopy := *u.Capture
+		if capCopy.CardMessageID == "" {
+			capCopy.CardMessageID = c.cardIDs[id]
+		} else {
+			c.cardIDs[id] = capCopy.CardMessageID
+		}
+		if capCopy.CardChatID == "" {
+			capCopy.CardChatID = c.cardChatIDs[id]
+		} else {
+			c.cardChatIDs[id] = capCopy.CardChatID
+		}
 		c.actives[id] = recordingwire.ActiveCapture{
 			ID:            recordingwire.ID(id),
 			Revision:      u.Revision,
@@ -333,7 +451,7 @@ func (c *fakeCapturePort) Put(_ context.Context, id string, u recordingwire.Reco
 			Calendar:      cal,
 			Attendance:    att,
 			Transcription: mode,
-			Capture:       *u.Capture,
+			Capture:       capCopy,
 			Segments:      slices.Clone(u.Segments),
 		}
 	}
@@ -395,6 +513,76 @@ func (c *fakeCapturePort) UpdateCapturePageToken(_ context.Context, id, pageToke
 	return nil
 }
 
+func (c *fakeCapturePort) UpdateCaptureCard(_ context.Context, id string, messageID recordingwire.CaptureCardID, chatID recordingwire.CaptureChatID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if messageID != "" {
+		c.cardIDs[id] = messageID
+	}
+	if chatID != "" {
+		c.cardChatIDs[id] = chatID
+	}
+	if ac, ok := c.actives[id]; ok {
+		if messageID != "" {
+			ac.Capture.CardMessageID = messageID
+		}
+		if chatID != "" {
+			ac.Capture.CardChatID = chatID
+		}
+		c.actives[id] = ac
+	}
+	return nil
+}
+
+func (c *fakeCapturePort) AppendLive(_ context.Context, id string, from int, segs []recordingwire.LiveSegment) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.liveSegs[id]
+	if from > len(cur) {
+		return len(cur), recordingwire.LiveGapError{Next: len(cur)}
+	}
+	fresh := segs[min(len(cur)-from, len(segs)):]
+	cur = append(cur, fresh...)
+	c.liveSegs[id] = cur
+	return len(cur), nil
+}
+
+func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingwire.CaptureLiveSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap := recordingwire.CaptureLiveSnapshot{
+		Title:          c.liveTitle[id],
+		Topics:         slices.Clone(c.liveTopics[id]),
+		Highlights:     slices.Clone(c.liveHighlights[id]),
+		LiveLinesCount: len(c.liveSegs[id]),
+		Artifacts:      slices.Clone(c.artifacts[id]),
+		CardMessageID:  c.cardIDs[id],
+		CardChatID:     c.cardChatIDs[id],
+		Complete:       c.completed[id],
+		Stopped:        c.stopped[id],
+	}
+	if ac, ok := c.actives[id]; ok {
+		if snap.Title == "" {
+			snap.Title = ac.Title
+		}
+		snap.StartedAt = ac.StartedAt
+		snap.Duration = ac.Duration
+		if ac.Calendar != nil {
+			snap.Attendees = slices.Clone(ac.Calendar.Attendees)
+		}
+		if snap.CardMessageID == "" {
+			snap.CardMessageID = ac.Capture.CardMessageID
+		}
+		if snap.CardChatID == "" {
+			snap.CardChatID = ac.Capture.CardChatID
+		}
+	}
+	return snap, nil
+}
+
+func (c *fakeCapturePort) RegisterMinutesHandler(_ recordingwire.CaptureKind, _ func(context.Context, recordingwire.Recording, recordingwire.Minutes) bool) {
+}
+
 func (c *fakeCapturePort) ActiveCaptures(_ context.Context, kind recordingwire.CaptureKind) ([]recordingwire.ActiveCapture, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -405,6 +593,74 @@ func (c *fakeCapturePort) ActiveCaptures(_ context.Context, kind recordingwire.C
 		}
 	}
 	return out, nil
+}
+
+func (c *fakeCapturePort) UpsertArtifact(_ context.Context, id string, in recordingwire.ArtifactUpsert) (recordingwire.Artifact, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.artifactUpsert = append(c.artifactUpsert, in)
+	list := c.artifacts[id]
+	for i := range list {
+		if list[i].ID == in.ID || (in.ShareID != "" && list[i].ShareID == in.ShareID) || (in.URL != "" && list[i].URL != "" && canonicalURL(list[i].URL) == canonicalURL(in.URL)) {
+			if list[i].Title == "" && in.Title != "" {
+				list[i].Title = in.Title
+			}
+			if list[i].URL == "" && in.URL != "" {
+				list[i].URL = in.URL
+			}
+			if list[i].Sharer == "" && in.Sharer != "" {
+				list[i].Sharer = in.Sharer
+			}
+			if in.Content != "" {
+				list[i].Content = in.Content
+				list[i].UnreadableReason = ""
+			} else if list[i].Content == "" && !list[i].HasImage && in.UnreadableReason != "" && list[i].UnreadableReason == "" {
+				list[i].UnreadableReason = in.UnreadableReason
+			}
+			if !in.EndedAt.IsZero() {
+				list[i].EndedAt = in.EndedAt
+			}
+			if len(in.ImageData) > 0 && !list[i].HasImage {
+				list[i].HasImage = true
+				list[i].Mime = in.Mime
+				list[i].Width = in.Width
+				list[i].Height = in.Height
+				list[i].UnreadableReason = ""
+			}
+			c.artifacts[id] = list
+			return list[i], true, nil
+		}
+	}
+	art := recordingwire.Artifact{
+		N:                len(list) + 1,
+		ID:               in.ID,
+		Kind:             in.Kind,
+		Source:           in.Source,
+		At:               in.At,
+		SharedAt:         in.SharedAt,
+		EndedAt:          in.EndedAt,
+		Sharer:           in.Sharer,
+		ShareID:          in.ShareID,
+		Title:            in.Title,
+		URL:              in.URL,
+		Content:          in.Content,
+		Caption:          in.Caption,
+		Note:             in.Note,
+		UnreadableReason: in.UnreadableReason,
+		HasImage:         len(in.ImageData) > 0,
+		Mime:             in.Mime,
+		Width:            in.Width,
+		Height:           in.Height,
+		AddedAt:          time.Now().UTC(),
+	}
+	c.artifacts[id] = append(list, art)
+	return art, true, nil
+}
+
+func (c *fakeCapturePort) Artifacts(_ context.Context, id string) ([]recordingwire.Artifact, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.artifacts[id]), nil
 }
 
 func (c *fakeCapturePort) putCount() int {
@@ -444,6 +700,10 @@ type fakeHost struct {
 	prefAtt        string
 	noMeetingAudio bool
 	dialAudio      func(ctx context.Context, kind string) (meetingAudioConn, error)
+	lang           i18n.Lang
+	loc            *time.Location
+	webBase        string
+	decorateCard   func(ctx context.Context, cardJSON string) string
 	logMu          sync.Mutex
 	logs           []string
 }
@@ -477,7 +737,25 @@ func (h *fakeHost) Logf(format string, args ...any) {
 	h.logMu.Unlock()
 	h.t.Log(msg)
 }
-func (h *fakeHost) UserLang() i18n.Lang                           { return i18n.En }
+func (h *fakeHost) UserLang() i18n.Lang {
+	if h.lang != "" {
+		return h.lang
+	}
+	return i18n.En
+}
+func (h *fakeHost) UserLocation() *time.Location {
+	if h.loc != nil {
+		return h.loc
+	}
+	return time.UTC
+}
+func (h *fakeHost) WebBase() string { return h.webBase }
+func (h *fakeHost) DecorateOwnerCard(ctx context.Context, cardJSON string) string {
+	if h.decorateCard != nil {
+		return h.decorateCard(ctx, cardJSON)
+	}
+	return cardJSON
+}
 func (h *fakeHost) Audit(context.Context, string, map[string]any) {}
 func (h *fakeHost) IsMember() bool                                { return h.member }
 

@@ -573,6 +573,14 @@ starting address, so the next read was whole too. On a phone that was two ~665 K
 deltas. Resolve the route first (`try await api.requestRoute?()`, applied to a copy with `requestRoute` cleared) and take
 every address-keyed identity from that config. A `FakeHub` client whose `requestRoute` returns another URL reproduces it.
 
+## URLSession can normalize the response URL (#25448)
+
+Integrations rejected a successful roster read when the response used lowercase hostname characters or omitted an
+explicit default port. Compare scheme and host case-insensitively, resolve default ports, and keep the encoded path
+and query exact. A Settings client bound to one route waits for address selection and rejects requests prepared for
+an outdated address or tunnel before sending them. Choose the TLS session through `ServerConfig` and block redirects
+with the request's task delegate, including on pinned sessions.
+
 ## Example-domain labels must be generic too (#3593)
 
 An `example.com` suffix does not make its hostname label anonymous: `scripts/privacy_check.py` still blocks a label that matches a private machine value. Use neutral fixture labels; never exempt it.
@@ -3589,3 +3597,16 @@ invisible in such a shot:
   A bottom safe-area inset on the strip is the obvious alternative and does not work here: each page hangs
   its own composer in a safe-area inset inside its own stack, which an inset applied outside that stack does
   not reach — measured, the bar sat at 788…840 over a composer at 813…834.
+
+## An inset reserves room nothing in the shell reads (2026-12-07, #25371)
+
+The Demo Mode strip was added over the whole app with `.safeAreaInset(edge: .top)` — the tool the room is for — and
+still landed on the persona's face and the Assistant | Agents switch. A page draws its top bar as an
+`.overlay(alignment: .top)` on the conversation (`AssistantView.conversationPage`), and an overlay aligns to its
+container's edge, not to the safe area inside it, so the bar never moved.
+
+This is the top-edge twin of the bar's room at the foot above: **an inset moves what reads the safe area and nothing
+else.** Chrome over a shell whose bars are overlays takes its own room instead — `VStack(spacing: 0) { strip; content }`
+at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
+place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
+its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
