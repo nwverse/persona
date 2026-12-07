@@ -5177,7 +5177,8 @@ opens or a saved token theme needs to be restored. It validates the full declara
 all supplied text colors, before applying it.
 
 The theme gives an ordinary Markdown reply one reading surface, including its inline code, file links, quotes,
-code blocks, and tables. A reply containing an embedded card or an unrecognized widget uses built-in styles
+code blocks, tables, formulas, images, and footnotes. Image controls and the shell toolbar use built-in styles.
+A reply containing an embedded card or an unrecognized widget uses built-in styles
 throughout to keep its controls independent of the theme. A bubble with a quote or forward can theme its own
 words separately. Approval, permission, and decision cards, identity chrome, and recovery controls use built-in styles.
 The content and bubble palettes use their declared text and surface together when switching between light and

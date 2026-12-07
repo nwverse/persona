@@ -68,12 +68,24 @@ const CODE_HEAD = ".code-block[data-code-block] > div[data-code-head]";
 const CODE_TOOLS = `${CODE_HEAD} > div[data-code-bar] > div`;
 const QUOTE = "blockquote[data-reply-quote]";
 const TABLE_COPY = ".md-table > span[data-table-copy]";
-const PROSE_BUTTON = `:is(${CODE_TOOLS} > button:is([data-code-copy], [data-code-wrap]), ${QUOTE} > button:is([data-quote-copy], [data-quote-fold]), ${TABLE_COPY} > button)[type="button"]`;
-const PROSE_ICON = `svg[aria-hidden="true"]:is(a.path-link .path-link-glyph, ${QUOTE} > .quote-mark, ${PROSE_BUTTON} > svg)`;
+const REPLY_IMAGES = ":is(div, span)[data-reply-images]";
+const IMAGE_GATE = 'button:is([data-external-image="gate"], [data-external-image="retry"])';
+const KATEX_MATHML = ".katex > .katex-mathml > math";
+const PROSE_BUTTON = `:is(
+  ${CODE_TOOLS} > button:is([data-code-copy], [data-code-wrap], [data-put-in-terminal]),
+  ${QUOTE} > button:is([data-quote-copy], [data-quote-fold]), ${TABLE_COPY} > button,
+  ${REPLY_IMAGES} button:is([data-reply-picture], [data-local-image-retry]), ${IMAGE_GATE}
+)[type="button"]`;
+const PROSE_ICON = `:is(
+  svg[aria-hidden="true"]:is(a.path-link .path-link-glyph, ${QUOTE} > .quote-mark, ${PROSE_BUTTON} svg),
+  .katex > .katex-html[aria-hidden="true"] svg
+)`;
 const PROSE_ELEMENTS = `:is(
-  a,blockquote,br,code,del,em,h1,h2,h3,h4,h5,h6,hr,li,ol,p,pre,small,span,strong,sub,sup,table,tbody,td,th,thead,tr,ul,
+  a,blockquote,br,code,del,em,h1,h2,h3,h4,h5,h6,hr,img,li,ol,p,pre,small,span,strong,sub,sup,table,tbody,td,th,thead,tr,ul,
   input[type="checkbox"][disabled], div.md-table, div.code-block[data-code-block],
   ${CODE_HEAD}, ${CODE_HEAD} > div[data-code-bar], ${CODE_HEAD} > div[data-code-notice]:empty, ${CODE_TOOLS},
+  ${REPLY_IMAGES}, ${REPLY_IMAGES} div, section[data-footnotes], div[data-math-pending="display"],
+  ${KATEX_MATHML}, ${KATEX_MATHML} :not(button,iframe,input,select,summary,textarea),
   ${QUOTE} > div, ${PROSE_BUTTON}, ${PROSE_ICON}, ${PROSE_ICON} :is(g,path,rect,circle,ellipse,line,polyline,polygon)
 )`;
 const CARD = ":is(.card-ui, [data-assistant-card], [data-pending-card], [data-card], [data-html-recovery])";
@@ -117,8 +129,12 @@ function surfaceRules(root: string, scope: keyof typeof SURFACES, tokens: ThemeT
     (shadows.length || tokens.shadow === "none" || plain) && `box-shadow: ${shadows.join(", ") || "none"};`,
   ].filter(Boolean);
   if (!declarations.length) return "";
+  const nativeFont = tokens.typography
+    ? `${selector} :is(${CODE_HEAD}, ${REPLY_IMAGES}, ${IMAGE_GATE}) { font-family: var(--font-sans); }\n`
+    : "";
   const muted = pair?.muted_text ?? pair?.text;
   const colors = pair && [
+    `${selector} :is(${CODE_HEAD}, ${REPLY_IMAGES}) { color: var(--ink); }`,
     `${selector} :is(a, a code) { color: ${pair.text}; }`,
     `${selector} :is(h4, small, blockquote, th, code:not(a code, pre code)), ${selector} li::marker { color: ${muted}; }`,
     `${selector} code[data-copy-code] { background-color: transparent; }`,
@@ -135,7 +151,7 @@ function surfaceRules(root: string, scope: keyof typeof SURFACES, tokens: ThemeT
     }`,
     `${selector} ${TABLE_COPY} { background-image: linear-gradient(to right, transparent, ${pair.surface} 40%); }`,
   ].join("\n");
-  return `${selector} { ${declarations.join(" ")} }\n${colors ?? ""}`;
+  return `${selector} { ${declarations.join(" ")} }\n${nativeFont}${colors ?? ""}`;
 }
 
 /** Insert rules for both schemes so switching appearance updates the entire pair in the same paint. */
