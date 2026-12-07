@@ -204,6 +204,9 @@ func TestHistoryPositionalDroppedBotAnchorDoesNotCoverOverlappingHumanGap(t *tes
 		mr.Rules[kb.RuleMentions] = r
 		s.History[testSource] = kb.HistorySelection{Messages: mr}
 	})
+	// Direct stepPositional calls still go through d.call's gate, which requires an approved plan
+	// (the full ht.run() flow creates it via ht.plan); approve the same selection the steps use.
+	ht.plan(true, nil)
 	sel, ret := Selection(ht.e)
 	chat := planChat{ID: "g", Name: "Group g", Kind: "group", FiledAs: testSource}
 	w := historyWork{
@@ -308,6 +311,9 @@ func TestHistoryPositionalCoexistingBotAndHumanAnchorsNarrowBotPage(t *testing.T
 		mr.Rules[kb.RuleMentions] = r
 		s.History[testSource] = kb.HistorySelection{Messages: mr}
 	})
+	// Direct stepPositional calls still go through d.call's gate, which requires an approved plan
+	// (the full ht.run() flow creates it via ht.plan); approve the same selection the steps use.
+	ht.plan(true, nil)
 	sel, ret := Selection(ht.e)
 	chat := planChat{ID: "g", Name: "Group g", Kind: "group", FiledAs: testSource}
 	w := historyWork{
