@@ -210,8 +210,15 @@ func (s *Service) spawnTask(ctx context.Context, machine, session string) (Todo,
 }
 
 func (s *Service) spawnTools(ctx context.Context, machine, session string) []proto.Tool {
-	if _, ok := s.spawnTask(ctx, s.canonical(machine), session); ok {
+	if _, ok := s.spawnTask(ctx, s.canonical(machine), session); ok && s.spawnWorkerRefusal(ctx, machine, session) == nil {
 		return toolsNamed([]string{"task_spawn"})
 	}
 	return nil
+}
+
+func (s *Service) spawnWorkerRefusal(ctx context.Context, machine, session string) error {
+	if _, _, lead := s.leaderTask(ctx, machine, session); lead {
+		return nil
+	}
+	return s.workerRefusal(ctx, machine, session)
 }

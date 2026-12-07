@@ -281,9 +281,8 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			}
 			e.sessions("box", proto.Session{SessionID: replacement.SessionID, Agent: "codex", Launcher: "codex",
 				Cwd: plan.Tasks[0].Cwd, Status: proto.StatusWorking})
-			spawn := e.s.mcpCall(ctx, "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
-			if spawn.IsError {
-				t.Fatalf("the writable replacement could not spawn: %+v", spawn.Content)
+			if _, err := e.s.taskSpawn(ctx, "box", replacement.SessionID, json.RawMessage(spawnArgs)); err != nil {
+				t.Fatalf("could not exercise the writable replacement's launch defaults: %v", err)
 			}
 			e.f.mu.Lock()
 			starts = append([]map[string]any(nil), e.f.starts...)
@@ -305,9 +304,8 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if handed := todoNow(e.s, id); handed.Origin != "m3" || handed.Supervision.Supervisor != "m3" {
 				t.Fatalf("the to-do did not follow the main handovers: %+v", handed)
 			}
-			spawn = e.s.mcpCall(ctx, "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
-			if spawn.IsError {
-				t.Fatalf("the replacement could not spawn after main handovers: %+v", spawn.Content)
+			if _, err := e.s.taskSpawn(ctx, "box", replacement.SessionID, json.RawMessage(spawnArgs)); err != nil {
+				t.Fatalf("could not exercise launch defaults after main handovers: %v", err)
 			}
 			e.f.mu.Lock()
 			starts = append([]map[string]any(nil), e.f.starts...)
@@ -377,9 +375,8 @@ func TestContinuationAfterMainHandoverRetiresFormerConversationBinding(t *testin
 			replacement := current.Agents[1]
 			e.sessions("box", proto.Session{SessionID: replacement.SessionID, Agent: "codex", Launcher: "codex",
 				Cwd: plan.Tasks[0].Cwd, Status: proto.StatusWorking})
-			spawn := e.s.mcpCall(ctx, "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
-			if spawn.IsError {
-				t.Fatalf("the read-only continuation could not spawn: %+v", spawn.Content)
+			if _, err := e.s.taskSpawn(ctx, "box", replacement.SessionID, json.RawMessage(spawnArgs)); err != nil {
+				t.Fatalf("could not exercise the read-only continuation's launch defaults: %v", err)
 			}
 			e.f.mu.Lock()
 			starts := append([]map[string]any(nil), e.f.starts...)

@@ -400,6 +400,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.agentTool(ctx, machine, session, name, args)
 	}
 	if !assistant && name == "task_spawn" {
+		if err := s.spawnWorkerRefusal(ctx, machine, session); err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
 		text, err := s.taskSpawn(ctx, machine, session, args)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)

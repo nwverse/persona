@@ -920,8 +920,8 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 				agent = "codex"
 			}
 			f.setSessions("box", proto.Session{SessionID: parent.SessionID, MachineID: "box", Agent: agent, Launcher: c.presetLauncher, Cwd: cwd, Status: proto.StatusWorking})
-			if res := s.mcpCall(context.Background(), "box", parent.SessionID, "task_spawn", json.RawMessage(spawnArgs), false); res.IsError {
-				t.Fatalf("task_spawn failed: %+v", res.Content)
+			if _, err := s.taskSpawn(context.Background(), "box", parent.SessionID, json.RawMessage(spawnArgs)); err != nil {
+				t.Fatalf("could not exercise the assignment's launch defaults: %v", err)
 			}
 			stored, err := s.loadPlan(context.Background(), id)
 			if err != nil {

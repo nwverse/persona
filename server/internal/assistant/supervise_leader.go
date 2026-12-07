@@ -405,7 +405,7 @@ func (s *Service) escalateToMain(t Todo, round int, why, recommend string) {
 		Detail: clip(oneLine(why), 200), Ask: clip(oneLine(recommend), 200)})
 }
 
-// workerRefusal refuses task_plan and agent_start from an agent handed out as a task's agent: it does the work itself,
+// workerRefusal refuses delegation from an agent handed out as a task's agent: it does the work itself,
 // with its own in-session subagents, so tasks do not spawn tasks without end. The main conversation and leaders hand
 // out freely.
 func (s *Service) workerRefusal(ctx context.Context, machine, self string) error {
@@ -420,7 +420,7 @@ func (s *Service) workerRefusal(ctx context.Context, machine, self string) error
 		return nil
 	}
 	return fmt.Errorf("you are the agent of task %s (%s): an agent handed out as a task does not hand out Persona tasks "+
-		"(task_plan, agent_start). Do the work here, with your own in-session subagents if it splits; if it needs another "+
+		"(task_plan, agent_start, task_spawn). Do the work here, with your own in-session subagents if it splits; if it needs another "+
 		"task, say so to your supervisor (report_to_supervisor)", t.ID, t.Title)
 }
 

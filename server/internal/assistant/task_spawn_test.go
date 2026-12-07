@@ -31,10 +31,6 @@ func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service,
 	// Install metadata before any asynchronous dispatch starts using the hub.
 	s.hub = &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}
 	todo := startTaskLeader(t, s, f)
-	// An ordinary worker, not a task leader, may split sessions within its existing assignment.
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
 	f.launcherList = []proto.Launcher{{Name: launcher, Agent: launcher}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: launcher, Launcher: launcher,
 		Cwd: "/code/app", PermissionMode: mode, Status: proto.StatusWorking})
@@ -43,12 +39,35 @@ func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service,
 
 const spawnArgs = `{"title":"Check the regression","prompt":"Inspect the tests and return the command and result."}`
 
+func TestTaskSpawnRefusesWorkers(t *testing.T) {
+	for _, source := range []string{"manual", sourceWorker, "spawned"} {
+		t.Run(source, func(t *testing.T) {
+			s, f, todo := spawnFixture(t, "codex", "plan")
+			s.todos.mu.Lock()
+			s.todos.todos[todo.ID].Agents[0].Source = source
+			s.todos.mu.Unlock()
+			ctx := context.Background()
+			starts := len(f.starts)
+			res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
+			if !res.IsError || !strings.Contains(res.Content[0].Text, "does not hand out Persona tasks") {
+				t.Fatalf("worker did not receive the role refusal: %+v", res)
+			}
+			if len(f.starts) != starts || len(onlyTodo(s).Agents) != 1 {
+				t.Fatal("refused spawn started or linked a session")
+			}
+			if toolListed(s.sessionMCPTools(ctx, "box", "s1", false, false), "task_spawn") {
+				t.Fatal("worker was offered task_spawn")
+			}
+		})
+	}
+}
+
 func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	s, f, before := spawnFixture(t, "codex", "plan")
 	ctx := context.Background()
 	tools := s.sessionMCPTools(ctx, "box", "s1", false, false)
-	if !toolListed(tools, "task_spawn") || toolListed(tools, "task_plan") {
-		t.Fatalf("ordinary task Agent's tools: %+v", tools)
+	if !toolListed(tools, "task_spawn") || !toolListed(tools, "task_plan") {
+		t.Fatalf("task leader's tools: %+v", tools)
 	}
 	res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 	if res.IsError {
@@ -94,9 +113,6 @@ func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	s.hub = &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}
 	todo := startTaskLeader(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
 	f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Launcher: "codex",
 		Cwd: "/code/app", PermissionMode: "plan", Status: proto.StatusWorking})
@@ -235,18 +251,14 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 }
 
 func TestTaskSpawnDoesNotElevatePermissions(t *testing.T) {
-	for _, tc := range []struct{ launcher, mode, source, want string }{
-		{"codex", "plan", "manual", "plan"},
-		{"claude", "default", "manual", "default"},
-		{"claude", "plan", "manual", "plan"},
-		{"codex", "", "manual", "bypassPermissions"}, // the original assignment's persisted mode
-		{"codex", "", "spawned", "plan"},             // an unknown child cannot borrow that assignment's mode
+	for _, tc := range []struct{ launcher, mode, want string }{
+		{"codex", "plan", "plan"},
+		{"claude", "default", "default"},
+		{"claude", "plan", "plan"},
+		{"codex", "", "bypassPermissions"}, // the original assignment's persisted mode
 	} {
-		t.Run(tc.launcher+"/"+tc.mode+"/"+tc.source, func(t *testing.T) {
-			s, f, todo := spawnFixture(t, tc.launcher, tc.mode)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Agents[0].Source = tc.source
-			s.todos.mu.Unlock()
+		t.Run(tc.launcher+"/"+tc.mode, func(t *testing.T) {
+			s, f, _ := spawnFixture(t, tc.launcher, tc.mode)
 			res := s.mcpCall(context.Background(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 			if res.IsError {
 				t.Fatal(res.Content)
@@ -259,17 +271,14 @@ func TestTaskSpawnDoesNotElevatePermissions(t *testing.T) {
 }
 
 // A child task_spawn starts takes the model of its parent's original assignment while the parent still runs on that
-// assignment's launcher (named, or the default one); a parent switched to another launcher, or one that is no agent of
-// the assignment (spawned itself), passes on the model it reports.
+// assignment's launcher (named, or the default one); a parent switched to another launcher passes on the model it reports.
 func TestTaskSpawnModelFollowsTheAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, agent, assigned, want string
-		spawned                     bool
 	}{
-		{"same launcher", "claude", "claude", "relay/model-x-1m", false},
-		{"launcher switched", "codex", "claude", "upstream/model-x", false},
-		{"default launcher", "claude", "", "relay/model-x-1m", false},
-		{"not the assignment's agent", "claude", "claude", "upstream/model-x", true},
+		{"same launcher", "claude", "claude", "relay/model-x-1m"},
+		{"launcher switched", "codex", "claude", "upstream/model-x"},
+		{"default launcher", "claude", "", "relay/model-x-1m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, todo := spawnFixture(t, tc.agent, "default")
@@ -278,11 +287,6 @@ func TestTaskSpawnModelFollowsTheAssignment(t *testing.T) {
 				if got := s.models().StartLauncher(ctx, ""); got != "claude" {
 					t.Fatalf("fixture default launcher = %q, want claude for the empty-assignment-launcher case", got)
 				}
-			}
-			if tc.spawned {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Agents[0].Source = "spawned"
-				s.todos.mu.Unlock()
 			}
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: tc.agent, Launcher: tc.agent,
 				Cwd: "/code/app", PermissionMode: "default", Model: "upstream/model-x", Status: proto.StatusWorking})
@@ -317,14 +321,12 @@ func TestTaskSpawnStartsWithTheParentsLaunchModel(t *testing.T) {
 		requested         *string
 		assignment        string
 		assignmentDefault bool
-		spawned           bool
 		catalog           []proto.AgentModel
 		want              string
 	}{
 		{name: "node records the requested id", requested: &requested, want: requested},
 		{name: "node records the launcher default", requested: &launcherDefault},
 		{name: "older node uses the assignment launcher default", assignmentDefault: true},
-		{name: "spawned agent keeps its own request", requested: &requested, assignment: "relay/someone-else", spawned: true, want: requested},
 		{name: "original assignment wins", requested: &requested, assignment: "relay/planned", want: "relay/planned"},
 		{name: "older node reports a unique resolution", catalog: []proto.AgentModel{row}, want: row.ID},
 		{name: "gateway independently lists the exact reply", catalog: []proto.AgentModel{gatewayRow}, want: reply},
@@ -340,11 +342,6 @@ func TestTaskSpawnStartsWithTheParentsLaunchModel(t *testing.T) {
 			s, f, todo := spawnFixtureOn(t, "claude", "plan", &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
 			ctx := context.Background()
 			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", Model: "an-unrelated-task-default", Effort: "low"})
-			if tc.spawned {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Agents[0].Source = "spawned"
-				s.todos.mu.Unlock()
-			}
 			f.agentModels = map[string][]proto.AgentModel{"claude": tc.catalog}
 			f.setSessions("box", proto.Session{SessionID: "s1", Agent: "claude", Launcher: "claude", Cwd: "/code/app",
 				PermissionMode: "plan", Model: reply, RequestedModel: tc.requested, Effort: "high", Status: proto.StatusWorking})
