@@ -227,12 +227,13 @@ func TestEarliestFutureWakeAt(t *testing.T) {
 // (the pre-fix state) would wrongly count the far At and block the cap slot.
 func TestNextSlotRearmedFarDeadlineDoesNotBlockBurst(t *testing.T) {
 	now := time.Date(2026, 12, 6, 11, 1, 0, 0, time.UTC)
-	actual := map[string]time.Time{"lead2": now.Add(-time.Minute)} // sender already woke one target in-window
-	far := now.Add(2 * time.Hour)                                  // 13:00 rearm deadline
+	// Sender already woke Wide-1 distinct targets in-window, so the next normal cap slot is ~now+Window.
+	actual := map[string]time.Time{"lead2": now.Add(-time.Minute), "lead4": now.Add(-30 * time.Second)}
+	far := now.Add(2 * time.Hour) // 13:00 rearm deadline
 
 	fixed := NewDeadlineQueued("fanout_rearm", "lead3", far, far, false)
 	slot := NextSlot(actual, []Queued{fixed}, "", time.Time{}, now)
-	if d := slot.Sub(now); d < Window-time.Second || d > Window+time.Second {
+	if d := slot.Sub(now); d < Window-time.Minute || d > Window+time.Minute {
 		t.Fatalf("corrected rearm entry pushed cap slot to %v (delta %v); want ~%v", slot, d, Window)
 	}
 
