@@ -2,9 +2,11 @@ package persona.feature.chat
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -23,6 +25,7 @@ import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.mikepenz.markdown.model.parseMarkdown
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -46,9 +49,11 @@ import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalViewBlocks
+import persona.core.designsystem.PersonaGfmFlavourDescriptor
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.ViewBlocks
 import persona.core.domain.lines.ChatLine
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /** Exercise the production reader and its reverse list with a single reply larger than the old cache cutoff. */
 @RunWith(AndroidJUnit4::class)
@@ -126,6 +131,45 @@ class LongReplyVirtualizationUiTest {
                         renderStyle = style, embedded = true, showTopBar = false)
                 }
             }
+        }
+    }
+
+    @Test fun aColdStreamingReplyPreservesItsPlanBeforeTheFirstLiveFrame() {
+        val stale = "The initial reply text."
+        val parsed = ConcurrentLinkedQueue<String>()
+        val cache = ChatMarkdownCache(maxCachedBytes = 1_024, parseWhole = { text ->
+            parsed.add(text)
+            parseMarkdown(text, flavour = PersonaGfmFlavourDescriptor())
+        })
+        val lines = ChatTimeline().lines(listOf(question, reply.copy(text = stale)), live = true, open = emptySet()).lines
+        val line = lines.single { it.replyItem()?.id == replyId }
+        val anchor = replyBlockKey(line.contentKey, 0, 72)
+        val preparing = mutableStateOf(true)
+        val holders = mapOf(replyId to liveText)
+        val streaming = setOf(replyId)
+        val layout = VirtualChatReplies()
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                CompositionLocalProvider(LocalChatMarkdownCache provides cache) {
+                    val list = rememberLazyListState()
+                    if (preparing.value) PrepareVisibleReplies(layout, list, lines, line.contentKey, holders,
+                        emptyMap(), streaming, closeoutId = null) { _, _ -> false }
+                }
+            }
+        }
+        rule.waitUntil(10_000) { layout.body(line.contentKey) != null }
+        rule.runOnIdle { preparing.value = false }
+        rule.waitUntil(10_000) { layout.body(line.contentKey) == null }
+        rule.runOnIdle {
+            assertTrue(layout.tiles(line, selection = null, picking = false).orEmpty().any { it.key == anchor })
+            assertEquals(0L, cache.cachedBytes())
+            liveText.value = "$source Appended."
+            preparing.value = true
+        }
+        rule.waitUntil(10_000) { layout.body(line.contentKey) != null }
+        rule.runOnIdle {
+            assertTrue(layout.tiles(line, selection = null, picking = false).orEmpty().any { it.key == anchor })
+            assertEquals(listOf(source, "$source Appended."), parsed.toList())
         }
     }
 

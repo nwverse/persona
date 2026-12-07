@@ -70,8 +70,10 @@ class StreamingLayoutTest {
         var text by mutableStateOf(definition + initial)
         rule.mainClock.autoAdvance = false
         fun frames() {
-            repeat(3) { rule.mainClock.advanceTimeByFrame() }
-            rule.waitForIdle()
+            repeat(3) {
+                rule.mainClock.advanceTimeByFrame()
+                rule.waitForIdle()
+            }
         }
         fun awaitQueuedParse() {
             repeat(12) {

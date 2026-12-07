@@ -184,9 +184,8 @@ internal fun PrepareVisibleReplies(
         if (!streaming && initial.length < VIRTUAL_REPLY_CHARS && (item.fullSize ?: 0) < VIRTUAL_REPLY_CHARS &&
             !layout.hasPlan(lineKey, item)) continue
         key(lineKey, item.id) {
-            val live = rememberCoalescedReply(stream.takeIf { external == null }, initial)
-            val text = external?.text ?: live
-            if (text.length >= VIRTUAL_REPLY_CHARS || (item.fullSize ?: 0) >= VIRTUAL_REPLY_CHARS || layout.hasPlan(lineKey, item)) {
+            val text = rememberCoalescedReply(stream.takeIf { external == null }, initial)
+            if (text != null && (item.isLongReply(text) || layout.hasPlan(lineKey, item))) {
                 val body = rememberReplyBody(item, line, ChatTextUpdate(text, streaming),
                     layout.fullText(item), closeoutId == line.id && !streaming)
                 if (body != null) SideEffect { layout.publish(lineKey, body) }
@@ -196,19 +195,21 @@ internal fun PrepareVisibleReplies(
     }
 }
 
-/** Conflate before scanning the reply for files, paths, cards and Markdown. */
+/** Wait for the live source so a stale structural row cannot replace the current reading keys. */
 @Composable
-private fun rememberCoalescedReply(stream: StateFlow<String>?, initial: String): String {
+private fun rememberCoalescedReply(stream: StateFlow<String>?, initial: String): String? {
     if (stream == null) return initial
-    val frames = remember(stream) {
-        kotlinx.coroutines.flow.flow {
-            stream.collect {
-                withFrameNanos { }
-                emit(stream.value)
+    return key(stream) {
+        val frames = remember {
+            kotlinx.coroutines.flow.flow {
+                stream.collect {
+                    withFrameNanos { }
+                    emit(stream.value)
+                }
             }
         }
+        frames.collectAsStateWithLifecycle<String?>(initialValue = null).value
     }
-    return frames.collectAsStateWithLifecycle(initial).value
 }
 
 internal data class ReplyPartBody(
