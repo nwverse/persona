@@ -157,3 +157,30 @@ func TestAgentArchiveCloseToolReportsPartialFailure(t *testing.T) {
 		t.Fatal("a refused close undid the archive, or closed it")
 	}
 }
+
+// An external agy remains outside agent_interrupt's custody. Once its node
+// publishes the exited projection, ordinary archive can proceed on its own.
+func TestAgentArchiveExternalAgyAfterExit(t *testing.T) {
+	ft, row := closeTestService(t, func(s *proto.Session) {
+		*s = externalRuntimeAgent()
+		s.SessionID = "agy-aaaaaaaa-0000-4000-8000-000000000001"
+		s.Agent = "agy"
+		s.Background = []proto.BackgroundTask{{ID: "aaaaaaaa-0000-4000-8000-000000000001/task-1", Kind: "command"}}
+	})
+	args := map[string]any{"machine": "mac", "session_id": row.SessionID}
+	if _, err := archiveTool(t, ft, "agent_archive", args); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("archiving live work: %v", err)
+	}
+	if _, err := archiveTool(t, ft, "agent_interrupt", args); err == nil || !strings.Contains(err.Error(), "not started by Persona") {
+		t.Fatalf("interrupting unassigned external work: %v", err)
+	}
+
+	row.Status, row.State, row.Background = proto.StatusOffline, "", nil
+	ft.d.setSessions("mac", []proto.Session{row})
+	if out, err := archiveTool(t, ft, "agent_archive", args); err != nil || !strings.Contains(out, "Archived") {
+		t.Fatalf("archiving after exit: %q, %v", out, err)
+	}
+	if !archivedIDs(t, ft.s)[row.SessionID] || len(retiredOf(ft)) != 0 || len(ft.f.interrupted()) != 0 {
+		t.Fatal("ordinary archive did not independently archive the offline row")
+	}
+}
