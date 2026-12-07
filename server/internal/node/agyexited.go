@@ -38,6 +38,10 @@ import (
 // markAgyExited lists the companion's rows whose agy CLI exited as offline, and those an agy in an unknown terminal
 // has open as view only (above).
 func (n *Node) markAgyExited(list []proto.Session) {
+	n.projectAgyExits(list, true)
+}
+
+func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool) {
 	companion := n.runtimes.agyCompanionRows()
 	if len(companion) == 0 {
 		return
@@ -72,10 +76,13 @@ func (n *Node) markAgyExited(list []proto.Session) {
 		conversation := conversations[k]
 		source := companion[s.SessionID]
 		if state == agyLockHeld {
+			if !terminalCapabilities {
+				continue
+			}
 			if panes == nil {
 				panes = n.agyLivePanes()
 			}
-			if _, inPane := panes[conversation]; !inPane && !source.acpActive && !n.runtimes.agyCompanionOwnsWrite(conversation, now, now) &&
+			if _, inPane := panes[conversation]; !inPane && !n.runtimes.agyCompanionOwnsWrite(conversation, now, now) &&
 				!n.agyOutsideReachable(conversation) {
 				agyInTerminalRow(s)
 			}
@@ -123,7 +130,7 @@ func (n *Node) agyRuntimeReadRow(h *runtimeConn, row proto.Session) proto.Sessio
 		return row
 	}
 	rows := [1]proto.Session{row}
-	n.markAgyExited(rows[:])
+	n.projectAgyExits(rows[:], false)
 	return rows[0]
 }
 
