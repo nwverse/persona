@@ -5,10 +5,8 @@
 import { useMemo } from "react";
 import { useChosenManager, useShownManager } from "./manager-choice";
 import { installedManagers, managerOf, multiManager, ownerIn, useRoster, type Manager, type ManagerList } from "./managers";
-import { useHideAgentIntroducedUnread } from "./agents-display";
-import { directoryVisibleCards, stateCounts, useAgentListStatus, useAgentSessions, useCounts, useFullAgentSessions, useServerAgentsBadge, type AgentList } from "./sessions";
+import { directoryVisibleCards, useAgentListStatus, useAgentSessions, useCounts, useFullAgentSessions, type AgentList } from "./sessions";
 import { useStore } from "./store";
-import { userCards } from "./supervisor-held";
 import type { Session } from "./types";
 
 export interface Scope {
@@ -85,24 +83,13 @@ export function useScopedAgentSessions(): Session[] {
   return useMemo(() => (scope.several ? scoped(sessions, scope) : page), [scope, sessions, page]);
 }
 
-/** useCounts for the current assistant: its agents by state, and its pending cards. */
+/** Navigation's Agents badge for the current assistant. */
 export function useScopedCounts(): ReturnType<typeof useCounts> {
   const scope = useScope();
-  const whole = useCounts();
-  const { sessions } = useFullAgentSessions(scope.several, true);
-  const allInteractions = useStore((s) => s.interactions);
-  const grading = useStore((s) => s.pushGrading);
-  const hideAgentIntroducedUnread = useHideAgentIntroducedUnread();
-  const interactions = userCards(useScopedInteractions()).length;
-  const serverBadge = useServerAgentsBadge(scope.id);
-  return useMemo(() => {
-    if (!scope.several) return whole;
-    const local = { ...stateCounts(scoped(sessions, scope), allInteractions, grading, hideAgentIntroducedUnread), interactions, quietCounted: false };
-    return serverBadge === undefined ? local : { ...local, needs: serverBadge, badge: serverBadge };
-  }, [scope, sessions, allInteractions, grading, hideAgentIntroducedUnread, interactions, whole, serverBadge]);
+  return useCounts(scope.several ? scope : undefined);
 }
 
-/** Whether the agents useScopedAgentSessions and useScopedCounts give are known, from where they come: with several
+/** Whether the rows from useScopedAgentSessions are known, from where they come: with several
  *  assistants the complete list ("loading" until it is read, "failed" while its read has failed, its `error`; it is read
  *  again every few seconds, and retryAgentList reads it at once, loading until the answer), else the Agents list's pages
  *  (useAgentListStatus). `whole`: they are every agent, so a page can count them by computer. */

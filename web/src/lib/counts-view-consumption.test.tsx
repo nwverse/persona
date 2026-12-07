@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useScopedCounts } from "./current-assistant";
 import { currentCountsHub, type KeptCountsViews } from "./counts-view";
 import { countsEpoch, type CountsView } from "./counts-wire";
+import { openFirstScreenGate, openFirstScreenGateForRoute } from "./first-screen-gate";
 import { useManagerBadges, useOthersWaiting } from "./manager-attention";
 import { chooseManager, resetManagerChoice } from "./manager-choice";
 import { resetRoster, setRoster, type ManagerList } from "./managers";
@@ -17,6 +18,7 @@ import type { Interaction, Session } from "./types";
 
 const view = (n: number): CountsView => ({ epoch: countsEpoch("run"), rev: 1, as_of: 1, build: "test", counts: { agents_needs_you: { n, more: n } } });
 const agent = (id: string, manager: string): Session => ({ machine_id: "mac", session_id: id, manager, title: id, cwd: "/work", status: "idle", state: "needs_you", updated_at: "2026-01-01T00:00:00Z" });
+const typedAgent = (id: string, counted: boolean): Session => ({ ...agent(id, "assistant"), view: { phase: "needs_you", rank: 10, counted } });
 const personaCard = (id: string): Interaction => ({ id, machine_id: "mac", session_id: "chat", manager: "m-two", kind: "question", created_at: "2026-01-01T00:00:00Z" });
 const addPersonaWaiting = () => {
   getState().sessions.mac.push({ ...agent("chat", "m-two"), assistant: true, state: "idle" });
@@ -34,15 +36,24 @@ let whole: ReturnType<typeof useCounts>;
 let scoped: ReturnType<typeof useScopedCounts>;
 let badges: Record<string, number>;
 let othersWaiting: boolean;
-function Probe() {
+let hubRoster: ManagerList;
+let completeRows: Session[];
+let completeReads: string[];
+function WholeProbe() {
   whole = useCounts();
+  return null;
+}
+function ScopedProbe() {
   scoped = useScopedCounts();
+  return null;
+}
+function SwitcherProbe() {
   badges = useManagerBadges();
   othersWaiting = useOthersWaiting();
   return null;
 }
-const render = async () => {
-  await act(async () => { root.render(<Probe />); await Promise.resolve(); });
+const render = async (probe = <><WholeProbe /><ScopedProbe /><SwitcherProbe /></>) => {
+  await act(async () => { root.render(probe); });
 };
 const seed = () => {
   Object.assign(getState(), {
@@ -53,9 +64,16 @@ const seed = () => {
 
 beforeEach(() => {
   localStorage.clear();
+  hubRoster = roster;
+  completeRows = [];
+  completeReads = [];
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
-    const path = new URL(String(input), "http://localhost").pathname;
-    return Promise.resolve(new Response(JSON.stringify(path.endsWith("/managers") ? roster : {}), { status: 200, headers: { "Content-Type": "application/json" } }));
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname.endsWith("/sessions") && url.searchParams.get("summary") === "0" && !url.searchParams.has("session_id")) {
+      completeReads.push(url.search);
+      return Promise.resolve(Response.json({ sessions: completeRows, remove: [], has_more: false, total: completeRows.length, revision: "catalog" }));
+    }
+    return Promise.resolve(Response.json(url.pathname.endsWith("/managers") ? hubRoster : {}));
   }));
   resetRoster();
   resetManagerChoice();
@@ -80,20 +98,16 @@ describe("canonical counts view consumption", () => {
   it("prefers server counts and keeps single/multi-assistant switching consistent", async () => {
     await render();
     expect(whole.badge).toBe(10); // title, favicon and desktop source: both managers
-    expect(whole.needs).toBe(10);
     expect(scoped.badge).toBe(7); // the default assistant's Overview and shell switch
-    expect(scoped.needs).toBe(7);
     expect(badges).toEqual({ assistant: 8, "m-two": 5 }); // the same Agents numbers plus each Inbox count
 
     await act(async () => chooseManager("m-two"));
     expect(whole.badge).toBe(10);
     expect(scoped.badge).toBe(3);
-    expect(scoped.needs).toBe(3);
     expect(badges).toEqual({ assistant: 8, "m-two": 5 });
 
     await act(async () => chooseManager(null));
     expect(scoped.badge).toBe(7);
-    expect(scoped.needs).toBe(7);
   });
 
   it("keeps a Persona conversation card in the switcher count and avatar waiting dot", async () => {
@@ -144,5 +158,54 @@ describe("canonical counts view consumption", () => {
     await act(async () => chooseManager("m-two"));
     expect(scoped.badge).toBe(1);
     expect(badges["m-two"]).toBe(3);
+  });
+});
+
+describe("navigation badge catalog reads", () => {
+  it("keeps a canonical zero badge without starting the complete catalog after first messages", async () => {
+    hubRoster = { ...roster, managers: roster.managers.slice(0, 1) };
+    setRoster(hubRoster);
+    Object.assign(getState(), {
+      features: ["sessions_list", "counts_view"],
+      countsViews: { [currentCountsHub()]: { assistant: view(0) } },
+      sessionSummaries: [typedAgent("summary", true)],
+    });
+    openFirstScreenGateForRoute({ name: "persona" });
+    try {
+      await render(<><WholeProbe /><ScopedProbe /></>);
+      expect(completeReads).toEqual([]);
+      await act(async () => openFirstScreenGate());
+      expect(whole).toMatchObject({ badge: 0, quietCounted: false });
+      expect(scoped).toMatchObject({ badge: 0, quietCounted: false });
+      expect(completeReads).toEqual([]);
+    } finally {
+      await act(async () => openFirstScreenGate());
+    }
+  });
+
+  it("uses the selected assistant's canonical badge when another assistant is missing its view", async () => {
+    Object.assign(getState(), {
+      features: ["sessions_list", "counts_view"],
+      countsViews: { [currentCountsHub()]: { assistant: view(7) } },
+      sessionSummaries: [typedAgent("summary", true)],
+    });
+    await render(<ScopedProbe />);
+    expect(scoped).toMatchObject({ badge: 7, quietCounted: false });
+    expect(completeReads).toEqual([]);
+  });
+
+  it.each([
+    { scenario: "an old hub", features: ["sessions_list"] },
+    { scenario: "a missing view", features: ["sessions_list", "counts_view"] },
+  ])("reads and counts the complete catalog with $scenario", async ({ features }) => {
+    hubRoster = { ...roster, managers: roster.managers.slice(0, 1) };
+    setRoster(hubRoster);
+    const summary = typedAgent("summary", false);
+    completeRows = [summary, typedAgent("beyond-first-page", true)];
+    Object.assign(getState(), { features, countsViews: {}, sessionSummaries: [summary] });
+    await render(<><WholeProbe /><ScopedProbe /></>);
+    expect(completeReads).toEqual(["?summary=0&limit=200"]);
+    expect(whole).toMatchObject({ badge: 1, quietCounted: false });
+    expect(scoped).toMatchObject({ badge: 1, quietCounted: false });
   });
 });
