@@ -71,6 +71,11 @@ type Hello struct {
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
 	// ContextViewPush means input notifications with visual evidence open the question for an answer.
 	ContextViewPush bool `json:"context_view_push,omitempty"`
+	// QuestionBodyPush means input notifications with a question body open the question for an answer.
+	QuestionBodyPush bool `json:"question_body_push,omitempty"`
+	// TodoAnswerDelivery means the hub takes EventTodoAnswerDelivery: it settles the receipts of answers the manager
+	// answered with delivered "pending" (#25289). An older hub never sends it, and drops the event.
+	TodoAnswerDelivery bool `json:"todo_answer_delivery,omitempty"`
 	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
 	// to the owner request and supports jobs executed entirely by the manager.
 	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
@@ -474,14 +479,12 @@ type Broadcast struct {
 	Message json.RawMessage `json:"message"`
 }
 
-// Snapshot is manager.snapshot's params: the whole of what the assistant shows, every time (the hub keeps the
-// newest by Seq and shows nothing it did not report).
+// Snapshot is manager.snapshot's params. The hub orders reports by Seq within each Epoch.
 type Snapshot struct {
 	Epoch string    `json:"epoch"` // this run of the assistant
 	Seq   uint64    `json:"seq"`   // increasing within Epoch
 	At    time.Time `json:"at"`
-	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
-	// used to ask again with manager.resync.
+	// Partial means some state could not be read. Keep the previous session views if available.
 	Partial bool `json:"partial,omitempty"`
 	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
 	TasksKernel bool `json:"tasks_kernel,omitempty"`

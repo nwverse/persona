@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -535,7 +535,7 @@ func sameTurnRow(now, last proto.Session) bool {
 // Not kept in a package variable: that would read the catalogs whenever personad starts, a hook too (#1308).
 func silentTurnErrorIn(l i18n.Lang) string { return i18n.T(l, "assistant-tasks.silent_turn") }
 
-var prLink = lazyre.New(`https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+|https?://[^/\s<>"()]+/(?:[^/\s<>"()]+/)+merge_requests/\d+\b`)
+var prLink = linkroles.PRLink
 
 // taskTurnEnded: one of the task's agents (sid on machine) ended a turn. Once none of them works or waits for the
 // user any more, the conversation gets a receipt (once per stretch of work), and the judge records delivery for review.
@@ -1531,11 +1531,13 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 	}
 	restricted := relay != "" || guard != nil
 	live, last := filterTaskRouteAgents(s.taskAgents(ctx, t), restricted)
+	live, last = ownerAnswerSendableAgents(ctx, live, last, relay, guard)
 	if len(live) == 0 && (restricted || last.SessionID == "") {
 		// A stopped Agent on one machine cannot establish whether a worker on another machine can take the decision.
 		reachedAgents, reached := s.taskAgentsReached(ctx, t)
 		var currentLast proto.Session
 		live, currentLast = filterTaskRouteAgents(reachedAgents, restricted)
+		live, currentLast = ownerAnswerSendableAgents(ctx, live, currentLast, relay, guard)
 		if !reached && (!restricted || len(live) == 0) {
 			return FeedItem{}, i18n.Err("assistant-tasks.route_offline")
 		}
@@ -1558,9 +1560,30 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		if !claimed {
 			return s.routeAfterStart(ctx, conversation, todoID, text, relay, answer, guard, st)
 		}
+		_, ownerAnswer := ownerAnswerContext(ctx)
+		if last.SessionID == "" && ownerAnswer && (relay != "" || guard != nil) {
+			last, _ = s.ownerAnswerResumeCandidate(ctx, t)
+		}
 		if last.SessionID == "" {
 			s.endTaskStart(todoID, st, proto.Session{})
 			return FeedItem{}, agentUnavailable("assistant-tasks.route_no_agent")
+		}
+		if ownerAnswer && (relay != "" || guard != nil) {
+			owner, _ := ownerAnswerContext(ctx)
+			owner.relay, owner.answer = relay, answer
+			item, delivered, resumeErr := s.resumeForOwnerAnswer(ctx, t, last, text, guard, owner)
+			st.uncertain = answerResumeUncertain(resumeErr)
+			if delivered || !answerResumeCanTakeOver(resumeErr) {
+				agent := proto.Session{}
+				if delivered {
+					agent = last
+				}
+				s.endTaskStart(todoID, st, agent)
+				return item, resumeErr
+			}
+			// A definite refusal started nothing. Record why before the original fallback: a decision answer goes to
+			// its supervisor; verification feedback may start a successor below.
+			s.noteAnswerTakeover(ctx, conversation, todoID, last, resumeErr)
 		}
 		if relay != "" {
 			// A decision answer never starts a successor on its own. Without a handoff already starting, it is
@@ -1659,6 +1682,27 @@ func withTaskDecisionSend(ctx context.Context, askedAt time.Time) context.Contex
 func taskDecisionSend(ctx context.Context) (time.Time, bool) {
 	askedAt, ok := ctx.Value(taskDecisionSendKey{}).(time.Time)
 	return askedAt, ok
+}
+
+type ownerDecisionAnswer struct {
+	relay, answer  string
+	item           FeedItem
+	feedErr        error
+	startSucceeded bool
+}
+
+type ownerDecisionAnswerKey struct{}
+
+// withOwnerDecisionAnswer marks a request through an owner-facing answer endpoint or chat action. Automatic deadline
+// defaults and supervisor/model settlement do not carry this marker: only these answers may resume a stopped Agent
+// (#24559). The concise answer is already the existing relay/answer argument.
+func withOwnerDecisionAnswer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerDecisionAnswerKey{}, &ownerDecisionAnswer{})
+}
+
+func ownerAnswerContext(ctx context.Context) (*ownerDecisionAnswer, bool) {
+	a, ok := ctx.Value(ownerDecisionAnswerKey{}).(*ownerDecisionAnswer)
+	return a, ok && a != nil
 }
 
 func decisionSendClientMsgID(todoID string, askedAt time.Time, sessionID, text string) string {

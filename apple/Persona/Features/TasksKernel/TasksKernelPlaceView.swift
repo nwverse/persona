@@ -24,7 +24,7 @@ struct TasksKernelPlaceView: View {
     @State private var requested = TodosSurfaceRequest.shared
 
     /// To-dos has split: the sidebar opens each side, and this page has no switch between them (`TodosSplit`).
-    private var split: Bool { scopeSnapshot.map { TodosSplit.isOn(features: $0.helloFeatures) } ?? false }
+    private var split: Bool { scopeSnapshot?.todosSplit == true }
 
     private var showsSurfaceSwitcher: Bool {
         !split && session.coreAccess.canRead && session.personalAccess == .available
@@ -51,7 +51,7 @@ struct TasksKernelPlaceView: View {
 
     var body: some View {
         Group {
-            if shouldShowLegacyImmediately {
+            if usesLegacyToDos {
                 TodosView(openDetail: openLegacyDetail)
             } else if !session.discoveryLoaded {
                 discoveringView
@@ -96,9 +96,9 @@ struct TasksKernelPlaceView: View {
         )
     }
 
-    private var shouldShowLegacyImmediately: Bool {
-        guard !session.discoveryLoaded, let snapshot = scopeSnapshot else { return false }
-        return TasksKernelRouting.helloLacksContracts(snapshot.helloFeatures) && !snapshot.rosterHasAnyKernelHint
+    private var usesLegacyToDos: Bool {
+        guard let snapshot = scopeSnapshot, !snapshot.todosSplit else { return false }
+        return snapshot.rosterHasAnyKernelHint || TasksKernelRouting.helloLacksContracts(snapshot.helloFeatures)
     }
 
     private var discoveringView: some View {
@@ -196,6 +196,8 @@ struct TasksKernelPlaceView: View {
                 PersonalTodoDetailView(itemID: route.itemID, store: personalStore, session: session)
             }
         }
+        // a to-do a link asked for, pushed once the workspace (and its destinations) is up and its side can show it
+        .task(id: detailReadiness) { pushRequestedDetail() }
         .accessibilityIdentifier("tasksKernel.workspace")
     }
 
@@ -222,6 +224,29 @@ struct TasksKernelPlaceView: View {
         }
         .themedGroupedPage()
         .accessibilityIdentifier("tasksKernel.core.offline")
+    }
+
+    /// What decides whether a requested to-do can be pushed now: the request, and what the side needs to show it.
+    private var detailReadiness: String {
+        "\(requested.detail ?? "")|\(requested.surface.rawValue)|\(session.resolvedManager?.rawValue ?? "")|\(session.personalStore != nil)"
+    }
+
+    /// A to-do a link, the widget or Overview asked for (`TodosSurfaceRequest.detail`): pushed on its side from the
+    /// workspace itself (its destinations are there), once the side can show it — Tasks once the place knows its
+    /// assistant, Personal To-dos once its module is up (until then its page says how far it is, and the request
+    /// waits). Taken only once pushed.
+    private func pushRequestedDetail() {
+        guard split, let id = requested.detail, session.discoveryLoaded else { return }
+        switch requested.surface {
+        case .core:
+            guard let manager = session.resolvedManager else { return }
+            requested.detail = nil
+            pushedCoreTask = CoreTaskDetailRoute(address: TaskAddress(manager: manager, id: TaskID(id)))
+        case .personal:
+            guard session.personalStore != nil else { return }
+            requested.detail = nil
+            pushedPersonalTodo = PersonalTodoDetailRoute(itemID: PersonalTodoID(rawValue: id))
+        }
     }
 
     private func openDelegatedCoreTask(_ address: TaskAddress) {
@@ -267,11 +292,13 @@ private nonisolated struct HostScopeSnapshot: Equatable, Sendable {
     let managerNames: [TaskManagerID: String]
     let fallbackManagerID: TaskManagerID?
     let rosterHasAnyKernelHint: Bool
+    let todosSplit: Bool
+    let hasPersonalTodos: Bool
     let settingsRevision: Int
     let rosterSignature: String
 
     var reloadToken: String {
-        "\(scopeKey.group)|\(scopeKey.hubURL)|\(scopeKey.tokenFingerprint)|\(scopeKey.scope)|\(helloFeatures.sorted().joined(separator: ","))|\(settingsRevision)|\(rosterSignature)"
+        "\(scopeKey.group)|\(scopeKey.hubURL)|\(scopeKey.tokenFingerprint)|\(scopeKey.scope)|\(helloFeatures.sorted().joined(separator: ","))|\(settingsRevision)|\(rosterSignature)|\(todosSplit)|\(hasPersonalTodos)"
     }
 }
 
@@ -309,6 +336,8 @@ private struct TasksKernelScopeWatcher: View {
             managerNames: names,
             fallbackManagerID: fallbackManager,
             rosterHasAnyKernelHint: hasRosterHint,
+            todosSplit: TodosSplit.isOn(in: app),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(in: app),
             settingsRevision: app.assistantSettingsRevision,
             rosterSignature: signatureParts.joined(separator: ";")
         )

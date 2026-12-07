@@ -28,6 +28,9 @@ import { byTime } from "./times";
 import { serverWaitReason, stateName, waitName } from "./state-labels";
 import { usageLimitAgent } from "./usage-limit";
 
+/** Number of closed rows per manager in the web's initial list projection. */
+export const TODO_LIST_CLOSED_LIMIT = "20";
+
 export type TodoAgentSource = "manual" | "space" | "spawned" | "chat";
 
 export interface TodoAgent {
@@ -127,6 +130,13 @@ export interface TaskResultReport {
   reason?: string;
 }
 
+/** One `after` prerequisite to-do resolved at read time by the hub with its current title and completion state. */
+export interface PlanTaskPrerequisite {
+  todo_id: string;
+  title?: string;
+  done: boolean;
+}
+
 export interface Todo {
   start_waiting?: boolean;
   /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
@@ -171,6 +181,8 @@ export interface Todo {
   after?: string[];
   /** Unmet prerequisite to-do IDs for a strict piece; an empty list means none, omission keeps legacy behavior. */
   prerequisite_blockers?: string[];
+  /** Server-resolved `after` prerequisite to-dos with current titles and completion status; omitted when none. */
+  prerequisites?: PlanTaskPrerequisite[];
   done_at?: string | null;
   created_at: string;
   updated_at: string;
