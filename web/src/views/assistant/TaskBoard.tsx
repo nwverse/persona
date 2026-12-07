@@ -135,8 +135,11 @@ export function TaskBoard({ open, conversation, onClose }: { open: boolean; conv
               <div className="divide-y divide-line overflow-hidden rounded-card bg-field">
                 {sec.rows.map(({ todo, status }) => {
                   // the section says where the task is, but several states share a section (Needs you holds an
-                  // interrupted one and a usage limit, Working a waiting one), so the row still says its own
+                  // interrupted one and a usage limit, Working a waiting one), so the row still says its own.
+                  // Only where it differs (#24888, the owner's option B): a state column that repeats its own
+                  // section heading is left blank, so the column marks the exceptions instead of every row.
                   const look = taskStateLook(todo, status, lookup);
+                  const state = look.label === BOARD_TITLE[sec.key] ? undefined : look.label;
                   const parked = sec.key === "parked";
                   const line = todo.wait == null && !parked ? subtitle(todo, status) : undefined;
                   const removable = isRemovable(status);
@@ -162,7 +165,7 @@ export function TaskBoard({ open, conversation, onClose }: { open: boolean; conv
                           line={line ? <TaskRowLine title={line}>{line}</TaskRowLine> : undefined}
                           stateAttrs={{ "data-task-status": parked ? "waiting" : status }}
                           stateClass={look.tone}
-                          state={look.label}
+                          state={state}
                           end={removable ? <Icon name="chevronRight" className={cx("text-ink-3", ROW_END_HIDDEN)} /> : undefined}
                         />
                       </div>
@@ -181,7 +184,9 @@ export function TaskBoard({ open, conversation, onClose }: { open: boolean; conv
                   </div>
                   );
                 })}
-                {sec.agents.map(({ session: s, state }) => (
+                {sec.agents.map(({ session: s, state }) => {
+                  const label = stateName(state === "needs_you" ? "needs_you" : "working");
+                  return (
                   <TaskRowFrame
                     key={`${s.machine_id}/${s.session_id}`}
                     data-board-agent={`${s.machine_id}/${s.session_id}`}
@@ -199,9 +204,10 @@ export function TaskBoard({ open, conversation, onClose }: { open: boolean; conv
                       </div>
                     }
                     stateClass={state === "needs_you" ? "text-status-needs-ink" : "text-ink-2"}
-                    state={stateName(state === "needs_you" ? "needs_you" : "working")}
+                    state={label === BOARD_TITLE[sec.key] ? undefined : label}
                   />
-                ))}
+                  );
+                })}
               </div>
             </section>
           ))}

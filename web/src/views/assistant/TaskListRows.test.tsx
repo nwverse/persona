@@ -65,11 +65,37 @@ describe("the lists a tray opens draw the trays' row (#24888)", () => {
     expect(button.querySelector(".text-sm.font-semibold")?.textContent).toBe("Rename the settings tab");
     expect(row.innerHTML).not.toContain("13.5px");
     expect(row.innerHTML).not.toContain("text-[12px]");
-    // the section says where the task is, the row's own column says what state it is in
-    const state = row.querySelector<HTMLElement>("[data-task-status]")!;
-    expect(state).not.toBeNull();
-    expect(state.textContent?.trim()).not.toBe("");
     expect(row.querySelector("[data-task-mark]")).not.toBeNull();
+    // the column still ends in exactly one thing
+    expect(row.querySelectorAll("svg").length).toBeGreaterThan(0);
+  });
+
+  it("keeps the state column for the exceptions only, blank where it would repeat its section heading", async () => {
+    // the owner's option B (#24888): the heading already says where the task is, so a row that agrees with it says
+    // nothing, and the column is left to the rows a section does not describe (a waiting task under Working).
+    await serveTodos([
+      makeTodo({ id: "t-plain", title: "Rename the settings tab" }),
+      makeTodo({
+        id: "t-waiting", title: "Confirm the release window",
+        wait: { kind: "person_reply", waiting_on: "a colleague", since: at, reason: "waiting on the release window" },
+      }),
+    ]);
+    await act(async () => root.render(<TaskBoard open conversation={conversation} onClose={() => undefined} />));
+    const heading = (row: HTMLElement) => row.closest<HTMLElement>("[data-board-section]")!.getAttribute("aria-label");
+    const rows = [...board().querySelectorAll<HTMLElement>("[data-board-row]")];
+    expect(rows.length).toBe(2);
+    // no row ever repeats its own heading
+    for (const row of rows) {
+      const state = row.querySelector<HTMLElement>("[data-task-status]");
+      if (state) expect(state.textContent?.trim()).not.toBe(heading(row));
+    }
+    // and the column is still there for the row the heading does not cover
+    const waiting = board().querySelector<HTMLElement>('[data-board-row="t-waiting"]')!;
+    const said = waiting.querySelector<HTMLElement>("[data-task-status]");
+    expect(said).not.toBeNull();
+    expect(said!.textContent?.trim()).not.toBe("");
+    // while the one it does cover leaves it blank
+    expect(board().querySelector<HTMLElement>('[data-board-row="t-plain"]')!.querySelector("[data-task-status]")).toBeNull();
   });
 
   it("puts removing a task over the row's end column, so the row still ends in one thing", async () => {
