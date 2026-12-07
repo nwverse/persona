@@ -72,7 +72,7 @@ func (h *Hub) routes() http.Handler {
 		}
 	}
 	register(h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes)
-	register(h.deviceRoutesRelayed, h.sharingRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
+	register(h.deviceRoutesRelayed, h.sharingRoutes, h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
 		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
@@ -96,7 +96,7 @@ func (h *Hub) routes() http.Handler {
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
@@ -105,7 +105,7 @@ func (h *Hub) routes() http.Handler {
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
-	centerAPI := h.centerSharing(h.auth(authedAPI))
+	centerAPI := h.centerArtifacts(h.centerSharing(h.auth(authedAPI)))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -113,7 +113,7 @@ func (h *Hub) routes() http.Handler {
 	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
-	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux)))))))
+	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.artifactsDispatcher(h.sharingDispatcher(h.plaintextLoopbackOnly(h.linkTunnelDispatcher(jsonRouteErrors(mux))))))))
 	tunnelBase := idleBodies(root)
 	h.tunnel.handler.Store(&tunnelBase)
 	return root
@@ -475,9 +475,17 @@ func loggedPath(p string) string {
 
 // requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
 func requestLogPath(p string) (path string, hideQuery bool) {
-	for _, prefix := range []string{"/share/", publicSharePrefix} {
+	for _, prefix := range []string{"/share/", publicSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix} {
 		if strings.HasPrefix(p, prefix) {
 			return prefix + "<capability>", true
+		}
+	}
+	for _, prefix := range []string{"/s/", "/p/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			tok, _, _ := strings.Cut(rest, "/")
+			if isWellFormedArtifactToken(tok) {
+				return prefix + "<capability>", true
+			}
 		}
 	}
 	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
@@ -2534,6 +2542,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		IsError       bool            `json:"is_error"`
 		Epoch         string          `json:"epoch"`
 		AfterSeq      int             `json:"after_seq"`
+		Manual        bool            `json:"manual"` // seen: the user pressed Mark as read (#7356)
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
 		Control  *termCtl `json:"control"`
 		Takeover bool     `json:"takeover"`
@@ -2711,8 +2720,8 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "unregister_desktop":
 		h.unregisterDesktop(c)
 	case "seen":
-		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" {
-			h.markSeen(m.cfg.ID, msg.SessionID)
+		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
+			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual)
 		}
 	case "interaction_seen":
 		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
