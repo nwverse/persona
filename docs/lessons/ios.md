@@ -3570,6 +3570,10 @@ invisible in such a shot:
 - **A layout's order belongs in one place.** The strip is measured in slots and `ShellState.slot(for:)` is
   the only thing that knows the bar's order differs from the switch's; everything that slides, drags, draws
   or measures reads it, and `page` / `AppTab` / the routes never changed.
-- **Room for a bar is a safe-area inset, never a frame that changes.** A frame that grows as a page is
-  pushed uncovers what was under it until the next layout; an inset moves the content and leaves the page
-  covering its whole height throughout (`ShellView.pages`).
+- **A frame that gives a bar its room may not change while something moves.** Animated from `height -
+  tabBarHeight` to the full height as a chat was pushed, the page's content laid out for the height it was
+  heading to while the frame was still short, so the composer hung below the screen's foot behind a bare
+  band. Take the room and give it back in a `Transaction` with `disablesAnimations` (`ShellView.room`).
+  A bottom safe-area inset on the strip is the obvious alternative and does not work here: each page hangs
+  its own composer in a safe-area inset inside its own stack, which an inset applied outside that stack does
+  not reach — measured, the bar sat at 788…840 over a composer at 813…834.

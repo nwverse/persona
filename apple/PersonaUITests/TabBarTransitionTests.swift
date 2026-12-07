@@ -38,11 +38,14 @@ final class TabBarTransitionTests: XCTestCase {
 
     /// Frames as fast as XCUI will take them, for the moments between two resting screens.
     @MainActor private func burst(_ name: String, frames: Int = 10) {
+        for i in 0..<frames { shot(name, i) }
+    }
+
+    /// One numbered frame of a burst.
+    @MainActor private func shot(_ name: String, _ i: Int) {
         guard let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"] else { return }
-        for i in 0..<frames {
-            try? app.screenshot().pngRepresentation
-                .write(to: URL(fileURLWithPath: dir).appendingPathComponent(String(format: "%@-%02d.png", name, i)))
-        }
+        try? app.screenshot().pngRepresentation
+            .write(to: URL(fileURLWithPath: dir).appendingPathComponent(String(format: "%@-%02d.png", name, i)))
     }
 
     /// Waits for the strip to come to rest and gives its position (the slot it rests in).
@@ -156,11 +159,23 @@ final class TabBarTransitionTests: XCTestCase {
         XCTAssertTrue(element("shell-tab-bar").waitForExistence(timeout: 20), "no tab bar:\n\(app.debugDescription)")
         _ = restingPosition()
         guard let row = agentsRow() else { return XCTFail("no chat to open on the Agents page:\n\(app.debugDescription)") }
+        let foot = app.frame.maxY
         row.tap()
-        burst("push-a-chat", frames: 12)
-        // It is the pushed page that must have no bar and no band under it; the shots say whether it did.
+        // The composer is watched through the push, not after it. The page gave the bar its room out of its own
+        // height, and while that height changed the page's content laid out for the height it was heading to: the
+        // composer hung below the screen's foot behind a bare band, which came right again a moment later and so left
+        // nothing for a resting shot to find (beta 343).
+        var lowest = foot
+        for i in 0..<12 {
+            let f = element("shell-composer-field").frame
+            if f.height > 0 { lowest = max(lowest, f.maxY) }
+            shot("push-a-chat", i)
+        }
         XCTAssertTrue(element("shell-composer-field").waitForExistence(timeout: 10)
                       || app.textViews.firstMatch.waitForExistence(timeout: 5),
                       "the chat never came up:\n\(app.shellTrace)")
+        XCTAssertLessThanOrEqual(lowest, foot + 1,
+                                 "the composer hung \(Int(lowest - foot)) pt below the screen's foot while the chat "
+                                 + "was pushed, which is the bare band at the foot:\n\(app.shellTrace)")
     }
 }
