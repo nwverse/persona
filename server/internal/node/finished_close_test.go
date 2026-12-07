@@ -22,23 +22,7 @@ const testGrace = 10 * time.Minute
 
 func TestFinishedHerdrTerminalHonorsManagerDecision(t *testing.T) {
 	n, f, _ := keptAgent(t)
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
-	n.peer = rpc.New("node", a)
-	manager := rpc.New("manager", b)
-	decisions := make(chan bool, 2)
-	decisions <- false
-	decisions <- true
-	manager.OnRequest = func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-		var q assistantwire.TerminalReclaimQuery
-		if method != assistantwire.NodeTerminalReclaim || json.Unmarshal(raw, &q) != nil ||
-			q.SessionID != sidA || q.GraceSeconds != int64(testGrace/time.Second) {
-			return nil, errors.New("unexpected reclaim request")
-		}
-		return assistantwire.TerminalReclaimReply{Allowed: <-decisions}, nil
-	}
-	go n.peer.Serve(t.Context(), a)
-	go manager.Serve(t.Context(), b)
+	reclaimManagerReplies(t, n, testGrace)
 	t0 := time.Now()
 	got := rounds(t, n, t0, 0, testGrace)
 	if len(got[1]) != 0 {
@@ -49,6 +33,32 @@ func TestFinishedHerdrTerminalHonorsManagerDecision(t *testing.T) {
 	if !slices.Equal(got[0], []string{"w1:p1"}) {
 		t.Fatalf("manager allowed reclaim but node closed %v", got[0])
 	}
+}
+
+func reclaimManagerReplies(t *testing.T, n *Node, grace time.Duration) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	n.peer = rpc.New("node", a)
+	manager := rpc.New("manager", b)
+	decisions := make(chan bool, 2)
+	decisions <- false
+	decisions <- true
+	manager.OnRequest = func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		var q assistantwire.TerminalReclaimQuery
+		if method != assistantwire.NodeTerminalReclaim || json.Unmarshal(raw, &q) != nil ||
+			q.SessionID != sidA || q.GraceSeconds != int64(grace/time.Second) {
+			return nil, errors.New("unexpected reclaim request")
+		}
+		select {
+		case allowed := <-decisions:
+			return assistantwire.TerminalReclaimReply{Allowed: allowed}, nil
+		default:
+			return nil, errors.New("unexpected extra reclaim request")
+		}
+	}
+	go n.peer.Serve(t.Context(), a)
+	go manager.Serve(t.Context(), b)
 }
 
 func TestFinishedHerdrTerminalSavesTailBeforeClose(t *testing.T) {

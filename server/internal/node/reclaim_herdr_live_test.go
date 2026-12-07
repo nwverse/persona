@@ -52,7 +52,14 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Minute)); len(got) != 0 {
 		t.Fatalf("closed during grace period: %v", got)
 	}
-	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Hour)); len(got) != 1 || got[0] != ref.String() {
+	reclaimManagerReplies(t, n, time.Hour)
+	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Hour)); len(got) != 0 {
+		t.Fatalf("manager denied reclaim but node closed %v", got)
+	}
+	if snap, err := c.Snapshot(ctx); err != nil || len(snap.Panes) != 2 {
+		t.Fatalf("expected both panes after denial: %v", err)
+	}
+	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Hour+time.Minute)); len(got) != 1 || got[0] != ref.String() {
 		t.Fatalf("expected fixture pane to close: %v", got)
 	}
 	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
