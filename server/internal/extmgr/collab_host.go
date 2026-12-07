@@ -395,7 +395,7 @@ func (h *Manager) listCollabGroups(w http.ResponseWriter, r *http.Request, eng *
 	if groups == nil {
 		groups = []collabwire.Group{}
 	}
-	writeJSON(w, extwire.CollabGroupsResult{Groups: groups})
+	writeJSON(w, collabwire.GroupsResult{Groups: groups})
 }
 
 func (h *Manager) createCollabGroup(w http.ResponseWriter, r *http.Request, eng *collab.Engine) {
@@ -473,7 +473,7 @@ func (h *Manager) addCollabMember(w http.ResponseWriter, r *http.Request, eng *c
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, extwire.CollabMemberResult{Member: m})
+	writeJSON(w, collabwire.MemberResult{Member: m})
 }
 
 // collabDetail is a group with its members, runs and latest messages, for the group's own page.
