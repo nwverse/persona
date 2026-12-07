@@ -33,7 +33,8 @@ struct ShellView: View {
         #endif
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot,
-                              backdrop: Theme.Shell.drawer, pager: shell.pager, sidebar: { sidebar }, page: pages)
+                              backdrop: Theme.Shell.drawer, pager: shell.pager, edgeOpens: tabBar,
+                              sidebar: { sidebar }, page: pages)
             // on the window, whose foot is the screen's: the bar keeps its own clearance above the home indicator
             .overlay(alignment: .bottom) { footBar }
             .environment(\.shell, shell)
@@ -104,18 +105,27 @@ struct ShellView: View {
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
-            // The page stands that much shorter to give the bar its room, so the composer and the lists end above it.
-            // Its own height, not a safe-area inset and not padding around it: the page is given a frame of exactly
-            // the strip's size, and padding outside that frame only pushed the whole page down past the screen's foot
-            // — the composer went with it, under the bar (measured 12-07: the bar at 754…840 over a composer at 860).
-            .frame(width: g.size.width,
-                   height: max(0, g.size.height - (barRoom ? Theme.Shell.tabBarHeight : 0)),
-                   alignment: .top)
+            // The page is as tall as the strip at all times. The bar's room is a bottom safe-area inset, which moves
+            // the composer and the lists up without moving the page: a shorter frame left the strip's own foot
+            // uncovered for the length of a push, and a chat pushed over a place came up over a white band with only
+            // the edge of its composer showing (beta 343, #24480). Not padding around the frame either — that pushed
+            // the whole page down past the screen's foot, composer and all (measured 12-07: the bar at 754…840 over a
+            // composer at 860).
+            .frame(width: g.size.width, height: g.size.height, alignment: .top)
             // The Tab Bar layout's last place (#24480) lies over the strip, which keeps its own state and comes back
             // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
             // it drew over a later sibling, so the cards took its rows' taps.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
-            .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
+            // Nothing stands in for the pages' own bars in the Tab Bar layout: each one slides with its page
+            // (`ShellBarAtRest`). Drawn there, this is the old Assistant | Agents switch over a page that already has
+            // the bar along its foot — two navigations at once, which is what a real phone showed (beta 343).
+            .overlay(alignment: .top) {
+                if !shell.moreShown, !shell.tabBar { ShellMovingBar(pager: shell.pager) }
+            }
+            // More's cards end above the bar too, so this comes after it.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: barRoom ? Theme.Shell.tabBarHeight : 0)
+            }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }
             #endif
@@ -127,9 +137,9 @@ struct ShellView: View {
     /// The places along the foot in the Tab Bar layout (#24480): on each place's own root only — More keeps the bar
     /// through its own stack, whose pages are lists with a Back — and away while the keyboard is up, so the composer
     /// keeps its room. A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar.
-    /// This is the room the page gives up for it, which the drawer must not change: taking the room back as the
-    /// drawer slides would lay the page out again under it, and the composer would move while the owner looked at
-    /// the chats.
+    /// This is the room the page gives up for it (a bottom safe-area inset, `pages`), which the drawer must not
+    /// change: taking the room back as the drawer slides would lay the page out again under it, and the composer
+    /// would move while the owner looked at the chats.
     private var barRoom: Bool { shell.tabBar && (shell.moreShown || shell.atRoot) && !KeyboardState.shared.isUp }
 
     /// Whether the bar is drawn. Not while the drawer is out: the drawer is the navigation then, and the bar stood
@@ -256,7 +266,10 @@ nonisolated struct ShellShown: Encodable, Equatable {
 
     @MainActor init(_ shell: ShellState, tab t: AppTab) {
         let pager = shell.pager, n = shell.notices
-        strip = pager.moving ? "moving" : Self.name(pager.page)
+        // The strip is measured in slots, which the Tab Bar layout orders as its bar reads (`ShellState.slot(for:)`);
+        // its page is named here, so what a test reads is the same in either layout. `position` stays the slot, which
+        // is what decides the direction of a slide.
+        strip = pager.moving ? "moving" : Self.name(shell.page(atSlot: pager.page))
         selected = Self.name(shell.page)
         tab = t == .chats ? "agents" : t == .assistant ? "assistant" : t.rawValue
         position = (pager.position * 100).rounded() / 100
