@@ -52,6 +52,8 @@ data class SshTunnelForm(
     /** Why the last test failed; null when it worked or none ran. */
     val problem: TunnelProblem? = null,
     val saveFailed: Boolean = false,
+    /** The last test or switch saved the route; cleared by the next edit. */
+    val justSaved: Boolean = false,
     /** [TunnelProblem.HostKeyUnknown] or [TunnelProblem.HostKeyChanged]: the user confirms the server's key before it is saved. */
     val question: TunnelProblem? = null,
     val deviceKey: SshDeviceKey? = null,
@@ -198,12 +200,13 @@ internal class SpaceProSshTunnel(
     fun edit(host: String? = null, port: String? = null, user: String? = null, targetHost: String? = null, targetPort: String? = null) =
         _form.update {
             it.copy(host = host ?: it.host, port = port ?: it.port, user = user ?: it.user,
-                targetHost = targetHost ?: it.targetHost, targetPort = targetPort ?: it.targetPort, problem = null, saveFailed = false)
+                targetHost = targetHost ?: it.targetHost, targetPort = targetPort ?: it.targetPort, problem = null, saveFailed = false,
+                justSaved = false)
         }
 
     /** With nothing else changed on a saved tunnel the switch is saved at once; otherwise with the next test. */
     suspend fun setAlways(on: Boolean): Boolean {
-        _form.update { it.copy(always = on, problem = null, saveFailed = false) }
+        _form.update { it.copy(always = on, problem = null, saveFailed = false, justSaved = false) }
         val now = _form.value
         val saved = now.saved?.takeIf { it.usable } ?: return false
         val switched = saved.copy(always = on)
@@ -220,7 +223,7 @@ internal class SpaceProSshTunnel(
         val typed = now.route ?: return false
         if (now.testing) return false
         val route = trust?.let { typed.copy(hostKey = it.fingerprint, hostKeyAlgorithm = it.algorithm) } ?: typed
-        _form.update { it.copy(testing = true, problem = null, saveFailed = false, question = null) }
+        _form.update { it.copy(testing = true, problem = null, saveFailed = false, justSaved = false, question = null) }
         try {
             val seen = try { ways.verifySsh(route) }
             catch (failure: TunnelException) {
@@ -250,7 +253,7 @@ internal class SpaceProSshTunnel(
         }
         _form.update {
             if (route == null) SshTunnelForm(deviceKey = it.deviceKey, keyUnavailable = it.keyUnavailable)
-            else it.copy(saved = route)
+            else it.copy(saved = route, justSaved = true)
         }
         // New settings: a failure that waited for the user is dialled again.
         ways.unblock(PAIRING_HUB_ID, TunnelKind.Ssh)

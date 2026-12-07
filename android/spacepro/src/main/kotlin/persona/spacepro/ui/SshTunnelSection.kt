@@ -1,8 +1,10 @@
 package persona.spacepro.ui
 
 import android.content.ClipData
+import android.graphics.Bitmap
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,22 +14,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
@@ -98,7 +107,7 @@ internal fun SshTunnelSection(form: SshTunnelForm, actions: SshTunnelActions) {
             }
 
             Label(stringResource(R.string.spacepro_ssh_server))
-            Field(form.host, stringResource(R.string.spacepro_ssh_host), KeyboardType.Uri) { actions.onEdit(SshField.Host, it) }
+            Field(form.host, stringResource(R.string.spacepro_ssh_host), KeyboardType.Uri, Modifier.fillMaxWidth()) { actions.onEdit(SshField.Host, it) }
             Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 Field(form.port, "22", KeyboardType.Number, Modifier.width(140.dp)) { actions.onEdit(SshField.Port, it) }
                 Field(form.user, stringResource(R.string.spacepro_ssh_username_hint), KeyboardType.Ascii, Modifier.weight(1f)) {
@@ -143,6 +152,7 @@ internal fun SshTunnelSection(form: SshTunnelForm, actions: SshTunnelActions) {
 
             form.question?.let { question -> HostKeyQuestion(question, actions) }
             problemText(form)?.let { Text(text = it, style = spatialMetaStyle(), color = palette.dangerAccent) }
+            if (form.justSaved) Text(text = stringResource(R.string.spacepro_ssh_saved), style = spatialMetaStyle(), color = palette.positiveText)
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 Button(
@@ -242,26 +252,57 @@ private fun Prompt(title: String, body: String, confirm: String, destructive: Bo
     }
 }
 
+/**
+ * The line for the server, copied or shown as a QR code: in a headset the clipboard rarely reaches the server's
+ * `authorized_keys`, and a phone's camera turns the code back into the line.
+ */
 @Composable
 private fun AuthorizedKeysLine(line: String) {
     val context = LocalContext.current
     var copied by rememberSaveable(line) { mutableStateOf(false) }
+    var showQr by rememberSaveable { mutableStateOf(false) }
     Text(text = line, style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelPrimary)
-    Button(
-        onClick = {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(ClipData.newPlainText("authorized_keys", line))
-            copied = clipboard != null
-        },
-        size = ButtonDefaults.Regular,
-        modifier = Modifier.spatialHitTarget(),
-    ) {
-        Text(stringResource(if (copied) R.string.spacepro_ssh_copied else R.string.spacepro_ssh_copy_line), style = spatialBodyStyle(), maxLines = 1)
+    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+        Button(
+            onClick = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("authorized_keys", line))
+                copied = clipboard != null
+            },
+            size = ButtonDefaults.Regular,
+            modifier = Modifier.spatialHitTarget(),
+        ) {
+            Text(stringResource(if (copied) R.string.spacepro_ssh_copied else R.string.spacepro_ssh_copy_line), style = spatialBodyStyle(), maxLines = 1)
+        }
+        Button(onClick = { showQr = !showQr }, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+            Text(stringResource(if (showQr) R.string.spacepro_ssh_hide_qr else R.string.spacepro_ssh_show_qr), style = spatialBodyStyle(), maxLines = 1)
+        }
+    }
+    if (showQr) {
+        val code = remember(line) { qrCode(line) }
+        Image(
+            bitmap = code,
+            contentDescription = stringResource(R.string.spacepro_ssh_qr_description),
+            modifier = Modifier.size(SSH_QR_SIZE),
+        )
+        Footnote(stringResource(R.string.spacepro_ssh_qr_hint))
     }
 }
 
+/** Dark modules on white with a quiet zone, whatever the theme: what phone cameras read. */
+private fun qrCode(text: String): ImageBitmap {
+    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, SSH_QR_PIXELS, SSH_QR_PIXELS, mapOf(EncodeHintType.MARGIN to 2))
+    val pixels = IntArray(matrix.width * matrix.height) { index ->
+        if (matrix[index % matrix.width, index / matrix.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+    }
+    return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888).asImageBitmap()
+}
+
+private const val SSH_QR_PIXELS = 480
+private val SSH_QR_SIZE = 240.dp
+
 @Composable
-private fun Field(value: String, placeholder: String, keyboard: KeyboardType, modifier: Modifier = Modifier.fillMaxWidth(), onChange: (String) -> Unit) {
+private fun Field(value: String, placeholder: String, keyboard: KeyboardType, modifier: Modifier = Modifier, onChange: (String) -> Unit) {
     TextField(
         value = value,
         onValueChange = onChange,

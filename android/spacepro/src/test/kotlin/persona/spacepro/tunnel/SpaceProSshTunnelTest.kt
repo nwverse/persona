@@ -187,6 +187,9 @@ class SpaceProSshTunnelTest {
         assertTrue(tunnel.setAlways(true))
         assertTrue(storage.route!!.always)
         assertEquals(listOf<SshRoute?>(confirmed.copy(always = true)), changes)
+        assertTrue(tunnel.form.value.justSaved)
+        tunnel.edit(user = "someone")
+        assertFalse(tunnel.form.value.justSaved)
 
         assertTrue(tunnel.delete())
         assertNull(storage.route)

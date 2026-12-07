@@ -8,13 +8,15 @@
     <string name="spacepro_ssh_intro">このヘッドセットからハブのアドレスに届かない場合（別のネットワーク、VPN未接続など）は、ハブにアクセスできるSSHサーバーを経由できます。ペアリングの前に設定すると、ペアリングもこのトンネルを通ります。</string>
     <string name="spacepro_ssh_device_key">このヘッドセットの公開鍵</string>
     <string name="spacepro_ssh_copy_line">authorized_keysの行をコピー</string>
+    <string name="spacepro_ssh_show_qr">QRコードを表示</string>
+    <string name="spacepro_ssh_hide_qr">QRコードを隠す</string>
+    <string name="spacepro_ssh_qr_description">authorized_keysの行のQRコード</string>
+    <string name="spacepro_ssh_qr_hint">スマートフォンのカメラでスキャンすると行を取得できます。それをSSHサーバーに追加してください。</string>
     <string name="spacepro_ssh_copied">コピーしました</string>
     <string name="spacepro_ssh_key_footer">「authorized_keysの行」をSSHサーバー上のこのユーザーの~/.ssh/authorized_keysに追加します。restrictとpermitopenが付いているため、この鍵は下のトンネルの宛先への転送にしか使えず、シェルにはログインできません。秘密鍵はこのヘッドセットにだけ暗号化して保存されます。</string>
     <string name="spacepro_ssh_key_unavailable">このヘッドセットのSSH鍵を読み込めません。しばらくしてからもう一度お試しください。</string>
     <string name="spacepro_ssh_server">SSHサーバー</string>
     <string name="spacepro_ssh_host">ホスト</string>
-    <string name="spacepro_ssh_port">ポート</string>
-    <string name="spacepro_ssh_username">ユーザー名</string>
     <string name="spacepro_ssh_username_hint">user または user:target</string>
     <string name="spacepro_ssh_server_footer">このヘッドセットからアクセスでき、かつハブにアクセスできるSSHサーバーです。Warpgateのような踏み台サーバーでは、ユーザー名をuser:targetの形式で入力します。</string>
     <string name="spacepro_ssh_target">トンネルの宛先</string>

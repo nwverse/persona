@@ -8,13 +8,15 @@
     <string name="spacepro_ssh_intro">这台头显访问不到 hub 的地址时（不在同一个网络、没开 VPN），可以经一台能访问 hub 的 SSH 服务器转过去。在配对前设置好，配对也会走这条隧道。</string>
     <string name="spacepro_ssh_device_key">这台头显的公钥</string>
     <string name="spacepro_ssh_copy_line">复制 authorized_keys 行</string>
+    <string name="spacepro_ssh_show_qr">显示二维码</string>
+    <string name="spacepro_ssh_hide_qr">收起二维码</string>
+    <string name="spacepro_ssh_qr_description">authorized_keys 行的二维码</string>
+    <string name="spacepro_ssh_qr_hint">用手机相机扫一下就能拿到这一行，再把它加到 SSH 服务器上。</string>
     <string name="spacepro_ssh_copied">已复制</string>
     <string name="spacepro_ssh_key_footer">把「authorized_keys 行」加到 SSH 服务器上这个用户的 ~/.ssh/authorized_keys：它带着 restrict 和 permitopen，这把钥匙只能转发到下面的隧道目标，不能登录 shell。私钥只加密保存在这台头显上。</string>
     <string name="spacepro_ssh_key_unavailable">现在读不到这台头显的 SSH 密钥，请稍后再试。</string>
     <string name="spacepro_ssh_server">SSH 服务器</string>
     <string name="spacepro_ssh_host">主机</string>
-    <string name="spacepro_ssh_port">端口</string>
-    <string name="spacepro_ssh_username">用户名</string>
     <string name="spacepro_ssh_username_hint">user 或 user:target</string>
     <string name="spacepro_ssh_server_footer">这台头显能访问、它又能访问 hub 的 SSH 服务器。Warpgate 这类堡垒机的用户名写成 user:target。</string>
     <string name="spacepro_ssh_target">隧道目标</string>
