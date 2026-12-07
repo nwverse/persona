@@ -52,6 +52,7 @@ export type Route =
   // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
   | { name: "messages"; path: string[] }
   | { name: "starred" }
+  | { name: "published"; draft?: string }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -62,6 +63,9 @@ export type Route =
   // session's id, or "pane:<pane>" for a plain shell); `view` is the list beside it, `?view=sessions|terminals`
   // (lib/terminal-list.ts): without it the one this browser chose last
   | { name: "terminal"; mid?: string; id?: string; view?: "sessions" | "terminals" }
+  // the Terminal page (docs/web/web.md "Terminal"): a computer's home space, the user's own shells; `mid` the computer,
+  // `id` the shell shown ("pane:<pane>"). Without them, the computer and the shell this browser used last.
+  | { name: "shell"; mid?: string; id?: string }
   | { name: "settings" }
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
@@ -171,6 +175,10 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
+  if (p[0] === "published" && p.length === 1) {
+    const draft = new URLSearchParams(search).get("draft")?.trim() || undefined;
+    return draft ? { name: "published", draft } : { name: "published" };
+  }
   if (p[0] === "notifications" && p.length <= 2) return inboxHistory(p[1]);
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
@@ -190,6 +198,7 @@ export function parse(path: string, search = "", hash = ""): Route {
     const shown = list === "sessions" || list === "terminals" ? { view: list as "sessions" | "terminals" } : {};
     return p[1] && p[2] ? { name: "terminal", mid: p[1], id: p[2], ...shown } : { name: "terminal", ...shown };
   }
+  if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
   if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
@@ -294,6 +303,8 @@ export function routePath(r: Route): string {
       return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
+    case "published":
+      return r.draft ? `/published?draft=${encodeURIComponent(r.draft)}` : "/published";
     case "routines":
       return "/routines";
     case "kb":
@@ -308,6 +319,8 @@ export function routePath(r: Route): string {
       const path = r.mid && r.id ? `/terminal/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.id)}` : "/terminal";
       return r.view ? `${path}?view=${r.view}` : path;
     }
+    case "shell":
+      return ["/shell", r.mid, r.mid && r.id].filter(Boolean).map((x, i) => (i ? encodeURIComponent(x as string) : x)).join("/");
     case "workspace-board":
       return "/workspace-board";
     case "settings":
