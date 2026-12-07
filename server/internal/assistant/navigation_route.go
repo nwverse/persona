@@ -39,25 +39,13 @@ func (s *Service) putNavigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body navprefs.Record
-	if err := decodeBody(w, r, &body, 64<<10); err != nil || (body.Start == nil && body.Pages == nil && body.Overview == nil) {
-		writeBodyErr(w, err, errors.New("start, pages or overview is required"))
+	if err := decodeBody(w, r, &body, 64<<10); err != nil {
+		writeBodyErr(w, err, errors.New("start, pages, overview or tabs is required"))
 		return
 	}
-	if body.Start != nil && !navprefs.ValidStartPage(*body.Start) {
-		apierr.Write(w, http.StatusBadRequest, errors.New("start must be empty, a page's key or p:<extension>/<page>"))
+	if err := body.Check(); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
 		return
-	}
-	if body.Pages != nil {
-		if err := body.Pages.Check(); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-	}
-	if body.Overview != nil {
-		if err := navprefs.CheckOverview(*body.Overview); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
 	}
 	st := s.store()
 	if st == nil {
@@ -72,29 +60,12 @@ func (s *Service) putNavigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev := map[string]any{"type": "navigation"}
-	if body.Start != nil {
-		n.Start = body.Start
-		ev["start"] = *n.Start
-	}
-	if body.Pages != nil {
-		n.Pages = body.Pages
-		ev["pages"] = n.Pages
-	}
-	if body.Overview != nil {
-		var stored []navprefs.OverviewPlace
-		if n.Overview != nil {
-			stored = *n.Overview
-		}
-		kept := navprefs.KeepSections(stored, *body.Overview)
-		n.Overview = &kept
-		ev["overview"] = kept
-	}
+	n.Apply(body, ev)
 	if err := st.PutSetting(r.Context(), navigationKey, n); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	// every app follows at once: its copy decides the next opening and draws the sidebar and Overview before the hub
-	// answers. Only what changed goes out, so an app holding a change of another field it has not sent yet keeps it.
+	// every app follows at once, and only what changed goes out (navprefs.Record.Apply)
 	s.event(r.Context(), ev)
 	apierr.WriteJSON(w, n)
 }
