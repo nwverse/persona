@@ -332,3 +332,65 @@ func TestRestoreDelayedWaitsRearmsDeadlineWaits(t *testing.T) {
 		t.Fatalf("future deadline altered across restore: %+v", byID["fanout_future"])
 	}
 }
+
+// BUG #3 schedule side: re-arming a claimed wait at a later rearmAt must advance Fanout.NotBefore too, so
+// keptwatch.NextSlot does not treat the stale near NotBefore as a due cap entry.
+func TestReleaseFanoutWakeWaitAdvancesNotBeforeOnRearm(t *testing.T) {
+	ctx := context.Background()
+	oldNotBefore := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC) // the just-fired earliest deadline
+	rearmAt := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)      // the next remaining deadline
+	c, _ := newDeferredWakeComponent(t)
+	w := DelayedWait{
+		ID: "fanout_rearm_notbefore", Kind: DelayedFanoutWake, At: oldNotBefore, Claim: "tok-rearm",
+		Fanout: &fanoutWake{Sender: "main", Target: "lead3", MachineID: "server", NotBefore: oldNotBefore},
+	}
+	if err := c.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
+		doc.Waits = append(doc.Waits, w)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nextAt, released, err := c.ReleaseFanoutWakeWait(ctx, w, "tok-rearm", rearmAt, false)
+	if err != nil || !released || !nextAt.Equal(rearmAt) {
+		t.Fatalf("release = %v %v %v, want rearmAt %v", nextAt, released, err, rearmAt)
+	}
+	waits := fanoutDocWaits(t, c)
+	if len(waits) != 1 {
+		t.Fatalf("waits = %d", len(waits))
+	}
+	got := waits[0]
+	if got.Claim != "" || !got.At.Equal(rearmAt) || !got.Fanout.NotBefore.Equal(rearmAt) {
+		t.Fatalf("rearmed wait not advanced: claim=%q At=%v NotBefore=%v", got.Claim, got.At, got.Fanout.NotBefore)
+	}
+}
+
+// A PersistDeferredWake call that finds the existing binding already earlier must be a read-only reuse: it returns
+// the selected wait with Replace=false and must not bump the CAS document revision.
+func TestPersistDeferredWakeNoChangeDoesNotWrite(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	c, h := newDeferredWakeComponent(t)
+	first, err := c.PersistDeferredWake(ctx, "main", "lead3", "server", now.Add(4*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store.mu.Lock()
+	revAfterFirst := h.store.revs[DelayedWaitsKey]
+	h.store.mu.Unlock()
+	if revAfterFirst == 0 {
+		t.Fatal("first persist should write the CAS document")
+	}
+	later, err := c.PersistDeferredWake(ctx, "main", "lead3", "server", now.Add(5*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if later.ID != first.ID || later.Replace {
+		t.Fatalf("later deadline must reuse the binding without Replace: %+v", later)
+	}
+	h.store.mu.Lock()
+	revAfterNoop := h.store.revs[DelayedWaitsKey]
+	h.store.mu.Unlock()
+	if revAfterNoop != revAfterFirst {
+		t.Fatalf("no-change persist wrote the document: rev %d -> %d", revAfterFirst, revAfterNoop)
+	}
+}

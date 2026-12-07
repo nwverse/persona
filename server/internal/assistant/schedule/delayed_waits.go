@@ -74,6 +74,18 @@ func FanoutDeadlineWakeFor(sender, target, machine string, notBefore time.Time) 
 	return &fanoutWake{Sender: sender, Target: target, MachineID: machine, NotBefore: notBefore.UTC()}
 }
 
+// NewFanoutDelayedWait builds a DelayedWait for a fanout wake at at; zero notBefore is a burst-cap slot wake,
+// non-zero is a caller wake_by deadline.
+func NewFanoutDelayedWait(id, sender, target, machine string, at, notBefore time.Time) DelayedWait {
+	w := DelayedWait{ID: id, Kind: DelayedFanoutWake, At: at.UTC()}
+	if notBefore.IsZero() {
+		w.Fanout = FanoutWakeFor(sender, target, machine)
+	} else {
+		w.Fanout = FanoutDeadlineWakeFor(sender, target, machine, notBefore)
+	}
+	return w
+}
+
 // ReceiptRecheckFor is the payload of a receipt recheck of machine's session sid, bound to no to-do yet.
 func ReceiptRecheckFor(machine, sid string) *receiptRecheck {
 	return &receiptRecheck{MachineID: machine, SessionID: sid}
@@ -463,24 +475,22 @@ func (s *Component) PersistDeferredWake(ctx context.Context, sender, target, mac
 			}
 		}
 		if existing != nil {
+			changed := false
 			switch {
 			case deadline.IsZero():
-				// A fanout-cap slot: move the binding to the back-of-queue slot when that is earlier than its
-				// current deadline (this also converts a wake_by deadline binding into a cap-slot binding).
+				// Cap slot: shorten the binding to the back-of-queue slot when earlier (also converts a deadline binding).
 				slot := s.host.NextFanoutSlot(s.host.FanoutSenderWindow(sender, now), doc.Waits, sender, existing.ID, existing.At, now).UTC()
 				if existing.At.After(slot) {
-					existing.At = slot
-					existing.Fanout.NotBefore = time.Time{}
-					existing.Replace = true
+					existing.At, existing.Fanout.NotBefore, existing.Replace = slot, time.Time{}, true
+					changed = true
 				}
 			case existing.At.After(deadline):
-				// A new earlier caller deadline shortens the shared binding and re-arms the timer.
-				existing.At = deadline
-				existing.Fanout.NotBefore = deadline
-				existing.Replace = true
+				// A new earlier caller deadline shortens the shared binding and re-arms its timer.
+				existing.At, existing.Fanout.NotBefore, existing.Replace = deadline, deadline, true
+				changed = true
 			}
 			selected = *existing
-			return true, nil
+			return changed, nil // no shortening: read-only reuse, do not bump the document revision
 		}
 		at := deadline
 		fanout := &fanoutWake{Sender: sender, Target: target, MachineID: machine, NotBefore: deadline}
@@ -540,6 +550,12 @@ func (s *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, to
 				// A caller deadline binding is never re-armed before its NotBefore, even when a retry hint is earlier.
 				if cur.Fanout != nil && cur.Fanout.NotBefore.After(targetAt) {
 					targetAt = cur.Fanout.NotBefore
+				}
+				// Re-arming past the old deadline (e.g. promoting the earliest message and re-arming at a later
+				// remaining WakeAt) must advance NotBefore too; otherwise NextSlot would treat the stale near
+				// NotBefore as a due cap queue entry and push unrelated burst slots hours later.
+				if cur.Fanout != nil && !cur.Fanout.NotBefore.IsZero() && targetAt.After(cur.Fanout.NotBefore) {
+					cur.Fanout.NotBefore = targetAt
 				}
 				cur.Claim, cur.At = "", targetAt
 				nextAt, released = targetAt, true

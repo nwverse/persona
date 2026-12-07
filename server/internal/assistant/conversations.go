@@ -385,17 +385,13 @@ type relayMsg struct {
 	// that does not know it drops it on its next save: the message then goes as it is, and the next batch queues its own.
 	Chat *chatReply `json:"chat,omitempty"`
 	// Handover: the hand-over of the owner's words this conversation_send is, and Answers: the one it answers
-	// (relay_handover.go, #11699). A version that does not know them drops them on its next save: the message then ranks
-	// as before, its hand-over stays queued until it expires, and the one it answers stays delivered.
+	// (relay_handover.go, #11699). A version that does not know them drops them on its next save: the message then ranks as before, its hand-over stays queued until it expires, and the one it answers stays delivered.
 	Handover string `json:"handover,omitempty"`
 	Answers  string `json:"answers,omitempty"`
-	// DeferredWake marks a message in relayState.Later held back by the per-sender wake cap (conversation_fanout.go, #14352).
-	// NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
+	// DeferredWake marks a message in relayState.Later held back by the per-sender wake cap (conversation_fanout.go, #14352). NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
 	NoWake       bool `json:"no_wake,omitempty"`
-	// WakeAt is the caller-requested deadline of a conversation_send wake_by quiet-deadline send; zero means a
-	// fanout-cap deferred wake eligible at its next slot. It travels in the assistant_relay_later payload JSONB, so
-	// no migration is needed; older managers ignore it and wake at the persisted delayed-wait At.
+	// WakeAt is the wake_by deadline in the payload JSONB (zero = fanout-cap slot); no migration needed.
 	WakeAt time.Time `json:"wake_at,omitzero"`
 	// LookBy/LookByTold track 24h unread notices for watched kept sends (keptwatch, #22428); older versions drop them.
 	LookBy     time.Time `json:"look_by,omitzero"`
@@ -416,12 +412,10 @@ type relayHop struct {
 // relayState is what is saved: the queued messages and how far each conversation's current work is from the user.
 type relayState struct {
 	// DeploymentFailures is admitted atomically with the wake relay; fingerprints expire after 24 hours.
-	DeploymentFailures map[string]time.Time `json:"deployment_failures,omitempty"`
-
-	CardWakes map[string]cardWake `json:"card_wakes,omitempty"`
-
-	Queue map[string][]relayMsg `json:"queue,omitempty"` // by receiver
-	Hops  map[string]relayHop   `json:"hops,omitempty"`  // by conversation: the hop of the message it is working on
+	DeploymentFailures map[string]time.Time  `json:"deployment_failures,omitempty"`
+	CardWakes          map[string]cardWake   `json:"card_wakes,omitempty"`
+	Queue              map[string][]relayMsg `json:"queue,omitempty"` // by receiver
+	Hops               map[string]relayHop   `json:"hops,omitempty"`  // by conversation: the hop of the message it is working on
 	// SupervisePending: gathered supervision signals not yet delivered or admitted to Queue. It closes the restart
 	// window for states (notably needs_user) that the watch cannot reconstruct (#5732).
 	SupervisePending map[string]superviseSignal `json:"supervise_pending,omitempty"`
@@ -2624,16 +2618,12 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", errors.New("that is this conversation: you can't send a message to yourself")
 	}
 	if s.isAside(ctx, c.SessionID) {
-		// A side chat is the owner's read-only question beside a conversation: nothing else writes into it.
 		return "", errors.New("that conversation is a read-only side chat: it takes messages only from the owner")
 	}
 	if c.LogicalPlaceholder && !s.isZeroTurnPlaceholderConversation(ctx, c.MachineID, c.SessionID) {
-		// Its active physical segment is gone. Keep the durable conversation readable, but never manufacture a new
-		// execution segment or queue a message for an identity that no longer exists.
+		// Its active physical segment is gone. Keep the durable conversation readable, but never manufacture a new execution segment or queue a message for an identity that no longer exists.
 		return "", logicalRefusal(ctx, "unavailable")
 	}
-	// The dispatch policy runs after the target is known and before relayAllowed, whose rate-limit bookkeeping a
-	// refused send must not consume.
 	if err := s.dispatchSendGuard(ctx, self, c.MachineID, c.SessionID, a.Text); err != nil {
 		return "", err
 	}
@@ -2645,7 +2635,6 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	if mode == keptwatch.WakeNever {
-		// Explicit wake: false: kept silently, never woken on its own and unwatched by relay_kept (#11614).
 		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: time.Now().UTC(), NoWake: true})
 		if !ok {
 			return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
@@ -2656,9 +2645,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			conversationName(c, s.settings(ctx).Main), n), nil
 	}
 	if mode == keptwatch.WakeByDeadline {
-		// Quiet deadline: DeferredWake + WakeAt in Later and a durable wait at the deadline; a natural wake before
-		// it piggybacks the message and cancels the wait, so the deadline fires at most once (keptwatch/deadline.go).
-		now := time.Now().UTC()
+		now := time.Now().UTC() // quiet deadline: kept DeferredWake+WakeAt with a durable wait; natural wake cancels it
 		n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: now, DeferredWake: true, WakeAt: wakeAt})
 		if !ok {
 			return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
@@ -2675,7 +2662,6 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if strings.TrimSpace(a.Quote) == "" {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
-			// Held by the per-sender wake cap: keep in Later with a durable deferred wake (conversation_fanout.go, #14352).
 			n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true})
 			if !ok {
 				return "", errors.New("not kept: the relay state could not be read or saved; try again shortly")
@@ -2715,7 +2701,6 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.keepQuote(ctx, self, *quote) // before it goes in: the receiver may hand out work in the turn it starts
 	}
 	name := conversationName(c, s.settings(ctx).Main)
-	// The hand-over of the owner's words this is, and the one it answers (relay_handover.go, #11699).
 	var forget, release func()
 	msg.Handover, forget = s.handoverFor(ctx, self, c.SessionID, name, quote)
 	defer forget()
@@ -2755,13 +2740,10 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	if err := s.tryDirectRelay(ctx, c.MachineID, c.SessionID, &msg); err != nil {
 		if f := relayFailureOf(err); f != relayFailedInDoubt && f != relayFailedNotNow {
-			// Back to the sender, nothing queued: a refusal for good, a conversation that is gone, a setup the owner
-			// fixes, the manager's own refusal (its model or connection gone, a pick that cannot be read), and, until
-			// #11393's decision 1 says otherwise, a conversation at work or away (relayFailedBusy). Fail closed.
+			// Back to the sender, nothing queued: a refusal for good, a conversation that is gone, a setup the owner fixes, the manager's own refusal (its model or connection gone, a pick that cannot be read), and, until #11393's decision 1 says otherwise, a conversation at work or away (relayFailedBusy). Fail closed.
 			return "", err
 		}
-		// It could not take the message now (it did not start, its computer is away, the answer did not come): kept
-		// in its queue and tried again, under the same once_id, until it goes in (#10194). Never dropped.
+		// It could not take the message now (it did not start, its computer is away, the answer did not come): kept in its queue and tried again, under the same once_id, until it goes in (#10194). Never dropped.
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil && !relayInDoubt(err) {

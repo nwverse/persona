@@ -187,3 +187,58 @@ func TestKeptDeadlineAnswerText(t *testing.T) {
 		}
 	}
 }
+
+// A nil location must fall back to UTC instead of panicking in ParseInLocation.
+func TestParseWakeByNilLocation(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	got, err := ParseWakeBy("2026-12-07 09:00", now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC); !got.Equal(want) {
+		t.Fatalf("nil loc parse = %v, want UTC %v", got, want)
+	}
+	if _, err := ParseWakeBy("4h", now, nil); err != nil {
+		t.Fatalf("relative parse with nil loc: %v", err)
+	}
+}
+
+func TestEarliestFutureWakeAt(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	ats := []time.Time{
+		now.Add(-time.Hour),    // past, ignored
+		now.Add(3 * time.Hour), // 15:00
+		{},                     // zero, ignored
+		now.Add(1 * time.Hour), // 13:00 earliest
+		now.Add(2 * time.Hour), // 14:00
+		now.Add(1 * time.Hour), // duplicate earliest
+	}
+	if got := EarliestFutureWakeAt(ats, now); !got.Equal(now.Add(time.Hour)) {
+		t.Fatalf("EarliestFutureWakeAt = %v, want %v", got, now.Add(time.Hour))
+	}
+	if got := EarliestFutureWakeAt([]time.Time{now.Add(-time.Minute), {}}, now); !got.IsZero() {
+		t.Fatalf("no future deadline should return zero, got %v", got)
+	}
+}
+
+// Regression for the rearm/NotBefore bug: after promoting the earliest message and re-arming at a later deadline,
+// the wait's NotBefore must equal that later deadline. With the corrected entry the far deadline is filtered from
+// burst-cap ordering, so a normal burst to a third conversation is not pushed hours out; a stale near NotBefore
+// (the pre-fix state) would wrongly count the far At and block the cap slot.
+func TestNextSlotRearmedFarDeadlineDoesNotBlockBurst(t *testing.T) {
+	now := time.Date(2026, 12, 6, 11, 1, 0, 0, time.UTC)
+	actual := map[string]time.Time{"lead2": now.Add(-time.Minute)} // sender already woke one target in-window
+	far := now.Add(2 * time.Hour)                                  // 13:00 rearm deadline
+
+	fixed := NewDeadlineQueued("fanout_rearm", "lead3", far, far, false)
+	slot := NextSlot(actual, []Queued{fixed}, "", time.Time{}, now)
+	if d := slot.Sub(now); d < Window-time.Second || d > Window+time.Second {
+		t.Fatalf("corrected rearm entry pushed cap slot to %v (delta %v); want ~%v", slot, d, Window)
+	}
+
+	stale := NewDeadlineQueued("fanout_rearm", "lead3", far, now.Add(-time.Minute), false) // NotBefore left at 11:00
+	buggy := NextSlot(actual, []Queued{stale}, "", time.Time{}, now)
+	if buggy.Before(now.Add(90 * time.Minute)) {
+		t.Fatalf("stale NotBefore should reproduce the block (slot ~13:00), got %v", buggy)
+	}
+}

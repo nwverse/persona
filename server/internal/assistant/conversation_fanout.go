@@ -14,15 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A broadcast by conversation_send: a sender past its wake cap (keptwatch.Wide conversations in keptwatch.Window) has
-// the ones past that kept for their receivers (relay_later.go) with a durable deferred wake (#14352), at the back of the
-// sender's wake queue (keptwatch.NextSlot). If the receiver wakes for any other reason first, it reads the kept
-// messages then and the deferred wake is dropped (no double wake). Explicit wake: false messages are never woken later.
-// A conversation it already woke in the window, and a quote of the owner's request (which must wake), still go in
-// immediately.
+// conversation_send broadcast pacing: a sender past its wake cap (keptwatch.Wide in keptwatch.Window) keeps the excess messages in relay_later with a durable deferred wake (#14352) ordered by keptwatch.NextSlot; any earlier receiver wake piggybacks and drops the wake (no double wake). wake_by deadlines use NotBefore and are isolated from cap ordering; explicit wake:false never wakes later; already-woken targets and owner quotes go immediately.
 
-// fanoutInFlightDelay is how long a due deferred wake waits for an in-flight delivery carrying Later to settle. Var so
-// tests can shorten it.
+// fanoutInFlightDelay is how long a due deferred wake waits for an in-flight delivery carrying Later to settle. Var so tests can shorten it.
 var fanoutInFlightDelay = 2 * time.Second
 
 type fanoutTimer struct {
@@ -42,10 +36,7 @@ func (ft *fanoutTimer) stop() {
 	}
 }
 
-// sendFanout is whom each sender woke lately (keptwatch.Woken), along with local timers for pending deferred wakes
-// (and an in-memory fallback list when no durable store is configured).
-//
-// Lock order: delayedMu -> relays.mu -> sendFanout.mu -> the Woken's own (each a leaf below the one before).
+// sendFanout tracks whom each sender woke lately (keptwatch.Woken), local deferred-wake timers and the storeless pending list. Lock order: delayedMu -> relays.mu -> sendFanout.mu -> the Woken leaf.
 type sendFanout struct {
 	keptwatch.Woken
 	mu      sync.Mutex
@@ -83,8 +74,7 @@ func (f *sendFanout) stopAllTimers() {
 	}
 }
 
-// nextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits. Caller wake_by deadline waits
-// carry their NotBefore so a far-future deadline cannot push a normal burst-cap slot behind it.
+// nextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits; deadline waits carry NotBefore.
 func nextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
 	var queued []keptwatch.Queued
 	for _, w := range waits {
@@ -112,25 +102,18 @@ func (s *Service) admitFanout(ctx context.Context, sender, target string, now ti
 	return ok, prev, hadPrev
 }
 
-// scheduleDeferredWake persists (when a store is configured) and arms a deferred wake for (sender, target), returning
-// the scheduled wake time. notBefore zero is the fanout-cap queue slot; a non-zero notBefore is a caller wake_by
-// deadline. An existing unclaimed binding for the same (sender, target) is reused or shortened (PersistDeferredWake),
-// and armFanoutWake replaces its local timer.
+// scheduleDeferredWake persists and arms a deferred wake; notBefore zero is the cap slot, non-zero a wake_by deadline.
 func (s *Service) scheduleDeferredWake(ctx context.Context, sender, target, machine string, notBefore, now time.Time) time.Time {
 	now = now.UTC()
 	deadline := notBefore.UTC()
-	slotAt := func(waits []schedule.DelayedWait) time.Time {
+	slot := func(waits []schedule.DelayedWait) time.Time {
 		if !deadline.IsZero() {
 			return deadline
 		}
 		return nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), waits, sender, "", time.Time{}, now)
 	}
-	attachFanout := func(w *schedule.DelayedWait) {
-		if !deadline.IsZero() {
-			w.Fanout = schedule.FanoutDeadlineWakeFor(sender, target, machine, deadline)
-		} else {
-			w.Fanout = schedule.FanoutWakeFor(sender, target, machine)
-		}
+	newWait := func(at time.Time) schedule.DelayedWait {
+		return schedule.NewFanoutDelayedWait("fanout_"+randomHex(12), sender, target, machine, at, deadline)
 	}
 	if s.store() != nil {
 		w, err := s.schedule().PersistDeferredWake(ctx, sender, target, machine, deadline, now)
@@ -139,38 +122,41 @@ func (s *Service) scheduleDeferredWake(ctx context.Context, sender, target, mach
 			return w.At
 		}
 		s.logf("persist deferred fanout wake %s -> %s: %v", short(sender), short(target), err)
-		fallback := schedule.DelayedWait{
-			ID:   "fanout_" + randomHex(12),
-			Kind: schedule.DelayedFanoutWake,
-			At:   slotAt(nil).UTC(),
-		}
-		attachFanout(&fallback)
+		fallback := newWait(slot(nil))
 		s.armFanoutWake(fallback, false)
 		return fallback.At
 	}
-	// Storeless fallback (in-memory tests without a Store).
-	f := &s.sendFanout
+	f := &s.sendFanout // storeless fallback (in-memory tests without a Store)
 	f.mu.Lock()
 	if f.pending == nil {
 		f.pending = map[string]schedule.DelayedWait{}
 	}
-	for _, existing := range f.pending {
-		if existing.Fanout != nil && existing.Fanout.Sender == sender && existing.Fanout.Target == target {
-			f.mu.Unlock()
-			s.armFanoutWake(existing, false)
-			return existing.At
-		}
-	}
 	waits := make([]schedule.DelayedWait, 0, len(f.pending))
-	for _, existing := range f.pending {
-		waits = append(waits, existing)
+	for _, w := range f.pending {
+		waits = append(waits, w)
 	}
-	w := schedule.DelayedWait{
-		ID:   "fanout_" + randomHex(12),
-		Kind: schedule.DelayedFanoutWake,
-		At:   slotAt(waits).UTC(),
+	for _, existing := range waits {
+		if existing.Fanout == nil || existing.Fanout.Sender != sender || existing.Fanout.Target != target {
+			continue
+		}
+		at := slot(waits)
+		if deadline.IsZero() { // cap slot excludes this binding itself, mirroring PersistDeferredWake
+			at = nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), waits, sender, existing.ID, existing.At, now)
+		}
+		if existing.At.After(at) { // shorten an earlier cap/deadline binding (storeless parity)
+			existing.At = at.UTC()
+			if deadline.IsZero() {
+				existing.Fanout.NotBefore = time.Time{}
+			} else {
+				existing.Fanout.NotBefore = deadline
+			}
+			f.pending[existing.ID] = existing
+		}
+		f.mu.Unlock()
+		s.armFanoutWake(existing, false)
+		return existing.At
 	}
-	attachFanout(&w)
+	w := newWait(slot(waits))
 	f.pending[w.ID] = w
 	f.mu.Unlock()
 	s.armFanoutWake(w, false)
@@ -210,8 +196,7 @@ func (s *Service) armFanoutWake(w schedule.DelayedWait, persisted bool) {
 	f.mu.Unlock()
 }
 
-// runFanoutWake fires at w.At: claims the durable wait, checks that a wake-intended kept message from sender still waits
-// for target, enforces the per-sender cap, promotes the message(s) to the back of target's relay queue, and drains it.
+// runFanoutWake fires at w.At: claims the durable wait, checks that a wake-intended kept message from sender still waits for target, enforces the per-sender cap, promotes the message(s) to the back of target's relay queue, and drains it.
 func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, persisted bool) {
 	if ctx.Err() != nil || w.Fanout == nil {
 		return
@@ -240,7 +225,6 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 			return
 		}
 		if !ok {
-			// Guard against sub-millisecond wall-clock jitter or a concurrent reschedule moving At later.
 			if claimed.ID == w.ID && claimed.Claim == "" && !claimed.Unknown && claimed.At.After(time.Now()) {
 				s.armFanoutWake(claimed, true)
 			}
@@ -256,7 +240,6 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 			return
 		}
 	}
-
 	complete := func() {
 		if durable {
 			if err := s.schedule().CompleteDelayedWait(context.Background(), w.ID, token); err != nil {
@@ -269,7 +252,6 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 		delete(f.pending, w.ID)
 		f.mu.Unlock()
 	}
-
 	retryAt := func(minAt time.Time, useQueue bool) {
 		if !minAt.After(time.Now()) {
 			minAt = time.Now().Add(time.Millisecond)
@@ -300,7 +282,6 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 		f.mu.Unlock()
 		s.armFanoutWake(w, false)
 	}
-
 	sender, target := w.Fanout.Sender, w.Fanout.Target
 	if err := s.conversationIDAvailable(ctx, target); err != nil {
 		var re *rpc.Error
@@ -311,17 +292,13 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 		retryAt(schedule.DelayedWaitRetryAt(), false)
 		return
 	}
-
 	promoted, waitUntil, useQueue, transient, rearmAt := s.promoteFanoutWake(ctx, sender, target, time.Now())
 	if transient {
 		retryAt(waitUntil, useQueue)
 		return
 	}
 	if !rearmAt.IsZero() {
-		// Later same-sender deadline messages stay in Later[target]: release the claim and re-arm at the next
-		// deadline. The drain below delivers the promoted message, whose carry settles the remaining messages and
-		// cancels this re-armed wait (zero lost, zero double wake).
-		retryAt(rearmAt, false)
+		retryAt(rearmAt, false) // re-arm at the next remaining deadline; the drain's carry settles it
 	} else {
 		complete()
 	}
@@ -342,16 +319,11 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 	}
 }
 
-// promoteFanoutWake atomically verifies that at least one due DeferredWake message from sender still waits in
-// Later[target], checks the per-sender fanout cap, moves the due sender messages out of Later[target] into the back
-// of Queue[target], and saves relayState in one write. Due means WakeAt zero (a fanout-cap slot) or WakeAt <= now
-// (a conversation_send wake_by deadline); same-sender messages with a later WakeAt stay in rest and the caller
-// re-arms the wait at the earliest one (rearmAt).
+// promoteFanoutWake moves due DeferredWake sender messages from Later[target] into Queue[target] in one write; rearmAt is the earliest later same-sender deadline left in rest (caller re-arms instead of completing).
 func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, now time.Time) (promoted bool, retryAt time.Time, useQueue bool, transient bool, rearmAt time.Time) {
 	now = now.UTC()
 	route := s.relayRouteFor(ctx, sender)
 	route.queue = true
-
 	b := &s.relays
 	b.mu.Lock()
 	if !s.relayLocked(ctx) {
@@ -367,28 +339,23 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 		s.pruneRelayLaterLocked(now)
 	}
 	q := b.st.Later[target]
-	var matched []relayMsg
-	var rest []relayMsg
+	var matched, rest []relayMsg
+	var futureWakeAt []time.Time
 	for _, m := range q {
 		if m.DeferredWake && m.From == sender && (m.WakeAt.IsZero() || !m.WakeAt.After(now)) {
 			matched = append(matched, m)
 		} else {
 			rest = append(rest, m)
+			if m.DeferredWake && m.From == sender && !m.WakeAt.IsZero() {
+				futureWakeAt = append(futureWakeAt, m.WakeAt)
+			}
 		}
 	}
+	rearmAt = keptwatch.EarliestFutureWakeAt(futureWakeAt, now)
 	if len(matched) == 0 {
 		b.mu.Unlock()
-		return false, time.Time{}, false, false, time.Time{}
+		return false, time.Time{}, false, false, rearmAt
 	}
-	// Earliest still-pending caller deadline from the same sender (messages not promoted this round).
-	for _, m := range rest {
-		if m.DeferredWake && m.From == sender && !m.WakeAt.IsZero() && m.WakeAt.After(now) &&
-			(rearmAt.IsZero() || m.WakeAt.Before(rearmAt)) {
-			rearmAt = m.WakeAt
-		}
-	}
-	// If another delivery into target is in flight right now, it may already have reserved Later[target]. Wait for it
-	// to settle before deciding whether a wake is still needed so we never double-wake.
 	if b.draining[target] || b.laterTrack.HasOwnerInFlight(target, now) {
 		b.mu.Unlock()
 		return false, now.Add(fanoutInFlightDelay), false, true, time.Time{}
@@ -409,8 +376,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 			b.mu.Unlock()
 			return false, schedule.DelayedWaitRetryAt(), false, true, time.Time{}
 		}
-		// Permanent relay refusal (hop cap or round-trip cut): keep the messages in Later without retrying deferred
-		// wakes forever; the sender, promised the wake, is told, and the look-by still applies (keptwatch, #22428).
+		// Permanent hop/round-trip refusal: keep messages in Later, clear DeferredWake, tell the sender; LookBy still applies.
 		var updates []db.RelayLaterRow
 		for i := range q {
 			if q[i].DeferredWake && q[i].From == sender {
@@ -443,8 +409,6 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 		s.logf("deferred fanout wake %s -> %s refused by relay limits: %v", short(sender), short(target), err)
 		return false, time.Time{}, false, false, time.Time{}
 	}
-
-	// Combine any multiple wake-intended kept messages from the same sender into one relay in chronological order.
 	parts := make([]string, 0, len(matched))
 	title := matched[0].FromTitle
 	for _, m := range matched {
@@ -467,7 +431,6 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 	if !adm.due.IsZero() {
 		msg.Due = adm.due.UTC()
 	}
-
 	prevLater := b.st.Later[target]
 	prevQueue, hadQueue := b.st.Queue[target]
 	rollback := func() {
@@ -575,8 +538,7 @@ func (s *Service) rearmFanoutWake(ctx context.Context, w schedule.DelayedWait, p
 	s.armFanoutWake(w, persisted)
 }
 
-// hasDeferredWakeLater reports whether target still has an unread DeferredWake message from sender in relayState.Later.
-// Lock order: safe to call while holding s.delayedMu (acquires s.relays.mu).
+// hasDeferredWakeLater reports whether target still has an unread DeferredWake message from sender in Later; safe under delayedMu (acquires relays.mu).
 func (s *Service) hasDeferredWakeLater(ctx context.Context, target, sender string) bool {
 	b := &s.relays
 	b.mu.Lock()

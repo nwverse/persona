@@ -37,6 +37,9 @@ func ParseWakeBy(raw string, now time.Time, loc *time.Location) (time.Time, erro
 	if raw == "" {
 		return time.Time{}, fmt.Errorf("wake_by is empty")
 	}
+	if loc == nil {
+		loc = time.UTC
+	}
 	now = now.UTC()
 	if d, ok := parseWakeByRelative(raw); ok {
 		if d < MinWakeBy {
@@ -133,6 +136,21 @@ func LookByFor(queuedAt, wakeAt time.Time) time.Time {
 		return wakeAt.UTC().Add(LookBy)
 	}
 	return queuedAt.UTC().Add(LookBy)
+}
+
+// EarliestFutureWakeAt returns the earliest time in ats strictly after now (UTC), or the zero time when none is
+// future. promoteFanoutWake uses it to re-arm the shared deferred wait at the next remaining caller deadline when
+// the due batch is promoted while later same-sender deadline messages stay in Later.
+func EarliestFutureWakeAt(ats []time.Time, now time.Time) time.Time {
+	now = now.UTC()
+	var earliest time.Time
+	for _, at := range ats {
+		at = at.UTC()
+		if at.After(now) && (earliest.IsZero() || at.Before(earliest)) {
+			earliest = at
+		}
+	}
+	return earliest
 }
 
 // KeptDeadlineAnswer is conversation_send's receipt for a quiet wake_by send. It names the receiver, the number of
