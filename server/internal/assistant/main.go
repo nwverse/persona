@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/managerupdate"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -454,11 +455,14 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				}
 			}
 		},
-		// A node's new connection gets its own settings and the launchers added in Persona, with their keys
-		// (models_launchers_push.go). Not one waiting to be confirmed: it gets them when it is (trustChanged,
-		// machine_trust.go).
+		// A new connection gets its settings and Persona's launchers (models_launchers_push.go), and is asked for its Agents'
+		// lines (#25219); one waiting to be confirmed gets them when it is (trustChanged, machine_trust.go).
 		NodeCalls: func(ctx context.Context, machine string) []devicewire.NodeCall {
-			return svc.models().NodeConnectCalls(ctx, machine)
+			calls := svc.models().NodeConnectCalls(ctx, machine)
+			if c, ok := svc.ownerWords().NodeConfigureCall(machine, svc.physicalDevices()); ok && !svc.machinePending(ctx, machine) {
+				calls = append(calls, c)
+			}
+			return calls
 		},
 		DialRelay: func(ctx context.Context, query string) (*websocket.Conn, error) {
 			return bus.DialAt(ctx, hub, token, httpClient, devicewire.RelayPath, query)
@@ -517,7 +521,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return svc.models().WebBundleReviewCatalog(ctx, devs).Select(selection)
 		},
 		// A meeting's audio socket (assistantwire.SocketRoutes): svc is made below, before the extensions run.
-		AssistantSocket: func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },
+		AssistantSocket:  func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },
+		RecordingCapture: func() recordinghost.Capture { return svc.RecordingCapture() },
 		TranscriptionChanged: func() {
 			if svc != nil {
 				svc.transcriptionReadinessChanged()
