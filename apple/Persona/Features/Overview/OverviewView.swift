@@ -32,9 +32,7 @@ enum OverviewNavigation {
         case .todo(let id):
             #if os(iOS)
             // To-dos split (#24893): on its own side of the To-dos place
-            if TodosSplit.isOn(features: model.hubFeatures) {
-                return TodosSurfaceRequest.shared.open(todo: id) { model.showShellPage(.todos) }
-            }
+            if TodosSplit.openTodo(id, model: model) { return }
             #endif
             path.wrappedValue.append(TodoDetailRoute(id: id))
         case .routine:

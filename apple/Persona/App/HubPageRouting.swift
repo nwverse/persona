@@ -153,10 +153,7 @@ extension AppModel {
             guard TodosLogic.isOnTodosHub(sessionGroup: group, hubGroup: hub?.group) else { return nil }
             #if os(iOS)
             // To-dos split (#24893): the to-do on its own side, a task on Tasks and a personal one on Personal To-dos
-            if TodosSplit.isOn(features: hubFeatures) {
-                TodosSurfaceRequest.shared.open(todo: id) { showShellPage(.todos) }
-                return .opened
-            }
+            if TodosSplit.openTodo(id, model: self) { return .opened }
             #endif
             return .sheet(.todo(id))
         case .knowledgeEntry(let kind, let id):

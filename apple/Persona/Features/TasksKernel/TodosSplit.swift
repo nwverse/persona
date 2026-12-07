@@ -11,6 +11,14 @@ enum TodosSplit {
     nonisolated static func isOn(features: Set<String>) -> Bool {
         features.contains("tasks_contracts_v1")
     }
+
+    /// Opens to-do `id` on its own side of the To-dos place when To-dos has split, for a link to it; false otherwise,
+    /// for the caller to open its detail as it always has.
+    @MainActor static func openTodo(_ id: String, model: AppModel = .shared) -> Bool {
+        guard isOn(features: model.hubFeatures) else { return false }
+        TodosSurfaceRequest.shared.open(todo: id) { model.showShellPage(.todos) }
+        return true
+    }
 }
 
 /// Which side of the To-dos place its sidebar entry asked for, once To-dos has split: Tasks or Personal To-dos; and a
