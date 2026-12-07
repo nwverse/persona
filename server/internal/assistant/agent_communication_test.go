@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -290,6 +291,13 @@ func TestAgentCommunicationCannotIssueItsOwnGrant(t *testing.T) {
 		if err := h.Service.checkPersonaSettingLocation(t.Context(), ToolCall{MachineID: "server", SessionID: "s1"}, personaSettingsInput{Key: key, Action: "set"}); err == nil {
 			t.Fatalf("Agent may set %s", key)
 		}
+	}
+	if slices.ContainsFunc(h.Service.sessionMCPTools(t.Context(), "server", "s1", true, false), func(tool proto.Tool) bool { return tool.Name == "agent_communication" }) {
+		t.Fatal("Assistant discovery exposed a coding-Agent-only tool")
+	}
+	res := h.Service.mcpCall(t.Context(), "server", "s1", "agent_communication", standingJSON(t, map[string]any{"action": "list"}), true)
+	if !res.IsError || !strings.Contains(resultText(res), "coding Agent sessions") {
+		t.Fatalf("Assistant direct call result=%+v", res)
 	}
 }
 
