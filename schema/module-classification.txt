@@ -172,6 +172,7 @@ go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
 go server/internal/assistant/lifecycle core
+go server/internal/assistant/linkroles core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalrow core
 go server/internal/assistant/mcpdedup core
@@ -216,6 +217,7 @@ go server/internal/assistant/screencard core
 go server/internal/assistant/secondopinionadapt core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/sessionauth core
+go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/sharedelegation core
