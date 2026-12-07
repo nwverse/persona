@@ -250,7 +250,7 @@ describe("TasksKernelModules (P4-9c)", () => {
     const update = reset ? { reset: ["tasks_kernel"] } : { changes: { tasks_kernel: true } };
     await act(async () => {
       const saved = await tasksKernelLabsSource("work").update({ schema_version: 1, id: "assistant-tasks-kernel", revision: "false", ...update });
-      expect(saved.values.tasks_kernel).toBe(true);
+      expect(saved).toMatchObject({ values: { tasks_kernel: true } });
     });
     await settle(10);
 
