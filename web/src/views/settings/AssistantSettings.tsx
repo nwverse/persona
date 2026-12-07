@@ -161,7 +161,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   /** Task orchestration policy: "guided" (default) or "model_led"; unset from a hub before it. */
   orchestration_policy?: string;
   autopull_idle_directions?: boolean;
-  supervision_batch_minutes?: number;
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
    *  archive themselves"): 0 is never, at most 3650; unset from a hub before it. */
   archive_closed_days?: number;

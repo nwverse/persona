@@ -107,7 +107,6 @@ data class AssistantConfig(
     @SerialName("auto_supervision_mode") val autoSupervisionMode: AutoSupervisionMode? = null,
     /** Opt-in routine supervision digest (#24025); null from a hub before it. */
     @SerialName("supervision_digest_enabled") val supervisionDigestEnabled: Boolean? = null,
-    @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
     @SerialName("supervision_todo_interval_minutes") val supervisionTodoIntervalMinutes: Int? = null,
     @SerialName("supervision_dedup_window_minutes") val supervisionDedupWindowMinutes: Int? = null,
     /**
