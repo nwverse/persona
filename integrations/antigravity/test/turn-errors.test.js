@@ -204,6 +204,7 @@ async function fixture(t, options = {}) {
     stepsNotFoundUnlessLoaded: options.stepsNotFoundUnlessLoaded,
     stepsNotFoundAlways: options.stepsNotFoundAlways,
     resumeError: options.resumeError,
+    storeRequired: options.storeRequired,
   }
   writeFileSync(nativeFile, JSON.stringify(snapshot))
   const db = new DatabaseSync(join(config, 'conversation_summaries.db'))
@@ -741,10 +742,13 @@ test('local native read timeout uses a distinct non-API timeout message and stil
 
 test('session.send fails with not_found session_unreadable when reload still fails to read the session', async (t) => {
   const unreadable = `Failed to read session ${RAW}; retry, or load it with session/load`
-  const { node, calls } = await fixture(t, {
+  const { node, calls, nativeFile } = await fixture(t, {
     initialCount: 1,
     resumePlan: [{ error: unreadable }, { error: unreadable }],
   })
+  // The store is still there: agy cannot read it, it did not delete it (#24933 covers a deleted one).
+  mkdirSync(join(nativeFile, '..', 'config', 'conversations'), { recursive: true })
+  writeFileSync(join(nativeFile, '..', 'config', 'conversations', `${RAW}.db`), 'conversation store')
   await assert.rejects(
     node.peer.call('session.send', { session_id: SESSION, text: 'Hello?' }),
     (err) => err.code === 'not_found' && err.data?.delivered === 'none' && err.data?.reason === 'session_unreadable' && err.message === unreadable,
@@ -764,4 +768,83 @@ test('session.send succeeds when the first resume fails to read the session and 
   await until('recovered reply published', () => row()?.last_text === 'Recovered.' && idle())
   assert.equal(calls().filter((call) => call.method === 'session/resume').length, 2)
   assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+})
+
+// agy keeps only its newest conversations and deletes older ones (#24933): a deleted store comes back from Persona's
+// backup, and one with no backup fails for good instead of "will be sent automatically".
+const MISSING_MESSAGE = 'This conversation\'s history was deleted on the computer (Antigravity keeps only its newest conversations), so it cannot continue. Start a new conversation.'
+
+function storePaths(home) {
+  const config = join(home, 'config')
+  return {
+    store: join(config, 'conversations', `${RAW}.db`),
+    backup: join(config, 'persona-conversation-backups', RAW, `${RAW}.db`),
+    conversations: join(config, 'conversations'),
+    backupDir: join(config, 'persona-conversation-backups', RAW),
+  }
+}
+
+test('a store agy deleted under a loaded session is restored from the backup and the prompt retried once', async (t) => {
+  const { node, row, calls, idle, nativeFile } = await fixture(t, {
+    initialCount: 1,
+    storeRequired: ['session/resume', 'session/prompt'],
+    promptPlan: [{ reply: 'First.' }, { reply: 'Restored.' }],
+  })
+  const home = join(nativeFile, '..')
+  const paths = storePaths(home)
+  mkdirSync(paths.conversations, { recursive: true })
+  writeFileSync(paths.store, 'conversation store')
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Hello?' })
+  await until('first reply', () => row()?.last_text === 'First.' && idle())
+  // Persona's backup of the store, then agy deletes the store while the session stays loaded.
+  mkdirSync(paths.backupDir, { recursive: true })
+  writeFileSync(paths.backup, 'backed up store')
+  writeFileSync(`${paths.backup}-wal`, 'backed up wal')
+  rmSync(paths.store)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Still there?' })
+  await until('restored reply', () => row()?.last_text === 'Restored.' && idle())
+  assert.equal(readFileSync(paths.store, 'utf8'), 'backed up store')
+  assert.equal(readFileSync(`${paths.store}-wal`, 'utf8'), 'backed up wal')
+  assert.equal(row().turn_error, undefined)
+  // One failed prompt, one reload, one retried prompt.
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 3)
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 2)
+})
+
+test('a store agy deleted before the session is loaded is restored before resuming', async (t) => {
+  const { node, row, calls, idle, nativeFile } = await fixture(t, {
+    initialCount: 1,
+    storeRequired: ['session/resume', 'session/prompt'],
+    promptPlan: [{ reply: 'Restored.' }],
+  })
+  const paths = storePaths(join(nativeFile, '..'))
+  mkdirSync(paths.backupDir, { recursive: true })
+  writeFileSync(paths.backup, 'backed up store')
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Hello?' })
+  await until('restored reply', () => row()?.last_text === 'Restored.' && idle())
+  assert.equal(readFileSync(paths.store, 'utf8'), 'backed up store')
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 1)
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+})
+
+test('session.send to a conversation agy deleted with no backup fails for good as conversation_missing', async (t) => {
+  const { node, calls } = await fixture(t, { initialCount: 1, storeRequired: ['session/resume'] })
+  await assert.rejects(
+    node.peer.call('session.send', { session_id: SESSION, text: 'Hello?' }),
+    (err) => err.code === 'not_found' && err.data?.delivered === 'none' && err.data?.reason === 'conversation_missing' &&
+      err.message === MISSING_MESSAGE,
+  )
+  // One reload, then not retried as if it were transient.
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 2)
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 0)
+})
+
+test('a prompt that finds its conversation deleted with no backup ends the turn as unrecoverable', async (t) => {
+  const { node, row, calls, idle } = await fixture(t, { initialCount: 1, storeRequired: ['session/prompt'], promptPlan: [] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Hello?' })
+  await until('permanent failure published', () => row()?.turn_error === MISSING_MESSAGE && idle())
+  assert.equal(row().turn_error_kind, 'unrecoverable')
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 2)
+  for (let i = 0; i < 3; i++) await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 2)
 })

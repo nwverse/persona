@@ -28,6 +28,7 @@
   "start_line_rejected_here": "The new terminal tab on this computer didn't take the start command, twice (it printed “{line}”). Nothing ran; check what that shell does when it starts, then try again.",
   "session_no_transcript": "This computer has a record of this conversation, but Persona can't find its history there.",
   "session_unknown": "Persona can't find this conversation on this computer.",
+  "conversation_missing": "This conversation's history is no longer on the computer, so it cannot continue. Start a new conversation.",
   "session_unreadable": "This conversation can no longer be opened. Start a new conversation to continue.",
   "health_start_forbidden": "This credential can't start sessions in the health space.",
   "computer_offline": "{machine} is offline, so Persona couldn’t send this request. Make sure {machine} is on, connected to the internet, and running Persona Link, then try again.",

@@ -988,9 +988,10 @@ func reasonArgs(data map[string]any) i18n.Args {
 // node/transcript_files.go readErr, #11388, #17176). One without a known reason (an older node, a runtime's own
 // answer, a missing file) keeps the plain summary.
 var notFoundKeys = map[string]string{
-	proto.NotFoundNoTranscript:      "apierr-apierr.session_no_transcript",
-	proto.NotFoundUnknownSession:    "apierr-apierr.session_unknown",
-	proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
+	proto.NotFoundNoTranscript:        "apierr-apierr.session_no_transcript",
+	proto.NotFoundUnknownSession:      "apierr-apierr.session_unknown",
+	proto.NotFoundSessionUnreadable:   "apierr-apierr.session_unreadable",
+	proto.NotFoundConversationMissing: "apierr-apierr.conversation_missing",
 }
 
 // bridgeReasonKeys word the refusals of the node's Orca chat bridge by their reason (node/orcabridge.go): Orca is not

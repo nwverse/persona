@@ -216,6 +216,12 @@ input.on('line', (line) => {
       return
     }
   }
+  // storeRequired: methods that fail like agy 1.5.12 once agy has deleted the conversation's store (#24933).
+  if (Array.isArray(snapshot.storeRequired) && snapshot.storeRequired.includes(req.method) && req.params?.sessionId &&
+    !existsSync(`${directory}/config/conversations/${req.params.sessionId}.db`)) {
+    send({ id: req.id, error: { code: -32603, message: `Failed to read session ${req.params.sessionId}; retry, or load it with session/load` } })
+    return
+  }
   if (req.method === 'session/resume' && snapshot.resumeError) {
     send({ id: req.id, error: { code: -32603, message: snapshot.resumeError } })
     return

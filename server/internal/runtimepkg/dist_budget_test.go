@@ -258,7 +258,10 @@ func TestDistBudget(t *testing.T) {
 	// Go 1.27.1 and byte-identical at 430,709 B by the v0.11.0-beta.2 CLI/Web run 47801671663 (macOS runner,
 	// releasecheck) at the web-gate fix 6706ca7385; raise the budget to the measured size rather than weakening
 	// the gate (#25263).
-	const budget = 430_779
+	// Backing up and restoring kept Antigravity conversations agy deletes (antigravity/lib/conversation-backup.js,
+	// runtime.js and inbox-policy.js; #24933, #25000) adds 1,722 B (430,779 B -> 432,501 B), measured as the delta
+	// between this change and its main merge base locally (Go 1.27, macOS) with -tags releasecheck.
+	const budget = 432_501
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

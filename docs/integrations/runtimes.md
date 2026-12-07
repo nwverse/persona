@@ -1215,6 +1215,38 @@ scope includes `:full` to invalidate previously cached compact pages. Parsed fil
 and nanosecond modification/change times, bounded to 16 files and 64 MiB of source data. Files modified within the
 last second bypass the cache because rapid same-size writes can share a filesystem timestamp tick.
 
+#### Conversation retention and backups (#24933)
+
+agy keeps only about the newest 500 conversations in a data directory and deletes the older ones, their
+`conversations/<id>.db` and `brain/<id>`, as new conversations are created. agy does not document this; it is what agy
+1.5.12 was seen doing: the count stays near 500 while new conversations keep coming, and a mirror of the directory shows
+as many removed as added. `conversation_summaries.db` and its search index keep rows for the deleted conversations. Each
+one-shot `agy -p` run is a conversation of its own, so batch work on the same account (workers running `agy -p` in a
+loop, thousands of one-shot runs) quickly pushes out the oldest conversations, and Persona's long-lived ones are the
+oldest: the main chat, direction leads and the background supervisor. That is a normal way to use agy, so Persona keeps
+its own copy of these conversations and brings them back, as below.
+
+The companion keeps a copy of every assistant conversation it runs (`integrations/antigravity/src/conversation-backup.ts`).
+After each turn ends it copies `conversations/<id>.db`, with `-wal` and `-shm` when present, into
+`<agy data directory>/persona-conversation-backups/<id>/`: one copy per conversation, built in a temporary directory and
+swapped in by rename, so a backup is either the old copy or the new one. The copy runs in the background and never holds
+up the turn; a failure is logged and the previous copy stays. A store agy has already deleted never replaces a copy. The
+directory is denied to Inbox and guest workers like `conversations/`.
+
+Before the companion resumes a conversation it has not loaded, and again when agy answers `Failed to read session <id>`
+for a loaded one, it copies the backup back when the store is gone (the WAL first, then the store; a stale `-shm` is
+dropped, SQLite rebuilds it) and retries the load once. agy 1.5.12 also searches internal "fallback import directories"
+for a conversation it cannot find locally, but that is not a setting Persona can point anywhere, so the companion copies
+the store back itself.
+
+With no backup (a conversation deleted before this change, or one that never finished a turn under it), a conversation
+agy still has a summary row for and whose store is gone is reported as missing once the reload has also failed, never
+as transient: a `session.send` that has not started is refused `not_found` with `data.reason` `conversation_missing`,
+which the hub fails at once instead of keeping the message for a day and words as the history being no longer on the
+computer (`assistant-undelivered.history_gone`, `apierr-apierr.conversation_missing`); a turn that had started ends
+with `turn_error_kind` `unrecoverable`. A store that is still there but unreadable keeps the `session_unreadable`
+refusal.
+
 #### Antigravity remote agents
 
 `agy --remote-agent [--project <id or name>]` runs a conversation in a hosted remote project instead of on this

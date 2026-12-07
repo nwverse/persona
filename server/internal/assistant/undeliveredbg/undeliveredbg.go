@@ -219,8 +219,11 @@ func Gone(err error, codeNotFound, codeBadRequest string) bool {
 
 // GoneMessage returns the localized failure text when Gone(err) is true.
 func GoneMessage(lang i18n.Lang, err error) string {
-	if ErrReason(err) == proto.NotFoundSessionUnreadable {
+	switch ErrReason(err) {
+	case proto.NotFoundSessionUnreadable:
 		return i18n.T(lang, "assistant-undelivered.unreadable")
+	case proto.NotFoundConversationMissing:
+		return i18n.T(lang, "assistant-undelivered.history_gone")
 	}
 	return i18n.T(lang, "assistant-undelivered.gone")
 }

@@ -400,6 +400,12 @@ func TestUndeliveredToUnreadableConversationFailsAtOnce(t *testing.T) {
 			wantKey: "assistant-undelivered.unreadable",
 		},
 		{
+			// A conversation whose history its runtime deleted on the computer, with no copy to restore (#24933).
+			name:    "conversation_missing",
+			err:     &rpc.Error{Code: codeSessionNotFound, Message: "history deleted", Data: json.RawMessage(`{"delivered":"none","reason":"conversation_missing"}`)},
+			wantKey: "assistant-undelivered.history_gone",
+		},
+		{
 			name:    "plain_not_found",
 			err:     &rpc.Error{Code: codeSessionNotFound, Message: "session not found"},
 			wantKey: "assistant-undelivered.gone",

@@ -718,11 +718,13 @@ const CodeNotLoaded = "not_loaded"
 // node knows with no transcript to read (its file gone, or none ever written), an id it has no record of, or a
 // session whose runtime can no longer read its data even after reloading. The hub words each in the request's
 // language (apierr.Call); a not_found without one (an older node, a runtime's own answer, a missing file) keeps the
-// plain summary (#11388, #17176).
+// plain summary (#11388, #17176). NotFoundConversationMissing is a conversation whose runtime deleted its history on
+// the computer with no copy to bring back (an Antigravity data directory keeps only its newest conversations, #24933).
 const (
-	NotFoundNoTranscript      = "no_transcript"
-	NotFoundUnknownSession    = "unknown_session"
-	NotFoundSessionUnreadable = "session_unreadable"
+	NotFoundNoTranscript        = "no_transcript"
+	NotFoundUnknownSession      = "unknown_session"
+	NotFoundSessionUnreadable   = "session_unreadable"
+	NotFoundConversationMissing = "conversation_missing"
 )
 
 // NotRunningEngine is the data.reason of a node's not_running refusal of a message to a session that is not live in an
