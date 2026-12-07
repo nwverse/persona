@@ -1009,6 +1009,16 @@ after this read. An explicit assistant resume still verifies the node's current 
 While a node row is still listed, the read-only archive overlay preserves that row's own stop cause and terminal
 viewability, dropping live controls. It does not replace a current unknown or user stop with an older archive's cause.
 
+**Agents a continuation replaced** (#25467, `assistant/tasks_close_superseded.go`): a `continues` or `todo_id` takeover
+stops the earlier Agents and releases their links, so the pass above, which reads only current links, never reached
+them. Once the task is done, the same pass also archives (never stops) such an Agent with the `task_retired` source:
+only when the same to-do released it for a later Agent of its own and no other to-do has linked it since. It must be
+closed and quiet as "Closed sessions archive themselves" requires, with the ten-minute window in place of
+`archive_closed_days`, started by Persona, not archived or restored since the task was done, not filed under a
+direction, and without owner activity. An Agent moved to another task, removed by hand, a reviewer, or one released
+with no later Agent is left to the closed-session pass. Its archive keeps the row's own read-only reason, since the
+takeover, not the close, stopped it.
+
 **What stays**: to-do Agent record (machine, session id, directory) remains, not released; node's launch information (launcher, directory, model, hub `node_sessions`), transcripts and the terminal remain.
 Results still read from transcripts (receipts, `agent_read`, chat page); Unread Agents may also stop.
 
@@ -1796,6 +1806,7 @@ The line is "New decision: …", "3 new decisions: …", "An agent finished a tu
 - **Only into a chat the bot may send into.** Before a line goes out the assistant reads `feishu.status` and posts only when the thread's `chat_id` is in `chats`: the hub's own rule for `feishu.post` / `feishu.text` (the owner's private chat and the group chats the owner opted in, `docs/extensions/bots.md` ("Topic group chats")). Otherwise nothing is sent and the todo's id is logged. This closes the gap that `todo_bind_thread` lets an Agent write any `chat_id` into a binding: what an Agent binds is never a place the assistant writes to unless the owner opted that chat in. (The hub refuses the send anyway; this is the check before it.)
 - **Where it goes**: `feishu.text` with `chat_id` and `in_thread: true`, as a reply to the latest message the owner said in that topic. The binding keeps only the `thread_id`, and Feishu replies into a thread by a message in it, so the assistant remembers that message (`bots.feishu.state`, `topics`, per chat and thread, 30 days, at most 200) each time a message of the topic reaches it, bound or not. With none known (nobody has written in the topic since the assistant has had this state) nothing is sent and the todo's id is logged; the first message the owner writes there fixes it. If the anchor was withdrawn or deleted the line is not turned into a message in the group: the assistant's call carries `no_detour` (the hub's option on `feishu.post` / `feishu.text`: a reply to a gone parent fails with `feishubot.MessageGone`), and it forgets that anchor, the line is lost, and the owner's next message in the topic is the new one.
 - **Nothing for a to-do with no thread**, none for one unbound while the line waited. Not sent: the log says why.
+- **Health and sensitive spaces stay out of bound threads** (`docs/assistant/health.md` "Outbound", #12216): topic lines are withheld for any health-space, sensitive-space or private ("Just me") card answer, run, decision, or to-do (by origin, supervisor, linked space, linked run directory/session, noted conversation space, or outbound text policy; checked again before delivery so a to-do that gains a health link before the settle timer fires still posts nothing). Card answers and decisions are still recorded on the to-do itself.
 - **Private chat as before**: the reports and pushes (`reports`, `feishuAgentDone`, the cards) go out as ever; a bound to-do's topic is told in addition. Whether a bound to-do should be told in the topic only is left for later.
 
 ### Telling the extensions
