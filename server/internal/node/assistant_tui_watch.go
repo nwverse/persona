@@ -130,6 +130,8 @@ var tuiSpinnerRe = lazyre.New(`(?m)^\s*[·✢✳✶✻✽*]\s+\S[^\n]*…`)
 // tuiTasksRe counts what runs in the background, on the mode line ("⏵⏵ bypass permissions on · 1 shell").
 var tuiTasksRe = lazyre.New(`·\s+(\d+)\s+(?:shells?|monitors?|background tasks?)\b`)
 
+var tuiPromptRe = lazyre.New(`(?m)^[ \t]*❯(?:[ \t].*)?$`)
+
 // tuiTaskRowRe is one of them listed above the mode line ("◐ Bash: sleep 40").
 var tuiTaskRowRe = lazyre.New(`(?m)^\s*[◐◓◑◒]\s+(.+?)\s*$`)
 
@@ -139,8 +141,13 @@ var tuiIdleQuiet = 15 * time.Second
 
 // backgroundTasks reads the running background work off the screen, nil when the screen shows no mode line.
 func backgroundTasks(plain string) []string {
+	footer := plain
+	if prompts := tuiPromptRe.FindAllStringIndex(plain, -1); len(prompts) > 0 {
+		// The conversation above the prompt can repeat a current or historical task count.
+		footer = plain[prompts[len(prompts)-1][1]:]
+	}
 	count := 0
-	for _, m := range tuiTasksRe.FindAllStringSubmatch(plain, -1) {
+	for _, m := range tuiTasksRe.FindAllStringSubmatch(footer, -1) {
 		n, _ := strconv.Atoi(m[1])
 		count += n
 	}

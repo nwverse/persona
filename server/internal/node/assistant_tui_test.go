@@ -266,6 +266,21 @@ func TestBackgroundTasksFromTheScreen(t *testing.T) {
 	}
 }
 
+func TestBackgroundTasksIgnoreCountsAboveThePrompt(t *testing.T) {
+	const screen = "· Previous activity · 1 shell\n❯ \n"
+	for _, tt := range []struct {
+		footer string
+		want   int
+	}{
+		{"  ⏵⏵ bypass permissions on · 1 shell", 1},
+		{"  ⏵⏵ bypass permissions on", 0},
+	} {
+		if got := backgroundTasks(screen + tt.footer); len(got) != tt.want {
+			t.Errorf("footer %q: got %d tasks, want %d", tt.footer, len(got), tt.want)
+		}
+	}
+}
+
 func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
 	for _, tt := range []struct {
 		name, screen string
