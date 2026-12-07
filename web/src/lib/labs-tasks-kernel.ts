@@ -44,6 +44,16 @@ export function subscribeTasksKernelState(listener: () => void): () => void {
   };
 }
 
+const turnedOn = new Set<(manager: string) => void>();
+
+/** Calls `listener` when the user turns on the switch, so Labs can also set up Personal To-dos (#24893). */
+export function onTasksKernelTurnedOn(listener: (manager: string) => void): () => void {
+  turnedOn.add(listener);
+  return () => {
+    turnedOn.delete(listener);
+  };
+}
+
 export function resetTasksKernelStateForTest() {
   stateByManager.clear();
   notify();
@@ -95,7 +105,8 @@ export function tasksKernelLabsSource(manager: string): ConfigurationSource {
       const expected = update.revision === "true";
       const refused = checkUpdate(document(manager, { manager, tasks_kernel: expected }), update);
       if (refused) throw refused;
-      const value = update.reset?.includes(field) ? true : update.changes?.[field] === true;
+      const reset = update.reset?.includes(field) ?? false;
+      const value = reset || update.changes?.[field] === true;
       try {
         const state = await api<Settings>("/assistant", {
           method: "PUT",
@@ -109,6 +120,7 @@ export function tasksKernelLabsSource(manager: string): ConfigurationSource {
         if (sameManager(manager, shownManager())) {
           patchAssistant({ tasks_kernel: state.tasks_kernel === true });
         }
+        if (!reset && value && !expected) turnedOn.forEach((l) => l(manager));
         return saved;
       } catch (e) {
         if (e instanceof ApiError) throw ConfigurationError.fromBody(e.body, e.status);
