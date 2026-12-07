@@ -66,7 +66,7 @@ type tuiBridge struct {
 	path      string    // the transcript, once found
 	rowAt     time.Time // when the transcript last grew
 	tasks     string    // the background tasks last reported, as a key
-	tasksSent bool      // a list went out at all
+	tasksSent bool      // a list went out since startup or the latest refresh request
 
 	clientOut  *tuiTail      // what the tmux client printed, last bytes
 	clientDone chan struct{} // closed once the tmux client exited and what it printed is in clientOut

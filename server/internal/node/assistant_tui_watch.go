@@ -186,7 +186,7 @@ func (b *tuiBridge) screenState(plain string) {
 	key := strings.Join(tasks, "\x00")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if key != b.tasks || b.tasks == "" && len(tasks) == 0 && !b.tasksSent {
+	if !b.tasksSent || key != b.tasks {
 		b.tasks, b.tasksSent = key, true
 		list := make([]map[string]any, len(tasks))
 		for i, t := range tasks {
