@@ -79,15 +79,16 @@ func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
 	return logicalrow.ExplicitOwner(sid, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID, dirMachine)
 }
 
-func (s *Service) primaryHasAssistantSession(cfg Settings, sid string) bool {
-	if cfg.MachineID == "" || sid == "" || s.devs == nil {
+// listsAssistantSession reports whether machine's node lists sid as an assistant conversation now.
+func (s *Service) listsAssistantSession(machine, sid string) bool {
+	if machine == "" || sid == "" || s.devs == nil {
 		return false
 	}
-	m, ok := s.fleetMachine(cfg.MachineID)
+	m, ok := s.fleetMachine(machine)
 	if !ok {
 		return false
 	}
-	sess, listed := s.nodeSession(cfg.MachineID, sid)
+	sess, listed := s.nodeSession(machine, sid)
 	return listed && (sess.Assistant || m.isAssistant(sess))
 }
 
@@ -98,10 +99,10 @@ func (s *Service) dedupeAssistantConversations(cfg Settings, rows []proto.Sessio
 
 func (s *Service) isShadowedAssistant(cfg Settings, machine, sid string) bool {
 	logical, _, _ := s.readLogicalIndex(false)
-	return logicalrow.IsShadowedAssistant(machine, sid, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, func(id string) bool { return s.primaryHasAssistantSession(cfg, id) })
+	return logicalrow.IsShadowedAssistant(machine, sid, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
 }
 
 func (s *Service) shadowedAssistantKeys(cfg Settings, machine string, rows []proto.Session) map[[2]string]bool {
 	logical, _, _ := s.readLogicalIndex(true)
-	return logicalrow.ShadowedAssistantKeys(machine, rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, func(id string) bool { return s.primaryHasAssistantSession(cfg, id) })
+	return logicalrow.ShadowedAssistantKeys(machine, rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
 }
