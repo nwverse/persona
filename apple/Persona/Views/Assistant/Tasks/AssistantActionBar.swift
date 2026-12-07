@@ -906,6 +906,8 @@ struct AssistantActionBar: View {
     /// it, right under the line. Another row opening does not close it (except a plan, there is one plan bar), and a message or
     /// brief card drawn once stays in the tree, folded to nothing, so its edit is still there.
     private func opening<Mark: View, Card: View>(_ id: String, title: String, detail: String, subtitle: String?,
+                                                 tint: Color? = AgentState.needsYou.tone.text, subtitleTint: Color? = nil,
+                                                 subtitleLines: Int? = 1, keepsSubtitle: Bool = false,
                                                  @ViewBuilder mark: () -> Mark, @ViewBuilder card: () -> Card) -> some View {
         let isOpen = expanded.contains(id)
         return VStack(alignment: .leading, spacing: 0) {
@@ -929,7 +931,8 @@ struct AssistantActionBar: View {
                     }
                 }
             } label: {
-                line(title: title, detail: detail, tint: AgentState.needsYou.tone.text, subtitle: isOpen ? nil : subtitle, trail: isOpen ? .expanded : .folded, mark: mark)
+                line(title: title, detail: detail, tint: tint, subtitle: isOpen && !keepsSubtitle ? nil : subtitle, subtitleTint: subtitleTint,
+                     subtitleLines: subtitleLines, trail: isOpen ? .expanded : .folded, mark: mark)
             }
             .buttonStyle(.plain)
             .accessibilityValue(isOpen ? String(localized: "Expanded") : String(localized: "Collapsed"))
@@ -963,6 +966,51 @@ struct AssistantActionBar: View {
                                    openedChat: { open = nil })
                             .padding(.horizontal, Theme.Space.m)
                     }
+                } else if open == .needsYou {
+                    // One shape for every Needs You row (as the web's since #24685): a waiting task and a start that failed
+                    // fold to their line too; opened, what it waits on, its Continue / Retry / Remove and Open Task.
+                    let lead = store.leadSession(todo)
+                    opening(row.id, title: todo.title,
+                            detail: activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting),
+                            subtitle: placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting),
+                            tint: tint(status), subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
+                            subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
+                            keepsSubtitle: true,
+                            mark: { taskMark(status: status, state: state, activity: activity, starting: isStarting) }) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            // Its line stays over the opened part (what it waits on, why it stopped); the wait's own
+                            // words under it where they say more.
+                            if let wait = store.waitLine(todo), status == .waiting,
+                               wait != subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting) {
+                                Text(wait).font(Theme.Font.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.leading, Theme.Space.m + Theme.Size.markM + Theme.Space.s)
+                                    .padding(.trailing, Theme.Space.m)
+                                    .padding(.bottom, Theme.Space.s)
+                                    .accessibilityIdentifier("action-tray.wait-line")
+                            }
+                            actions(todo, status: status, lead: lead)
+                            HStack(spacing: Theme.Space.s) {
+                                Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
+                                Button {
+                                    open = nil
+                                    store.detailTask = id
+                                } label: {
+                                    HStack(spacing: Theme.Space.xxs) {
+                                        Text("Open Task").lineLimit(1)
+                                        ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.caption)
+                                    }
+                                    .font(Theme.Font.captionMedium).foregroundStyle(.secondary)
+                                    .tapTargetHeight()
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("action-tray.open-task")
+                            }
+                            .padding(.horizontal, Theme.Space.m)
+                        }
+                    }
+                    .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
                 } else {
                     let lead = store.leadSession(todo)
                     VStack(alignment: .leading, spacing: 0) {
@@ -976,26 +1024,7 @@ struct AssistantActionBar: View {
                                  subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
                                  subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
                                  trail: .open, activity: activity) {
-                                if open != .needsYou && (activity.isActive || status == .working) {
-                                    WorkingIndicator().accessibilityIdentifier("action-tray.working-mark")
-                                } else if status == .waiting {
-                                    ThemedIcon(Theme.Icon.backgroundWaiting).font(Theme.Font.labelStrong)
-                                        .foregroundStyle(StatusPalette.backgroundWaiting.dot)
-                                        .accessibilityIdentifier("action-tray.waiting-mark")
-                                } else if status == .usageLimit {
-                                    ThemedIcon(Theme.Icon.backgroundWaiting).font(Theme.Font.labelStrong).foregroundStyle(Theme.caution)
-                                        .accessibilityIdentifier("action-tray.limit-mark")
-                                } else if status == .interrupted {
-                                    ThemedIcon(Theme.Icon.infoFilled).font(Theme.Font.labelStrong).foregroundStyle(Theme.danger)
-                                        .accessibilityIdentifier("action-tray.interrupted-mark")
-                                } else if status == .notStarted, isStarting {
-                                    StartingMark().accessibilityIdentifier("action-tray.starting-mark")
-                                } else if status == .notStarted {
-                                    StatusDot(state: .offline, size: Theme.Size.dotL)
-                                        .accessibilityIdentifier("action-tray.not-started-mark")
-                                } else {
-                                    TaskMark(state: state)
-                                }
+                                taskMark(status: status, state: state, activity: activity, starting: isStarting)
                             }
                         }
                         .buttonStyle(.plain)
@@ -1132,6 +1161,31 @@ struct AssistantActionBar: View {
 
     /// What a row offers right under its words (#8237; the receipt card's buttons until then): Retry and Remove for a start
     /// that failed, Continue for a turn the model service cut off (or a usage limit nothing continues by itself).
+    /// A task row's mark: working, waiting, at its usage limit, cut off, starting, not started, else its state's.
+    @ViewBuilder private func taskMark(status: AssistantEntries.Status, state: TaskState, activity: AssistantTrayActivity,
+                                       starting: Bool) -> some View {
+        if open != .needsYou && (activity.isActive || status == .working) {
+            WorkingIndicator().accessibilityIdentifier("action-tray.working-mark")
+        } else if status == .waiting {
+            ThemedIcon(Theme.Icon.backgroundWaiting).font(Theme.Font.labelStrong)
+                .foregroundStyle(StatusPalette.backgroundWaiting.dot)
+                .accessibilityIdentifier("action-tray.waiting-mark")
+        } else if status == .usageLimit {
+            ThemedIcon(Theme.Icon.backgroundWaiting).font(Theme.Font.labelStrong).foregroundStyle(Theme.caution)
+                .accessibilityIdentifier("action-tray.limit-mark")
+        } else if status == .interrupted {
+            ThemedIcon(Theme.Icon.infoFilled).font(Theme.Font.labelStrong).foregroundStyle(Theme.danger)
+                .accessibilityIdentifier("action-tray.interrupted-mark")
+        } else if status == .notStarted, starting {
+            StartingMark().accessibilityIdentifier("action-tray.starting-mark")
+        } else if status == .notStarted {
+            StatusDot(state: .offline, size: Theme.Size.dotL)
+                .accessibilityIdentifier("action-tray.not-started-mark")
+        } else {
+            TaskMark(state: state)
+        }
+    }
+
     @ViewBuilder private func actions(_ todo: TodoItem, status: AssistantEntries.Status, lead: Session?) -> some View {
         let retry = status == .failed && store.state(todo) == .failed
         let invalid = TurnErrorReason.invalid(lead)

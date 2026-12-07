@@ -130,6 +130,8 @@ final class QuietReceiptsUITests: XCTestCase {
     /// Needs You: the cut-off release task with Continue, the settings task that did not start with Retry and Remove.
     @MainActor private func needsYou(_ appearance: String, _ size: String) {
         launch(appearance, size, ["-showActionTray", "needs-you"])
+        // Its rows fold to a line (#24685's shape): their Continue, Retry and Remove are in the opened row.
+        app.expandTrayRows(timeout: 60)
         let resume = app.buttons["action-tray.continue"].firstMatch
         XCTAssertTrue(resume.waitForExistence(timeout: 60), "\(appearance) \(size): Continue on the interrupted row:\n\(app.debugDescription)")
         sleep(2)
