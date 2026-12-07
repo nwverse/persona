@@ -107,6 +107,7 @@ class RealInboxRepository(
     private val viewerRoleRetry = MutableStateFlow(0L)
     private val probingViewerRole = java.util.concurrent.atomic.AtomicBoolean(false)
     private val taskLinkInFlightLock = Any()
+    private var taskLinkOwner: InboxAssistantTransport? = null
     private val taskLinkInFlightTokens = mutableMapOf<InboxTaskLinkKey, Any>()
     private val _taskLinkInFlight = MutableStateFlow<Set<InboxTaskLinkKey>>(emptySet())
     override val taskLinkInFlight: StateFlow<Set<InboxTaskLinkKey>> = _taskLinkInFlight.asStateFlow()
@@ -189,10 +190,6 @@ class RealInboxRepository(
                 ?: AgentPreferences()) }
         outbox.value = emptyList()
         sync.value = emptyMap()
-        synchronized(taskLinkInFlightLock) {
-            taskLinkInFlightTokens.clear()
-            _taskLinkInFlight.value = emptySet()
-        }
         synchronized(windowsLock) { windows.entries.removeAll { it.value.transport !== transport } }
         versions.clear()
         restoredScope = null
@@ -227,6 +224,13 @@ class RealInboxRepository(
         // the app's grouped MessageSender facade without making that facade part of core/contracts.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             AuthoritativeMessageDeliveries.events.collect { delivery -> agentHandOffDelivered(delivery) }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.current.collect { transport ->
+                synchronized(taskLinkInFlightLock) {
+                    if (connection.current.value === transport) prepareTaskLinkOwner(transport)
+                }
+            }
         }
         scope.launch {
             connection.current.collectLatest { transport ->
@@ -1223,6 +1227,14 @@ class RealInboxRepository(
         (old?.manager ?: InboxItemKey.managerOf(itemId) ?: AssistantManagerChoice.itemManager(listOf("inbox", hubItemId)))
             ?.trim()?.takeIf { it.isNotEmpty() }
 
+    /** Under [taskLinkInFlightLock]. A transport switch releases its tokens even while list or journal IO is pending. */
+    private fun prepareTaskLinkOwner(transport: InboxAssistantTransport?) {
+        if (taskLinkOwner === transport) return
+        taskLinkOwner = transport
+        taskLinkInFlightTokens.clear()
+        _taskLinkInFlight.value = emptySet()
+    }
+
     private suspend fun runTaskLinkGovernance(
         itemId: String,
         task: InboxLinkedTask,
@@ -1239,6 +1251,8 @@ class RealInboxRepository(
         val key = InboxTaskLinkKey(appItemId, taskId)
         val token = Any()
         val acquired = synchronized(taskLinkInFlightLock) {
+            if (!owns(transport)) throw CancellationException("Pairing changed")
+            prepareTaskLinkOwner(transport)
             if (key in taskLinkInFlightTokens) false
             else {
                 taskLinkInFlightTokens[key] = token
