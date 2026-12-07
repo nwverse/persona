@@ -6,7 +6,7 @@ import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthori
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
-import { TodosSplitGate } from "./views/TodosSplitGate";
+import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
@@ -732,7 +732,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <History origin={route.origin} onToggleSidebar={toggle} />;
       break;
     case "module":
-      main = <ModulePage key={route.module} route={route} onToggleSidebar={toggle} />;
+      main = (
+        <PersonalTodosGate route={route} onToggleSidebar={toggle}>
+          <ModulePage key={route.module} route={route} onToggleSidebar={toggle} />
+        </PersonalTodosGate>
+      );
       break;
     case "track": {
       // Health's existing data stays in the default panel without its module (including a core-only build), rather
@@ -825,7 +829,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         : <ExtensionNavPage key={`${extensionPicked ?? ""}/${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} state={switchedExtension ? "" : (route.state ?? "")} onToggleSidebar={toggle} />;
       break;
     case "not-found":
-      main = <NotFound onToggleSidebar={toggle} />;
+      main = (
+        <PersonalTodosGate route={route} onToggleSidebar={toggle}>
+          <NotFound onToggleSidebar={toggle} />
+        </PersonalTodosGate>
+      );
       break;
     default:
       main = <Home onToggleSidebar={toggle} />;

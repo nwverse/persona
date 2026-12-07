@@ -23,7 +23,7 @@ import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
-import { PERSONAL_TODOS_PAGE, useTasksKernelOn, useTodosSplit } from "../lib/todos-split";
+import { PERSONAL_TODOS_PAGE, personalTodosNavItem, useTasksKernelOn, useTodosSplit } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
 import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
@@ -173,7 +173,10 @@ export function useNavPages() {
   // the enabled feature modules' pages (core/module-host.ts), each right after the page it names (one this version does
   // not have: with the last of the built-in pages, before the extensions' and Settings)
   useModuleStates();
-  const modulePages = enabledNavItems().map((m) => ((NAV_PAGES as readonly string[]).includes(m.after) && m.after !== "settings" ? m : { ...m, after: "terminal" }));
+  const navItems = enabledNavItems();
+  // split, Personal To-dos is there before its module is up: its address says how far it is (lib/todos-split.ts)
+  const waiting = split && !navItems.some((m) => m.key === PERSONAL_TODOS_PAGE) ? personalTodosNavItem() : undefined;
+  const modulePages = (waiting ? [...navItems, waiting] : navItems).map((m) => ((NAV_PAGES as readonly string[]).includes(m.after) && m.after !== "settings" ? m : { ...m, after: "terminal" }));
   const all = NAV_PAGES.flatMap((k): NavPage[] => [
     // the extensions' pages (docs/extensions/extensions.md "UI slots" nav_page): one entry each, right before "Settings"
     ...(k === "settings"

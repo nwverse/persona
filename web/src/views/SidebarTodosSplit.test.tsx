@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-// To-dos split into Personal To-dos and Tasks (#24893): with the Task Kernel reads and the Personal To-dos module both
-// there, the sidebar lists Tasks (with what needs the owner) and Personal To-dos in the list, and no To-dos; with either
-// missing, To-dos stays as it was.
+// To-dos split into Personal To-dos and Tasks (#24893): with the Task Kernel on, the sidebar lists Tasks (with what needs
+// the owner) and Personal To-dos in the list, its module up or not, and no To-dos; with it off, To-dos stays as it was.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +16,7 @@ vi.mock("../lib/todo-owner-needs", async (original) => ({
 import { t } from "../i18n";
 import { MODULES } from "../modules";
 import { connectModuleHub } from "../core/module-host";
+import { href } from "../lib/router";
 import { connect, getState, reset, subscribe } from "../lib/store";
 import { type NavPage, useNavPages } from "./Sidebar";
 
@@ -91,14 +91,14 @@ describe.runIf(withPersonalTodos)("To-dos split into Personal To-dos and Tasks",
     expect(tasks.badgeLabel).toBe(t("sidebar.tasks_badge_title", { count: 2 }));
   });
 
-  it("keeps To-dos while the Personal To-dos module is not there yet", async () => {
-    const { all, more } = await render(["tasks_contracts_v1", "modules"]);
-    expect(keys(all)).toEqual(expect.arrayContaining(["todos", "tasks"]));
-    // where it waited before: under More
-    expect(keys(more)).toContain("tasks");
-    expect(keys(all)).not.toContain("personal-todos");
-    expect(all.find((p) => p.k === "todos")!.badge).toBe(2);
-    expect(all.find((p) => p.k === "tasks")!.badge).toBeUndefined();
+  it("hides To-dos as soon as the Task Kernel is on, Personal To-dos there before its module is up", async () => {
+    const { all, pages } = await render(["tasks_contracts_v1", "modules"]);
+    expect(keys(all)).not.toContain("todos");
+    expect(keys(pages)).toEqual(expect.arrayContaining(["tasks", "personal-todos"]));
+    const personal = all.find((p) => p.k === "personal-todos")!;
+    expect(personal.label).toBe(t("sidebar.nav_personal_todos"));
+    expect(href(personal.to)).toBe("/personal-todos");
+    expect(all.find((p) => p.k === "tasks")!.badge).toBe(2);
   });
 
   it("keeps To-dos alone with the Task Kernel off", async () => {
