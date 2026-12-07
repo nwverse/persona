@@ -804,7 +804,6 @@ struct ChatView: View {
         .environment(\.viewImages, actions.viewImages)
         .environment(\.imageZoom, imageZoom)
         .environment(\.openTools, openTools)
-        .environment(\.plainRefusals, session?.assistant == true) // a Persona conversation: plain words (#5202)
         .fullScreenCover(item: $viewingImages) { v in
             Group {
                 if let viewed = v.viewed {
@@ -924,7 +923,7 @@ struct ChatView: View {
             if viewing != nil { model.subscribe(shownKey, by: owner) }
             if !backgroundActivity {
                 model.show(key, by: owner)
-                model.markSeen(key)
+                model.sawChat(key)
             }
             #if os(iOS)
             updateQuestionReads(shown: true)
@@ -972,7 +971,7 @@ struct ChatView: View {
         }
         #endif
         .onChange(of: session?.needsSeen()) { _, unseen in
-            if !backgroundActivity, unseen == true && model.visibleSession == key { model.markSeen(key) }
+            if !backgroundActivity, unseen == true && model.visibleSession == key { model.sawChat(key) }
         }
         .stackSegment()
     }
@@ -1767,7 +1766,7 @@ struct ChatView: View {
         case .day(let date): DayLine(date: date)
         case .modeChange(_, let change): ModeChangeLine(change: change, session: session)
         case .modelChange(_, let from, let to):
-            if let names = line.modelNames { ModelChangeDivider(names: names, rawFrom: from, rawTo: to) }
+            if let names = line.modelNames { ModelChangeDivider(names: names, rawFrom: from, rawTo: to, reason: line.refusalReason) }
         #if canImport(PersonaAgentSwitch)
         case .engineSwitch(_, let handoff, let item, let sourceSessionID):
             EngineSwitchDividerView(
@@ -3541,6 +3540,7 @@ struct ChatView: View {
             ("showSampleQuestion", Interaction.sampleQuestion), ("showSampleScreen", Interaction.sampleScreen),
             ("showSamplePermission", Interaction.samplePermission), ("showSampleCodexApproval", Interaction.sampleCodexApproval),
             ("showSampleCodexQuestion", Interaction.sampleCodexQuestion),
+            ("showSampleMarkdownPermission", Interaction.sampleMarkdownPermission), ("showSampleRawScreen", Interaction.sampleRawScreen),
         ]
         for (flag, sample) in samples where UserDefaults.standard.bool(forKey: flag) {
             if let ix = sample(key) { cards.append(PendingCards.Card(interaction: ix, enabled: true)) }
@@ -3689,6 +3689,10 @@ struct ChatView: View {
                     Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if session?.isStopped != true { // a stopped Agent takes no messages: its line above says so (#4754)
+                    if viewing == nil, let stalledSince = session?.backgroundCommandStallSince {
+                        BackgroundStallLine(since: stalledSince)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
                              covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
                              onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
@@ -4607,6 +4611,11 @@ struct ChatView: View {
     }
 
     @ViewBuilder private var moreMenuItems: some View {
+        // Manual mark as read (#7356): opening the chat left it Unread; this is how it stops being
+        if model.manualRead(in: key.group), session?.state == .unread {
+            Button { model.markSeen(key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success).lineLimit(1) }
+                .accessibilityIdentifier("chat-mark-read")
+        }
         if isBotmuxSession { BotmuxModePicker(mode: $botmuxMode) }
         #if os(iOS)
         if style == .dev, let host { hostedMenuItems(host) }
@@ -6328,7 +6337,7 @@ struct ChatView: View {
         position = ScrollPosition(edge: .top)
         model.subscribe(next, by: owner)
         model.show(next, by: owner)
-        model.markSeen(next)
+        model.sawChat(next)
         if style == .dev {
             AppModel.rememberChat(next)
             #if os(iOS)
@@ -7276,6 +7285,7 @@ struct Composer: View, Equatable {
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
                 pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
+                tabsMoved: isMain && TabBarNotice.waiting(shell: shell),
                 voiceEnded: showsVoiceEnded,
                 suggestion: activeSuggestion != nil
             )
@@ -7354,6 +7364,9 @@ struct Composer: View, Equatable {
             if allowAdvisory(.modelFallback), let s = session, s.modelFallback != nil {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if isMain, allowAdvisory(.tabsMoved) {
+                TabBarNotice() // the first time the places are along the foot (#24480)
             }
             if isMain, allowAdvisory(.pushHealth) {
                 PushHealthNotice(group: key.group)
@@ -8369,6 +8382,8 @@ struct ChatLine: Identifiable {
     var hidesPrompt = false
     /// Friendly names computed by the model-change factory, never by a row's body.
     var modelNames: (from: String, to: String)?
+    /// An upstream refusal's reason on a model-change divider whose switch the refusal's fallback names (#24333).
+    var refusalReason: String?
     /// The first visible line of a photo-only or wake exchange (`ChatLines.flatLines`).
     var startsExchange = false
     /// A child revealed from a folded supervision/background round; still not a visible reply for model comparison.
@@ -8505,9 +8520,10 @@ struct ChatLine: Identifiable {
     static func placeMap(_ result: PlaceMapResult) -> Self { Self(.placeMap(result)) }
     static func day(_ date: Date) -> Self { Self(.day(date)) }
     static func modeChange(id: String, _ change: APIClient.ModeChange) -> Self { Self(.modeChange(id: id, change: change)) }
-    static func modelChange(id: String, from: String, to: String) -> Self {
+    static func modelChange(id: String, from: String, to: String, reason: String? = nil) -> Self {
         var line = Self(.modelChange(id: id, from: from, to: to))
         line.modelNames = (replyModelName(from), replyModelName(to))
+        line.refusalReason = reason
         return line
     }
     #if canImport(PersonaAgentSwitch)
@@ -8525,6 +8541,7 @@ struct ChatLine: Identifiable {
         copy.showsSource = showsSource
         copy.hidesPrompt = hidesPrompt
         copy.modelNames = modelNames
+        copy.refusalReason = refusalReason
         copy.startsExchange = startsExchange
         copy.inFoldedRound = inFoldedRound
         return copy

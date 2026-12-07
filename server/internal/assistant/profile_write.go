@@ -106,7 +106,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
+	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
 		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -257,6 +257,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
 	}
+	if !validSupervisionDigestMinutes(in.SupervisionTodoIntervalMinutes) || !validSupervisionDigestMinutes(in.SupervisionDedupWindowMinutes) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_digest_minutes"))
+		return
+	}
 	if m := in.QuestionTimeoutMinutes; m != nil && (*m < 0 || *m > maxQuestionTimeoutMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_question_timeout_minutes"))
 		return
@@ -403,7 +407,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			mainMachine = before.MachineID
 		}
 	}
-	guideChanged := false
 	var labsSeenChanged bool
 	var beforeTodoSettings Settings
 	var save func(context.Context, Store, Settings) error
@@ -585,11 +588,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MainCompactWindow = in.MainCompactWindow
 		}
 		if in.WorkGuide != nil {
-			guideChanged = v.workGuideOn() != *in.WorkGuide
 			v.WorkGuide = in.WorkGuide
 		}
 		if in.PromptRuntimeSlim != nil {
 			v.PromptRuntimeSlim = in.PromptRuntimeSlim
+		}
+		if in.ConversationTopicsContext != nil {
+			v.ConversationTopicsContext = in.ConversationTopicsContext
 		}
 		if in.TasksKernel.isSet() {
 			v.TasksKernel = in.TasksKernel
@@ -745,6 +750,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionBatchMinutes != nil {
 			v.SupervisionBatchMinutes = in.SupervisionBatchMinutes
 		}
+		if in.SupervisionDigestEnabled != nil {
+			v.SupervisionDigestEnabled = in.SupervisionDigestEnabled
+		}
+		if in.SupervisionTodoIntervalMinutes != nil {
+			v.SupervisionTodoIntervalMinutes = in.SupervisionTodoIntervalMinutes
+		}
+		if in.SupervisionDedupWindowMinutes != nil {
+			v.SupervisionDedupWindowMinutes = in.SupervisionDedupWindowMinutes
+		}
 		if in.QuestionTimeoutMinutes != nil {
 			v.QuestionTimeoutMinutes = in.QuestionTimeoutMinutes
 		}
@@ -796,10 +810,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if labsSeenChanged {
 		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.LabsSeen)
 	}
-	settingsV2Changed := saved.SettingsV2.enabled() != beforeTodoSettings.SettingsV2.enabled()
-	if guideChanged || settingsV2Changed || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
-		s.mcpChanges.Notify()
-	}
+	settingsV2Changed := saved.settingsV2On() != beforeTodoSettings.settingsV2On()
 	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
 	if todoProjectionChanged {
 		s.todoRevisionChanged()
@@ -831,7 +842,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			_ = s.call(clearCtx, ref.MachineID, "assistant.cache_clear", map[string]any{"session_id": ref.SessionID, "cache_keepalive_enabled": cacheAfter.Enabled}, nil)
 		}
 	}
-	if in.SupervisionBatchMinutes != nil && supervisionBatchMinutesOf(s.settings(ctx)) != supervisionBatchMinutesOf(before) {
+	if in.SupervisionBatchMinutes != nil && supervisionBatchMinutesOf(s.settings(ctx)) != supervisionBatchMinutesOf(before) ||
+		in.SupervisionDigestEnabled != nil || in.SupervisionTodoIntervalMinutes != nil || in.SupervisionDedupWindowMinutes != nil {
 		s.rescheduleSupervision()
 	}
 	if in.MeetingTranscriptionExtension != nil || in.DictationTranscriptionExtension != nil {
@@ -839,7 +851,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if after := s.settings(ctx).Dashboards; in.Dashboards != nil && (before.Dashboards != nil && *before.Dashboards) != (after != nil && *after) {
 		s.viewsComp().PagesListChanged(ctx) // the sidebar's Dashboards come or go (views/pages_events.go)
-		s.mcpChanges.Notify()               // and the page tool with them, in every open conversation's list (views/pages_tool.go)
 	}
 	if in.Main != "" && in.Main != "-" && in.Main != before.Main {
 		if before.Main != "" {

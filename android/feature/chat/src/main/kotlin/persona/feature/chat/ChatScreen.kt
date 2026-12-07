@@ -1279,6 +1279,8 @@ private fun ChatPageTopBar(
                     onOpenSubagentsHandled = actions.onOpenSubagentsHandled,
                     onOverviewVisible = actions.onOverviewVisible,
                     assistantManagement = chrome.assistantManagement,
+                    reviewApi = chrome.review,
+                    pendingInteractions = ctx.pageRequests.requests,
                 )
                 if (tabs && session != null && onOpenSibling != null) {
                     ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)
@@ -1684,6 +1686,16 @@ private fun ChatPageActiveFooter(
                     { fix(persona.core.designsystem.ReadinessActionId.EditProvider, null, switchSession.manager) }
                 },
                 onEffort = { effort -> ctx.controls.run(switchSession, ChatAction.Modes(effort = effort)) },
+                onServiceTier = { tier, done ->
+                    ctx.controls.run(switchSession, ChatAction.Modes(serviceTier = tier)) { ok ->
+                        done(ok)
+                        if (ok) ctx.scope.launch {
+                            try { ctx.pageSession.refreshDetail() }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) { }
+                        }
+                    }
+                },
                 openRequested = flags.openModes.value || flags.openModelRoutePicker.value,
                 onOpenHandled = { flags.openModes.value = false; flags.openModelRoutePicker.value = false },
                 clearRequested = flags.clearModelPick.value,

@@ -75,6 +75,7 @@ type Node struct {
 
 	memoryMu           sync.Mutex
 	scratchMu          sync.Mutex
+	homeSpaceMu        sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
 	Version            string
 	skillImports       assistantskills.Importer
 	updater            *nodeupdate.Manager // resident-owned, shared across attach connections
@@ -287,6 +288,7 @@ type Node struct {
 	driving             map[string]bool                   // session id -> Persona is working its TUI (a picker it opened is not "blocked")
 	blockedAt           map[string]time.Time              // session id -> when host status first became blocked without clearing
 	dialogs             paneDialogs                       // pane -> the dialog its last screen read showed (dialogstatus.go)
+	pluginAsks          pluginAsks                        // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
 	allowed             allowWatches                      // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup                    // first messages being checked (firstprompt.go)
 	engLists            sync.WaitGroup                    // new engines' session lists being built in the background (useEngine)
@@ -333,6 +335,7 @@ type Node struct {
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
 	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
 	goalGuard       codexGoalGuards   // Codex goals paused while their Agent waits (codex_goal_guard.go)
+	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
 	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
 	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
 	cx              codexCards        // Codex questions and approvals listed to the hub (codexask.go)
@@ -375,7 +378,11 @@ type Node struct {
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
 	ompDisk    *ompDiskState
-	ompFiles   map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
+	// ompFullIndex is the uncapped catalog of every omp session file (sessions.history and old stopped sessions);
+	// ompTranscripts caches the parsed pi-compatible JSONL of stopped omp sessions for session.items paging.
+	ompFullIndex   *ompFullIndex
+	ompTranscripts *ompTranscriptCache
+	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -634,6 +641,7 @@ func New(version string) (*Node, error) {
 		screens:  newScreenLogins(),
 	}
 	n.sessionScope = scope
+	n.codices.index.logf = n.logf
 	// Seed the hub-capability snapshot from the node-local cache so a HUP/deploy
 	// process replacement's startup mcp.json write keeps the confirmed namespace
 	// policy instead of briefly rewriting the dual legacy registration (ST3c).
@@ -1952,7 +1960,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			transcript.LocalMachine.Store(c.MachineID)
 		}
 		if c.Keep != nil {
-			n.setKept(*c.Keep)
+			if n.setKept(*c.Keep) && c.MachineID == "" {
+				n.notifySessionsSoon()
+			}
 		}
 		if c.Botmux != nil {
 			n.useBotmux(*c.Botmux, false)
@@ -2076,7 +2086,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(ls)), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withManagedCodexReadonly(ls))), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}
@@ -2178,9 +2188,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		list := n.sessionList(ctx, true)
 		visible := n.visibleSessions(list)
 		n.rememberSessionProbeList(visible)
-		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": visible, "update_busy": busy}, nil
+		// E1: the node no longer refuses an update while conversations are busy — every session is held by a
+		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
+		// update_busy from older nodes; the current session_host_v1 flow does not read it.
+		return map[string]any{"sessions": visible}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -4016,10 +4027,10 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
-		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
+		Runners:            n.runnerInventory(), // runner_handover.go: the resident keeper's runner inventory
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
-		Handover:           n.handoverReport(), // runner_handover.go: only with session_host_v1
+		Handover:           n.handoverReport(), // runner_handover.go: reported with session_host_v1
 		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }

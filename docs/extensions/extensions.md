@@ -133,7 +133,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 14) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 15) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -453,7 +453,7 @@ Extensions that use the Inbox **must** have `triage_rules`; see "General rules f
 Every extension that uses the Inbox (its connector declares `inbox`) must follow these three rules; extensions that don't use the Inbox are unaffected. How each extension does it (which kinds to hand over promptly, how often a round runs, e.g. the Lark extension's
 `immediate_kinds`, `period_minutes`) is the extension's own setting and not part of the protocol.
 
-1. **Wake-up** (already existed): when something changes, the connector sends `connector.changed {scope: "inbox"}`; the hub also pulls periodically per `poll_seconds` (`docs/protocol/connector-protocol.md`).
+1. **Wake-up**: when something changes, the connector sends `connector.changed {scope: "inbox"}` to request a collection of its own Inbox. The two-minute poll checks all Inbox connectors (`docs/protocol/connector-protocol.md`).
 2. **Its own triage rules**: the settings must have a top-level `triage_rules` (`string`, "Conventional settings" above), attached as `rules` when handing over items.
    **Checked on install and upgrade** (at the preview step: CLI, App, admin UI, browser upload, marketplace, including auto-upgrades of marketplace extensions): without it, it can't be installed ("settings have no triage_rules … can't be installed").
    Already installed ones are not rechecked and run as usual; rolling back to a previously installed version is not checked either. Built-in extensions are exempt.
@@ -684,6 +684,7 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `transcription` | Turn its own audio into text with the transcription you chose for meetings (never the key, never other audio) | No HTTP route: the `transcription.*` RPC (see "Transcription for extensions"). Not covered by the legacy `hub_api` full access |
 | `market.refresh_own` | Refresh the extension marketplace it was installed from | `POST /api/v1/extensions/-/self/market/refresh` only. Not covered by an all-scope token or the legacy `hub_api` grant: the manifest must name it and the owner must approve it |
 | `extensions.call:<extension id>` | Call the API of extension "…" | That extension's own HTTP: `/api/v1/extensions/<id>/…` (excluding the hub's `/-/` endpoints) |
+| `device.relay:<channel>` | Communicate with paired devices over channel "…" | No HTTP route: the `device.relay.devices`, `device.relay.call`, and `device.relay.cancel` RPCs for `<channel>` only (see "Device relay channels"). Granted by exact channel name only, never covered by legacy `hub_api` or every-scope grants |
 
 The to-do's owner bounds all three repository routes to the extension's manager. `{repo_id}` identifies an association within that to-do; it never selects another manager.
 
@@ -750,7 +751,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
 - **Compatibility**: old extensions with `hub_api: true` still get the hub's full token (only in env vars), with an extra warning on install and upgrade, "hub_api is the legacy form"; extensions in manager.json still get the full token. On a manager other than the built-in one, both get a token of every scope instead (none of the routes open to full credentials only): that manager has no token of the hub's to hand on. Every other extension's token there opens the scopes it asked for and no more.
   An attached package ("Attaching an installed package") granted `hub_api` gets a token of every scope too, on any manager, in `initialize` only: its program is not the manager's child, so it never gets the hub's own token.
   One installed from `remote:` and granted `hub_api` gets no hub token (one granted scopes gets a token of those).
-  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
+  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
   The `hub_api` grant covers every scope but those named-only scopes: upgrading from `hub_api` to a new version that asks for only a few scopes needs no new consent, unless one of them is one of those named-only scopes (which `added_permissions` then lists); the reverse does.
 - The permission summary includes the scopes (normalized: sorted, deduplicated); for extensions without `hub` the summary is the same as before. An upgrade that adds scopes needs consent again, and `added_permissions` shows "Use more of the hub's features".
 
@@ -874,10 +875,11 @@ which follows "Knowledge base" (`kb`) until the user picks another connection or
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
-| `model.complete` | `{system?, messages: [{role: user\|assistant, content}], max_tokens?, json_schema?, timeout_seconds?, label?, models?}` | `{text, json?, model, stop_reason, usage, candidate?, attempts?}` | `models` |
+| `model.complete` | `{system?, messages: [{role: user\|assistant, content?, parts?}], max_tokens?, json_schema?, timeout_seconds?, label?, models?}` | `{text, json?, model, stop_reason, usage, candidate?, attempts?}` | `models` |
 
 The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.Hub.ModelComplete`.
 
+- **Multimodal messages**: each message carries plain `content`, structured `parts` (`{type: "text", text}` or `{type: "image", mime_type, image_base64}` with `image/jpeg`, `image/png`, `image/webp` or `image/gif`), or both (`content` is prepended as text). Image parts are allowed only on `user` turns and bounded by the hub (at most 16 parts per message, 8 images per request, 4 MiB decoded per image, 8 MiB decoded total), with decoded image magic bytes checked against `mime_type`. When the selected model's metadata explicitly marks `image_input: false`, execution uses a headless CLI launcher (`model.run`), or the upstream rejects image parts, the hub returns `image_input_unsupported` (`{model, reason?}`) without inlining base64 into text prompts; with candidate `models`, an unsupported candidate is skipped to the next one.
 - **Messages** start and end with the user's turn and alternate; `max_tokens` defaults to 4096, at most 64000 (connections speaking the Responses API are sent none, as for the hub's own calls);
   `timeout_seconds` bounds the whole call (default 120, at most 600). Params are strict: an unknown field (`model`, `temperature`…) is `invalid_params`.
 - **Structured output**: with `json_schema` the hub appends the schema to the system prompt (`prompts/tools/json_schema.md`), takes the JSON value out of the reply (a code fence or a sentence around it is fine),
@@ -887,7 +889,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
 - **No budget and no cap** (the user's decision): there is no daily limit. Without `models` there is no fallback model. `usage` is what the call spent, every request of it together (`input_tokens`, `output_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `requests`); the manager logs one line per call with the extension, `label`, model and usage. Keep it in the extension's own report if the user should see it.
 - **Candidate models** (#10398): `models` is an optional ordered list of 1 to 8 distinct model IDs. Each candidate is a whole call of its own (the same prompt, `max_tokens` and
-  `json_schema` with its one retry); the next one is tried when a candidate fails (`model_failed`, `model_refused`, `model_paused`), runs past `timeout_seconds` (which then bounds
+  `json_schema` with its one retry); the next one is tried when a candidate fails (`model_failed`, `model_refused`, `model_paused`, `image_input_unsupported`), runs past `timeout_seconds` (which then bounds
   each candidate; the whole call stops at 600 seconds), answers with no text (`model_failed`, "the reply was empty") or still does not match `json_schema` (`invalid_output`).
   The extension only names models: each runs on a provider the user configured in Settings › Model providers that the hub calls directly (a direct API provider, or a Persona-managed
   Messages launcher with an address and a key; not hidden) that offers it (#10657): first the purpose's own provider when it lists the model (its default, tier, small, subagent or custom model,
@@ -904,7 +906,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
   Without `models` (and without a list of the user's) the call is exactly as before. A hub older than this field answers `invalid_params` (`unknown field "models"`): send the call again without it.
 - **A held connection**: when the connection is out of quota or busy (docs/assistant/model-config.md "Upstream rate limits") nothing is sent and the answer is `model_paused` with `{reason, until}`; try again after `until`.
 - **Errors**: `permission_denied` (`{scope: "models"}`), `invalid_params`, `assistant_offline`, `model_unavailable` (nothing callable for this extension: the user sets one up in Settings › Model configuration),
-  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause), `model_refused`, `timeout`, `invalid_output`,
+  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause), `model_refused`, `timeout`, `invalid_output`, `image_input_unsupported` (`{model, reason?}`),
   `model_candidates_failed` (with candidates, every one failed).
 - **A declined input**: when the model declines to answer (the Messages API's `stop_reason: "refusal"`, a Responses API refusal part, a Chat Completions refusal, or a response stopped by a `content_filter`)
   the answer is `model_refused` with `{stop_reason, usage}`; `usage` is what the declined call spent. Sending the same input again gets the same answer: split it into smaller pieces, drop
@@ -958,6 +960,23 @@ gets anyone else's audio: this is the other direction from meetings, its audio h
   line a job (the extension, its label cut to 40 characters, the seconds, the outcome, the upstream's billed seconds), never the text or the audio.
 - An extension that asks for the scope needs a hub that knows it in `engines.persona` (an older hub refuses the manifest).
 
+### Device relay channels
+
+An extension granted `device.relay:<channel>` in `permissions.hub` can discover online paired full-access devices that registered `<channel>` over `/api/v1/ws` (`device_relay_register`) and relay opaque JSON calls to one specific device without cross-device fallback. The scope is granted by exact channel name only (`^[a-z0-9][a-z0-9_-]{0,31}$`) and is never covered by legacy `hub_api` or another channel's grant.
+
+| Method | Parameters | Returns | Scope |
+| --- | --- | --- | --- |
+| `device.relay.devices` | `{channel}` | `{devices: [{device_id, credential_id?, name, platform, app_version?, online, primary, channel, protocol_version, meta?, connected_since?, last_seen?}]}` | `device.relay:<channel>` |
+| `device.relay.call` | `{device_id, channel, call_id?, timeout_ms?, payload?}` | `{call_id, device_id, channel, ok, result?, error?}` | `device.relay:<channel>` |
+| `device.relay.cancel` | `{device_id, channel, call_id, reason?}` | `{cancelled}` | `device.relay:<channel>` |
+
+The schema is `schema/extension/device_relay.schema.json`; the Go SDK exposes `ext.Hub.DeviceRelayDevices`, `ext.Hub.DeviceRelayCall`, and `ext.Hub.DeviceRelayCancel`.
+
+- **Targeted single-device routing**: the hub forwards `device_relay_call` only to the requested online `device_id` on `channel` (never broadcasts, never falls back to another device). Disconnecting mid-call fails immediately with `device_disconnected`; unregistering the channel fails in-flight calls on that channel with `channel_unavailable`.
+- **Bounds and isolation**: channel registrations stay strictly in memory (up to 16 channels per connection, `meta` <= 16 KiB) and never enter `register_phone` tools. Requests enforce `payload` <= 512 KiB, `result` <= 4 MiB, `timeout_ms` in `[1000, 60000]` (default 15000), and concurrency caps of 8 in-flight calls per device, 16 per extension, and 128 globally (`busy`).
+- **Ownership**: only the manager/extension pair that initiated `call_id` may cancel it via `device.relay.cancel`; another caller receives `permission_denied`.
+- **Errors**: `permission_denied` (`{scope}`), `invalid_params`, `assistant_offline`, `device_not_found`, `device_offline`, `channel_unavailable`, `device_disconnected`, `response_too_large`, `busy`, `timeout`, `cancelled`.
+
 ```json
 {"permissions":{"hub":["transcription"]}}
 ```
@@ -986,6 +1005,13 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   known to have started at or after it is left out (`started` is set when the manager knows when it began). `origin` says who opened it
   (`user`, `channel`, `inbox`, `task`, `spawned`, `lark_agent`, `extension`; what the hub cannot tell is `user`), `title` is empty while
   it has none, `main` marks the main conversation.
+- **History window**: the live inventory keeps only the recent assistant conversations (the node's 7-day window and at most
+  100 quiet ones per runtime, plus kept sessions). When `since` is older than that window or `include_archived` is set, the
+  manager additionally enumerates the node's full assistant history — Claude and Codex assistant transcripts on disk
+  (Codex `archived_sessions` included and marked `archived`) and the assistant-classified rows of every history-capable
+  runtime (Antigravity CLI/Desktop, dsh-files, pi, …; no runtime whitelist) — and merges them with the live rows by
+  machine and id, with the decorated live row winning. The same `since`/`until`/`limit`/`offset` contract applies; a
+  machine whose history cannot be read is skipped for that call and the live list still answers.
 - **Only words**: `assistant.messages` gives the user's messages (`role: user`) and the assistant's replies (`role: assistant`) in time
   order. Tool calls and results, thinking, notices and images are left out; so are the messages Persona typed into the conversation for
   the model (task notices, scheduled runs, wake-ups, follow-ups: `prompts.ParseInjected`), messages from other sessions and messages that
@@ -1493,6 +1519,7 @@ future increments; an empty result retains the incoming cursor. Source timestamp
 | `decision` | Required for decisions: `{options: string[], selected: string[], rejected: string[], reason: string, reversible: boolean|null}` |
 | `ext_id` | Optional publisher identity: a managed rulebook entry's stable reference from its extension |
 | `rule` | Managed rulebook entries only (`type: "rule"`): `{rulebook, key, group, priority?, compact_text?, review_by?, until_condition?, supersede_note?, provenance_note?}`; see "Managed rulebooks" |
+| `fact` | Managed factbook entries only (`type: "fact"`): `{book, slot?, kind?, value?, qual?, vt?: {f?, t?, p?, b?}, ch?, fp?, schema?}`; `book` is required (slug, ≤64) and mirrored as the tag `factbook:<book>`; every other string is length-bounded; see "Managed factbooks" |
 
 The four provenance/lifecycle fields `relayed_via`, `supersedes`, `expires_at`, `tag` are always serialized, including
 for `by=user`. Empty values are `[]`, `""`, `null`, `[]`. Selected/rejected values must occur in options and cannot
@@ -1551,6 +1578,35 @@ supersedes or replaces), answers `conflict` with data `{current_head_id, existin
 `superseded` record in the same transaction; a repeated `idempotency_key` answers the first write with
 `deduplicated: true`. A withdrawal appends a record superseding `id` with the given status, the reason in
 `rule.supersede_note`.
+
+#### Managed factbooks
+
+A managed factbook is a named ledger scope the owner sets up in the assistant setting `assistant.factbooks`
+(`docs/assistant/factbooks.md`); it is the generic mirror envelope for an extension's managed fact events. Its facts
+are `type: "fact"` entries carrying a `fact` part and the tag `factbook:<book>`; there is no new table, column or
+index — the part lives in the existing ledger body, and one idempotent migration widens the legacy `by` CHECK so the
+publisher may be the calling extension's id slug. The setting is a list of at most 16 books, each
+`{slug, title?, description?, scope?, extension_self_write, allowed_extensions?}`: `slug` follows the rulebook slug
+shape; `extension_self_write` must be `true` for the extension to write; `allowed_extensions` optionally restricts
+writers to manifest ids (empty means every extension with the live grant). `assistant.rulebooks.list` returns the
+books in its additive `factbooks` field.
+
+The same `assistant.entries.write` / `assistant.entries.withdraw` methods carry facts; the envelope and result shapes
+are unchanged. The hub accepts a fact write only when the entry has a `fact` part with `type: "fact"`, `fact.book`
+names a configured book whose self-write switch is on and whose allowlist (if any) contains the caller's authenticated
+extension id, and every `supersedes` / `replace_ids` entry is a fact of the same book. Unknown fields anywhere in the
+entry — including `fact` and `fact.vt` — fail the strict decode with `invalid_params`. The hub stamps `by` with the
+calling extension's authenticated id and forces `trust: "agent"`, whatever the request claims; an owner UI token does
+not make a fact write the owner's. A withdrawal appends a `superseded` or `wrong` record; its required reason (at most
+2000 bytes) is stored on the record's `text`. The same transaction guarantees apply: derived ids from
+`idempotency_key`, `expected_head_id` / chain checks with `conflict {current_head_id, existing_id}`, and same-book
+`replace_ids` retirement records. Facts have no one-active-per-key rule; deduplication is the write idempotency key and
+the extension's `fp` fingerprint.
+
+List facts with `assistant.entries.list` using `{"type":"fact","tag":"factbook:<slug>","status":"all"}`; the
+`event.assistant.entries.changed` payload carries the additive `factbook` name (ids and status only, best effort).
+The hub stores and notifies the mirror only: it does not interpret `kind`/`vt`/`ch`, project values, run settlement,
+or put facts into any assistant context in this slice.
 
 ### Question history
 
@@ -2769,7 +2825,7 @@ An extension installed from a package (a marketplace, `file:`, `dir:`, …) can 
   `data_dir` in the details (`personad extension show <id>`) says where that data directory is, so a program run on its own on the same machine can keep using it in place.
 - **What is checked**: the sockets must be the ones the package's runtime uses (`rpc` for one that speaks the protocol, `http` when it serves HTTP), and the program on them must answer `manifest` (`GET /manifest` for an HTTP-only one) with the package's id and version, so attaching grants nothing the package did not have. Each connection asks again before `initialize` ("Refused" above), so a program swapped for another one or version later gets nothing either.
   A package with no program, or a source runtime one, cannot be attached; one installed from `remote:` has no package and is attached already.
-- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
+- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `device.relay:<channel>`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `launchers.read`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
 - **No upgrade or rollback while attached**: both are refused, and it never upgrades itself. Detach it, upgrade the package, and attach the new version's program.
 - **Audit**: `attach` (version and sockets) and `detach` (version) go to the extension's audit log, and the manager switches the extension's connection at once.
 
@@ -3004,6 +3060,10 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   extension's id, an extra path/query/fragment, malformed JSON or more than 2 KiB decoded are refused. This is only a
   prefill: the saved configuration stays the base and nothing is written until the owner presses Save. Apple and Android
   do not apply this prefill in this slice; the host-drawn confirmation sheet remains the broader follow-up.
+- **`open_url: "persona://settings/connectors/phone"`** from an action of any extension (`extension.PhoneSettingsURL`):
+  the phone's own settings, where the user manages what Persona may do on that phone. Matched exactly: a trailing slash,
+  query, fragment, extra path or other case is refused like any non-https link. The web has no such page, so it shows a
+  localized note to open it on the Android phone instead of opening anything.
 - **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web,
   iOS, Android and HarmonyOS put the prompt in the owning assistant's main composer as an editable draft. When the
   assistant has no main conversation, the client opens its new-chat composer with the draft. The id and text must
@@ -3760,6 +3820,7 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `tz` | The user's time zone (IANA name, `Asia/Shanghai`) | Passed on only if it loads; if not sent or invalid, the user time zone the hub knows (reported by the app, or from assistant settings), empty if neither. "Today" is computed in it |
 | `locale` | The app's language (`zh-Hans-CN`) | Passed on only if it looks like a language tag, otherwise empty |
 | `platform` | `ios` / `mac` / `android` / `web` | Pages with platform declarations and routed fallbacks receive the negotiated value. Other pages keep their original render context, with unknown values dropped |
+| `viewer_device_id` | — (hub-supplied from authenticated device credential) | Authenticated viewing device credential id (`dev_<12hex>`, matching `device.relay.devices`) for signed-in full-access devices; omitted for master tokens, pairing tokens, answer-only/scoped/extension callers, or unidentified clients |
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
@@ -3899,7 +3960,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". The version of the `ui` extension point changes with it (`hub.extension_points.ui` in `initialize`, currently 13).
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). The `ui` extension point reports version 15 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -5243,6 +5304,7 @@ Views, components, actions, responses, placements and context all use schema-gen
 - Details: status, version, source, description, small running-state text ("Running" / "Not running; starts when needed"), "Missing: …" and errors; **Enabled** switch; **Settings** form drawn from `form.fields` (text, numbers, toggles, choices, text lists / multiselect,
   objects as separate sections), **Save** at top right submits the whole config; hub-rejected fields show the reason below that item and preserve the draft; **Secrets** only shows set / not set per item, opening a separate input form (a saved value is never echoed; while typing, the eye button can show it for a moment; on iOS the field goes back to hidden and empty as soon as it gives up the keyboard),
   with clear available for set values; **Provides**, **It Can**, **About** (version, previous version, source, installed from, publisher, homepage, warnings). Ones from manager.json are read-only, without switches or forms.
+- Scheduled jobs and alert categories (#13402, iOS / iPad / Mac): after **Provides**, the details draw an **Automatic runs** section from the details' `schedules[]` (`HubExtensionDetail.schedules`, generated `ExtensionScheduleView`; absent on older hubs or with no jobs): one row per job with its translated title and a second line composing the server `rule_text`, the server-worded `next_text` verbatim (the owner-zone, request-language Next phrase with its GMT offset label, T13402-10b; the client never derives the owner zone), with a device-zone `next_run` fallback carrying an explicit zone label only for older hubs that omit `next_text`, the `Off` / held words for the server-computed `state`, and `Last: <status_text>` from the newest run (`ExtensionScheduleText.secondaryLine` / `nextComponent` in `ExtensionsModel.swift`, tested from `spec/fixtures/extension-schedules/views.json` plus dedicated `next_text` and fallback cases in `ExtensionSchedulesTextTests`); the per-job switch stays the `schedules/<id>` row in **Provides**. The `schedules` and `notification_categories` point names render as **Automatic run** and **Alert** (`ExtensionText.point`). Settings › Notifications ends with **Extension alerts** (`ExtensionAlertsModel` / `ExtensionAlertsSection.swift`): one switch per category from `GET /api/v1/extensions/-/notification-categories`, shown only with the `extension_notify_categories` feature and a non-empty list, toggled through the same `notification_categories/<id>` contribution PUT with optimistic update and revert message (rows key on stable `ExtensionAlertCategory.rowKey`); `can_disable == false` (read-only extensions configured in the assistant's configuration file) disables the switch and appends "Set in this assistant's configuration file; change it there" after the extension name (matching web and Android), an in-flight write appends "Saving…", and non-full credentials also disable the switch. Strings ship in en, zh-Hans and ja; tests `ExtensionAlertsModelTests` and `ExtensionSchedulesTextTests` run in zh-Hans; the watch target shares the regenerated PersonaWire types. See "Scheduled jobs (#13402)" and "Notification categories (#13402)" above.
 - Contributed connectors (#3178, iOS / Mac #3228): when contributing a connector with Inbox support (`contributes.connectors`, connector has `inbox`), web, Android and iOS / iPad / Mac details show a section per connector after **Pages**:
   its **Show in Inbox** switch (the hub connector switch `PUT /api/v1/connectors/{id}/settings {"inbox"}`, shared with **Settings › Connectors › …**, not stored separately) and a **Connector Settings** row (opens the connector page, refetches on return).
   Hidden without error when the extension is disabled, connector lists cannot be read, the hub lacks `connectors`, or the connector has no `inbox` field (old hub). Settings for which items enter the Inbox (e.g. GitHub repositories/types) remain the extension's own `configuration`, rendered as a form.

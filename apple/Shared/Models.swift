@@ -1452,6 +1452,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var assistant: Bool
     /// An assistant conversation moved out of the sidebar (listed under Archived; nothing is deleted).
     var archived: Bool? = nil
+    /// A permanent assistant conversation tombstone. Older hubs omit it.
+    var deleted: Bool? = nil
     /// Guest conversation flag (`guest`, #18238); guest sessions do not support rewind or in-place editing.
     var guest: Bool? = nil
     /// Runtime/model switch currently in flight (`switching`, #18238); transiently blocks rewind/edit.
@@ -1547,6 +1549,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `background_working`, #2935): set only with `state` working. False from older hubs. A task counts it as waiting
     /// (`waitsToBeWoken`, #3274).
     var backgroundWorking: Bool = false
+    /// When the session's background commands stopped using CPU or writing output. The hub omits it when they recover.
+    var backgroundStalledSince: Date? = nil
     /// What it is doing when its latest step is a tool call no words came after (「在跑测试」「在读 tasks.go」), and since
     /// when; nil once it writes again. The hub's `activity` / `activity_at` (docs/protocol/protocol.md); older hubs send neither.
     var activity: String? = nil
@@ -1644,6 +1648,16 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var waitsInBackground: Bool {
         agentView.waitsInBackground && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
     }
+
+    /// A finished turn can still have stalled commands even when the hub has settled the session as Idle or Unread.
+    var backgroundCommandStallSince: Date? { backgroundWaiting ? nil : backgroundStalledSince }
+
+    /// As in the Web list, the hint annotates Working without changing the row's state or counts.
+    var workingRowStalledSince: Date? {
+        guard let since = backgroundCommandStallSince, backgroundWorking, agentView.phase == .working else { return nil }
+        return since
+    }
+
     /// How many subagents the row says are running: its own reported count and its working folded children, once.
     var shownRunningChildren: Int { ChildSessions.shownRunning(self) }
     /// Unified parent-row rollup for subagents: Needs you > Running > quiet.
@@ -1916,8 +1930,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
+        case backgroundStalledSince = "background_stalled_since"
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
-             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, guest, switching, pendingInput = "pending_input", state, view,
+             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, deleted, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
              spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
@@ -2005,6 +2020,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
             ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
         guest = try? c.decodeIfPresent(Bool.self, forKey: .guest)
         switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
@@ -2051,6 +2067,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         awaitsReply = (try? c.decodeIfPresent(Bool.self, forKey: .awaitsReply)).flatMap { $0 } ?? false
         backgroundWaiting = (try? c.decodeIfPresent(Bool.self, forKey: .backgroundWaiting)).flatMap { $0 } ?? false
         backgroundWorking = (try? c.decodeIfPresent(Bool.self, forKey: .backgroundWorking)).flatMap { $0 } ?? false
+        backgroundStalledSince = (try? c.decodeIfPresent(Date.self, forKey: .backgroundStalledSince)).flatMap { $0.isMeaningful ? $0 : nil }
         activity = try c.decodeIfPresent(String.self, forKey: .activity)
         activityAt = try c.decodeIfPresent(Date.self, forKey: .activityAt)
         pendingInteractions = try c.decodeIfPresent(Int.self, forKey: .pendingInteractions) ?? 0
@@ -2477,7 +2494,7 @@ nonisolated struct LoopInfo: Codable, Hashable, Sendable {
 /// A Bash command or subagent running in the background (`run_in_background`), until it reports back.
 nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
     var id: String
-    var kind: String // "shell" | "agent"
+    var kind: String // "shell" | "monitor" | "agent" | "workflow"
     var description: String?
     var command: String?
     var outputFile: String?
@@ -2490,6 +2507,9 @@ nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
     var isAgent: Bool { kind == "agent" }
     /// A multi-agent workflow (`kind: workflow`; its progress is in the session's `workflows`).
     var isWorkflow: Bool { kind == "workflow" }
+    /// The hub reports one stall for the session's background commands. Delegated agents and workflows keep their clocks.
+    func isStalled(since: Date?) -> Bool { since != nil && (kind == "shell" || kind == "monitor") }
+
     /// What to call it in one line: the description Claude gave, else the command.
     var title: String {
         if let d = description, !d.isEmpty { return d }
@@ -3208,6 +3228,12 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     /// its images, a queued copy, or the notice it became (`/compact`). Nil from older hubs, or when the node could not
     /// tie it to one.
     var clientMsgID: String?
+    /// Claude Code took this message back before answering it (Esc, or the app's Interrupt, before any reply): the model
+    /// never had it and its words went back into Claude's input box. Set by the node on every item of the message (its
+    /// words, its pictures); nil from older hubs and on anything else, which reads as not withdrawn (`isWithdrawn`). Kept
+    /// in the store, never drawn as a sent message and never the start of a turn (docs/protocol/protocol.md "Withdrawn
+    /// messages", #24231).
+    var withdrawn: Bool? = nil
     /// kind == .notice: the context was compacted here (the hub's `compact`, or recognized by the app,
     /// `ChatStore.compactions`). Drawn as a divider across the chat (`CompactDivider`).
     var compact: Compaction?
@@ -3252,6 +3278,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case withdrawn
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
@@ -3259,6 +3286,9 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolViews = "tool_views"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
+
+    /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
+    var isWithdrawn: Bool { withdrawn == true }
 
     /// The text without the line the hub adds where it cut it (the app offers the whole text itself).
     var cutText: String {
@@ -3570,6 +3600,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var ownerApprovalPhrases: [String]?
     /// True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps hand-back.
     var noHandBack: Bool?
+    /// Display-only evidence attached to an Assistant question. Its absence does not affect the answer.
+    var contextView: InteractionContextView? = nil
     /// An explicit independent session review (`persona_session_review`) keeps its Markdown report and provenance
     /// beside the question-card fallback. Additive: older hubs omit them.
     var reviewReport: String? = nil
@@ -3637,7 +3669,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
-             editableText = "editable_text", card,
+             editableText = "editable_text", card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
              reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
              reviewerModel = "reviewer_model", reviewKind = "review_kind", reviewContentHash = "review_content_hash"
@@ -3705,6 +3737,7 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        contextView = kind == .question ? try? c.decodeIfPresent(InteractionContextView.self, forKey: .contextView) : nil
         senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
         defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
         editableText = try c.decodeIfPresent(String.self, forKey: .editableText)
@@ -3780,6 +3813,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(contextView, forKey: .contextView)
         try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
         try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
         try c.encodeIfPresent(editableText, forKey: .editableText)

@@ -1,5 +1,12 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A background launcher refresh chooses its nodes from one live inventory and shares it across the external sources
+  it saves (#24676). Detaching cancellation preserves context values, so remove both the display cache opt-in and the
+  request memo before the refresh. A main runtime lookup also needs live ownership because the hub applies a move
+  before managers receive the updated configuration. Restoring launcher sync labels and checking readiness use the
+  hub's live inventory: a local node connection callback and the hub's application of its state report can happen
+  in either order.
+
 - An `ask_user` question with no explicit deadline has a zero `askTodo.Deadline`, so `askTodoDeadlineDue` can never select it. The independent `todos.review_at` clock is the review path for those cards; do not invent a deadline that would also trigger default answers or overdue pushes. An expiry-only lifecycle claim needs its own observation fence, and finishing a claimed round must compare against that claim's `review_at` lease rather than a value reread after another worker may have stolen the lease.
 
 - A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
@@ -747,6 +754,10 @@ tools when it starts (a spare before it has a conversation), before the manager 
 (`originSet`, which `assistant/start.go` calls once the node has answered). Add it to `coreTools` if the AI twin's
 conversations show failed or extra calls.
 
+Tool watches wake on changes to the effective discovery preferences (#24881). At the MCP boundary, sort each
+advertised catalog by name before sending it and keep active sessions quiet when only descriptions change in the
+same locale. Keep changes to available names, schemas and loading marks observable so a runtime can refresh them.
+
 Claude Code also holds tool search off for a conversation that once ran without `ToolSearch` ("Tool search disabled:
 this conversation has run without ToolSearch, and stays so until it is compacted or cleared"), so conversations started
 before #5839 sent every tool, other servers' too, until their next compaction: about 8.7K tokens more per request on
@@ -782,6 +793,10 @@ and the stuck rule must not count a piece that never started, or every planned p
 - Match Inbox PR/issue comments by full task URLs before the AI twin gate (#5578). A to-do may record its link only in `pr_url`, its title or its notes. Keep host, repository and PR/issue kind in the identity, leave ambiguous matches to the judge, and use a separate per-message signal cursor: the twin's `Of` cursor tracks handling, which does not run while it is off. Persist associations before forwarding them, and retain the existing supervision opt-in and exclusions.
 
 ## Size a tool's text in tokens, not characters (#7316)
+
+For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
+the complete rendered result, including the header and omission notice, and keep the newest text. Clipping each
+reply from the front can discard its final conclusion or PR link before the result budget is applied.
 
 Claude Code refuses an MCP tool's output past 25,000 tokens (`MAX_MCP_OUTPUT_TOKENS`, which Persona does not set) and
 saves it to a file instead, so a result over it costs the call and the reads that recover it: on one install, 54 `kb_get`
@@ -1132,6 +1147,17 @@ remove its source entries in the same saved relay state. Do not change an uncert
 old once-only identity may already have reached the node. Test both an entirely obsolete digest and a mixed one,
 including a real database reload into a new service; the in-memory signal map alone does not survive restart.
 
+An Agent report can wait behind its turn while an earlier reply already gave the supervisor enough to park the task.
+When comparing the report with the park review, use the newest report's occurrence time. Folding reports preserves the
+oldest gathering time for scheduling, which can predate new evidence in the same entry.
+
+A worker's done report with a manual follow-up needs supervisor review (#24947). An unobserved external target's
+recheck time can trigger a timer, yet it supplies no evidence that the follow-up happened. Keep the target and reason
+in the report and reject automatic parking when recovery finds such a done report.
+
+An offline worker can still have an interaction registered under a former machine ID. A background task close must
+match that interaction by the configured canonical machine ID and the exact session ID, even without a live node row.
+
 An Agent's PR artifact is a claim, not proof of ownership. Deployment reports and
 evidence often name other Agents' PRs, sometimes under the same GitHub account.
 Automatic repository links need a native successful creation record or an
@@ -1330,6 +1356,12 @@ advertise Assistant support through a separate channel and still start its Agent
 node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
 managed name. For a managed Antigravity launcher, the node needs the companion's base launcher.
 
+## Tool discovery has to fit the runtime's reply limit (#24563)
+
+Antigravity's legacy MCP proxy answers an empty `persona_call` itself. The MCP server's folded search already bounds its
+index, so testing that path alone misses the legacy proxy's reply limit. Check the proxy with a large catalog and
+keep deferred schemas discoverable through a narrower lookup.
+
 ## A CLI that ends normally may have answered with its own error (#18444)
 
 Reply translation on an Antigravity launcher failed with a generic 502 while the connection test said the launcher
@@ -1447,3 +1479,16 @@ idle process was stopped and started cold instead. Settle a pending answer when 
 run, `server/internal/assistant/infotagwait`) rather than broadcasting "unknown" for the whole wait, and keep unknown
 for the cases that really are (a failed or late tagging). When a refusal stops a traced send, log why on the side
 that refused: the trace alone only showed the last phase it reached.
+
+## "Who sent this turn" is not "what words does this turn carry" (#24424)
+
+home_terminal_read's gate first reused the schedule component's `VerifiedOwnerTurnTexts` and kept only its `ok`. That
+`ok` also meant "the turn has words", which a recurring task's consent needs and a provenance gate does not, so an
+owner turn of a screenshot alone, sent from the phone, was refused with a message telling the owner to send it from
+the phone. When a second caller needs only part of a check's answer, split the answer, not the walk: one shared walk
+(`verifiedOwnerTurn` in `server/internal/assistant/schedule/schedule_consent.go`) with a predicate for each question
+(`VerifiedOwnerTurn`, `VerifiedOwnerTurnTexts`), and a test that runs both on the same turns so they cannot drift.
+The fix's docs then said every turn of a screenshot alone counts, and review found that a new conversation's first
+message with a picture is still refused: the node gives that line no client message id, and Start records only its
+words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
+message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.

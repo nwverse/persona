@@ -88,9 +88,10 @@ function makeManager(id: string, name: string, online = true, builtin = false): 
   } as Manager;
 }
 
+// loadPages() imports every on-demand settings page; on a cold, loaded machine that takes longer than the 10 s hook default.
 beforeAll(async () => {
   await loadPages();
-});
+}, 60_000);
 
 beforeEach(async () => {
   mediaState.phone = false;
@@ -195,7 +196,7 @@ describe("Settings v2 System & Integrations pages", () => {
     registerModule({
       id: "task-workspace",
       title: () => "Task Workspace",
-      description: () => "Workspace rules and repositories",
+      description: () => "Workspace rules and direction notes",
       settingsTabs: [
         {
           key: "task-workspace",

@@ -1841,6 +1841,16 @@ export interface InitializeResult {
 }
 
 /**
+ * The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified
+ * callers.
+ */
+export type ViewerDeviceID = string & { readonly __brand: "ViewerDeviceID" };
+/** A ViewerDeviceID from its raw string. */
+export function viewerDeviceID(raw: string): ViewerDeviceID {
+  return raw as ViewerDeviceID;
+}
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 export interface UIParams {
@@ -1859,6 +1869,7 @@ export interface UIParams {
   tz?: string;
   locale?: string;
   platform?: Platform;
+  viewer_device_id?: ViewerDeviceID;
   machine?: UIMachine;
   launcher?: UILauncher;
   item?: UIInboxItem;
@@ -2597,6 +2608,8 @@ export interface View {
 }
 
 export interface Section {
+  /** Whether to show this section. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots. */
   key?: string;
   title?: string;
@@ -2662,6 +2675,8 @@ export const COMPONENT_SINCE: Record<string, number> = { text: 1, metric: 1, pro
  */
 export interface TextComponent {
   type: "text";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: BindableString;
   style?: TextStyle;
@@ -2672,6 +2687,8 @@ export interface TextComponent {
  */
 export interface MetricComponent {
   type: "metric";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   value: BindableString;
@@ -2687,6 +2704,8 @@ export interface MetricComponent {
  */
 export interface ProgressComponent {
   type: "progress";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   label: BindableString;
   ratio: BindableNumber;
@@ -2705,6 +2724,8 @@ export interface ProgressComponent {
  */
 export interface RowComponent {
   type: "row";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: BindableString;
   subtitle?: BindableString;
@@ -2731,6 +2752,8 @@ export interface RowComponent {
  */
 export interface ButtonComponent {
   type: "button";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   action: Action;
@@ -2742,6 +2765,8 @@ export interface ButtonComponent {
  */
 export interface LinkComponent {
   type: "link";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   url: string;
@@ -2752,6 +2777,8 @@ export interface LinkComponent {
  */
 export interface FieldComponent {
   type: "field";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   label: string;
@@ -2772,6 +2799,8 @@ export interface FieldComponent {
  */
 export interface DividerComponent {
   type: "divider";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
 }
 
@@ -2782,6 +2811,8 @@ export interface DividerComponent {
  */
 export interface ChartComponent {
   type: "chart";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ChartKind;
   series: ChartSeries[];
@@ -2800,6 +2831,8 @@ export interface ChartComponent {
  */
 export interface StatGridComponent {
   type: "stat_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   stats: Stat[];
 }
@@ -2809,6 +2842,8 @@ export interface StatGridComponent {
  */
 export interface SegmentedComponent {
   type: "segmented";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   choices: Choice[];
@@ -2823,6 +2858,8 @@ export interface SegmentedComponent {
  */
 export interface MarkdownComponent {
   type: "markdown";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: string;
 }
@@ -2833,10 +2870,23 @@ export interface MarkdownComponent {
  */
 export interface TableComponent {
   type: "table";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   columns: TableColumn[];
   rows: (string[])[];
   caption?: string;
+  /** Whether the person can sort rows by a column locally. */
+  sortable?: boolean;
+  /** Optional styles tied to the original row and column indexes. */
+  cell_styles?: TableCellStyle[];
+}
+
+export interface TableCellStyle {
+  row: number;
+  col: number;
+  tone?: Tone;
+  badge?: Badge;
 }
 
 /**
@@ -2844,6 +2894,8 @@ export interface TableComponent {
  */
 export interface EmptyComponent {
   type: "empty";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   detail?: string;
@@ -2858,6 +2910,8 @@ export interface EmptyComponent {
  */
 export interface LoadingComponent {
   type: "loading";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
 }
@@ -2868,6 +2922,8 @@ export interface LoadingComponent {
  */
 export interface HtmlComponent {
   type: "html";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   html: string;
   height?: number;
@@ -2880,6 +2936,8 @@ export interface HtmlComponent {
  */
 export interface HeaderComponent {
   type: "header";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   subtitle?: string;
@@ -2893,6 +2951,8 @@ export interface HeaderComponent {
  */
 export interface BreadcrumbComponent {
   type: "breadcrumb";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   crumbs: Crumb[];
 }
@@ -2904,6 +2964,8 @@ export interface BreadcrumbComponent {
  */
 export interface FileTreeComponent {
   type: "file_tree";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   entries: TreeEntry[];
   selected?: string;
@@ -2917,6 +2979,8 @@ export interface FileTreeComponent {
  */
 export interface CodeComponent {
   type: "code";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path?: string;
   language?: string;
@@ -2947,6 +3011,8 @@ export interface CodeComponent {
  */
 export interface DiffComponent {
   type: "diff";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path: string;
   old_path?: string;
@@ -2991,6 +3057,8 @@ export interface DiffComponent {
  */
 export interface CommentThreadComponent {
   type: "comment_thread";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   comments: Comment[];
@@ -3004,6 +3072,8 @@ export interface CommentThreadComponent {
  */
 export interface ComposerComponent {
   type: "composer";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   placeholder?: string;
@@ -3018,6 +3088,8 @@ export interface ComposerComponent {
  */
 export interface ImageComponent {
   type: "image";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   src: ImageSource;
   /** Read out, and shown when the picture does not load. */
@@ -3035,6 +3107,8 @@ export interface ImageComponent {
  */
 export interface GridComponent {
   type: "grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   tiles: Tile[];
   max_columns?: number;
@@ -3046,6 +3120,8 @@ export interface GridComponent {
  */
 export interface CarouselComponent {
   type: "carousel";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   tiles: Tile[];
@@ -3063,10 +3139,14 @@ export interface CarouselComponent {
  */
 export interface GraphComponent {
   type: "graph";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's pan, zoom and folding across redraws of the page. */
   key?: string;
   nodes: GraphNode[];
   edges?: GraphEdge[];
+  /** An ordered walkthrough that highlights nodes and edges already in the graph. */
+  steps?: GraphStep[];
   layout?: GraphLayout;
   direction?: GraphDirection;
   /** A node's id: drawn as selected, and the canvas opens centred on it. */
@@ -3124,6 +3204,20 @@ export interface GraphNodeLink {
 export interface GraphEdge {
   from: string;
   to: string;
+  label?: string;
+  tone?: Tone;
+}
+
+export interface GraphStepEdge {
+  from: string;
+  to: string;
+}
+
+export interface GraphStep {
+  title: string;
+  detail?: string;
+  nodes?: string[];
+  edges?: GraphStepEdge[];
 }
 
 /**
@@ -3151,6 +3245,8 @@ export const GRAPH_DIRECTIONS = ["right", "down"] as const;
  */
 export interface SceneComponent {
   type: "scene";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps the person's camera across redraws of the page. */
   key?: string;
   /** What the model shows, in a sentence: read out first, and shown when it cannot be drawn. */
@@ -3301,6 +3397,8 @@ export const SCENE_WARMTHS = ["warm", "cool"] as const;
  */
 export interface MapComponent {
   type: "map";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Keeps camera state across redraws of the page. */
   key?: string;
   title?: string;
@@ -4161,6 +4259,8 @@ export interface CellItem {
  */
 export interface CellStripComponent {
   type: "cell_strip";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   caption?: BindableString;
@@ -4173,6 +4273,8 @@ export interface CellStripComponent {
  */
 export interface MatrixGridComponent {
   type: "matrix_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   columns: number;
@@ -4239,6 +4341,8 @@ export interface DiagramNode {
  */
 export interface DiagramComponent {
   type: "diagram";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   alt: string;
   view_box: number[];
@@ -4287,6 +4391,8 @@ export interface FormulaTerm {
  */
 export interface FormulaComponent {
   type: "formula";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: BindableString;
   terms: FormulaTerm[];
@@ -4318,6 +4424,8 @@ export interface ControlBarOption {
  */
 export interface ControlBarComponent {
   type: "control_bar";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ControlBarKind;
   label?: string;
@@ -5539,11 +5647,16 @@ export interface ConnectorToolImage {
 }
 
 /**
- * A write as the card names it: visible says who will see it.
+ * A write as the card names it: visible says who will see it, and format how the card draws its text.
  */
 export interface ConnectorAction {
   name?: string;
   visible?: string;
+  /**
+   * "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads).
+   * Empty or any other value: the text as written.
+   */
+  format?: string;
 }
 
 /**
@@ -8295,18 +8408,61 @@ export interface LeaderReportEvent {
  * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
  * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
  * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed; data
- * ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).
+ * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
+ * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
+ * answers with its own code and data).
  */
-export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | (string & {});
-export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"] as const;
+export type ModelErrorCode = "invalid_params" | "assistant_offline" | "model_unavailable" | "model_paused" | "model_failed" | "model_refused" | "timeout" | "invalid_output" | "model_candidates_failed" | "image_input_unsupported" | (string & {});
+export const MODEL_ERROR_CODES = ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"] as const;
 
 /**
- * One turn of the conversation: the user's, or the model's earlier answer.
+ * The kind of a structured content block in a ModelMessage: plain text or inline base64 image.
+ */
+export type ModelContentPartType = "text" | "image";
+export const MODEL_CONTENT_PART_TYPES: readonly ModelContentPartType[] = ["text", "image"];
+
+/** A ModelContentPartType this app does not know, kept as it came. */
+export interface UnknownModelContentPartType {
+  unknown: string;
+}
+
+/** A raw ModelContentPartType: one this app knows, or UnknownModelContentPartType with the raw value. */
+export function parseModelContentPartType(raw: string): ModelContentPartType | UnknownModelContentPartType {
+  const known = MODEL_CONTENT_PART_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelContentPartType = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or image/gif). Free text, not
+ * a closed set.
+ */
+export type ModelImageMimeType = string;
+
+/**
+ * One structured content block of a ModelMessage: type "text" carries text; type "image" carries mime_type and
+ * base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).
+ */
+export interface ModelContentPart {
+  type: ModelContentPartType;
+  text?: string;
+  mime_type?: ModelImageMimeType;
+  image_base64?: string;
+}
+
+/**
+ * One turn of the conversation: the user's, or the model's earlier answer. Provide content (plain text), parts
+ * (structured text/image blocks), or both (content is prepended as a leading text block). Image parts are allowed
+ * only on user turns.
  */
 export interface ModelMessage {
   role: ModelRole;
-  content: string;
+  content?: string;
+  parts?: ModelContentPart[];
 }
 
 export type ModelRole = "user" | "assistant" | (string & {});
@@ -8431,6 +8587,14 @@ export interface ModelRefusal {
   /** The upstream's reason: refusal (a refusal stop or part) or content_filter. */
   stop_reason?: string;
   usage: ModelUsage;
+}
+
+/**
+ * The data of image_input_unsupported: which model does not accept image input and why.
+ */
+export interface ModelImageInputUnsupported {
+  model: string;
+  reason?: string;
 }
 
 export interface ModelChannelDescribeParams {
@@ -8747,6 +8911,12 @@ export interface AssistantLedgerEntry {
   supersedes: string;
   trust: string;
   status: string;
+  /**
+   * The publisher. Reserved values are "user" (the owner, including an owner write on the extension's app screen),
+   * "agent", "import" and the legacy managed-rulebook curator id. A managed factbook self-write is stamped by the hub
+   * with the calling extension's authenticated id (the manifest id, a lowercase slug of at most 32 characters); the
+   * request cannot assert or override it.
+   */
   by: string;
   tag: string[];
   decision?: AssistantEntryDecision;
@@ -8754,11 +8924,19 @@ export interface AssistantLedgerEntry {
   origin_space: string;
   category: string[];
   rule?: AssistantEntryRule;
+  /**
+   * The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
+   */
+  fact?: AssistantFactEntry;
 }
 
 export interface AssistantEntriesParams {
   after?: string;
   limit?: number;
+  /**
+   * Optional publisher filter: one of the reserved values "user", "agent", "enkeep", "import", or the authenticated
+   * extension id that wrote managed factbook entries (a lowercase slug).
+   */
   by?: string;
   trust?: string;
   status?: string;
@@ -8793,6 +8971,67 @@ export interface AssistantEntryRule {
   until_condition?: string;
   supersede_note?: string;
   provenance_note?: string;
+}
+
+/**
+ * The optional validity-time block of a managed fact entry (vt). f/t are open or closed interval endpoints as YYYY,
+ * YYYY-MM or YYYY-MM-DD; p is the precision (day, month, year or unknown); b is the time basis (stated, event,
+ * calendar or observed). The hub stores and mirrors the block without interpreting it.
+ */
+export interface AssistantFactValidTime {
+  f?: string;
+  t?: string;
+  p?: string;
+  b?: string;
+}
+
+/**
+ * The extension-defined category of a managed fact entry (AssistantFactEntry.kind). Free text, not a closed set: the
+ * hub holds no fact ontology and unknown categories pass through. Free text, not a closed set.
+ */
+export type AssistantFactKind = string;
+
+/**
+ * The structured part of a managed factbook entry (type fact). It mirrors one slot event of a managed factbook the
+ * owner set up in assistant.factbooks; the book is mirrored as the tag factbook:<book>. All fields are bounded
+ * strings (or the nested vt block); the hub validates shape and the book's write policy only and holds no fact
+ * ontology or settlement rules. Unknown fields are rejected at the strict write boundary.
+ */
+export interface AssistantFactEntry {
+  /** The managed factbook slug; required and slug-shaped, same rule as a rulebook slug. */
+  book: string;
+  /** The stable slot key within the book, for example a namespaced subject/predicate key. */
+  slot?: string;
+  kind?: AssistantFactKind;
+  /** The slot value or event value as the extension publishes it. */
+  value?: string;
+  /** Optional qualification or qualifier that scopes the value. */
+  qual?: string;
+  vt?: AssistantFactValidTime;
+  /** Optional channel marker describing how the fact was observed. */
+  ch?: string;
+  /** Event fingerprint / deduplication key of an append-only fact event. */
+  fp?: string;
+  /** Optional version marker of the fact sub-structure. */
+  schema?: string;
+}
+
+/**
+ * One managed factbook the owner set up (the assistant setting assistant.factbooks), returned by
+ * assistant.rulebooks.list alongside rulebooks.
+ */
+export interface AssistantFactbookConfig {
+  slug: string;
+  title?: string;
+  description?: string;
+  scope?: AssistantRulebookScope;
+  /**
+   * Owner opt-in: extensions holding the live assistant.entries.write grant may append and withdraw this book's fact
+   * entries. Default false.
+   */
+  extension_self_write?: boolean;
+  /** Optional extension id allowlist; empty means every extension with the live grant may write. */
+  allowed_extensions?: string[];
 }
 
 /**
@@ -8897,12 +9136,18 @@ export interface AssistantRulebooksListParams {
 
 export interface AssistantRulebooksListResult {
   rulebooks: AssistantRulebookConfig[];
+  /** The managed factbooks the owner set up in assistant.factbooks; absent or empty when none. */
+  factbooks?: AssistantFactbookConfig[];
 }
 
 /**
- * assistant.entries.write (assistant.entries.write): one type rule entry of a registered rulebook. replace_ids are
- * active entries of the same rulebook it merges (each gets a superseded record); expected_head_id must still be the
- * newest entry of its chain; idempotency_key makes a repeat answer the first write with deduplicated true.
+ * assistant.entries.write (assistant.entries.write): one managed entry of a registered managed book. A type rule
+ * entry with a rule part targets a registered rulebook and follows the rulebook writer policy; a type fact entry with
+ * a fact part targets a registered factbook whose extension_self_write is on (and whose allowed_extensions lists the
+ * caller when set) and is stored with by=<authenticated extension id>, trust agent. replace_ids are active entries of
+ * the same book it merges (each gets a superseded record); expected_head_id must still be the newest entry of its
+ * chain; idempotency_key makes a repeat answer the first write with deduplicated true. Unknown fields anywhere in the
+ * entry, including fact and fact.vt, fail the strict decode.
  */
 export interface AssistantEntriesWriteParams {
   entry: AssistantLedgerEntry;
@@ -8922,8 +9167,9 @@ export interface AssistantEntriesWriteResult {
 }
 
 /**
- * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active rule of a
- * registered rulebook, with a reason.
+ * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active managed entry of
+ * a registered rulebook or factbook, with a reason. Rule withdrawals keep the reason in rule.supersede_note; fact
+ * withdrawals keep it on the withdrawal record's text. The same book, grant and self-write checks as the write apply.
  */
 export interface AssistantEntriesWithdrawParams {
   id: AssistantLedgerEntryID;
@@ -8947,6 +9193,8 @@ export interface AssistantEntriesChangedEvent {
   status: string;
   /** The managed rulebook of the changed entry; absent for any other entry. */
   rulebook?: string;
+  /** The managed factbook of the changed fact entry; absent for any other entry. */
+  factbook?: string;
 }
 
 /**
@@ -9222,6 +9470,124 @@ export interface BrowserRunResult {
   output: string;
   /** Script error message, if any. */
   error?: string;
+}
+
+/**
+ * Paired device identifier advertised over a named device relay channel.
+ */
+export type DeviceRelayDeviceID = string & { readonly __brand: "DeviceRelayDeviceID" };
+/** A DeviceRelayDeviceID from its raw string. */
+export function deviceRelayDeviceID(raw: string): DeviceRelayDeviceID {
+  return raw as DeviceRelayDeviceID;
+}
+
+/**
+ * Hub-authenticated device credential identifier (dev_<12hex>).
+ */
+export type DeviceRelayCredentialID = string & { readonly __brand: "DeviceRelayCredentialID" };
+/** A DeviceRelayCredentialID from its raw string. */
+export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
+  return raw as DeviceRelayCredentialID;
+}
+
+/**
+ * Identifier of one targeted device relay call.
+ */
+export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
+/** A DeviceRelayCallID from its raw string. */
+export function deviceRelayCallID(raw: string): DeviceRelayCallID {
+  return raw as DeviceRelayCallID;
+}
+
+/**
+ * Opaque channel-specific JSON object advertised by the device (<= 16 KiB). Opaque JSON: Device relay channel
+ * metadata is defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayMeta = unknown;
+
+/**
+ * Opaque JSON object relayed verbatim to the target device (<= 512 KiB). Opaque JSON: Device relay call payloads are
+ * defined by each extension/device channel protocol and forwarded verbatim by the hub.
+ */
+export type DeviceRelayPayload = unknown;
+
+/**
+ * Opaque JSON payload returned by the device when ok is true (<= 4 MiB). Opaque JSON: Device relay call results are
+ * defined by each extension/device channel protocol and returned verbatim by the hub.
+ */
+export type DeviceRelayResult = unknown;
+
+/**
+ * device.relay.devices (device.relay:<channel>): list online paired full-access devices advertising the named
+ * channel.
+ */
+export interface DeviceRelayDevicesParams {
+  channel: string;
+}
+
+/**
+ * One online paired full-access device advertising a named relay channel.
+ */
+export interface DeviceRelayDevice {
+  device_id: DeviceRelayDeviceID;
+  credential_id?: DeviceRelayCredentialID;
+  name: string;
+  platform: string;
+  app_version?: string;
+  online: boolean;
+  primary: boolean;
+  channel: string;
+  protocol_version: number;
+  meta?: DeviceRelayMeta;
+  connected_since?: string;
+  last_seen?: string;
+}
+
+export interface DeviceRelayDevicesResult {
+  devices: DeviceRelayDevice[];
+}
+
+/**
+ * device.relay.call (device.relay:<channel>): relay one opaque JSON payload to a specific paired device without
+ * cross-device fallback.
+ */
+export interface DeviceRelayCallParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id?: DeviceRelayCallID;
+  timeout_ms?: number;
+  payload?: DeviceRelayPayload;
+}
+
+/**
+ * Structured device-side error returned inside DeviceRelayCallResult when ok is false.
+ */
+export interface DeviceRelayError {
+  code: string;
+  message: string;
+}
+
+export interface DeviceRelayCallResult {
+  call_id: DeviceRelayCallID;
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  ok: boolean;
+  result?: DeviceRelayResult;
+  error?: DeviceRelayError;
+}
+
+/**
+ * device.relay.cancel (device.relay:<channel>): cancel an in-flight relay call owned by this extension.
+ */
+export interface DeviceRelayCancelParams {
+  device_id: DeviceRelayDeviceID;
+  channel: string;
+  call_id: DeviceRelayCallID;
+  reason?: string;
+}
+
+export interface DeviceRelayCancelResult {
+  cancelled: boolean;
 }
 
 export interface StorageEmptyParams {
@@ -11608,6 +11974,9 @@ export const CALLS: Record<string, Call> = {
   "machines.status": { from: "program", params: "MachinesStatusParams", result: "MachinesStatusResult" },
   "browser.machines": { from: "program", params: "BrowserMachinesParams", result: "BrowserMachinesResult" },
   "browser.run": { from: "program", params: "BrowserRunParams", result: "BrowserRunResult" },
+  "device.relay.devices": { from: "program", params: "DeviceRelayDevicesParams", result: "DeviceRelayDevicesResult" },
+  "device.relay.call": { from: "program", params: "DeviceRelayCallParams", result: "DeviceRelayCallResult" },
+  "device.relay.cancel": { from: "program", params: "DeviceRelayCancelParams", result: "DeviceRelayCancelResult" },
   "storage.request": { from: "program", params: "StorageEmptyParams", result: "StorageRequestResult" },
   "storage.get": { from: "program", params: "StorageKeyParams", result: "StorageEntry" },
   "storage.list": { from: "program", params: "StorageListParams", result: "StorageListResult" },

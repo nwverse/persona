@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -97,6 +98,9 @@ type Options struct {
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
+	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
+	// is absent or switched off (tests).
+	RecordingCapture func() recordinghost.Capture
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
 	// It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
@@ -254,6 +258,8 @@ type Manager struct {
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
 	orcaBots orcaBotDiscovery
 	bots     botHub
+	// collab is multi-agent group collaboration, the Messages tab's "collab" source (collab_host.go).
+	collab   collabHost
 	channels channelsHub
 	chans    struct{ in inbound }
 	// clarificationProofs are one-time owner-question attestations issued after
@@ -650,6 +656,14 @@ func (h *Manager) secretKeyPath() string {
 		return h.opts.SecretKey
 	}
 	return filepath.Join(h.cfg.dir, secretKeyFile)
+}
+
+// RecordingCapture returns the server-internal meeting capture port when the recording module is enabled; nil otherwise.
+func (h *Manager) RecordingCapture() recordinghost.Capture {
+	if h == nil || h.opts.RecordingCapture == nil {
+		return nil
+	}
+	return h.opts.RecordingCapture()
 }
 
 // modules is the run-time module switch the manager started with (Options.Modules); a nil manager (a test's) has every

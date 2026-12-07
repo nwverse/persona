@@ -152,6 +152,13 @@ class HttpAssistantManagement private constructor(
     override suspend fun config(): AssistantConfig = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig =
         JsonCodec.decodeFromJsonElement(assistant("PUT", body = JsonCodec.encodeToJsonElement(update)))
+    override suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = try {
+        JsonCodec.decodeFromJsonElement(assistant("GET", "settings", "model-led-bundle"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
+    }
+    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
+        JsonCodec.decodeFromJsonElement(assistant("POST", "settings", "model-led-bundle", body = JsonCodec.encodeToJsonElement(request)))
     override suspend fun launchers(machineId: String): List<AgentLauncher> {
         require(machineId.isNotBlank())
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers")).list("launchers")
@@ -290,6 +297,29 @@ class HttpAssistantManagement private constructor(
         require(session.sessionId.isNotBlank())
         assistant("POST", "conversations", session.sessionId, "unarchive", body = buildJsonObject { })
     }
+    override suspend fun deleteConversation(session: SessionKey) {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        val answer = try {
+            request(
+                "DELETE",
+                listOf("api", "v1", "assistant", "conversations", session.sessionId),
+                body = buildJsonObject { put("machine_id", session.machineId) },
+            )
+        } catch (failure: HubFailure) {
+            // Another device already deleted it: authoritative tombstone, never inferred from a generic 404.
+            if (failure.code == "conversation_deleted") return
+            val code = failure.code
+            if ((failure.status == 400 || failure.status == 409) && !code.isNullOrBlank()) {
+                throw AssistantRefused(code, failure.message)
+            }
+            throw failure
+        }
+        val ok = (answer["ok"] as? JsonPrimitive)?.booleanOrNull == true
+        val deleted = (answer["deleted"] as? JsonPrimitive)?.booleanOrNull == true
+        if (!ok || !deleted) {
+            throw HubFailure(HubError.Protocol, "hub did not confirm conversation deletion", retryable = false)
+        }
+    }
     override suspend fun setConversationTags(session: SessionKey, tags: List<String>) {
         require(session.sessionId.isNotBlank())
         assistant("PUT", "conversations", session.sessionId, "tags", body = buildJsonObject {
@@ -307,7 +337,7 @@ class HttpAssistantManagement private constructor(
     override suspend fun archivedConversations(): List<Session> {
         val out = request("GET", listOf("api", "v1", "assistant"), query = mapOf("archived" to "1"))
         val machine = (out["machine_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        return out.list<Session>("conversations").filter { it.archived && it.space.isNullOrBlank() }
+        return out.list<Session>("conversations").filter { it.archived && !it.deleted && it.space.isNullOrBlank() }
             .map { it.copy(machineId = it.machineId.ifEmpty { machine }) }
             .sortedByDescending { it.updated }
     }
@@ -364,6 +394,14 @@ class HttpAssistantManagement private constructor(
         request("POST", listOf("api", "v1", "assistant", "tasks", taskId(id), "run"), buildJsonObject { }, runHttp).session()
     override suspend fun freshTask(id: String): ScheduledTask =
         assistant("POST", "tasks", taskId(id), "fresh", body = buildJsonObject { }).task()
+    override suspend fun previewCron(expression: String): CronPreview =
+        JsonCodec.decodeFromJsonElement(
+            request("GET", listOf("api", "v1", "assistant", "tasks", "cron"), query = mapOf("cron" to expression)),
+        )
+    override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
+        val body = kind?.trim()?.takeIf(String::isNotEmpty)?.let { buildJsonObject { put("kind", it) } }
+        return assistant("DELETE", "tasks", taskId(id), "start-grant", body = body).task()
+    }
     override suspend fun runs(): List<Run> = assistant("GET", "runs").list("runs")
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun setNotes(text: String) { assistant("PUT", body = buildJsonObject { put("notes", text) }) }
