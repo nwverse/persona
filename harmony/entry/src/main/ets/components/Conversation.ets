@@ -4243,8 +4243,11 @@ export struct Conversation {
                     }
                     this.message(entry)
                   }
-                  else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
+                  else if (entry.item.card) {
+                    AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+                      onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address), onScopedLink: (address: string, manager: string) => this.forwardScopedLink(address, manager) })
+                    if (this.cardReplyAttached(entry.item.id).length > 0) CardReplyAttachedList({ items: this.cardReplyAttached(entry.item.id), cardId: entry.item.id })
+                  }
                   else if (entry.item.decision) this.questionCard(entry)
                 }.width('100%')
               }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)

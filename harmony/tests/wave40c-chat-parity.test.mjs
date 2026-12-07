@@ -46,6 +46,7 @@ const timeRuleMod = await import('../entry/src/main/ets/core/TimeRule.ts');
 const markdownMod = await import('../entry/src/main/ets/core/Markdown.ts');
 const agentPreviewMod = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
 const bubbleFoldMod = await import('../entry/src/main/ets/core/BubbleFold.ts');
+const compatMod = await import('../entry/src/main/ets/models/Compatibility.ets');
 
 test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest own send once, and excludes edit-last', () => {
   const items = [
@@ -127,6 +128,60 @@ test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest
   const photoWithdrawn = [{ id: 'up#0', seq: 20, role: 'user', kind: 'image', text: '', client_msg_id: 'MSG-PHOTO', withdrawn: true }];
   const photoPeek = reloadedPhoto.peekNewestRestore('session:1', photoWithdrawn, ['MSG-PHOTO']);
   assert.equal(photoPeek.candidate, undefined);
+
+  // Context/quote/forward/files prepared via withSourceContext must NOT leak <persona-context> XML or stand-ins into draft
+  const standIns = [
+    'See the context above.',
+    'Forwarded messages:',
+    'Please look at the image',
+    'Please look at the attached files'
+  ];
+  const quoteContext = JSON.stringify({
+    contexts: [{ kind: 'quote', title: 'Assistant', msg: 'm-q1', text: 'line 1\n<persona-context>nested</persona-context>' }]
+  });
+  const contextTypedPrepared = compatMod.withSourceContext('Explain why', quoteContext, ['persona_contracts_v1']);
+  assert.equal(contextTypedPrepared.includes('<persona-context'), true);
+  assert.equal(
+    withdrawnMod.restorableTextForOwnSend(contextTypedPrepared, 'Explain why', quoteContext, '', 0, standIns),
+    'Explain why'
+  );
+
+  // Context-only message (empty typed draft synthesized into stand-in note by prepareMessageText)
+  const contextOnlyPrepared = compatMod.withSourceContext('See the context above.', quoteContext, ['persona_contracts_v1']);
+  const contextOnlyOwnText = withdrawnMod.restorableTextForOwnSend(contextOnlyPrepared, '', quoteContext, '', 0, standIns);
+  assert.equal(contextOnlyOwnText, '');
+  const contextBook = new withdrawnMod.OwnSendsBook();
+  contextBook.noteSend('session:1', 'MSG-CTX', contextOnlyOwnText, 0, [], quoteContext, 3000);
+  const ctxWithdrawn = [{ id: 'uc#0', seq: 30, role: 'user', kind: 'text', text: contextOnlyPrepared, client_msg_id: 'MSG-CTX', withdrawn: true }];
+  const ctxRestored = contextBook.claimNewestRestore('session:1', ctxWithdrawn, ['MSG-CTX'], [], undefined, standIns);
+  assert.ok(ctxRestored);
+  assert.equal(ctxRestored.text, '');
+  assert.equal(ctxRestored.text.includes('<persona-context'), false);
+  assert.equal(ctxRestored.context, quoteContext);
+
+  // sendPrepared: inline image + empty draft + context -> empty draft, preserves image + context
+  const imgCtxPrepared = compatMod.withSourceContext('Please look at the image', quoteContext, ['persona_contracts_v1']);
+  assert.equal(
+    withdrawnMod.restorableTextForOwnSend(imgCtxPrepared, '', quoteContext, '{"attachments":[{"id":"a1"}]}', 1, standIns),
+    ''
+  );
+  // sendPrepared: uploaded file path + empty draft + context -> preserves file path while stripping XML & stand-in
+  const fileCtxPrepared = compatMod.withSourceContext('Please look at the attached files', quoteContext, ['persona_contracts_v1']) + ' /host/report.pdf';
+  assert.equal(
+    withdrawnMod.restorableTextForOwnSend(fileCtxPrepared, '', quoteContext, '{"attachments":[{"id":"f1"}]}', 0, standIns),
+    '/host/report.pdf'
+  );
+  // Literal stand-in words typed directly WITHOUT context/envelope are kept verbatim
+  assert.equal(
+    withdrawnMod.restorableTextForOwnSend('See the context above.', 'See the context above.', '', '', 0, standIns),
+    'See the context above.'
+  );
+  // Defensive sanitizer strips raw <persona-context> + stand-in even if previously saved inside OwnSendsBook
+  const legacyBook = new withdrawnMod.OwnSendsBook();
+  legacyBook.noteSend('session:1', 'MSG-LEGACY', contextOnlyPrepared, 0, [], '', 3500);
+  const legacyWithdrawn = [{ id: 'ul#0', seq: 35, role: 'user', kind: 'text', text: contextOnlyPrepared, client_msg_id: 'MSG-LEGACY', withdrawn: true }];
+  const legacyPeek = legacyBook.peekNewestRestore('session:1', legacyWithdrawn, ['MSG-LEGACY'], [], undefined, standIns);
+  assert.equal(legacyPeek.candidate, undefined);
 });
 
 test('2. CardReplyPlace parses strict trailing <persona-action> tags and computes attached vs receipt vs outbox bubble', () => {
@@ -374,6 +429,11 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
   assert.match(convSrc, /cardReplyReceiptKey/);
   assert.match(convSrc, /this\.atEnd\s*=\s*false/);
   assert.match(convSrc, /if\s*\(this\.model\.selected\.kind === 'session'\)[\s\S]*?candidates\[i\]\.refusalFallback = meta/);
+  assert.equal(
+    (convSrc.match(/CardReplyAttachedList\(\{/g) || []).length >= 3,
+    true,
+    'Conversation.ets must render CardReplyAttachedList in unread_wrapped, card, and assistant message paths'
+  );
 
   const branchViewsSrc = readEts('components/BranchHistoryViews.ets');
   assert.match(branchViewsSrc, /branch_viewing_readonly_uncounted/);
@@ -397,6 +457,7 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
 
   const clientModelSrc = readEts('models/ClientModel.ets');
   assert.match(clientModelSrc, /OwnSendsBook/);
+  assert.match(clientModelSrc, /restorableTextForOwnSend/);
   assert.match(clientModelSrc, /filterWithdrawnItems/);
   assert.match(clientModelSrc, /parseAssistantActionSource/);
   assert.match(clientModelSrc, /extractSideRequest/);

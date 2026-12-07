@@ -109,7 +109,7 @@ import { parseAssistantActionSource } from '../core/CardReplyPlace';
 import type { CardReplyParsed } from '../core/CardReplyPlace';
 import { extractSideRequest } from '../core/SideRequest';
 import type { SideRequestExtraction } from '../core/SideRequest';
-import { OwnSendsBook, filterWithdrawnItems, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
+import { OwnSendsBook, filterWithdrawnItems, restorableTextForOwnSend, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
 import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
 import { tr, Strings } from '../design/Strings';
@@ -5639,7 +5639,15 @@ export class ClientModel {
         const mime = typeof rec['mime'] === 'string' && (rec['mime'] as string).trim() ? (rec['mime'] as string).trim() : 'image/jpeg';
         return data ? (mime + '\n' + data) : '';
       }).filter((v: string) => !!v);
-      this.ownSends.noteSend(target, entry.id, text, images.length, ownImageData, context, entry.at);
+      const ownSendText = restorableTextForOwnSend(
+        text,
+        draft,
+        context,
+        attachmentSnapshot,
+        images.length,
+        ClientModel.withdrawnStandInNotes()
+      );
+      this.ownSends.noteSend(target, entry.id, ownSendText, images.length, ownImageData, context, entry.at);
       void this.persistOwnSends(scope);
       dispatched = true;
       const currentRow = this.sessionRow(row);
@@ -7969,6 +7977,18 @@ export class ClientModel {
     return Wire.text(data, 'agent_label') || Wire.text(data, 'agent') || this.selected?.title || 'Claude';
   }
 
+  private static readonly withdrawnStandInKeys: readonly string[] = [
+    'chat_context_only_note',
+    'chat_forward_single_note',
+    'chat_forward_several_note',
+    'chat_context_image_note',
+    'chat_context_files_note'
+  ];
+
+  private static withdrawnStandInNotes(): string[] {
+    return ClientModel.withdrawnStandInKeys.map((key: string): string => tr(key)).filter((v: string): boolean => !!v.trim());
+  }
+
   private static mergeWithdrawnDraft(currentDraft: string, restoredText: string): string {
     const cur = currentDraft.trim();
     const back = restoredText.trim();
@@ -8002,7 +8022,8 @@ export class ClientModel {
       rawItems,
       withdrawnIds,
       pending,
-      (item: TranscriptItem): boolean => isAgentInput(item)
+      (item: TranscriptItem): boolean => isAgentInput(item),
+      ClientModel.withdrawnStandInNotes()
     );
     if (target !== this.target()) return;
     if (plan.handledIds.length > 0) {

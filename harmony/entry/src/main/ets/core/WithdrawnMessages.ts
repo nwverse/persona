@@ -43,6 +43,79 @@ function isInjectedUserItem(item: TranscriptItem, isExternalInjected?: (item: Tr
   return isExternalInjected ? isExternalInjected(item) : false;
 }
 
+const CONTEXT_HEADER_RE = /^\s*<(persona-context|jarvis-context)\b[^>]*>[\s\S]*?<\/(persona-context|jarvis-context)>\s*/;
+const FILE_PAIR_RE = /<(persona-file|jarvis-file)\b[^>]*>[\s\S]*?<\/(persona-file|jarvis-file)>\s*/g;
+const FILE_SELF_RE = /<(?:persona-file|jarvis-file)\b[^>]*\/>\s*/g;
+const ATTACHED_IMAGES_RE = /\s*<attached_images>[\s\S]*?<\/attached_images>\s*/g;
+const PASTED_CONTENT_RE = /<\/?pasted_content[^>]*>/g;
+
+/**
+ * Strips protocol envelope wrappers (`<persona-context>`, `<persona-file>`, `<attached_images>`,
+ * `<pasted_content>`) and composer stand-in notes while retaining user words and plain uploaded paths.
+ */
+export function stripPreparedMessageEnvelope(
+  raw: string,
+  hasContext: boolean,
+  hasImages: boolean,
+  standIns: readonly string[] = []
+): string {
+  if (!raw) return '';
+  let rest = raw;
+  let strippedAny = false;
+  for (let i = 0; i < 32; i++) {
+    const match = CONTEXT_HEADER_RE.exec(rest);
+    if (!match || match[1] !== match[2]) break;
+    rest = rest.slice(match[0].length);
+    strippedAny = true;
+  }
+  const withoutPasted = rest.replace(PASTED_CONTENT_RE, '');
+  if (withoutPasted !== rest) { rest = withoutPasted; strippedAny = true; }
+  const withoutAttached = rest.replace(ATTACHED_IMAGES_RE, '\n');
+  if (withoutAttached !== rest) { rest = withoutAttached; strippedAny = true; }
+  const withoutFilePairs = rest.replace(FILE_PAIR_RE, (full: string, openTag: string, closeTag: string): string => {
+    return openTag === closeTag ? '' : full;
+  });
+  if (withoutFilePairs !== rest) { rest = withoutFilePairs; strippedAny = true; }
+  const withoutFileSelf = rest.replace(FILE_SELF_RE, '');
+  if (withoutFileSelf !== rest) { rest = withoutFileSelf; strippedAny = true; }
+  if (!strippedAny && !hasContext && !hasImages) return raw;
+  const trimmed = rest.trim();
+  if ((hasContext || hasImages || strippedAny) && standIns.length > 0) {
+    for (let i = 0; i < standIns.length; i++) {
+      const note = standIns[i].trim();
+      if (!note) continue;
+      if (trimmed === note) return '';
+      if (trimmed.startsWith(note) && /^[\s\u00A0]/.test(trimmed.slice(note.length))) {
+        return trimmed.slice(note.length).trim();
+      }
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Computes the user-editable text to store in `OwnSendsBook` for outbound messages (`#24231`):
+ * prefers raw typed `draft` over `prepareMessageText` XML/stand-ins and preserves uploaded file path tokens.
+ */
+export function restorableTextForOwnSend(
+  preparedText: string,
+  draft: string | undefined,
+  context: string,
+  attachmentSnapshot: string,
+  imageCount: number,
+  standIns: readonly string[] = []
+): string {
+  const hasContext = !!context.trim();
+  if (draft !== undefined) {
+    if (!attachmentSnapshot) return draft;
+    if (draft.trim().length > 0) {
+      return stripPreparedMessageEnvelope(preparedText, hasContext, true, []);
+    }
+    return stripPreparedMessageEnvelope(preparedText, hasContext, true, standIns);
+  }
+  return stripPreparedMessageEnvelope(preparedText, hasContext, imageCount > 0, standIns);
+}
+
 /** True when Claude Code took the turn back before answering (`item.withdrawn === true`, #24231). */
 export function isWithdrawnItem(item: TranscriptItem): boolean {
   return itemRecord(item)['withdrawn'] === true;
@@ -246,7 +319,8 @@ export class OwnSendsBook {
     items: readonly TranscriptItem[],
     withdrawnIds: readonly string[],
     pending: readonly WithdrawnPendingRef[] = [],
-    isExternalInjected?: (item: TranscriptItem) => boolean
+    isExternalInjected?: (item: TranscriptItem) => boolean,
+    standIns: readonly string[] = []
   ): { candidate?: WithdrawnRestoreCandidate; handledIds: string[] } {
     let chosen: WithdrawnRestoreCandidate | undefined = undefined;
     const handledIds: string[] = [];
@@ -257,12 +331,13 @@ export class OwnSendsBook {
       const found = this.sends.find((e: StoredOwnSend): boolean => this.keyFor(e.target, e.id) === key);
       if (!found) continue;
       const pics = (this.memoryImages.get(key) || []).slice();
+      const cleanedText = stripPreparedMessageEnvelope(found.text, !!found.context.trim(), found.imageCount > 0 || pics.length > 0, standIns);
       handledIds.push(found.id);
       if (!isNewestWithdrawnMessage(items, id, pending, found.at, isExternalInjected)) continue;
-      if (!found.text.trim() && !found.context.trim() && pics.length === 0) continue;
+      if (!cleanedText.trim() && !found.context.trim() && pics.length === 0) continue;
       chosen = {
         id: found.id,
-        text: found.text,
+        text: cleanedText,
         imageCount: found.imageCount,
         images: pics,
         context: found.context
@@ -282,9 +357,10 @@ export class OwnSendsBook {
     items: readonly TranscriptItem[],
     withdrawnIds: readonly string[],
     pending: readonly WithdrawnPendingRef[] = [],
-    isExternalInjected?: (item: TranscriptItem) => boolean
+    isExternalInjected?: (item: TranscriptItem) => boolean,
+    standIns: readonly string[] = []
   ): WithdrawnRestoreCandidate | undefined {
-    const plan = this.peekNewestRestore(target, items, withdrawnIds, pending, isExternalInjected);
+    const plan = this.peekNewestRestore(target, items, withdrawnIds, pending, isExternalInjected, standIns);
     this.commitRestoreClaim(target, plan.handledIds);
     return plan.candidate;
   }
