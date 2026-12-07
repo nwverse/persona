@@ -630,7 +630,7 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	ref := repo + "#" + number
 	t.Title, t.URL = it.Title, it.HTMLURL
 	if pr {
-		t.HeadOID = it.Head.SHA
+		t.HeadOID = connectorwire.ConnectorCommitOID(it.Head.SHA)
 	}
 	t.ReplyTo, t.CanReply = "评论到 "+ref+"（仓库可见的人都能看到）", !it.Locked
 	t.Sender, t.Preview = it.User.String(), firstLine(it.Body)

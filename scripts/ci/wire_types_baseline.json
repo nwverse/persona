@@ -5392,16 +5392,6 @@
    }
   },
   "bare-id": {
-   "InboxConnector.HeadOID": {
-    "count": 1,
-    "pr": "#19534",
-    "why": "Observed Git commit at a pull request head, not an entity ID; empty means unknown. Keep the connector wire field a string for compatibility with existing provider head_oid fields."
-   },
-   "InboxThing.HeadOID": {
-    "count": 1,
-    "pr": "#19534",
-    "why": "Observed Git commit at a pull request head, not an entity ID; empty means unknown. Keep the connector wire field a string for compatibility with existing provider head_oid fields."
-   },
    "BriefBoardRow.ID": {
     "count": 1,
     "pr": "#15513",

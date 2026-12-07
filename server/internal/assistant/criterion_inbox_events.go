@@ -22,7 +22,7 @@ func (s *Service) observeCriterionInboxEvents(ctx context.Context, items []*Inbo
 		if it == nil || it.Source != "github" || it.Connector == nil {
 			continue
 		}
-		head := strings.TrimSpace(it.Connector.HeadOID)
+		head := strings.TrimSpace(string(it.Connector.HeadOID))
 		if head == "" {
 			continue
 		}
