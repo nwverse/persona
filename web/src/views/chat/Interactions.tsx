@@ -51,6 +51,7 @@ import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
 import { useComposition } from "../../lib/ime";
+import { ContextView } from "../../ui/ContextView";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
@@ -666,7 +667,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         return;
       }
       const el = e.target instanceof Element ? e.target : null;
-      if (el && (el.closest(EDITABLE) || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
+      if (el && (el.closest(EDITABLE) || el.closest("[data-context-view]") || (el as HTMLElement).isContentEditable || (el.closest("[data-card-keys]") ?? root) !== root)) return;
       const opt = q.options?.[Number(e.key) - 1];
       if (!opt || (localOnly && opt.action !== "defer")) return;
       e.preventDefault();
@@ -807,6 +808,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           </dl>
         </div>
       )}
+      {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
       <div key={qi} className="flex flex-col gap-1.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => (
           <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />
@@ -984,6 +986,7 @@ const SecretRunCard = lazyPage(() => import("./SecretCards").then((m) => m.Secre
 const SecretHandoffCard = lazyPage(() => import("./SecretCards").then((m) => m.SecretHandoffCard));
 const ElicitationCard = lazyPage(() => import("./ElicitationCard").then((m) => m.ElicitationCard));
 const MultiScreenCard = lazyPage(() => import("./MultiScreenCard").then((m) => m.MultiScreenCard));
+const ArtifactDraftCard = lazyPage(() => import("../artifacts/ArtifactDraftCard").then((m) => m.ArtifactDraftCard));
 /** Their chunks loaded, so a card draws at once (tests). */
 export const preloadInteractionCards = () => Promise.all([SecretRunCard.preload(), SecretHandoffCard.preload(), ElicitationCard.preload(), MultiScreenCard.preload()]);
 
@@ -1543,6 +1546,11 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
+    : ix.kind === "question" && ix.tool_name === "web_publish" ? (
+      <Suspense fallback={<QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />}>
+        <ArtifactDraftCard key={ix.id} ix={ix} fallback={<QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />} />
+      </Suspense>
+    )
     : ix.kind === "question" ? <QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />
     : ix.kind === "plan" ? <PlanCard ix={ix} />
     : isSecretRun(ix) ? <PermissionCardFrame key={ix.id} ix={ix}><SecretRunCard ix={ix} /></PermissionCardFrame>
