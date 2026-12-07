@@ -111,7 +111,7 @@ final class AssistantSummaryEntryTests: XCTestCase {
         XCTAssertEqual(sent, 0, "opened was sent for a summary that is not new")
     }
 
-    /// New while the hub says it needs the owner's look: the entry says it (VoiceOver: 有新情况) and so does the line;
+    /// New while the hub says it needs the owner's look: the entry says it (VoiceOver: 「有新情况」) and so does the line;
     /// opening it sends `opened` once, the hub draws it again without New, and opening it again sends nothing.
     @MainActor func testANewSummaryIsMarkedAndOpenedOnce() async throws {
         let hub = try mock()
