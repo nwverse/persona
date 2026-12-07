@@ -142,7 +142,7 @@
  * (lib/terminal-appearance.ts). It goes before the page's selector, which the token readers (page-tokens.ts, the
  * contrast tests) find by a regular expression that ends at the opening brace. */
 [data-terminal-scheme="light"], :root {
-  --assistant-dock-open-max: min(calc(var(--kb-h) * 0.9), 100%);
+  --assistant-dock-open-max: min(calc(var(--kb-h) * var(--assistant-dock-ratio, 0.7)), 100%);
   --task-count-meter-height: 0.25rem;
   --page: #f7f7f9;
   --canvas: #f1f1f4;
