@@ -101043,6 +101043,30 @@
         }
       }
     },
+    "Health is switched off.": {
+      "comment": "Shown on the Health place when the Health module is off",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Health is switched off."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ヘルスケアはオフになっています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "健康功能已关闭。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "HTML Card": {
       "shouldTranslate": false,
       "localizations": {
@@ -151927,29 +151951,6 @@
         }
       }
     },
-    "Off by default. Splits To-dos into Personal To-dos and Tasks, turns Personal To-dos on and restarts the assistant once (about a minute). [To-dos Split]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off by default. Splits To-dos into Personal To-dos and Tasks, turns Personal To-dos on and restarts the assistant once (about a minute)."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "既定でオフです。ToDo を個人ToDoとタスクに分け、個人ToDoをオンにしてアシスタントを一度再起動します（1分ほど）。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "默认关闭。打开后「待办」分成「个人待办」和「任务」，并一并打开个人待办、重启一次助手（大约一分钟）。"
-          }
-        }
-      }
-    },
     "Off by default. When an Agent Persona started is done, cancelled or quits, its terminal tab closes too. Busy Agents and terminals you opened yourself are never closed; the conversation is kept and can be resumed.": {
       "extractionState": "manual",
       "localizations": {
@@ -153612,6 +153613,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "通话中，通话结束后才能听写"
+          }
+        }
+      }
+    },
+    "On by default. Tasks has its own page. [To-dos Split]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On by default. Tasks has its own page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定でオンです。タスクは専用ページに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认开启。任务有独立页面。"
           }
         }
       }
@@ -254657,25 +254681,25 @@
         }
       }
     },
-    "Turn this off anytime to return to the previous To-dos view. Your existing items and notes are kept. [Tasks Kernel]": {
+    "Turn this off anytime to return to standard To-dos. Your existing items and notes are kept. [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn this off anytime to return to the previous To-dos view. Your existing items and notes are kept."
+            "value": "Turn this off anytime to return to standard To-dos. Your existing items and notes are kept."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "いつでもオフにして従来の ToDo ビューに戻せます。既存の項目やメモはすべて保持されます。"
+            "value": "いつでもオフにして従来のToDo表示に戻せます。既存の項目やメモは保持されます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可随时关闭以切回原有待办视图，现有事项与备注都会保留。"
+            "value": "可随时关闭以切回标准待办。现有事项与备注都会保留。"
           }
         }
       }
@@ -254861,6 +254885,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Turning this back on also sets up Personal To-dos unless you turned that module off. Setup may restart the assistant. [To-dos Split]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turning this back on also sets up Personal To-dos unless you turned that module off. Setup may restart the assistant."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人ToDoをオフにしていなければ、スイッチを再びオンにすると個人ToDoも有効になり、必要に応じてアシスタントが再起動します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果你未关闭个人待办模块，重新打开开关时也会启用个人待办，并按需重启助手。"
+          }
+        }
+      }
     },
     "Turns on the built-in extension “Phone control” on your hub. You can turn it off again in Settings › Extensions.": {
       "localizations": {
@@ -266860,6 +266907,29 @@
         }
       }
     },
+    "Waiting on You [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on You"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あなたの回答待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等你回答"
+          }
+        }
+      }
+    },
     "Waiting on Your Computer": {
       "localizations": {
         "en": {
@@ -270899,29 +270969,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "このプリセットを使う場面の説明"
-          }
-        }
-      }
-    },
-    "When turned on: Personal To-dos turns on with it and the assistant restarts once, here. [To-dos Split]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "When turned on: Personal To-dos turns on with it and the assistant restarts once, here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オンにするとすぐに有効です：個人ToDoも一緒にオンになり、アシスタントがその場で一度再起動します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开后立即生效：个人待办随之打开，助手就地重启一次。"
           }
         }
       }
@@ -291695,6 +291742,328 @@
           "stringUnit": {
             "state": "translated",
             "value": "该已发布网页已被删除或不存在，已为你刷新列表。"
+          }
+        }
+      }
+    },
+    "Agent auto-update [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent auto-update"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 自動更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 自动更新"
+          }
+        }
+      }
+    },
+    "Agent session [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent セッション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 会话"
+          }
+        }
+      }
+    },
+    "Auto-update later edits from this Agent session [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-update later edits from this Agent session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Agent セッションでの今後の編集を自動更新する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 Agent 会话后续修改自动更新"
+          }
+        }
+      }
+    },
+    "Drafted by Agent session %@ on %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafted by Agent session %1$@ on %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@ の Agent セッション %1$@ が下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %2$@ 上的 Agent 会话 %1$@ 起草"
+          }
+        }
+      }
+    },
+    "Drafted by Agent session %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafted by Agent session %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent セッション %@ が下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Agent 会话 %@ 起草"
+          }
+        }
+      }
+    },
+    "Drafted by an Agent session on %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafted by an Agent session on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の Agent セッションが下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %@ 上的 Agent 会话起草"
+          }
+        }
+      }
+    },
+    "Drafted by an Agent session [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafted by an Agent session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent セッションが下書き"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Agent 会话起草"
+          }
+        }
+      }
+    },
+    "Only this exact Agent session on this computer can auto-update this page (rollback supported). Other sessions, widening network access, enabling downloads, or a secret warning will ask for confirmation again. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only this exact Agent session on this computer can auto-update this page (rollback supported). Other sessions, widening network access, enabling downloads, or a secret warning will ask for confirmation again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピュータ上のこの Agent セッションからの変更のみ自動更新されます（ロールバック可能）。別のセッション、ネットワーク権限の拡大、ダウンロード有効化、機密情報の警告時は再度確認を求めます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅允许当前电脑上的这个 Agent 会话自动更新（每次均记录可回滚版本）。切换会话、扩大联网权限、开启下载或命中疑似密钥告警时，会再次要求确认。"
+          }
+        }
+      }
+    },
+    "Opens the originating Agent session [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the originating Agent session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の Agent セッションを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开来源 Agent 会话"
+          }
+        }
+      }
+    },
+    "Published by Agent session %@ on %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published by Agent session %1$@ on %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@ の Agent セッション %1$@ が公開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %2$@ 上的 Agent 会话 %1$@ 发布"
+          }
+        }
+      }
+    },
+    "Published by Agent session %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published by Agent session %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent セッション %@ が公開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Agent 会话 %@ 发布"
+          }
+        }
+      }
+    },
+    "Published by an Agent session on %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published by an Agent session on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の Agent セッションが公開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %@ 上的 Agent 会话发布"
+          }
+        }
+      }
+    },
+    "Published by an Agent session [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published by an Agent session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent セッションが公開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Agent 会话发布"
+          }
+        }
+      }
+    },
+    "Task: %@ [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスク: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务：%@"
           }
         }
       }
