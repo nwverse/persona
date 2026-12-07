@@ -51,6 +51,24 @@ function asInt(raw: Record<string, Object>, key: string, fallback: number = 0): 
   return typeof v === 'number' && Number.isSafeInteger(v) ? v : fallback;
 }
 
+/** Parses an ISO-8601 timestamp string or numeric epoch (`s`/`ms`) into epoch milliseconds (`0` when absent). */
+export function parseCreatedAtStamp(raw: Object | undefined | null): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 && raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (Number.isFinite(n)) return n > 0 && n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
 /** Parses up to 4 non-zero `View.counts` summaries matching `PinnedCard.swift` and `progress/card.go`. */
 export function parsePinnedViewCounts(rawCounts: Object | undefined): PinnedViewCount[] {
   if (!Array.isArray(rawCounts)) return [];
@@ -327,8 +345,9 @@ export function selectPinnedTopView(
     if (asStr(rec, 'pin') !== 'top') continue;
     const conv = asStr(rec, 'conversation');
     if (conv && conversationId && conv !== conversationId) continue;
+    const bodyView = Object.keys(asRec(rec['view'])).length > 0 ? asRec(rec['view']) : rec;
     const version = asInt(rec, 'version', 0);
-    const createdAt = asInt(rec, 'created_at', 0);
+    const createdAt = parseCreatedAtStamp(rec['created_at'] ?? bodyView['created_at']);
     const nextId = asStr(rec, 'id', key);
     if (best) {
       if (best.version > version) continue;
@@ -336,7 +355,6 @@ export function selectPinnedTopView(
         continue;
       }
     }
-    const bodyView = Object.keys(asRec(rec['view'])).length > 0 ? asRec(rec['view']) : rec;
     const title = asStr(bodyView, 'title') || asStr(rec, 'title');
     const rawSections = Array.isArray(bodyView['sections']) ? (bodyView['sections'] as Object[]) : undefined;
     const status = extractLeadingStatusText(rawSections) ||
@@ -392,6 +410,34 @@ export function resolveTranscriptSummaryView(
   if (!current) return null;
   const itemViewId = extractTranscriptFeedViewId(item);
   return itemViewId === current.id ? current : null;
+}
+
+/**
+ * Produces a deterministic comparison key for a transcript `ConversationLine`'s Summary projection
+ * so `ConversationLine.same` invalidates cached `Repeat` rows whenever `feed.views` updates
+ * `version`, `pin`, `needs_look`, `entry_count`, `title`, or `counts` without replacing `line.card`.
+ */
+export function lineSummaryViewKey(
+  item: Record<string, Object> | undefined,
+  views: Record<string, Object>,
+  conversationId: string,
+  blockedKeys: readonly string[] = []
+): string {
+  if (!item || asStr(item, 'kind') !== 'view') return '';
+  const summary = resolveTranscriptSummaryView(item, views, conversationId, blockedKeys);
+  if (!summary) return '';
+  const countsKey = summary.counts
+    .map((c: PinnedViewCount) => c.label + '#' + String(c.count) + '#' + c.color)
+    .join('|');
+  return [
+    summary.id,
+    String(summary.version),
+    summary.pin,
+    summary.needsLook ? '1' : '0',
+    String(summary.entryCount),
+    summary.title,
+    countsKey
+  ].join('::');
 }
 
 /** Identifies `'task'` carryover feed cards marked `reason: "handover"` (`f0d27a8683`). */

@@ -75,6 +75,23 @@ function parseSummaryEntryCount(raw: Object | undefined | null): number {
   return n > 0 ? n : 0;
 }
 
+function parseCreatedAtStamp(raw: Object | undefined | null): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 && raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (Number.isFinite(n)) return n > 0 && n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
 function generateClientUuidV4(): string {
   const hex = '0123456789abcdef';
   let out = '';
@@ -2128,7 +2145,7 @@ export class AssistantFeedModel {
       const conv = Wire.text(rec, 'conversation');
       if (conv && this.conversationId && conv !== this.conversationId) continue;
       const version = Wire.number(rec, 'version');
-      const created = Wire.number(rec, 'created_at', 0);
+      const created = parseCreatedAtStamp(rec['created_at'] ?? Wire.object(rec, 'view')['created_at']);
       const id = Wire.text(rec, 'id', key);
       if (!picked ||
         version > pickedVersion ||

@@ -161,6 +161,10 @@
       "value": "修改所选消息范围将替换当前分享集合。"
     },
     {
+      "name": "share_replace_selection_action",
+      "value": "替换所选范围…"
+    },
+    {
       "name": "share_paused_cleared_notice",
       "value": "对话已通过 /clear 清空，后续分享已暂停。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
     },

@@ -161,6 +161,10 @@
       "value": "含めるメッセージを変更すると現在のセットが置き換わります。"
     },
     {
+      "name": "share_replace_selection_action",
+      "value": "選択を置き換え…"
+    },
+    {
       "name": "share_paused_cleared_notice",
       "value": "/clear により会話がクリアされたため、今後の共有を一時停止しました。保存済みの履歴は保持されます。「今後のメッセージを含める」をオンにして保存すると再開します。"
     },

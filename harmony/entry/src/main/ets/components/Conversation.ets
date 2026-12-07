@@ -107,7 +107,7 @@ import { pickerAvailable } from '../core/AssistantModelSwitchLogic';
 import { EngineSwitchDivider, ModelChangeDivider } from './ModelChangeDivider';
 import { AskOnSideSheetContent, SideSessionPage, SideSessionsSheet } from './SideSessionsViews';
 import { AssistantModelSheet } from './AssistantModelSheet';
-import { isHandoverTaskFeedItem } from '../core/PinnedProgressModel';
+import { isHandoverTaskFeedItem, lineSummaryViewKey } from '../core/PinnedProgressModel';
 import { MessagePictureBlock } from './MessagePictureBlock';
 import { Disclosure, DisclosureChevron } from './Disclosure';
 import { InlinePasteOffer, resolveInlinePasteOffer } from '../core/ComposerPastePrompt';
@@ -412,10 +412,11 @@ class ConversationLine {
   modelChange?: ModelChangePoint;
   cardReplyAttachedKey: string = '';
   cardReplyReceiptKey: string = '';
+  summaryViewKey: string = '';
   static same(a: ConversationLine, b: ConversationLine): boolean {
     return a.workBatch === b.workBatch && a.joinsNext === b.joinsNext && a.message === b.message && a.card === b.card && a.decision === b.decision && a.plan === b.plan && a.planPinned === b.planPinned &&
       a.processReply === b.processReply && a.hasProcess === b.hasProcess && a.soleProcessGroup === b.soleProcessGroup && a.modelChange === b.modelChange &&
-      a.cardReplyAttachedKey === b.cardReplyAttachedKey && a.cardReplyReceiptKey === b.cardReplyReceiptKey;
+      a.cardReplyAttachedKey === b.cardReplyAttachedKey && a.cardReplyReceiptKey === b.cardReplyReceiptKey && a.summaryViewKey === b.summaryViewKey;
   }
   hasProcess: boolean = false;
   soleProcessGroup: boolean = false;
@@ -2978,6 +2979,7 @@ export struct Conversation {
       line.cardReplyAttachedKey = attached ? attached.map((item: CardReplyPlacementItem) => item.messageId + ':' + item.viewId).join(',') : '';
       const receipt = line.message ? this.cardReplyPlan.receiptByMessageId.get(line.message.id) : undefined;
       line.cardReplyReceiptKey = receipt ? receipt.viewId + ':' + receipt.targetLineId : '';
+      line.summaryViewKey = !view.viewing_history && line.card ? lineSummaryViewKey(line.card, this.feed.views, this.feed.conversationId, this.feed.viewBlocks) : '';
     }
     this.markLatest(display);
     this.prefetchReplyCatalogPrices(displayMessages);

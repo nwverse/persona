@@ -161,6 +161,10 @@
       "value": "Updating which messages are included replaces the current set."
     },
     {
+      "name": "share_replace_selection_action",
+      "value": "Replace selection…"
+    },
+    {
       "name": "share_paused_cleared_notice",
       "value": "Future sharing paused because the conversation was cleared with /clear. Sealed history is kept; save with future messages on to resume."
     },

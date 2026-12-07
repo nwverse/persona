@@ -1087,6 +1087,7 @@ export struct AgentSharingSheet {
           .layoutWeight(1)
       }
       .width('100%')
+      .constraintSize({ minHeight: Tokens.touch })
       .padding(Tokens.spaceM)
       .backgroundColor(Colors.workingWash)
       .borderRadius(Tokens.radiusControl)
@@ -1184,6 +1185,35 @@ export struct AgentSharingSheet {
         }
       }.width('100%')
     }
+  }
+
+  @Builder selectionScopeCard() {
+    Column({ space: Tokens.spaceS }) {
+      PersonaSectionLabel({ text: tr('share_selection_heading') })
+      Row({ space: Tokens.spaceXs }) {
+        ForEach(['all', 'from', 'individual'] as ShareSelectionMode[], (mode: ShareSelectionMode) => {
+          Button(tr('share_mode_' + mode), { type: ButtonType.Capsule })
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .layoutWeight(1)
+            .backgroundColor(this.selectionMode === mode ? Colors.action : Colors.control)
+            .fontColor(this.selectionMode === mode ? Colors.onAction : Colors.ink)
+            .onClick(() => {
+              this.selectionMode = mode;
+              this.preview = undefined;
+            })
+            .id('agent_share.mode.' + mode)
+        }, (mode: ShareSelectionMode) => mode)
+      }.width('100%')
+      this.messageSelectorRows()
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
   }
 
   @Builder previewSheetBuilder() {
@@ -1510,32 +1540,7 @@ export struct AgentSharingSheet {
             this.omissionsSummaryCard()
 
             // Selection scope
-            Column({ space: Tokens.spaceS }) {
-              PersonaSectionLabel({ text: tr('share_selection_heading') })
-              Row({ space: Tokens.spaceXs }) {
-                ForEach(['all', 'from', 'individual'] as ShareSelectionMode[], (mode: ShareSelectionMode) => {
-                  Button(tr('share_mode_' + mode), { type: ButtonType.Capsule })
-                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .constraintSize({ minHeight: Tokens.controlBar })
-                    .layoutWeight(1)
-                    .backgroundColor(this.selectionMode === mode ? Colors.action : Colors.control)
-                    .fontColor(this.selectionMode === mode ? Colors.onAction : Colors.ink)
-                    .onClick(() => {
-                      this.selectionMode = mode;
-                      this.preview = undefined;
-                    })
-                    .id('agent_share.mode.' + mode)
-                }, (mode: ShareSelectionMode) => mode)
-              }.width('100%')
-              this.messageSelectorRows()
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .padding(Tokens.spaceL)
-            .backgroundColor(Colors.surface)
-            .borderRadius(PhoneStyle.cardRadius)
+            this.selectionScopeCard()
 
             // Policy, open_at (#25568), and inline HTTP warning (#25543)
             Column({ space: Tokens.spaceS }) {
@@ -1675,7 +1680,31 @@ export struct AgentSharingSheet {
               .backgroundColor(Colors.surface)
               .borderRadius(PhoneStyle.cardRadius)
 
-              if (this.editingMessages.length > 0) {
+              if (this.editingReplacingSelection && this.catalog) {
+                Column({ space: Tokens.spaceS }) {
+                  Text(tr('share_replace_mode_hint'))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.working)
+                    .width('100%')
+                  this.selectionScopeCard()
+                  Button(tr('cancel'), { type: ButtonType.Capsule })
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .backgroundColor(Colors.control)
+                    .fontColor(Colors.ink)
+                    .onClick(() => {
+                      this.editingReplacingSelection = false;
+                      this.preview = undefined;
+                    })
+                    .id('agent_share.edit.cancel_replace')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              } else if (this.editingMessages.length > 0) {
                 Column({ space: Tokens.spaceS }) {
                   Row({ space: Tokens.spaceS }) {
                     PersonaSectionLabel({ text: tr('share_sealed_messages_heading').replace('{count}', String(this.editingMessages.length)) })
@@ -1715,6 +1744,8 @@ export struct AgentSharingSheet {
                     .backgroundColor(this.editingRemovedIds.includes(m.message_id) ? Colors.dangerWash : Colors.control)
                     .borderRadius(Tokens.radiusControl)
                     .constraintSize({ minHeight: Tokens.touch })
+                    .accessibilitySelected(this.editingRemovedIds.includes(m.message_id))
+                    .accessibilityText(this.roleLabel(m.role) + ': ' + compactShareSnippet(m.text))
                     .onClick(() => { this.toggleEditRemoveMessage(m.message_id); })
                     .id('agent_share.edit.msg.' + m.message_id)
                   }, (m: PublicShareMessage) => 'edit:' + m.message_id)
@@ -1735,6 +1766,22 @@ export struct AgentSharingSheet {
                 .padding(Tokens.spaceL)
                 .backgroundColor(Colors.surface)
                 .borderRadius(PhoneStyle.cardRadius)
+              }
+              if (!this.editingReplacingSelection && this.catalog?.can_share && (!this.editingDetail || this.editingDetail.can_widen)) {
+                Button(tr('share_replace_selection_action'), { type: ButtonType.Capsule })
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .backgroundColor(Colors.control)
+                  .fontColor(Colors.ink)
+                  .enabled(this.editingRemovedIds.length === 0 && !this.busy)
+                  .onClick(() => {
+                    this.editingRemovedIds = [];
+                    this.editingReplacingSelection = true;
+                    this.preview = undefined;
+                  })
+                  .id('agent_share.edit.replace')
               }
 
               if (this.editingShare.status === 'active') {

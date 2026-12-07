@@ -944,18 +944,29 @@ function sanitizeShareLine(line: string): string {
     }
     if (line[i] === '<') {
       let close = -1;
+      let quote = '';
       for (let j = i + 1; j < line.length; j++) {
-        if (line[j] === '>') { close = j; break; }
-        if (line[j] === '<' || /\s/.test(line[j])) break;
+        const ch = line[j];
+        if (quote) {
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          continue;
+        }
+        if (ch === '>') { close = j; break; }
+        if (ch === '<') break;
       }
       if (close > i) {
         const inner = line.slice(i + 1, close);
-        if (isSafeShareLink(inner)) {
+        const hasWs = /\s/.test(inner);
+        if (!hasWs && isSafeShareLink(inner)) {
           out += line.slice(i, close + 1);
-        } else if (isPotentialAutolink(inner)) {
+        } else if (!hasWs && isPotentialAutolink(inner)) {
           out += inner;
-        } else if (/^\/?[A-Za-z][A-Za-z0-9-]*/.test(inner.trim())) {
-          // Neutralize inline HTML tags so raw HTML cannot affect layout or links.
+        } else if (/^(?:\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/]|$)|!--)/.test(inner)) {
+          // Neutralize inline HTML tags (with or without attributes) and comments.
           out += `&lt;${inner}&gt;`;
         } else {
           out += line.slice(i, close + 1);
@@ -1088,22 +1099,56 @@ export function compactShareExcerpt(text: string, maxChars: number = 240): strin
   return joined.slice(0, maxChars).trim() + '…';
 }
 
+function parseErrorBodyRecord(rawBody: string): Record<string, Object> {
+  if (!rawBody) return {};
+  try {
+    const parsed: Object = JSON.parse(rawBody) as Object;
+    return asRecord(parsed);
+  } catch (_) {
+    return {};
+  }
+}
+
+function hasRetryableFieldOnError(rec: Record<string, Object>, bodyObj: Record<string, Object>): boolean {
+  if (typeof rec['retryable'] === 'boolean') return true;
+  const fields = asRecord(rec['fields']);
+  if (typeof fields['retryable'] === 'boolean') return true;
+  if (typeof bodyObj['retryable'] === 'boolean') return true;
+  return false;
+}
+
 export function isMissingShareEndpointError(rawError: Object | undefined | null): boolean {
   const rec = asRecord(rawError);
   const status = readNumber(rec, 'status', 0);
-  const code = readText(rec, 'code', readText(rec, 'message')).toLowerCase();
+  const bodyObj = parseErrorBodyRecord(readText(rec, 'rawBody'));
+  const code = (readText(rec, 'code', readText(bodyObj, 'code', readText(rec, 'message')))).toLowerCase();
   if (status === 405 || status === 501) return true;
-  if (status === 404 && code !== 'not_found' && code !== 'share_not_found') return true;
-  return code === 'route_not_found' || code === 'method_not_allowed' || code === 'not_implemented' || code === 'hub_outdated';
+  if (code === 'route_not_found' || code === 'method_not_allowed' || code === 'not_implemented' || code === 'hub_outdated') {
+    return true;
+  }
+  if (status === 404) {
+    if (code !== 'not_found' && code !== 'share_not_found') return true;
+    // Older Hubs fall through apierr.Body(404) emitting {"code":"not_found","retryable":false};
+    // newer share routes use shareTransportError which omits "retryable".
+    if (code === 'not_found' && hasRetryableFieldOnError(rec, bodyObj)) return true;
+  }
+  return false;
 }
 
 export function mapShareHttpCode(rawError: Object | undefined | null, isAssistant: boolean): string {
   const rec = asRecord(rawError);
   const status = readNumber(rec, 'status', 0);
-  const rawCode = readText(rec, 'code', readText(rec, 'message')).toLowerCase();
+  const bodyObj = parseErrorBodyRecord(readText(rec, 'rawBody'));
+  const rawCode = readText(rec, 'code', readText(bodyObj, 'code', readText(rec, 'message'))).toLowerCase();
   const cleanCode = /^[a-z][a-z0-9_]{0,63}$/.test(rawCode) ? rawCode : '';
-  if (isAssistant && (cleanCode === 'not_implemented' || cleanCode === 'route_not_found' || cleanCode === 'method_not_allowed' || status === 405 || status === 501 || (status === 404 && cleanCode !== 'not_found'))) {
-    return 'hub_outdated';
+  if (isAssistant) {
+    if (cleanCode === 'not_implemented' || cleanCode === 'route_not_found' || cleanCode === 'method_not_allowed' || cleanCode === 'hub_outdated') {
+      return 'hub_outdated';
+    }
+    if (status === 405 || status === 501) return 'hub_outdated';
+    if (status === 404 && (cleanCode !== 'not_found' || hasRetryableFieldOnError(rec, bodyObj))) {
+      return 'hub_outdated';
+    }
   }
   return cleanCode || 'unavailable';
 }

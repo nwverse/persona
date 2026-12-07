@@ -534,3 +534,107 @@ test('Wave41C Localization: 4-locale wave41_summary_sharing.json parity and requ
     }
   }
 });
+
+test('Wave41C Review Fixes: sub-page Back chrome, ConversationLine summaryViewKey, ISO created_at tie-break, older-Hub 404 retryable, and HTML attributes', async () => {
+  // Blocking 1: AssistantViewCard preserves Back button when pageStack.length > 0 even with showTitle: false
+  const viewCardSrc = readEts('components/AssistantViewCard.ets');
+  assert.match(viewCardSrc, /\(this\.showTitle \|\| this\.presentation\.pageStack\.length > 0\)/);
+  assert.match(viewCardSrc, /\(this\.showTitle \|\| p\.pageStack\.length > 0\)/);
+
+  // Blocking 2: ConversationLine.same invalidatesRepeat rows when summaryViewKey changes
+  const convSrc = readEts('components/Conversation.ets');
+  assert.match(convSrc, /summaryViewKey:\s*string\s*=\s*''/);
+  assert.match(convSrc, /a\.summaryViewKey === b\.summaryViewKey/);
+  assert.match(convSrc, /line\.summaryViewKey = .*lineSummaryViewKey\(/);
+  assert.ok(convSrc.split('\n').length < 7050);
+
+  const feedItem = { id: 'feed-1', kind: 'view', ref: 'view/cur' };
+  const baseViews = {
+    'view/cur': {
+      id: 'view/cur',
+      conversation: 'conv-1',
+      version: 2,
+      pin: 'top',
+      needs_look: true,
+      entry_count: 3,
+      title: 'Pulse',
+      counts: [{ label: 'Open', count: 2, color: 'accent' }]
+    }
+  };
+  const clearedViews = {
+    'view/cur': { ...baseViews['view/cur'], needs_look: false, entry_count: 2 }
+  };
+  const retiredViews = {
+    'view/cur': { ...baseViews['view/cur'], pin: '' }
+  };
+  const k1 = pinnedModel.lineSummaryViewKey(feedItem, baseViews, 'conv-1');
+  const k2 = pinnedModel.lineSummaryViewKey(feedItem, clearedViews, 'conv-1');
+  const k3 = pinnedModel.lineSummaryViewKey(feedItem, retiredViews, 'conv-1');
+  assert.ok(k1.length > 0);
+  assert.notEqual(k1, k2);
+  assert.equal(k3, '');
+
+  // Blocking 3: ISO-8601 created_at breaks version ties in both selectPinnedTopView & AssistantFeedModel.pinnedTopView
+  const tieViews = {
+    'v/b': { id: 'v/b', conversation: 'c1', version: 3, pin: 'top', created_at: '2026-12-08T10:05:00Z', title: 'Newer ISO' },
+    'v/a': { id: 'v/a', conversation: 'c1', version: 3, pin: 'top', created_at: '2026-12-08T09:00:00Z', title: 'Older ISO' },
+    'v/c': { id: 'v/c', conversation: 'c1', version: 3, pin: 'top', created_at: '2026-12-08T08:00:00Z', title: 'Earlier Z-id' }
+  };
+  assert.equal(pinnedModel.selectPinnedTopView(tieViews, 'c1')?.id, 'v/b');
+
+  const { feedMod } = await loadFeedModule();
+  const feed = new feedMod.AssistantFeedModel();
+  feed.conversationId = 'c1';
+  feed.views = tieViews;
+  assert.equal(feed.pinnedTopView()?.id, 'v/b');
+
+  // Blocking 4: Older Hub 404 {"code":"not_found","retryable":false} degrades quietly while newer Hub 404 {"code":"not_found"} does not
+  assert.equal(
+    agentSharing.isMissingShareEndpointError({
+      status: 404,
+      code: 'not_found',
+      rawBody: '{"code":"not_found","error":"Not found","retryable":false}'
+    }),
+    true
+  );
+  assert.equal(
+    agentSharing.isMissingShareEndpointError({
+      status: 404,
+      code: 'not_found',
+      rawBody: '{"code":"not_found","error":"Share not found"}'
+    }),
+    false
+  );
+  assert.equal(
+    agentSharing.mapShareHttpCode({
+      status: 404,
+      code: 'not_found',
+      rawBody: '{"code":"not_found","error":"Not found","retryable":false}'
+    }, true),
+    'hub_outdated'
+  );
+  assert.equal(
+    agentSharing.mapShareHttpCode({
+      status: 404,
+      code: 'not_found',
+      rawBody: '{"code":"not_found","error":"Share not found"}'
+    }, true),
+    'not_found'
+  );
+
+  // Minor 1: Attribute-bearing HTML tags are escaped cleanly without mangling math expressions
+  const attrClean = agentSharing.sanitizeShareMarkdown('<a href="javascript:alert(1)">bad</a> <img src=x onerror=alert(1)> x < y > z');
+  assert.ok(attrClean.includes('&lt;a href="javascript:alert(1)"&gt;bad&lt;/a&gt;'));
+  assert.ok(attrClean.includes('&lt;img src=x onerror=alert(1)&gt;'));
+  assert.ok(attrClean.includes('x < y > z'));
+
+  // Minor 2 & 3: Replace selection control, editingMessages a11y, and HTTP banner >= 44vp/48vp touch height
+  const sheetSrc = readEts('components/AgentSharingSheet.ets');
+  assert.match(sheetSrc, /\.id\('agent_share\.edit\.replace'\)/);
+  assert.match(sheetSrc, /if \(this\.editingReplacingSelection && this\.catalog\)/);
+  assert.match(sheetSrc, /\.id\('agent_share\.edit\.msg\.' \+ m\.message_id\)/);
+  assert.match(sheetSrc, /\.accessibilitySelected\(this\.editingRemovedIds\.includes\(m\.message_id\)\)/);
+  assert.match(sheetSrc, /\.accessibilityText\(this\.roleLabel\(m\.role\) \+ ': ' \+ compactShareSnippet\(m\.text\)\)/);
+  assert.match(sheetSrc, /this\.needsHttpRiskAck\(\)[^]*?\.constraintSize\(\{ minHeight: Tokens\.touch \}\)/);
+});
+
