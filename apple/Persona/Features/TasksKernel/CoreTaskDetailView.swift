@@ -387,30 +387,47 @@ struct CoreTaskDetailView: View {
         let isDone = detail.task.doneAt != nil
         let handOff = Self.offersHandOff(phase: detail.task.summary.phase, done: isDone,
                                          hasActiveAgent: detail.task.agents.contains { $0.releasedAt == nil })
-        // One row while the labels fit; otherwise the main action takes its own row (long languages, large text).
+        let completeProminent = !isDone && !handOff
+        // One row while the labels fit whole; otherwise the main action takes its own row, then each its own (long
+        // languages, large text). The labels keep their full width, so a row that would cut one off doesn't fit.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Space.s) {
                 if handOff { handOffButton }
-                toggleDoneButton(detail, isDone: isDone, prominent: !isDone && !handOff)
+                toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
                 editButton(detail)
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 HStack(spacing: Theme.Space.s) {
-                    toggleDoneButton(detail, isDone: isDone, prominent: !isDone && !handOff)
+                    toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
                     editButton(detail)
                 }
             }
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                if handOff { handOffButton }
+                toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
+                editButton(detail)
+            }
         }
         .padding(.top, Theme.Space.xs)
+    }
+
+    /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
+    /// `Label`'s icon took the tint, invisible on the filled button.
+    private func actionLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            ThemedIcon(icon).accessibilityHidden(true)
+            Text(title)
+        }
+        .lineLimit(1)
+        .fixedSize()
     }
 
     private var handOffButton: some View {
         Button {
             showHandOff = true
         } label: {
-            Label(String(localized: "Hand to Agent [To-do Page Button]"), systemImage: Theme.Icon.handToAI)
-                .lineLimit(1)
+            actionLabel(String(localized: "Hand to Agent [To-do Page Button]"), icon: Theme.Icon.handToAI)
         }
         .themedButton(prominent: true)
         .disabled(session.coreWriteBusy)
@@ -421,11 +438,8 @@ struct CoreTaskDetailView: View {
         Button {
             Task { await toggleDone(detail, done: !isDone) }
         } label: {
-            Label(
-                isDone ? String(localized: "Reopen [Tasks Kernel]") : String(localized: "Complete [Tasks Kernel]"),
-                systemImage: isDone ? Theme.Icon.restoreShelved : Theme.Icon.done
-            )
-            .lineLimit(1)
+            actionLabel(isDone ? String(localized: "Reopen [Tasks Kernel]") : String(localized: "Complete [Tasks Kernel]"),
+                        icon: isDone ? Theme.Icon.restoreShelved : Theme.Icon.done)
         }
         .themedButton(prominent: prominent)
         .disabled(session.coreWriteBusy)
@@ -436,8 +450,7 @@ struct CoreTaskDetailView: View {
         Button {
             Task { await beginEdit(detail) }
         } label: {
-            Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
-                .lineLimit(1)
+            actionLabel(String(localized: "Edit [Tasks Kernel]"), icon: Theme.Icon.edit)
         }
         .themedButton()
         .disabled(session.coreWriteBusy || preparingEdit)

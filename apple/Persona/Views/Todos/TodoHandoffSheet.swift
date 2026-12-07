@@ -14,6 +14,7 @@ struct TodoHandoffSheet: View {
     @State private var instruction = ""
     /// 「新开一个」 presents NewChatView, which picks the computer, the folder and the launcher, and starts the Agent.
     @State private var showNewChat = false
+    @State private var detent: PresentationDetent = .medium
 
     // Existing Agent
     @State private var selectedSessionKey: SessionKey?
@@ -114,7 +115,11 @@ struct TodoHandoffSheet: View {
                 .background(Theme.pageBackground)
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
+        #if DEBUG
+        // `-showTodoHandoff YES` (screenshots): open at full height, with what is sent along in view.
+        .onAppear { if UserDefaults.standard.bool(forKey: "showTodoHandoff") { detent = .large } }
+        #endif
         .sheet(isPresented: $showNewChat) {
             // The new-chat form itself, with the todo: its context block goes ahead of the first message, the session
             // takes the todo's title, and only this hub's computers are offered.
