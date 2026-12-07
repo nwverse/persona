@@ -7,6 +7,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -145,6 +146,8 @@ class LongReplyVirtualizationUiTest {
         val line = lines.single { it.replyItem()?.id == replyId }
         val anchor = replyBlockKey(line.contentKey, 0, 72)
         val preparing = mutableStateOf(true)
+        val within = "Reply in the viewport"
+        val away = "Reply outside the viewport"
         val holders = mapOf(replyId to liveText)
         val streaming = setOf(replyId)
         val layout = VirtualChatReplies()
@@ -152,20 +155,27 @@ class LongReplyVirtualizationUiTest {
             PersonaTheme(reduceMotion = true) {
                 CompositionLocalProvider(LocalChatMarkdownCache provides cache) {
                     val list = rememberLazyListState()
-                    if (preparing.value) PrepareVisibleReplies(layout, list, lines, line.contentKey, holders,
+                    Text(if (preparing.value) within else away)
+                    PrepareVisibleReplies(layout, list, lines, line.contentKey.takeIf { preparing.value }, holders,
                         emptyMap(), streaming, closeoutId = null) { _, _ -> false }
                 }
             }
         }
+        fun move(visible: Boolean) {
+            rule.runOnIdle { preparing.value = visible }
+            Snapshot.sendApplyNotifications()
+            rule.mainClock.advanceTimeByFrame()
+            rule.onNodeWithText(if (visible) within else away).assertIsDisplayed()
+        }
         rule.waitUntil(10_000) { layout.body(line.contentKey) != null }
-        rule.runOnIdle { preparing.value = false }
-        rule.waitUntil(10_000) { layout.body(line.contentKey) == null }
+        move(visible = false)
         rule.runOnIdle {
+            assertEquals(null, layout.body(line.contentKey))
             assertTrue(layout.tiles(line, selection = null, picking = false).orEmpty().any { it.key == anchor })
             assertEquals(0L, cache.cachedBytes())
             liveText.value = "$source Appended."
-            preparing.value = true
         }
+        move(visible = true)
         rule.waitUntil(10_000) { layout.body(line.contentKey) != null }
         rule.runOnIdle {
             assertTrue(layout.tiles(line, selection = null, picking = false).orEmpty().any { it.key == anchor })

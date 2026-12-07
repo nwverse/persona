@@ -132,16 +132,20 @@ internal fun ChatPageReaderContent(
     val canonicalIds = LocalCanonicalItemIds.current
     val cardPlaces = remember(lines, canonicalIds) { cardReplyPlaces(lines.asReversed()) { canonicalIds.canonicalItemId(it) } }
     val cardScope = rememberCoroutineScope()
-    val cardJump: (String, String) -> Unit = { lineKey, viewKey ->
-        cardScope.launch {
-            val item = lines.firstOrNull { it.contentKey == lineKey }?.replyItem()
-            val target = if (item != null && (item.isLongReply(textUpdates[item.id]?.text) || virtualReplies.hasPlan(lineKey, item))) {
-                virtualReplies.prepareNavigation(lineKey, item.id, viewKey.substringAfterLast('/').toIntOrNull())
-            } else lineKey
-            if (target == lineKey) chatList.scrollToRecord(lineKey)
-            else {
-                withFrameNanos { }
-                chatList.scrollToEntry(ChatListEntry(target), alignTop = true)
+    val jumpLines by rememberUpdatedState(lines)
+    val jumpUpdates by rememberUpdatedState(textUpdates)
+    val cardJump: (String, String) -> Unit = remember(chatList, cardScope, virtualReplies) {
+        { lineKey, viewKey ->
+            cardScope.launch {
+                val item = jumpLines.firstOrNull { it.contentKey == lineKey }?.replyItem()
+                val target = if (item != null && (item.isLongReply(jumpUpdates[item.id]?.text) || virtualReplies.hasPlan(lineKey, item))) {
+                    virtualReplies.prepareNavigation(lineKey, item.id, viewKey.substringAfterLast('/').toIntOrNull())
+                } else lineKey
+                if (target == lineKey) chatList.scrollToRecord(lineKey)
+                else {
+                    withFrameNanos { }
+                    chatList.scrollToEntry(ChatListEntry(target), alignTop = true)
+                }
             }
         }
     }
@@ -182,7 +186,11 @@ internal fun ChatPageReaderContent(
         snapshot.streamingItemIds, closeoutReplyId) { line, item ->
         (decodedBotmux && isBotmuxNothingToSend(item)) || (turnFix != null && line == lines.firstOrNull())
     }
-    val transcriptRows = remember(lines, placed.before, virtualReplies, selection, picking) {
+    val hasLongRows = remember(lines, textUpdates) {
+        lines.any { line -> line.replyItem()?.let { it.isLongReply(textUpdates[it.id]?.text) } == true }
+    }
+    val plainRows = !hasBlockRows && !hasLongRows && placed.before.isEmpty()
+    val transcriptRows = if (plainRows) emptyList() else remember(lines, placed.before, virtualReplies, selection, picking) {
         derivedStateOf {
             buildList {
                 for (line in lines) {
@@ -416,7 +424,13 @@ internal fun ChatPageReaderContent(
                     }
                     }
                 }
-                items(transcriptRows, key = TranscriptListRow::key, contentType = TranscriptListRow::contentType) { row ->
+                if (plainRows) {
+                    items(lines, key = ChatLine::contentKey, contentType = ChatLine::contentType) { line ->
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            transcriptLine(line)
+                        }
+                    }
+                } else items(transcriptRows, key = TranscriptListRow::key, contentType = TranscriptListRow::contentType) { row ->
                         when (row) {
                             is TranscriptListRow.Line -> {
                                 val item = row.line.replyItem()

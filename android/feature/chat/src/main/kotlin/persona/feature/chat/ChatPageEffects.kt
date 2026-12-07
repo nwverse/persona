@@ -232,7 +232,9 @@ internal fun ChatPageContentEffects(
                 }
             }
             markdownCache.keep(latest.map { it.first } + earlier.map { it.first })
-            val newestFirst = latest.asReversed()
+            // Short rows can format on their first layout. Starting their parse here can make the same cell
+            // lay out raw text first while it waits for the prewarm, then rebuild once the Markdown arrives.
+            val newestFirst = latest.asReversed().filter { (_, text) -> text.length > ChatMarkdownCache.FIRST_PARSE_INLINE_MAX }
             suspend fun warm(text: Pair<String, String>, preserveRecent: Boolean): Boolean {
                 val (id, source) = text
                 return markdownCache.prewarm(id, source, streaming = id.substringBeforeLast('/') in revision.streamingItemIds,
@@ -249,7 +251,9 @@ internal fun ChatPageContentEffects(
             // Readiness still describes the structural snapshot, never the lazy live overlay's list identity.
             markdownReadyFor.value = revision.base
             if (roomForHistory) {
-                for (text in earlier) if (!warm(text, preserveRecent = true)) break
+                for (text in earlier) {
+                    if (text.second.length > ChatMarkdownCache.FIRST_PARSE_INLINE_MAX && !warm(text, preserveRecent = true)) break
+                }
             }
         }
     }
