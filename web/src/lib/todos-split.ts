@@ -8,11 +8,11 @@ import { api } from "./api";
 import { itemHeaders, useShownManager } from "./manager-choice";
 import { useRoster } from "./managers";
 import type { Route } from "./router";
+import { PERSONAL_TODOS_PAGE } from "./personal-todos-address";
 import { useStore } from "./store";
 import { isAgentTask, type Todo } from "./todos";
 
-/** The Personal To-dos module's page key and address (its nav item, modules/personal-todos/module.ts). */
-export const PERSONAL_TODOS_PAGE = "personal-todos";
+export { isPersonalTodosAddress, PERSONAL_TODOS_PAGE } from "./personal-todos-address";
 
 /** Whether the Task Kernel reads are on for the assistant shown: its roster entry's flag, else the hub's. */
 export function useTasksKernelOn(): boolean {
@@ -36,13 +36,6 @@ export function usePersonalTodosReady(): boolean {
  *  (none in a build without the module). */
 export function personalTodosNavItem(): ModuleNavItem | undefined {
   return moduleById(PERSONAL_TODOS_PAGE)?.navItems?.find((n) => n.key === PERSONAL_TODOS_PAGE);
-}
-
-/** Whether `route` is Personal To-dos' address: the module's page, or (the module not up, so the router does not know
- *  it) the address itself. */
-export function isPersonalTodosAddress(route: Route): boolean {
-  if (route.name === "module") return route.module === PERSONAL_TODOS_PAGE;
-  return route.name === "not-found" && new RegExp(`^/${PERSONAL_TODOS_PAGE}(?:[/?#]|$)`).test(route.path);
 }
 
 type TodosRoute = Extract<Route, { name: "todos" }>;
