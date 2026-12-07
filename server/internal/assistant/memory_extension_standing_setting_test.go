@@ -15,9 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The owner's choice of the memory extension's standing budget (assistant.memory_extension_standing_bytes): 4 KB
-// (the default), 8 KB, 16 KB or 32 KB (the fourth tier, H5), in bytes (memory_assemble.go "Budgets",
-// docs/assistant/health.md "Budgets").
+// The owner's choice of the memory extension's standing budget (assistant.memory_extension_standing_bytes): 4096 (4 KB, default), 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5), in bytes (memory_assemble.go "Budgets", docs/assistant/health.md "Budgets").
 
 // standingBudget with each choice: the choice when the extension states none; a stated budget up to the larger of
 // the choice and 8192; an unknown choice is the default.
@@ -29,9 +27,8 @@ func TestMemoryExtensionStandingBudgetChoice(t *testing.T) {
 		{4096, 0, 4096}, {4096, -1, 4096}, {4096, 1000, 1000}, {4096, 6144, 6144}, {4096, 8192, 8192}, {4096, 20000, 8192},
 		{8192, 0, 8192}, {8192, 1000, 1000}, {8192, 8192, 8192}, {8192, 8193, 8192}, {8192, 20000, 8192},
 		{16384, 0, 16384}, {16384, 1000, 1000}, {16384, 8192, 8192}, {16384, 12000, 12000}, {16384, 16384, 16384}, {16384, 1 << 30, 16384},
-		// The fourth tier (H5): the choice itself, a stated budget below it as written, and a huge stated budget capped at it.
 		{32768, 0, 32768}, {32768, 1000, 1000}, {32768, 16384, 16384}, {32768, 20000, 20000}, {32768, 32768, 32768}, {32768, 1 << 30, 32768},
-		// Not a choice there is: the default, never another bound (24 KB is between the 16 KB and 32 KB tiers).
+		// Not a choice there is: the default, never another bound (24 KB sits between the 16 KB and 32 KB tiers).
 		{0, 0, 4096}, {-1, 0, 4096}, {5000, 0, 4096}, {24576, 0, 4096}, {24576, 20000, 8192}, {32769, 0, 4096},
 	} {
 		if got := (memoryExtensionBatch{StandingBytes: c.stated}).standingBudget(c.owner); got != c.want {
@@ -62,8 +59,7 @@ func TestMemoryExtensionStandingChoiceAssembles(t *testing.T) {
 	}
 }
 
-// Multi-byte text at the boundary: an entry is carried whole or left out, never cut, so the section stays valid UTF-8
-// and within the budget to the byte; one exactly at the budget fits, one byte over does not.
+// Multi-byte text at the boundary: an entry is carried whole or left out, never cut, so the section stays valid UTF-8 and within the budget to the byte; one exactly at the budget fits, one byte over does not.
 func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
 	for _, budget := range memoryExtensionStandingOptions {
 		f := standingMain
@@ -101,9 +97,7 @@ func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
 	}
 }
 
-// End to end through the main conversation's context (Context → withStandingMemory): with the default choice the
-// standing section carries 4 KB of the extension's standing entries, after a change to 8 KB, 16 KB or 32 KB as much
-// from the next message, with no restart; an extension that states a budget keeps it under the default choice.
+// End to end through the main conversation's context (Context → withStandingMemory): the default choice carries 4 KB of the extension's standing entries; a change to 8 KB, 16 KB or 32 KB applies from the next message with no restart; an extension that states a budget keeps it under the default choice.
 func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	s, src := memoryExtensionService(t, true)
