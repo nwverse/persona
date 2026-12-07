@@ -947,6 +947,11 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		paneGone = true
 		return n.confirmHerdrPaneGone(ctx, id, a.PaneID)
 	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
 	if ref.Kind == host.Herdr {
 		if err := n.saveFinishedTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id); err != nil {
 			if herdr.IsPaneNotFound(err) {

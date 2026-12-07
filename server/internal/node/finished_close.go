@@ -529,6 +529,9 @@ func (n *Node) saveFinishedTerminalTail(ctx context.Context, h host.Host, ref ho
 }
 
 func (n *Node) writeFinishedTerminalTail(id, pane, tail string) error {
+	if n.dir == "" {
+		return errors.New("node data directory is unavailable")
+	}
 	key := sha256.Sum256([]byte(id + "\x00" + pane))
 	dir := filepath.Join(n.dir, "finished-terminal-tails")
 	if err := os.MkdirAll(dir, 0700); err != nil {
