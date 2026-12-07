@@ -1150,6 +1150,10 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   owner. It is a bar of fixed items (`DESIGN_SYSTEM.md` 6.2): the default text size at every size, each name shown
   large on a long press, one container VoiceOver reads as a tab bar. The page fades out under it, so a row scrolled
   behind never meets the symbols.
+- **Its room**: the bar is drawn on the shell, whose foot is the screen's, and the strip's pages stand `tabBarHeight`
+  shorter so the composer, the lists and More's search end above it. The room comes out of the frame the strip gives
+  each page, not from padding or a safe-area inset around it, and the bar does not ask for the home indicator a second
+  time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
 - **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
   A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Tapping a place switches
   to it; the places do not page sideways (a system tab bar does not, and the drawer keeps the rightward drag).
