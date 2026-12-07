@@ -193,7 +193,6 @@ import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
 import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
-import { PinnedCardSlot } from "./PinnedCardSlot";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
 import type { ReturnPosition } from "./PinnedAnchorBar";
 import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../lib/message-pins";
@@ -654,7 +653,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing });
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
-  const clearTarget = useStore((s) => s.machines.find((m) => m.id === displayMachineId));
+  const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
+  const clearTargetSupport = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.session_clear);
+  const clearTarget = useMemo(
+    () => clearTargetOnline === undefined ? undefined : { online: clearTargetOnline, session_clear: clearTargetSupport },
+    [clearTargetOnline, clearTargetSupport],
+  );
   const canUseSessionClear = !assistant && !readOnlySession && !archivedHere;
   const sessionClearAvailable = canUseSessionClear && canClearTerminalSession(session, hubFeatures, clearTarget);
   const [sessionClearingKey, setSessionClearingKey] = useState<string>();
@@ -3690,8 +3694,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} onShown={setBarShown} />
     </Suspense>
   ) : null;
-  // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside
-  // the run's status. The same element while nothing in it changes: the composer is memoized.
+  // Above either shape of the composer, as iOS keeps its queue above the input. A phone on its side keeps it to one
+  // line beside the run's status.
   const queue = useMemo(
     () => (session && (hasQueue || showAmbientWait) ? (
       <QueueStrip
@@ -4102,7 +4106,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && !notFound && <PinnedCardSlot conversation={sid} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
           key={`${mid}/${sid}`}
@@ -4577,8 +4580,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           needsImmediateInput={Boolean(waitsFirst || editingLast)}
           loadingDraft={editingLast}
           disabled={composerDisabled}
+          top={short ? undefined : queue}
+          hideTopWhenCollapsed={!hasQueue}
         >
-          {({ autoFocus }) => (
+          {({ autoFocus, top }) => (
             <Composer
               draftKey={draftKey}
               commentImagesRef={commentImagesRef}
@@ -4613,7 +4618,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               trailing={trailing}
               planMode={planMode}
               action={composerAction.action}
-              top={short ? undefined : queue}
+              top={top}
             />
           )}
         </CollapsibleComposer>
