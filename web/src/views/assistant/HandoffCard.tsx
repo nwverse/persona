@@ -161,7 +161,8 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
       </button>
     );
   }
-  const ink = st.state === "sent" ? "text-green" : st.state === "failed" ? "text-red" : resolved ? "text-ink-2" : "text-accent";
+  // colour only for what happened to the words (card audit P1, Q2): sent green, failed red; waiting or settled, plain ink
+  const ink = st.state === "sent" ? "text-green" : st.state === "failed" ? "text-red" : "text-ink-2";
   const icon = st.state === "sent" || st.state === "self" ? "check" : st.state === "failed" || st.state === "uncertain" ? "alertCircle" : st.state === "sending" ? "clock" : resolved ? "archive" : reply ? "pencil" : "flag";
   const hasNewer = !!item?.suggestion && (item.suggestion.version !== card.version || item.suggestion.conversation?.session_id !== feed.conversation);
   // Later where the suggestion's actions list it, once the hub declares the card (`body.card`, #24104): a manager
