@@ -150,6 +150,8 @@ type Engine struct {
 	pendingEvents    []collabwire.CollabEvent
 	pendingMessaging []wire.MessagingChanged
 	reviewRunner     ReviewRunner
+	budget           collabwire.GroupBudget
+	budgetUsage      map[collabwire.GroupID]collabwire.BudgetUsage // when the store keeps none (budget.go)
 }
 
 // NewEngine constructs an Engine backed by store, seeding its ID sequence from any persisted state in store.
@@ -161,6 +163,7 @@ func NewEngine(store Store, opts ...EngineOption) *Engine {
 		store:    store,
 		clock:    func() time.Time { return time.Now().UTC() },
 		policies: defaultPolicyRegistry(),
+		budget:   collabwire.NormalizedBudget(collabwire.GroupBudget{}),
 	}
 	if seed := seedStoreSeq(store); seed > 0 {
 		e.seq.Store(seed)
@@ -272,6 +275,75 @@ func (e *Engine) policyKernel(mode collabwire.RunPolicyMode) PolicyKernel {
 // CreateGroup initializes a new virtual collaboration group with Epoch=1 and normalized DefaultPolicy.
 func (e *Engine) CreateGroup(ctx context.Context, req collabwire.CreateGroupRequest) (collabwire.Group, error) {
 	defer e.lock()()
+	return e.createGroupLocked(ctx, req)
+}
+
+// CreateGroupWithMembers creates a group and its first members as one change: either all of it is saved, or, when
+// any step or save fails, none of it is (the store's snapshot rolls back and no event goes out), so a failed write
+// can never leave a group without its owner or with only some of its members.
+func (e *Engine) CreateGroupWithMembers(ctx context.Context, req collabwire.CreateGroupRequest, members []collabwire.AddMemberRequest) (collabwire.Group, []collabwire.GroupMember, error) {
+	defer e.lock()()
+	if req.ID == "" {
+		req.ID = collabwire.GroupID(e.nextID("grp"))
+	}
+	for i := range members {
+		members[i].GroupID = req.ID
+		if err := collabwire.CheckMemberFields(members[i]); err != nil {
+			return collabwire.Group{}, nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+	}
+	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
+	var (
+		g   collabwire.Group
+		out []collabwire.GroupMember
+	)
+	err := e.atomically(func() error {
+		var err error
+		if g, err = e.createGroupLocked(ctx, req); err != nil {
+			return err
+		}
+		for _, m := range members {
+			added, err := e.addMemberLocked(ctx, m)
+			if err != nil {
+				return err
+			}
+			out = append(out, added)
+		}
+		return nil
+	})
+	if err != nil {
+		e.pendingEvents, e.pendingMessaging = e.pendingEvents[:events], e.pendingMessaging[:messaging]
+		return collabwire.Group{}, nil, err
+	}
+	return g, out, nil
+}
+
+// atomicStore is a Store that can save several changes as one (MemoryStore can): fn's changes are saved together
+// when it returns nil, and none of them is kept when it, or the save, fails.
+type atomicStore interface {
+	Atomically(fn func() error) error
+}
+
+// atomically runs fn as one change of the store when it can; a store that cannot keeps each change as it is made.
+func (e *Engine) atomically(fn func() error) error {
+	if as, ok := e.store.(atomicStore); ok {
+		return as.Atomically(fn)
+	}
+	return fn()
+}
+
+func (e *Engine) createGroupLocked(ctx context.Context, req collabwire.CreateGroupRequest) (collabwire.Group, error) {
+	if err := collabwire.CheckGroupFields(req.Name, req.Topic); err != nil {
+		return collabwire.Group{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err := collabwire.CheckRunPolicy(req.DefaultPolicy); err != nil {
+		return collabwire.Group{}, fmt.Errorf("%w: %v", ErrInvalidPolicy, err)
+	}
+	if req.ID != "" {
+		if err := collabwire.CheckGroupID(req.ID); err != nil {
+			return collabwire.Group{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+	}
 
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -366,7 +438,13 @@ func (e *Engine) SetGroupPinned(ctx context.Context, groupID collabwire.GroupID,
 // AddMember registers or updates a human, Persona agent, coding agent, direction leader, or personal agent in a group.
 func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest) (collabwire.GroupMember, error) {
 	defer e.lock()()
+	return e.addMemberLocked(ctx, req)
+}
 
+func (e *Engine) addMemberLocked(ctx context.Context, req collabwire.AddMemberRequest) (collabwire.GroupMember, error) {
+	if err := collabwire.CheckMemberFields(req); err != nil {
+		return collabwire.GroupMember{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
 	if req.GroupID == "" || req.ParticipantID == "" || strings.TrimSpace(req.DisplayName) == "" {
 		return collabwire.GroupMember{}, fmt.Errorf("%w: group_id, participant_id, and display_name are required", ErrInvalidInput)
 	}
@@ -441,6 +519,16 @@ func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest)
 // ListMembers returns all members of groupID.
 func (e *Engine) ListMembers(ctx context.Context, groupID collabwire.GroupID) ([]collabwire.GroupMember, error) {
 	return e.store.ListMembers(ctx, groupID)
+}
+
+// ListRuns lists a group's runs, oldest first.
+func (e *Engine) ListRuns(ctx context.Context, groupID collabwire.GroupID) ([]collabwire.GroupRun, error) {
+	if _, ok, err := e.store.GetGroup(ctx, groupID); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, fmt.Errorf("%w: group %s", ErrNotFound, groupID)
+	}
+	return e.store.ListRunsByGroup(ctx, groupID)
 }
 
 // GetRun retrieves a GroupRun by ID.
@@ -917,6 +1005,24 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 		Epoch:     run.Epoch,
 		At:        now,
 	})
+
+	// The group budget (budget.go): the answer is kept, but a group or run over budget hands nothing on.
+	tokens := req.Tokens
+	if tokens <= 0 {
+		tokens = EstimateTokens(req.Text)
+	}
+	if over, err := e.chargeBudgetLocked(ctx, g.ID, run.ID, tokens, now); err != nil {
+		return collabwire.SubmitTurnResult{}, err
+	} else if over {
+		if err := e.stopRunWithReasonLocked(ctx, &g, &run, collabwire.RunStopReasonCausalBudgetExhausted, now); err != nil {
+			return collabwire.SubmitTurnResult{}, err
+		}
+		res := collabwire.SubmitTurnResult{Message: storedMsg, Run: run}
+		if err := e.store.RecordTurnOutcome(ctx, p, res); err != nil {
+			return collabwire.SubmitTurnResult{}, err
+		}
+		return res, nil
+	}
 
 	var relayDrafts []collabwire.GroupMessage
 	switch run.Policy.Mode {
@@ -1593,7 +1699,42 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 // active run (#18605 section 2.1). Subsequent late replies from the old epoch are quarantined without advancing state.
 func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actorID collabwire.ParticipantID, reason string) (collabwire.Group, *collabwire.GroupRun, error) {
 	defer e.lock()()
+	return e.takeoverLocked(ctx, groupID, "", actorID, "Owner took over the conversation", reason, collabwire.GroupRunStatusPaused)
+}
 
+// PauseRun pauses the group's active run runID as a takeover does: the epoch goes up, the active turn and the queue
+// are revoked, and a reply to the revoked turn lands in the collapsed "returned after takeover" area without waking
+// the next member. A new explicit @ starts a new run.
+func (e *Engine) PauseRun(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, reason string) (collabwire.Group, *collabwire.GroupRun, error) {
+	defer e.lock()()
+	return e.takeoverLocked(ctx, groupID, runID, actorID, "Owner paused the run", reason, collabwire.GroupRunStatusPaused)
+}
+
+// EndRun ends the group's active run runID for good, with the same epoch bump and late-reply quarantine as a pause.
+func (e *Engine) EndRun(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, reason string) (collabwire.Group, *collabwire.GroupRun, error) {
+	defer e.lock()()
+	return e.takeoverLocked(ctx, groupID, runID, actorID, "Owner ended the run", reason, collabwire.GroupRunStatusStopped)
+}
+
+// AbandonTurn stops the run whose active turn is permit, with reason, when its member could not answer (it failed,
+// or ran out of time or budget). A permit that is no longer the active one changes nothing.
+func (e *Engine) AbandonTurn(ctx context.Context, permit collabwire.TurnPermit, reason collabwire.RunStopReason) (bool, error) {
+	defer e.lock()()
+	g, ok, err := e.store.GetGroup(ctx, permit.GroupID)
+	if err != nil || !ok {
+		return false, err
+	}
+	run, ok, err := e.store.GetRun(ctx, permit.RunID)
+	if err != nil || !ok {
+		return false, err
+	}
+	if run.GroupID != g.ID || run.Status != collabwire.GroupRunStatusRunning || run.ActiveTurn == nil || !collabwire.PermitMatches(*run.ActiveTurn, permit) {
+		return false, nil
+	}
+	return true, e.stopRunWithReasonLocked(ctx, &g, &run, reason, e.now())
+}
+
+func (e *Engine) takeoverLocked(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, what, reason string, status collabwire.GroupRunStatus) (collabwire.Group, *collabwire.GroupRun, error) {
 	g, ok, err := e.store.GetGroup(ctx, groupID)
 	if err != nil {
 		return collabwire.Group{}, nil, err
@@ -1607,6 +1748,9 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 	}
 	if !isMember || actor.Role != collabwire.GroupMemberRoleOwner {
 		return collabwire.Group{}, nil, ErrUnauthorizedSpeaker
+	}
+	if runID != "" && g.ActiveRunID != runID {
+		return collabwire.Group{}, nil, fmt.Errorf("%w: run %s is not the group's active run", ErrInvalidTransition, runID)
 	}
 
 	now := e.now()
@@ -1632,7 +1776,7 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 			r.Epoch = g.Epoch
 			r.ActiveTurn = nil
 			r.PendingQueue = nil
-			r.Status = collabwire.GroupRunStatusPaused
+			r.Status = status
 			r.StopReason = collabwire.RunStopReasonOwnerTakeover
 			r.UpdatedAt = now
 			if err := e.store.PutRun(ctx, r); err != nil {
@@ -1655,7 +1799,7 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 		return collabwire.Group{}, nil, err
 	}
 
-	note := "Owner took over the conversation"
+	note := what
 	if strings.TrimSpace(reason) != "" {
 		note += ": " + strings.TrimSpace(reason)
 	}
@@ -1676,14 +1820,14 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 	}
 	_, _, _ = e.store.AppendMessage(ctx, sysMsg)
 
-	var runID collabwire.GroupRunID
+	var takenRunID collabwire.GroupRunID
 	if pausedRun != nil {
-		runID = pausedRun.ID
+		takenRunID = pausedRun.ID
 	}
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindOwnerTakeover,
 		GroupID: g.ID,
-		RunID:   runID,
+		RunID:   takenRunID,
 		Epoch:   g.Epoch,
 		Detail:  note,
 		At:      now,
@@ -1877,6 +2021,18 @@ func (e *Engine) BuildTurnContext(ctx context.Context, permit collabwire.TurnPer
 		return buildScopedTurnContext(g, run, permit, msgs), nil
 	}
 	return kernel.BuildContext(g, run, permit, msgs), nil
+}
+
+// Message is one message of a group.
+func (e *Engine) Message(ctx context.Context, groupID collabwire.GroupID, msgID collabwire.GroupMessageID) (collabwire.GroupMessage, error) {
+	m, ok, err := e.store.GetMessage(ctx, groupID, msgID)
+	if err != nil {
+		return collabwire.GroupMessage{}, err
+	}
+	if !ok {
+		return collabwire.GroupMessage{}, fmt.Errorf("%w: message %s", ErrNotFound, msgID)
+	}
+	return m, nil
 }
 
 // ListGroupMessages reads paginated messages from a group's independent log.

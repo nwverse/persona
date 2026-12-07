@@ -66,13 +66,16 @@
         "fallback": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "Plain text for an assistant card: required by CheckAssistantView; not required for extension views."},
         "pages": {"type": "object", "additionalProperties": {"$ref": "#/$defs/View"}, "description": "Assistant card details keyed by page name; at most 8. A detail page cannot contain pages itself. Push.page refers to this root map."},
         "model": {"$ref": "#/$defs/DataModel", "x-since": 14, "description": "Bounded client-local reactive data store (UI version 14): max 32 KB UTF-8, max 128 keys recursively, max depth 4, max array length 256, finite leaf primitives only."},
-        "display_mode": {"$ref": "#/$defs/ViewDisplayMode", "x-since": 14, "description": "Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen."}
+        "display_mode": {"$ref": "#/$defs/ViewDisplayMode", "x-since": 14, "description": "Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen."},
+        "counts": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ViewCount"}, "description": "An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for none. The card's root only: a detail page carries none, and extension views leave it out."},
+        "needs_look": {"type": "boolean", "description": "An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's root only: a detail page carries none, and extension views leave it out."}
       },
       "required": ["sections"]
     },
     "Section": {
       "type": "object",
       "properties": {
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this section. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "minLength": 1, "maxLength": 128, "x-since": 7,
           "description": "Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots."},
         "title": {"type": "string", "maxLength": 2000},
@@ -134,6 +137,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "text"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "text": {"$ref": "#/$defs/BindableString", "minLength": 1, "x-legacy-type": "string"},
         "style": {"$ref": "#/$defs/TextStyle"}
@@ -145,6 +149,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "metric"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "label": {"$ref": "#/$defs/BindableString", "minLength": 1, "x-legacy-type": "string"},
         "value": {"$ref": "#/$defs/BindableString", "minLength": 1, "x-legacy-type": "string"},
@@ -161,6 +166,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "progress"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "label": {"$ref": "#/$defs/BindableString", "minLength": 1, "x-legacy-type": "string"},
         "ratio": {"$ref": "#/$defs/BindableNumber", "minimum": 0, "maximum": 1, "x-go-pointer": true, "x-legacy-type": "number"},
@@ -175,6 +181,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "row"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "title": {"$ref": "#/$defs/BindableString", "minLength": 1, "x-legacy-type": "string"},
         "subtitle": {"$ref": "#/$defs/BindableString", "x-legacy-type": "string"},
@@ -197,6 +204,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "button"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "title": {"type": "string", "minLength": 1, "maxLength": 2000},
         "action": {"$ref": "#/$defs/Action"},
@@ -209,6 +217,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "link"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "title": {"type": "string", "minLength": 1, "maxLength": 2000},
         "url": {"type": "string", "pattern": "^https://[^/?#]+"}
@@ -220,6 +229,7 @@
       "type": "object", "x-since": 1,
       "properties": {
         "type": {"const": "field"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "name": {"type": "string", "minLength": 1},
         "label": {"type": "string", "minLength": 1, "maxLength": 2000},
@@ -236,8 +246,11 @@
     "DividerComponent": {
       "description": "A line between two groups of a section.",
       "type": "object", "x-since": 1,
-      "properties": {"type": {"const": "divider"},
-        "key": {"type": "string", "maxLength": 128, "x-since": 3}},
+      "properties": {
+        "type": {"const": "divider"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
+        "key": {"type": "string", "maxLength": 128, "x-since": 3}
+      },
       "required": ["type"]
     },
     "ChartComponent": {
@@ -245,6 +258,7 @@
       "type": "object", "x-since": 2,
       "properties": {
         "type": {"const": "chart"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "kind": {"$ref": "#/$defs/ChartKind"},
         "series": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"$ref": "#/$defs/ChartSeries"}},
@@ -262,6 +276,7 @@
       "type": "object", "x-since": 2,
       "properties": {
         "type": {"const": "stat_grid"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "stats": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"$ref": "#/$defs/Stat"}}
       },
@@ -272,6 +287,7 @@
       "type": "object", "x-since": 2,
       "properties": {
         "type": {"const": "segmented"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "name": {"type": "string", "minLength": 1},
         "choices": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"$ref": "#/$defs/Choice"}},
@@ -285,6 +301,7 @@
       "type": "object", "x-since": 3,
       "properties": {
         "type": {"const": "markdown"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "text": {"type": "string", "minLength": 1, "maxLength": 20000}
       },
@@ -295,18 +312,34 @@
       "type": "object", "x-since": 3,
       "properties": {
         "type": {"const": "table"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "columns": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/TableColumn"}},
         "rows": {"type": "array", "maxItems": 100, "items": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 2000}}},
-        "caption": {"type": "string", "maxLength": 2000}
+        "caption": {"type": "string", "maxLength": 2000},
+        "sortable": {"type": "boolean", "x-since": 15, "description": "Whether the person can sort rows by a column locally."},
+        "cell_styles": {"type": "array", "maxItems": 200, "items": {"$ref": "#/$defs/TableCellStyle"}, "x-since": 15,
+          "description": "Optional styles tied to the original row and column indexes."}
       },
       "required": ["type", "columns", "rows"]
+    },
+    "TableCellStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["row", "col"],
+      "properties": {
+        "row": {"type": "integer", "minimum": 0, "maximum": 99},
+        "col": {"type": "integer", "minimum": 0, "maximum": 7},
+        "tone": {"$ref": "#/$defs/Tone"},
+        "badge": {"$ref": "#/$defs/Badge"}
+      }
     },
     "EmptyComponent": {
       "description": "An empty state: nothing here yet, and maybe one thing to do about it. An older app gets a text and a button.",
       "type": "object", "x-since": 3,
       "properties": {
         "type": {"const": "empty"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "title": {"type": "string", "minLength": 1, "maxLength": 2000},
         "detail": {"type": "string", "maxLength": 2000},
@@ -321,6 +354,7 @@
       "type": "object", "x-since": 3,
       "properties": {
         "type": {"const": "loading"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "x-since": 3},
         "title": {"type": "string", "maxLength": 2000}
       },
@@ -335,6 +369,7 @@
         "type": {
           "const": "html"
         },
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {
           "type": "string",
           "maxLength": 128
@@ -364,6 +399,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "header"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"type": "string", "minLength": 1, "maxLength": 2000},
         "subtitle": {"type": "string", "maxLength": 2000},
@@ -378,6 +414,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "breadcrumb"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "crumbs": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/Crumb"}}
       },
@@ -388,6 +425,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "file_tree"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "entries": {"type": "array", "maxItems": 3000, "items": {"$ref": "#/$defs/TreeEntry"}},
         "selected": {"type": "string", "maxLength": 4096},
@@ -401,6 +439,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "code"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "path": {"type": "string", "maxLength": 4096},
         "language": {"type": "string", "maxLength": 64},
@@ -421,6 +460,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "diff"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         "old_path": {"type": "string", "maxLength": 4096},
@@ -454,6 +494,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "comment_thread"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"type": "string", "maxLength": 2000},
         "comments": {"type": "array", "maxItems": 200, "items": {"$ref": "#/$defs/Comment"}},
@@ -467,6 +508,7 @@
       "type": "object", "x-since": 4,
       "properties": {
         "type": {"const": "composer"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "name": {"type": "string", "minLength": 1},
         "placeholder": {"type": "string", "maxLength": 2000},
@@ -480,6 +522,7 @@
       "type": "object", "x-since": 6,
       "properties": {
         "type": {"const": "image"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "src": {"$ref": "#/$defs/ImageSource"},
         "alt": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Read out, and shown when the picture does not load."},
@@ -495,6 +538,7 @@
       "type": "object", "x-since": 6,
       "properties": {
         "type": {"const": "grid"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "tiles": {"type": "array", "minItems": 1, "maxItems": 60, "items": {"$ref": "#/$defs/Tile"}},
         "max_columns": {"type": "integer", "minimum": 1, "maximum": 6}
@@ -506,6 +550,7 @@
       "type": "object", "x-since": 6,
       "properties": {
         "type": {"const": "carousel"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"type": "string", "maxLength": 2000},
         "tiles": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/Tile"}},
@@ -518,9 +563,12 @@
       "type": "object", "x-since": 10,
       "properties": {
         "type": {"const": "graph"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "description": "Keeps the person's pan, zoom and folding across redraws of the page."},
         "nodes": {"type": "array", "minItems": 1, "maxItems": 300, "items": {"$ref": "#/$defs/GraphNode"}},
         "edges": {"type": "array", "maxItems": 600, "items": {"$ref": "#/$defs/GraphEdge"}},
+        "steps": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/GraphStep"}, "x-since": 15,
+          "description": "An ordered walkthrough that highlights nodes and edges already in the graph."},
         "layout": {"$ref": "#/$defs/GraphLayout"},
         "direction": {"$ref": "#/$defs/GraphDirection"},
         "selected": {"type": "string", "maxLength": 128, "description": "A node's id: drawn as selected, and the canvas opens centred on it."},
@@ -565,9 +613,31 @@
       "type": "object",
       "properties": {
         "from": {"type": "string", "minLength": 1, "maxLength": 128},
-        "to": {"type": "string", "minLength": 1, "maxLength": 128}
+        "to": {"type": "string", "minLength": 1, "maxLength": 128},
+        "label": {"type": "string", "maxLength": 40, "x-since": 15},
+        "tone": {"$ref": "#/$defs/Tone", "x-since": 15}
       },
       "required": ["from", "to"]
+    },
+    "GraphStepEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": {"type": "string", "minLength": 1, "maxLength": 128},
+        "to": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "GraphStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "detail": {"type": "string", "maxLength": 500},
+        "nodes": {"type": "array", "maxItems": 60, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "edges": {"type": "array", "maxItems": 120, "items": {"$ref": "#/$defs/GraphStepEdge"}}
+      }
     },
     "GraphLayout": {"description": "tree (the default): every node has at most one parent, children under it, a parent centred over its children. layered: a node may have several parents; each node sits one layer past its furthest parent (a plan whose steps wait for several others).", "type": "string", "enum": ["tree", "layered"]},
     "GraphDirection": {"description": "right (the default): roots at the start, children after them, so a wide fan-out reads down the screen like an outline. down: roots at the top, children below.", "type": "string", "enum": ["right", "down"]},
@@ -576,6 +646,7 @@
       "type": "object", "x-since": 11,
       "properties": {
         "type": {"const": "scene"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "description": "Keeps the person's camera across redraws of the page."},
         "alt": {"type": "string", "minLength": 1, "maxLength": 200, "description": "What the model shows, in a sentence: read out first, and shown when it cannot be drawn."},
         "caption": {"type": "string", "maxLength": 2000},
@@ -692,6 +763,7 @@
       "type": "object", "x-since": 12,
       "properties": {
         "type": {"const": "map"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128, "description": "Keeps camera state across redraws of the page."},
         "title": {"type": "string", "maxLength": 2000},
         "alt": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Read out by screen readers and shown as fallback text when the map cannot be drawn."},
@@ -1032,6 +1104,10 @@
           "$ref": "#/$defs/ViewSensitivity",
           "x-since": 14,
           "description": "Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing."
+        },
+        "pin": {
+          "$ref": "#/$defs/AssistantViewPin",
+          "description": "Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at most one pinned card."
         }
       },
       "required": [
@@ -1042,6 +1118,12 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "AssistantViewPin": {
+      "description": "Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value, draws the card where it was shown.",
+      "type": "string",
+      "enum": ["top"],
+      "x-enum": "closed"
     },
     "ViewAction": {
       "type": "object",
@@ -1258,6 +1340,16 @@
         "action": {"$ref": "#/$defs/Action"}
       },
       "required": ["title", "action"]
+    },
+    "ViewCount": {
+      "description": "One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.",
+      "type": "object",
+      "properties": {
+        "label": {"type": "string", "minLength": 1, "maxLength": 40},
+        "count": {"type": "integer", "minimum": 0, "maximum": 9999},
+        "color": {"$ref": "#/$defs/Color"}
+      },
+      "required": ["label", "count"]
     },
     "Badge": {
       "type": "object",
@@ -1530,6 +1622,7 @@
       "x-since": 14,
       "properties": {
         "type": {"const": "cell_strip"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"$ref": "#/$defs/BindableString", "x-legacy-type": "string"},
         "caption": {"$ref": "#/$defs/BindableString", "x-legacy-type": "string"},
@@ -1543,6 +1636,7 @@
       "x-since": 14,
       "properties": {
         "type": {"const": "matrix_grid"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"$ref": "#/$defs/BindableString", "x-legacy-type": "string"},
         "columns": {"type": "integer", "minimum": 1, "maximum": 16, "x-go-field": "MatrixColumns"},
@@ -1598,6 +1692,7 @@
       "x-since": 14,
       "properties": {
         "type": {"const": "diagram"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "alt": {"type": "string", "minLength": 1, "maxLength": 300},
         "view_box": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
@@ -1636,6 +1731,7 @@
       "x-since": 14,
       "properties": {
         "type": {"const": "formula"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "title": {"$ref": "#/$defs/BindableString", "x-legacy-type": "string"},
         "terms": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/FormulaTerm"}},
@@ -1676,6 +1772,7 @@
       "x-since": 14,
       "properties": {
         "type": {"const": "control_bar"},
+        "visible": {"$ref": "#/$defs/BindableBoolean", "x-since": 15, "description": "Whether to show this item. Defaults to true. A binding can read the local view model."},
         "key": {"type": "string", "maxLength": 128},
         "kind": {"$ref": "#/$defs/ControlBarKind"},
         "label": {"type": "string", "maxLength": 80},

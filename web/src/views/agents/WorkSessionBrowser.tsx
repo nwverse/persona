@@ -24,6 +24,8 @@ import { SESSION_LIST_METRICS } from "../../ui/list-metrics";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { PagedSessionList, scrollParent } from "./PagedSessionList";
+import { ListLoading } from "../../ui/ListError";
+import { noteHomeRows, spaceLabel } from "../../lib/space-name";
 
 export interface WorkSessionBrowserProps {
   activeSession?: { machineId: string; sessionId: string };
@@ -156,7 +158,7 @@ function DimensionChoices({ dimension, options, selected, toggle, loading }: {
           {!loading && <span className="tabular-nums text-ink-3">{choice.count}</span>}
         </label>
       ))}
-      {!choices.length && <p className="py-1 text-xs text-ink-3">{loading ? t("sidebar.loading") : copy("no_options")}</p>}
+      {!choices.length && (loading ? <ListLoading /> : <p className="py-1 text-xs text-ink-3">{copy("no_options")}</p>)}
     </div>
   </fieldset>;
 }
@@ -173,7 +175,7 @@ export function WorkSessionRow({ session, name, active, onSelect, now, depth }: 
     event.preventDefault();
     onSelect(session);
   };
-  const project = session.project_name || session.space_name || baseName(session.repo_root || session.cwd) || copy("unknown_project");
+  const project = session.project_name || spaceLabel(session) || baseName(session.repo_root || session.cwd) || copy("unknown_project");
   const harness = session.harness_name || agentLabel(session);
   const byName = session.project_id?.startsWith("name:");
   const preview = session.activity || session.last_text;
@@ -217,7 +219,7 @@ export function WorkSessionBrowser(props: WorkSessionBrowserProps) {
   const machines = useStore((s) => s.machines);
   if (features.includes(WORK_SESSION_DIMENSIONS_FEATURE)) return <DimensionsBrowser {...props} machines={machines} />;
   if (!features.includes(SESSIONS_LIST_FEATURE) && conn === "connecting") {
-    return <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>;
+    return <ListLoading />;
   }
   return <LegacyBrowser {...props} machines={machines} />;
 }
@@ -232,7 +234,7 @@ function LegacyBrowser({ activeSession, machines, onSelect }: WorkSessionBrowser
   return <div className="@container/work-sessions">
     <p className="px-2 pt-2 text-xs text-ink-3">{copy("legacy")}</p>
     <PagedSessionList root={runtimeSessions} path="/sessions" identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity}
-      event="sessions_list" catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} machineOrder={machineOrder} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
+      event="sessions_list" catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} machineOrder={machineOrder} noteRows={noteHomeRows} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
       renderRow={(session) => <WorkSessionRow session={session} name={machineWithHub(session.machine_id, machines)}
         active={activeSession?.machineId === session.machine_id && activeSession.sessionId === session.session_id}
         onSelect={onSelect} now={now} depth={0} />} />
@@ -371,7 +373,7 @@ function DimensionsBrowser({ activeSession, onSelect, machines }: WorkSessionBro
         </div>;
       })}
     </div>
-    {page.loading && <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>}
+    {page.loading && <ListLoading />}
     {page.error && <div className="px-2 py-2"><p role="alert" className="text-xs text-red">{page.error}</p>
       <Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
     {page.loaded && !page.loading && !page.error && !page.rows.length &&

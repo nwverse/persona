@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -246,11 +247,13 @@ func (d *DB) PruneTaskWords(ctx context.Context) error {
 	return err
 }
 
-// TriageTask is one of the owner's open tasks as the triage offers it: a todo of item type task that is not done, with
-// the Agents' sessions it has now.
+// TriageTask is one of the owner's tasks as the triage offers it: a todo that is not a personal one, open while the
+// lines it sorts were written, with the Agents' sessions it has now.
 type TriageTask struct {
 	ID, Title, Notes, Project string
 	UpdatedAt                 time.Time
+	CreatedAt                 time.Time
+	Finished                  time.Time // when it was done; zero while it is open
 	Sessions                  []TriageTaskSession
 }
 
@@ -260,11 +263,27 @@ type TriageTaskSession struct {
 	MachineID, SessionID, Title, Dir string
 }
 
-// OpenTriageTasks are the owner's open tasks, the most recently updated first, at most limit, each with its Agents'
-// sessions that are not released, the latest linked first.
-func (d *DB) OpenTriageTasks(ctx context.Context, limit int) ([]TriageTask, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, updated_at FROM todos
-		WHERE item_type = 'task' AND done_at IS NULL ORDER BY updated_at DESC, id LIMIT $1`, limit)
+// TriageTaskSpan is when the lines a batch sorts were written, for the tasks it offers (TriageTasks): From is the
+// earliest line, To the latest (a little after it, for the task a line made then and there), and OpenedSince, when
+// set, when the run began: a window run offers the tasks its earlier batches opened, made after To.
+type TriageTaskSpan struct {
+	From, To, OpenedSince time.Time
+}
+
+// TriageTasks are the owner's tasks open during span, the most recently updated first, at most limit, each with its
+// Agents' sessions that are not released, the latest linked first. A task is any todo the owner or a client did not
+// mark personal: the to-dos from before item_type was kept have none (#24292), and they are most of the owner's work.
+// It was open during span when it was made by span.To (or since span.OpenedSince) and not done before span.From, so a
+// window in the past is offered the tasks of its time, those done since included.
+func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([]TriageTask, error) {
+	var since *time.Time
+	if !span.OpenedSince.IsZero() {
+		since = &span.OpenedSince
+	}
+	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, updated_at, created_at, done_at FROM todos
+		WHERE item_type IS DISTINCT FROM 'personal' AND (created_at <= $2 OR created_at >= $3)
+			AND (done_at IS NULL OR done_at > $1)
+		ORDER BY updated_at DESC, id LIMIT $4`, span.From, span.To, since, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +291,15 @@ func (d *DB) OpenTriageTasks(ctx context.Context, limit int) ([]TriageTask, erro
 	at := map[string]int{}
 	for rows.Next() {
 		var t TriageTask
-		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt); err != nil {
+		var done *time.Time
+		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt, &t.CreatedAt, &done); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		t.UpdatedAt = t.UpdatedAt.UTC()
+		t.UpdatedAt, t.CreatedAt = t.UpdatedAt.UTC(), t.CreatedAt.UTC()
+		if done != nil {
+			t.Finished = done.UTC()
+		}
 		at[t.ID] = len(out)
 		out = append(out, t)
 	}
@@ -305,9 +328,31 @@ func (d *DB) OpenTriageTasks(ctx context.Context, limit int) ([]TriageTask, erro
 	return out, agents.Err()
 }
 
-// SearchTurnsAround are the turns of the conversation machine/session the chat search index keeps just before its item
-// item (at most before of them, in order) and just after it (at most after); none when the index does not have it.
-func (d *DB) SearchTurnsAround(ctx context.Context, machine, session, item string, before, after int) ([]SearchItemRow, []SearchItemRow, error) {
+// TriageOpenedTaskIDs are the tasks the triage of the owner's words opened itself (task_workspace_tasks), open or
+// not: what a dry run leaves out to measure a window again after a real run, as if that run had opened none (#24292).
+func (d *DB) TriageOpenedTaskIDs(ctx context.Context) ([]string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT task_id FROM task_workspace_tasks ORDER BY task_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// SearchTurnReply is a line's place in the conversation machine/session as the chat search index keeps it: the
+// turns just before item (at most before of them, in order), and its reply: the last replies of the assistant's items
+// after it and before the owner's next message, in order, followed by that next message when there is one (#24292).
+// The item right after a line is often a short "let me look" while the answer comes last. None when the index does
+// not have item.
+func (d *DB) SearchTurnReply(ctx context.Context, machine, session, item string, before, replies int) ([]SearchItemRow, []SearchItemRow, error) {
 	var seq int
 	err := d.pool.QueryRow(ctx, `SELECT seq FROM assistant_search_items WHERE machine_id = $1 AND session_id = $2 AND item_id = $3
 		ORDER BY seq LIMIT 1`, machine, session, item).Scan(&seq)
@@ -324,8 +369,60 @@ func (d *DB) SearchTurnsAround(ctx context.Context, machine, session, item strin
 	}
 	slices.Reverse(prev)
 	next, err := d.searchTurns(ctx, `SELECT seq, item_id, role, ts, body FROM assistant_search_items
-		WHERE machine_id = $1 AND session_id = $2 AND seq > $3 ORDER BY seq LIMIT $4`, machine, session, seq, after)
-	return prev, next, err
+		WHERE machine_id = $1 AND session_id = $2 AND seq > $3 AND role = 'user' ORDER BY seq LIMIT 1`, machine, session, seq)
+	if err != nil {
+		return nil, nil, err
+	}
+	upTo := math.MaxInt32
+	if len(next) > 0 {
+		upTo = next[0].Seq
+	}
+	reply, err := d.searchTurns(ctx, `SELECT seq, item_id, role, ts, body FROM assistant_search_items
+		WHERE machine_id = $1 AND session_id = $2 AND seq > $3 AND seq < $4 AND role = 'assistant' ORDER BY seq DESC LIMIT $5`,
+		machine, session, seq, upTo, replies)
+	if err != nil {
+		return nil, nil, err
+	}
+	slices.Reverse(reply)
+	return prev, append(reply, next...), nil
+}
+
+// laterRowsRead is the most rows SearchLaterTurns reads after a line's next message.
+const laterRowsRead = 400
+
+// SearchLaterTurns is how the conversation machine/session went on after item's reply (#25154): after the owner's
+// next message, the assistant's reply to it (its last item before the owner's message after), then up to exchanges
+// more messages of the owner, each followed by the assistant's last reply to it, in order. None when the owner wrote
+// nothing after item, or the index does not have it.
+func (d *DB) SearchLaterTurns(ctx context.Context, machine, session, item string, exchanges int) ([]SearchItemRow, error) {
+	rows, err := d.searchTurns(ctx, `WITH line AS (SELECT min(seq) AS seq FROM assistant_search_items
+			WHERE machine_id = $1 AND session_id = $2 AND item_id = $3),
+		next AS (SELECT min(x.seq) AS seq FROM assistant_search_items x, line
+			WHERE x.machine_id = $1 AND x.session_id = $2 AND x.seq > line.seq AND x.role = 'user')
+		SELECT x.seq, x.item_id, x.role, x.ts, x.body FROM assistant_search_items x, next
+		WHERE x.machine_id = $1 AND x.session_id = $2 AND x.seq > next.seq ORDER BY x.seq, x.item_id LIMIT $4`,
+		machine, session, item, laterRowsRead)
+	if err != nil {
+		return nil, err
+	}
+	var out []SearchItemRow
+	asked := 0
+	for _, r := range rows {
+		if r.Role == "user" {
+			if asked == exchanges {
+				break
+			}
+			asked++
+			out = append(out, r)
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].Role == "assistant" {
+			out[n-1] = r // only the last item of a reply
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 func (d *DB) searchTurns(ctx context.Context, query string, args ...any) ([]SearchItemRow, error) {

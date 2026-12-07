@@ -84,6 +84,51 @@ type AssistantEntrySource struct {
 // the ledger's tag filter (and its jsonb index) finds a rulebook's entries.
 const RulebookTagPrefix = "rulebook:"
 
+// FactbookTagPrefix is the tag every managed factbook entry carries, "factbook:<book>", mirrored from Fact.Book so the
+// ledger's tag filter finds a managed factbook's entries exactly as it does for rulebooks.
+const FactbookTagPrefix = "factbook:"
+
+// AssistantFactKind is the extension-defined category of one managed fact entry (the wire field "kind"). The hub keeps
+// it opaque: the managed factbook contract is a generic mirror envelope and the hub holds no fact ontology or closed
+// set of categories, so the value stays a length-bounded string and unknown kinds decode and re-encode unchanged.
+type AssistantFactKind string
+
+// AssistantFactValidTime is the optional validity-time block of a managed fact entry ("vt"). Every field is a bounded
+// string: f/t are open or closed interval endpoints (YYYY, YYYY-MM or YYYY-MM-DD), p the precision (day, month, year
+// or unknown) and b the time basis (stated, event, calendar or observed). The hub stores and mirrors the block without
+// interpreting it; the owning extension owns the time semantics.
+type AssistantFactValidTime struct {
+	F string `json:"f,omitempty"`
+	T string `json:"t,omitempty"`
+	P string `json:"p,omitempty"`
+	B string `json:"b,omitempty"`
+}
+
+// AssistantFactEntry is the structured part of a managed factbook entry (type "fact"): one slot of one owner-established
+// managed factbook, mirrored from an extension's own fact log. The JSON names are the extensions' contract
+// (assistant.schema.json). All fields are length-bounded strings (or the nested vt block); the hub validates shape and
+// the book's authorization, never the fact's meaning.
+type AssistantFactEntry struct {
+	// Book is the managed factbook slug the owner set up (assistant setting assistant.factbooks); required and slug-shaped.
+	Book string `json:"book"`
+	// Slot is the stable slot key within the book (for example a namespaced subject/predicate key).
+	Slot string `json:"slot,omitempty"`
+	// Kind is the extension-defined fact category.
+	Kind AssistantFactKind `json:"kind,omitempty"`
+	// Value is the slot's current or event value as the extension publishes it.
+	Value string `json:"value,omitempty"`
+	// Qual is the optional qualification or qualifier that scopes the value.
+	Qual string `json:"qual,omitempty"`
+	// VT is the optional validity-time block.
+	VT *AssistantFactValidTime `json:"vt,omitempty"`
+	// Ch is the optional channel marker (how the fact was observed).
+	Ch string `json:"ch,omitempty"`
+	// Fp is the event fingerprint / deduplication key of an append-only fact event.
+	Fp string `json:"fp,omitempty"`
+	// Schema is the optional version marker of the fact sub-structure.
+	Schema string `json:"schema,omitempty"`
+}
+
 // AssistantEntryRule is the structured part of a managed rulebook entry (type "rule"): which rulebook, its stable key,
 // its group and how it is ordered and shown. The JSON names are the extensions' contract (assistant.schema.json).
 type AssistantEntryRule struct {
@@ -103,6 +148,98 @@ type AssistantEntryScope struct {
 	Machine  []string `json:"machine"`
 	Project  []string `json:"project"`
 	Personal bool     `json:"personal"`
+}
+
+// AssistantEntryApplicabilityMode is the three-way value of one applicability
+// dimension of a memory extension entry (H1; schema/extension/memory.schema.json
+// "MemoryApplicabilityMode"): limited names the places, actors or window the
+// entry is for; any states the dimension is unrestricted; unstated means the
+// entry never says how far it reaches, so the hub neither narrows it to its
+// origin nor widens it to global.
+type AssistantEntryApplicabilityMode string
+
+const (
+	AssistantEntryApplicabilityLimited  AssistantEntryApplicabilityMode = "limited"
+	AssistantEntryApplicabilityAny      AssistantEntryApplicabilityMode = "any"
+	AssistantEntryApplicabilityUnstated AssistantEntryApplicabilityMode = "unstated"
+)
+
+// Valid reports whether m is one of the three applicability modes. Unknown
+// strings still decode and re-encode unchanged: Valid only classifies, and the
+// memory source's per-entry validation drops an entry whose block uses one.
+func (m AssistantEntryApplicabilityMode) Valid() bool {
+	switch m {
+	case AssistantEntryApplicabilityLimited, AssistantEntryApplicabilityAny, AssistantEntryApplicabilityUnstated:
+		return true
+	}
+	return false
+}
+
+// AssistantEntryPlaceKind is one level of the wide-to-narrow applicability
+// line: the product/system, a space, a project or workspace, or one task.
+type AssistantEntryPlaceKind string
+
+const (
+	AssistantEntryPlaceSystem  AssistantEntryPlaceKind = "system"
+	AssistantEntryPlaceSpace   AssistantEntryPlaceKind = "space"
+	AssistantEntryPlaceProject AssistantEntryPlaceKind = "project"
+	AssistantEntryPlaceTask    AssistantEntryPlaceKind = "task"
+)
+
+// Valid reports whether k names a place level.
+func (k AssistantEntryPlaceKind) Valid() bool {
+	switch k {
+	case AssistantEntryPlaceSystem, AssistantEntryPlaceSpace, AssistantEntryPlaceProject, AssistantEntryPlaceTask:
+		return true
+	}
+	return false
+}
+
+// AssistantEntryPlaceID names one place on the applicability line (a system,
+// space slug, project/workspace or task id). Opaque: never parsed.
+type AssistantEntryPlaceID string
+
+// AssistantEntryPlace is one place on the applicability line. ID is the stable
+// slug or id the assembly compares against the conversation's facts; Name is the
+// human-readable name rendered with the entry.
+type AssistantEntryPlace struct {
+	Kind AssistantEntryPlaceKind `json:"kind"`
+	ID   AssistantEntryPlaceID   `json:"id"`
+	Name string                  `json:"name,omitempty"`
+}
+
+// AssistantEntryWhere is the "where" applicability block: Mode is the three-way
+// value, Places the set of places the entry was said in or used at, and
+// Excluded the places the owner corrected as not applicable.
+type AssistantEntryWhere struct {
+	Mode     AssistantEntryApplicabilityMode `json:"mode"`
+	Places   []AssistantEntryPlace           `json:"places,omitempty"`
+	Excluded []AssistantEntryPlace           `json:"excluded,omitempty"`
+}
+
+// AssistantEntryWho is the "who" applicability block: the actor roles the entry
+// is for (main conversation, direction supervisor, dispatched worker,
+// background processing).
+type AssistantEntryWho struct {
+	Mode      AssistantEntryApplicabilityMode `json:"mode"`
+	Executors []string                        `json:"executors,omitempty"`
+}
+
+// AssistantEntryWhenEnd is the end of a validity window: a calendar date at
+// day/month/year precision, or an event that closes the window (todo_closed).
+type AssistantEntryWhenEnd struct {
+	Date  string `json:"date,omitempty"`
+	Event string `json:"event,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+	Label string `json:"label,omitempty"`
+}
+
+// AssistantEntryWhen is the "when" applicability block: the entry's own
+// validity window with a start and an optional end.
+type AssistantEntryWhen struct {
+	Mode  AssistantEntryApplicabilityMode `json:"mode"`
+	Start string                          `json:"start,omitempty"`
+	End   *AssistantEntryWhenEnd          `json:"end,omitempty"`
 }
 
 // AssistantEntryDecision keeps unknown reversibility distinct from an explicit no.
@@ -138,8 +275,18 @@ type AssistantEntry struct {
 	Tag        []string                `json:"tag"`
 	Decision   *AssistantEntryDecision `json:"decision,omitempty"`
 	Rule       *AssistantEntryRule     `json:"rule,omitempty"`
+	// Fact is the structured part of a managed factbook entry (type "fact"); absent on every legacy entry.
+	Fact *AssistantFactEntry `json:"fact,omitempty"`
 	// ExtID is the publishing extension's own id for the entry (a managed rulebook entry's stable reference).
 	ExtID AssistantEntryExtID `json:"ext_id,omitempty"`
+	// Where, Who and When are the optional applicability triple of a memory
+	// extension entry (H1 protocol layer; schema/extension/memory.schema.json).
+	// Absent on every legacy entry, so the zero wire and every entry that does
+	// not carry the blocks encode byte-identically; the assembler does not
+	// filter or rewrite on them until the H2 assembly check.
+	Where *AssistantEntryWhere `json:"where,omitempty"`
+	Who   *AssistantEntryWho   `json:"who,omitempty"`
+	When  *AssistantEntryWhen  `json:"when,omitempty"`
 }
 
 // MarshalJSON keeps the ledger entry's original wire bytes: every field in
@@ -168,7 +315,11 @@ func (e AssistantEntry) MarshalJSON() ([]byte, error) {
 		Tag         []string                `json:"tag"`
 		Decision    *AssistantEntryDecision `json:"decision,omitempty"`
 		Rule        *AssistantEntryRule     `json:"rule,omitempty"`
+		Fact        *AssistantFactEntry     `json:"fact,omitempty"`
 		ExtID       AssistantEntryExtID     `json:"ext_id,omitempty"`
+		Where       *AssistantEntryWhere    `json:"where,omitempty"`
+		Who         *AssistantEntryWho      `json:"who,omitempty"`
+		When        *AssistantEntryWhen     `json:"when,omitempty"`
 	}
 	var expires *time.Time
 	if !e.ExpiresAt.IsZero() {
@@ -194,7 +345,11 @@ func (e AssistantEntry) MarshalJSON() ([]byte, error) {
 		Tag:         e.Tag,
 		Decision:    e.Decision,
 		Rule:        e.Rule,
+		Fact:        e.Fact,
 		ExtID:       e.ExtID,
+		Where:       e.Where,
+		Who:         e.Who,
+		When:        e.When,
 	})
 }
 
@@ -312,4 +467,6 @@ type AssistantEntriesChanged struct {
 	Status   AssistantEntryStatus `json:"status"`
 	// Rulebook is the managed rulebook the changed entry belongs to; empty for any other entry.
 	Rulebook string `json:"rulebook,omitempty"`
+	// Factbook is the managed factbook the changed fact entry belongs to; empty for any other entry.
+	Factbook string `json:"factbook,omitempty"`
 }

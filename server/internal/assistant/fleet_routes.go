@@ -172,7 +172,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			return
 		}
 		s.markSeen(r.Context(), m.ID, r.PathValue("sid"))
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": true})
 	})
 	mux.Handle("/", next)
 	return mux
@@ -301,8 +301,13 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			// (sessionBusy, waitTurnEnd, a repair's end) read the manager's, as the lists have it.
 			if d, found := s.decoratedSession(m.ID, a.SessionID); found {
 				sess.State, sess.PendingInteractions, sess.StateSince = d.State, d.PendingInteractions, d.StateSince
+			} else if s.sessionHiddenByHubDeletion(m.ID, sess) {
+				sess, ok = proto.Session{}, false
 			}
-			s.applyAssistantRewindSwitch(ctx, &sess)
+			if ok {
+				clearStoppedAgentFromAssistant(&sess)
+				s.applyAssistantRewindSwitch(ctx, &sess)
+			}
 		}
 		out, err := json.Marshal(map[string]any{"session": sess, "ok": ok})
 		return out, true, err
@@ -321,7 +326,7 @@ func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string
 		return proto.Session{}, false
 	}
 	if !sess.LogicalPlaceholder {
-		sess.Assistant = m.isAssistant(sess)
+		sess.Assistant = m.isAssistant(sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
 	}
 	if sess.Assistant && sess.Space == "" {
 		if sess.LogicalPlaceholder {

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -253,6 +254,12 @@ type SendParams struct {
 	// OriginDeviceID is the hub-authenticated paired device ID (for example "dev_...") that sent this message, or
 	// "" when not sent by a paired user device. Set by the hub from verified credentials, never from request body.
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
+	// Caller carries hub-verified device ownership metadata for enrolled-device
+	// human turns (never Submission). Older hubs omit it.
+	Caller *devicewire.Caller `json:"caller,omitempty"`
+	// ShareTurnToken is a center-hub-issued short-lived token bound to this
+	// conversation turn for pending-claim delegation verification.
+	ShareTurnToken string `json:"share_turn_token,omitempty"`
 }
 
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
@@ -272,6 +279,11 @@ type KeepUndeliveredParams struct {
 	// nothing was typed, so the message is simply sent again. The original start, not when the connection ended,
 	// covers a slow first attempt.
 	TriedAt time.Time `json:"tried_at,omitempty"`
+	// Blocker, BackgroundTasks and BackgroundTasksCount carry structured detail when CodeConversationBusy refused a
+	// message solely because background tasks or monitors remain running after the turn ended.
+	Blocker              proto.UndeliveredBlocker       `json:"blocker,omitempty"`
+	BackgroundTasks      []proto.BlockingBackgroundTask `json:"background_tasks,omitempty"`
+	BackgroundTasksCount int                            `json:"background_tasks_count,omitempty"`
 }
 
 // KeepUndeliveredResult carries the message kept for later delivery.

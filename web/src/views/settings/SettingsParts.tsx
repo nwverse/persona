@@ -22,6 +22,7 @@ export const CompactRowHints = createContext(false);
 
 export function Group({
   title,
+  tocTitle,
   footer,
   children,
   right,
@@ -29,6 +30,8 @@ export function Group({
   toc = true,
 }: {
   title?: React.ReactNode;
+  /** Optional override label registered in SettingsToc when autoGroupToc is active (defaults to rendered title text). */
+  tocTitle?: string;
   footer?: React.ReactNode;
   children: React.ReactNode;
   right?: React.ReactNode;
@@ -39,17 +42,19 @@ export function Group({
   const fallbackId = useId();
   const sectionRef = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const hasTocTitle = title != null || Boolean(tocTitle?.trim());
   const { mode, autoGroupToc } = useTocItem(
     anchor ? `group-${anchor}-${fallbackId}` : `group-${fallbackId}`,
     sectionRef,
     titleRef,
-    toc && title != null,
+    toc && hasTocTitle,
     title,
+    tocTitle,
   );
   return (
     <section
       ref={sectionRef}
-      className={cx("mb-6", autoGroupToc && toc && title != null && (mode === "pills" ? "scroll-mt-14" : "scroll-mt-6"))}
+      className={cx("mb-6", autoGroupToc && toc && hasTocTitle && (mode === "pills" ? "scroll-mt-14" : "scroll-mt-6"))}
       data-group=""
       data-settings-group={anchor}
     >
@@ -169,7 +174,7 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([t
 
 /** `wrapHint`: the hint wraps onto more lines instead of being cut at one (a sentence that says what the row does).
  *  `anchor`: the row's `data-settings-row`, where a settings search result (settings/search.ts) scrolls to. */
-export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrapValue, stackOnNarrow, anchor }: { label: React.ReactNode; hint?: React.ReactNode; children?: React.ReactNode; onClick?: () => void; mono?: boolean; icon?: IconName; wrapHint?: boolean; wrapValue?: boolean; stackOnNarrow?: boolean; anchor?: string }) {
+export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrapValue, stackOnNarrow, wrapLabel, anchor }: { label: React.ReactNode; hint?: React.ReactNode; children?: React.ReactNode; onClick?: () => void; mono?: boolean; icon?: IconName; wrapHint?: boolean; wrapValue?: boolean; stackOnNarrow?: boolean; wrapLabel?: boolean; anchor?: string }) {
   const inPanel = useContext(HintsInPanel);
   const compactHints = useContext(CompactRowHints);
   const wraps = wrapHint && !inPanel && !compactHints;
@@ -182,7 +187,7 @@ export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrap
         </span>
       )}
       <div className="min-w-0 flex-1">
-        <div data-row-label="" className="truncate text-meta text-ink">{label}</div>
+        <div data-row-label="" className={cx("text-meta text-ink", wrapLabel ? "whitespace-normal leading-snug" : "truncate")}>{label}</div>
         {hint && (
           <div
             data-row-hint=""

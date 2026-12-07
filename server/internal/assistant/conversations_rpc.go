@@ -8,12 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -48,19 +49,19 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 	decode := func(out any) error { return strictParams(method, params, out) }
 	switch method {
 	case assistantwire.MethodExtensionTrustForget: // an extension was removed (extension_trust.go)
-		return handleAssistantRequest(ctx, assistantwire.ExtensionTrustForgetMethod, decode, func(ctx context.Context, p assistantwire.ExtensionTrustForget) (buswire.None, error) {
+		return models.HandleAssistantRequest(ctx, assistantwire.ExtensionTrustForgetMethod, decode, func(ctx context.Context, p assistantwire.ExtensionTrustForget) (buswire.None, error) {
 			return buswire.None{}, s.forgetExtensionTrust(ctx, p.Extension)
 		})
 	case assistantwire.MethodAssistantExtensionRead: // one of them for an extension the extension manager names
-		return handleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
 	case assistantwire.MethodAssistantConversations:
-		return handleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
 	case assistantwire.MethodAssistantMessages:
-		return handleAssistantRequest(ctx, assistantwire.AssistantMessagesMethod, decode, s.extensionMessages)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMessagesMethod, decode, s.extensionMessages)
 	case assistantwire.MethodAssistantEntriesList:
-		return handleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
 	case assistantwire.MethodAssistantMemory:
-		return handleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
 	}
 	return nil, false, nil
 }
@@ -134,21 +135,15 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 	if err != nil {
 		return nil, "", conversationsCallError(err)
 	}
-	seen := map[[2]string]bool{}
 	var out []proto.Session
 	addList := func(machine string, list []proto.Session) {
 		for _, c := range list {
 			mid := cmp.Or(c.MachineID, machine)
-			key := [2]string{s.canonical(mid), c.SessionID}
-			if seen[key] {
-				continue
-			}
 			if !c.Assistant || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, mid, c.SessionID) ||
 				s.extensionHidesConversation(ctx, c) {
 				continue
 			}
 			c.MachineID = mid
-			seen[key] = true
 			out = append(out, c)
 		}
 	}
@@ -163,7 +158,7 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 			addList(mid, extra)
 		}
 	}
-	return out, here.Main, nil
+	return s.dedupeAssistantConversations(here, out), here.Main, nil
 }
 
 func conversationsCallError(err error) error {
@@ -198,39 +193,36 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 	if err != nil {
 		return out, err
 	}
+	// The live inventory is bounded by the node's 7-day / 100-conversation offline caps and skips Codex's
+	// archived_sessions; conversationhistory adds the node's assistant history window for older or archived
+	// requests and owns the wire mapping, sort and offset paging (the assistant root ratchet stays closed).
+	return conversationhistory.Run(ctx, s.conversationHistoryOptions(ctx, p.IncludeArchived).Read(since, until, p.Limit, p.Offset, main), list), nil
+}
+
+// conversationHistoryOptions builds the injected callbacks the conversationhistory package needs from the
+// Service's live state; keeping them here avoids an import cycle on root-package origin types.
+func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
+	here := s.settings(ctx)
+	machines := []string{here.MachineID}
+	primary := s.canonical(here.MachineID)
+	for _, mid := range s.assistantMachines(ctx, here) {
+		if canon := s.canonical(mid); canon != "" && canon != primary {
+			machines = append(machines, mid)
+		}
+	}
 	origins, _ := s.conversationOrigins()
-	var hits []assistantwire.AssistantConversation
-	for _, c := range list {
-		if c.UpdatedAt.Before(since) {
-			continue
-		}
-		_, started := s.titleOf(c.SessionID)
-		if !until.IsZero() && !started.IsZero() && !started.Before(until) {
-			continue
-		}
-		e := assistantwire.AssistantConversation{ID: c.SessionID, Title: ownTitle(c), Main: c.SessionID == main, Archived: c.Archived,
-			Origin: c.Origin, Updated: c.UpdatedAt}
-		if o, ok := origins[c.SessionID]; ok && e.Origin == "" {
-			e.Origin = o.origin
-		}
-		if e.Origin == "" {
-			e.Origin = OriginUser // what the hub cannot tell is the user's (origins.go)
-		}
-		if !started.IsZero() {
-			e.Started = &started
-		}
-		hits = append(hits, e)
-	}
-	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Updated.After(hits[j].Updated) })
-	out.Total = len(hits)
-	if p.Offset < len(hits) {
-		end := min(p.Offset+p.Limit, len(hits))
-		out.Items = hits[p.Offset:end]
-		if end < len(hits) {
-			out.NextOffset = &end
-		}
-	}
-	return out, nil
+	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(
+		func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
+		func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
+		s.isArchived,
+		func(ctx context.Context, machine, id string) bool {
+			_, ok, err := s.deletedConversation(ctx, machine, id)
+			return err == nil && ok
+		},
+	).Book(
+		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
+		func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
+	).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 
 // ownTitle is the conversation's title, "" while it has none (the node then gives the directory's name or Claude
@@ -271,14 +263,10 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if err != nil {
 		return out, err
 	}
-	var c *proto.Session
-	for i := range list {
-		if list[i].SessionID == p.ID {
-			c = &list[i]
-			break
-		}
-	}
-	if c == nil {
+	// Find covers the live inventory plus the B4 history window, so conversations older than the live cap or
+	// in Codex archived_sessions are still readable through assistant.messages.
+	c, err := conversationhistory.Find(ctx, s.conversationHistoryOptions(ctx, true), list, p.ID)
+	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
 	}
 	after := 0

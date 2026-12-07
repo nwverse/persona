@@ -378,17 +378,16 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 		if err != nil {
 			return err
 		}
-		kept := s.conversationKeptPages(ctx, machine, id)
-		// The deletion's transaction moves the pages it kept to Recently removed (db.RemoveConversationAssistantPagesTx).
-		if err := durable.PutConversationDeletion(ctx, machine, id, raw); err != nil {
+		kept, err := s.viewsComp().DeleteConversationPages(ctx, durable, machine, id, raw)
+		if err != nil {
 			return err
 		}
 		s.refreshDurableConversationDeletion(ctx, machine, id, row)
 		for i, page := range kept {
 			if i == 0 {
-				s.pagesListChanged(ctx)
+				s.viewsComp().PagesListChanged(ctx)
 			}
-			s.pageChanged(page, pageContent)
+			s.viewsComp().PageConversationRemoved(ctx, page)
 		}
 		return nil
 	}

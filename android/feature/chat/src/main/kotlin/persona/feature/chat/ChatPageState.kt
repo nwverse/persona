@@ -100,10 +100,7 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val taskTodosState = (tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<persona.core.contracts.Todo>()) })
         .collectAsStateWithLifecycle()
     val taskTodos by taskTodosState
-    val taskKeys = remember(taskTodos, key) {
-        taskTodos.filter { it.origin == key.sessionId && it.doneAt == null }
-            .flatMap { t -> t.activeAgents.map { GroupKeys.key(SessionKey(it.machineId, it.sessionId), GroupKeys.namespaceOf(key.machineId)) } }.toSet()
-    }
+    val taskKeys = remember(taskTodos, key) { persona.core.domain.tasks.conversationTaskKeys(taskTodos, key) }
     val taskAgentSessionsState = (tasks?.agentSessions ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptyMap<SessionKey, Session>())
     }).collectAsStateWithLifecycle()
@@ -365,6 +362,10 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
                 persona.core.domain.tasks.AssistantTaskCards.backgroundFeed(feed, inlineRecords)))
         } else persona.core.domain.tasks.AssistantConversation(projection.lines, emptyList())
     }
+    DisposableEffect(key.sessionId, tasks) {
+        tasks?.retainConversation(key.sessionId)
+        onDispose { tasks?.releaseConversation(key.sessionId) }
+    }
     LaunchedEffect(key, tasks) { tasks?.load(key.sessionId); tasks?.loadTodayIfMain(key.sessionId) }
     // Glass draws the subagents a subagent launched as task cards of their own among the steps, by when they started
     // (#5045, DESIGN_SYSTEM.md 4.7 "Task cards"); Brief and Board do not.
@@ -529,7 +530,7 @@ internal fun rememberChatPageReader(key: SessionKey, repository: ChatRepository,
     val newestVisibleItemState = remember {
         derivedStateOf {
             list.layoutInfo.visibleItemsInfo.mapNotNull { visible ->
-                currentLinesByKey[visible.key]?.lastItem()
+                currentLinesByKey[transcriptLineKey(visible.key)]?.lastItem()
             }.maxWithOrNull(chatItemOrder)
         }
     }
@@ -961,7 +962,8 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
     requests: List<Interaction>, messages: List<OutboxMessage>, statusSheet: Boolean, overlay: Boolean, terminalHelp: Boolean,
     taskPageVisible: Boolean, fullText: String?, linkVisible: Boolean, chatList: ChatListState, search: ChatSearchState,
     foldsHeader: Boolean, headerFold: ChatHeaderFold, lines: List<ChatLine>, lifecycle: Lifecycle.State, lastUserId: String?,
-    personaGlass: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, earlierKeys: List<String>): ChatPageListKeys {
+    personaGlass: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, undeliveredKeys: List<String>,
+    earlierKeys: List<String>): ChatPageListKeys {
     val requestIds = remember(requests) { requests.map { it.id }.toSet() }
     LaunchedEffect(headerFold, requestIds) { if (foldsHeader) headerFold.requests(requestIds) }
     LaunchedEffect(headerFold, chrome.covered) { if (!chrome.covered) headerFold.open() }
@@ -983,10 +985,11 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
         else null
     // The list's keys from the bottom (reverse layout): the tail rows, the outbox's bubbles still on their way, that day,
     // then the lines, each with the failed sends written before it just above it (#2769).
-    val listKeys = remember(lines, placed, heldRows, tailRows, pendingDay != null, earlierKeys) {
+    val listKeys = remember(lines, placed, heldRows, tailRows, undeliveredKeys, pendingDay != null, earlierKeys) {
         buildList {
             addAll(tailRows)
             heldRows.asReversed().forEach { add("held-${it.id}") }
+            addAll(undeliveredKeys)
             placed.rest.asReversed().forEach { add("outbox-${it.clientMessageId}") }
             if (pendingDay != null) add(PENDING_DAY_ROW)
             for (line in lines) {

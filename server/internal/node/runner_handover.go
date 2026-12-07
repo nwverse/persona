@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
@@ -26,11 +27,11 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
 
-// Runner handover across node processes (docs/operations/node-update.md "Runner adoption"). With
-// PERSONA_NODE_RUNNER_HOST=1 a headless Claude conversation runs in a detached runner process. A resident node that
-// execs into an update hands those runners to the next image instead of stopping them, and the next image takes them
-// over, both through the one handover state machine (sessionhost/handover: Freeze, Snapshot, Spawn, Reattach & Verify,
-// then Commit or Rollback) over the stdio session host (runnerSessionHost), with a runtime adapter per runtime
+// Runner handover across node processes (docs/operations/node-update.md "Runner adoption"). Every headless
+// conversation runs in a detached runner process owned by the session host: a resident node that execs into an
+// update hands those runners to the next image instead of stopping them, and the next image takes them over, both
+// through the one handover state machine (sessionhost/handover: Freeze, Snapshot, Spawn, Reattach & Verify, then
+// Commit or Rollback) over the stdio session host (runnerSessionHost), with a runtime adapter per runtime
 // (runnerRuntime) for what the host does not know:
 //
 //   - A hot update's exit (ArmRunnerHandover, then assistantKeeper.stopAll) runs Coordinator.Run: the snapshot stage
@@ -49,7 +50,10 @@ import (
 //     node.update.confirm refused until the handover is complete (runnerHandoverConfirmable). The handover's own
 //     report is handoverReport.
 //
-// With the switch off nothing here runs except the startup sweep, which reclaims every runner as before.
+// The exit handover is gated only by the real platform capability (handoverPlatformSupported) and the Windows
+// breakaway fail-closed check (runnerBreakaway); there is no local on/off switch. When the gate is closed the
+// startup sweep still reclaims every runner as before and the node announces no session-host capability, so the hub
+// keeps the legacy deployment.
 
 // runnerHandoverWithin bounds how long a hot exit waits for the line readers to finish the lines they hold.
 var runnerHandoverWithin = 3 * time.Second
@@ -76,40 +80,41 @@ type runnerRecord struct {
 	RunnerPID   int    `json:"runner_pid"`
 	RunnerStart string `json:"runner_start"`
 	// LastSeq is the last runner sequence the recording process applied; the next one replays from after it.
-	LastSeq        uint64            `json:"last_seq"`
-	Launcher       string            `json:"launcher"`
-	Cwd            string            `json:"cwd"`
-	Born           time.Time         `json:"born"`
-	LastActive     time.Time         `json:"last_active"`
-	Mode           string            `json:"mode,omitempty"`
-	Effort         string            `json:"effort,omitempty"`
-	Model          modelExecution    `json:"model"`
-	Fingerprint    string            `json:"fingerprint,omitempty"`
-	ProcKey        string            `json:"proc_key,omitempty"`
-	Instructions   string            `json:"instructions,omitempty"`
-	CanBypass      bool              `json:"can_bypass,omitempty"`
-	Busy           bool              `json:"busy,omitempty"`
-	FinalMessage   bool              `json:"final_message,omitempty"`
-	Context        int               `json:"context,omitempty"`
-	CompactIdleAt  int               `json:"compact_idle_at,omitempty"`
-	DeclaredWindow int               `json:"declared_window,omitempty"`
-	Tasks          []string          `json:"tasks,omitempty"`
-	TasksObserved  bool              `json:"tasks_observed,omitempty"`
-	PersonaMCPOnly bool              `json:"persona_mcp_only,omitempty"`
-	Categories     string            `json:"categories,omitempty"`
-	CategoriesSet  bool              `json:"categories_known,omitempty"`
-	Guest          bool              `json:"guest,omitempty"`
-	Origin         string            `json:"origin,omitempty"`
-	Endpoint       string            `json:"endpoint,omitempty"`
-	ClaudeVersion  string            `json:"claude_version,omitempty"`
-	ReplyModel     string            `json:"reply_model,omitempty"`
-	Partial        string            `json:"partial,omitempty"`
-	InitSeen       bool              `json:"init_seen,omitempty"`
-	Lifecycle      bool              `json:"lifecycle,omitempty"`
-	TUI            bool              `json:"tui,omitempty"`
-	CacheBase      string            `json:"cache_base,omitempty"`
-	Gate           bool              `json:"gate,omitempty"`
-	Leases         []runnerGateLease `json:"leases,omitempty"`
+	LastSeq         uint64                        `json:"last_seq"`
+	Launcher        string                        `json:"launcher"`
+	Cwd             string                        `json:"cwd"`
+	Born            time.Time                     `json:"born"`
+	LastActive      time.Time                     `json:"last_active"`
+	Mode            string                        `json:"mode,omitempty"`
+	Effort          string                        `json:"effort,omitempty"`
+	Model           modelExecution                `json:"model"`
+	Fingerprint     string                        `json:"fingerprint,omitempty"`
+	ProcKey         string                        `json:"proc_key,omitempty"`
+	SupervisionRole assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
+	Instructions    string                        `json:"instructions,omitempty"`
+	CanBypass       bool                          `json:"can_bypass,omitempty"`
+	Busy            bool                          `json:"busy,omitempty"`
+	FinalMessage    bool                          `json:"final_message,omitempty"`
+	Context         int                           `json:"context,omitempty"`
+	CompactIdleAt   int                           `json:"compact_idle_at,omitempty"`
+	DeclaredWindow  int                           `json:"declared_window,omitempty"`
+	Tasks           []string                      `json:"tasks,omitempty"`
+	TasksObserved   bool                          `json:"tasks_observed,omitempty"`
+	PersonaMCPOnly  bool                          `json:"persona_mcp_only,omitempty"`
+	Categories      string                        `json:"categories,omitempty"`
+	CategoriesSet   bool                          `json:"categories_known,omitempty"`
+	Guest           bool                          `json:"guest,omitempty"`
+	Origin          string                        `json:"origin,omitempty"`
+	Endpoint        string                        `json:"endpoint,omitempty"`
+	ClaudeVersion   string                        `json:"claude_version,omitempty"`
+	ReplyModel      string                        `json:"reply_model,omitempty"`
+	Partial         string                        `json:"partial,omitempty"`
+	InitSeen        bool                          `json:"init_seen,omitempty"`
+	Lifecycle       bool                          `json:"lifecycle,omitempty"`
+	TUI             bool                          `json:"tui,omitempty"`
+	CacheBase       string                        `json:"cache_base,omitempty"`
+	Gate            bool                          `json:"gate,omitempty"`
+	Leases          []runnerGateLease             `json:"leases,omitempty"`
 }
 
 // runnerRecords serializes record writes and removals in this process, and remembers what was last written.
@@ -139,12 +144,14 @@ func writeRunnerRecord(dataDir string, rec runnerRecord, still func() bool) erro
 	return nil
 }
 
-// retireRunnerRecord removes conv's record: its runner ended in this process.
+// retireRunnerRecord removes conv's record, a conversation's or a companion's: its runner ended in this process.
 func retireRunnerRecord(dataDir, conv string) {
 	runnerRecords.Lock()
 	defer runnerRecords.Unlock()
 	delete(runnerRecords.written, conv)
+	delete(runnerRecords.written, companionRecordKey(conv))
 	_ = os.Remove(runnerRecordPath(dataDir, conv))
+	_ = os.Remove(companionRecordPath(dataDir, conv))
 }
 
 // writePrivateFile replaces path atomically with data, readable by this account only.
@@ -218,11 +225,12 @@ var handoverPlatformSupported = ResidentHandoverSupported || SpawnHandoverSuppor
 // process never changes job, so it is checked once. A variable so tests can stand for an outdated supervisor.
 var runnerBreakaway = sync.OnceValue(osproc.CheckRunnerBreakaway)
 
-// runnerHandoverPossible: this process hands runner-hosted conversations over on a hot exit. It is the one gate of
-// the exit handover: the update commit (announcesHotUpdate), the capabilities that tell the hub (node_hot_update_v1,
-// session_host_v1), the exit itself (ArmRunnerHandover) and the startup adoption all read it.
+// runnerHandoverPossible reports whether this process hands runner-hosted conversations over on a hot exit. It is
+// the one gate of the exit handover: the update commit (announcesHotUpdate), the capability that tells the hub
+// (session_host_v1), the exit itself (ArmRunnerHandover) and the startup adoption all read it. The platform must
+// hand sessions over at the exit and the supervisor must let runners break away from its job (fail-closed).
 func runnerHandoverPossible() bool {
-	return runnerHostingEnabled() && handoverPlatformSupported && runnerBreakaway() == nil
+	return handoverPlatformSupported && runnerBreakaway() == nil
 }
 
 // snapshot is p's record now, with cursor as its applied sequence.
@@ -234,6 +242,7 @@ func (p *assistantProc) snapshot(cursor uint64, gp *gateProxy) runnerRecord {
 	p.mu.Lock()
 	rec.LastActive = p.lastActive.UTC()
 	rec.Mode, rec.Effort, rec.Model, rec.Fingerprint, rec.ProcKey = p.mode, p.effort, p.model, p.fingerprint, p.procKey
+	rec.SupervisionRole = p.model.SupervisionRole
 	rec.Instructions, rec.CanBypass, rec.Busy, rec.FinalMessage = p.instructions, p.canBypass, p.busy, p.finalMessage
 	rec.Context, rec.CompactIdleAt, rec.DeclaredWindow = p.context, p.compactIdleAt, p.declaredWindow
 	rec.Tasks, rec.TasksObserved = slices.Clone(p.tasks), p.tasksObserved
@@ -248,7 +257,8 @@ func (p *assistantProc) snapshot(cursor uint64, gp *gateProxy) runnerRecord {
 }
 
 // recordRunners keeps the handover records of this process's runner-hosted conversations current until ctx ends. The
-// resident runs it beside its connections (AttachWithTransport); without the switch it records nothing.
+// resident runs it beside its connections (AttachWithTransport); when the exit handover gate is closed the periodic
+// records are not written (the startup sweep reclaims the runners instead).
 func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 	tick := time.NewTicker(runnerRecordEvery)
 	defer tick.Stop()
@@ -263,6 +273,7 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 		runnerHandover.Unlock()
 		if runnerHandoverPossible() && !frozen {
 			recordRunnersOnce(keeper)
+			recordCompanionsOnce() // sessionhost_external.go
 		}
 	}
 }
@@ -393,7 +404,7 @@ func recordHotCommit(dataDir, id, target, from string) error {
 
 // ArmRunnerHandover makes the resident's coming exit a hot one: the keeper hands runner-hosted conversations to the
 // next image instead of stopping them. updateID is the committed update ("" for a deployment restart). Nothing happens
-// with runner hosting off.
+// when the exit handover gate is closed (runnerHandoverPossible).
 func ArmRunnerHandover(updateID string) {
 	if !runnerHandoverPossible() {
 		return
@@ -615,8 +626,16 @@ func (h runnerSessionHost) Launch(ctx context.Context, spec sessionhost.LaunchSp
 	return sessionhost.Ref{Conv: spec.Conv, Impl: sessionhost.ImplNodeRunner}, nil
 }
 
+// List is every session the runners hold, each with its role from the runtime its runner recorded: a runner whose
+// runtime is a companion's (companionRuntime) is a companion entry. The role is part of an entry's identity in the
+// handover's verification, so it must come from the same host fact on both sides of a handover: the snapshot a hot exit
+// writes and the list the node that takes it over checks against it.
 func (h runnerSessionHost) List(ctx context.Context) ([]sessionhost.Hosted, error) {
-	return noderunner.List(ctx, h.dataDir)
+	listed, err := noderunner.List(ctx, h.dataDir)
+	for i := range listed {
+		listed[i].Companion = companionRuntime(listed[i].Runtime)
+	}
+	return listed, err
 }
 
 func (h runnerSessionHost) Attach(ctx context.Context, ref sessionhost.Ref, cursor sessionhost.Cursor) (sessionhost.Stream, error) {
@@ -903,6 +922,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	if rec.CacheBase != "" {
 		cacheProxy = &runnerCache{process: runner, base: rec.CacheBase}
 	}
+	rec.Model.SupervisionRole = rec.SupervisionRole
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: rec.Launcher, cwd: rec.Cwd, cmd: cmd, stdin: runner,
 		exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive,
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
@@ -965,12 +985,12 @@ func readRunnerRecords(dataDir string, logf func(string, ...any)) map[string]leg
 }
 
 // AdoptOrReclaimRunners runs once when a resident node starts, before it serves anything and while it owns no runner
-// (nodecmd runResident). With runner hosting on and resident handover supported, the generation an earlier node
-// process handed over (or, without one, the generation importLegacyRunnerRecords makes of its records) is kept for
-// the first connection's Node to take over; everything else under the runner directory is reclaimed as before
-// (#19899). With the switch off or without resident handover support, every runner is reclaimed, every record dropped
-// and any generation left closed. version is this image's: a hot update's transaction is resumed and reported only by
-// the image it targeted.
+// (nodecmd runResident). When the exit handover gate is open, the generation an earlier node process handed over
+// (or, without one, the generation importLegacyRunnerRecords makes of its records) is kept for the first connection's
+// Node to take over; everything else under the runner directory is reclaimed as before (#19899). When the gate is
+// closed (a platform without exit handover or a supervisor that forbids breakaway), every runner is reclaimed, every
+// record dropped and any generation left closed. version is this image's: a hot update's transaction is resumed and
+// reported only by the image it targeted.
 func AdoptOrReclaimRunners(ctx context.Context, version string, logf func(string, ...any)) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -1000,9 +1020,10 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	}
 	store := handover.NewStore(runnerHandoverStoreDir(dataDir))
 	records := readRunnerRecords(dataDir, logf)
+	companions := readCompanionRecords(dataDir, logf)
 	var pending *runnerPending
 	if possible {
-		pending = pendingRunnerHandover(ctx, store, dataDir, version, tx, records, logf)
+		pending = pendingRunnerHandover(ctx, store, dataDir, version, tx, records, companions, logf)
 	} else {
 		closeRunnerHandover(store, logf)
 	}
@@ -1015,6 +1036,11 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	for conv := range records {
 		if !keep[conv] {
 			_ = os.Remove(runnerRecordPath(dataDir, conv))
+		}
+	}
+	for conv := range companions {
+		if !keep[conv] {
+			_ = os.Remove(companionRecordPath(dataDir, conv))
 		}
 	}
 	found, err := noderunner.ReclaimAllExcept(ctx, dataDir, keep)
@@ -1039,7 +1065,7 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 
 // pendingRunnerHandover is the generation the first Node takes over: the one an earlier process wrote and no node
 // took over yet (current is one above committed), or else the one importLegacyRunnerRecords makes of the records.
-func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, logf func(string, ...any)) *runnerPending {
+func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) *runnerPending {
 	committed, err := store.Committed()
 	if err != nil {
 		logf("runner handover: %v (every runner reclaimed)", err)
@@ -1052,15 +1078,16 @@ func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, v
 		}
 		logf("runner handover: generation %d unreadable (%v); the handover records are used instead", current, err)
 	}
-	return importLegacyRunnerRecords(ctx, store, committed, dataDir, version, tx, records, logf)
+	return importLegacyRunnerRecords(ctx, store, committed, dataDir, version, tx, records, companions, logf)
 }
 
-// importLegacyRunnerRecords is the one transitional entry from v1 handover records into the state machine: a node
-// that crashed or was killed (no hot exit wrote a generation), or an image that predates v2 snapshots, left only its
-// records. Each record whose exact runner still runs becomes an entry of the next generation, its record as the
-// Claude runtime's adapter state; the others are dropped. It goes once every image writes generations at its exit
-// and the crash path has its own.
-func importLegacyRunnerRecords(ctx context.Context, store handover.Store, committed uint64, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, logf func(string, ...any)) *runnerPending {
+// importLegacyRunnerRecords is the entry from the periodic handover records into the state machine: a node that
+// crashed or was killed (no hot exit wrote a generation), or an image that predates v2 snapshots, left only its
+// records. Each conversation record whose exact runner still runs becomes an entry of the next generation, its record
+// as the Claude runtime's adapter state, and each companion record whose exact runner still runs a companion entry,
+// its adapter state as recorded (companionRecord); the others are dropped. Without the companions here a node killed
+// outright would reclaim the companion its predecessor left running, which its runner kept alive for it.
+func importLegacyRunnerRecords(ctx context.Context, store handover.Store, committed uint64, dataDir, version string, tx *runnerTx, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) *runnerPending {
 	var entries []sessionhost.Hosted
 	for _, conv := range slices.Sorted(maps.Keys(records)) {
 		r := records[conv]
@@ -1075,10 +1102,31 @@ func importLegacyRunnerRecords(ctx context.Context, store handover.Store, commit
 			OutSeq: r.rec.LastSeq, Phase: sessionhost.PhaseRunning, AdapterBlob: r.raw,
 		})
 	}
-	if len(entries) == 0 {
+	var companionEntries []sessionhost.Hosted
+	for _, conv := range slices.Sorted(maps.Keys(companions)) {
+		if _, taken := records[conv]; taken {
+			continue // a conversation's name: never both
+		}
+		c := companions[conv]
+		meta, err := noderunner.Locate(ctx, dataDir, conv, c.RunnerPID, c.RunnerStart)
+		if err != nil {
+			logf("companion %s: handover record names no live runner (%v): reclaimed", conv, err)
+			continue
+		}
+		if meta.Runtime != c.Runtime {
+			logf("companion %s: its runner runs %q, the record names %q: reclaimed", conv, meta.Runtime, c.Runtime)
+			continue
+		}
+		companionEntries = append(companionEntries, sessionhost.Hosted{
+			Conv: sessionhost.ConvID(conv), Runtime: c.Runtime, HostImpl: sessionhost.ImplNodeRunner,
+			HostPID: meta.PID, HostStart: meta.StartTime, ChildPID: meta.ChildPID, ChildStart: meta.ChildStartTime,
+			OutSeq: c.LastSeq, Phase: sessionhost.PhaseRunning, Companion: true, AdapterBlob: c.State,
+		})
+	}
+	if len(entries) == 0 && len(companionEntries) == 0 {
 		return nil
 	}
-	snap := sessionhost.Snapshot{Generation: committed + 1, FromInstance: version, CreatedAt: time.Now(), Entries: entries}
+	snap := sessionhost.Snapshot{Generation: committed + 1, FromInstance: version, CreatedAt: time.Now(), Entries: entries, Companions: companionEntries}
 	if tx != nil {
 		snap.Update = sessionhost.UpdateID(tx.ID)
 	}
@@ -1125,8 +1173,12 @@ func (n *Node) installRunnerAdoptions() {
 	hooks := &runnerHooks{}
 	snap := pending.snap
 	report := sessionhost.Report{Update: snap.Update, Generation: snap.Generation, Outcome: sessionhost.OutcomeRefused}
+	opts := []handover.Option{handover.WithInstance(n.Version)}
+	if verify := handoverVerifyFaultHook(); verify != nil { // K9 drill injection; nil unless the explicit env is set
+		opts = append(opts, handover.WithVerify(verify))
+	}
 	var attached []sessionhost.Attached
-	c, err := handover.New(store, handoverReadHosts(host, snap, n), hooks, hooks, handover.WithInstance(n.Version))
+	c, err := handover.New(store, handoverReadHosts(host, snap, n), hooks, hooks, opts...)
 	if err == nil {
 		if pending.resume {
 			report, attached, err = c.Resume(ctx, snap.Generation)
@@ -1327,10 +1379,10 @@ func (n *Node) handoverReport() *sessionhost.Report {
 	return nil
 }
 
-// runnerInventory is node.info's runners: every runner-hosted conversation this process reads, for a node that
-// announces node_runner_v1 (nil otherwise).
+// runnerInventory is node.info's runners: every runner-hosted conversation this resident process reads (nil for a
+// node serving one connection, which keeps no resident keeper).
 func (n *Node) runnerInventory() []proto.NodeRunner {
-	if !n.announcesRunners() {
+	if n.keeper == nil {
 		return nil
 	}
 	out := []proto.NodeRunner{}
@@ -1414,15 +1466,15 @@ func runnerHandoverConfirmed(version string) {
 	}
 }
 
-// announcesRunners: a resident node with runner hosting on hosts headless Claude conversations in runners and reports
-// them (node_runner_v1).
-func (n *Node) announcesRunners() bool { return n.keeper != nil && runnerHostingEnabled() }
-
-// announcesHotUpdate: such a node that can take updates and hands its runners over at the update's exit
-// (runnerHandoverPossible): node_hot_update_v1, and session_host_v1 with node.info.handover for the hub's verified
-// deployment. On Windows only while its supervisor lets runners break away from its job.
+// announcesHotUpdate reports whether this resident node runs the verified session-host deployment flow: it keeps a
+// keeper (sessions outlive a connection), can take updates, and hands its hosted sessions over at the update's exit
+// (runnerHandoverPossible). Such a node announces only session_host_v1, with node.info.handover for the hub's strict
+// verification (devices/deploy_rpc.go). The legacy node_runner_v1 and node_hot_update_v1 capability names are wire
+// identifiers retained for older nodes and the Hub's legacy deployment path (removed with deploy_legacy.go in E2);
+// the current node no longer announces them. On Windows the gate stays closed while its supervisor's Job Object forbids
+// runner breakaway (fail-closed).
 func (n *Node) announcesHotUpdate() bool {
-	if !n.announcesRunners() || !runnerHandoverPossible() || n.updater == nil {
+	if n.keeper == nil || !runnerHandoverPossible() || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()

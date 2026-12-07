@@ -94,11 +94,33 @@ fun JSheet(
         PersonaTheme.style == AppStyle.Brief -> palette.background
         else -> palette.surfaceOpaque
     }
+    // A window without an activity token (the assistant overlay) draws it in place (InWindowLayers.kt).
+    if (inWindowLayer {
+        InWindowScrim({ if (canDismiss) onDismiss() else blocked?.invoke() }, Alignment.BottomCenter, tag = "in-window-sheet") { height ->
+            Column(
+                modifier.fillMaxWidth().heightIn(max = height * 0.9f).clip(PersonaTheme.shapes.sheetShape).background(container)
+                    .layerSurface()
+                    .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier)
+                    .padding(horizontal = contentPadding ?: pagePadding).padding(top = Tokens.Space.l, bottom = bottomPadding ?: Tokens.Space.l),
+            ) {
+                InterfaceContent {
+                    androidx.compose.runtime.CompositionLocalProvider(LocalReadingInset provides Tokens.Space.flush, LocalGlassSource provides null) {
+                        title?.let {
+                            Text(it, style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(Tokens.Space.m))
+                        }
+                        content()
+                    }
+                }
+            }
+        }
+    }) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = skipPartiallyExpanded, confirmValueChange = {
         (it != SheetValue.Hidden || canDismiss).also { ok -> if (!ok) blocked?.invoke() }
     })
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val shortcutHelpOwner = androidx.compose.runtime.remember { Any() }
+    val settle = androidx.compose.runtime.remember { SheetSettle() }
     val densities = currentTextDensities()
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) onDismiss() }, modifier = modifier,
@@ -121,9 +143,13 @@ fun JSheet(
             if (canDismiss) onDismiss() else blocked?.invoke()
         }, shortcutHelpOwner).dismissKeyboardOnBlankTap(onClearFocus)
             // Content that grows once the sheet is open ("Session info" after it loads) would stay where the opening left the
-            // sheet, its rest below the screen and out of reach: settle the sheet again at its new height.
+            // sheet, its rest below the screen and out of reach: settle the sheet again at its new height. Only growth past
+            // the tallest height so far counts (SheetSettle): the keyboard and the sheet's own offset resize the content on
+            // every animation frame, and re-expanding on each of them would fight the keyboard under a focused field.
             .onSizeChanged {
-                if (skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) scope.launch { sheetState.expand() }
+                if (settle.grew(it.height) && skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) {
+                    scope.launch { sheetState.expand() }
+                }
             }
             .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier).padding(horizontal = contentPadding ?: pagePadding).padding(bottom = bottomPadding ?: 16.dp.dense)) {
             title?.let {
@@ -137,6 +163,23 @@ fun JSheet(
         }
     }
     HardwareShortcutHelp(shortcutHelpOwner)
+}
+
+/**
+ * When [JSheet] settles again after its content changes height. Material's sheet pads its whole window by the keyboard
+ * and feeds its own offset back as consumed insets, so while the keyboard slides in or out (and while the sheet moves)
+ * the content shrinks and regrows on every frame; settling on each of those frames restarts the sheet's animation and a
+ * focused field jumps with it. Only content taller than it has been since the sheet opened (it loaded more) settles it.
+ */
+internal class SheetSettle {
+    private var tallest = 0
+
+    /** True once for each height above every height before it. */
+    fun grew(height: Int): Boolean {
+        if (height <= tallest) return false
+        tallest = height
+        return true
+    }
 }
 
 /**
@@ -271,6 +314,30 @@ fun JDialog(
     val shortcutHelpOwner = androidx.compose.runtime.remember { Any() }
     val densities = currentTextDensities()
     val dismissRequest: () -> Unit = if (!dismissEnabled) ({}) else onDismiss
+    // A window without an activity token (the assistant overlay) draws it in place (InWindowLayers.kt).
+    if (inWindowLayer {
+        InWindowScrim(dismissRequest, Alignment.Center, tag = "in-window-dialog") {
+            Column(
+                Modifier.padding(horizontal = Tokens.Space.l).widthIn(max = Tokens.Size.readable).fillMaxWidth()
+                    .clip(PersonaTheme.shapes.panelShape).background(palette.surfaceOpaque).layerSurface()
+                    .padding(Tokens.Space.l),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m),
+            ) {
+                InterfaceContent {
+                    Text(title, style = PersonaTheme.type.title, color = palette.ink)
+                    text?.let { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
+                    content?.invoke(this)
+                    Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                        dismiss?.let { (label, action) -> JButton(label, action, kind = JButtonKind.Quiet, size = JButtonSize.Medium, enabled = dismissEnabled) }
+                        confirm?.let { (label, action) ->
+                            JButton(label, action, kind = if (destructive) JButtonKind.Destructive else JButtonKind.Primary,
+                                size = JButtonSize.Medium, enabled = confirmEnabled, loading = confirmLoading)
+                        }
+                    }
+                }
+            }
+        }
+    }) return
     androidx.compose.runtime.CompositionLocalProvider(
         LocalReadingInset provides 0.dp,
         LocalHardwareShortcutHelpOwner provides shortcutHelpOwner,

@@ -1,5 +1,5 @@
-// Settings v2 information architecture registry (#23352):
-// - 4 balanced groups x 16 concise categories matching SETTINGS_CATEGORY_GROUPS
+// Settings v2 information architecture registry (#23352, #24153):
+// - 4 balanced groups x 18 concise categories matching SETTINGS_CATEGORY_GROUPS
 // - Zero compound "A & B" / "与" labels; zero group/item name collisions
 // - Enabled feature modules open in-place under `modules`
 import { enabledSettingsContributions, moduleOn, registeredModules } from "../../core/module-host";
@@ -58,7 +58,7 @@ export const V2_GROUPS: readonly V2GroupMeta[] = [
   { id: "system", labelKey: "settings-v2.group_system" },
 ];
 
-/** Strictly 16 concise categories: 4 + 5 + 3 + 4. */
+/** Strictly 18 concise categories: 4 + 5 + 5 + 4. */
 export const V2_CATEGORIES: readonly V2CategoryMeta[] = [
   // Preferences (4)
   { id: "general", group: "preferences", icon: "gear", labelKey: "settings-v2.cat_general", hintKey: "settings-v2.hint_general" },
@@ -73,9 +73,11 @@ export const V2_CATEGORIES: readonly V2CategoryMeta[] = [
   { id: "automation", group: "intelligence", icon: "loop", labelKey: "settings-v2.cat_automation", hintKey: "settings-v2.hint_automation", assistantScoped: true },
   { id: "safety", group: "intelligence", icon: "shield", labelKey: "settings-v2.cat_safety", hintKey: "settings-v2.hint_safety", assistantScoped: true },
 
-  // Capabilities (3)
+  // Capabilities (5)
   { id: "models", group: "capabilities", icon: "layers", labelKey: "settings-v2.cat_models", hintKey: "settings-v2.hint_models", assistantScoped: true },
   { id: "agents", group: "capabilities", icon: "terminal", labelKey: "settings-v2.cat_agents", hintKey: "settings-v2.hint_agents", assistantScoped: true },
+  { id: "repositories", group: "capabilities", icon: "git", labelKey: "settings-v2.cat_repositories", hintKey: "settings-v2.hint_repositories", assistantScoped: true },
+  { id: "skills", group: "capabilities", icon: "bolt", labelKey: "settings-v2.cat_skills", hintKey: "settings-v2.hint_skills", assistantScoped: true },
   { id: "integrations", group: "capabilities", icon: "plug", labelKey: "settings-v2.cat_integrations", hintKey: "settings-v2.hint_integrations", assistantScoped: true },
 
   // System (4)
@@ -156,7 +158,7 @@ export function findModuleSubpage(id: string | null | undefined): V2ModuleSubpag
 }
 
 /** Extra Settings v2-specific search entries beyond the shared Settings index. */
-const V2_EXTRA_SEARCH: readonly {
+export const V2_EXTRA_SEARCH: readonly {
   category: V2CategoryId;
   anchor: string;
   labelKey: string;
@@ -165,15 +167,20 @@ const V2_EXTRA_SEARCH: readonly {
   { category: "appearance", anchor: "ui-customization", labelKey: "settings-v2.presets_title", keywordsKey: "settings-v2.search_presets_keywords" },
   { category: "appearance", anchor: "safe-ui-escape", labelKey: "settings-v2.safe_ui_title", keywordsKey: "settings-v2.search_safe_ui_keywords" },
   { category: "appearance", anchor: "scroll-mode", labelKey: "settings-v2.scroll_mode_label", keywordsKey: "settings-v2.search_scroll_mode_keywords" },
+  { category: "memory", anchor: "knows", labelKey: "settings-assistantsettings.about_me", keywordsKey: "settings-v2.search_about_me_keywords" },
+  { category: "repositories", anchor: "repositories", labelKey: "settings-repositories.title", keywordsKey: "settings-v2.search_repositories_keywords" },
+  { category: "skills", anchor: "cli-skills", labelKey: "settings-v2.skills_cli_title", keywordsKey: "settings-v2.search_cli_skills_keywords" },
+  { category: "skills", anchor: "saved-prompts", labelKey: "settings-savedprompts.title", keywordsKey: "settings-v2.search_saved_prompts_keywords" },
 ];
 
 const norm = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 
-/** Live cross-page search across all 16 categories, shared Settings rows, and v2 controls. */
+/** Live cross-page search across all 18 categories, shared Settings rows, and v2 controls. */
 export function searchV2Settings(
   rawQuery: string,
   hasInboxSources?: boolean,
   hasWebShells?: boolean,
+  taskWorkspace?: boolean,
 ): { categories: V2CategoryMeta[]; items: V2SearchResult[] } {
   const q = rawQuery.trim().toLocaleLowerCase();
   const compact = norm(rawQuery);
@@ -207,8 +214,10 @@ export function searchV2Settings(
 
   const shared = searchSettings(rawQuery, hasInboxSources, hasWebShells);
   for (const g of shared.groups) {
+    // Only the legacy assistant settings currently render the supervision digest editor.
+    if (g.tab === "persona" && g.anchor === "supervision-digest") continue;
     const url = new URL(`/settings?tab=${encodeURIComponent(g.tab)}${g.anchor ? `#${encodeURIComponent(g.anchor)}` : ""}`, "https://example.invalid");
-    const route = resolveSettingsV2Route(url);
+    const route = resolveSettingsV2Route(url, { taskWorkspace });
     const category: V2CategoryId = route?.category ?? "general";
     const subpage = route && route.category === "modules" ? route.subpage : undefined;
     const anchor = route?.anchor ?? g.anchor;
@@ -254,7 +263,7 @@ export function detectModifiedCategories(assistant?: Record<string, unknown> | n
     // ignore storage failures
   }
   if (assistant) {
-    if (assistant.notes) modified.add("assistant");
+    if (assistant.notes) modified.add("memory");
     if (assistant.memory_dreaming === true || (typeof assistant.memory_extension_standing_bytes === "number" && assistant.memory_extension_standing_bytes !== 4096)) {
       modified.add("memory");
     }
@@ -265,7 +274,7 @@ export function detectModifiedCategories(assistant?: Record<string, unknown> | n
     if (assistant.owner_reply_approval === true) modified.add("safety");
     if (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off") modified.add("modules");
     if (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000) modified.add("models");
-    if (assistant.todos_v2 === true || assistant.tasks_kernel === true || assistant.settings_v2 === true) modified.add("labs");
+    if (assistant.todos_v2 === true || assistant.tasks_kernel === false || assistant.settings_v2 === false) modified.add("labs");
   }
   return modified;
 }

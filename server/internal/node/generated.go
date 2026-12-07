@@ -158,8 +158,9 @@ func generatedFiles(bin, dir string, legacy bool) ([]generatedFile, error) {
 // agentMCPGeneratedFile builds the shared mcp.json the Claude Agent start and herdr resume commands pass with
 // --mcp-config (Node.agentMCPConfig), and the same file the Paseo bridge reads beside the runtime socket. The
 // namespace set follows the negotiated snapshot: a capable hub gets the single canonical persona registration;
-// the legacy policy keeps the identical built-in handler under both persona and compat.MCPServer so old hubs and automatic
-// resumes stay compatible. The file path is unchanged by the policy.
+// the legacy policy keeps the same built-in handler under both persona and compat.MCPServer so old hubs and automatic
+// resumes stay compatible, and the alias entry's env carries PERSONA_MCP_ALIAS=1 so that process advertises only the
+// two fold meta-tools instead of duplicating the catalog (ST3c, #23568). The file path is unchanged by the policy.
 func agentMCPGeneratedFile(bin, dir string, legacy bool) (generatedFile, error) {
 	server := map[string]any{"command": bin, "args": []string{"mcp"}}
 	if dir != "" {
@@ -194,13 +195,18 @@ func (n *Node) writeAgentMCPConfig() error {
 }
 
 // writeGeneratedConfig writes the hooks, MCP config and skills plugin that sessions Persona starts load into dir,
-// for a claude whose hook program is bin: what the node does at each start, and what `node doctor --fix` does.
+// for a claude whose hook program is bin, at node startup.
 // legacy is the MCP namespace policy passed to generatedFiles (see its doc).
 func writeGeneratedConfig(dir, bin string, legacy bool) error {
 	files, err := generatedFiles(bin, dir, legacy)
 	if err != nil {
 		return err
 	}
+	return writeGeneratedFiles(dir, files)
+}
+
+// writeGeneratedFiles writes the supplied config files, the op guard and the skills plugin.
+func writeGeneratedFiles(dir string, files []generatedFile) error {
 	for _, f := range files {
 		path := filepath.Join(dir, f.Rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

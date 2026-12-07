@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -537,28 +538,10 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	return out
 }
 
-// observedPRsExcept adds bounded criterion references only to provider reads. They never become
-// delivery or park prerequisites, and delivery-role exclusions do not suppress evidence observations.
+// observedPRsExcept keeps the delivery sample unchanged. Criterion-only reference PRs are updated by Inbox events,
+// not by a background poll; adding them here would spend GitHub API reads without a new event.
 func observedPRsExcept(t Todo, excluded map[string]bool) []string {
-	out := polledPRsExcept(t, excluded)
-	seen := make(map[string]bool, len(out))
-	for _, u := range out {
-		seen[normalizePRKey(u)] = true
-	}
-	added := 0
-	for _, u := range criterionPRs(t) {
-		key := normalizePRKey(u)
-		if u == "" || seen[key] {
-			continue
-		}
-		if added >= prsPolled {
-			break
-		}
-		out = append(out, u)
-		seen[key] = true
-		added++
-	}
-	return out
+	return polledPRsExcept(t, excluded)
 }
 
 // prFacts are t's last observed facts for PR url: its current PR's, or an earlier one's.
@@ -589,7 +572,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || len(criterionPRs(*t)) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
+		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -870,6 +853,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		}
 	}
 	b.stageWriting.Unlock()
+	s.refreshTodoFreshness(ctx, t.ID)
 	if s.store() == nil {
 		return s.applyPRStatusClaim(ctx, claim)
 	}
@@ -1147,16 +1131,11 @@ func parkWaitsOnPR(r *TaskReview, urls ...string) bool {
 		if !review && !automatic {
 			return false
 		}
-		source := triageNormalizePRURL(e.URL)
-		if source == "" || ciPRURL.FindString(source) != source && !otherReviewLink(source) { // other hosts: code_host.go
+		source := taskapp.PRObjectURL(e.URL)
+		if source == "" || ciPRURL.FindString(source) != source && !otherReviewLink(source) { // the PR itself (#24499); other hosts: code_host.go
 			return false
 		}
-		for _, u := range urls {
-			if triageNormalizePRURL(u) == source {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(urls, func(u string) bool { return triageNormalizePRURL(u) == source })
 	}
 	reason := strings.ToLower(r.Reason)
 	links, refs := ciPRURL.FindAllStringSubmatch(reason, -1), prBareRef.FindAllStringSubmatch(reason, -1)

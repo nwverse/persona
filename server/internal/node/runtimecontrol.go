@@ -364,6 +364,15 @@ func (n *Node) watchTakenOver(h *runtimeConn, id string) {
 // runtime takes the session over, and the message goes to it there (the caller keeps the echo, as for any send); to the
 // runtime's own session that runs it, when the runtime continues it under that one's id (takeOverInRuntime).
 func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []proto.Image, clientMsgID string) error {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		if isRoom {
+			return errRoomRecord
+		}
+		return errGuestAgent
+	}
 	h := n.engineRuntime(ctx)
 	if h == nil {
 		return n.engineRuntimeAway(ctx)
@@ -378,9 +387,16 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	err = h.peer.Call(cctx, "session.send", map[string]any{"session_id": to, "text": text, "images": images, "client_msg_id": clientMsgID}, nil)
-	if err != nil && !isRPCError(err) {
-		err = fmt.Errorf("%s: %w", h.label(), err)
+	sendParams := map[string]any{"session_id": to, "text": text, "client_msg_id": clientMsgID}
+	if len(images) > 0 {
+		sendParams["images"] = images
+	}
+	err = h.peer.Call(cctx, "session.send", sendParams, nil)
+	if err != nil {
+		if !isRPCError(err) {
+			err = fmt.Errorf("%s: %w", h.label(), err)
+		}
+		n.logRuntimeSendErr(h, "session.send", to, err)
 	}
 	return err
 }

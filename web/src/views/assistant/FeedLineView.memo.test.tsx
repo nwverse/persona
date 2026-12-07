@@ -133,7 +133,8 @@ describe("FeedLineView in the main chat", () => {
     expect(host.querySelector('input[type="checkbox"]')).toBeNull();
     const handoff = host.querySelector('button[data-handoff-card="box/worker"]');
     expect(handoff?.textContent).toContain("Check the build");
-    expect(handoff?.textContent).toContain("已启动");
+    // its session is not in yet, so the row's state column says it is starting (P6 N2: no "Started" chip)
+    expect(handoff?.querySelector('[data-handoff-state="starting"]')?.textContent).toBe("正在启动 Agent");
   });
 
   it("recovers the existing handoff without exposing an older hub's stale Start refusal", async () => {
@@ -143,7 +144,7 @@ describe("FeedLineView in the main chat", () => {
     await act(() => refreshTodos());
     emit("task_plan", { plan: waiting });
     act(() => root.render(<Chat items={[item({ id: "f-repeat", ref: waiting.id, kind: "plan", body: { plan: waiting } })]} />));
-    const start = host.querySelector<HTMLButtonElement>("[data-plan-actions] button")!;
+    const start = host.querySelector<HTMLButtonElement>('[data-plan-actions] [data-testid="plan-primary"]')!;
     expect(start).not.toBeNull();
     await act(async () => {
       start.click();
@@ -175,7 +176,7 @@ describe("FeedLineView in the main chat", () => {
     emit("task_plan", { plan: { ...settled, tasks: [{ ...settled.tasks[0]!, todo_id: "t-retried" }] } });
 
     expect(host.querySelectorAll("[data-handoff-card]")).toHaveLength(1);
-    expect(host.querySelector('button[data-handoff-card="box/retry-worker"] [data-handoff-wake="started"]')).not.toBeNull();
+    expect(host.querySelector('button[data-handoff-card="box/retry-worker"] [data-handoff-state="starting"]')).not.toBeNull();
     expect(host.querySelector("[data-handoff-failure]")).toBeNull();
     expect(host.querySelector("[data-plan-actions]")).toBeNull();
   });
@@ -203,8 +204,9 @@ describe("FeedLineView in the main chat", () => {
   it("acts on the plan from the chat's card: Dismiss goes to the hub and the card becomes its outcome", async () => {
     emit("task_plan", { plan: { ...plan("清理旧分支"), id: "p6" } });
     act(() => root.render(<Chat items={[item({ id: "f7", kind: "plan", ref: "p6" })]} />));
-    const buttons = [...(host.querySelector("[data-plan-actions]")?.querySelectorAll("button") ?? [])];
-    await act(async () => buttons.at(-1)!.click());
+    // the way out is the footer's first action (#23752); what it asks for is the last
+    const dismiss = host.querySelector<HTMLButtonElement>("[data-plan-actions] button")!;
+    await act(async () => dismiss.click());
     expect(todos.posts).toContain("/task-plans/p6/dismiss");
     expect(host.querySelector("[data-plan-actions]")).toBeNull();
   });

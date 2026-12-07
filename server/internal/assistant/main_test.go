@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/testhome"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The tests that need Postgres run on a database of their own (dbtest, #583); without PERSONA_TEST_DATABASE_URL they
@@ -25,25 +27,27 @@ import (
 // only pass through one of these waited out about seventy seconds for nothing. A test about one of them gives itself
 // the product's value (productionWait) or sets its own.
 func TestMain(m *testing.M) {
+	testkit.LimitEachTest(5 * time.Minute) // a hung test fails by name, not the run at -timeout (#24464)
 	inboxMemoVerify = true
 	taskDoneRetryAfter, phoneToolRetry = time.Millisecond, time.Millisecond
 	screenCardCodexWait, screenCardHookWait = 100*time.Millisecond, 100*time.Millisecond
-	launcherRecoverySecond, launcherRecoveryPoll = 250*time.Millisecond, 250*time.Millisecond
+	*launcherRecoverySecond, *launcherRecoveryPoll = 250*time.Millisecond, 250*time.Millisecond
 	supervisionConfirmDelays = []time.Duration{15 * time.Millisecond, 35 * time.Millisecond, 50 * time.Millisecond}
 	os.Exit(testhome.Main(func() int { return staleListedCheck(dbtest.Main(m)) }))
 }
 
-// productionWaits are the waits TestMain shortens, as the product has them: package variables are set before TestMain
-// runs.
+// launcherRecoveryPoll and launcherRecoverySecond are the models' rediscovery waits for a missing launcher.
+var launcherRecoveryPoll, launcherRecoverySecond = models.LauncherRecoveryWaits()
+
+// productionWaits holds the product's values of the waits TestMain shortens: package variables are set before it runs.
 var productionWaits = map[*time.Duration]time.Duration{
-	&screenCardCodexWait:    screenCardCodexWait,
-	&screenCardHookWait:     screenCardHookWait,
-	&launcherRecoverySecond: launcherRecoverySecond,
-	&launcherRecoveryPoll:   launcherRecoveryPoll,
+	&screenCardCodexWait:   screenCardCodexWait,
+	&screenCardHookWait:    screenCardHookWait,
+	launcherRecoverySecond: *launcherRecoverySecond,
+	launcherRecoveryPoll:   *launcherRecoveryPoll,
 }
 
-// productionWait gives a test about one of the waits TestMain shortens the product's value, and the shortened one back
-// after it.
+// productionWait gives a test about a wait TestMain shortens the product's value, and the shortened one after it.
 func productionWait(t testing.TB, wait *time.Duration) {
 	t.Helper()
 	prod, ok := productionWaits[wait]

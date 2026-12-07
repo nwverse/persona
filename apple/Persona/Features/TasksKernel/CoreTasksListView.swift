@@ -340,7 +340,7 @@ private struct CoreTaskRow: View, Equatable {
 
                 HStack(spacing: Theme.Space.sm) {
                     Chip(
-                        text: TasksKernelFormat.phaseTitle(row.phase),
+                        text: TasksKernelFormat.statusTitle(row),
                         look: .tone(tone),
                         compact: true
                     )
@@ -410,10 +410,7 @@ struct CoreTaskComposerSheet: View {
             .navigationTitle(String(localized: "New Task [Tasks Kernel]"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel [Tasks Kernel]")) { dismiss() }
-                        .disabled(submitting)
-                }
+                SheetClose(disabled: submitting) { dismiss() }
                 ToolbarItem(placement: .confirmationAction) {
                     if submitting {
                         RowProgress()

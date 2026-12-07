@@ -2,7 +2,7 @@
 // manager's current state, or an older hub's handling / suggestion line) and the detail's body — ✦ summary, the suggestion card
 // with its buttons right under it, any recap, then the handling chain folded to its three newest entries, each entry going where its link says.
 // Drawn only for an item that carries this phase's fields (lib/inbox-events.ts `hasEvent`).
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   actOnSuggestion, canExpand, chainRows, chainTap, chainTime, firstLine, handlingFailed, handlingWord, preparing, suggestionButtons, suggestionTitle,
   type ChainEntry, type ChainTap, type InboxSuggestion,
@@ -14,19 +14,21 @@ import { markdownBody, markdownInSummary, withoutMarks } from "../../lib/inbox-m
 import { docChangeLine, handOffMessage, inboxSessionRoute, openInboxConversation } from "../../lib/inbox-page";
 import { mainConversationMachine } from "../../lib/feed-cache";
 import { otherManager, sameManager } from "../../lib/manager-choice";
-import { nowText } from "../../lib/inbox-now";
+import { followWaitNextText, followWaitTarget, nowText, type FollowWaitTarget } from "../../lib/inbox-now";
 import { connectorBrand } from "../../lib/connectors";
 import { activityOf, uuid } from "../../lib/format";
 import { stateName } from "../../lib/state-labels";
 import { openLink } from "../../lib/links";
-import { type Route } from "../../lib/router";
+import { href, type Route } from "../../lib/router";
 import { openFromInbox } from "../../lib/inbox-nav";
-import { canAddInboxTodo, inboxWorkReference, inboxWorkRoute, useInboxWorkScope } from "../../lib/inbox-work";
+import { canAddInboxTodo, inboxWorkReference, inboxWorkRoute, useInboxWorkScope, type InboxWorkScope } from "../../lib/inbox-work";
 import { useComposition } from "../../lib/ime";
 import { useStore } from "../../lib/store";
 import { t } from "../../i18n";
+import { tRich } from "../../i18n/rich";
 import { Button, cx, Shimmer, Spinner, Switch, toast } from "../../ui/atoms";
 import { BrandMark } from "../../ui/BrandMark";
+import { ReplyDraftEditor } from "../../ui/ReplyDraftEditor";
 import { BoundMentions, ReplyRichText } from "./ReplyBody";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
@@ -36,11 +38,99 @@ import { OutboundSenderPicker, useOutboundSenderSelection, useOutboundToneAdapt 
 import { useInboxView } from "../../lib/inbox-view-memory";
 import { InboxLine } from "./InboxLine";
 import { Glyph, Spark, Tag } from "./InboxParts";
+import { isSuggestedTaskLink, TaskLeaderBadge, taskLeaderRoute, TaskProgressIcon, taskProgressTone } from "./InboxTaskLinks";
 import { useItemReadOnly } from "./item-write-gate";
 import { invalidateInboxSenders, isEligibleInboxSenderItem, isSenderInvalidationCode, useInboxSenders } from "./outbound-senders";
+import "./inbox-row-focus.css";
 
 /** Where a tapped `source` entry (or "Original") opens the item's own page: at a Feishu position, a mail's uid, or a URL. */
 export type SourceAt = { position?: string; uid?: number; url?: string };
+
+/** Optional controlled routing hooks for explicit follow task links (defaults use inboxWorkRoute + openFromInbox). */
+export type FollowRouteOptions = {
+  scope?: InboxWorkScope;
+  resolveHref?: (route: Route) => string;
+  onRouteClick?: (event: ReactMouseEvent, route: Route) => void;
+};
+
+function defaultFollowRouteClick(event: ReactMouseEvent, route: Route) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+  event.preventDefault();
+  openFromInbox(route);
+}
+
+function FollowTaskLinkView({ taskId, label, scope, resolveHref = href, onRouteClick = defaultFollowRouteClick }: {
+  taskId: string;
+  label: string;
+  scope?: InboxWorkScope;
+  resolveHref?: (route: Route) => string;
+  onRouteClick?: (event: ReactMouseEvent, route: Route) => void;
+}) {
+  const route = inboxWorkRoute(taskId, scope, "task");
+  if (!route) return <span className="font-medium text-ink" data-follow-task={taskId}>{label}</span>;
+  return (
+    <a
+      href={resolveHref(route)}
+      onClick={(e) => {
+        e.stopPropagation();
+        onRouteClick(e, route);
+      }}
+      className="inbox-follow-task-link rounded-control font-medium text-accent-ink hover:underline focus-visible:text-ink focus-visible:underline"
+      data-follow-task={taskId}
+    >
+      {label}
+    </a>
+  );
+}
+
+function DefaultFollowTaskLink({ item, taskId, label, resolveHref, onRouteClick }: {
+  item: InboxItem;
+  taskId: string;
+  label: string;
+  resolveHref?: (route: Route) => string;
+  onRouteClick?: (event: ReactMouseEvent, route: Route) => void;
+}) {
+  const scope = useInboxWorkScope()(item.manager);
+  return <FollowTaskLinkView taskId={taskId} label={label} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />;
+}
+
+function FollowTaskLink({ item, taskId, label, scope, resolveHref, onRouteClick }: {
+  item: InboxItem;
+  taskId: string;
+  label: string;
+} & FollowRouteOptions) {
+  if (scope) {
+    return <FollowTaskLinkView taskId={taskId} label={label} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />;
+  }
+  return <DefaultFollowTaskLink item={item} taskId={taskId} label={label} resolveHref={resolveHref} onRouteClick={onRouteClick} />;
+}
+
+function FollowWaitText({ item, target, scope, resolveHref, onRouteClick }: {
+  item: InboxItem;
+  target: FollowWaitTarget;
+} & FollowRouteOptions) {
+  return (
+    <>
+      {target.kind === "task"
+        ? tRich("inbox-inboxevent.waiting_task", {
+            target: <FollowTaskLink item={item} taskId={target.taskId} label={target.label} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />,
+          })
+        : tRich("inbox-inboxevent.waiting_external", {
+            target: (
+              <span
+                className="font-medium text-ink"
+                title={target.ref !== target.label ? target.ref : undefined}
+                data-follow-external={target.ref}
+              >
+                {target.label}
+              </span>
+            ),
+          })}
+      {target.checkAt && <span className="text-ink-3" data-follow-fallback-check>{t("inbox-inboxevent.waiting_fallback_check", { time: target.checkAt })}</span>}
+      {target.next && <span>{followWaitNextText(target)}</span>}
+    </>
+  );
+}
 
 /** An untitled main chat can be named from this manager's loaded snapshot, without looking up the target. */
 function SuggestionLabel({ item, suggestion }: { item: InboxItem; suggestion: InboxSuggestion }) {
@@ -50,19 +140,58 @@ function SuggestionLabel({ item, suggestion }: { item: InboxItem; suggestion: In
   return suggestionTitle(suggestion, main);
 }
 
+export type TerminalThreadState = "merged" | "closed";
+
+/** Terminal external thread state from a connector (e.g. GitHub PR merged/closed). "open" and unknown values return undefined. */
+export function terminalThreadState(item: InboxItem): TerminalThreadState | undefined {
+  const raw = item.connector?.thread_state?.trim().toLowerCase();
+  return raw === "merged" || raw === "closed" ? raw : undefined;
+}
+
+export function threadStateLabel(state: TerminalThreadState): string {
+  return t(state === "merged" ? "inbox-inboxevent.thread_state_merged" : "inbox-inboxevent.thread_state_closed");
+}
+
+export function ThreadStateBadge({ state }: { state: TerminalThreadState }) {
+  return (
+    <span
+      className={cx(
+        "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap",
+        state === "merged" ? "bg-green-tint text-green" : "bg-field text-ink-2",
+      )}
+      data-external-thread-state={state}
+    >
+      <Icon name={state === "merged" ? "merge" : "check"} size={11} stroke={2.2} className="shrink-0" />
+      <span>{threadStateLabel(state)}</span>
+    </span>
+  );
+}
+
+/** Whether EventMark draws an active waiting-on-task line for this item (so InboxList does not duplicate task status_line). */
+export function showsWaitingOnTask(it: InboxItem, now = isDone(it) && it.now === "waiting" ? undefined : nowText(it)): boolean {
+  if (isDone(it)) return false;
+  if (followWaitTarget(it)?.kind !== "task") return false;
+  if (now !== undefined) return it.now === "waiting";
+  if (it.suggestion || preparing(it) || handlingFailed(it)) return false;
+  return Boolean(handlingWord(it)) && it.handling?.state === "waiting";
+}
+
 // ── the row ──────────────────────────────────────────────
 
 /** Under a row: a known manager state always has its own line; an older hub keeps the handling or suggestion line. */
-export function EventMark({ it }: { it: InboxItem }) {
-  const now = nowText(it);
+export function EventMark({ it, scope, resolveHref, onRouteClick }: { it: InboxItem } & FollowRouteOptions) {
+  const done = isDone(it);
+  const now = done && it.now === "waiting" ? undefined : nowText(it);
+  const threadState = terminalThreadState(it);
   if (now !== undefined) {
     const key = it.now!;
     const needsYou = key === "confirm_reply" || key === "confirm_agent" || key === "confirm_handoff" || key === "decide" || key === "follow_up_ask" || key === "check_due" || key === "failed" || key === "needs_you";
     const handoff = (key === "confirm_handoff" || key === "decide") && it.suggestion?.kind === "handoff" ? it.suggestion : undefined;
     const working = key === "queued" || key === "looking" || key === "agent_working";
     const icon = key === "waiting" ? "clock" : working ? "spinner" : needsYou ? "needs-you" : key.startsWith("done_") ? "check" : "none";
+    const waitingTarget = key === "waiting" && !done ? followWaitTarget(it) : undefined;
     return (
-      <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap", key === "failed" ? "text-red" : isDone(it) ? "text-ink-3" : "text-ink-2")} data-event-mark="now" data-event-icon={icon}>
+      <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap", key === "failed" ? "text-red" : done ? "text-ink-3" : "text-ink-2")} data-event-mark="now" data-event-icon={icon} data-follow-target={waitingTarget?.kind}>
         {icon === "clock" && <Icon name="clock" size={12} className="shrink-0 text-ink-3" />}
         {icon === "spinner" && <Spinner size={11} />}
         {/* failed keeps the Needs-you shape, but both its mark and its words use the danger color */}
@@ -73,27 +202,50 @@ export function EventMark({ it }: { it: InboxItem }) {
         )}
         {icon === "check" && <Icon name="check" size={12} stroke={2.4} className="shrink-0" />}
         {key === "looking" ? <Shimmer className="truncate">{now}</Shimmer> : <span className="truncate">
-          {handoff ? <>{key === "decide" && `${now} · `}<SuggestionLabel item={it} suggestion={handoff} /></> : now}
+          {waitingTarget
+            ? <FollowWaitText item={it} target={waitingTarget} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />
+            : handoff ? <>{key === "decide" && `${now} · `}<SuggestionLabel item={it} suggestion={handoff} /></> : now}
         </span>}
+        {threadState && <ThreadStateBadge state={threadState} />}
       </p>
     );
   }
-  if (isDone(it)) {
+  if (done) {
+    if (it.done_by === "superseded") {
+      return (
+        <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="superseded" data-event-icon="check">
+          <Icon name="check" size={12} stroke={2.4} className="shrink-0" />
+          <span className="truncate">{t("lib-inbox-now.done_superseded")}</span>
+          {threadState && <ThreadStateBadge state={threadState} />}
+        </p>
+      );
+    }
     // An older hub keeps the manager-done line alone.
-    if (it.done_by !== "manager") return null;
-    return (
-      <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="manager-done">
-        <Icon name="check" size={12} stroke={2.4} className="shrink-0" />
-        <span className="truncate">{t("inbox-inboxevent.manager_done")}</span>
-      </p>
-    );
+    if (it.done_by === "manager") {
+      return (
+        <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="manager-done">
+          <Icon name="check" size={12} stroke={2.4} className="shrink-0" />
+          <span className="truncate">{t("inbox-inboxevent.manager_done")}</span>
+          {threadState && <ThreadStateBadge state={threadState} />}
+        </p>
+      );
+    }
+    if (threadState) {
+      return (
+        <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="thread-state">
+          <ThreadStateBadge state={threadState} />
+        </p>
+      );
+    }
+    return null;
   }
   const s = it.suggestion;
   if (s) {
     return (
       <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap" data-event-mark="suggestion">
-        <span className="max-w-full shrink-0 truncate font-medium text-accent-ink"><Spark /><SuggestionLabel item={it} suggestion={s} /></span>
+        <span className="min-w-0 max-w-full shrink truncate font-medium text-accent-ink"><Spark /><SuggestionLabel item={it} suggestion={s} /></span>
         <span className="min-w-0 truncate text-ink-2">{firstLine(s.text)}</span>
+        {threadState && <ThreadStateBadge state={threadState} />}
       </p>
     );
   }
@@ -102,6 +254,7 @@ export function EventMark({ it }: { it: InboxItem }) {
       <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap" data-event-mark="preparing">
         <Spinner size={11} />
         <Shimmer className="truncate">{t("inbox-inboxevent.preparing")}</Shimmer>
+        {threadState && <ThreadStateBadge state={threadState} />}
       </p>
     );
   }
@@ -110,16 +263,27 @@ export function EventMark({ it }: { it: InboxItem }) {
       <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-red" data-event-mark="failed">
         <Icon name="warning" size={12} className="shrink-0" />
         <span className="truncate">{t("inbox-inboxevent.failed_short")}</span>
+        {threadState && <ThreadStateBadge state={threadState} />}
       </p>
     );
   }
   const oldWord = handlingWord(it);
-  if (!oldWord) return null;
+  if (!oldWord) {
+    return threadState ? (
+      <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="thread-state">
+        <ThreadStateBadge state={threadState} />
+      </p>
+    ) : null;
+  }
   const waiting = it.handling?.state === "waiting";
+  const waitingTarget = waiting ? followWaitTarget(it) : undefined;
   return (
-    <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-2" data-event-mark="working">
+    <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-2" data-event-mark="working" data-follow-target={waitingTarget?.kind}>
       {waiting ? <Icon name="clock" size={12} className="shrink-0 text-ink-3" /> : <Spinner size={11} />}
-      <span className="truncate">{oldWord}</span>
+      <span className="truncate">
+        {waitingTarget ? <FollowWaitText item={it} target={waitingTarget} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} /> : oldWord}
+      </span>
+      {threadState && <ThreadStateBadge state={threadState} />}
     </p>
   );
 }
@@ -130,9 +294,10 @@ export function EventMark({ it }: { it: InboxItem }) {
  * The detail's body for an event: the active state and its actions, the summary, any suggestion and recap, the handling chain, "Related" and "Trail".
  * `embedded`: above the item's own page (a Feishu chat or mail, #3262 / #5471), as tall as it needs up to a share of the pane, then scrolling.
  */
-export function EventBody({ item, onSource, embedded = false }: { item: InboxItem; onSource: (at: SourceAt) => void; embedded?: boolean }) {
+export function EventBody({ item, onSource, embedded = false, scope, resolveHref, onRouteClick }: { item: InboxItem; onSource: (at: SourceAt) => void; embedded?: boolean } & FollowRouteOptions) {
   const done = isDone(item);
-  const now = nowText(item);
+  const now = done && item.now === "waiting" ? undefined : nowText(item);
+  const threadState = terminalThreadState(item);
   // capped above the source: its bottom fades while there is more below, so a cut-off row reads as more to scroll to
   const box = useRef<HTMLDivElement>(null);
   const fold = useFoldScroll(box, embedded, [item]);
@@ -140,11 +305,24 @@ export function EventBody({ item, onSource, embedded = false }: { item: InboxIte
   const body = (
     <div ref={box} {...fold} className={embedded ? "min-h-0 overflow-y-auto" : "min-h-0 flex-1 overflow-y-auto"} data-event-body={embedded ? "embedded" : ""}>
       <div className={cx("mx-auto flex max-w-[760px] flex-col px-4 sm:px-6", embedded ? "gap-3 py-3" : "gap-4 py-4")}>
-        {(!done || now !== undefined || hasConversation) && <HandlingLine key={itemKey(item)} item={item} now={now} />}
+        {(!done || now !== undefined || hasConversation) && <HandlingLine key={itemKey(item)} item={item} now={now} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />}
         {done && now === undefined && item.done_by === "manager" && !hasConversation && (
-          <p className="flex items-center gap-2 text-[12.5px] text-ink-2" data-event-manager-done>
+          <p className="flex flex-wrap items-center gap-2 text-[12.5px] text-ink-2" data-event-manager-done>
             <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" />
             {t("inbox-inboxevent.manager_done")}
+            {threadState && <ThreadStateBadge state={threadState} />}
+          </p>
+        )}
+        {done && now === undefined && item.done_by === "superseded" && !hasConversation && (
+          <p className="flex flex-wrap items-center gap-2 text-tree-row text-ink-2" data-event-superseded>
+            <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" />
+            <span>{t("lib-inbox-now.done_superseded")}</span>
+            {threadState && <ThreadStateBadge state={threadState} />}
+          </p>
+        )}
+        {done && now === undefined && item.done_by !== "manager" && item.done_by !== "superseded" && !hasConversation && threadState && (
+          <p className="flex flex-wrap items-center gap-2 text-tree-row text-ink-2" data-event-thread-state={threadState}>
+            <ThreadStateBadge state={threadState} />
           </p>
         )}
         {!done && item.suggestion && item.summary && <EventSummary text={item.summary} marked />}
@@ -237,7 +415,7 @@ function assistantHandlingFallback(item: InboxItem, mid: string, sid: string): b
   return assistant;
 }
 
-function HandlingLine({ item, now }: { item: InboxItem; now?: string }) {
+function HandlingLine({ item, now, scope, resolveHref, onRouteClick }: { item: InboxItem; now?: string } & FollowRouteOptions) {
   const [sayOpen, setSayOpen] = useState(false);
   const [say, setSay] = useState("");
   const [acting, setActing] = useState(false);
@@ -255,6 +433,7 @@ function HandlingLine({ item, now }: { item: InboxItem; now?: string }) {
   const mid = h?.machine_id;
   const sid = h?.session_id;
   const done = isDone(item);
+  const effectiveNow = done && item.now === "waiting" ? undefined : now;
   const canSay = !done && !item.suggestion;
   const failed = canSay && (h ? handlingFailed(item) : item.now === "failed" || item.agent?.state === "failed");
   const showSay = sayOpen && canSay && !failed;
@@ -262,8 +441,19 @@ function HandlingLine({ item, now }: { item: InboxItem; now?: string }) {
     if (!showSay) resetIme();
   }, [showSay, resetIme]);
   const showPreparing = !done && preparing(item);
-  if (!h && !canSay && now === undefined) return null;
-  const word = now ?? (done ? (item.done_by === "manager" ? t("inbox-inboxevent.manager_done") : undefined) : handlingWord(item));
+  const threadState = terminalThreadState(item);
+  if (!h && !canSay && effectiveNow === undefined && !threadState && !(done && item.done_by === "superseded")) return null;
+  const word = effectiveNow ?? (done
+    ? (item.done_by === "manager" ? t("inbox-inboxevent.manager_done") : item.done_by === "superseded" ? t("lib-inbox-now.done_superseded") : undefined)
+    : handlingWord(item));
+  const waiting = !done && (effectiveNow !== undefined ? item.now === "waiting" : !item.suggestion && h?.state === "waiting");
+  const waitingTarget = waiting ? followWaitTarget(item) : undefined;
+  const waitingTask = waitingTarget?.kind === "task"
+    ? item.linked_tasks?.find((link) => link.id === waitingTarget.taskId && !isSuggestedTaskLink(link))
+    : undefined;
+  const waitingTaskStatus = waitingTask?.status_line?.trim() || undefined;
+  const showWaitingTaskProjection = !showPreparing && !failed && Boolean(word)
+    && Boolean(waitingTask && (waitingTaskStatus || waitingTask.leader_name?.trim() || taskLeaderRoute(waitingTask)));
   const working = h?.state === "looking" || h?.state === "agent";
   const instruct = async (words: string) => {
     const text = words.trim();
@@ -332,14 +522,15 @@ function HandlingLine({ item, now }: { item: InboxItem; now?: string }) {
     <Button tone="quiet" size="sm" icon="chat" onClick={() => setSayOpen(true)} testId="inbox-say">{t("inbox-inboxdetail.say_something")}</Button>
   ) : null);
   const actions = (open || action) ? <div className="flex shrink-0 items-center gap-2" data-event-status-actions>{open}{action}</div> : null;
-  if (!showPreparing && !failed && !word && !(done && open) && !action && !showSay) return null;
+  if (!showPreparing && !failed && !word && !threadState && !(done && open) && !action && !showSay) return null;
   return (
     <div className="flex flex-col gap-2">
       {showPreparing ? (
         <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-inset p-3 text-[12.5px] shadow-hairline sm:flex-row sm:items-center" data-event-preparing>
           <div className="flex min-w-0 items-center gap-2 sm:flex-1">
             <Spinner size={12} />
-            <Shimmer className="min-w-0 flex-1 truncate">{now ?? t("inbox-inboxevent.preparing")}</Shimmer>
+            <Shimmer className="min-w-0 truncate">{now ?? t("inbox-inboxevent.preparing")}</Shimmer>
+            {threadState && <ThreadStateBadge state={threadState} />}
           </div>
           {actions}
         </div>
@@ -347,19 +538,51 @@ function HandlingLine({ item, now }: { item: InboxItem; now?: string }) {
         <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-red-tint p-3 text-[12.5px] text-red sm:flex-row sm:items-start" role="status" data-event-failed>
           <div className="flex min-w-0 items-start gap-2 sm:flex-1">
             <Icon name="warning" size={14} className="mt-px shrink-0" />
-            <span className="min-w-0 flex-1 leading-relaxed">{now ?? (h?.error ? t("inbox-inboxevent.failed_with", { error: h.error }) : t("inbox-inboxevent.failed"))}</span>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 leading-relaxed">{now ?? (h?.error ? t("inbox-inboxevent.failed_with", { error: h.error }) : t("inbox-inboxevent.failed"))}</span>
+              {threadState && <ThreadStateBadge state={threadState} />}
+            </div>
           </div>
           {actions}
         </div>
       ) : word ? (
-        <div className="flex min-w-0 flex-col gap-2 text-[12.5px] text-ink-2 sm:flex-row sm:items-center" data-event-handling={h?.state ?? (done ? "done" : undefined)} data-event-now={now === undefined ? undefined : item.now}>
+        <div className="flex min-w-0 flex-col gap-2 text-[12.5px] text-ink-2 sm:flex-row sm:items-center" data-event-handling={h?.state ?? (done ? "done" : undefined)} data-event-now={effectiveNow === undefined ? undefined : item.now} data-follow-target={waitingTarget?.kind}>
           <div className="flex min-w-0 items-center gap-2 sm:flex-1">
-            {done ? <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" /> : h?.state === "waiting" ? <Icon name="clock" size={13} className="shrink-0 text-ink-3" /> : working ? <Spinner size={12} /> : null}
-            <span className={cx("min-w-0 flex-1", now === undefined && "truncate")}>{word}</span>
+            {done ? <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" /> : (waiting || h?.state === "waiting") ? <Icon name="clock" size={13} className="shrink-0 text-ink-3" /> : working ? <Spinner size={12} /> : null}
+            <div className={cx("flex min-w-0 items-center gap-2", (effectiveNow !== undefined || waitingTarget) && "flex-wrap")}>
+              <span className={cx("min-w-0", effectiveNow === undefined && !waitingTarget && "truncate")}>
+                {waitingTarget ? <FollowWaitText item={item} target={waitingTarget} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} /> : word}
+              </span>
+              {threadState && <ThreadStateBadge state={threadState} />}
+            </div>
           </div>
           {actions}
         </div>
+      ) : threadState ? (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-tree-row text-ink-2" data-event-thread-state={threadState}>
+          <ThreadStateBadge state={threadState} />
+          {actions}
+        </div>
       ) : (done && open) || action ? <div className="flex justify-end gap-2">{open}{action}</div> : null}
+      {showWaitingTaskProjection && waitingTask && (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 pl-5 text-submeta" data-follow-task-progress={waitingTask.id}>
+          {waitingTaskStatus && (
+            <span
+              className={cx("inline-flex min-w-0 max-w-full items-center gap-1.5", taskProgressTone(waitingTask.progress_state))}
+              data-follow-task-status-line={waitingTask.progress_state || "plain"}
+              title={waitingTaskStatus}
+            >
+              <TaskProgressIcon state={waitingTask.progress_state} />
+              <span className="min-w-0 truncate">{waitingTaskStatus}</span>
+            </span>
+          )}
+          <TaskLeaderBadge
+            task={waitingTask}
+            resolveHref={resolveHref ?? href}
+            onRouteClick={onRouteClick ?? defaultFollowRouteClick}
+          />
+        </div>
+      )}
       {showSay && (
         <div className="flex flex-col gap-2" data-event-say>
           <label className="flex h-8 items-center gap-2 rounded-control bg-field px-2.5 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
@@ -637,14 +860,13 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
       {targetStale && <p role="status" className="mt-2 text-meta text-ink-2">{t("inbox-inboxevent.reply_target_changed")}</p>}
       {editing ? (
         <div className="mt-2 flex flex-col gap-2">
-          <textarea
+          <ReplyDraftEditor
             value={text}
             onChange={(e) => setText(e.target.value)}
             disabled={busy}
-            readOnly={targetStale}
+            readOnly={targetStale || replyReadOnly}
             aria-label={t(targetStale ? "lib-inbox-events.kind_reply" : "inbox-inboxevent.edit_text")}
-            rows={Math.min(8, Math.max(3, text.split("\n").length + 1))}
-            className="w-full resize-y rounded-control bg-field px-2.5 py-2 text-meta leading-relaxed text-ink outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+            className="text-meta leading-relaxed"
             data-suggestion-editor
           />
           <BoundMentions text={text} mentions={s.mentions} />

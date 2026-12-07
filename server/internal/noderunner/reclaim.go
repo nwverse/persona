@@ -67,7 +67,7 @@ func Reclaim(ctx context.Context, dataDir, conv string) (string, error) {
 		}
 		// A runner gone without its cleanup may leave its CLI running in a group of its own.
 		if child := (osproc.ProcIdentity{Start: m.ChildStartTime}); m.ChildPID > 1 && child.StillIs(m.ChildPID) {
-			_ = osproc.StopGroup(m.ChildPID, true)
+			_ = osproc.StopSession(m.ChildPID, true)
 		}
 	}
 	// Removal order keeps a new owner safe: a new runner binds the socket before it writes metadata or its spill
@@ -104,23 +104,24 @@ func ReclaimAll(ctx context.Context, dataDir string) (map[string]string, error) 
 // ReclaimAllExcept is ReclaimAll leaving the conversations in keep alone: the runners a starting node is about to
 // adopt (adopt.go). Only the starting node, which owns no other runner yet, may call it.
 func ReclaimAllExcept(ctx context.Context, dataDir string, keep map[string]bool) (map[string]string, error) {
-	root := filepath.Join(dataDir, "run", "runners")
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	convs := map[string]bool{}
-	for _, e := range entries {
-		name := e.Name()
-		for _, suffix := range []string{".sock.boot", ".sock", ".json", ".events", ".ended", ".gate"} {
-			if conv, ok := strings.CutSuffix(name, suffix); ok {
-				if validID.MatchString(conv) && !keep[conv] {
-					convs[conv] = true
+	for _, root := range runnerRoots(dataDir) {
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			for _, suffix := range []string{".sock.boot", ".sock", ".json", ".events", ".ended", ".gate"} {
+				if conv, ok := strings.CutSuffix(name, suffix); ok {
+					if validID.MatchString(conv) && !keep[conv] {
+						convs[conv] = true
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -181,7 +182,7 @@ func stopRunner(ctx context.Context, m runnerproto.Metadata) {
 		return
 	}
 	if m.ChildPID > 1 && (osproc.ProcIdentity{Start: m.ChildStartTime}).StillIs(m.ChildPID) {
-		_ = osproc.StopGroup(m.ChildPID, true)
+		_ = osproc.StopSession(m.ChildPID, true)
 	}
 	_ = identity.KillIfStill(m.PID)
 	if waitGone(ctx, identity, m.PID, time.Second) {

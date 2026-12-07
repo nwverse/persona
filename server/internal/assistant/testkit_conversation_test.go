@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -1916,9 +1917,9 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 		s.knowledge.End()
 	})
 	in.svc = s
-	setModel(t, s, purposeTranslate, ModelBinding{Provider: "legacy.kb"})
+	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.inbox.init()
+	h.Service.inbox.init()
 	e := kbEng(t, s)
 	return h, e, ledger
 }
@@ -1997,17 +1998,6 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 		t.Fatalf("conversation_send %s → %s: %s", from, to, res.Content[0].Text)
 	}
 	return res.Content[0].Text
-}
-
-// handoverLogs are the log lines about hand-over id.
-func (d *dispatchPolicyHarness) handoverLogs(id string) []string {
-	var out []string
-	for _, line := range strings.Split(d.log(), "\n") {
-		if strings.HasPrefix(line, "hand-over "+id+" ") {
-			out = append(out, line)
-		}
-	}
-	return out
 }
 
 // relayTries records the once_id of every assistant.send try into conversation to.
@@ -2392,14 +2382,14 @@ func stubStartDefaults(s *Service, fn func(StartFacts) (StartDefaults, bool)) (s
 }
 
 // saveTiers makes a model profile with these tiers in use.
-func saveTiers(t *testing.T, s *Service, tiers map[string]ModelTier) {
+func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 	t.Helper()
 	ctx := context.Background()
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{{ID: "p", Name: "P", Tiers: tiers}}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
+	ps := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{{ID: "p", Name: "P", Tiers: tiers}}}
+	if err := s.store().PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "p"}); err != nil {
+	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "p"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2425,7 +2415,7 @@ func defaultsTask() PlanTask {
 func defaultsHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := launcherFitHub(t)
-	saveTiers(t, s, map[string]ModelTier{
+	saveTiers(t, s, map[string]models.ModelTier{
 		"deep":  {Launcher: "gateway", Model: "gw-deep", Effort: "high"},
 		"quick": {Launcher: "gateway", Model: "gw-quick"},
 		"plain": {Launcher: "claude", Model: "claude-plain"},
@@ -2471,6 +2461,10 @@ func serveJSON(t *testing.T, s *Service, method, path, lang, body string) (int, 
 // own agy launcher (source agy) beside Claude Code's.
 func companionLaunchers() []proto.Launcher {
 	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}}
+}
+
+func agyWrapperLaunchers(source string) []proto.Launcher {
+	return append(companionLaunchers(), proto.Launcher{Name: "agy-wrapper", Agent: "agy", Source: source, Assistant: true})
 }
 
 // paneLaunchers is the same computer with its companion away: agy is the login shell's CLI, which runs in a pane.
@@ -2581,9 +2575,7 @@ func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, superv
 func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (Todo, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
-	f.mu.Lock()
-	f.failStart = failure
-	f.mu.Unlock()
+	f.setFailStart(failure)
 	todo, err := s.createTodo(ctx, "修登录", "修登录", origin, planID)
 	if err != nil {
 		t.Fatal(err)
@@ -2651,21 +2643,25 @@ func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
 }
 
 // failOnWork plans a read-only task on box with launcher work and a model of its own, which the terminal cannot run:
-// the task fails to start, and its plan keeps why.
-func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error) (Todo, *TaskPlan) {
+// the task fails to start, and its plan keeps why. writable plans writable work the owner starts instead (#24899).
+func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (Todo, *TaskPlan) {
 	t.Helper()
-	f.mu.Lock()
-	f.failStart = failure
-	f.mu.Unlock()
-	args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{"title": "Inspect", "prompt": "Inspect the logs", "machine": "box",
-		"cwd": "/code/app", "launcher": "work", "model": "glm-4.6", "readonly": true, "why": "the logs are on box"}}})
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", args); err != nil {
+	f.setFailStart(failure)
+	task := map[string]any{"title": "Inspect", "prompt": "Inspect the logs", "machine": "box",
+		"cwd": "/code/app", "launcher": "work", "model": "glm-4.6", "readonly": true, "why": "the logs are on box"}
+	if len(writable) > 0 && writable[0] {
+		task["readonly"], task["permission"] = false, "bypassPermissions"
+	}
+	args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
+	res, err := s.toolTaskPlan(context.Background(), "conv1", args)
+	if err == nil && task["readonly"] == false {
+		_, err = s.startPlan(ownerStart(context.Background()), planID(t, res), nil, false)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	todo := onlyTodo(s)
 	_, p, _, err := s.remedyOf(context.Background(), todo.ID)
 	if err != nil {

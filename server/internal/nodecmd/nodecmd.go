@@ -101,6 +101,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, runNode(ctx, rest, b)
 	case "net":
 		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
+	case "lark-cli-run":
+		os.Exit(nodeclient.RunLarkCLI(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
 	case "agy": // agy with a language-server token the node can read, for a terminal no engine runs (agy.go)
@@ -237,6 +239,9 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	}
 	n.Program = b.Program
 	n.Edition = b.Edition
+	// A resident node that starts later (a Mac's at the desktop sign-in, or one a deploy restarted) takes the
+	// connection over once that cuts no work: this one then ends cleanly, and the hub's next is relayed there.
+	n.ResidentSocket = node.AttachSocketPath()
 	if err = n.ServeStdio(ctx); stdioEndedClean(ctx, err) {
 		err = nil
 	}

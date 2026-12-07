@@ -7,11 +7,12 @@ import { useCachedDirectionNames } from "../../lib/direction-names";
 import { evidenceAuthorLabel, type EvidenceAuthorContext } from "../../lib/evidence-author";
 import { defaultManager, sameManager, useShownManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
-import { autoReviewLine, checklist, latestReview, type CheckMark, type ChecklistEntry, type Supervision } from "../../lib/supervision";
+import { autoReviewLine, checkCount, checklist, latestReview, type CheckMark, type ChecklistEntry, type Supervision } from "../../lib/supervision";
 import { openMergePRs, triage } from "../../lib/todo-triage";
 import type { Todo, SessionLookup } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 import { ReviewBadge } from "./Supervision";
 import { TaskWaitInfo } from "./TaskWaitInfo";
@@ -33,15 +34,20 @@ export function ReviewChecklist({
   lookup,
   compact = false,
   hideWaitInfo = false,
+  verificationDetails = false,
+  wrapHeader = false,
 }: {
   todo: Todo;
   lookup?: SessionLookup;
   compact?: boolean;
   hideWaitInfo?: boolean;
+  verificationDetails?: boolean;
+  wrapHeader?: boolean;
 }) {
   const cachedDirectionNames = useCachedDirectionNames();
   const assistant = useStore((s) => s.assistant);
   const shown = useShownManager();
+  const detailsId = useId();
   const sup = todo.supervision;
   if (!sup) return null;
   const list = checklist(sup);
@@ -51,7 +57,7 @@ export function ReviewChecklist({
   const extras = todo.done_at ? resultExtras(todo) : undefined;
   const hasReviewNote = Boolean(review?.note && review.note !== todo.ask?.summary);
   const hasAutoReview = Boolean(autoReviewLine(sup));
-  if (todo.goal_review) return <section data-testid="review-goal" className="mt-3 text-meta"><TaskGoal todo={todo} /><TaskDeliverables todo={todo} /></section>;
+  if (todo.goal_review) return verificationDetails ? null : <section data-testid="review-goal" className="mt-3 text-meta"><TaskGoal todo={todo} /><TaskDeliverables todo={todo} /></section>;
   if (compact && list.length === 0 && !extras && !parked && !hasReviewNote && !hasAutoReview) {
     return (
       <section
@@ -79,19 +85,36 @@ export function ReviewChecklist({
     mainConversationId: assistantMatchesTodo ? assistant?.main : undefined,
     lookup,
   };
+  const criterionRows = list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} verificationDetails={verificationDetails} />);
+  if (verificationDetails) return list.length > 0 && (
+    <DisclosureSection data-verify-drawer-checks bodyId={detailsId} lazy chevron="end"
+      className="min-w-0 rounded-control border border-line text-meta"
+      headerClassName="touch-hit flex min-h-11 w-full items-center gap-2 rounded-control px-3 py-2 hover:bg-hover"
+      bodyClassName="px-3"
+      header={<>
+        <span className="min-w-0 flex-1 font-medium">{t("assistant-tasks.verify_view_checks", { count: list.length })}</span>
+        <span className="text-ink-3">{t("todos.acceptance_progress", { count: checkCount(sup) || "0" })}</span>
+      </>}>
+      <ul className="divide-y divide-line border-t border-line">{criterionRows}</ul>
+    </DisclosureSection>
+  );
   return (
     <section data-testid="review-checklist" className="mt-4 rounded-control bg-surface p-3 shadow-hairline">
-      <div className="flex items-center gap-2">
-        <span className="text-[12.5px] font-semibold text-ink-2">{t("assistant-tasks.review_title")}</span>
+      <div className={cx("flex items-center gap-2", wrapHeader && "flex-wrap gap-y-1")}>
+        <span className={cx("text-[12.5px] font-semibold text-ink-2", wrapHeader && "whitespace-nowrap")}>{t("assistant-tasks.review_title")}</span>
         <ReviewBadge todo={todo} />
-        <span className="flex-1" />
-        {sup.expect_minutes ? <span className="text-[12px] text-ink-3">{t("assistant-tasks.review_expect", { minutes: sup.expect_minutes })}</span> : null}
+        {!wrapHeader && <span className="flex-1" />}
+        {sup.expect_minutes ? (
+          <span className={cx("text-[12px] text-ink-3", wrapHeader && "ml-auto whitespace-nowrap")}>
+            {t("assistant-tasks.review_expect", { minutes: sup.expect_minutes })}
+          </span>
+        ) : null}
       </div>
       {list.length === 0 ? (
         <p className="mt-2 text-[12.5px] text-ink-3">{t("assistant-tasks.review_none")}</p>
       ) : (
         <ul className="mt-2 divide-y divide-line">
-          {list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} />)}
+          {criterionRows}
         </ul>
       )}
       {extras && (
@@ -107,7 +130,7 @@ export function ReviewChecklist({
 }
 
 /** Only an owner's current pass folds by default; unresolved or expired proof stays visible. */
-function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext }) {
+function CriterionRow({ todo, entry: c, authorCtx, verificationDetails = false }: { todo: Todo; entry: ChecklistEntry; authorCtx: EvidenceAuthorContext; verificationDetails?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
   const passed = c.mark === "met" && c.by?.trim() === "user";
@@ -116,7 +139,7 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
   const author = evidenceAuthorLabel(c.by, authorCtx);
   const role = c.by?.trim().startsWith("agent:") ? t("criterion-review.acceptance_agent") : c.by?.trim().startsWith("supervisor:") ? t("criterion-review.acceptance_supervisor") : undefined;
   return (
-    <li className="py-3 text-meta first:pt-2 last:pb-1">
+    <li className={cx("py-3 text-meta first:pt-2 last:pb-1", verificationDetails && "col-span-full")}>
       <div className="flex items-baseline gap-2">
         <span aria-label={m.label()} className={cx("inline-flex shrink-0 items-center gap-1 text-meta", m.className)}>{c.mark === "unchecked" && <Icon name="minus" size={13} stroke={2.4} />}{t(`criterion-review.acceptance_${c.mark}`)}</span>
         {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex min-w-0 items-center gap-1 text-left text-ink pointer-coarse:min-h-11">

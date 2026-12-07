@@ -1,4 +1,5 @@
 import { ConnectorPicture } from "./ConnectorPicture";
+import "./inbox-row-focus.css";
 // The inbox list (docs/assistant/inbox.md"App"): the section bar on top (Needs you, In progress, FYI, Done or All;
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
@@ -47,8 +48,8 @@ import { DraftDialog } from "./InboxDialogs";
 import { TriageBanner } from "./TriageBanner";
 import { UnreadNotice } from "./UnreadNotice";
 import { ScopeNotice } from "./InboxScopes";
-import { EventMark } from "./InboxEvent";
-import { todoForwardLabel } from "./InboxTaskLinks";
+import { EventMark, showsWaitingOnTask, terminalThreadState, ThreadStateBadge } from "./InboxEvent";
+import { primaryConfirmedTaskProgress, TaskProgressIcon, taskProgressTone, todoForwardLabel } from "./InboxTaskLinks";
 import { canMerge, mergeItems } from "../../lib/inbox-actions";
 import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
 import { openCreateTaskDialog, openLinkTaskDialog, preloadInboxTaskDialogs, taskActionMenu } from "./InboxTaskDialogsHost";
@@ -291,6 +292,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
+  const cleanAllDisabled = picking || bulkHeld || !openInView.length;
   // What each manager's sections show (#2059): their groups, titled when there are two or more (or agents above the
   // items), and Done with the hub's history, by when it was done.
   const now = useMemo(() => Date.now(), [items, history]);
@@ -397,7 +399,9 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
         const id = `${group}|${g.key}`;
-        if (!g.more || !groupOpen(group, "done", g.key) || autoLoaded.current.has(id)) continue;
+        if (!g.more || autoLoaded.current.has(id)) continue;
+        // A sole group has no fold control; opening Done already opens it.
+        if (dg.length > 1 && !groupOpen(group, "done", g.key)) continue;
         autoLoaded.current.add(id);
         void loadDoneGroup(manager?.id, g.key, g.range);
       }
@@ -445,7 +449,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const clearSelection = () => onPicked?.(null);
   // Clean up all files them as Dismiss (dismiss): the user set them aside, they did not handle them.
   const runBulk = () => {
-    if (!openInView.length || bulkHeld) return;
+    if (cleanAllDisabled) return;
     if (openInView.length >= BULK_CONFIRM_AT) setConfirm({ items: openInView, scope: bulkScopeName(bulkNames, query) });
     else void setAllDone(openInView, "dismiss");
   };
@@ -606,7 +610,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         </div>
         <button
           type="button"
-          disabled={!openInView.length || picking || bulkHeld}
+          disabled={cleanAllDisabled}
           title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
           onClick={runBulk}
           data-clean-all
@@ -621,7 +625,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         {more.anchor && (
           <Menu anchor={more.anchor} onClose={more.close} align="right" width={240}
             items={[
-              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: !openInView.length || bulkHeld, onSelect: runBulk },
+              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: cleanAllDisabled, onSelect: runBulk },
               { key: "muted", label: t("inbox-inboxlist.muted_list"), icon: "bellOff", divider: true, onSelect: () => setMutesOpen(true) },
               { key: "rules", label: t("inbox-inboxlist.rules_list"), icon: "target", onSelect: () => setRulesOpen(true) },
               { key: "folders", label: t("inbox-folders.settings_menu"), icon: "folder", onSelect: () => setFoldersOpen(true) },
@@ -759,15 +763,16 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                     { key: "fold-all", label: t("inbox-inboxlist.fold_all"), divider: true, onSelect: () => dg.forEach((g) => putGroupFold(`${group}|done|${g.key}`, false)) },
                     { key: "unfold-all", label: t("inbox-inboxlist.unfold_all"), onSelect: () => dg.forEach((g) => putFold(`${group}|done|${g.key}`, true)) },
                   ] : undefined}>
-                  {dg.length > 1 ? dg.map((g) => {
+                  {dg.map((g) => {
                     const id = `${group}|${g.key}`;
-                    return groupOf("done", g, (
+                    const body = (
                       <>
                         <Rows items={g.items} row={doneRow} keep={isSelected} all={view.restored} />
                         {exact && g.more && !filtered && <OlderButton busy={groupLoading.includes(id)} error={moreError} run={() => void loadDoneGroup(manager?.id, g.key, g.range)} />}
                       </>
-                    ), { more: g.plus, count: g.count });
-                  }) : <Rows items={done} row={doneRow} keep={isSelected} all={view.restored} />}
+                    );
+                    return dg.length === 1 ? <Fragment key={id}>{body}</Fragment> : groupOf("done", g, body, { more: g.plus, count: g.count });
+                  })}
                   {!exact && more && history.length > 0 && <OlderButton busy={historyLoading} error={moreError} run={() => void loadOlderDone(historyManagers)} />}
                   {nextGroup && <OlderButton busy={groupLoading.includes(`${group}|${nextGroup.key}`)} error={moreError} run={() => void loadDoneGroup(manager?.id, nextGroup.key, nextGroup.range)} />}
                   {narrowing && <p className="px-1 pt-1 text-submeta text-ink-3" data-inbox-scope-done-hint>{t("inbox-scopes.done_hint")}</p>}
@@ -1074,7 +1079,16 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   // (a reply to confirm, the AI on it, a failure) gets a line
   const needsYou = !done && barSectionOf(it) === "action";
   const plain = needsYou && it.now === "needs_you";
-  const mark = !plain && (nowText(it) !== undefined || (done ? it.done_by === "manager" : Boolean(it.suggestion || it.handling))) ? <EventMark it={it} /> : null;
+  const staleWaiting = done && it.now === "waiting";
+  const now = staleWaiting ? undefined : nowText(it);
+  const threadState = terminalThreadState(it);
+  const supersededDone = done && now === undefined && it.done_by === "superseded";
+  const mark = !plain && (now !== undefined || (done ? (it.done_by === "manager" || supersededDone || Boolean(threadState)) : Boolean(it.suggestion || it.handling || threadState))) ? <EventMark it={it} /> : null;
+  const standaloneThreadState = !mark && threadState ? threadState : undefined;
+  const waitingOnTask = Boolean(mark && showsWaitingOnTask(it, now));
+  const confirmedProgress = !done && !waitingOnTask ? primaryConfirmedTaskProgress(it) : undefined;
+  const renderedNow = mark ? now : undefined;
+  const taskProgress = confirmedProgress && confirmedProgress.statusLine !== renderedNow ? confirmedProgress : undefined;
   const forward = it.todo_forward;
   const rows = !done ? it.doc?.rows ?? [] : [];
   const first = rows[0];
@@ -1144,7 +1158,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   return (
     // selecting: a click anywhere on the row picks it (its draft and the rest under it are inert, so clicks there land here)
     <div data-item={it.id} data-manager={it.manager} data-picked={picked || undefined} data-filled={filled || undefined} onClick={pick ? () => pick(it) : undefined} {...(picking ? (pickMenu ? contextMenuProps((at) => pickMenu(it, at)) : {}) : contextMenuProps((at) => setMenu(at)))}
-      className={cx(ROW, "group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150 has-[a:focus-visible]:shadow-[0_0_0_1.5px_var(--accent)]", pick && "after:left-[74px]", off && "opacity-45",
+      className={cx(ROW, "inbox-item-row group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150", pick && "after:left-[74px]", off && "opacity-45",
         filled ? "bg-accent/10 after:hidden" : !off && "hover:bg-hover")}>
       {pick ? (
         <button type="button" role="checkbox" aria-checked={picked} className={cx(lines, "w-full text-left outline-offset-[-2px]")}>{head}</button>
@@ -1156,7 +1170,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
       {!pick && !off && it.connector?.preview_media?.map((media, index) => <div key={media.ref || index} className="ml-12"><ConnectorPicture id={it.source} media={media} manager={it.manager} compact /></div>)}
       {/* what goes on under the row, in its text column: a document's row, the AI twin's draft, an Agent at work, a state of
           its own (a reply to confirm, the assistant on it, a failure) and where a to-do it became went */}
-      {(first || draft || working || mark || forward) && (
+      {(first || draft || working || mark || standaloneThreadState || taskProgress || forward) && (
         <div inert={picking} className="-mt-1 flex gap-2.5 px-2.5 pb-2">
           {pick && <span className="w-4 shrink-0" />}
           <span className="w-7 shrink-0" />
@@ -1172,6 +1186,22 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {draft && <DraftCard it={it} onEdit={() => onEdit(it)} onSend={(text, changes) => { if (!readOnly) void sendReply(it, text, changes); }} />}
             {working && <AgentWorking it={it} />}
             {mark}
+            {standaloneThreadState && (
+              <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="thread-state">
+                <ThreadStateBadge state={standaloneThreadState} />
+              </p>
+            )}
+            {taskProgress && (
+              <p
+                className={cx("flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap", taskProgressTone(taskProgress.task.progress_state))}
+                data-inbox-task-status={taskProgress.task.progress_state || "plain"}
+                data-inbox-task-status-id={taskProgress.task.id}
+                title={taskProgress.statusLine}
+              >
+                <TaskProgressIcon state={taskProgress.task.progress_state} />
+                <span className="min-w-0 truncate">{taskProgress.statusLine}</span>
+              </p>
+            )}
             {forward && (
               <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta", forward.status === "failed" ? "text-red" : "text-ink-2")} data-inbox-forward-badge={forward.status}>
                 <Icon name="todo" size={12} className="shrink-0" />

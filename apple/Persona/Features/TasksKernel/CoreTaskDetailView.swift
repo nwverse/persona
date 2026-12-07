@@ -17,6 +17,9 @@ struct CoreTaskDetailView: View {
     let session: TasksKernelSession
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var model
+    /// Its decisions, the to-dos page's own (`TodoDecisionsSection`): a task and its to-do share the ledger and the id.
+    @State private var decisions = TodoDecisionsModel()
     @State private var showEdit = false
     @State private var showDeleteConfirm = false
     @State private var actionError: String? = nil
@@ -42,6 +45,10 @@ struct CoreTaskDetailView: View {
             .toolbar { toolbarContent }
             .task(id: address) {
                 await loadAll()
+            }
+            .task(id: address.id.rawValue) {
+                decisions.select(address.id.rawValue)
+                await decisions.load()
             }
             .sheet(item: $editSeed) { seed in
                 CoreTaskEditSheet(address: address, seed: seed, session: session)
@@ -200,7 +207,7 @@ struct CoreTaskDetailView: View {
 
                     HStack(spacing: Theme.Space.sm) {
                         Chip(
-                            text: TasksKernelFormat.phaseTitle(row.summary.phase),
+                            text: TasksKernelFormat.statusTitle(row.summary),
                             symbol: TasksKernelFormat.phaseSymbol(row.summary.phase),
                             look: .tone(tone)
                         )
@@ -238,6 +245,16 @@ struct CoreTaskDetailView: View {
                 }
                 .padding(.vertical, Theme.Space.xs)
                 .themedRow()
+            }
+
+            // What it waits on you for (D1, #24893): the hub's own ask on the to-do with the task's id, answered with the
+            // to-dos page's card (`AskCard`, `AskCardModel`: the same route and receipt as a task's answer)
+            if let ask = TodoStore.shared.views[address.id.rawValue]?.asks?.first, let todo = TodoStore.shared.todo(id: address.id.rawValue) {
+                Section(String(localized: "Waiting on You [Tasks Kernel]")) {
+                    AskCard(ask: ask, todo: todo, model: .shared)
+                        .themedRow()
+                        .accessibilityIdentifier("tasksKernel.core.detail.ask")
+                }
             }
 
             if !row.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -291,6 +308,13 @@ struct CoreTaskDetailView: View {
                     }
                 }
             }
+
+            // Decisions made (D1, #24893): the to-dos page's section, on the to-do with the task's id
+            TodoDecisionsSection(
+                todo: TodoStore.shared.todo(id: address.id.rawValue) ?? TodoItem(id: address.id.rawValue, title: row.summary.title.rawValue),
+                lookup: TodosLogic.makeSessionLookup(model.sessionsNow),
+                decisions: decisions
+            )
 
             if !row.agents.isEmpty {
                 Section(String(localized: "Linked Agents [Tasks Kernel]")) {
@@ -563,10 +587,7 @@ private struct CoreTaskEditSheet: View {
             .navigationTitle(String(localized: "Edit Task [Tasks Kernel]"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel [Tasks Kernel]")) { dismiss() }
-                        .disabled(saving)
-                }
+                SheetClose(disabled: saving) { dismiss() }
                 ToolbarItem(placement: .confirmationAction) {
                     if saving {
                         RowProgress()

@@ -37,6 +37,8 @@ const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog"
 import { type GoFn, GroupCount, type RegFn, type RowMenuFn, Section, SidebarGroup } from "../SidebarParts";
 import { SessionRow } from "../SidebarRows";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
+import { ListLoading } from "../../ui/ListError";
+import { spaceLabel } from "../../lib/space-name";
 
 const REFRESH_THROTTLE_MS = 5_000;
 
@@ -103,7 +105,7 @@ function HighlightsSection({
     const k = `s:${s.machine_id}/${s.session_id}`;
     const where = [
       machines.length > 1 ? machineWithHub(s.machine_id, [...machines]) : "",
-      s.space_name || baseName(s.cwd),
+      spaceLabel(s) || baseName(s.cwd),
     ].filter(Boolean).join(" · ");
     const subline = formatHighlightReason(it, nowMs);
     return (
@@ -303,11 +305,11 @@ export function HighlightsList({
       )}
 
       {loading && !data && (
-        <div className="px-2 py-1.5 text-label text-ink-3">{t("sidebar.loading")}</div>
+        <ListLoading />
       )}
 
       {!loading && !data && error && (
-        <ListError text={t("sidebar.agents_read_failed", { error })} onRetry={() => load(true)} />
+        <ListError text={t("sidebar.agents_read_failed")} original={error} onRetry={() => load(true)} />
       )}
 
       {!loading && data && rawGroups.length === 0 && (

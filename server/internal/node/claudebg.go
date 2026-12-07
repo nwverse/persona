@@ -183,19 +183,25 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if !ok {
 			status = proto.StatusUnknown
 		}
+		desktopArchived := false
 		if source == proto.SourceClaudeDesktop {
 			if desktop == nil {
 				d := readClaudeDesktopIndex(n.home)
 				desktop = &d
 			}
-			// Its last turn ended while nobody looked: Unread until it is seen (claudedesktop_unread.go).
-			if status == proto.StatusIdle && n.desktopTurnUnread(id, *desktop) {
+			desktopArchived = desktop.archived(id)
+			if desktopArchived {
+				if status == proto.StatusDone {
+					status = proto.StatusIdle
+				}
+			} else if status == proto.StatusIdle && n.desktopTurnUnread(id, *desktop) {
+				// Its last turn ended while nobody looked: Unread until it is seen (claudedesktop_unread.go).
 				status = proto.StatusDone
 			}
 		}
 		// Its turn ended on the app's end-of-turn question to the owner, marked blocked: it waits on them (#16406).
 		endAsk := ""
-		if p != "" && source == proto.SourceClaudeDesktop && (status == proto.StatusIdle || status == proto.StatusDone) {
+		if p != "" && source == proto.SourceClaudeDesktop && !desktopArchived && (status == proto.StatusIdle || status == proto.StatusDone) {
 			if endAsk = endOfTurnAsk(p); endAsk != "" {
 				status = proto.StatusBlocked
 			}
@@ -257,6 +263,9 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 		if endAsk != "" && s.AttentionReason == "" {
 			s.AttentionReason = endAsk // the owner answers it with a message, which reaches it through its inbox
 		}
+		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+			settleDownstreamArchived(&s)
+		}
 		hasActiveCard := n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
 		if hasActiveCard || hasPublishedAsk {
@@ -293,6 +302,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			s.Title = c.Name
 		}
 		n.setSessionContext(&s, m)
+		n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
 		if m.agentIntroduced || (desktop != nil && desktop.scheduled[id]) ||
 			(transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop) {
 			s.SetAgentIntroduced(true)
@@ -307,7 +317,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			}
 		}
 		s.ModelFallback = m.modelFallback
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		var level string
 		var observedAt time.Time
 		if source == proto.SourceClaudeDesktop {

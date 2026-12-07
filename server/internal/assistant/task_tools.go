@@ -15,13 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// The Task Kernel tools join the ordinary assistant catalog while the experiment is on.
-// Existing planning, review and legacy to-do tools are registered independently.
-var taskKernelToolNames = []string{
-	"task_list", "task_get", "task_create", "task_update", "task_complete", "task_reopen", "task_delete",
-	"task_gates", "task_links", "task_decisions", "task_external_run",
-}
-
 type taskToolTarget struct {
 	ID assistantwire.TaskID `json:"id"`
 }
@@ -118,18 +111,20 @@ func (s *Service) toolTaskGet(ctx context.Context, args json.RawMessage) (string
 		return "", db.ErrTodoNotFound
 	}
 	outward := isOutwardReader(ctx)
+	detail := taskDetailOf(t, outward)
 	var links []assistantwire.TaskLinkRecord
 	if !outward {
 		links, err = s.listTaskLinks(ctx, t.ID)
 		if err != nil {
 			return "", err
 		}
+		detail.StartFailure, detail.RetryWith = s.taskStartFailureOf(ctx, t.Todo)
 	}
 	return taskToolJSON(struct {
 		Task     taskDetailRow                  `json:"task"`
 		Criteria []BriefCriterion               `json:"criteria"`
 		Links    []assistantwire.TaskLinkRecord `json:"links,omitempty"`
-	}{taskDetailOf(t, outward), taskCriteria(t.Todo), links}, nil)
+	}{detail, taskCriteria(t.Todo), links}, nil)
 }
 
 func (s *Service) toolTaskCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {

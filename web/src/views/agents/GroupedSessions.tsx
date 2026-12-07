@@ -30,6 +30,7 @@ import { SectionAdd } from "../SectionAdd";
 import { HeadingMenuButton } from "../SidebarTree";
 import { GroupCount, NeedsCount, Section, ShowMoreRow, SidebarGroup } from "../SidebarSection";
 import ClearSeenButton from "./ClearSeenButton";
+import { ListLoading } from "../../ui/ListError";
 
 /** Held-seen rows kept in their state sections during a visit (#12585): merged into open sections and offered to Clear seen. */
 export interface HeldSeenGroups<T> {
@@ -58,6 +59,8 @@ export interface GroupedSource<T> {
   hold?: boolean;
   /** Row identities excluded from rendered section rows (e.g. in-flight launches shown under Starting). */
   excludeIdentities?: ReadonlySet<string>;
+  /** The list's own noteRows: hears each page of rows a section reads. */
+  noteRows?: (rows: readonly T[]) => void;
 }
 
 export interface GroupedSessionsProps<T> {
@@ -367,7 +370,7 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   group: SessionGroup; dimension: GroupDimension; scope: ListFilters; source: GroupedSource<T>; renderRow: (row: T, within: GroupDimension, group: SessionGroup) => ReactNode; onExcluded?: (n: number) => void;
   heldRows: readonly T[]; hideIds?: ReadonlySet<string>; onRows?: (rows: readonly T[]) => void; priority: number;
 }) {
-  const { path, identity, compare, removeIdentity, event, summary, roots, crossMachineHierarchy, parentOf, rowOrder, excludeIdentities, hold = false } = source;
+  const { path, identity, compare, removeIdentity, event, summary, roots, crossMachineHierarchy, parentOf, rowOrder, excludeIdentities, hold = false, noteRows } = source;
   // rows only: the section's numbers are the ones its heading already has. A runtime section passes over the hints that
   // name none of its rows (#9176): with several open, each read for every agent's update anywhere.
   const follows = event === "sessions_list";
@@ -382,8 +385,10 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   const filters = useMemo(() => ({ ...scope, ...group.filters }), [selected]); // eslint-disable-line react-hooks/exhaustive-deps
   const page = useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   useEffect(() => {
-    if (page.rows.length) onRows?.(page.rows);
-  }, [page.rows, onRows]);
+    if (!page.rows.length) return;
+    onRows?.(page.rows);
+    noteRows?.(page.rows);
+  }, [page.rows, onRows, noteRows]);
   const heading = `${group.count}/${group.needs}`;
   const countAtStart = useRef(group.count);
   const headingRead = useRef<string | null>(null);
@@ -447,7 +452,7 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
     {rows.map((row) => <div key={identity(row)} data-session-row="">
       {nesting?.nested.has(row) ? <div data-nested-session className={SESSION_LIST_STYLE.nestedRow}>{renderRow(row, dimension, group)}</div> : renderRow(row, dimension, group)}
     </div>)}
-    {page.loading && (!page.loaded || page.loadingMore) && !rows.length && <p role="status" className="px-2 py-1 text-xs text-ink-3">{t("sidebar.loading")}</p>}
+    {page.loading && (!page.loaded || page.loadingMore) && !rows.length && <ListLoading />}
     {page.error && <div className="px-2 py-1"><p role="alert" className="text-xs text-red">{page.error}</p><Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
     {page.loaded && !page.loading && !page.error && !visibleRows.length && <p className="px-2 py-1 text-xs text-ink-3">{t("sidebar.no_match")}</p>}
     {/* not hidden by a background refresh (only `loading`): on a busy fleet one is nearly always out, and the button

@@ -20,12 +20,20 @@ enum OverviewNavigation {
             #endif
         case .calendar:
             #if os(iOS)
+            // To-dos split (#24893): the day's calendar is Personal To-dos'
+            if TodosSplit.isOn(in: model) {
+                return TodosSurfaceRequest.shared.openCalendar { model.showShellPage(.todos) }
+            }
             TodoWorkspace.shared.open(TodoPlaceKind.today)
             model.showShellPage(.todos)
             #else
             path.wrappedValue.append(ShellRoute.todos)
             #endif
         case .todo(let id):
+            #if os(iOS)
+            // To-dos split (#24893): on its own side of the To-dos place
+            if TodosSplit.openTodo(id, model: model) { return }
+            #endif
             path.wrappedValue.append(TodoDetailRoute(id: id))
         case .routine:
             #if os(iOS)
@@ -40,27 +48,18 @@ enum OverviewNavigation {
 }
 
 /// iPhone and iPad Morning Overview page (#23301):
-/// 2x2 tile grid (Computers, Tokens, Knowledge base, Calendar), followed by Needs You and the Today timeline.
+/// 2x2 tiles (Computers, Tokens, Knowledge base, Calendar), followed by Needs You and the Today timeline.
 struct OverviewView: View {
     var onNavigate: @MainActor (OverviewDestination) -> Void
 
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var overview = OverviewModel()
 
     private var activeTaskID: String {
         let group = model.hub?.group ?? ""
         let manager = model.assistantManagerID ?? ""
         return "\(phase == .active)|\(group)|\(manager)"
-    }
-
-    private var gridColumns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? 1 : 2
-        return Array(
-            repeating: GridItem(.flexible(), spacing: Theme.Space.m, alignment: .top),
-            count: count
-        )
     }
 
     var body: some View {
@@ -89,24 +88,30 @@ struct OverviewView: View {
                     .accessibilityIdentifier("overview.header")
                 }
 
-                LazyVGrid(columns: gridColumns, spacing: Theme.Space.m) {
-                    OverviewComputersTile(
-                        snapshot: overview.computers,
-                        onOpenComputers: { overview.open(.computers) },
-                        onOpenMachine: { overview.open(.machine($0)) }
-                    )
-                    OverviewTokensTile(
-                        snapshot: overview.tokens,
-                        onOpenTokens: { overview.open(.tokens) }
-                    )
-                    OverviewKnowledgeTile(
-                        snapshot: overview.knowledge,
-                        onOpenKnowledge: { overview.open(.knowledge) }
-                    )
-                    OverviewCalendarTile(
-                        snapshot: overview.calendarTile,
-                        onOpenCalendar: { overview.open(.calendar) }
-                    )
+                // Two tiles a row, each row as tall as its taller tile's content (no fixed minimum, so a short tile never
+                // leaves the row blank below both).
+                VStack(spacing: Theme.Space.m) {
+                    EqualColumns(spacing: Theme.Space.m) {
+                        OverviewComputersTile(
+                            snapshot: overview.computers,
+                            onOpenComputers: { overview.open(.computers) },
+                            onOpenMachine: { overview.open(.machine($0)) }
+                        )
+                        OverviewTokensTile(
+                            snapshot: overview.tokens,
+                            onOpenTokens: { overview.open(.tokens) }
+                        )
+                    }
+                    EqualColumns(spacing: Theme.Space.m) {
+                        OverviewKnowledgeTile(
+                            snapshot: overview.knowledge,
+                            onOpenKnowledge: { overview.open(.knowledge) }
+                        )
+                        OverviewCalendarTile(
+                            snapshot: overview.calendarTile,
+                            onOpenCalendar: { overview.open(.calendar) }
+                        )
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("overview.tiles")

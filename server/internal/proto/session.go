@@ -276,6 +276,11 @@ type Session struct {
 	AutoDegraded bool `json:"auto_degraded,omitempty"`
 	// UnseenResult: a pending card takes precedence over an unread, completed reply from this session.
 	UnseenResult bool `json:"unseen_result,omitempty"`
+	// SpaceRole is the role of the space the session is in (SpaceID, SpaceName), as panes.list's workspaces[].role says
+	// it: home for a session in the computer's home space (My terminals, docs/integrations/terminal.md "Home space"),
+	// left out for every other space. Clients read it and never match SpaceName. One byte in the flags' padding, so
+	// Session keeps its size class (TestSessionFitsItsSizeClass).
+	SpaceRole SessionSpaceRole `json:"space_role,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -584,6 +589,12 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorContextTooLong: the conversation's input (prompt, messages or tool history) exceeds the model or
+	// gateway's context-length ceiling, including gateway forms such as "prompt length <N> exceeds max length <M>"
+	// (#24951). Compacting the conversation or starting a new one is the recovery; the node also heals a trailing
+	// overflow turn from the Claude Code transcript before a compaction. Like images_too_large it is a user error
+	// with no automatic Continue or retry.
+	TurnErrorContextTooLong = "context_too_long"
 	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
 	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
 	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
@@ -644,6 +655,13 @@ const (
 	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
 	// Nothing ran.
 	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyStartTimeout: a dispatched agy start had already opened its terminal tab and typed the start command, but
+	// herdr never reported the pane's Antigravity agent as registered within the bounded work-agent wait (#24107). This
+	// is a post-dispatch failure, unlike CodeAgyCompanionOffline (the explicit host=agy refusal before anything opens,
+	// "Nothing ran"): the tab and command exist and the companion may even be connected while the pane's agent still
+	// fails to come up. Data may carry last_error, the agy bridge's latest deterministic reason. The start is recorded
+	// as failed for task_retry or a launcher switch, and the same idempotency key replays the definitive reply.
+	CodeAgyStartTimeout = "agy_start_timeout"
 	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
 	// Nothing ran.
 	CodeAgyIncompatible = "agy_incompatible"
@@ -893,6 +911,33 @@ type UndeliveredMessage struct {
 	Behind int `json:"behind,omitempty"`
 	// BlockedBy is the client_msg_id of the input a queued one waits behind (the one awaiting its receipt).
 	BlockedBy wireids.ClientMsgID `json:"blocked_by,omitempty"`
+	// Blocker identifies a specific non-turn condition holding a queued kept message back (such as background_tasks).
+	// Kept separate from Reason, which is exclusively for logical conversation delivery queue entries.
+	Blocker UndeliveredBlocker `json:"blocker,omitempty"`
+	// BackgroundTasks lists the truncated descriptions and start times of running background tasks or monitors
+	// blocking this message while Blocker == UndeliveredBlockerBackgroundTasks.
+	BackgroundTasks []BlockingBackgroundTask `json:"background_tasks,omitempty"`
+	// BackgroundTasksCount is the total number of blocking background tasks/monitors when Blocker == UndeliveredBlockerBackgroundTasks.
+	BackgroundTasksCount int `json:"background_tasks_count,omitempty"`
+}
+
+// BlockingBackgroundTask describes one running background task or monitor holding a kept message back.
+type BlockingBackgroundTask struct {
+	Description string    `json:"description"`
+	StartedAt   time.Time `json:"started_at,omitzero"`
+}
+
+// UndeliveredBlocker names a specific non-turn condition holding a kept queued message back: a closed set.
+type UndeliveredBlocker string
+
+const (
+	// UndeliveredBlockerBackgroundTasks: the conversation's turn ended, and only running background tasks or monitors
+	// keep its process from restarting for this message (e.g. stricter PERSONA_CATEGORIES or a role change).
+	UndeliveredBlockerBackgroundTasks UndeliveredBlocker = "background_tasks"
+)
+
+func (b UndeliveredBlocker) Valid() bool {
+	return b == UndeliveredBlockerBackgroundTasks
 }
 
 // UndeliveredMessage states.

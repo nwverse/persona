@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -66,8 +67,13 @@ func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 }
 
 func relayLimit(r *http.Request) int64 {
-	if r.Method == http.MethodPost && (r.URL.Path == assistantwire.StarredImportPath || r.URL.Path == assistantwire.StarredImportPreviewPath) {
-		return assistantwire.StarredImportBodyMax
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case assistantwire.StarredImportPath, assistantwire.StarredImportPreviewPath:
+			return assistantwire.StarredImportBodyMax
+		case assistantwire.AiSearchPath:
+			return assistantwire.AiSearchBodyMax
+		}
 	}
 	return busHTTPLimit
 }
@@ -229,6 +235,7 @@ func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == "/api/v1/assistant/search",
+		r.Method == http.MethodPost && path == assistantwire.AiSearchPath,
 		strings.HasPrefix(path, "/api/v1/inbox"), strings.HasPrefix(path, "/api/v1/translate"),
 		strings.HasPrefix(path, "/api/v1/machines/") && strings.HasSuffix(path, "/deploy"):
 		return true
@@ -283,6 +290,21 @@ func decodeBusReplyGzip(res *assistantwire.HTTPResponse) error {
 	return nil
 }
 
+// relayQuery removes every query-authenticated credential while leaving each nonsecret parameter's original bytes,
+// ordering, duplicates and encoding untouched. In particular, malformed nonsecret parameters are not silently lost.
+func relayQuery(raw string) string {
+	parts := strings.Split(raw, "&")
+	kept := parts[:0]
+	for _, part := range parts {
+		key, _, _ := strings.Cut(part, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil && decoded == "token" {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "&")
+}
+
 func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send, admin bool) {
 	large := r.Body != nil && r.Body != http.NoBody && r.ContentLength >= bodyStreamMin && r.ContentLength <= relayLimit(r) && r.Method != http.MethodDelete
 	caller, direct := h.httpCaller(r.Context(), id, large)
@@ -310,7 +332,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		writeBodyErr(w, err, err)
 		return
 	}
-	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Header: make(map[string][]string, len(r.Header)+2), Body: body}
+	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: make(map[string][]string, len(r.Header)+2), Body: body}
 	readReply := readsBusReply(w, r)
 	// Check actual size too: an upload without a declared length may still go through http.request_streamed.
 	// Body readers always get identity bytes, independently of the app's encoding negotiation.
@@ -360,6 +382,8 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	req.HandoffApprover = handoffApproverOf(ctx) // only the resolve route's gate sets it (secret_handoff.go)
 	req.Human = humanStartOf(ctx)                // only a new conversation's start sets it (assistant_link.go)
 	req.ReplyInput = assistantwire.ReplyInputOf(ctx)
+	req.ShareTurnStartProof = shareTurnStartProofOf(ctx)
+	req.SharePlanStartProof = sharePlanStartProofOf(ctx)
 	if _, ok := ctx.Deadline(); !ok && !direct {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, relayHTTPTimeout(r.Pattern))
@@ -375,7 +399,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if direct {
 		err, bodyErr = h.relayUpload(ctx, caller, id, req, &res, w, r)
 	} else {
-		err = h.callBufferedHTTP(ctx, id, req, legacy, &res)
+		err = h.callBufferedHTTP(ctx, id, r.Pattern, req, legacy, &res)
 	}
 	if changes {
 		h.inboxAnswers.changed(id)

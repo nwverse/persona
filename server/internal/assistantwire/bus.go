@@ -1,6 +1,10 @@
 package assistantwire
 
-import "github.com/nwverse/persona/server/internal/devicewire"
+import (
+	"context"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+)
 
 // ---- the bus ----
 
@@ -131,6 +135,8 @@ const (
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
 	// merges names it; older and mixed fleets keep reading the complete list after a push.
 	CapabilityTodoRevision = "todo_revision"
+	// CapabilityTodoListNotes names support for the full-notes projection of GET /api/v1/todos.
+	CapabilityTodoListNotes = "todo_list_notes"
 	// TodoRevisionHeader carries the manager's or merged hub's lightweight to-do validator on GET /api/v1/todos and
 	// GET /api/v1/todos/revision. It is separate from the full body's ETag.
 	TodoRevisionHeader = "X-Persona-Todos-Revision"
@@ -143,8 +149,6 @@ const (
 	// only while every manager whose to-dos it merges names it; until then clients answer through the accept,
 	// decision-dismiss and retry routes. It gates the route alone: the to-do count unit rides on its own payload.
 	CapabilityTodoAsks = "todo_asks"
-	// CapabilityCriterionReview names revision-guarded per-item owner review.
-	CapabilityCriterionReview = "todo_criterion_review"
 	// CapabilityTodoTimeline: the manager answers GET /api/v1/todos/{id}/timeline, a to-do's conversation grouped into
 	// rounds (#10465, TodoTimeline), and GET /api/v1/todos/{id} carries the rounds the paper shows, how many there are,
 	// the to-do's results and what changed since the owner looked (TodoItemDetail). The hub lists the todo_timeline
@@ -280,13 +284,20 @@ type HTTPRequest struct {
 	ModeActor *devicewire.Actor `json:"mode_actor,omitempty"`
 	// OwnerAnswer is the hub's verified full-device provenance for a relayed card answer.
 	// It never comes from HTTP headers or the resolution body.
-	OwnerAnswer     bool                       `json:"owner_answer,omitempty"`
-	Caller          *devicewire.Caller         `json:"caller,omitempty"`
-	ShareAuthority  *devicewire.ShareAuthority `json:"share_authority,omitempty"`
-	HandoffApprover *HandoffApprover           `json:"handoff_approver,omitempty"`
+	OwnerAnswer             bool                                `json:"owner_answer,omitempty"`
+	Caller                  *devicewire.Caller                  `json:"caller,omitempty"`
+	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
+	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
+	HandoffApprover         *HandoffApprover                    `json:"handoff_approver,omitempty"`
 	// ClarificationProof is the hub-issued opaque, one-time proof for this exact
 	// authenticated question. Older managers ignore it and keep unmarked delivery.
 	ClarificationProof string `json:"clarification_proof,omitempty"`
+	// ShareTurnStartProof is the hub-issued one-time proof for a newly opened
+	// user conversation started from an enrolled device on the center hub.
+	ShareTurnStartProof string `json:"share_turn_start_proof,omitempty"`
+	// SharePlanStartProof is the hub-issued one-time proof for a task-plan
+	// Start click from an enrolled device on the center hub.
+	SharePlanStartProof string `json:"share_plan_start_proof,omitempty"`
 	// Human is the hub's word that a person's own app opens this conversation (POST /api/v1/assistant/conversations
 	// with a full device's credential, decided as for SendParams.Human): its first message counts as theirs
 	// (WithHumanStart). Set by the hub on that route only, never from the request; an older hub never sends it.
@@ -305,12 +316,51 @@ type HTTPRequest struct {
 	Body []byte `json:"body,omitempty"`
 }
 
+// WithContext applies the trusted hub-authenticated fields of p onto ctx.
+func (p HTTPRequest) WithContext(ctx context.Context) context.Context {
+	if p.Caller != nil {
+		ctx = devicewire.WithCaller(ctx, *p.Caller)
+	}
+	if p.ShareAuthority != nil {
+		ctx = devicewire.WithShareAuthority(ctx, *p.ShareAuthority)
+	}
+	if p.AssistantShareAuthority != nil {
+		ctx = devicewire.WithAssistantShareAuthority(ctx, *p.AssistantShareAuthority)
+	}
+	if p.ModeActor != nil {
+		ctx = devicewire.WithModeActor(ctx, p.ModeActor)
+	}
+	if p.OwnerAnswer {
+		ctx = devicewire.WithOwnerAnswer(ctx)
+	}
+	if p.ClarificationProof != "" {
+		ctx = WithClarificationProof(ctx, p.ClarificationProof)
+	}
+	if p.HandoffApprover != nil {
+		ctx = WithHandoffApprover(ctx, *p.HandoffApprover)
+	}
+	if p.Human {
+		ctx = WithHumanStart(ctx)
+	}
+	if p.ReplyInput {
+		ctx = WithReplyInput(ctx)
+	}
+	if p.ShareTurnStartProof != "" {
+		ctx = WithShareTurnStartProof(ctx, p.ShareTurnStartProof)
+	}
+	if p.SharePlanStartProof != "" {
+		ctx = WithSharePlanStartProof(ctx, p.SharePlanStartProof)
+	}
+	return ctx
+}
+
 // HTTPResponse is http.request's answer. Body uses the coding declared in Header, if any.
 type HTTPResponse struct {
-	ShareAuthority *devicewire.ShareAuthority `json:"share_authority,omitempty"`
-	Status         int                        `json:"status"`
-	Header         map[string][]string        `json:"header,omitempty"`
-	Body           []byte                     `json:"body,omitempty"`
+	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
+	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
+	Status                  int                                 `json:"status"`
+	Header                  map[string][]string                 `json:"header,omitempty"`
+	Body                    []byte                              `json:"body,omitempty"`
 }
 
 const (

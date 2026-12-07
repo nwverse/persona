@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -76,8 +77,8 @@ func TestSnapshotSideConversationSeesOnlyItsOwnTasks(t *testing.T) {
 			t.Errorf("side conversation's snapshot shows %q:\n%s", leak, got)
 		}
 	}
-	if !strings.Contains(got, "- 开放待办：共 19 件（完整列表用 todo_list）") {
-		t.Errorf("the count of every open to-do and its todo_list entrance are gone:\n%s", got)
+	if !strings.Contains(got, "- 开放任务：共 19 件（完整列表用 task_list）") {
+		t.Errorf("the count of every open task and its task_list entrance are gone:\n%s", got)
 	}
 }
 
@@ -155,12 +156,12 @@ func TestSnapshotNewConversationHasNoTasks(t *testing.T) {
 func TestSnapshotScopeKeepsTheWholeListForTheMainConversationsStandIns(t *testing.T) {
 	s, _ := scopeFixture(t)
 	ctx := context.Background()
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.tasks = append(sc.tasks, Task{ID: "digest", RunSessionID: "routine"})
-	sc.mu.Unlock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{ID: "digest", RunSessionID: "routine"})
+	sc.Mu.Unlock()
 	for id, want := range map[string]string{"main": "", "bg": "", "routine": "", "": "", "side": "side", "lead": "lead"} {
 		if got := s.snapshotScope(ctx, id); got != want {
 			t.Errorf("scope of %q = %q, want %q", id, got, want)
@@ -251,7 +252,7 @@ func TestScopeSnapshotLeavesOutPersonalTodos(t *testing.T) {
 			t.Errorf("side conversation's snapshot shows %q:\n%s", leak, side)
 		}
 	}
-	if !strings.Contains(side, "- 开放待办：共 1 件（完整列表用 todo_list）") {
+	if !strings.Contains(side, "- 开放任务：共 1 件（完整列表用 task_list）") {
 		t.Errorf("the count of every open to-do and its todo_list entrance are gone:\n%s", side)
 	}
 	if main := scopedContext(t, s, "main"); !strings.Contains(main, "todo_personal") {

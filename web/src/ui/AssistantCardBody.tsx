@@ -8,7 +8,7 @@ import { blockKey, blockOf, cardKnown, checkCard } from "../lib/assistant-blocks
 import { hasHtml, HTML_BRIDGE_FEATURE } from "../lib/assistant-html";
 import { conversationCards, draftKey, submitAction, updateDraft, useCards, type CardDraft } from "../lib/assistant-views";
 import type { AssistantView, ViewAction } from "../lib/extension-wire";
-import { fieldValues, numberProblem, readView, type UIAction, type UIItem, type UIView } from "../lib/extension-ui";
+import { fieldValues, numberProblem, readView, withoutLeadingStatus, type UIAction, type UIItem, type UIView } from "../lib/extension-ui";
 import { ExtensionOwnerScope } from "../lib/extension-owner";
 import { useLinkManager } from "../lib/manager-choice";
 import { hubHas, useStore } from "../lib/store";
@@ -21,6 +21,7 @@ import {
   type DataModelMap,
 } from "../lib/view-expr";
 import { INERT, ViewSections } from "../views/extensions/view-sections-lazy";
+import { PinnedCardLook } from "../views/extensions/pinned-look";
 import { t } from "../i18n";
 import { CardConversation, CardExportMode, CardItem, HtmlRuntime, openTargetOf, VIEWS_FEATURE } from "./AssistantCard";
 import { CardDisplayModal, effectiveCardDisplayMode, type CardDisplayMode } from "./CardDisplayModal";
@@ -78,7 +79,7 @@ export function AssistantCardBody({ lang, code, fallback }: { lang: string; code
 }
 
 /** A live card of the feed (kind view): the newest version the hub sent, drawn in place. */
-export function LiveCardBody({ conversation, id, first }: { conversation: string; id: string; first?: AssistantView }) {
+export function LiveCardBody({ conversation, id, first, pinned }: { conversation: string; id: string; first?: AssistantView; pinned?: boolean }) {
   const stored = useCards((s) => conversationCards(conversation, s).views[id]);
   const htmlRuns = useHtmlRuns(!!conversation && !!id);
   const v = stored && (!first || stored.version >= first.version) ? stored : first;
@@ -87,7 +88,7 @@ export function LiveCardBody({ conversation, id, first }: { conversation: string
   const fb = typeof raw.fallback === "string" ? raw.fallback : "";
   if (!cardKnown(raw)) return <FallbackCard text={fb} />;
   if (hasHtml(raw) && !htmlRuns) return <HtmlFallback text={fb} title={typeof raw.title === "string" ? raw.title : undefined} />;
-  return <CardBody raw={raw} conversation={conversation} cardKey={v.id} version={v.version} source="live" htmlRuns={htmlRuns} />;
+  return <CardBody raw={raw} conversation={conversation} cardKey={v.id} version={v.version} source="live" htmlRuns={htmlRuns} pinned={pinned} />;
 }
 
 function LegacyCard({ lang, code, fallback }: { lang: string; code: string; fallback: React.ReactNode }) {
@@ -135,11 +136,12 @@ function HtmlItem(p: {
   version: number;
   page: string;
   fallback: string;
+  cardTitle?: string;
   displayMode?: CardDisplayMode;
   intelligentUI?: boolean;
   lane2bEnabled?: boolean;
 }) {
-  return p.item.key ? <Suspense fallback={null}><HtmlCard {...p} /></Suspense> : <HtmlFallback text={p.fallback} title={p.item.title} />;
+  return p.item.key ? <Suspense fallback={null}><HtmlCard {...p} /></Suspense> : <HtmlFallback text={p.fallback} title={p.item.title || p.cardTitle} />;
 }
 
 // ── the card ──
@@ -188,9 +190,8 @@ function cardActions(raw: Record<string, unknown>): Map<string, CardAction> {
   return out;
 }
 
-/** A page of the card as the renderer draws it ("" the root), resolving UI v14 `$expr` bindings against `model`. */
-function pageView(raw: Record<string, unknown>, name: string, html: boolean, model: DataModelMap): { view: UIView | null; elapsedMs: number } {
-  const page = name ? (isObject(raw.pages) ? raw.pages[name] : undefined) : raw;
+/** Resolve the active page's bindings against its live model. */
+function pageView(page: unknown, html: boolean, model: DataModelMap): { view: UIView | null; elapsedMs: number } {
   if (!isObject(page)) return { view: null, elapsedMs: 0 };
   try {
     const normalized = typeof page.type === "string" ? { sections: [{ items: [page] }] } : page;
@@ -251,6 +252,9 @@ export interface CardBodyProps {
   onLocalReply?: (payload: { actionId: string; reply: string; values: Record<string, string> }) => void;
   /** Optional observer notified of live `View.model` state and `$expr` evaluation timing. */
   onEvalMetrics?: (metrics: { elapsedMs: number; model: DataModelMap }) => void;
+  /** Open as its conversation's pinned card (#23000): the first page leaves out the title and the leading status the
+   *  pinned card's count row says, and the sections take the pinned look (views/extensions/pinned-look.ts). */
+  pinned?: boolean;
 }
 
 export function CardBody({
@@ -266,6 +270,7 @@ export function CardBody({
   lane2bOverride,
   onLocalReply,
   onEvalMetrics,
+  pinned,
 }: CardBodyProps) {
   const manager = useLinkManager();
   const exportMode = useContext(CardExportMode);
@@ -298,12 +303,6 @@ export function CardBody({
   }, []);
   const displayMode = effectiveCardDisplayMode(requestedMode, viewportWidth);
 
-  const baseModel: DataModelMap = useMemo(() => (isObject(raw.model) ? (raw.model as DataModelMap) : {}), [raw.model]);
-  const liveModel: DataModelMap = useMemo(
-    () => (draft.model ? { ...baseModel, ...draft.model } : baseModel),
-    [baseModel, draft.model],
-  );
-
   const actions = useMemo(() => cardActions(raw), [raw]);
   // the pages still there in this version (an update may take one away): the stack keeps what still reads
   const pages = isObject(raw.pages) ? raw.pages : {};
@@ -311,12 +310,22 @@ export function CardBody({
   for (const p of draft.stack) if (p in pages) stack.push(p);
   else break;
   const page = stack.at(-1) ?? "";
-  const { view, elapsedMs } = useMemo(() => pageView(raw, page, !!htmlRuns, liveModel), [raw, page, htmlRuns, liveModel]);
+  const activePage = page ? pages[page] : raw;
+  const pageModel = page && isObject(activePage) && isObject(activePage.model) ? activePage.model : undefined;
+  const declaredModel = pageModel ?? raw.model;
+  const baseModel = useMemo(() => isObject(declaredModel) ? declaredModel : {}, [declaredModel]);
+  const modelOverrides = draft.modelVersion === version ? (pageModel ? draft.pageModels?.[page] : draft.model) : undefined;
+  const liveModel = useMemo(() => modelOverrides ? { ...baseModel, ...modelOverrides } : baseModel, [baseModel, modelOverrides]);
+  const { view, elapsedMs } = useMemo(() => pageView(activePage, !!htmlRuns, liveModel), [activePage, htmlRuns, liveModel]);
 
   useEffect(() => {
     onEvalMetrics?.({ elapsedMs, model: liveModel });
   }, [elapsedMs, liveModel, onEvalMetrics]);
 
+  // open as its conversation's pinned card, the first page leaves out the title and the leading status the card's count
+  // row says (#23000)
+  const headless = !!pinned && !page;
+  const shown = useMemo(() => (view && headless ? withoutLeadingStatus(view) : view), [view, headless]);
   const rootTitle = typeof raw.title === "string" ? raw.title : undefined;
   const fallbackText = String(raw.fallback ?? "");
 
@@ -360,20 +369,34 @@ export function CardBody({
     return !exportMode; // push, pop
   };
 
+  const patchModel = (change: DataModelMap) => patch((d) => {
+    const model = d.modelVersion === version ? d.model : undefined;
+    const pageModels = d.modelVersion === version ? d.pageModels : undefined;
+    if (pageModel) {
+      const currentPage = { ...pageModels?.[page], ...change };
+      return { ...d, model, pageModels: { ...pageModels, [page]: currentPage }, modelVersion: version };
+    }
+    return { ...d, model: { ...model, ...change }, pageModels, modelVersion: version };
+  });
+
   const onModelChange = (key: string, value: string | number | boolean) => {
     if (exportMode || !key || isForbiddenProtoKey(key)) return;
     const candidate = { ...liveModel, [key]: value };
     if (!validateDataModel(candidate).ok) return;
-    patch((d) => ({ ...d, model: { ...(d.model ?? {}), [key]: value } }));
+    patchModel({ [key]: value });
   };
 
   const go = (a: UIAction, chosen?: { item: UIItem; value: string }) => {
     const sem = actions.get(a.id);
     if (!sem) return;
-    if (sem.set) {
+    const setTarget = sem.set;
+    if (setTarget) {
       // UI v14 zero-roundtrip local DataModel mutation; never consumes persistent reply or asks confirm.
-      const res = applySetAction(liveModel, sem.set);
-      if (res.ok) patch((d) => ({ ...d, model: res.model }));
+      const res = applySetAction(liveModel, setTarget);
+      if (res.ok) {
+        const overrides = Object.fromEntries(Object.keys(setTarget).map((key) => [key, res.model[key]]));
+        patchModel(overrides);
+      }
       return;
     }
     if (sem.pop) return patch((d) => ({ ...d, stack: stack.slice(0, -1) }));
@@ -404,14 +427,31 @@ export function CardBody({
     void send({ action: a, sem: actions.get(a.id) ?? {}, page: sending.page, values: sending.values, version: sending.expectedVersion }, sending.confirmed);
   };
 
-  const title = view.title ?? rootTitle;
+  const title = headless ? undefined : (view.title ?? rootTitle);
   const unified = isUnifiedV14Card(raw);
   const replies = [...actions.values()].some((a) => a.reply);
   const hint = !keyed || !replies || answered || onLocalReply ? undefined : !registered ? "waiting" : !takesAnswers ? "unsupported" : undefined;
 
+  const displayedView = shown ?? view;
+  const singleHtmlCard = (() => {
+    if (!htmlRuns || !displayedView || stack.length > 0) return false;
+    if (density === "compact" && compactExpanded && !exportMode) return false;
+    let onlyItem: UIItem | undefined;
+    for (const s of displayedView.sections) {
+      for (const it of s.items) {
+        if (onlyItem) return false;
+        onlyItem = it;
+      }
+    }
+    return onlyItem?.type === "html" && Boolean(onlyItem.key);
+  })();
+
+  // the pinned card draws its sections as a card without chrome does, in its own look (pinned-look.ts)
   const sectionsNode = (
+    <PinnedCardLook.Provider value={!!pinned}>
     <ViewSections
-      view={view}
+      view={displayedView}
+      compact={pinned}
       unified={unified}
       values={values}
       setValue={(name, v) => !answered && patch((d) => ({ ...d, values: { ...d.values, [name]: v }, error: undefined }))}
@@ -438,16 +478,18 @@ export function CardBody({
           version={version}
           page={page}
           fallback={fallbackText}
+          cardTitle={singleHtmlCard ? title : undefined}
           displayMode={initialMode}
           intelligentUI={intelligentUIOverride}
           lane2bEnabled={lane2bOverride}
         />
       ) : undefined}
     />
+    </PinnedCardLook.Provider>
   );
 
   const showModeButtons = intelligentUI && !exportMode && hasComplexVisual(raw) && !hasHtml(raw) && displayMode === "inline";
-  const showHeader = Boolean(title || stack.length > 0 || (density === "compact" && compactExpanded) || showModeButtons);
+  const showHeader = !singleHtmlCard && Boolean(title || stack.length > 0 || (density === "compact" && compactExpanded) || showModeButtons);
 
   // Whose card this is scopes what a graph's `key` keeps (lib/extension-owner.tsx): the conversation and the card's
   // key, so two cards' graphs never share one entry even when the same extension drew them.
@@ -463,7 +505,7 @@ export function CardBody({
         data-card-unified={unified ? "1" : undefined}
       >
         {!unified && showHeader && (
-          <div className="flex min-w-0 items-center gap-1 px-1">
+          <div className={cx("flex min-w-0 items-center gap-1", pinned ? "px-4" : "px-1")}>
             {stack.length > 0 && (
               <Button tone="quiet" icon="chevronLeft" onClick={() => patch((d) => ({ ...d, stack: stack.slice(0, -1) }))} className="-ml-2 shrink-0">
                 <span className="truncate">{t("ui-assistantcard.back")}</span>
@@ -533,7 +575,7 @@ export function CardBody({
             </CardDisplayModal>
           </>
         )}
-        <CardStatus answer={answer} draft={draft} hint={hint} onRetry={retry} />
+        <CardStatus answer={answer} draft={draft} hint={hint} onRetry={retry} inset={pinned} />
         {asking && (
           <Dialog
             open
@@ -586,7 +628,7 @@ const labelOf = (view: UIView, name: string) => {
 };
 
 /** Under the card: what became of the answer, or why it cannot be given yet. */
-function CardStatus({ answer, draft, hint, onRetry }: { answer?: ViewAction; draft: CardDraft; hint?: "waiting" | "unsupported"; onRetry: () => void }) {
+function CardStatus({ answer, draft, hint, onRetry, inset }: { answer?: ViewAction; draft: CardDraft; hint?: "waiting" | "unsupported"; onRetry: () => void; inset?: boolean }) {
   let line: React.ReactNode = null;
   let tone = "text-ink-3";
   if (answer) {
@@ -605,7 +647,7 @@ function CardStatus({ answer, draft, hint, onRetry }: { answer?: ViewAction; dra
   if (!line) return null;
   const retry = !answer && draft.sending && !draft.sending.inFlight;
   return (
-    <div className={cx("flex min-w-0 items-center gap-2 px-1 text-submeta", tone)} role="status">
+    <div className={cx("flex min-w-0 items-center gap-2", inset ? "px-4" : "px-1", "text-submeta", tone)} role="status">
       {answer && answer.status !== "failed" && <Icon name="check" size={12} className="shrink-0" />}
       <span className="min-w-0 flex-1 truncate" title={typeof line === "string" ? line : undefined}>{line}</span>
       {draft.elsewhere && answer && <span className="shrink-0 truncate">{t("ui-assistantcard.elsewhere_short")}</span>}

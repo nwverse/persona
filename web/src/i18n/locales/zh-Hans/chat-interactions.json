@@ -48,7 +48,6 @@
   "reject": "退回",
   "request_changes": "退回修改",
   "approve": "批准",
-  "approve_mode": "批准方式",
   "permission_kicker": "等待你的批准",
   "permission_title": "允许使用 {tool}？",
   "gated_script_unknown": "此脚本涉及需要审批的工具。",
@@ -104,8 +103,6 @@
   "field_path": "位置",
   "field_changes": "改动",
   "field_content": "内容",
-  "show_input": "查看原始参数",
-  "hide_input": "收起原始参数",
   "screen_kicker": "需要你的回复",
   "screen_title": "电脑上的 Agent 正在对话框处等待响应",
   "screen_hint": "请选择一项，系统将根据电脑当时的屏幕状态计算对应按键。",
@@ -189,8 +186,6 @@
   "show_card": "查看完整请求",
   "field_before": "修改前",
   "field_after": "修改后",
-  "show_full_change": "查看完整修改前后内容",
-  "hide_full_change": "收起完整修改前后内容",
   "empty_value": "（空）",
   "diff_truncated": "内容较长，此处仅展示前部预览；批准时仍会校验完整内容。",
   "answer_wait_checking": "正在检查回答投递方式。",
@@ -207,5 +202,9 @@
   "answer_wait_compacting": "Agent 正在压缩会话。",
   "answer_wait_multiple": "当前有多道问题，无法安全确定原生回答目标。",
   "answer_wait_connection": "与 Codex 的连接暂时无法接收轮内回答。",
-  "answer_wait_claude_hook": "此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。"
+  "answer_wait_claude_hook": "此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。",
+  "mode_accept_edits_means": "改文件不再问，其余照问",
+  "mode_bypass_means": "整轮都不问",
+  "choose_mode": "选择批准方式",
+  "mode_default_means": "每一步都问你"
 }

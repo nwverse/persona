@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,8 +112,7 @@ func TestTaskReceipt(t *testing.T) {
 	ctx := context.Background()
 	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor", "fix/login", "fix/login", "abc", "abc")
 	turn := func(status, text string) {
-		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text,
-			UpdatedAt: time.Now()})
+		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
 			s.taskWorking(ctx, "box", "s1", startRow{})
 		} else {
@@ -154,8 +154,7 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	startedTask(t, s, f)
 	ctx := context.Background()
 	run := proto.Workflow{TaskID: "w1", RunID: "wf_1", Name: "parity-audit", Status: proto.WorkflowRunning, Running: true}
-	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking,
-		State: proto.StateWorking, UpdatedAt: time.Now()})
+	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
 	s.taskWorking(ctx, "box", "s1", startRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateWorking, LastText: "审计在后台跑，等它的结果", UpdatedAt: time.Now(), Workflows: []proto.Workflow{run},
@@ -211,10 +210,10 @@ func TestTodayCard(t *testing.T) {
 	}
 	var body todayBody
 	_ = json.Unmarshal(it.Body, &body)
-	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref {
+	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref || body.Done[0].At.IsZero() {
 		t.Fatalf("body = %+v", body)
 	}
-	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID {
+	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID || body.Waiting[0].At.IsZero() {
 		t.Fatalf("waiting = %+v (state %s)", body.Waiting, taskState(todo, s.taskAgents(ctx, todo)))
 	}
 	loc := s.location(ctx)
@@ -241,16 +240,16 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	waitFor(t, "the task to fail", func() bool { return onlyTodo(s).StartError != "" })
 	failed := onlyTodo(s)
 	now := time.Now()
-	sc := s.loadSchedule(ctx)
-	sc.mu.Lock()
-	sc.runs = []ScheduleRun{
-		{ID: "run_old", RefID: "p", Title: "巡检", At: now.Add(-40 * time.Hour), Status: runFailed, Error: "前天的，不算"},
-		{ID: "run_ok", RefID: "m", Title: "早报", At: now.Add(-2 * time.Hour), Status: runOK},
-		{ID: "run_skip", RefID: "w", Title: "值守", At: now.Add(-90 * time.Minute), Status: runSkipped, Error: "Persona 停机，错过了时间"},
-		{ID: "run_fail", RefID: "p", Title: "巡检", At: now.Add(-time.Hour), Status: runFailed,
+	sc := s.schedule().LoadSchedule(ctx)
+	sc.Mu.Lock()
+	sc.Runs = []schedule.ScheduleRun{
+		{ID: "run_old", RefID: "p", Title: "巡检", At: now.Add(-40 * time.Hour), Status: schedule.RunFailed, Error: "前天的，不算"},
+		{ID: "run_ok", RefID: "m", Title: "早报", At: now.Add(-2 * time.Hour), Status: schedule.RunOK},
+		{ID: "run_skip", RefID: "w", Title: "值守", At: now.Add(-90 * time.Minute), Status: schedule.RunSkipped, Error: "Persona 停机，错过了时间"},
+		{ID: "run_fail", RefID: "p", Title: "巡检", At: now.Add(-time.Hour), Status: schedule.RunFailed,
 			Error: "API Error: 503 upstream attempt budget is exhausted, " + strings.Repeat("重试也一样", 20)},
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
@@ -289,12 +288,12 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	// later one still counted: the history is in the order runs ended, not by At.
 	// Then ten more overnight: the scheduled runs are the hub's, so another conversation's card shows them too (not
 	// conv1's task), the newest eight and how many there are.
-	sc.mu.Lock()
-	sc.runs = append(sc.runs, ScheduleRun{ID: "run_late", RefID: "q", Title: "慢的", At: now.Add(-30 * time.Hour), Status: runFailed})
+	sc.Mu.Lock()
+	sc.Runs = append(sc.Runs, schedule.ScheduleRun{ID: "run_late", RefID: "q", Title: "慢的", At: now.Add(-30 * time.Hour), Status: schedule.RunFailed})
 	for i := 0; i < 10; i++ {
-		sc.runs = append(sc.runs, ScheduleRun{ID: "run_x", RefID: "x", Title: "值守", At: now.Add(-time.Duration(10-i) * time.Minute), Status: runFailed})
+		sc.Runs = append(sc.Runs, schedule.ScheduleRun{ID: "run_x", RefID: "x", Title: "值守", At: now.Add(-time.Duration(10-i) * time.Minute), Status: schedule.RunFailed})
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	it2, _, err := s.ensureToday(ctx, "conv2")
 	if err != nil {
 		t.Fatal(err)
@@ -440,8 +439,7 @@ func TestAutoFinishLeavesAReopenedTask(t *testing.T) {
 	s, f := newTaskService(t)
 	f.judge = `{"verdict":"done","reason":"做完了"}`
 	reopened := time.Now().Add(-time.Minute)
-	putTodo(s, Todo{ID: "todo_r", Title: "修", Origin: "conv1", ReopenedAt: &reopened, CreatedAt: reopened.Add(-time.Hour),
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+	putTodo(s, Todo{ID: "todo_r", Title: "修", Origin: "conv1", ReopenedAt: &reopened, CreatedAt: reopened.Add(-time.Hour), Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s9", Status: proto.StatusDone})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "全部做完了，PR 已合并"})
 	putTodo(s, Todo{ID: "todo_h", Title: "自己记的事", CreatedAt: reopened})
@@ -633,8 +631,7 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 		if state == proto.StateWorking {
 			status = proto.StatusWorking
 		}
-		f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status,
-			State: state, UpdatedAt: time.Now()})
+		f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: state, UpdatedAt: time.Now()})
 		if state == proto.StateWorking {
 			s.taskWorking(ctx, "box", sid, startRow{})
 		}
@@ -796,8 +793,7 @@ func TestSnapshotTaskShowsTheAgentItsStateIsAbout(t *testing.T) {
 		}
 		got := snapshotTask(todo, c.state, c.agents, now)
 		if got.Session != short(c.want.SessionID) || got.Machine != c.want.MachineID || got.Last != c.want.LastText {
-			t.Fatalf("%s: shown with %s/%s %q, want %s/%s %q", c.name, got.Machine, got.Session, got.Last,
-				c.want.MachineID, short(c.want.SessionID), c.want.LastText)
+			t.Fatalf("%s: shown with %s/%s %q, want %s/%s %q", c.name, got.Machine, got.Session, got.Last, c.want.MachineID, short(c.want.SessionID), c.want.LastText)
 		}
 	}
 }
@@ -1288,8 +1284,7 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.Tasks = append(p.Tasks, PlanTask{Title: todo.Title, Prompt: "look", Machine: "box", Cwd: "/code/app", Readonly: true,
-			TodoID: todo.ID})
+		p.Tasks = append(p.Tasks, PlanTask{Title: todo.Title, Prompt: "look", Machine: "box", Cwd: "/code/app", Readonly: true, TodoID: todo.ID})
 	}
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
@@ -1612,8 +1607,7 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	if newer.Plan != nil || newer.Reported == nil {
 		t.Fatalf("a newer report stands alone: %+v", newer)
 	}
-	none := snapshotTask(Todo{ID: "todo_3", Title: "没有计划"}, "working", []proto.Session{{MachineID: "mac-a", SessionID: "c1",
-		State: proto.StateWorking, UpdatedAt: now, LastText: "在看"}}, now)
+	none := snapshotTask(Todo{ID: "todo_3", Title: "没有计划"}, "working", []proto.Session{{MachineID: "mac-a", SessionID: "c1", State: proto.StateWorking, UpdatedAt: now, LastText: "在看"}}, now)
 	if none.Plan != nil {
 		t.Fatalf("no plan: %+v", none.Plan)
 	}

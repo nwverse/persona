@@ -42,6 +42,7 @@ import persona.android.ui.AppearanceOverride
 import persona.feature.assistant.conversationOpeningSource
 import persona.core.contracts.LarkFeatures
 import persona.core.contracts.api.HubConnection
+import persona.core.designsystem.AppStyle
 import persona.core.designsystem.GlassThrottle
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.LocalAppStyleStore
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -104,11 +106,12 @@ class MainActivity : ComponentActivity() {
             input.style?.let { (application as PersonaApp).appearance.setStyle(it) }
         }
         val app = application as PersonaApp
+        app.appearance.restoreGlassThrottle()
         lifecycleScope.launch { shell.restoreDemo() }
         persona.android.platform.GlassFrameMonitor.attach(
             this,
             deviceLevel = { app.appearance.deviceLevel(app.appearance.glass.value) },
-            enabled = { !shell.automation },
+            enabled = { !shell.automation && app.appearance.style.value == AppStyle.Glass },
         )
         managerRoster.start()
         setContent {
@@ -136,12 +139,16 @@ class MainActivity : ComponentActivity() {
             // The selected hub's managers: pages group by them when there are several (docs/assistant/managers.md step 4).
             val managers by managerRoster.roster.collectAsStateWithLifecycle()
             val managerGroup by managerRoster.group.collectAsStateWithLifecycle()
+            val reviewApi by remember(shell) {
+                shell.session.map { it?.review }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(null)
             AppearanceOverride(forced) { CompositionLocalProvider(
                 LocalDeveloperTools provides launchAdapter?.tools,
                 persona.core.designsystem.LocalLanguageHost provides this@MainActivity,
                 persona.core.designsystem.LocalChannels provides channels,
                 persona.feature.assistant.LocalOpenerIcons provides openerIcons,
                 persona.feature.chat.LocalOpeningMessageSource provides ::conversationOpeningSource,
+                persona.feature.chat.LocalReviewApi provides reviewApi,
                 persona.core.designsystem.LocalLarkFeatures provides lark,
                 persona.core.designsystem.LocalMailAccess provides mail,
                 persona.core.designsystem.LocalHubFeatures provides features,

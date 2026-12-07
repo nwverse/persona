@@ -26,7 +26,12 @@ var (
 	superviseRe    = lazyre.New(`^📋 督办：你派出去的任务有 (\d+) 个要你处理$`)
 	inboxHeadRe    = lazyre.New(`^📥 收件箱事件「(.+)」有了下文$`)
 	askLaterHeadRe = lazyre.New(`^🔔 你 .+ 用 ask_user 问过用户（wait: false，当时没有等回答）：$`)
+	// assistant/ask_answer: how the to-do a question became ended (#24324)
+	askAnswerHeadRe = lazyre.New(`^🔔 你 .+ 用 ask_user 问过用户，到点没人回，转成了待办 (\S+)。当时问的是：$`)
 )
+
+// RoutedCardInjectedLine is the canonical zh-Hans summary line for a routed internal card-review prompt.
+const RoutedCardInjectedLine = "后台审核内部卡片"
 
 // noticeMarker is in every task notice (assistant/task_notice): a first line alone could be the user's.
 const noticeMarker = "这是 Persona 的任务通知"
@@ -111,6 +116,7 @@ func ParseInjected(text string) *proto.Injected {
 		return nil
 	}
 	srcMeta, hasSrcMeta := sourceMetadata(text)
+	relayID := RelayMessageID(text)
 	if _, end := compat.FindLeadingContextBlocks(text); end > 0 {
 		text = text[end:]
 	}
@@ -201,10 +207,16 @@ func ParseInjected(text string) *proto.Injected {
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "inbox", Title: m[1], Line: "收件箱「" + m[1] + "」有了下文"}
 	case strings.HasPrefix(head, "🔔 你 "):
 		// Only hubs that write it mark it: it is not in the shared fixtures the apps' own recognition runs.
-		if !askLaterHeadRe.MatchString(head) || !strings.HasSuffix(rest, askLaterMarker) {
+		if !strings.HasSuffix(rest, askLaterMarker) {
 			return nil
 		}
-		return askLaterInjected(rest)
+		if askLaterHeadRe.MatchString(head) {
+			return askLaterInjected(rest)
+		}
+		if askAnswerHeadRe.MatchString(head) {
+			return askAnswerInjected(rest)
+		}
+		return nil
 	case strings.HasPrefix(head, lostTasksHead):
 		n := 0
 		for _, l := range strings.Split(rest, "\n") {
@@ -217,8 +229,78 @@ func ParseInjected(text string) *proto.Injected {
 			line = fmt.Sprintf("node 重启过，%d 个后台任务停了", n)
 		}
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "lost_tasks", Line: line}
+	default:
+		if in := parseRoutedCardInjected(head, rest, srcMeta, hasSrcMeta, relayID); in != nil {
+			return in
+		}
 	}
 	return nil
+}
+
+var routedCardSources = map[string]bool{
+	"agent_permission":    true,
+	"agent_question":      true,
+	"agent_plan":          true,
+	"device_control":      true,
+	"extension_approval":  true,
+	"park_watch_approval": true,
+	"tool_permission":     true,
+	"ask_user":            true,
+	"confirm_outbound":    true,
+}
+
+func isRoutedCardRetryHead(head string) bool {
+	return strings.HasPrefix(head, "上一个回合没有处理这张卡片。请在本回合处理。用 interaction_answer 回答；") || // i18n-ignore: canonical server card_wake_retry prompt
+		strings.HasPrefix(head, "前のターンでこのカードが処理されませんでした。このターンで対応してください。interaction_answer で回答してください。") || // i18n-ignore: canonical server card_wake_retry prompt
+		strings.HasPrefix(head, "The previous turn left this card unhandled. Take action in this turn. Answer with interaction_answer.")
+}
+
+// IsRoutedCardInjected reports whether in is the triage supervision mark produced for a routed internal card prompt.
+func IsRoutedCardInjected(in *proto.Injected) bool {
+	return in != nil && in.Kind == proto.InjectedSystem && in.State == "supervise" &&
+		(in.Line == RoutedCardInjectedLine || routedCardSources[in.Title])
+}
+
+// parseRoutedCardInjected recognizes the canonical internal card review prompt
+// rendered by assistant/routed_card.md (including its non-owner card_wake_retry
+// wrapper) ONLY when backed by supervision provenance (message-source metadata
+// + relay delivery ID) and an allowlisted card source, failing open on unmarked
+// or historical plain text. Callers handling untrusted/historical transcript
+// items must additionally bind to a server-authoritative delivery credential.
+func parseRoutedCardInjected(head, rest string, srcMeta *proto.MessageSource, hasSrcMeta bool, relayID string) *proto.Injected {
+	if !hasSrcMeta || srcMeta == nil || relayID == "" || srcMeta.Kind != proto.SourceSupervision {
+		return nil
+	}
+	if isRoutedCardRetryHead(head) {
+		head, rest, _ = strings.Cut(strings.TrimLeft(rest, "\r\n"), "\n")
+	}
+	var src string
+	switch {
+	case strings.HasPrefix(head, "请审核这张内部卡片（") && strings.HasSuffix(head, "）。"):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "请审核这张内部卡片（"), "）。")
+	case strings.HasPrefix(head, "この内部カード（") && strings.HasSuffix(head, "）を審査してください。"):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "この内部カード（"), "）を審査してください。")
+	case strings.HasPrefix(head, "Non-owner card (") && strings.HasSuffix(head, ") routed to you for a decision."):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "Non-owner card ("), ") routed to you for a decision.")
+	case strings.HasPrefix(head, "Card (") && strings.HasSuffix(head, ") routed to you for a decision."):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "Card ("), ") routed to you for a decision.")
+	default:
+		return nil
+	}
+	if !routedCardSources[src] {
+		return nil
+	}
+	metaLine, _, _ := strings.Cut(rest, "\n")
+	if !strings.HasPrefix(metaLine, "interaction_id=") || !strings.Contains(metaLine, " kind=") {
+		return nil
+	}
+	return &proto.Injected{
+		Kind:  proto.InjectedSystem,
+		State: "supervise",
+		Level: "triage",
+		Title: src,
+		Line:  RoutedCardInjectedLine,
+	}
 }
 
 // wakeMetadata is the language-independent identity of newly localized wakes.
@@ -346,6 +428,26 @@ func ParseAskLaterAnswers(text string) []AskTodoChoice {
 		return out
 	}
 	return nil
+}
+
+// The lines of assistant/ask_answer that say how a question that became a to-do ended: closed without an answer, or
+// its recommended options taken at the deadline; any other ending is the owner's answer.
+const (
+	askTodoDropped   = "用户把这条待办关了，没有在待办里给答案。"
+	askTodoDefaulted = "，所以按你推荐的默认选项执行了，已作为决定记在这条待办上："
+)
+
+// askAnswerInjected is how the to-do of an assistant/ask_answer message (its text after the first line) ended
+// (#24324): the manager tells the conversation that asked when the to-do its question became is answered, taken by
+// default or closed.
+func askAnswerInjected(rest string) *proto.Injected {
+	switch {
+	case strings.Contains(rest, "\n"+askTodoDropped):
+		return &proto.Injected{Kind: proto.InjectedSystem, State: "ask_todo_dropped", Line: "问题转成的待办关了，没有答案"}
+	case strings.Contains(rest, askTodoDefaulted):
+		return &proto.Injected{Kind: proto.InjectedSystem, State: "ask_todo_defaulted", Line: "问题转成的待办到期，按默认选项执行了"}
+	}
+	return &proto.Injected{Kind: proto.InjectedSystem, State: "ask_todo_answered", Line: "问题转成的待办有了答复"}
 }
 
 // askLaterInjected is how the card of an ask_later message (its text after the first line) ended (#6421): the

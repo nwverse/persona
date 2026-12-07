@@ -5,6 +5,7 @@
 # protocol's schema, another module) are named by their full import path.
 internal/agentviewwire
 internal/aiwire
+internal/assistant/askround/askroundwire
 internal/assistantwire
 internal/buswire
 internal/cliwire
@@ -16,10 +17,12 @@ internal/extwire
 internal/githubwire
 internal/imessagewire
 internal/kbwire
+internal/larkmeetingwire
 internal/larksyncwire
 internal/linkwire
 internal/mailwire
 internal/modapi
+internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
 internal/proto

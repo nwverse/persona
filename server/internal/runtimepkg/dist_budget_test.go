@@ -220,7 +220,60 @@ func TestDistBudget(t *testing.T) {
 	// Preserving worker-local connection_changed without pausing pool-wide NativeOAuthRecovery (#23650) adds 93 B (412,096 B -> 412,189 B).
 	// Checking worker-isolation/channel constraints on mid-turn steer and send_now, preserving setupPending steers on send_now,
 	// bounding steeredPromises drain, and hardening ACP prompt/cancel ordering (#23668) add 1,019 B (412,189 B -> 413,208 B).
-	const budget = 413_208
+	// Including media items during Antigravity target_item_id rewind lookup, aligning rewind step/history with modeNotices,
+	// pruning stale auto-refusal notices on rewind, and clearing stale read flights (#23709) add 248 B (413,208 B -> 413,456 B).
+	// Guarding optional array defaults against null across Antigravity Desktop, ACP, DSH, OpenCode, Paseo, Pi, and runtime-sdk (#23821) adds 193 B (413,456 B -> 413,649 B).
+	// Forwarding trailing opts (signal, cancelled, expectedProc, onSent) through Antigravity prompt-order.js (#23877) adds 8 B (413,649 B -> 413,657 B).
+	// Emitting post-apply session.mode_set from runtime-sdk/antigravity and syncing runner.activeMode after plan approval (#23878) adds 130 B (413,657 B -> 413,787 B).
+	// Excluding guest workers from refreshUsageWindows in Antigravity runtime.js (#23919) adds 5 B (413,787 B -> 413,792 B).
+	// Merged worker-pool admission control (#23614) adds 926 B (413,792 B -> 414,718 B), and guarding prompt-order.js
+	// against Inbox and Guest workers (#23944) adds 15 B (414,718 B -> 414,733 B).
+	// Merged MCP tool folding in antigravity mcp-proxy.mjs (#23885) adds 1,311 B (414,733 B -> 416,044 B).
+	// Mapping Antigravity fork rewind cuts to dense native steps, reconciling odd/stale cuts before fork, and rejecting
+	// interrupt/close/modes while rewinding or forking (#23966) add 1,706 B (416,044 B -> 417,750 B).
+	// Measured on main before #24118: 418,380 B. Answering the hub's tail probes of unchanged Antigravity transcripts
+	// from a size-independent cold-history tip (#24118) adds 564 B (418,380 B -> 418,944 B).
+	// The 2026-12-05/06 Antigravity merge wave (through main 0e39288dc4) makes the generated package set measure
+	// 419,161 B with the releasecheck tag, reproduced locally and in cli-web-release run 47623937617 (v0.10.1);
+	// raise the budget to the measured size rather than weakening the gate (#24179).
+	// Hydrating OpenCode 2.4+ assistant message parts from `session_part` (opencode/lib/map.js, opencode.js,
+	// companion.js; #24280) adds 1,177 B (419,161 B -> 420,338 B).
+	// Replacing stale globalThis.__personaOpencode.host across plugin module hot-reloads (opencode/index.js; #24300)
+	// adds 65 B (420,338 B -> 420,403 B).
+	// Excluding downstream-archived Antigravity Desktop trajectories via bounded GetConversation checks
+	// (antigravity/lib/desktop.js) and filtering archived OpenCode rows in pinned/createdSessions fallbacks
+	// (opencode/lib/opencode.js; #23113) adds 855 B (420,403 B -> 421,258 B).
+	// The runtime-history window wave (#24570: Antigravity lib/history.js plus runtime.js/mcp-proxy.mjs and
+	// dsh/lib/files.js) and the bounded deferred tool-discovery contract (#24574: antigravity/mcp-proxy.mjs)
+	// grow the generated set to 426,173 B. Measured byte-identically by the beta.2 CLI/Web rerun
+	// 47673637513 (macOS runner, releasecheck) and locally at its source cdf1a34b11 with Go 1.27.1;
+	// raise the budget to the measured size rather than weakening the gate (#24619).
+	// Forwarding node keep_sessions to runtimes (runtime.hello keep_sessions + runtime.keep in runtime-sdk,
+	// rt.recent kept protection without consuming the 80-row quota, and rt.kept guards in antigravity runtime.js)
+	// adds 182 B (426,173 B -> 426,355 B).
+	// Letting an Antigravity Inbox conversation read its own spilled step outputs under the policy directory
+	// (antigravity/lib/inbox-policy.js inboxOwnSteps, runtime.js; #24923) adds 508 B (426,355 B -> 426,863 B).
+	// The 2026-12-07 runtime wave (#25049 protected physical segments, #25083 Inbox truncated step outputs and the
+	// intervening runtime changes) grows the generated set to 430,779 B on latest main, reproduced locally with
+	// Go 1.27.1 and byte-identical at 430,709 B by the v0.11.0-beta.2 CLI/Web run 47801671663 (macOS runner,
+	// releasecheck) at the web-gate fix 6706ca7385; raise the budget to the measured size rather than weakening
+	// the gate (#25263, #25264).
+	// Recovering Antigravity Assistant command-gate gate_rule denials with a single bounded policy follow-up and a
+	// fallback system notice on repeated block without reply (antigravity/lib/runtime.js; issue #25312, PR #25346) adds
+	// 733 B (430,779 B -> 431,512 B).
+	// Merging PR #25258 (issue #25251: clamp the logical conversation time against the persisted activity floor and
+	// harden zero-year timestamp parsing) onto latest main (through 451178ddd7, which already carries #25257, #25314,
+	// #25341 and the #25346 recovery above) preserves every main change and adds only the zero-year hardening:
+	// parseValidMs and historyMs trim their input before the 0000/0001 prefix guard and Date.parse, rejecting the
+	// space-separated Go zero form "0001-01-01 00:00:00+00:00" that V8's legacy parser mis-reads as 2001-01-01; the
+	// Desktop live list uses firstValidUpdatedMs over conversation state.updateTime, trajectory lastModifiedTime /
+	// createdTime, conversation metadata.createTime and session meta.createdAt, so a non-empty zero-time string cannot
+	// short-circuit the later valid fallbacks and an updated_at is emitted only for a real time. Regression tests for
+	// the space-separated form ship in the Antigravity status/desktop/history tests. The union generated set measures
+	// 431,991 B with Go 1.27.4 on the releasecheck generation path (pristine origin/main measures 431,581 B with the
+	// same toolchain, so the hardening adds 410 packed bytes on this merged base). Raise the budget to the measured
+	// union size rather than weakening the gate.
+	const budget = 431_991
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -27,7 +27,21 @@ const (
 	// The reaper sweeps once a minute. Allow an extra sweep while the last turn is still recent.
 	agyWarmCompactGrace  = time.Minute
 	agyWarmCompactMaxAge = 3 * time.Minute
+
+	// Proactive idle sweeps skip dormant sessions older than this so lowering thresholds or
+	// restarting the node does not wake multi-day-old finished sessions, burn tokens, and refresh
+	// their updated_at timestamps into the top of the runtime's bounded recent session list.
+	// When IdleMinutes is near MaxAgyIdleAutoCompactMinutes (1440m = 24h), retain a bounded
+	// grace window past IdleMinutes so periodic sweeps still have time to run.
+	agyIdleCompactMaxAge      = 24 * time.Hour
+	agyIdleCompactMaxAgeGrace = time.Hour
 )
+
+// agyIdleMaxAge returns the upper idle-age bound for proactive idle sweeps.
+func agyIdleMaxAge(idleMinutes int) time.Duration {
+	minIdle := time.Duration(idleMinutes) * time.Minute
+	return max(agyIdleCompactMaxAge, minIdle+agyIdleCompactMaxAgeGrace)
+}
 
 // agyIdleRetryDelay is the wait after failures failed attempts in a row.
 func agyIdleRetryDelay(failures int) time.Duration {
@@ -370,7 +384,10 @@ func (n *Node) agyIdleLimits(p assistantwire.AgyIdleCompaction, id string, assis
 	mainOrLead := slices.Contains(p.MainCompactSessions, id)
 	assistant = assistant || mainOrLead || n.agyIdleAssistant(id)
 	limits := agyIdleThresholds{AgyIdleThresholds: p.For(assistant), assistant: assistant}
-	if mainOrLead && p.MainCompactWindow > 0 {
+	// Every Assistant conversation compacts between turns at the window, not only main and leads: one the owner keeps
+	// talking in otherwise never reaches the idle backstop and grows to the runtime's own mid-turn limit (#24940).
+	// Task Agents keep their idle thresholds.
+	if assistant && p.MainCompactWindow > 0 {
 		limits.warmTokens = p.MainCompactWindow
 	}
 	return limits
@@ -456,6 +473,10 @@ func agySessionRowSafeIdle(row proto.Session) bool {
 }
 
 func (n *Node) agySessionSafeIdle(h *runtimeConn, row proto.Session) bool {
+	return n.agySessionSafeIdleCheck(h, row, true)
+}
+
+func (n *Node) agySessionSafeIdleCheck(h *runtimeConn, row proto.Session, checkGuestCwd bool) bool {
 	if h == nil || h.peer == nil || runtimeConnClosed(h) || h.agent() != agyAgent {
 		return false
 	}
@@ -479,7 +500,21 @@ func (n *Node) agySessionSafeIdle(h *runtimeConn, row proto.Session) bool {
 		return false
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && (st.SegmentRetired || len(st.Tasks) > 0 || st.IsSubagent) {
+		if !n.recordsLoaded() {
+			return false
+		}
+		if _, revoked := n.state.revokedGuestKind(id); revoked {
+			return false
+		}
+		if _, ok := n.state.hasGuestRoomID(id); ok {
+			return false
+		}
+		if st, ok := n.state.get(id); ok && (st.SegmentRetired || len(st.Tasks) > 0 || st.IsSubagent || st.Guest != nil || strings.TrimSpace(st.GuestKind) != "" || st.GuestRoomID != "" || st.RevokedGuestRoomID != "") {
+			return false
+		}
+	}
+	if checkGuestCwd {
+		if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, row.Cwd); isGuest {
 			return false
 		}
 	}
@@ -525,7 +560,7 @@ func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
 		}
 		seen[row.SessionID] = true
 		thresholds := n.agyIdleLimits(policy, row.SessionID, false)
-		safe := n.agySessionSafeIdle(h, row)
+		safe := n.agySessionSafeIdleCheck(h, row, false)
 		// Re-check ownership after agySessionSafeIdle (which performs agyOpenIn disk I/O) so an older
 		// companion returning late cannot overwrite a newer owner's st.host or reset its latch/cooldown.
 		if runtimeConnClosed(h) {
@@ -705,6 +740,13 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	if !policy.Enabled || (!warm && tokens < policy.ContextTokens) {
 		return agyIdleMatch{}
 	}
+	maxAge := agyIdleMaxAge(policy.IdleMinutes)
+	// Skip dormant sessions (or rows with unknown last activity) before running disk I/O in
+	// agySessionSafeIdle on every periodic sweep. Pre-input compaction (proactive == false)
+	// still runs when the session is explicitly woken by a new message.
+	if proactive && !warm && (row.UpdatedAt.IsZero() || age > maxAge) {
+		return agyIdleMatch{}
+	}
 	if h == nil || h.peer == nil || runtimeConnClosed(h) || h.agent() != agyAgent {
 		return agyIdleMatch{}
 	}
@@ -720,8 +762,13 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 		return agyIdleMatch{}
 	}
 	match := agyIdleMatch{idleFor: now.Sub(idleSince)}
+	minIdle := time.Duration(policy.IdleMinutes) * time.Minute
+	idleEligible := tokens >= policy.ContextTokens && match.idleFor >= minIdle
+	if idleEligible && proactive && (row.UpdatedAt.IsZero() || age < 0 || age > maxAge || match.idleFor > maxAge) {
+		idleEligible = false
+	}
 	switch {
-	case tokens >= policy.ContextTokens && match.idleFor >= time.Duration(policy.IdleMinutes)*time.Minute:
+	case idleEligible:
 		match.threshold = policy.ContextTokens
 	case warm && now.Sub(warmSince) >= agyWarmCompactGrace:
 		match = agyIdleMatch{idleFor: now.Sub(warmSince), threshold: policy.warmTokens, warm: true}
@@ -1032,6 +1079,14 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 			return ctx.Err()
 		}
 	}
+	if n.state != nil {
+		if rk, revoked := n.state.revokedGuestKind(id); revoked {
+			if rk == guestMeeting {
+				return errRoomRecord
+			}
+			return errGuestAgent
+		}
+	}
 	if !lockHeld {
 		unlock := n.typing.lock(id)
 		defer unlock()
@@ -1045,6 +1100,17 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 				return ctx.Err()
 			}
 		}
+		if n.state != nil {
+			if rk, revoked := n.state.revokedGuestKind(id); revoked {
+				if rk == guestMeeting {
+					return errRoomRecord
+				}
+				return errGuestAgent
+			}
+		}
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, ""); isGuest {
+		return nil
 	}
 	if runtimeConnClosed(h) || (n.runtimes != nil && n.runtimes.ownerOf(id) != h) {
 		return nil
@@ -1076,6 +1142,11 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	rowUpdatedAt := row.UpdatedAt
 	compaction, err := n.startRuntimeCompactionLocked(ctx, h, id, limits.assistant, true, false)
 	if err != nil {
+		if n.state != nil {
+			if _, revoked := n.state.revokedGuestKind(id); revoked {
+				return err
+			}
+		}
 		permanent := isAgyIdleUnreadableError(err)
 		n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, rowUpdatedAt)
 		if permanent {

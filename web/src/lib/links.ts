@@ -39,7 +39,7 @@ export type LinkRoute =
   | { kind: "moments"; id: string } // a Moments post: the panel
   | { kind: "session"; mid: string; sid: string } // persona://session/<machine>/<session>: that conversation
   | { kind: "agent"; mid: string; sid: string } // this hub's /s/<machine>/<session>: that agent's page
-  | { kind: "task"; id: string } // this hub's /todos?id=<todo>: that task's Agent's page, or its to-do's while it has none
+  | { kind: "task"; id: string; manager?: string } // this hub's /todos?id=<todo>: explicit URL manager wins over the chat's context
   | { kind: "conversation"; sid: string; mid?: string; manager?: string } // this hub's /persona/<id>: that assistant conversation, in place (with the computer and manager its address names)
   | { kind: "page"; path: string } // any other page of this hub's app (the Inbox, settings…, or one message: ?at=): in place (docs/protocol/deep-links.md)
   | { kind: "app"; url: string } // an app link to a page (persona://open<path>, persona://task|kb|settings|extension/…): read when opened (lib/deep-links.ts)
@@ -233,7 +233,8 @@ function parseHubPath(u: URL, base: string, allowRoot: boolean): MatchedHubPage 
   }
   if (p[0] === "todos" && p.length <= 2) {
     const id = p[1] || u.searchParams.get("id");
-    if (id) return { route: { kind: "task", id }, pathname, search: u.search, hash: u.hash, path };
+    const manager = u.searchParams.get("manager");
+    if (id) return { route: { kind: "task", id, ...(manager ? { manager } : {}) }, pathname, search: u.search, hash: u.hash, path };
   }
   if (!allowRoot && pathname === "/") return null;
   return parseRoute(pathname, u.search).name === "not-found" ? null : { route: { kind: "page", path }, pathname, search: u.search, hash: u.hash, path };
@@ -438,10 +439,12 @@ export function openLink(url: string, title?: string, manager?: string) {
       if (beside()) openPanel({ kind: "agent", mid: r.mid, sid: r.sid });
       else openLinkPage({ name: "session", mid: r.mid, sid: r.sid });
       return;
-    case "task":
-      if (beside()) openPanel({ kind: "task", todo: r.id });
-      else openLinkPage(taskRoute(r.id));
+    case "task": {
+      const owner = r.manager ?? manager;
+      if (beside()) openPanel({ kind: "task", todo: r.id, ...(owner ? { manager: owner } : {}) });
+      else openLinkPage(taskRoute(r.id, owner));
       return;
+    }
     case "conversation":
       navigate({ name: "persona", sid: r.sid, ...(r.mid ? { mid: r.mid } : {}), ...(r.manager ? { manager: r.manager } : {}) });
       return;
@@ -530,7 +533,7 @@ export const WHOLE = "（整篇）";
 export { contextXML, withContexts } from "./context-xml";
 
 /** "AI edit": the picked text and what to do with it, sent at once (LinkSheet.swift sendEdit). */
-export function editMessage(r: Pick<ContextRef, "title" | "url" | "text">, ask: string): string {
+export function editMessage(r: Pick<ContextRef, "title" | "url" | "text" | "attrs">, ask: string): string {
   const a = ask.trim();
   return `${contextXML({ ...r, kind: "edit" })}\n\n${a ? t("lib-links.edit_with_ask", { ask: a }) : t("lib-links.edit_plain")}`;
 }
@@ -557,7 +560,9 @@ export function addContext(key: string, ref: ContextRef) {
   if (conversationKeyDeleted(key)) return;
   const cur = getContexts(key);
   // the same passage of the same page once
-  if (cur.some((c) => ref.kind === "skill" ? c.kind === "skill" && c.attrs?.ref === ref.attrs?.ref : c.url === ref.url && c.text === ref.text && c.kind === ref.kind)) return;
+  if (cur.some((c) => ref.kind === "skill" ? c.kind === "skill" && c.attrs?.ref === ref.attrs?.ref :
+    c.url === ref.url && c.text === ref.text && c.kind === ref.kind &&
+    c.attrs?.block_id === ref.attrs?.block_id && c.attrs?.revision === ref.attrs?.revision)) return;
   pending.set(key, [...cur, ref]);
   emitContexts();
 }
@@ -570,11 +575,13 @@ export function removeContext(key: string, id: string) {
 }
 
 export function useContexts(key: string): ContextRef[] {
+  // The third argument is the server snapshot: the composer is drawn with renderToStaticMarkup in ChatView's tests.
   return useSyncExternalStore(
     (l) => {
       ctxListeners.add(l);
       return () => ctxListeners.delete(l);
     },
+    () => getContexts(key),
     () => getContexts(key),
   );
 }

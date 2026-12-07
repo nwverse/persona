@@ -28,7 +28,8 @@ const newTitleMost = 80
 // (a new task kept, or not a task: its lines corrected so and the task closed; an unsure line put on a task, made a new
 // task, or not a task; a row left as it is stays), then draws the card again with the settled rows. Only the card the
 // owner has now takes a submit, and only for rows it still offers (another submit may have settled them: the card
-// changed), with values they offer.
+// changed), with values they offer. It also takes the action opened, which an app sends when the owner opens the card:
+// what the card showed then no longer needs their look (needs_look, #23246) on any device.
 func (p *Progress) Apply(conversation, key string, in wire.ViewActionInput) (http.HandlerFunc, bool) {
 	if !strings.HasPrefix(key, CardPrefix) {
 		return nil, false
@@ -74,6 +75,16 @@ func (p *Progress) apply(ctx context.Context, conversation, key string, in wire.
 	if n == nil || n.ID != key || n.Conversation != conversation {
 		return errChanged
 	}
+	if in.Action == openedAction {
+		n.Looked = slices.Clone(n.Rows) // the rows as last drawn: the card the app opened
+		p.updateState(ctx, func(s *state) {
+			if s.Card != nil && s.Card.ID == n.ID {
+				s.Card.Looked = n.Looked
+			}
+		})
+		p.redraw(ctx, p.runOf(n), n, false)
+		return nil
+	}
 	if in.Action != applyAction || in.Page != confirmPage {
 		return errInvalid
 	}
@@ -111,14 +122,18 @@ func (p *Progress) apply(ctx context.Context, conversation, key string, in wire.
 			s.Card.Settled = done
 		}
 	})
-	p.mu.Lock()
-	r := p.run
-	p.mu.Unlock()
-	if r != nil && cardID(r.id) != n.ID {
-		r = nil
-	}
-	p.redraw(ctx, r, n)
+	p.redraw(ctx, p.runOf(n), n, true)
 	return errs
+}
+
+// runOf is the run under way that card n is of; nil when its run is over.
+func (p *Progress) runOf(n *cardNote) *run {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r := p.run; r != nil && cardID(r.id) == n.ID {
+		return r
+	}
+	return nil
 }
 
 // applyOne applies one field's value and says what became of its row (the key of its words; "" when nothing did).
@@ -143,6 +158,9 @@ func (p *Progress) applyOne(ctx context.Context, st Store, name, value string, n
 			return "progress_settled_not_task", p.host.CloseTask(ctx, task)
 		}
 		return "", nil
+	}
+	if raw, ok := strings.CutPrefix(name, fieldSuggest); ok {
+		return p.applySuggestion(ctx, st, raw, value, now)
 	}
 	raw, ok := strings.CutPrefix(name, fieldLine)
 	id, err := strconv.ParseInt(raw, 10, 64)
@@ -174,6 +192,47 @@ func (p *Progress) applyOne(ctx context.Context, st Store, name, value string, n
 		return "progress_settled_opened", correct(ctx, st, id, modapi.OwnerUtteranceVerdictNewTask, task, now)
 	}
 	return "", nil
+}
+
+// applySuggestion settles the suggested task its line (raw, an id) makes: added, it is created and every line about it
+// is corrected onto it; not a task, those lines are corrected so; left, nothing changes.
+func (p *Progress) applySuggestion(ctx context.Context, st Store, raw, value string, now time.Time) (string, error) {
+	if value != valueAdd && value != valueNotTask {
+		return "", nil
+	}
+	rows, err := withTimeout(ctx, func(ctx context.Context) ([]db.OwnerUtteranceRow, error) {
+		return st.SuggestedOwnerUtterances(ctx, now.Add(-unsureSince), 500)
+	})
+	if err != nil {
+		return "", err
+	}
+	i := slices.IndexFunc(suggestionsOf(rows, len(rows)), func(x suggestion) bool { return strconv.FormatInt(x.line.ID, 10) == raw })
+	if i < 0 {
+		return "", nil // settled since: nothing to do
+	}
+	x := suggestionsOf(rows, len(rows))[i]
+	if value == valueNotTask {
+		for _, l := range x.lines {
+			if err := correct(ctx, st, l.ID, modapi.OwnerUtteranceVerdictNotTask, "", now); err != nil {
+				return "", err
+			}
+		}
+		return "progress_settled_not_task", nil
+	}
+	task := newTaskID(x.line.ID)
+	if err := p.host.CreateTask(ctx, task, textfmt.Cut(x.title, newTitleMost), x.line.Text, ""); err != nil {
+		return "", err
+	}
+	for _, l := range x.lines {
+		verdict := modapi.OwnerUtteranceVerdictTask
+		if l.ID == x.line.ID {
+			verdict = modapi.OwnerUtteranceVerdictNewTask
+		}
+		if err := correct(ctx, st, l.ID, verdict, task, now); err != nil {
+			return "", err
+		}
+	}
+	return "progress_settled_opened", nil
 }
 
 // newTaskID is the id of the task the owner opens from line: taken from the line, so a second submit finds the task

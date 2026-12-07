@@ -3,13 +3,12 @@
 // tree, lib/direction-tree.ts, the counts come from too), each task in its state word and opening its to-do, each task
 // folding open to its agents, each agent to its own. Folded (the default, kept per leader on this device) the row is
 // #4610's own. A leader the tree does not list (an older hub, a leader made a moment ago) keeps the plain row.
-import { lazy, memo, Suspense, useMemo, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
 import { useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
-import { directionTaskNode } from "../lib/direction-agent-tree";
 import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";
 import { sameManager } from "../lib/manager-choice";
 import { useAgentSessions } from "../lib/sessions";
@@ -19,10 +18,9 @@ import { Collapse, cx, sidebarFoldMotion } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading } from "./SidebarRows";
-import { TreeTodoRows } from "./SidebarTree";
 
 // Loaded lazily when a direction row expands while `direction_sessions` is active, keeping the cold first screen lean.
-const SidebarDirectionFiled = lazy(() => import("./SidebarDirectionFiled").then((m) => ({ default: m.SidebarDirectionFiled })));
+const SidebarDirectionContents = lazy(() => import("./SidebarDirectionContents"));
 
 export type SidebarDirectionEntry = {
   id: string;
@@ -104,6 +102,37 @@ export function resolveSidebarDirections({
   return out;
 }
 
+// Inline drop indicator style (matches PinnedRows in Sidebar.tsx so no new classes enter the first-screen stylesheet).
+const DIRECTION_DRAG_MIME = "application/x-persona-direction";
+const DIRECTION_DROP_LINE = {
+  position: "absolute",
+  left: 8,
+  right: 8,
+  height: 2,
+  borderRadius: 1,
+  background: "var(--color-accent)",
+  zIndex: 2,
+  pointerEvents: "none",
+} as const;
+
+type DirectionDrop = { from: string; over: string | null; after: boolean };
+type DragHeaderProps = {
+  draggable: true;
+  onDragStart: (e: React.DragEvent<HTMLElement>) => void;
+  onDragEnd: () => void;
+};
+
+function reorderDirectionIds(ids: readonly string[], fromId: string, targetId: string, after: boolean): string[] {
+  const next = [...ids];
+  const fromIndex = next.indexOf(fromId);
+  const targetIndex = next.indexOf(targetId);
+  if (fromIndex < 0 || targetIndex < 0 || fromIndex === targetIndex) return next;
+  next.splice(fromIndex, 1);
+  const nextTargetIndex = next.indexOf(targetId);
+  next.splice(after ? nextTargetIndex + 1 : nextTargetIndex, 0, fromId);
+  return next;
+}
+
 type Props = {
   /** The direction's opaque id (its leader conversation's when it has one, never the external Agent's session id). */
   id: string;
@@ -121,6 +150,8 @@ type Props = {
   agentSessions?: readonly Session[];
   /** Optional controlled feature list for shell hosts/tests; when omitted, reads the hub store. */
   features?: readonly string[];
+  /** Drag handlers bound strictly to the direction header row so expanded subtree rows cannot trigger a reorder. */
+  dragHeaderProps?: DragHeaderProps;
 };
 
 /** A 常驻 row and, with the tree, its disclosure and its tasks. */
@@ -134,10 +165,13 @@ function StoreSidebarDirectionRow(p: Omit<Props, "directionTree">) {
   return <SidebarDirectionRowInner directionTree={directionTree ?? null} {...p} />;
 }
 
-function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, ...p }: Omit<Props, "directionTree"> & { directionTree: DirectionTree | null }) {
+function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, dragHeaderProps, ...p }: Omit<Props, "directionTree"> & { directionTree: DirectionTree | null }) {
   const node = useMemo(() => directionTree?.directions.find((d) => d.id === id && !d.secretary), [directionTree, id]);
-  if (!node) return <>{typeof row === "function" ? row(null) : row}</>;
-  return <DirectionTasks key={id} id={id} row={row} node={node} agentSessions={agentSessions} {...p} />;
+  if (!node) {
+    const content = typeof row === "function" ? row(null) : row;
+    return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{content}</div> : <>{content}</>;
+  }
+  return <DirectionTasks key={id} id={id} row={row} node={node} agentSessions={agentSessions} dragHeaderProps={dragHeaderProps} {...p} />;
 }
 
 type MainChatTasksProps = Pick<Props, "row" | "reg" | "hover" | "go" | "onNavigate">;
@@ -171,6 +205,8 @@ export type SidebarDirectionsSectionProps = {
   agentSessions?: readonly Session[];
   /** Optional controlled feature list for reusable shell hosts. */
   features?: readonly string[];
+  /** Called with the new visible direction id order after a drag-and-drop reorder (#25389). */
+  onReorder?: (order: string[]) => void;
 };
 
 /** Controlled pinned-directions section reusable across default sidebar and web_shells hosts. */
@@ -186,27 +222,128 @@ export function SidebarDirectionsSection({
   directionTree,
   agentSessions,
   features,
+  onReorder,
 }: SidebarDirectionsSectionProps) {
+  const canReorder = Boolean(onReorder && directions.length > 1);
+  const [drop, setDrop] = useState<DirectionDrop | null>(null);
+  const dropRef = useRef<DirectionDrop | null>(null);
+  const updateDrop = (next: DirectionDrop | null) => {
+    dropRef.current = next;
+    setDrop(next);
+  };
+  useEffect(() => {
+    if (!canReorder && dropRef.current) {
+      dropRef.current = null;
+      setDrop(null);
+    }
+  }, [canReorder]);
   if (directions.length === 0) return null;
+  const activeDrop = canReorder ? drop : null;
   return (
     <>
       <SubHeading label={label} />
-      <div className="sidebar-indent">
-        {directions.map((d) => (
-          <SidebarDirectionRow
-            key={d.id}
-            id={d.id}
-            name={nameOf(d)}
-            row={renderRow(d)}
-            reg={reg}
-            hover={hover}
-            go={go}
-            onNavigate={onNavigate}
-            directionTree={directionTree}
-            agentSessions={agentSessions}
-            features={features}
-          />
-        ))}
+      <div
+        className="sidebar-indent"
+        onDragLeave={canReorder ? (e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropRef.current) {
+            updateDrop({ ...dropRef.current, over: null });
+          }
+        } : undefined}
+        onMouseOver={canReorder ? (e) => {
+          if (dropRef.current) {
+            e.stopPropagation();
+            hover(null);
+          }
+        } : undefined}
+      >
+        {directions.map((d) => {
+          const rowProps = {
+            id: d.id,
+            name: nameOf(d),
+            row: renderRow(d),
+            reg,
+            hover,
+            go,
+            onNavigate,
+            directionTree,
+            agentSessions,
+            features,
+          };
+          if (!canReorder) return <SidebarDirectionRow key={d.id} {...rowProps} />;
+          const dragging = activeDrop?.from === d.id;
+          const line = activeDrop && activeDrop.over === d.id && activeDrop.from !== d.id
+            ? (activeDrop.after ? "after" : "before")
+            : undefined;
+          const dragHeaderProps: DragHeaderProps = {
+            draggable: true,
+            onDragStart: (e) => {
+              const target = e.target as HTMLElement | null;
+              if (target?.closest("button")) {
+                e.preventDefault();
+                return;
+              }
+              e.stopPropagation();
+              if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData(DIRECTION_DRAG_MIME, d.id);
+                e.dataTransfer.setData("text/plain", d.id);
+              }
+              hover(null);
+              updateDrop({ from: d.id, over: null, after: false });
+            },
+            onDragEnd: () => {
+              updateDrop(null);
+            },
+          };
+          return (
+            <div
+              key={d.id}
+              data-direction-drag-item={d.id}
+              data-direction-dragging={dragging ? "" : undefined}
+              className={cx("relative", dragging && "opacity-50")}
+              onDragOver={(e) => {
+                const current = dropRef.current;
+                if (!current) return;
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                hover(null);
+                if (current.from === d.id) {
+                  if (current.over !== null) updateDrop({ ...current, over: null });
+                  return;
+                }
+                const box = e.currentTarget.getBoundingClientRect();
+                const after = e.clientY > box.top + box.height / 2;
+                if (current.over !== d.id || current.after !== after) {
+                  updateDrop({ from: current.from, over: d.id, after });
+                }
+              }}
+              onDrop={(e) => {
+                const current = dropRef.current;
+                if (!current) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const box = e.currentTarget.getBoundingClientRect();
+                const after = current.over === d.id ? current.after : e.clientY > box.top + box.height / 2;
+                updateDrop(null);
+                if (current.from === d.id) return;
+                const visibleIds = directions.map((item) => item.id);
+                const next = reorderDirectionIds(visibleIds, current.from, d.id, after);
+                if (next.some((id, idx) => id !== visibleIds[idx])) {
+                  onReorder?.(next);
+                }
+              }}
+            >
+              {line && (
+                <span
+                  aria-hidden
+                  data-direction-drop-line={line}
+                  style={{ ...DIRECTION_DROP_LINE, [line === "after" ? "bottom" : "top"]: -1.5 }}
+                />
+              )}
+              <SidebarDirectionRow {...rowProps} dragHeaderProps={dragHeaderProps} />
+            </div>
+          );
+        })}
       </div>
     </>
   );
@@ -224,19 +361,13 @@ function StoreDirectionTasks(p: DirectionTasksProps) {
   return <DirectionTasksView agentSessions={agentSessions} {...p} />;
 }
 
-const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions, features }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
+const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, node, reg, hover, go, onNavigate, agentSessions, features, dragHeaderProps }: DirectionTasksProps & { agentSessions: readonly Session[] }) {
   // only the saved fold (or folded): an open agent under it does not unfold it. Its rows are copies of the Agents list's,
   // which owns the open row (highlight, scroll to it): these register under their own keys and are never the open one
   const [folded, toggle] = useFolded(`direction:${id}`, true);
   const sessionsEnabled = useDirectionSessionsOn(features);
-  const canFile = !node.secretary && sessionsEnabled;
-  const todos = useMemo(() => {
-    const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
-    const placed = new Set<string>();
-    return (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
-  }, [agentSessions, node]);
-  const tasks = todos.length;
-  const hasDisclosure = tasks > 0 || canFile;
+  const showDetailLink = sessionsEnabled && !node.secretary;
+  const hasDisclosure = Boolean(node.tasks?.length || (showDetailLink && node.sessions?.length));
   // leading inside the row's highlight container, matching TreeBranch's chevron grammar (size 9, stroke 2.4) with a
   // 20×20 rounded-chip inner hit target and a 44px touch-hit box on coarse pointers. The label says the
   // action in words (#6214): a bare glyph alone read as a dead "fork" icon.
@@ -250,34 +381,21 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
     // nothing to open: the name stays in the column of the others
     <span aria-hidden className={cx(chevron, "invisible")} />
   );
+  const header = typeof row === "function" ? row(disclosure) : (
+    <div className="flex items-center">
+      {disclosure}
+      <div className="min-w-0 flex-1">{row}</div>
+    </div>
+  );
   return (
-    <div data-direction={id}>
-      {typeof row === "function" ? row(disclosure) : (
-        <div className="flex items-center">
-          {disclosure}
-          <div className="min-w-0 flex-1">{row}</div>
-        </div>
-      )}
+    <div data-direction={id} className="sidebar-direction">
+      {dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{header}</div> : header}
       {hasDisclosure && (
         <Collapse open={!folded} sidebarFold>
           <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>
-            {todos.map((td) => (
-              <TreeTodoRows key={td.key} td={td} keyPrefix={`d:${id}:`} reg={reg} hover={hover} activeKey="" go={go} onNavigate={onNavigate} />
-            ))}
-            {canFile && !folded && (
-              <Suspense fallback={null}>
-                <SidebarDirectionFiled
-                  directionId={id}
-                  directionName={name}
-                  hasTasks={tasks > 0}
-                  sessions={node.sessions ?? []}
-                  agentSessions={agentSessions}
-                  reg={reg}
-                  hover={hover}
-                  go={go}
-                />
-              </Suspense>
-            )}
+            <Suspense fallback={null}>
+              <SidebarDirectionContents node={node} agentSessions={agentSessions} showDetailLink={showDetailLink && !folded} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+            </Suspense>
           </div>
         </Collapse>
       )}
