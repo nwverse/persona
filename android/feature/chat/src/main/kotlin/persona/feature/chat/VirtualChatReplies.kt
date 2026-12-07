@@ -68,6 +68,7 @@ internal class VirtualChatReplies {
     private val navigationRequests = mutableStateMapOf<String, Int>()
     val disclosures = mutableStateMapOf<String, Long>()
     val navigationKeys: Set<String> get() = navigationRequests.keys.toSet()
+    val hasPlans: Boolean get() = plans.isNotEmpty()
 
     fun firstKey(lineKey: String, itemId: String): String? =
         plans[lineKey]?.takeIf { it.itemId == itemId }?.tiles?.firstOrNull()?.key
@@ -143,20 +144,39 @@ internal fun PrepareVisibleReplies(
     liveText: Map<String, StateFlow<String>>, updates: Map<String, ChatTextUpdate>, streamingIds: Set<String>,
     closeoutId: String?, excluded: (ChatLine, Item) -> Boolean,
 ) {
-    val byKey = remember(lines) { lines.associateBy(ChatLine::contentKey) }
-    val visible by remember(list) {
-        derivedStateOf {
-            list.layoutInfo.visibleItemsInfo.mapNotNullTo(linkedSetOf()) { transcriptLineKey(it.key) as? String }
+    val excludedKeys = remember(lines, excluded) {
+        lines.mapNotNullTo(hashSetOf()) { line ->
+            line.replyItem()?.takeIf { excluded(line, it) }?.let { line.contentKey }
         }
     }
-    val excludedKeys = lines.mapNotNullTo(hashSetOf()) { line ->
-        line.replyItem()?.takeIf { excluded(line, it) }?.let { line.contentKey }
+    LaunchedEffect(layout, lines, excludedKeys) { if (layout.hasPlans) layout.prune(lines, excludedKeys) }
+    val candidates by remember(lines, liveText, updates, streamingIds, excludedKeys, layout) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            buildMap {
+                for (line in lines) {
+                    val item = line.replyItem() ?: continue
+                    val link = line.contentKey
+                    if (link in excludedKeys) continue
+                    val update = updates[item.id]
+                    if (item.isLongReply(update?.text) || update?.streaming == true || item.id in streamingIds ||
+                        item.id in liveText || layout.hasPlan(link, item)) put(link, line)
+                }
+            }
+        }
     }
-    LaunchedEffect(layout, lines, excludedKeys) { layout.prune(lines, excludedKeys) }
+    // The ordinary short transcript need not observe lazy viewport changes during IME drags or scrolling.
+    if (candidates.isEmpty()) return
+    val visible by remember(list, candidates) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            list.layoutInfo.visibleItemsInfo.mapNotNullTo(linkedSetOf()) {
+                (transcriptLineKey(it.key) as? String)?.takeIf(candidates::containsKey)
+            }
+        }
+    }
     val navigation = layout.navigationKeys
     for (lineKey in remember(visible, restoreLineKey, navigation) { visible + listOfNotNull(restoreLineKey) + navigation }) {
-        val line = byKey[lineKey] ?: continue
-        val item = line.replyItem()?.takeUnless { lineKey in excludedKeys } ?: continue
+        val line = candidates[lineKey] ?: continue
+        val item = line.replyItem() ?: continue
         val stream = liveText[item.id]
         val external = updates[item.id]
         val streaming = external?.streaming ?: (stream != null || item.id in streamingIds)
