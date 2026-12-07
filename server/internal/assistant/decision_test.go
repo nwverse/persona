@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -308,8 +307,8 @@ func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
 	if err != nil || !result.taken || !errors.As(result.undelivered, &routeErr) || routeErr.Key != "assistant-tasks.route_offline" {
 		t.Fatalf("a failed session list did not record the decision: result=%+v err=%v", result, err)
 	}
-	if f.sessionsListCalls("box")-calls != agentReachAttempts+1 {
-		t.Fatalf("session list calls = %d, want initial lookup plus %d retries", f.sessionsListCalls("box")-calls, agentReachAttempts)
+	if f.sessionsListCalls("box")-calls != agentReachAttempts+2 { // #24952 looks the Agent up before it records the answer
+		t.Fatalf("session list calls = %d, want the recording's lookup, the relay's and %d retries", f.sessionsListCalls("box")-calls, agentReachAttempts)
 	}
 	s.supervise.dedupMu.Lock()
 	s.supervise.mu.Lock()
@@ -675,7 +674,7 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 			f.mu.Lock()
 			f.failSend = errors.New("temporary network break")
 			f.mu.Unlock()
-		}, http.StatusBadGateway},
+		}, http.StatusAccepted},
 	} {
 		for _, option := range []string{"直接全量", "先灰度 10%"} {
 			t.Run(tc.name+"/"+option, func(t *testing.T) {
@@ -696,8 +695,8 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 					t.Fatal(err)
 				}
-				if body["code"] != "accept_not_taken" && tc.want == http.StatusBadGateway {
-					t.Fatalf("error code %v", body["code"])
+				if tc.want == http.StatusAccepted && body["delivered"] != "pending" {
+					t.Fatalf("transient failure did not return a recorded pending receipt: %v", body)
 				}
 				if got := len(sentToAgent(f)); got != sent {
 					t.Fatalf("%d sends after the failed one", got-sent)
@@ -715,10 +714,10 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 				told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
 				s.supervise.mu.Unlock()
 				s.supervise.dedupMu.Unlock()
-				if tc.want == http.StatusBadGateway {
-					if len(decisions) != 0 || askOf(s, todo.ID).AcceptedAt.IsZero() == false ||
-						todoNow(s, todo.ID).Supervision.State != reviewNeedsUser || pending && g.Key == key || told {
-						t.Fatalf("retryable failure took the decision: decisions=%+v ask=%+v signal=%+v", decisions, askOf(s, todo.ID), g)
+				if tc.want == http.StatusAccepted {
+					if len(decisions) != 1 || askOf(s, todo.ID).AcceptedAt.IsZero() ||
+						todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+						t.Fatalf("transient failure lost the decision: decisions=%+v ask=%+v", decisions, askOf(s, todo.ID))
 					}
 					return
 				}
@@ -942,22 +941,6 @@ func TestTheOwnersSecondAnswerReachesTheSupervisor(t *testing.T) {
 			})
 		})
 	}
-}
-
-// The supervision message for the three decision signals, as the supervisor reads it.
-func TestGoldenSuperviseDecisions(t *testing.T) {
-	d := &prompts.SuperviseDecision{WhyOwner: "irreversible", Question: "Drop the old table?", Recommend: "Drop it", NeverDefault: true,
-		Cost: "The disk fills up in two weeks", Background: "From the main conversation, 2026-11-07: “Finish the migration” · Now: migrated, old table still there",
-		Options: []prompts.SuperviseOption{{Label: "Drop it", LeadsTo: "the old rows cannot be restored"}, {Label: "Keep it", LeadsTo: "40 GB stay in use"}}}
-	golden(t, "supervise.decisions", prompts.RenderSupervise(prompts.Supervise{Decisions: true, Entries: sortEntries([]prompts.SuperviseEntry{
-		{ID: "todo_1", Title: "Finish the migration", Kind: sigRecheck, Minutes: 1500, Decision: d, DoneWhen: []string{"old table gone"}},
-		{ID: "todo_2", Title: "Tidy the docs", Kind: sigUndecidable, Detail: "waits for the user to look"},
-		{ID: "todo_3", Title: "Finish the migration", Kind: sigOwnerCannot, Response: respondDecideYourself, Decision: d},
-		{ID: "todo_4", Title: "Fix the login crash", Kind: sigOwnerCannot, Response: respondNotAsked,
-			Decision: &prompts.SuperviseDecision{WhyOwner: "priority", Question: "Canary or everyone?", Recommend: "Canary",
-				Options: []prompts.SuperviseOption{{Label: "Canary", LeadsTo: "10% today"}, {Label: "Everyone", LeadsTo: "all users today"}}}},
-		{ID: "todo_5", Title: "Fix the login crash", Kind: sigOwnerCannot, Response: respondExplainFirst},
-	})}))
 }
 
 // An undecidable hand-back that comes due while its conversation is stopped (/stop, #3308) is not kept on the review

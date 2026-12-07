@@ -1,12 +1,10 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"math"
 	"slices"
 	"sort"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
@@ -23,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -370,7 +368,8 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	// A hub that takes the archived rows apart (#6836) gets the rows the apps see here and the archived ones on their
 	// own, when they change: they are the most of a machine that has been used for months, and the hub leaves them
 	// out of everything it sends the apps.
-	apart := s.hello(context.Background()).ArchivedApart
+	hello := s.hello(context.Background())
+	apart := hello.ArchivedApart
 	mark := s.archiveMark()
 	if len(fixed) > 0 {
 		mark = fixed[0]
@@ -435,34 +434,17 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	}
 	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
-	msg := s.toldList(machine, list, &f.spaces)
-	// json.Marshal's bytes, encoded into the one buffer and compared with the list told last by length and SHA-256: a
-	// list that is the same (most of them) is not told again, and none of them is kept (#3197: 3.6 MB at 20 computers
-	// of 200 sessions, when each computer's last bytes were).
-	f.enc.Reset()
-	var b []byte // nil when the list does not encode, as json.Marshal gives
-	var told sentList
-	if jsonv2.MarshalWrite(&f.enc, msg, json.DefaultOptionsV1()) == nil {
-		told = sentList{n: f.enc.Len(), sum: sha256.Sum256(f.enc.Bytes())}
-		if told == f.sent[machine] {
-			return list, true
-		}
-		b = bytes.Clone(f.enc.Bytes()) // enc is the next list's: what is told is never written again
-	} else if f.sent[machine].n == 0 {
+	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
+	if event == "" {
 		return list, true
 	}
-	if f.sent == nil {
-		f.sent = map[string]sentList{}
-	}
-	f.sent[machine] = told
-	// As json.Marshal wrote them (rpc.Marshaled): the bus puts them into its line as they are. As json.RawMessage its
-	// encoder checked and copied the whole list twice more to write the same line. Nil (the list does not encode) is
-	// told as null either way.
 	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
 		s.directionTreeSoon()
 	}
 	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
-	s.hub.Tell(assistantwire.EventFleetSessions, rpc.Marshaled(b))
+	if err := s.hub.Tell(event, payload); err != nil && hello.SessionsPatch {
+		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
+	}
 	s.liveChanged(false)
 	return list, true
 }
@@ -560,13 +542,6 @@ func awaitingReply(list []proto.Session) []proto.Session {
 		}
 	}
 	return out
-}
-
-// sentList is what is kept of the list last told the hub for a machine: the length and SHA-256 of its JSON. Zero: none,
-// or one that did not encode (told as null), so the next list that encodes is told.
-type sentList struct {
-	n   int
-	sum [sha256.Size]byte
 }
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts,
@@ -699,28 +674,34 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				list[i].Space = identity.SpaceOf(list[i].Cwd)
 			}
 		}
-		if t := shown[list[i].SessionID].Title; t != "" && list[i].Assistant {
-			list[i].Title = t // "MMDD | type | topic", the user's own, "Persona" for the main one (titles.go)
+		v, hasView := shown[list[i].SessionID]
+		sameHostView := hasView && (v.MachineID == "" || s.sameMachine(machine, v.MachineID))
+		if sameHostView && v.Title != "" && list[i].Assistant {
+			list[i].Title = v.Title // "MMDD | type | topic", the user's own, "Persona" for the main one (titles.go)
 		}
 		s.nameAgentRow(machine, &list[i])
 		if ch := via[[2]string{machine, list[i].SessionID}]; len(ch) > 0 {
 			list[i].Channels = ch // where its messages came from (docs/extensions/channels.md "Source markers")
 		}
 		if list[i].Assistant {
-			list[i].Archived = shown[list[i].SessionID].Archived
-			list[i].Tags = rowTagsOf(shown[list[i].SessionID].Tags)
-			v := shown[list[i].SessionID]
-			list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
-			list[i].ModelPick = v.ModelPick                                                         // what its next messages run on (model_pick.go)
+			if sameHostView {
+				list[i].Archived, list[i].Tags = v.Archived, rowTagsOf(v.Tags)
+				list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
+				if v.Origin == OriginSubagent {
+					list[i].IsSubagent, list[i].Origin = true, ""
+					list[i].SetAgentIntroduced(true)
+				}
+				list[i].ModelPick = v.ModelPick // what its next messages run on (model_pick.go)
+			}
 			reconcileFoldedEffort(&list[i])
 			// Messages from other conversations wait in the assistant while it runs: shown like typed-ahead input, after
 			// the user's own (the node's), and counted so the apps leave them alone: the assistant delivers them when the
 			// turn ends, and the queue's actions are claude's (#4342).
-			if q := shown[list[i].SessionID].Queued; len(q) > 0 {
+			if q := v.Queued; sameHostView && len(q) > 0 {
 				list[i].Queued = append(slices.Clip(list[i].Queued), q...) // the node's slice is shared: never write into it
 				list[i].QueuedRelayed = uint16(min(len(q), math.MaxUint16))
 			}
-			if u := shown[list[i].SessionID].Undelivered; len(u) > 0 {
+			if u := v.Undelivered; sameHostView && len(u) > 0 {
 				kept := slices.Clone(u) // the owner's messages that could not go in (undelivered.go, #10194)
 				list[i].Undelivered = &kept
 			}
@@ -732,7 +713,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		}
 		list[i].SeenAt = seen[list[i].SessionID]
 		logicalrow.ApplySeenFallback(&list[i])
-		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
+		fleetview.LocalizeSession(lang, &list[i])
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}

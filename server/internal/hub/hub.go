@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Hub struct {
@@ -118,6 +119,7 @@ type Hub struct {
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
+	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
 
 	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
 	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
@@ -155,13 +157,17 @@ type Hub struct {
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
-	deltas     map[[2]string]string
-	ttft       hubTTFTTracker
-	phoneTools map[string]db.PhoneToolRegistration
-	clientOS   map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	calls      map[string]chan proto.ToolResult
-	wokeAt     map[string]time.Time // device -> last silent push to wake it for a tool call
-	live       *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
+	deltas              map[[2]string]string
+	ttft                hubTTFTTracker
+	phoneTools          map[string]db.PhoneToolRegistration
+	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
+	calls               map[string]chan proto.ToolResult
+	deviceRelayCalls    map[string]*deviceRelayPending
+	deviceRelaySeen     map[wireids.DeviceID]bool
+	deviceRelayByExt    map[string]int
+	deviceRelayByDevice map[wireids.DeviceID]int
+	wokeAt              map[string]time.Time // device -> last silent push to wake it for a tool call
+	live                *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
 	// primaryPhone: the device the owner chose to take phone calls first (phone_primary.go); the zero value is
 	// Automatic. Under mu; primaryPhoneMu keeps one choice written at a time.
 	primaryPhone   phonePrimary
@@ -247,6 +253,7 @@ type Store interface {
 	BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error)
 	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
 	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
+	SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error)
 	RecoverClientOps(ctx context.Context) error
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
@@ -362,7 +369,14 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			return err
 		}
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())))
+	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
+	const hubControlConns = 2
+	database, err := db.Open(
+		ctx, cfg.DatabaseURL, db.HubSet,
+		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
+		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithLogf(h.logf),
+	)
 	if err != nil {
 		return err
 	}

@@ -1127,9 +1127,16 @@ data class TodoAskAnswered(
     val outcome: String = "",
     /**
      * none: no Agent could receive the answer, which is recorded and handed to the to-do's supervisor to pass on.
-     * Absent when it reached the Agent or nothing had to be sent.
+     * pending: the answer is recorded but Agent delivery is not confirmed and may be retried after echo
+     * reconciliation. Absent when it reached the Agent or nothing had to be sent.
      */
     val delivered: String? = null,
+    /**
+     * With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts
+     * of the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery,
+     * #25289). Apps need not read it.
+     */
+    @SerialName("delivery_ref") val deliveryRef: String? = null,
     /**
      * With outcome declined: the receipt outcome undo takes.
      */

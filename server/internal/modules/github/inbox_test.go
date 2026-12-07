@@ -113,6 +113,7 @@ var (
 
 func openPR(reviewers string) string {
 	return `{"title":"Add the example","state":"open","merged":false,"user":{"login":"alice"},"body":"示例描述\n第二行",
+		"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},
 		"html_url":"https://github.com/example-org/example-repo/pull/12","requested_reviewers":[` + reviewers + `]}`
 }
 
@@ -158,6 +159,7 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	pr := got["example-org/example-repo#12"]
 	if pr.Kind != "review_requested" || pr.Label != "请你 review" || pr.Tier != "action" || pr.Done != "" || !pr.CanReply ||
 		pr.Sender != "bob" || pr.Preview != "请看一下示例" || pr.URL != "https://github.com/example-org/example-repo/pull/12" ||
+		pr.HeadOID != "0123456789abcdef0123456789abcdef01234567" ||
 		pr.ReplyTo != "评论到 example-org/example-repo#12（仓库可见的人都能看到）" || messageLastTime(t, pr.Last) != fixtureAt(8*time.Hour+59*time.Minute) ||
 		pr.Why != "规则：请你 review" {
 		t.Errorf("review request: %+v", pr)
@@ -371,5 +373,45 @@ func TestInboxNotificationIncludesInlineReviewFeedback(t *testing.T) {
 	if !strings.Contains(item.Preview, "Cover the empty result") || !strings.Contains(item.Context, "Cover the empty result") ||
 		!strings.Contains(item.Sender, "example-reviewer") || item.ThreadState != "open" {
 		t.Fatalf("inline-only review was not surfaced: %+v", item)
+	}
+}
+
+func TestClosedIssuePopulatesThreadState(t *testing.T) {
+	openPath := "/repos/example-org/example-repo/issues/21"
+	closedPath := "/repos/example-org/example-repo/issues/22"
+	t3 := fixtureAt(10 * time.Hour)
+	f := &fakeNotifications{
+		prs: map[string]string{
+			openPath:   `{"number":21,"title":"Open issue","state":"open","html_url":"https://github.com/example-org/example-repo/issues/21","user":{"login":"alice"},"body":"open body","comments":0,"updated_at":"` + t1 + `"}`,
+			closedPath: `{"number":22,"title":"Closed issue","state":"closed","html_url":"https://github.com/example-org/example-repo/issues/22","user":{"login":"alice"},"body":"closed body","comments":0,"updated_at":"` + t2 + `"}`,
+		},
+		comments: map[string]string{},
+		notifications: "[" +
+			note("21", "mention", "Issue", "https://api.github.com"+openPath, t1) + "," +
+			note("22", "mention", "Issue", "https://api.github.com"+closedPath, t2) +
+			"]",
+	}
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	got := things(t, c)
+	if open := got["example-org/example-repo#21"]; open.ThreadState != "open" || open.Done != "" {
+		t.Fatalf("open issue should set ThreadState=open and empty Done, got %+v", open)
+	}
+	if closed := got["example-org/example-repo#22"]; closed.ThreadState != "closed" || closed.Done != connectorwire.DoneRead {
+		t.Fatalf("closed issue should set ThreadState=closed and Done=read, got %+v", closed)
+	}
+
+	// Reopening issue #22 must overwrite ThreadState back to "open" and clear Done.
+	f.mu.Lock()
+	f.prs[closedPath] = `{"number":22,"title":"Closed issue","state":"open","html_url":"https://github.com/example-org/example-repo/issues/22","user":{"login":"alice"},"body":"reopened body","comments":0,"updated_at":"` + t3 + `"}`
+	f.notifications = "[" + note("22", "mention", "Issue", "https://api.github.com"+closedPath, t3) + "]"
+	f.mu.Unlock()
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatalf("reopen poll: %v", err)
+	}
+	if reopened := things(t, c)["example-org/example-repo#22"]; reopened.ThreadState != "open" || reopened.Done != "" {
+		t.Fatalf("reopened issue should restore ThreadState=open and empty Done, got %+v", reopened)
 	}
 }

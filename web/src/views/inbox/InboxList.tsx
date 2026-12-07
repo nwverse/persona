@@ -48,8 +48,8 @@ import { DraftDialog } from "./InboxDialogs";
 import { TriageBanner } from "./TriageBanner";
 import { UnreadNotice } from "./UnreadNotice";
 import { ScopeNotice } from "./InboxScopes";
-import { EventMark } from "./InboxEvent";
-import { todoForwardLabel } from "./InboxTaskLinks";
+import { EventMark, showsWaitingOnTask, terminalThreadState, ThreadStateBadge } from "./InboxEvent";
+import { primaryConfirmedTaskProgress, TaskProgressIcon, taskProgressTone, todoForwardLabel } from "./InboxTaskLinks";
 import { canMerge, mergeItems } from "../../lib/inbox-actions";
 import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
 import { openCreateTaskDialog, openLinkTaskDialog, preloadInboxTaskDialogs, taskActionMenu } from "./InboxTaskDialogsHost";
@@ -119,9 +119,9 @@ const alwaysBeside = () => true;
 export function InboxList({ selected, routed, picked = null, onPicked, listBeside = alwaysBeside }: { selected?: { id: string; manager?: string }; routed?: InboxItem; picked?: Picked; onPicked?: Dispatch<SetStateAction<Picked>>; listBeside?: () => boolean }) {
   const view = useInboxView();
   // with several assistants the list is the current one's (docs/assistant/managers.md "Clients"); one: every item
-  const mine = useScope();
+  const mine = useScope("installed");
   const workScope = useInboxWorkScope();
-  const all = useScoped(useInbox((s) => s.items));
+  const all = useScoped(useInbox((s) => s.items), "installed");
   // an Inbox scope picked in the header (lib/inbox-scopes.ts, #21259): the rows it names, out of the same list; the
   // folders, the sources to filter by and the whole Inbox's own states still go by every row
   const items = useInboxScopeRows(all);
@@ -201,7 +201,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // machines push that leaves them as they were keeps the same array (useStore compares it item by item) and the list,
   // with every row in it, does not render again. Under a scope, only the cards of the Agent session it stands for (none
   // for a scope that stands for none): they are the apps' own rows, which the hub's filter never sees.
-  const waitingAll = useScoped(useStore((st) => waitingAgents(directoryVisibleCards(st.interactions), st.sessions, st.mutes, { source, kind, query, folder })));
+  const waitingAll = useScoped(useStore((st) => waitingAgents(directoryVisibleCards(st.interactions), st.sessions, st.mutes, { source, kind, query, folder })), "installed");
   const agents = useMemo(() => scopeWaiting(waitingAll, narrowedTo), [waitingAll, narrowedTo]);
   // the sections opened or closed by hand, by "<manager group>:<section>" (each manager's group keeps its own; one
   // manager: the group ""), the others as they are at first
@@ -1080,7 +1080,15 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   const needsYou = !done && barSectionOf(it) === "action";
   const plain = needsYou && it.now === "needs_you";
   const staleWaiting = done && it.now === "waiting";
-  const mark = !plain && ((!staleWaiting && nowText(it) !== undefined) || (done ? it.done_by === "manager" : Boolean(it.suggestion || it.handling))) ? <EventMark it={it} /> : null;
+  const now = staleWaiting ? undefined : nowText(it);
+  const threadState = terminalThreadState(it);
+  const supersededDone = done && now === undefined && it.done_by === "superseded";
+  const mark = !plain && (now !== undefined || (done ? (it.done_by === "manager" || supersededDone || Boolean(threadState)) : Boolean(it.suggestion || it.handling || threadState))) ? <EventMark it={it} /> : null;
+  const standaloneThreadState = !mark && threadState ? threadState : undefined;
+  const waitingOnTask = Boolean(mark && showsWaitingOnTask(it, now));
+  const confirmedProgress = !done && !waitingOnTask ? primaryConfirmedTaskProgress(it) : undefined;
+  const renderedNow = mark ? now : undefined;
+  const taskProgress = confirmedProgress && confirmedProgress.statusLine !== renderedNow ? confirmedProgress : undefined;
   const forward = it.todo_forward;
   const rows = !done ? it.doc?.rows ?? [] : [];
   const first = rows[0];
@@ -1162,7 +1170,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
       {!pick && !off && it.connector?.preview_media?.map((media, index) => <div key={media.ref || index} className="ml-12"><ConnectorPicture id={it.source} media={media} manager={it.manager} compact /></div>)}
       {/* what goes on under the row, in its text column: a document's row, the AI twin's draft, an Agent at work, a state of
           its own (a reply to confirm, the assistant on it, a failure) and where a to-do it became went */}
-      {(first || draft || working || mark || forward) && (
+      {(first || draft || working || mark || standaloneThreadState || taskProgress || forward) && (
         <div inert={picking} className="-mt-1 flex gap-2.5 px-2.5 pb-2">
           {pick && <span className="w-4 shrink-0" />}
           <span className="w-7 shrink-0" />
@@ -1178,6 +1186,22 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {draft && <DraftCard it={it} onEdit={() => onEdit(it)} onSend={(text, changes) => { if (!readOnly) void sendReply(it, text, changes); }} />}
             {working && <AgentWorking it={it} />}
             {mark}
+            {standaloneThreadState && (
+              <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="thread-state">
+                <ThreadStateBadge state={standaloneThreadState} />
+              </p>
+            )}
+            {taskProgress && (
+              <p
+                className={cx("flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap", taskProgressTone(taskProgress.task.progress_state))}
+                data-inbox-task-status={taskProgress.task.progress_state || "plain"}
+                data-inbox-task-status-id={taskProgress.task.id}
+                title={taskProgress.statusLine}
+              >
+                <TaskProgressIcon state={taskProgress.task.progress_state} />
+                <span className="min-w-0 truncate">{taskProgress.statusLine}</span>
+              </p>
+            )}
             {forward && (
               <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta", forward.status === "failed" ? "text-red" : "text-ink-2")} data-inbox-forward-badge={forward.status}>
                 <Icon name="todo" size={12} className="shrink-0" />
@@ -1299,7 +1323,7 @@ async function mutesByManager(managers: Manager[]): Promise<MuteGroup[]> {
  *  with "Unmute". Only what comes in later comes back. With several assistants, the current one's. */
 function MutesDialog({ onClose }: { onClose: () => void }) {
   // several assistants: the current one's mutes, asked of it by name
-  const mine = useScope().manager;
+  const mine = useScope("installed").manager;
   const managers = useMemo(() => (mine ? [mine] : null), [mine]);
   const [list, setList] = useState<InboxMute[] | null>(null);
   const [groups, setGroups] = useState<MuteGroup[] | null>(null);

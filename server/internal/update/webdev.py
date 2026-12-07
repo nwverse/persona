@@ -150,6 +150,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("node-switch.*", "excluded", False, False, "node_switch", "Local Node service switch lock and retained service preimage."),
     RuntimePathSpec("machine-uid", "excluded", False, False, "node_machine_uid", "Stable machine identity that belongs to the Node."),
     RuntimePathSpec("node-signing.json", "excluded", False, False, "node_signing", "Local Node signing preferences belong to that computer."),
+    RuntimePathSpec("report-outbox/", "excluded", False, False, "worker_report_outbox", "Node-local worker report transport; replayed after reconnect and never restored over newer reports."),
     RuntimePathSpec("node-spool.jsonl*", "excluded", False, False, "node_spool", "Resident Node delivery queue is replayed by that Node."),
     RuntimePathSpec("owner-lines.json*", "excluded", False, False, "node_owner_lines", "Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node."),
     RuntimePathSpec("node-plugins/", "excluded", False, False, "node_plugins", "Node-side extension programs and local data belong to the computer."),
@@ -523,6 +524,11 @@ def build(request, progress=None):
             # unbuilt optional program stays absent from the published manifest.
             print(f"development build: {program} unavailable for {platform}", flush=True)
             continue
+        if sys.platform == "darwin" and platform == request["platform"] and goos == "darwin":
+            runtime = Path(request["runtime"])
+            hub = Path(request["installed_hub_binary"])
+            installed = hub if program == "personad" else hub.parent / program
+            run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed), str(runtime), program])
         archive = artifacts / (binary.name + ".gz")
         with binary.open("rb") as src, gzip.open(archive, "wb") as dst:
             shutil.copyfileobj(src, dst)
