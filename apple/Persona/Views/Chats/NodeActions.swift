@@ -282,9 +282,12 @@ nonisolated enum NodeMenu {
     /// `paneItems` with what `s`'s host last reported (`HostAbilityMemory`).
     static func paneItems(_ s: Session) -> PaneItems { paneItems(s, abilities: HostAbilityMemory.shared.abilities(for: s)) }
 
-    /// The terminal host a space's agents run in: its kind as the hub names it, else its first pane's host.
-    static func host(_ g: SpaceGroup) -> String? {
-        kind(g) ?? g.sessions.lazy.compactMap(\.hostKind).first
+    /// The terminal host a space's agents run in: its kind as the hub names it (`kind(of:)`), else its first pane's host.
+    static func host(_ g: SpaceGroup) -> String? { host(of: g.sessions) }
+
+    /// `host(_:)` for a space's sessions, in tab order.
+    static func host(of sessions: [Session]) -> String? {
+        kind(of: sessions) ?? sessions.lazy.compactMap(\.hostKind).first
     }
 
     /// The space items: a workspace with a real id (not the "-" of agents without one), on a host that does each. New
@@ -307,8 +310,17 @@ nonisolated enum NodeMenu {
         return id.isEmpty || id == "-" ? nil : id
     }
 
-    /// The host's kind as the hub names it in a body (`kind`), when the session says.
-    static func kind(_ g: SpaceGroup) -> String? { g.sessions.lazy.compactMap(\.spaceKind).first { !$0.isEmpty } }
+    /// The host's kind as the hub names it in a body (`kind`), when the session says (`kind(of:)`).
+    static func kind(_ g: SpaceGroup) -> String? { kind(of: g.sessions) }
+
+    /// The first of the sessions' kinds that names an engine (`MachineEngine`), else the first kind they give. One folder is
+    /// one project (#16965): a terminal workspace also lists the folder's conversations on a runtime, which keep their own
+    /// kind (an agy conversation on the Antigravity companion says "agy" and has no pane), so the first session's kind is
+    /// not the space's host (#24961). A space with no engine's session (a folder's own, a desktop app's project) keeps its kind.
+    static func kind(of sessions: [Session]) -> String? {
+        let kinds = sessions.lazy.compactMap(\.spaceKind).filter { !$0.isEmpty }
+        return kinds.first { MachineEngine.allCases.contains(MachineEngine(rawValue: $0)) } ?? kinds.first
+    }
 
     enum GitOp: String, CaseIterable, Identifiable, Sendable {
         case pull, push, fetch
