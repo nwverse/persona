@@ -35,7 +35,7 @@ import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
 import type { MentionContextPayload } from '../core/MentionMenu';
 import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
-import { liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
+import { extractAssistantReplyFiles, liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
 import type { ConversationRecapItem } from './Wire';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AssistantViewModel } from './AssistantView';
@@ -105,6 +105,12 @@ import { sessionRelations, SessionRelations, unavailableSessionSources } from '.
 import { SessionArchive } from './SessionArchive';
 import { HubRepository, segment } from './HubRepository';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
+import { parseAssistantActionSource } from '../core/CardReplyPlace';
+import type { CardReplyParsed } from '../core/CardReplyPlace';
+import { extractSideRequest } from '../core/SideRequest';
+import type { SideRequestExtraction } from '../core/SideRequest';
+import { OwnSendsBook, filterWithdrawnItems, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
+import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
@@ -237,160 +243,6 @@ export interface HeldBlockerMeta {
 export interface ActiveBackgroundBlockedHeld {
   readonly message: ChatMessage;
   readonly blocker: HeldBlockerMeta;
-}
-
-interface StoredOwnSendRecord {
-  target: string;
-  id: string;
-  text: string;
-  imageCount: number;
-  context: string;
-  at: number;
-}
-
-interface ClaimedOwnSend {
-  id: string;
-  text: string;
-  imageCount: number;
-  images: string[];
-  context: string;
-}
-
-class LocalOwnSendsBook {
-  private sends: StoredOwnSendRecord[] = [];
-  private memoryImages: Map<string, string[]> = new Map<string, string[]>();
-  private handledOrder: string[] = [];
-  private handledSet: Set<string> = new Set<string>();
-
-  private keyFor(target: string, id: string): string {
-    return target + '\n' + id.trim().toLowerCase();
-  }
-
-  noteSend(target: string, id: string, text: string, imageCount: number, images: readonly string[], context: string, at: number): void {
-    const cleanId = id.trim();
-    if (!target || !cleanId) return;
-    const key = this.keyFor(target, cleanId);
-    if (this.handledSet.has(key)) return;
-    this.sends = this.sends
-      .filter((e: StoredOwnSendRecord): boolean => this.keyFor(e.target, e.id) !== key)
-      .concat([{ target, id: cleanId, text, imageCount: Math.max(imageCount, images.length), context, at }]);
-    if (this.sends.length > 30) this.sends = this.sends.slice(this.sends.length - 30);
-    this.memoryImages.delete(key);
-    if (images.length > 0) {
-      this.memoryImages.set(key, images.slice());
-      while (this.memoryImages.size > 4) {
-        let oldestKey = '';
-        for (const k of this.memoryImages.keys()) {
-          oldestKey = k;
-          break;
-        }
-        if (!oldestKey) break;
-        this.memoryImages.delete(oldestKey);
-      }
-    }
-  }
-
-  private markHandled(target: string, id: string): void {
-    const key = this.keyFor(target, id);
-    if (this.handledSet.has(key)) return;
-    this.handledSet.add(key);
-    this.handledOrder.push(key);
-    while (this.handledOrder.length > 200) {
-      const removed = this.handledOrder.shift();
-      if (removed !== undefined) this.handledSet.delete(removed);
-    }
-    this.sends = this.sends.filter((e: StoredOwnSendRecord): boolean => this.keyFor(e.target, e.id) !== key);
-    this.memoryImages.delete(key);
-  }
-
-  private isNewest(items: readonly TranscriptItem[], clientMsgId: string, pendingIds: readonly string[], pendingAts: readonly number[], sentAt: number): boolean {
-    const targetId = clientMsgId.trim().toLowerCase();
-    if (!targetId) return false;
-    let lastIdx = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const cid = Wire.text(Wire.record(items[i] as Object), 'client_msg_id').toLowerCase();
-      if (cid === targetId) { lastIdx = i; break; }
-    }
-    if (lastIdx < 0) return false;
-    for (let i = lastIdx + 1; i < items.length; i++) {
-      const it = items[i];
-      const rec = Wire.record(it as Object);
-      const cid = Wire.text(rec, 'client_msg_id').toLowerCase();
-      if (rec['withdrawn'] === true || cid === targetId || it.role !== 'user' || it.kind !== 'text') continue;
-      if (Wire.text(rec, 'from') || rec['injected'] === true || Wire.text(rec, 'injected') || Wire.text(rec, 'injected_kind') || isAgentInput(it)) continue;
-      return false;
-    }
-    for (let i = 0; i < pendingIds.length; i++) {
-      if (pendingIds[i].trim().toLowerCase() === targetId) continue;
-      const pAt = pendingAts[i] > 0 ? pendingAts[i] : Number.MAX_SAFE_INTEGER;
-      if (pAt >= (sentAt > 0 ? sentAt : Number.MIN_SAFE_INTEGER)) return false;
-    }
-    return true;
-  }
-
-  claimNewestRestore(target: string, items: readonly TranscriptItem[], withdrawnIds: readonly string[], pendingIds: readonly string[], pendingAts: readonly number[]): ClaimedOwnSend | undefined {
-    let chosen: ClaimedOwnSend | undefined = undefined;
-    for (let i = 0; i < withdrawnIds.length; i++) {
-      const id = withdrawnIds[i];
-      const key = this.keyFor(target, id);
-      if (this.handledSet.has(key)) continue;
-      const found = this.sends.find((e: StoredOwnSendRecord): boolean => this.keyFor(e.target, e.id) === key);
-      if (!found) continue;
-      const pics = (this.memoryImages.get(key) || []).slice();
-      this.markHandled(target, id);
-      if (!this.isNewest(items, id, pendingIds, pendingAts, found.at)) continue;
-      if (!found.text.trim() && !found.context.trim() && found.imageCount <= 0 && pics.length === 0) continue;
-      chosen = { id: found.id, text: found.text, imageCount: found.imageCount, images: pics, context: found.context };
-    }
-    return chosen;
-  }
-
-  exportJson(): string {
-    return JSON.stringify({ entries: this.sends, handled: this.handledOrder });
-  }
-
-  adoptJson(raw: string): void {
-    if (!raw || raw.length > 262144) return;
-    try {
-      const parsed = Wire.parse(raw);
-      const rawHandled = parsed['handled'];
-      if (Array.isArray(rawHandled)) {
-        for (const item of rawHandled as Object[]) {
-          if (typeof item !== 'string' || !item.includes('\n') || this.handledSet.has(item)) continue;
-          this.handledSet.add(item);
-          this.handledOrder.push(item);
-        }
-        while (this.handledOrder.length > 200) {
-          const removed = this.handledOrder.shift();
-          if (removed !== undefined) this.handledSet.delete(removed);
-        }
-      }
-      const rawEntries = parsed['entries'];
-      if (Array.isArray(rawEntries)) {
-        const merged: StoredOwnSendRecord[] = [];
-        const seen = new Set<string>();
-        const list = (rawEntries as Object[]).concat(this.sends as Object[]);
-        for (const item of list) {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-          const r = item as Record<string, Object>;
-          const t = typeof r['target'] === 'string' ? r['target'] as string : '';
-          const id = typeof r['id'] === 'string' ? r['id'] as string : '';
-          const txt = typeof r['text'] === 'string' ? r['text'] as string : '';
-          if (!t || !id) continue;
-          const key = this.keyFor(t, id);
-          if (this.handledSet.has(key) || seen.has(key)) continue;
-          seen.add(key);
-          merged.push({
-            target: t, id, text: txt,
-            imageCount: typeof r['imageCount'] === 'number' && Number.isFinite(r['imageCount']) ? Math.max(0, Math.floor(r['imageCount'] as number)) : 0,
-            context: typeof r['context'] === 'string' ? r['context'] as string : '',
-            at: typeof r['at'] === 'number' && Number.isFinite(r['at']) ? r['at'] as number : 0
-          });
-        }
-        this.sends = merged.length > 30 ? merged.slice(merged.length - 30) : merged;
-      }
-    } catch (_) {}
-  }
 }
 
 export interface LocalAiDiagnosticsSnapshot {
@@ -1076,12 +928,12 @@ export class ClientModel {
   @Trace stoppingBackgroundKey: string = '';
   @Trace stopBackgroundErrorTarget: string = '';
   @Trace stopBackgroundErrorMessage: string = '';
-  private readonly ownSends: LocalOwnSendsBook = new LocalOwnSendsBook();
+  private readonly ownSends: OwnSendsBook = new OwnSendsBook();
   private ownSendsLoadedScope: string = '';
   private ownSendsLoadTask: Promise<void> | undefined;
   private withdrawnRestoreChain: Promise<void> | undefined;
-  private messageSideNotes: Map<string, string> = new Map<string, string>();
-  private messageCardReplySources: Map<string, string> = new Map<string, string>();
+  private messageSideRequests: Map<string, SideRequestExtraction> = new Map<string, SideRequestExtraction>();
+  private messageCardReplies: Map<string, CardReplyParsed> = new Map<string, CardReplyParsed>();
   private heldBlockerCache: Map<string, HeldBlockerMeta> = new Map<string, HeldBlockerMeta>();
   private continuingNewChatTarget: string = '';
   private directoryTask: Promise<void> | undefined;
@@ -4926,56 +4778,10 @@ export class ClientModel {
     return { blocker, tasks, totalCount };
   }
   private applyOutboxUserTags(message: ChatMessage, rawText: string, localOps: boolean = false): void {
-    let cleanText = rawText || '';
-    let isSideReq = false;
-    let sideNote = '';
-    if (cleanText.includes('side-conversation') || cleanText.includes('<persona-side-conversation')) {
-      const ctxMatch = /(?:^|\n)[ \t]*<persona-context\b([^>]*)>([\s\S]*?)<\/persona-context>[ \t]*(?=\n|$)/i.exec(cleanText);
-      if (ctxMatch && /\bkind\s*=\s*(?:"side-conversation"|'side-conversation'|side-conversation)/i.test(ctxMatch[1])) {
-        isSideReq = true;
-        sideNote = ctxMatch[2].trim();
-        cleanText = cleanText.replace(ctxMatch[0], '');
-      }
-      const tagRe = /[ \t]*<persona-side-conversation\b[^>]*\/>[ \t]*\n?/gi;
-      if (tagRe.test(cleanText)) {
-        isSideReq = true;
-        cleanText = cleanText.replace(tagRe, '');
-      }
-      cleanText = cleanText.replace(/^\n+|\n+$/g, '');
-    }
-    const display = messageDisplay(cleanText), content = parseMessageContent(display?.text ?? cleanText);
-    let finalText = content?.text || '';
-    let rawCardSource = '';
-    if (finalText.includes('</persona-action>')) {
-      const actMatch = /<persona-action\b([^>]*)>([\s\S]*?)<\/persona-action>\s*$/.exec(finalText);
-      if (actMatch && actMatch.index !== undefined) {
-        const before = finalText.slice(0, actMatch.index);
-        let openFenceChar = '';
-        let openFenceLen = 0;
-        for (const line of before.split(/\r?\n/)) {
-          const fm = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-          if (!fm) continue;
-          if (!openFenceChar) { openFenceChar = fm[1][0]; openFenceLen = fm[1].length; }
-          else if (fm[1][0] === openFenceChar && fm[1].length >= openFenceLen && fm[2].trim() === '') {
-            openFenceChar = ''; openFenceLen = 0;
-          }
-        }
-        if (!openFenceChar) {
-          try {
-            const decoded = JSON.parse(actMatch[2].trim()
-              .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')) as Object;
-            if (decoded && typeof decoded === 'object' && !Array.isArray(decoded) &&
-              typeof (decoded as Record<string, Object>)['values'] === 'object' &&
-              (decoded as Record<string, Object>)['values'] !== null &&
-              !Array.isArray((decoded as Record<string, Object>)['values'])) {
-              rawCardSource = finalText;
-              finalText = before.trim();
-            }
-          } catch (_) {}
-        }
-      }
-    }
-    message.text = finalText;
+    const side = extractSideRequest(rawText || '');
+    const display = messageDisplay(side.cleanText), content = parseMessageContent(display?.text ?? side.cleanText);
+    const cardReply = parseAssistantActionSource(content?.text || '');
+    message.text = cardReply ? cardReply.text : (content?.text || '');
     message.source = display.sources;
     if (!localOps) {
       message.filePaths = content.files;
@@ -4984,7 +4790,7 @@ export class ClientModel {
       message.imagePaths = content.images;
       message.filePaths = content.files;
     }
-    this.indexMessageExtras(message, isSideReq, sideNote, rawCardSource);
+    this.indexMessageExtras(message, side, cardReply);
   }
 
   private publishMessages(): void {
@@ -5070,7 +4876,13 @@ export class ClientModel {
     overrideHistory?: string,
     overrideTailBranches?: readonly TailBranchSummary[],
   ): void {
-    const changed = !stableItems || items !== this.publishedSource, working = running || !!this.transcript?.liveActive;
+    const changed = !stableItems || items !== this.publishedSource;
+    const tailWithdrawn = items.length > 0 && (items[items.length - 1] as Object as Record<string, Object>)['withdrawn'] === true;
+    if (changed && tailWithdrawn) {
+      this.transcript?.clearLive();
+      if (this.liveTranscriptText) this.liveTranscriptText = '';
+    }
+    const working = tailWithdrawn ? running : (running || !!this.transcript?.liveActive);
     const history = overrideHistory !== undefined ? overrideHistory : (this.transcript?.historyKey || '');
     const branches = overrideTailBranches !== undefined ? overrideTailBranches : this.transcript?.tailBranches?.();
     const branchesChanged = overrideTailBranches !== undefined
@@ -5082,22 +4894,9 @@ export class ClientModel {
     if (branchesChanged) this.tailBranches = branches ? branches.slice() : [];
     if (changed || this.planFromStart !== fromStart) this.planReplay = undefined;
     this.planFromStart = fromStart;
-    const rawVisible = items.some((item: TranscriptItem): boolean => (item as Object as Record<string, Object>)['withdrawn'] === true)
-      ? items.filter((item: TranscriptItem): boolean => (item as Object as Record<string, Object>)['withdrawn'] !== true)
-      : items.slice();
-    const withdrawnIds: string[] = [];
-    const withdrawnSet = new Set<string>();
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      const rec = it as Object as Record<string, Object>;
-      if (it.role !== 'user' || rec['withdrawn'] !== true) continue;
-      const cid = Wire.text(rec, 'client_msg_id');
-      if (!cid) continue;
-      const norm = cid.toLowerCase();
-      if (withdrawnSet.has(norm)) continue;
-      withdrawnSet.add(norm);
-      withdrawnIds.push(cid);
-    }
+    const rawVisible = filterWithdrawnItems(items);
+    const withdrawnIds = withdrawnClientMsgIds(items);
+    const withdrawnSet = withdrawnClientMsgIdSet(items);
     if (changed) {
       this.publishedSource = stableItems ? items : undefined; this.revisionItems = rawVisible.slice();
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
@@ -5358,9 +5157,11 @@ export class ClientModel {
     return this.projectMessages(items, running, historical);
   }
   private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
-    const visibleInputItems = items.some((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] === true)
-      ? items.filter((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] !== true)
-      : items;
+    const visibleInputItems = this.messageSideRequests
+      ? filterWithdrawnItems(items)
+      : (items.some((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] === true)
+        ? items.filter((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] !== true)
+        : items);
     const target = this.target();
     const session = this.sessionRow().data();
     const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
@@ -5469,86 +5270,36 @@ export class ClientModel {
       } else if (row.kind === 'input') {
         message.taskBrief = delegated;
         message.userTextClipped = Number(item.full_size) > 0 || item.question_replies_cut === true;
-        let rawUserText = item.text || '';
-        let isSideReq = false;
-        let sideNote = '';
-        if (rawUserText.includes('side-conversation') || rawUserText.includes('<persona-side-conversation')) {
-          const ctxRe = new RegExp('(?:^|\\n)[ \\t]*<persona-context\\b([^>]*)>([\\s\\S]*?)</persona-context>[ \\t]*(?=\\n|$)', 'i');
-          const kindRe = new RegExp('\\bkind\\s*=\\s*(?:\\x22side-conversation\\x22|\\x27side-conversation\\x27|side-conversation)', 'i');
-          const ctxMatch = ctxRe.exec(rawUserText);
-          if (ctxMatch && kindRe.test(ctxMatch[1])) {
-            isSideReq = true;
-            sideNote = ctxMatch[2].trim();
-            rawUserText = rawUserText.replace(ctxMatch[0], '');
-          }
-          const tagRe = new RegExp('[ \\t]*<persona-side-conversation\\b[^>]*/>[ \\t]*\\n?', 'gi');
-          if (tagRe.test(rawUserText)) {
-            isSideReq = true;
-            rawUserText = rawUserText.replace(tagRe, '');
-          }
-          rawUserText = rawUserText.replace(/^\n+|\n+$/g, '');
+        if (this.messageSideRequests) {
+          const side = extractSideRequest(item.text || '');
+          const display = messageDisplay(side.cleanText), content = parseMessageContent(display?.text ?? side.cleanText, message.userTextClipped, !delegated);
+          const cardReply = parseAssistantActionSource(content?.text || '');
+          message.role = 'user'; message.text = cardReply ? cardReply.text : (content?.text || ''); message.source = display.sources;
+          if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
+          this.indexMessageExtras(message, side, cardReply);
+          const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
+          const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
+            expanded.at === message.at && expanded.preview === item.text;
+          if (same && expanded!.attachmentOnly) message.text = '';
+          message.imagePaths = same ? expanded!.images : content.images;
+          message.filePaths = same ? expanded!.files : content.files;
+        } else {
+          const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
+          message.role = 'user'; message.text = content.text; message.source = display.sources;
+          if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
+          const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
+          const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
+            expanded.at === message.at && expanded.preview === item.text;
+          if (same && expanded!.attachmentOnly) message.text = '';
+          message.imagePaths = same ? expanded!.images : content.images;
+          message.filePaths = same ? expanded!.files : content.files;
         }
-        const display = messageDisplay(rawUserText), content = parseMessageContent(display?.text ?? rawUserText, message.userTextClipped, !delegated);
-        let cleanedText = content?.text || '';
-        let rawCardSource = '';
-        if (cleanedText.includes('</persona-action>')) {
-          const actRe = new RegExp('<persona-action\\b([^>]*)>([\\s\\S]*?)</persona-action>\\s*$');
-          const actMatch = actRe.exec(cleanedText);
-          if (actMatch && actMatch.index !== undefined) {
-            const before = cleanedText.slice(0, actMatch.index);
-            let openFenceCode = 0;
-            let openFenceLen = 0;
-            const splitLines = before.split('\n');
-            for (let li = 0; li < splitLines.length; li++) {
-              const rawL = splitLines[li].endsWith('\r') ? splitLines[li].slice(0, -1) : splitLines[li];
-              let p = 0;
-              while (p < 3 && p < rawL.length && rawL.charCodeAt(p) === 32) p++;
-              const code = p < rawL.length ? rawL.charCodeAt(p) : 0;
-              if (code !== 96 && code !== 126) continue;
-              let run = 0;
-              while (p + run < rawL.length && rawL.charCodeAt(p + run) === code) run++;
-              if (run < 3) continue;
-              const tail = rawL.slice(p + run).trim();
-              if (!openFenceCode) { openFenceCode = code; openFenceLen = run; }
-              else if (code === openFenceCode && run >= openFenceLen && !tail) {
-                openFenceCode = 0; openFenceLen = 0;
-              }
-            }
-            if (!openFenceCode) {
-              try {
-                const decoded = JSON.parse(actMatch[2].trim()
-                  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')) as Object;
-                if (decoded && typeof decoded === 'object' && !Array.isArray(decoded) &&
-                  typeof (decoded as Record<string, Object>)['values'] === 'object' &&
-                  (decoded as Record<string, Object>)['values'] !== null &&
-                  !Array.isArray((decoded as Record<string, Object>)['values'])) {
-                  rawCardSource = cleanedText;
-                  cleanedText = before.trim();
-                }
-              } catch (_) {}
-            }
-          }
-        }
-        message.role = 'user'; message.text = cleanedText; message.source = display.sources;
-        if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
-        if (this.messageSideNotes && this.messageCardReplySources) {
-          const k = message.itemId || message.id;
-          if (k) {
-            if (isSideReq) this.messageSideNotes.set(k, sideNote);
-            else this.messageSideNotes.delete(k);
-            if (rawCardSource) this.messageCardReplySources.set(k, rawCardSource);
-            else this.messageCardReplySources.delete(k);
-          }
-        }
-        const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
-        const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
-          expanded.at === message.at && expanded.preview === item.text;
-        if (same && expanded!.attachmentOnly) message.text = '';
-        message.imagePaths = same ? expanded!.images : content.images;
-        message.filePaths = same ? expanded!.files : content.files;
         message.queued = item.queued === true;
       } else {
         message.role = 'assistant'; message.text = item.text || ''; message.narration = row.kind === 'narration';
+        if (this.messageSideRequests && message.text) {
+          message.filePaths = extractAssistantReplyFiles(message.text);
+        }
         message.textLang = typeof item.text_lang === 'string' ? item.text_lang.trim() : '';
         message.replyModel = typeof item['model'] === 'string' ? (item['model'] as string).trim() : '';
         message.replySeq = typeof item.seq === 'number' ? item.seq : 0;
@@ -5888,7 +5639,7 @@ export class ClientModel {
         const mime = typeof rec['mime'] === 'string' && (rec['mime'] as string).trim() ? (rec['mime'] as string).trim() : 'image/jpeg';
         return data ? (mime + '\n' + data) : '';
       }).filter((v: string) => !!v);
-      this.ownSends.noteSend(target, entry.id, draft ?? text, images.length, ownImageData, context, entry.at);
+      this.ownSends.noteSend(target, entry.id, text, images.length, ownImageData, context, entry.at);
       void this.persistOwnSends(scope);
       dispatched = true;
       const currentRow = this.sessionRow(row);
@@ -8045,32 +7796,27 @@ export class ClientModel {
     }
   }
 
-  private indexMessageExtras(message: ChatMessage, isSideRequest: boolean, sideNote: string, rawCardSource: string): void {
+  private indexMessageExtras(message: ChatMessage, side: SideRequestExtraction, cardReply: CardReplyParsed | null): void {
     const keys: string[] = [];
     if (message.itemId) keys.push(message.itemId);
     if (message.id && message.id !== message.itemId) keys.push(message.id);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (isSideRequest) this.messageSideNotes.set(k, sideNote);
-      else this.messageSideNotes.delete(k);
-      if (rawCardSource) this.messageCardReplySources.set(k, rawCardSource);
-      else this.messageCardReplySources.delete(k);
+      if (side.isSideRequest) this.messageSideRequests.set(k, side);
+      else this.messageSideRequests.delete(k);
+      if (cardReply) this.messageCardReplies.set(k, cardReply);
+      else this.messageCardReplies.delete(k);
     }
   }
 
-  isSideRequestMessage(message: ChatMessage): boolean {
-    if (message.itemId && this.messageSideNotes.has(message.itemId)) return true;
-    return this.messageSideNotes.has(message.id);
+  sideRequestFor(message: ChatMessage): SideRequestExtraction | undefined {
+    return (message.itemId ? this.messageSideRequests.get(message.itemId) : undefined) ||
+      this.messageSideRequests.get(message.id);
   }
 
-  sideRequestNoteFor(message: ChatMessage): string {
-    return (message.itemId ? this.messageSideNotes.get(message.itemId) : undefined) ||
-      this.messageSideNotes.get(message.id) || '';
-  }
-
-  cardReplySourceFor(message: ChatMessage): string | undefined {
-    return (message.itemId ? this.messageCardReplySources.get(message.itemId) : undefined) ||
-      this.messageCardReplySources.get(message.id);
+  cardReplyFor(message: ChatMessage): CardReplyParsed | undefined {
+    return (message.itemId ? this.messageCardReplies.get(message.itemId) : undefined) ||
+      this.messageCardReplies.get(message.id);
   }
 
   heldBlockerFor(message: ChatMessage): HeldBlockerMeta | undefined {
@@ -8079,6 +7825,7 @@ export class ClientModel {
   }
 
   activeBackgroundBlockedHeld(): ActiveBackgroundBlockedHeld | undefined {
+    if (this.selected.kind !== 'conversation') return undefined;
     for (let i = 0; i < this.messages.length; i++) {
       const msg = this.messages[i];
       if (!msg.held) continue;
@@ -8115,14 +7862,12 @@ export class ClientModel {
   async stopBackgroundTasksAndSend(heldId: string): Promise<boolean> {
     if (!this.connected || this.demo || !this.repository || !heldId) return false;
     const row = this.selected;
-    if (row.kind !== 'conversation' && row.kind !== 'session') return false;
+    if (row.kind !== 'conversation') return false;
     const key = this.interruptIdentity();
     if (this.stoppingBackgroundKey === key) return false;
     const generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
     const sid = row.session || row.id;
-    const path = row.kind === 'conversation'
-      ? '/api/v1/assistant/conversations/' + segment(sid) + '/undelivered/' + segment(heldId) + '/stop-background-and-send'
-      : '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/held/' + segment(heldId) + '/stop-background-and-send';
+    const path = '/api/v1/assistant/conversations/' + segment(sid) + '/undelivered/' + segment(heldId) + '/stop-background-and-send';
     this.stoppingBackgroundKey = key;
     if (this.stopBackgroundErrorTarget === target) this.stopBackgroundErrorMessage = '';
     try {
@@ -8247,13 +7992,25 @@ export class ClientModel {
   }
 
   private processWithdrawnMessages(target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
+    if (target !== this.target()) return;
     const scope = this.scope();
-    const pendingEntries = this.localMessages.filter((entry: ChatOutboxEntry) => entry.target === target && entry.state !== 'done');
-    const pendingIds = pendingEntries.map((entry: ChatOutboxEntry) => entry.id);
-    const pendingAts = pendingEntries.map((entry: ChatOutboxEntry) => entry.at);
-    const restored = this.ownSends.claimNewestRestore(target, rawItems, withdrawnIds, pendingIds, pendingAts);
-    void this.persistOwnSends(scope);
-    if (!restored || target !== this.target()) return;
+    const pending: WithdrawnPendingRef[] = this.localMessages
+      .filter((entry: ChatOutboxEntry) => entry.target === target && entry.state !== 'done')
+      .map((entry: ChatOutboxEntry): WithdrawnPendingRef => ({ id: entry.id, createdAt: entry.at }));
+    const plan = this.ownSends.peekNewestRestore(
+      target,
+      rawItems,
+      withdrawnIds,
+      pending,
+      (item: TranscriptItem): boolean => isAgentInput(item)
+    );
+    if (target !== this.target()) return;
+    if (plan.handledIds.length > 0) {
+      this.ownSends.commitRestoreClaim(target, plan.handledIds);
+      void this.persistOwnSends(scope);
+    }
+    const restored = plan.candidate;
+    if (!restored) return;
     if (restored.text.trim()) {
       this.updateDraft(ClientModel.mergeWithdrawnDraft(this.draft, restored.text));
     }

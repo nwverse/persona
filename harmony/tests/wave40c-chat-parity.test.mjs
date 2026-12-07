@@ -107,6 +107,26 @@ test('1. WithdrawnMessages filters withdrawn items, settles IDs, restores newest
   reloaded.adoptJson(book.exportJson());
   assert.equal(reloaded.hasHandled('session:1', 'MSG-2'), true);
   assert.equal(reloaded.claimNewestRestore('session:1', items, ['MSG-2']), undefined);
+
+  // Subsequent image-only user message blocks restoring an older withdrawn prompt
+  const book2 = new withdrawnMod.OwnSendsBook();
+  book2.noteSend('session:1', 'MSG-3', 'Earlier withdrawn prompt', 0, [], '', 1000);
+  const withLaterImage = [
+    { id: 'u3#0', seq: 10, role: 'user', kind: 'text', text: 'Earlier withdrawn prompt', client_msg_id: 'MSG-3', withdrawn: true },
+    { id: 'u4#0', seq: 11, role: 'user', kind: 'image', text: '', client_msg_id: 'MSG-4' }
+  ];
+  assert.equal(withdrawnMod.isNewestWithdrawnMessage(withLaterImage, 'MSG-3', [], 1000), false);
+  const peekedBlocked = book2.peekNewestRestore('session:1', withLaterImage, ['MSG-3']);
+  assert.equal(peekedBlocked.candidate, undefined);
+
+  // Reloaded photo-only send with empty text/context and no in-memory bytes must NOT fire an empty restore
+  const photoBook = new withdrawnMod.OwnSendsBook();
+  photoBook.noteSend('session:1', 'MSG-PHOTO', '', 2, ['img-b64-1', 'img-b64-2'], '', 2000);
+  const reloadedPhoto = new withdrawnMod.OwnSendsBook();
+  reloadedPhoto.adoptJson(photoBook.exportJson());
+  const photoWithdrawn = [{ id: 'up#0', seq: 20, role: 'user', kind: 'image', text: '', client_msg_id: 'MSG-PHOTO', withdrawn: true }];
+  const photoPeek = reloadedPhoto.peekNewestRestore('session:1', photoWithdrawn, ['MSG-PHOTO']);
+  assert.equal(photoPeek.candidate, undefined);
 });
 
 test('2. CardReplyPlace parses strict trailing <persona-action> tags and computes attached vs receipt vs outbox bubble', () => {
@@ -129,10 +149,27 @@ test('2. CardReplyPlace parses strict trailing <persona-action> tags and compute
   assert.equal(cardReplyMod.parseAssistantActionSource('<persona-action view="v1" action="go">{invalid</persona-action>'), null);
   assert.equal(cardReplyMod.parseAssistantActionSource('<persona-action view="v1" action="go">{"values":{"n":123}}</persona-action>'), null);
 
-  // Timeline placement: matching card -> attached, unloaded card -> receipt, outbox -> bubble
+  // Timeline placement: strict adjacency for feed cards & inline <persona-view> itemId/<n>, intervening lines force receipt
+  const interveningPlan = cardReplyMod.placeCardReplies([
+    { lineId: 'card-line-1', role: 'card', cardViewId: 'v_pref' },
+    { lineId: 'assistant-intervene', role: 'assistant', messageId: 'a-gap', cardItemId: 'a-gap' },
+    { lineId: 'msg-non-adj', role: 'user', messageId: 'm-gap', cardReply: parsed, inOutbox: false }
+  ]);
+  assert.equal(interveningPlan.hiddenUserIds.has('m-gap'), false);
+  assert.equal(interveningPlan.receiptByMessageId.get('m-gap')?.targetLineId, 'card-line-1');
+
+  const inlineParsed = cardReplyMod.parseAssistantActionSource(
+    'Confirmed\n<persona-action view="item-inline/1" action="confirm">{"values":{"mode":"fast"}}</persona-action>'
+  );
+  assert.ok(inlineParsed);
+  assert.equal(cardReplyMod.cardItemOf('item-inline/1'), 'item-inline');
+
   const plan = cardReplyMod.placeCardReplies([
     { lineId: 'card-line-1', role: 'card', cardViewId: 'v_pref' },
+    { lineId: 'day-1', role: 'divider', isDayDivider: true },
     { lineId: 'msg-attached', role: 'user', messageId: 'm1', cardReply: parsed, inOutbox: false },
+    { lineId: 'assistant-inline-line', role: 'assistant', messageId: 'a-inline', cardItemId: 'item-inline' },
+    { lineId: 'msg-inline-attached', role: 'user', messageId: 'm-inline', cardReply: inlineParsed, inOutbox: false },
     {
       lineId: 'msg-receipt',
       role: 'user',
@@ -144,6 +181,8 @@ test('2. CardReplyPlace parses strict trailing <persona-action> tags and compute
   ]);
   assert.equal(plan.hiddenUserIds.has('m1'), true);
   assert.equal(plan.attachedByCardLineId.get('card-line-1')?.length, 1);
+  assert.equal(plan.hiddenUserIds.has('m-inline'), true);
+  assert.equal(plan.attachedByCardLineId.get('assistant-inline-line')?.[0]?.viewId, 'item-inline/1');
   assert.equal(plan.receiptByMessageId.get('m2')?.parsed.summary, 'Yes');
   assert.equal(plan.outboxBadgeMessageIds.has('m3'), true);
   assert.equal(plan.hiddenUserIds.has('m3'), false);
@@ -302,6 +341,12 @@ test('7. TimeRule future countdown, PromptCache expiry & cost, Markdown outward,
   assert.equal(markdownMod.outwardLinkHostSuffix('Click here', 'https://evil.example/phish'), ' (evil.example)');
   assert.equal(markdownMod.outwardLinkHostSuffix('https://docs.example.com/a', 'https://docs.example.com/a'), '');
   assert.equal(markdownMod.outwardImageLabel('Image at {host}', 'Chart', 'https://cdn.example/img.png'), 'Image at cdn.example · Chart');
+  const outwardInlines = markdownMod.parseInlines('See ![Chart](https://cdn.example/img.png) and [Site](https://evil.example/a)');
+  assert.equal(outwardInlines.some((n) => n.kind === 'image' && n.url === 'https://cdn.example/img.png'), true);
+  assert.deepEqual(
+    markdownMod.extractAssistantReplyFiles('Done.\n<persona-file path="/tmp/report.pdf" />\nAlso inspect ~/docs/summary.csv and /tmp/report.pdf'),
+    ['/tmp/report.pdf', '~/docs/summary.csv']
+  );
 
   assert.equal(agentPreviewMod.agentSortLabelKey('priority'), 'agent_sort_priority');
   assert.equal(agentPreviewMod.agentSortLabelKey('updated'), 'agent_sort_updated');
@@ -318,13 +363,16 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
 
   assert.match(convSrc, /CardReplyAttachedList|CardReplyReceiptRow|CardReplyOutboxLabel/);
   assert.match(convSrc, /QuoteBarView/);
-  assert.match(convSrc, /sentQuoteTypedText/);
+  assert.match(convSrc, /splitSentQuotes/);
   assert.match(convSrc, /SideRequestLabel/);
   assert.match(convSrc, /BackgroundTasksBlockerBanner/);
   assert.match(convSrc, /PromptCacheExpiryBanner/);
   assert.match(convSrc, /chat_reply_files_count/);
   assert.match(convSrc, /padding\(\{\s*top:\s*Tokens\.spaceM\s*\}\)/);
-  assert.match(convSrc, /responseRegion\(\{\s*x:\s*-Tokens\.spaceS,\s*y:\s*8/);
+  assert.match(convSrc, /responseRegion\(ButtonStyles\.barTouchRegion\(Tokens\.controlBar\)\)/);
+  assert.match(convSrc, /cardReplyAttachedKey/);
+  assert.match(convSrc, /cardReplyReceiptKey/);
+  assert.match(convSrc, /this\.atEnd\s*=\s*false/);
   assert.match(convSrc, /if\s*\(this\.model\.selected\.kind === 'session'\)[\s\S]*?candidates\[i\]\.refusalFallback = meta/);
 
   const branchViewsSrc = readEts('components/BranchHistoryViews.ets');
@@ -335,16 +383,27 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
   const fallbackSlotSrc = readEts('components/ConversationFallbackSlot.ets');
   assert.match(fallbackCardSrc, /model_fallback_terminal_step/);
   assert.match(fallbackSlotSrc, /terminalSession:\s*this\.isTerminalSession\(\)/);
+  assert.match(fallbackSlotSrc, /@Monitor\('active',\s*'model',\s*'model\.selected',\s*'sessionData'\)/);
+  assert.match(fallbackSlotSrc, /const sourceTarget = this\.model\.target\(\)/);
 
   const markdownSrc = readEts('components/MarkdownText.ets');
   assert.match(markdownSrc, /@Param\s+outward:\s*boolean\s*=\s*false/);
   assert.match(markdownSrc, /!this\.outward\s*&&\s*this\.hasMediaOwner/);
+  assert.match(markdownSrc, /systemInlineNode[\s\S]*?outwardLinkHostSuffix/);
+  assert.match(markdownSrc, /systemInlineNode[\s\S]*?outwardImageLabel/);
+
+  const quoteBarSrc = readEts('components/QuoteBarView.ets');
+  assert.match(quoteBarSrc, /@Monitor\('messageId'\)/);
 
   const clientModelSrc = readEts('models/ClientModel.ets');
-  assert.match(clientModelSrc, /\['withdrawn'\] === true/);
-  assert.match(clientModelSrc, /LocalOwnSendsBook/);
+  assert.match(clientModelSrc, /OwnSendsBook/);
+  assert.match(clientModelSrc, /filterWithdrawnItems/);
+  assert.match(clientModelSrc, /parseAssistantActionSource/);
+  assert.match(clientModelSrc, /extractSideRequest/);
+  assert.match(clientModelSrc, /extractAssistantReplyFiles/);
   assert.match(clientModelSrc, /Wire\.bool\([^,]+,\s*'deleted'\)/);
   assert.match(clientModelSrc, /stop-background-and-send/);
+  assert.equal(/\/held\/[^\n]*stop-background-and-send/.test(clientModelSrc), false, 'ClientModel must not construct nonexistent session held stop-background routes');
   assert.match(clientModelSrc, /continue-in-new-chat/);
 
   const agentListSrc = readEts('components/AgentListPage.ets');
@@ -362,17 +421,38 @@ test('8. Harmony UI wiring, Conversation.ets line budget <7050, Design System & 
     'components/AgentListPage.ets',
     'components/Conversation.ets'
   ];
+  function extractCallArgs(src, startIdx) {
+    let depth = 0, quote = '', escape = false;
+    for (let i = startIdx; i < src.length; i++) {
+      const ch = src[i];
+      if (quote) {
+        if (escape) { escape = false; continue; }
+        if (ch === '\\') { escape = true; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) return src.slice(startIdx, i + 1);
+      }
+    }
+    return src.slice(startIdx, startIdx + 240);
+  }
   for (const rel of uiFiles) {
     const src = readEts(rel);
     const hexMatch = src.match(/#[0-9a-fA-F]{3,8}\b/g);
     assert.equal(hexMatch, null, `${rel} must not contain hex color literals: ${hexMatch}`);
-    const keyMatches = [...src.matchAll(/\.key\s*\(([\s\S]{0,160}?)\)/g)];
+    const keyMatches = [...src.matchAll(/\.key\s*\(/g)];
     for (const m of keyMatches) {
-      assert.equal(m[1].includes('JSON.stringify'), false, `${rel} .key() must not use JSON.stringify`);
+      const call = extractCallArgs(src, m.index + m[0].length - 1);
+      assert.equal(call.includes('JSON.stringify'), false, `${rel} .key() must not use JSON.stringify`);
     }
-    const forEachMatches = [...src.matchAll(/ForEach\s*\([\s\S]*?,\s*\([^)]*\)\s*=>\s*([^\n)]*)\)/g)];
+    const forEachMatches = [...src.matchAll(/ForEach\s*\(/g)];
     for (const m of forEachMatches) {
-      assert.equal(m[1].includes('JSON.stringify'), false, `${rel} ForEach key must not use JSON.stringify`);
+      const call = extractCallArgs(src, m.index + m[0].length - 1);
+      assert.equal(call.includes('JSON.stringify'), false, `${rel} ForEach must not use JSON.stringify in keys: ${call.slice(0, 120)}`);
     }
   }
 

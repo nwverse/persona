@@ -1,4 +1,3 @@
-import { isAgentInput } from './AgentEvents';
 import type { TranscriptItem } from './Domain';
 
 export interface WithdrawnSendRecord {
@@ -36,12 +35,12 @@ function itemTextField(item: TranscriptItem, key: string): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function isInjectedUserItem(item: TranscriptItem): boolean {
+function isInjectedUserItem(item: TranscriptItem, isExternalInjected?: (item: TranscriptItem) => boolean): boolean {
   const raw = itemRecord(item);
   if (raw['injected'] === true) return true;
   if (typeof raw['injected'] === 'string' && (raw['injected'] as string).trim().length > 0) return true;
   if (typeof raw['injected_kind'] === 'string' && (raw['injected_kind'] as string).trim().length > 0) return true;
-  return isAgentInput(item);
+  return isExternalInjected ? isExternalInjected(item) : false;
 }
 
 /** True when Claude Code took the turn back before answering (`item.withdrawn === true`, #24231). */
@@ -105,7 +104,8 @@ export function isNewestWithdrawnMessage(
   items: readonly TranscriptItem[],
   clientMsgId: string,
   pending: readonly WithdrawnPendingRef[] = [],
-  sentAt?: number
+  sentAt?: number,
+  isExternalInjected?: (item: TranscriptItem) => boolean
 ): boolean {
   const needle = clientMsgId.trim().toLowerCase();
   if (!needle) return false;
@@ -124,7 +124,7 @@ export function isNewestWithdrawnMessage(
     if (isWithdrawnItem(it)) continue;
     const itMsgId = itemTextField(it, 'client_msg_id').toLowerCase();
     if (itMsgId && itMsgId === needle) continue;
-    if (it.role === 'user' && it.kind !== 'event' && itemTextField(it, 'from').length === 0 && !isInjectedUserItem(it)) {
+    if (it.role === 'user' && it.kind !== 'event' && itemTextField(it, 'from').length === 0 && !isInjectedUserItem(it, isExternalInjected)) {
       return false;
     }
   }
@@ -241,30 +241,52 @@ export class OwnSendsBook {
     };
   }
 
+  peekNewestRestore(
+    target: string,
+    items: readonly TranscriptItem[],
+    withdrawnIds: readonly string[],
+    pending: readonly WithdrawnPendingRef[] = [],
+    isExternalInjected?: (item: TranscriptItem) => boolean
+  ): { candidate?: WithdrawnRestoreCandidate; handledIds: string[] } {
+    let chosen: WithdrawnRestoreCandidate | undefined = undefined;
+    const handledIds: string[] = [];
+    for (let i = 0; i < withdrawnIds.length; i++) {
+      const id = withdrawnIds[i];
+      const key = this.keyFor(target, id);
+      if (this.handledSet.has(key)) continue;
+      const found = this.sends.find((e: StoredOwnSend): boolean => this.keyFor(e.target, e.id) === key);
+      if (!found) continue;
+      const pics = (this.memoryImages.get(key) || []).slice();
+      handledIds.push(found.id);
+      if (!isNewestWithdrawnMessage(items, id, pending, found.at, isExternalInjected)) continue;
+      if (!found.text.trim() && !found.context.trim() && pics.length === 0) continue;
+      chosen = {
+        id: found.id,
+        text: found.text,
+        imageCount: found.imageCount,
+        images: pics,
+        context: found.context
+      };
+    }
+    return { candidate: chosen, handledIds };
+  }
+
+  commitRestoreClaim(target: string, ids: readonly string[]): void {
+    for (let i = 0; i < ids.length; i++) {
+      this.markHandled(target, ids[i]);
+    }
+  }
+
   claimNewestRestore(
     target: string,
     items: readonly TranscriptItem[],
     withdrawnIds: readonly string[],
-    pending: readonly WithdrawnPendingRef[] = []
+    pending: readonly WithdrawnPendingRef[] = [],
+    isExternalInjected?: (item: TranscriptItem) => boolean
   ): WithdrawnRestoreCandidate | undefined {
-    let chosen: WithdrawnRestoreCandidate | undefined = undefined;
-    for (let i = 0; i < withdrawnIds.length; i++) {
-      const id = withdrawnIds[i];
-      const sent = this.takeSend(target, id);
-      if (!sent) continue;
-      if (!isNewestWithdrawnMessage(items, id, pending, sent.at)) continue;
-      if (!sent.text.trim() && !sent.context.trim() && sent.imageCount <= 0 && sent.images.length === 0) {
-        continue;
-      }
-      chosen = {
-        id: sent.id,
-        text: sent.text,
-        imageCount: sent.imageCount,
-        images: sent.images,
-        context: sent.context
-      };
-    }
-    return chosen;
+    const plan = this.peekNewestRestore(target, items, withdrawnIds, pending, isExternalInjected);
+    this.commitRestoreClaim(target, plan.handledIds);
+    return plan.candidate;
   }
 
   exportJson(): string {

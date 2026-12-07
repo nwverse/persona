@@ -34,7 +34,9 @@ export interface CardReplyEvalOptions {
   readonly hasForward: boolean;
   readonly hasOtherSource: boolean;
   readonly hasMedia: boolean;
+  readonly hasQuotes?: boolean;
   readonly cardPresent: boolean;
+  readonly adjacentToCard?: boolean;
 }
 
 export interface CardReplyTimelineEntry {
@@ -42,12 +44,15 @@ export interface CardReplyTimelineEntry {
   readonly role: string;
   readonly messageId?: string;
   readonly cardViewId?: string;
+  readonly cardItemId?: string;
+  readonly isDayDivider?: boolean;
   readonly cardReply?: CardReplyParsed;
   readonly inOutbox?: boolean;
   readonly editing?: boolean;
   readonly hasForward?: boolean;
   readonly hasOtherSource?: boolean;
   readonly hasMedia?: boolean;
+  readonly hasQuotes?: boolean;
 }
 
 export interface CardReplyPlacementPlan {
@@ -173,11 +178,25 @@ export function parseAssistantActionSource(source: string): CardReplyParsed | nu
   };
 }
 
+/** The text item a body card key names (`<item id>/<n>`), or the view ID itself for a feed card. */
+export function cardItemOf(viewId: string): string {
+  const slash = viewId.lastIndexOf('/');
+  return slash > 0 ? viewId.slice(0, slash) : viewId;
+}
+
 export function evaluateCardReplyPresentation(options: CardReplyEvalOptions): CardReplyPresentation {
-  if (options.inOutbox || options.editing || options.hasForward || options.hasOtherSource || options.hasMedia) {
+  if (
+    options.inOutbox ||
+    options.editing ||
+    options.hasForward ||
+    options.hasOtherSource ||
+    options.hasQuotes === true ||
+    options.hasMedia
+  ) {
     return 'bubble';
   }
-  return options.cardPresent ? 'attached' : 'receipt';
+  const adjacent = options.adjacentToCard !== undefined ? options.adjacentToCard : options.cardPresent;
+  return options.cardPresent && adjacent ? 'attached' : 'receipt';
 }
 
 export function extractFeedViewId(card: Record<string, Object> | undefined): string {
@@ -200,32 +219,59 @@ export function extractFeedViewId(card: Record<string, Object> | undefined): str
   return '';
 }
 
+function previousVisibleTimelineEntry(
+  entries: readonly CardReplyTimelineEntry[],
+  index: number
+): CardReplyTimelineEntry | undefined {
+  for (let i = index - 1; i >= 0; i--) {
+    if (entries[i].isDayDivider === true) continue;
+    return entries[i];
+  }
+  return undefined;
+}
+
 export function placeCardReplies(entries: readonly CardReplyTimelineEntry[]): CardReplyPlacementPlan {
   const hiddenUserIds = new Set<string>();
   const attachedByCardLineId = new Map<string, CardReplyPlacementItem[]>();
   const receiptByMessageId = new Map<string, CardReplyPlacementItem>();
   const outboxBadgeMessageIds = new Set<string>();
-  const seenCardLinesByViewId = new Map<string, string>();
+  const cardLineByViewId = new Map<string, string>();
+  const cardLineByItemId = new Map<string, string>();
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
-    if (entry.cardViewId) {
-      seenCardLinesByViewId.set(entry.cardViewId, entry.lineId);
-      continue;
+    if (entry.cardViewId && !cardLineByViewId.has(entry.cardViewId)) {
+      cardLineByViewId.set(entry.cardViewId, entry.lineId);
     }
+    if (entry.role === 'assistant' && entry.cardItemId && !cardLineByItemId.has(entry.cardItemId)) {
+      cardLineByItemId.set(entry.cardItemId, entry.lineId);
+    }
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (entry.role !== 'user' || !entry.cardReply || !entry.messageId) continue;
-    const cardLineId = seenCardLinesByViewId.get(entry.cardReply.viewId) || '';
+    const rawViewId = entry.cardReply.viewId;
+    const itemId = cardItemOf(rawViewId);
+    const cardLineId = cardLineByViewId.get(rawViewId) || cardLineByItemId.get(itemId) || '';
+    const prev = previousVisibleTimelineEntry(entries, i);
+    const adjacentToCard = prev !== undefined && (
+      (prev.cardViewId !== undefined && prev.cardViewId === rawViewId) ||
+      (prev.role === 'assistant' && prev.cardItemId !== undefined && prev.cardItemId === itemId)
+    );
     const presentation = evaluateCardReplyPresentation({
       inOutbox: entry.inOutbox === true,
       editing: entry.editing === true,
       hasForward: entry.hasForward === true,
       hasOtherSource: entry.hasOtherSource === true,
       hasMedia: entry.hasMedia === true,
-      cardPresent: cardLineId.length > 0
+      hasQuotes: entry.hasQuotes === true,
+      cardPresent: cardLineId.length > 0,
+      adjacentToCard
     });
     const item: CardReplyPlacementItem = {
       messageId: entry.messageId,
-      viewId: entry.cardReply.viewId,
+      viewId: rawViewId,
       targetLineId: cardLineId,
       parsed: entry.cardReply
     };

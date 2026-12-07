@@ -15,6 +15,11 @@ export struct QuoteBarView {
   @Local private expandedIndices: number[] = [];
   @Local private env: NativeEnvironment = nativeEnvironment;
 
+  @Monitor('messageId')
+  private messageChanged(): void {
+    this.expandedIndices = [];
+  }
+
   private isExpanded(index: number): boolean {
     return this.expandedIndices.includes(index);
   }

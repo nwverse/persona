@@ -149,7 +149,7 @@ export struct PromptCacheExpiryBanner {
     this.clearTimer();
   }
 
-  @Monitor('model.selected', 'sessionData')
+  @Monitor('active', 'model', 'model.selected', 'sessionData')
   private sourceChanged(): void {
     this.syncDismissed();
     this.rescheduleTimer();
@@ -189,10 +189,12 @@ export struct PromptCacheExpiryBanner {
     }, waitMs);
   }
 
-  private dismiss(expiresAt: string): void {
-    const key = promptCacheDismissStorageKey(this.model.target());
+  private dismiss(expiresAt: string, targetKey: string = this.model.target()): void {
+    const key = promptCacheDismissStorageKey(targetKey);
     dismissedPromptCaches.set(key, expiresAt);
-    this.dismissedExpiresAt = expiresAt;
+    if (this.model.target() === targetKey) {
+      this.dismissedExpiresAt = expiresAt;
+    }
   }
 
   private extraRates(): PromptCachePriceRates | undefined {
@@ -266,9 +268,11 @@ export struct PromptCacheExpiryBanner {
             .accessibilityText(tr('chat_prompt_cache_continue_new'))
             .onClick(() => {
               Haptics.tap();
+              const sourceTarget = this.model.target();
+              const expiresAt = cache.expiresAt;
               this.startingNewChat = true;
               void this.model.continueInNewChat().then((ok: boolean) => {
-                if (ok) this.dismiss(cache.expiresAt);
+                if (ok) this.dismiss(expiresAt, sourceTarget);
               }).finally(() => {
                 this.startingNewChat = false;
               });
@@ -287,9 +291,11 @@ export struct PromptCacheExpiryBanner {
               .accessibilityText(tr('chat_prompt_cache_compact'))
               .onClick(() => {
                 Haptics.tap();
+                const sourceTarget = this.model.target();
+                const expiresAt = cache.expiresAt;
                 this.compacting = true;
                 void this.onCompact().then((ok: boolean) => {
-                  if (ok) this.dismiss(cache.expiresAt);
+                  if (ok) this.dismiss(expiresAt, sourceTarget);
                 }).finally(() => {
                   this.compacting = false;
                 });
@@ -458,7 +464,7 @@ export struct BackgroundTasksBlockerBanner {
           .id('chat.blocker.error')
       }
 
-      if (activeBlocked.message.held) {
+      if (activeBlocked.message.held && this.model.selected.kind === 'conversation' && this.model.canCompose()) {
         Button(tr('chat_undelivered_stop_bg_send'), { type: ButtonType.Capsule })
           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('label'))
@@ -553,7 +559,7 @@ export struct HeldBackgroundBlockerRow {
           .width('100%')
       }
 
-      if (this.message.held && this.model.canCompose()) {
+      if (this.message.held && this.model.selected.kind === 'conversation' && this.model.canCompose()) {
         Button(tr('chat_undelivered_stop_bg_send'), { type: ButtonType.Capsule })
           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('label'))

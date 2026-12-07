@@ -49,7 +49,7 @@ import { MarkdownDiagramView } from './MarkdownDiagramView';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
-import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel, outwardLinkHostSuffix, outwardImageLabel } from '../core/Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths, collectMessageShortFileLabels, shortenedFileLinkLabel, outwardLinkHostSuffix, outwardImageLabel, safeHttpUrl } from '../core/Markdown';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -300,7 +300,7 @@ struct MarkdownTable {
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
             }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
-        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
+        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + markdownTableRowKey(row) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
     }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal)
       .scrollBar(this.total > this.viewport + 1 ? BarState.Auto : BarState.Off).clip(true)
@@ -1479,6 +1479,8 @@ export struct MarkdownText {
     } else if (node.kind === 'image') {
       if (this.outward && node.url) {
         this.inlineLeaf(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url), bold, italic, false, this.linksEnabled ? node.url : '', size, false, false, strike)
+      } else if (safeHttpUrl(node.url)) {
+        this.inlineLeaf(node.source, bold, italic, false, '', size, false, false, strike)
       } else {
         this.inlineLeaf(markdownInlineText(node.children) || tr('image'), bold, italic, false, '', size, false, false, strike)
       }
@@ -1675,6 +1677,11 @@ export struct MarkdownText {
         italic || node.kind === 'italic', node.kind === 'link' && this.linksEnabled ? node.url : url,
         quiet, readingBody, strike || node.kind === 'strikethrough'),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
+      if (node.kind === 'link' && this.outward && outwardLinkHostSuffix(markdownInlineText(node.children), node.url)) {
+        Span(outwardLinkHostSuffix(markdownInlineText(node.children), node.url))
+          .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk())
+          .fontWeight(weight)
+      }
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.inlineCodeFontSize() : undefined)
@@ -1707,9 +1714,22 @@ export struct MarkdownText {
           radius: Tokens.radiusBadge - 1
         })
     } else if (node.kind === 'image') {
-      Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
-        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      if (this.outward && node.url) {
+        Span(outwardImageLabel(tr('outward_markdown_image'), markdownInlineText(node.children), node.url))
+          .fontColor(this.linksEnabled ? this.emphasize : (quiet ? this.effectiveSecondary() : this.effectiveInk()))
+          .fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : (this.linksEnabled ? TextDecorationType.Underline : TextDecorationType.None), color: this.linksEnabled ? this.emphasize : this.effectiveInk() })
+          .onClick(() => { if (this.linksEnabled) this.onLink(node.url); })
+      } else if (safeHttpUrl(node.url)) {
+        Span(node.source).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      } else {
+        Span(markdownInlineText(node.children) || tr('image')).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
+          .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: quiet ? this.effectiveSecondary() : this.effectiveInk() })
+      }
     } else if (node.kind === 'file') {
       if (this.linksEnabled && chatFilePath(node.url, this.workspaceRoot)) {
         Span(this.displayFileLabel(node))
