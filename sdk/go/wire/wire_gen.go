@@ -2708,6 +2708,12 @@ type View struct {
 	// (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for
 	// none. The card's root only: a detail page carries none, and extension views leave it out.
 	Counts []ViewCount `json:"counts,omitempty"`
+	// The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+	// #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+	// card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+	// already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it: the
+	// entry then shows no number. The card's root only.
+	EntryCount int `json:"entry_count,omitempty"`
 	// An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
 	// owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or
 	// nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's
@@ -7792,6 +7798,8 @@ type KBMinutesItem struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int `json:"artifact,omitempty"`
 }
 
 // KBMinutesPoint: A point discussed; who only when the source names the person.
@@ -7800,7 +7808,9 @@ type KBMinutesPoint struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
-	Who   string  `json:"who,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int    `json:"artifact,omitempty"`
+	Who      string `json:"who,omitempty"`
 }
 
 // KBMinutesAction: an action item. id is the extension's, stable across writes (at most 64 characters): a to-do the
@@ -7816,6 +7826,8 @@ type KBMinutesAction struct {
 	// Seconds from the recording's start.
 	At    float64 `json:"at"`
 	Photo int     `json:"photo,omitempty"`
+	// The shared meeting material it cites: that material's n in the recording's artifacts.
+	Artifact int `json:"artifact,omitempty"`
 	// The hub's: the to-do made of it.
 	TodoID KBTodoID `json:"todo_id,omitempty"`
 }
@@ -8657,10 +8669,39 @@ const (
 // AssistantApplicabilityModes are the values of AssistantApplicabilityMode, in order.
 var AssistantApplicabilityModes = []string{"limited", "any", "unstated"}
 
+// AssistantEntryPlaceKind: one level of the wide-to-narrow place line.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantEntryPlaceKind string
+
+const (
+	AssistantEntryPlaceKindSystem  AssistantEntryPlaceKind = "system"
+	AssistantEntryPlaceKindSpace   AssistantEntryPlaceKind = "space"
+	AssistantEntryPlaceKindProject AssistantEntryPlaceKind = "project"
+	AssistantEntryPlaceKindTask    AssistantEntryPlaceKind = "task"
+)
+
+// AssistantEntryPlaceKinds are the values of AssistantEntryPlaceKind, in order.
+var AssistantEntryPlaceKinds = []AssistantEntryPlaceKind{AssistantEntryPlaceKindSystem, AssistantEntryPlaceKindSpace, AssistantEntryPlaceKindProject, AssistantEntryPlaceKindTask}
+
+// Valid reports whether v is one of AssistantEntryPlaceKinds.
+func (v AssistantEntryPlaceKind) Valid() bool {
+	switch v {
+	case AssistantEntryPlaceKindSystem, AssistantEntryPlaceKindSpace, AssistantEntryPlaceKindProject, AssistantEntryPlaceKindTask:
+		return true
+	}
+	return false
+}
+
+// AssistantEntryPlaceID: the stable slug or id of one place on the applicability line (a system, a space slug, a
+// project or workspace, or a task). Opaque: never parsed.
+type AssistantEntryPlaceID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantEntryPlaceID) String() string { return string(v) }
+
 type AssistantEntryPlace struct {
-	// One level of the wide-to-narrow place line.
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
+	Kind AssistantEntryPlaceKind `json:"kind"`
+	ID   AssistantEntryPlaceID   `json:"id"`
 	// Human-readable place name rendered with the entry.
 	Name string `json:"name,omitempty"`
 }
@@ -10356,14 +10397,46 @@ const (
 // MemoryApplicabilityModes are the values of MemoryApplicabilityMode, in order.
 var MemoryApplicabilityModes = []string{"limited", "any", "unstated"}
 
+// MemoryPlaceKind: one level of the wide-to-narrow applicability line: system (the product or platform the words were
+// said on), space (a space slug, the same vocabulary as origin_space), project (a project or workspace), task (one
+// task or session).
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryPlaceKind string
+
+const (
+	MemoryPlaceKindSystem  MemoryPlaceKind = "system"
+	MemoryPlaceKindSpace   MemoryPlaceKind = "space"
+	MemoryPlaceKindProject MemoryPlaceKind = "project"
+	MemoryPlaceKindTask    MemoryPlaceKind = "task"
+)
+
+// MemoryPlaceKinds are the values of MemoryPlaceKind, in order.
+var MemoryPlaceKinds = []MemoryPlaceKind{MemoryPlaceKindSystem, MemoryPlaceKindSpace, MemoryPlaceKindProject, MemoryPlaceKindTask}
+
+// Valid reports whether v is one of MemoryPlaceKinds.
+func (v MemoryPlaceKind) Valid() bool {
+	switch v {
+	case MemoryPlaceKindSystem, MemoryPlaceKindSpace, MemoryPlaceKindProject, MemoryPlaceKindTask:
+		return true
+	}
+	return false
+}
+
+// MemoryPlaceID: the stable slug or id of one place, which the hub compares against the conversation's facts (same
+// shape as an entry id). Opaque: never parsed.
+type MemoryPlaceID string
+
+// String returns the ID as it is on the wire.
+func (v MemoryPlaceID) String() string { return string(v) }
+
 // MemoryPlaceRef: one place on the wide-to-narrow applicability line. kind is the level: system (the product or
 // platform the words were said on), space (a space slug, the same vocabulary as origin_space), project (a project or
 // workspace), task (one task or session). id is the stable slug or id the hub compares against the conversation's
 // facts (same shape as an entry id); name is the human-readable name rendered with the entry so the line stands on
 // its own. A place and an ancestor place count as the same line when the hub checks the block.
 type MemoryPlaceRef struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
+	Kind MemoryPlaceKind `json:"kind"`
+	ID   MemoryPlaceID   `json:"id"`
 	// The place's display name, written out so a rendered line never leaves a bare reference such as 'this workspace'.
 	Name string `json:"name,omitempty"`
 }
