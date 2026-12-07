@@ -56,7 +56,7 @@ func reclaimManagerReplies(t *testing.T, n *Node, grace time.Duration, includeEr
 	manager.OnRequest = func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 		var q assistantwire.TerminalReclaimQuery
 		if method != assistantwire.NodeTerminalReclaim || json.Unmarshal(raw, &q) != nil ||
-			q.SessionID != sidA || q.GraceSeconds != int64(grace/time.Second) {
+			string(q.SessionID) != sidA || q.GraceSeconds != int64(grace/time.Second) {
 			return nil, errors.New("unexpected reclaim request")
 		}
 		select {

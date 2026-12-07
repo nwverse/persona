@@ -9,12 +9,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	now := time.Now()
 	ft, _, row := idleArchiveTestSetup(t, now, nil)
-	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
+	q := assistantwire.TerminalReclaimQuery{SessionID: wireids.SessionID(row.SessionID), GraceSeconds: 600}
 	row.UpdatedAt = now.Add(-time.Hour)
 	ft.d.setSessions("mac", []proto.Session{row})
 	allowed := func() bool {
@@ -66,7 +67,7 @@ func TestTerminalReclaimKeepsAgentAwaitingOwnerVerification(t *testing.T) {
 		t.Fatal("fixture must be awaiting owner verification with a linked agent")
 	}
 	agent := task.Agents[0]
-	q := assistantwire.TerminalReclaimQuery{SessionID: agent.SessionID, GraceSeconds: 600}
+	q := assistantwire.TerminalReclaimQuery{SessionID: wireids.SessionID(agent.SessionID), GraceSeconds: 600}
 	if s.terminalReclaimAllowed(t.Context(), agent.MachineID, q, time.Now().Add(time.Hour)) {
 		t.Fatal("agent awaiting owner verification must stay past the grace period")
 	}
@@ -76,7 +77,7 @@ func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
 	ft, row := closeTestService(t, func(s *proto.Session) {
 		s.UpdatedAt = time.Now().Add(-time.Hour)
 	})
-	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
+	q := assistantwire.TerminalReclaimQuery{SessionID: wireids.SessionID(row.SessionID), GraceSeconds: 600}
 	ctx := t.Context()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/"+row.SessionID+"/archive", nil).WithContext(ctx)
 	req.Header.Set(RoleHeader, roleFull)
@@ -119,7 +120,7 @@ func TestTerminalReclaimAfterTaskCancellation(t *testing.T) {
 	if done == nil {
 		t.Fatal("cancellation did not close the task")
 	}
-	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
+	q := assistantwire.TerminalReclaimQuery{SessionID: wireids.SessionID(row.SessionID), GraceSeconds: 600}
 	if s.terminalReclaimAllowed(ctx, "mac", q, done.Add(time.Minute)) {
 		t.Fatal("recently cancelled task's session was eligible")
 	}

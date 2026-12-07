@@ -12,12 +12,13 @@ func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q 
 	if q.SessionID == "" || q.GraceSeconds <= 0 {
 		return false
 	}
-	row, listed := s.nodeSession(machine, q.SessionID)
+	sessionID := string(q.SessionID)
+	row, listed := s.nodeSession(machine, sessionID)
 	if listed && (row.State == proto.StateNeedsYou || row.State == proto.StateWorking ||
 		row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked || row.Starting || sessionHasUnresolvedCard(row)) {
 		return false
 	}
-	ids := sessionCandidateIDs(q.SessionID, row, listed, row, listed)
+	ids := sessionCandidateIDs(sessionID, row, listed, row, listed)
 	if s.sessionHasPendingInteraction(machine, ids) || s.sessionHasOpenResponsibleTodo(machine, ids) {
 		return false
 	}

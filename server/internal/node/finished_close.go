@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A finished Agent's terminal closes on its own after a grace period (#10111, docs/integrations/engines.md "Agents run
@@ -538,7 +539,7 @@ func (n *Node) terminalReclaimAllowed(ctx context.Context, id string, grace time
 	defer cancel()
 	var reply assistantwire.TerminalReclaimReply
 	err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
-		SessionID: id, GraceSeconds: int64((grace-1)/time.Second) + 1,
+		SessionID: wireids.SessionID(id), GraceSeconds: int64((grace-1)/time.Second) + 1,
 	}, &reply)
 	return err == nil && reply.Allowed
 }
