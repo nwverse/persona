@@ -420,11 +420,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 		return nil, nil
 	}
 	text := prompts.RenderChannelMessage(in)
-	var ext map[string]string
-	if v.Kind == channel.KindMention {
-		ext = map[string]string{"chat": m.Chat, "thread": m.Topic, "public": "1"}
-	}
-	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: ext,
+	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: m.PluginRunExt(v),
 		Started: time.Now().UTC(), Probe: channel.Probe(in.Text, append(slices.Clone(in.Files), in.Forward, in.Quote)...)}
 	if rt.isNew {
 		return &preparedChannelTurn{Run: run, Start: &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}}, nil
@@ -588,7 +584,7 @@ func (s *Service) channelInteraction(ix proto.Interaction) {
 	redacted, decided := false, false
 	redacts := func() bool { // decided once for every channel, and only when one needs it
 		if !decided {
-			redacted, decided = s.exitPolicy(ctx, interactionText(ix), ix.SessionID, s.ixSpace(ctx, ix)).Redact, true
+			redacted, decided = s.ixSensitive(ctx, ix), true
 		}
 		return redacted
 	}

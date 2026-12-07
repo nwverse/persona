@@ -67,8 +67,13 @@ func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 }
 
 func relayLimit(r *http.Request) int64 {
-	if r.Method == http.MethodPost && (r.URL.Path == assistantwire.StarredImportPath || r.URL.Path == assistantwire.StarredImportPreviewPath) {
-		return assistantwire.StarredImportBodyMax
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case assistantwire.StarredImportPath, assistantwire.StarredImportPreviewPath:
+			return assistantwire.StarredImportBodyMax
+		case assistantwire.AiSearchPath:
+			return assistantwire.AiSearchBodyMax
+		}
 	}
 	return busHTTPLimit
 }
@@ -230,6 +235,7 @@ func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == "/api/v1/assistant/search",
+		r.Method == http.MethodPost && path == assistantwire.AiSearchPath,
 		strings.HasPrefix(path, "/api/v1/inbox"), strings.HasPrefix(path, "/api/v1/translate"),
 		strings.HasPrefix(path, "/api/v1/machines/") && strings.HasSuffix(path, "/deploy"):
 		return true
@@ -376,6 +382,8 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	req.HandoffApprover = handoffApproverOf(ctx) // only the resolve route's gate sets it (secret_handoff.go)
 	req.Human = humanStartOf(ctx)                // only a new conversation's start sets it (assistant_link.go)
 	req.ReplyInput = assistantwire.ReplyInputOf(ctx)
+	req.ShareTurnStartProof = shareTurnStartProofOf(ctx)
+	req.SharePlanStartProof = sharePlanStartProofOf(ctx)
 	if _, ok := ctx.Deadline(); !ok && !direct {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, relayHTTPTimeout(r.Pattern))

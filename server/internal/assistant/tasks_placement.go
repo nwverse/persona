@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -70,7 +71,15 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		}
 		return alt.ScratchWorkspace
 	}
+	if task.Cwd == "" || task.backendWorkspace() {
+		return true
+	}
 	cwd := models.Rehome(task.Cwd, from, alt)
+	if strings.HasPrefix(cwd, "~") && alt.Home == "" {
+		p.hit(alt.ID, "directory_unknown", nil)
+		return false
+	}
+	cwd = proto.ExpandHome(cwd, alt.Home)
 	if assistantWorkspace(alt, cwd) {
 		p.hit(alt.ID, "assistant_workspace", nil)
 		return false
@@ -316,6 +325,8 @@ func appendDeferredPromptSection(prompt, section string) string {
 // and answers the machine's id and the session's: the machine it reached is the one the agent is linked to (looking it
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
+	shareDel := t.shareDelegation
+	t.shareDelegation = nil
 	if t.startAttempt != nil || t.reconnectReplay {
 		policy := t.MachinePolicy
 		t.MachinePolicy = machineFixed
@@ -477,7 +488,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	t.Launcher, t.Model, t.Effort, t.Speed = cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.EffectiveModel(), resolved.Effort, resolved.Speed
 	if notice := models.FormatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
 		t.noteWhy(notice)
-		if !t.startFilled.Preset {
+		if !t.startFilled.Preset && resolved.SwappedLauncher() {
 			t.startNamed.Launcher, t.startNamed.NoModel = true, resolved.EffectiveModel() == ""
 		}
 	}
@@ -508,6 +519,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// If placement rerouted to a different computer, re-resolve on m.ID and verify explicit choices did not drift.
 	if m.ID != string(resolved.Machine) {
+		if t.Host == "" && resolved.Host == "companion" {
+			delete(params, "host") // the new computer must advertise support for this launcher independently
+		}
 		fit, err = s.fitTaskLauncher(ctx, t, m, own, params)
 		if err != nil {
 			return "", "", err
@@ -575,7 +589,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// The goal: a rule's, else the Codex default for a task with criteria (startGoalSource); the default is not sent
 	// where the node is known to refuse it, and its refusal elsewhere is only logged (below).
 	defaultGoal := s.applyStartGoal(t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
-	if t.MachinePolicy == machineFixed {
+	if t.MachinePolicy == machineFixed || (t.Tier != "" && !t.startFilled.Preset) {
 		// Only an actual terminal start can recheck a repaired terminal shell.
 		// An explicit retry keeps that existing recovery path on the fixed target;
 		// login-shell checks and authentication gates are not bypassed.
@@ -654,40 +668,64 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		prompt += "\n\n" + prompts.RenderWorkspaceRepositories(string(rows), answerLanguage(s.hello(ctx).Locale))
 	}
+	slim := t.Role != roleLeader && s.promptWorkerSlimOn(ctx)
+	current, ok := s.todoNow(t.TodoID)
+	investigation := t.MultiIssueReport || ok && current.Supervision != nil && current.Supervision.Investigation != nil
 	var rules []string
-	if current, ok := s.todoNow(t.TodoID); t.MultiIssueReport || ok && current.Supervision != nil && current.Supervision.Investigation != nil {
+	if investigation && !slim {
 		rules = append(rules, prompts.RenderTaskInvestigation())
 	}
 	if strings.TrimSpace(t.Context) != "" {
 		prompt += "\n\n" + t.Context
 	}
-	if t.Continues != "" {
+	if t.Continues != "" && !slim {
 		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: t.Continues, Readonly: t.Readonly})
 	}
 	if t.Readonly {
 		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(answerLanguage(s.hello(ctx).Locale))
 	}
-	if t.planFirst {
+	if t.planFirst && !slim {
 		prompt += "\n\n" + prompts.RenderPlanFirstTaskConstraint()
 	}
-	if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
-		prompt += "\n\n" + prompts.RenderTaskDoneWhen(t.DoneWhen)
-	}
+	language := answerLanguage(s.hello(ctx).Locale)
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
 		entry = s.taskEntry(ctx, m.ID, fit)
-		rules = append(rules, prompts.RenderTaskHandoff(entry))
 	}
-	switch {
-	case t.Role == roleLeader: // what it may hand out, and how its workers reach it (task_leader.go)
-		// Through the terminal entry the handoff note above names, for an Agent without the Persona MCP (#12136).
-		rules = append(rules, prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()}))
-	case t.Parent != "":
-		rules = append(rules, prompts.RenderTaskWorker())
+	entry.Readonly = t.Readonly
+	criteria := t.DoneWhen
+	if t.Role != roleLeader {
+		criteria = workerPromptCriteria(t)
 	}
-	// Files for the user are named by path, never pasted into the reply (task_files.go, #10511). Always asked for,
-	// unlike the closeout form below, which depends on a switch.
-	rules = append(rules, prompts.RenderTaskFiles(answerLanguage(s.hello(ctx).Locale)))
+	if slim {
+		if len(t.DoneWhen) > 0 {
+			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(criteria, language)
+		}
+		entry.Language = language
+		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
+			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
+			Continues: t.Continues, Investigation: investigation, PlanFirst: t.planFirst,
+		}))
+	} else {
+		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
+			prompt += "\n\n" + prompts.RenderTaskDoneWhen(criteria)
+		}
+		if t.TodoID != "" {
+			rules = append(rules, prompts.RenderTaskHandoff(entry))
+		}
+		switch {
+		case t.Role == roleLeader: // the leader uses the same verified entry as the handoff note above
+			rules = append(rules, prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()}))
+		case t.Parent != "":
+			rules = append(rules, prompts.RenderTaskWorker())
+		}
+	}
+	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
+	if slim {
+		rules = append(rules, slimWorkerTaskFiles(t, language))
+	} else {
+		rules = append(rules, prompts.RenderTaskFiles(language))
+	}
 	contract, _ := s.briefOfTodo(t.TodoID)
 	if t.Brief != nil {
 		contract = *t.Brief
@@ -866,6 +904,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["op_id"] = t.StartOpID
 	}
+	if t.TodoID != "" && s.supportsTodoCreationID(m) {
+		params["todo_creation_id"] = t.TodoID
+	}
 	if t.TodoID != "" && t.hasDedicatedTaskWorkspace() {
 		params["exclusive_workspace"] = true
 	}
@@ -920,6 +961,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
+		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
+			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
+		}
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
 				t.launchAttempted.Store(true)

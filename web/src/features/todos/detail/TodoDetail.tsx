@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { TodoDirectionPicker } from "../../../components/TodoDirectionPicker";
 import { TodoParentPicker } from "../../../components/TodoParentPicker";
 import { t } from "../../../i18n";
@@ -7,6 +7,7 @@ import { useFeed } from "../../../lib/feed";
 import { retryKey, retryTask } from "../../../lib/feed-actions";
 import { activityOf, ago, clock, shortPath, tabLabel } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
+import { subscribeTodoDetailLayout, todoDetailLayout } from "../../../lib/labs";
 import { lazyPage } from "../../../lib/lazy-page";
 import { defaultManager, MANAGER_HEADER, sameManager } from "../../../lib/manager-choice";
 import { plainMarkdown } from "../../../lib/plain-markdown";
@@ -17,13 +18,13 @@ import { getState, putTodo, refresh, refreshTodos, useStore } from "../../../lib
 import { reviewState } from "../../../lib/supervision";
 import { timeMs } from "../../../lib/times";
 import { classifyTodoDetailTemplate, resolveWorkGoalActions } from "../../../lib/todo-detail-template";
-import { cancellationReason, formatAgentSource } from "../../../lib/todo-details";
+import { cancellationReason, formatAgentSource, supersededSummary } from "../../../lib/todo-details";
 import type { EffectiveDirection } from "../../../lib/todo-effective-direction";
 import { eligibleParentTargets, type ReorganizeDirectionOption, type TodoReorganizeRequest } from "../../../lib/todo-reorganize";
 import { repoCountOf } from "../../../lib/todo-slim-row";
 import { stepsWords } from "../../../lib/todo-steps";
 import { boundThread, todoThreadsOn } from "../../../lib/todo-thread";
-import { checksAsOpen, openMergePRs, triage, type TriageSection } from "../../../lib/todo-triage";
+import { checksAsOpen, openMergePRs, triage, type SupersededTarget, type TriageSection } from "../../../lib/todo-triage";
 import { todoLook, waitOf } from "../../../lib/todo-wait-reason";
 import {
   isAutoDone,
@@ -74,11 +75,14 @@ import { HeldForBriefing } from "./HeldForBriefing";
 import { TodoCategoryEditor } from "../categories/TodoCategoryEditor";
 import type { TodoCategoryCatalog } from "../categories/useTodoCategorySettings";
 import { TodoDetailActions } from "./TodoDetailActions";
+import { TodoDetailAgentList } from "./TodoDetailAgentList";
+import { TodoDetailNotes } from "./TodoDetailNotes";
 import { DetailAuditDisclosure, ResponsibleSection, ThreadSection } from "./TodoDetailAudit";
 import { TodoAddPRBlockerForm, TodoDetailFocusBanner } from "./TodoDetailFocusBanner";
 import { TodoDetailHierarchy, useTodoDetailHierarchy } from "./TodoDetailHierarchy";
 import { TodoImages } from "./TodoImages";
 import { TodoPlanEditor } from "./TodoPlanEditor";
+import { spaceLabel } from "../../../lib/space-name";
 
 // A task's brief (#3822) comes with the first to-do that has one, not with the page.
 
@@ -123,6 +127,7 @@ export function TodoDetail({
   onReorganizeDirection,
   onUnseen,
   mergeTrainBadge,
+  supersededTarget,
 }: {
   todo: Todo;
   notesReady?: boolean;
@@ -160,7 +165,9 @@ export function TodoDetail({
   onReorganizeDirection?: (req: TodoReorganizeRequest) => Promise<void>;
   onUnseen?: (id: string) => void;
   mergeTrainBadge?: MergeTrainTodoBadge;
+  supersededTarget?: SupersededTarget;
 }) {
+  const detailLayout = useSyncExternalStore(subscribeTodoDetailLayout, todoDetailLayout);
   const fieldKey = JSON.stringify([owner, todo.manager, todo.id]);
   const saveField = async (field: "title" | "notes", value: string) => {
     const saved = await updateTodo(todo.id, { [field]: value }, todo.manager);
@@ -191,7 +198,7 @@ export function TodoDetail({
   }, [title.value, todosV2]);
   useLayoutEffect(() => {
     const el = notesRef.current;
-    if (!el || todosV2 !== true) return;
+    if (!el || todosV2 !== true || detailLayout) return;
     const minPx = 68;
     const maxPx = 268;
     el.style.height = "auto";
@@ -200,7 +207,12 @@ export function TodoDetail({
       el.style.height = `${Math.min(Math.max(measured, minPx), maxPx)}px`;
       el.style.overflowY = measured > maxPx ? "auto" : "hidden";
     }
-  }, [notes.value, todosV2]);
+  }, [notes.value, todosV2, detailLayout]);
+  const [projectFor, setProjectFor] = useState<string>();
+  const openProject = () => setProjectFor(fieldKey);
+  const projectMenuItem: MenuItem = {
+    key: "project", label: t("todos.project_label"), icon: "folder", onSelect: openProject,
+  };
   const menu = useMenu();
   const allSessions = useAgentSessions();
   const spacesSupported = useStore((s) => s.spacesSupported);
@@ -429,7 +441,18 @@ export function TodoDetail({
   const retrying = useFeed((s) => Boolean(s.busy[retryKey(todo.id)]));
   const retry = (launcher?: string) =>
     (launcher ? retryOnLauncher(todo, launcher) : retryTask(todo)).catch((e) => toast(t("todos.action_failed", { error: errorText(e) }), "error"));
-  const projectedStatus = boardRowStatus(todo, section);
+  const allTodosById = useMemo(
+    () => new Map(allTodos.map((td) => [td.id, td] as const)),
+    [allTodos],
+  );
+  const supersededInfo = !failedStart
+    ? supersededSummary(todo, {
+      superseded: Boolean(supersededTarget),
+      target: supersededTarget,
+      todosById: allTodosById,
+    })
+    : null;
+  const projectedStatus = supersededInfo ? "done" : boardRowStatus(todo, section);
   const status = projectedStatus ?? todoStatus(todo, lookup);
   // its state word and tone; a waiting one's say what it waits on, attention only on the owner (#11090)
   const waitRow = todosV2 && todo.primary_wait ? { ...todo, wait: todo.primary_wait } : todo;
@@ -473,10 +496,6 @@ export function TodoDetail({
             ? "idle"
             : "offline";
 
-  const allTodosById = useMemo(
-    () => new Map(allTodos.map((td) => [td.id, td] as const)),
-    [allTodos],
-  );
   const hasLinkedAgents = activeAgents.length > 0 || releasedAgents.length > 0;
   // Agents: on v1 a chip while none was ever linked (D-6): Hand to agent while it is open, else the section that says why not
   const agentsShown = todosV2 === true ? !isPersonalV2 || activeAgents.length > 0 : hasLinkedAgents || agentsOpen;
@@ -583,7 +602,7 @@ export function TodoDetail({
         <span data-testid="todo-detail-status">{steps?.label ?? statusLabel}</span>
       </span>,
     );
-    if (activeAgents.length > 0) {
+    if (!detailLayout && activeAgents.length > 0) {
       v2MetaItems.push(
         <span key="agents">{t("todos.agent_count", { count: activeAgents.length })}</span>,
       );
@@ -608,7 +627,7 @@ export function TodoDetail({
     if (steps?.after) {
       v2MetaItems.push(<span key="steps-after" data-testid="todo-detail-steps">{steps.after}</span>);
     }
-    v2MetaItems.push(<span key="created">{t("todos.created_at", { time: clock(todo.created_at) })}</span>);
+    if (!detailLayout) v2MetaItems.push(<span key="created">{t("todos.created_at", { time: clock(todo.created_at) })}</span>);
   }
   const hasFocusBanner =
     todosV2 === true &&
@@ -895,7 +914,7 @@ export function TodoDetail({
                   <span aria-hidden>·</span>
                 </>
               )}
-              <span>{t("todos.created_at", { time: clock(todo.created_at) })}</span>
+              {!detailLayout && <span>{t("todos.created_at", { time: clock(todo.created_at) })}</span>}
             </div>
           </div>
           <IconButton icon="more" label={t("todos.more_options")} onClick={menu.open} active={Boolean(menu.anchor)} />
@@ -905,6 +924,7 @@ export function TodoDetail({
               onClose={menu.close}
               align="right"
               items={[
+                ...(detailLayout ? [projectMenuItem] : []),
                 {
                   key: "delete",
                   label: t("todos.delete_menu"),
@@ -916,6 +936,16 @@ export function TodoDetail({
             />
           )}
         </div>
+      )}
+
+      {detailLayout && (
+        <TodoPlanEditor
+          key={`${fieldKey}:plan`}
+          todo={todo}
+          todosV2={todosV2}
+          owner={owner}
+          propertyStrip={{ projectOpen: projectFor === fieldKey, closeProject: () => setProjectFor(undefined) }}
+        />
       )}
 
       {/* Meta Line (the classic page's is under its title) */}
@@ -996,6 +1026,21 @@ export function TodoDetail({
           {t("todos.start_failed", { error: todo.start_error ?? "" })}
         </p>
       )}
+      {!failedStart && supersededInfo && (
+        <p className="mt-2 flex flex-wrap items-center gap-2 text-meta leading-[1.6] text-ink-3" data-testid="todo-detail-superseded">
+          <span>{supersededInfo.text}</span>
+          {supersededInfo.todoId && (
+            <button
+              type="button"
+              data-testid="todo-detail-superseded-open"
+              onClick={() => onOpenTodo(supersededInfo.todoId!)}
+              className="whitespace-nowrap font-medium text-ink underline underline-offset-2 hover:opacity-80"
+            >
+              {t("todos.open_covering_todo")}
+            </button>
+          )}
+        </p>
+      )}
       {failedTask?.error_code === "shell_waiting" && <Suspense fallback={null}><ShellQuestion todo={todo} task={failedTask} className="mt-3" /></Suspense>}
       {isAutoDone(todo) && (
         <p className="mt-2 text-[12.5px] leading-[1.6] text-ink-3">
@@ -1034,18 +1079,46 @@ export function TodoDetail({
       )}
       {!hasFocusBanner && prBlockerFormNode}
 
-      {/* Authority action first, then the bounded factual canvas; both stay ahead of long-form notes. */}
-      {todosV2 === true && (
+      {detailLayout && activeAgents.length > 0 && (
+        <TodoDetailAgentList
+          key={`${fieldKey}:agents`}
+          agents={activeAgents}
+          lookup={lookup}
+          interactions={interactions}
+          onUnlink={(agent) => void unlinkAgent(agent)}
+        />
+      )}
+
+      {detailLayout && (
+        <TodoDetailNotes
+          key={`${fieldKey}:notes`}
+          notes={notes}
+          label={t(classifyTodoDetailTemplate(todo) === "work_goal" ? "todos.detail_instructions" : "todos.detail_notes")}
+          preview={todo.notes_preview ?? ""}
+          ready={notesReady}
+          loading={detailLoading}
+          failed={detailFailed}
+          onRetry={onRetryDetail}
+        />
+      )}
+
+      {/* The stable detail places the journey before notes; the trial gives instructions the first reading position. */}
+      {(todosV2 === true || detailLayout) && (
         <Suspense fallback={null}>
-          <TodoJourneyView key={`${todo.manager ?? ""}:${todo.id}`} todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} personal={isPersonalV2} />
+          <TodoJourneyView
+            key={`${fieldKey}:journey`}
+            todoId={todo.id}
+            manager={todo.manager}
+            updatedAt={todo.updated_at}
+            personal={detailLayout ? classifyTodoDetailTemplate(todo) === "personal" : isPersonalV2}
+            compact={detailLayout}
+            hasAgentList={detailLayout && activeAgents.length > 0}
+          />
         </Suspense>
       )}
 
-      {/* Long-form notes follow the authority area and bounded visual canvas. */}
-      {todosV2 === true && notesBlock}
-
-      {/* Due date, reminder, priority (#1683) */}
-      <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />
+      {!detailLayout && todosV2 === true && notesBlock}
+      {!detailLayout && <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />}
       {/* The brief its work is held to (#3822): who asked and in what words above the criteria; the scope changes
           and who worked on it under them. */}
       {todo.brief?.id && (
@@ -1055,7 +1128,7 @@ export function TodoDetail({
       )}
       {todosV2 !== true && todo.wait != null && <div className="mt-2 select-text"><TaskWaitInfo todo={todo} expanded /></div>}
       {reviewState(todo) !== "user_check" && (
-        <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} />
+        <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} wrapHeader={detailLayout} />
       )}
       {todo.brief?.id && (
         <Suspense fallback={null}>
@@ -1076,7 +1149,7 @@ export function TodoDetail({
       {todo.origin && (todosV2 === true ? (hasLinkedAgents && <TaskCompletionCheck todo={todo} compact />) : <TaskCompletionCheck todo={todo} />)}
 
       {/* Notes / Description (legacy placement preserved when todos_v2 is off) */}
-      {todosV2 !== true && notesBlock}
+      {!detailLayout && todosV2 !== true && notesBlock}
 
       <TodoImages todo={todo} owner={owner} />
 
@@ -1203,7 +1276,7 @@ export function TodoDetail({
         </div>
       )}
 
-      {todosV2 !== true && !agentsShown && (
+      {!detailLayout && todosV2 !== true && !agentsShown && (
         <DetailAddChip
           row={chipRow}
           order={ADD_CHIP_ORDER.agent}
@@ -1216,8 +1289,9 @@ export function TodoDetail({
 
       {/* Current Agents: omitted on v2 personal todos when 0, and on v1 while none was linked (its chip above);
           no flex-1 blank void under todos_v2 */}
-      {agentsShown && (
-        <div className={todosV2 === true ? "mt-6" : "mt-6 flex-1"} data-testid="todo-current-agents">
+      {(!detailLayout && agentsShown || (detailLayout && todosV2 !== true && releasedAgents.length > 0)) && (
+        <div className={todosV2 === true ? "mt-6" : "mt-6 flex-1"} data-testid={detailLayout ? undefined : "todo-current-agents"}>
+          {!detailLayout && <>
           <div className="mb-2 text-[11.5px] font-medium tracking-[0.04em] text-ink-3">
             {t("todos.agents_section", { count: activeAgents.length })}
           </div>
@@ -1242,7 +1316,7 @@ export function TodoDetail({
 
                 // computer · space › tab (the computer's name is its display name in machines)
                 const mName = machines.find((m) => m.id === agent.machine_id)?.name || agent.machine_id;
-                const spaceTab = session ? [session.space_name, tabLabel(session)].filter(Boolean).join(" › ") : "";
+                const spaceTab = session ? [spaceLabel(session), tabLabel(session)].filter(Boolean).join(" › ") : "";
                 const displaySub = spaceTab
                   ? `${mName} · ${spaceTab}`
                   : `${mName} · ${shortPath(session?.cwd || agent.cwd)}`;
@@ -1356,6 +1430,8 @@ export function TodoDetail({
               })}
             </div>
           )}
+
+          </>}
 
           {/* Legacy Released Agents (Participated) when todos_v2 is off */}
           {todosV2 !== true && releasedAgents.length > 0 && (
@@ -1531,7 +1607,8 @@ export function TodoDetail({
           onToggleDone={onToggleDone}
           completeLabel={completeLabel}
           menu={menu}
-          v2MenuItems={v2MenuItems}
+          v2MenuItems={detailLayout ? [...v2MenuItems.slice(0, -1), projectMenuItem, ...v2MenuItems.slice(-1)] : v2MenuItems}
+          agentsInDetail={detailLayout && activeAgents.length > 0}
         />
         <div className="flex flex-1 flex-col px-5 pt-4 pb-6 @min-[36rem]:px-7">
           {detailBody}

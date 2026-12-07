@@ -2,11 +2,12 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { initI18n } from "../i18n";
 import { setToken } from "../lib/api";
 import type { Session } from "../lib/types";
 import { SharesClient } from "./client";
 import { SharingModel } from "./model";
-import SharingDialog, { displayTime, isoTime, localTime, selectedCount } from "./SharingDialog";
+import SharingDialog, { displayTime, isoTime, localTime, selectedCount, sharingError } from "./SharingDialog";
 import type { Catalog, ShareMetadata } from "./types";
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 const now = () => new Date(Date.now() + 600000).toISOString();
@@ -183,6 +184,284 @@ describe("sharing uses the frozen HTTP contract", () => {
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+
+  it.each([
+    {
+      lang: "zh-Hans",
+      newBtn: "新建链接",
+      unboundCause: /登记之前|助手|Agent/,
+      unboundNext: /认领会话/,
+      enrollNext: /设备/,
+    },
+    {
+      lang: "en",
+      newBtn: "New link",
+      unboundCause: /before your device was enrolled|assistant or Agent/,
+      unboundNext: /Claim sessions/,
+      enrollNext: /Devices/,
+    },
+    {
+      lang: "ja",
+      newBtn: "新しいリンク",
+      unboundCause: /登録する前|アシスタント|Agent/,
+      unboundNext: /セッションを帰属/,
+      enrollNext: /デバイス/,
+    },
+  ])("shows plain-language ownership_unbound and owner_enrollment_required guidance in $lang", async ({ lang, newBtn, unboundCause, unboundNext, enrollNext }) => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n(lang);
+    try {
+      // Direct sharingError() text also explains both causes and next steps.
+      expect(sharingError("ownership_unbound")).toMatch(unboundCause);
+      expect(sharingError("ownership_unbound")).toMatch(unboundNext);
+      expect(sharingError("owner_enrollment_required")).toMatch(enrollNext);
+
+      const sess = { machine_id: "computer-synthetic", session_id: "session-synthetic", manager: "assistant-synthetic" } as Session;
+
+      // 1. ownership_unbound from share-catalog renders structured guidance without extra fetches.
+      const unboundFetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+        if (String(url).includes("share-catalog")) {
+          return response({ can_share: false, reason: "ownership_unbound", can_include_future: false, messages: [] });
+        }
+        return response({ shares: [] });
+      });
+      vi.stubGlobal("fetch", unboundFetch);
+      const host1 = document.createElement("div");
+      document.body.append(host1);
+      const root1 = createRoot(host1);
+      try {
+        await act(async () => root1.render(createElement(SharingDialog, { session: sess, onClose: () => {} })));
+        for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+        const btn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === newBtn)!;
+        expect(btn).toBeTruthy();
+        await act(async () => btn.click());
+        for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+        const box = document.querySelector('[data-sharing-guidance="ownership_unbound"]');
+        expect(box).toBeTruthy();
+        expect(box?.textContent).toMatch(unboundCause);
+        expect(box?.textContent).toMatch(unboundNext);
+        expect(unboundFetch).toHaveBeenCalledTimes(2);
+      } finally {
+        await act(async () => root1.unmount());
+        host1.remove();
+      }
+
+      // 2. owner_enrollment_required from /api/v1/agent-shares renders structured guidance inside alert.
+      const enrollFetch = vi.fn<typeof globalThis.fetch>(async () => response({ code: "owner_enrollment_required", error: "Device not enrolled" }, 403));
+      vi.stubGlobal("fetch", enrollFetch);
+      const host2 = document.createElement("div");
+      document.body.append(host2);
+      const root2 = createRoot(host2);
+      try {
+        await act(async () => root2.render(createElement(SharingDialog, { session: sess, onClose: () => {} })));
+        for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+        const alertBox = document.querySelector('[role="alert"] [data-sharing-guidance="owner_enrollment_required"]');
+        expect(alertBox).toBeTruthy();
+        expect(alertBox?.textContent).toMatch(enrollNext);
+        expect(enrollFetch).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => root2.unmount());
+        host2.remove();
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it.each([
+    {
+      lang: "zh-Hans",
+      newBtn: "新建链接",
+      unsupported: "这类会话不支持分享",
+      outdated: "这台电脑上的 Persona 需要更新",
+      offline: "电脑当前不可用",
+      mesh: "通过其他 hub 连接的电脑暂不支持分享",
+    },
+    {
+      lang: "en",
+      newBtn: "New link",
+      unsupported: "This kind of conversation can't be shared",
+      outdated: "Persona on this computer needs an update",
+      offline: "This computer is currently unavailable",
+      mesh: "connected through another hub",
+    },
+    {
+      lang: "ja",
+      newBtn: "新しいリンク",
+      unsupported: "この種類の会話は共有できません",
+      outdated: "このコンピューターの Persona の更新が必要です",
+      offline: "コンピューターは現在利用できません",
+      mesh: "別のハブ経由で接続されたコンピューター",
+    },
+  ])("maps unshareable, outdated node, offline computer, and mesh-carried computer failures in $lang", async ({ lang, newBtn, unsupported, outdated, offline, mesh }) => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n(lang);
+    try {
+      expect(sharingError("source_unsupported")).toContain(unsupported);
+      expect(sharingError("source_incomplete")).toContain(unsupported);
+      expect(sharingError("node_outdated")).toContain(outdated);
+      expect(sharingError("machine_offline")).toContain(offline);
+      expect(sharingError("mesh_machine_unsupported")).toContain(mesh);
+
+      const sess = { machine_id: "computer-synthetic", session_id: "session-synthetic", manager: "assistant-synthetic" } as Session;
+      for (const [reason, expected] of [
+        ["source_unsupported", unsupported],
+        ["source_incomplete", unsupported],
+        ["node_outdated", outdated],
+        ["machine_offline", offline],
+        ["mesh_machine_unsupported", mesh],
+      ] as const) {
+        vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>(async (url) => {
+          if (String(url).includes("share-catalog")) {
+            return response({ can_share: false, reason, can_include_future: false, messages: [] });
+          }
+          return response({ shares: [] });
+        }));
+        const host = document.createElement("div");
+        document.body.append(host);
+        const root = createRoot(host);
+        try {
+          await act(async () => root.render(createElement(SharingDialog, { session: sess, onClose: () => {} })));
+          for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+          const btn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === newBtn)!;
+          await act(async () => btn.click());
+          for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+          expect(document.body.textContent).toContain(expected);
+        } finally {
+          await act(async () => root.unmount());
+          host.remove();
+        }
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it("supports candidate ownership preview, explicit confirmation, and error recovery", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n("en");
+    const sess = { machine_id: "computer-synthetic", session_id: "session-delegated", manager: "assistant-synthetic" } as Session;
+    let claimed = false;
+    let postError: string | null = null;
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+
+    const mockFetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url.includes("/share-catalog")) {
+        if (!claimed) {
+          return response({ can_share: false, reason: "ownership_unbound", can_claim: true, can_include_future: false, messages: [] });
+        }
+        return response({
+          can_share: true, reason: null, can_include_future: true,
+          snapshot_id: "snap-claimed", snapshot_version: "sv-1", expires_at: now(), complete: true,
+          total_messages: 2, omitted_messages: 0, omissions: [],
+          messages: [
+            { message_id: "m1", role: "user", text: "Fix login bug", selectable: true },
+            { message_id: "m2", role: "assistant", text: "Patched login handler.", selectable: true },
+          ],
+          next_cursor: null,
+        });
+      }
+      if (url.includes("/ownership-claim") && method === "GET") {
+        return response({
+          verification_id: "ver-claim-1",
+          verification_version: "vv-claim-1",
+          incarnation: "inc-1",
+          source_kind: "claude",
+          complete: true,
+          message_count: 2,
+          preview: [
+            { message_id: "p1", role: "user", text: "Fix login bug" },
+            { message_id: "p2", role: "assistant", text: "Patched login handler." },
+          ],
+          next_cursor: null,
+          expires_at: now(),
+        });
+      }
+      if (url.includes("/ownership-claim") && method === "POST") {
+        if (postError) {
+          return response({ code: postError }, 409);
+        }
+        claimed = true;
+        return response({ owner_subject: "sub-a", owner_revision: 1, incarnation: "inc-1", audit_id: "aud-1" });
+      }
+      return response({ shares: [] });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const flush = async () => { for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); }); };
+    const findBtn = (labelText: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === labelText);
+
+    try {
+      await act(async () => root.render(createElement(SharingDialog, { session: sess, onClose: () => {} })));
+      await flush();
+
+      // Open New link -> share-catalog returns ownership_unbound + can_claim: true.
+      await act(async () => findBtn("New link")!.click());
+      await flush();
+
+      const claimPanel = document.querySelector("[data-sharing-claim]");
+      expect(claimPanel).toBeTruthy();
+      expect(document.querySelector('[data-sharing-guidance="ownership_unbound"]')).toBeNull();
+      expect(findBtn("Create link")).toBeUndefined();
+      expect(document.querySelectorAll('[role="switch"]').length).toBe(0);
+
+      // Step 1: Load sealed preview via GET /ownership-claim.
+      const reviewBtn = findBtn("Review & confirm ownership")!;
+      expect(reviewBtn).toBeTruthy();
+      await act(async () => reviewBtn.click());
+      await flush();
+
+      expect(claimPanel?.textContent).toContain("Fix login bug");
+      expect(claimPanel?.textContent).toContain("Patched login handler.");
+      const confirmBtn = findBtn("Confirm ownership")!;
+      expect(confirmBtn).toBeTruthy();
+      expect(confirmBtn.disabled).toBe(true);
+
+      // Tick explicit confirmation checkbox -> enables Confirm ownership.
+      const checkbox = claimPanel!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(checkbox).toBeTruthy();
+      await act(async () => { checkbox.click(); });
+      await flush();
+      expect(confirmBtn.disabled).toBe(false);
+
+      // Verify conflict recovery (source_changed clears stale preview and surfaces localized error).
+      postError = "source_changed";
+      await act(async () => confirmBtn.click());
+      await flush();
+      expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/changed/i);
+
+      // Reload preview and confirm successfully -> transitions into shareable catalog!
+      postError = null;
+      await act(async () => findBtn("Review & confirm ownership")!.click());
+      await flush();
+      const checkbox2 = document.querySelector<HTMLInputElement>('[data-sharing-claim] input[type="checkbox"]')!;
+      await act(async () => { checkbox2.click(); });
+      await flush();
+      await act(async () => findBtn("Confirm ownership")!.click());
+      await flush();
+
+      const postCall = calls.find((c) => c.method === "POST" && c.url.includes("/ownership-claim"));
+      expect(postCall?.body).toEqual({
+        verification_id: "ver-claim-1",
+        verification_version: "vv-claim-1",
+        confirmed: true,
+      });
+      // Now share catalog is loaded and ready to share!
+      expect(document.querySelector("[data-sharing-claim]")).toBeNull();
+      expect(document.querySelector("[data-sharing-selected]")?.textContent).toContain("2");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      await initI18n("zh-Hans");
     }
   });
 });

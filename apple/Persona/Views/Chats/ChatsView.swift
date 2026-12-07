@@ -238,7 +238,7 @@ enum AgentSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .state: String(localized: "By Status [Chats View 8464f8]")
+        case .state: String(localized: "Priority [Agents Sort]")
         case .updated: String(localized: "Recently Updated")
         case .structural: String(localized: "Fixed Order")
         }
@@ -251,7 +251,7 @@ enum AgentSort: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): By Status is the hub's `priority`.
+    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): Priority is the hub's `priority`.
     var hubWord: String {
         switch self {
         case .state: "priority"
@@ -4832,14 +4832,14 @@ private struct FoldSpoken: ViewModifier {
     }
 }
 
+/// A fold header's chevron in the agents list: the shared one (`DisclosureChevron`, 3.10.1: right while folded, down
+/// open) in the list's heavy label weight and tertiary color.
 struct FoldChevron: View {
     var folded: Bool
     var body: some View {
-        ThemedIcon(Theme.Icon.expand)
+        DisclosureChevron(open: !folded)
             .font(Theme.Font.labelHeavy)
             .foregroundStyle(.tertiary)
-            .rotationEffect(.degrees(folded ? -90 : 0))
-            .animation(Theme.Motion.standard, value: folded)
     }
 }
 
@@ -6395,6 +6395,26 @@ struct AgentsTopBar: View, Equatable {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("agents-top-bar")
             .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
+        } else if shell.tabBar {
+            // The Tab Bar layout (#24480): no switch, the places are along the foot. ⋯ and New Session stay.
+            HStack(alignment: .top, spacing: Theme.Space.s) {
+                ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+                Spacer(minLength: 0)
+                Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
+                    ShellCircleLabel(symbol: Theme.Icon.more)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "agents.options", defaultValue: "Display", comment: "The Agents list's options on the tab bar layout: grouping, what it shows, the computers"))
+                .accessibilityIdentifier("agents-options")
+                ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "agents-new", action: newSession)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.top, Theme.Space.xxs)
+            .shellTopBarScaled()
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("agents-top-bar")
+            .modifier(ShellBarAtRest(page: 1))
         } else {
             row($model.selectedTab)
         }

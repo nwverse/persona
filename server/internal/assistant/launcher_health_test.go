@@ -517,7 +517,7 @@ func TestAgentStartRecordsRefusedHealthDetour(t *testing.T) {
 		t.Fatalf("expected admission refusal on the detour, got %v, starts %v", err, f.starts)
 	}
 	p := onlyStoredPlacement(t, s.store().(models.SettingsPrefixStore))
-	checkPlacementGolden(t, &p, "v1 enforce l4 ->  (assistant-tasks.admission_load) | l4 launcher_unhealthy no_resources | server launcher_unhealthy no_resources | box assistant-tasks.admission_load health=0")
+	checkPlacementGolden(t, &p, "v1 enforce l4 ->  (assistant-tasks.admission_load) | l4 launcher_unhealthy | server launcher_unhealthy | box assistant-tasks.admission_load health=0")
 	if p.Status != placementStatusFailed || p.Target != "box" || p.Choice != "" || p.SessionID != "" || p.Error == "" {
 		t.Fatalf("refused health detour placement = %+v, want failed targeting box with empty choice/session", p)
 	}
@@ -956,8 +956,8 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 		if r.Failing() {
 			t.Fatalf("%s: not_logged_in must never be failing()", tc.launcher)
 		}
-		if !r.UnusableForDispatch() {
-			t.Fatalf("%s: not_logged_in must be unusableForDispatch()", tc.launcher)
+		if r.UnusableForDispatch() != (tc.launcher == "codex") { // only codex's came from a sign-in check (#24277)
+			t.Fatalf("%s: unusableForDispatch() = %v", tc.launcher, r.UnusableForDispatch())
 		}
 		if r.RepairNow() {
 			t.Fatalf("%s: not_logged_in must never trigger repairNow()", tc.launcher)
@@ -1241,51 +1241,51 @@ func TestNotLoggedInKeepsRuntimesAndAllowsManagedChannelInJudgeMachine(t *testin
 	}
 }
 
-func TestNotLoggedInLoweredProbeCadenceAndRecovery(t *testing.T) {
+// #24277: a default launcher a sign-in check found signed out leaves New Agent's launchers for unavailable, a signed-in
+// one of its kind is the default and the start a person makes with it; words alone hide nothing, an agent's start that
+// names it is refused, and with launcher health off the rounds still check it, so signing in brings it back.
+func TestSignedOutDefaultLeavesThePickersUntilSignIn(t *testing.T) {
 	s, f := launcherHealthHub(t)
-	ctx := context.Background()
+	ctx, path := context.Background(), "/api/v1/machines/worker/launchers"
 	f.mu.Lock()
-	f.sessions["worker"] = nil
-	f.devices = []Device{
-		{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"},
-	}
-	f.zshrc = map[string][]proto.Launcher{
-		"worker": {{Name: "claude", Source: "builtin", Agent: "claude"}},
-	}
-	f.checks = map[string]proto.LauncherCheck{
-		"worker/claude": {Agent: "claude", NotLoggedIn: true, Error: "not logged in"},
-	}
+	f.sessions["worker"], f.hello.Agents.LauncherHealth.Enabled = nil, nil
+	f.devices = []Device{{ID: "worker", Name: "Worker", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.50"}}
+	f.zshrc = map[string][]proto.Launcher{"worker": {{Name: "claude", Source: "builtin"}, {Name: "aster", Source: "path"}}}
+	f.checks = map[string]proto.LauncherCheck{"worker/claude": {Agent: "claude", NotLoggedIn: true, Error: "not logged in"}}
 	f.mu.Unlock()
-
-	s.models().HealthRound(ctx, true)
-	if r := healthState(s, "worker", "claude"); r.State != models.HealthNotLoggedIn {
-		t.Fatalf("initial check: %+v", r)
+	pointDefaultAt(t, s, f, "claude")
+	shows := func(want string) {
+		var body struct{ Default map[string]string }
+		if err := json.Unmarshal(getJSON(t, s, path), &body); err != nil || body.Default["provider"] != want ||
+			slices.Contains(launcherNamesAt(t, s, path), "claude") != (want == "claude") || (unavailableAt(t, s, path, "en")["claude"].Code == "") == (want == "aster") {
+			t.Fatalf("want default %s: %v %v %v", want, body.Default, launcherNamesAt(t, s, path), err)
+		}
 	}
-	probesAfterFirst := checkedCount(f, "worker/claude")
-
-	// After 45 minutes (> defaultHealthInterval 30m, < healthNotLoggedInRecheck 2h), periodic round skips re-probing.
-	editHealth(s, "worker", "claude", func(r *models.LauncherHealth) {
-		r.CheckedAt = time.Now().Add(-45 * time.Minute)
-	})
+	s.models().RecordHealth(ctx, "worker", "claude", models.HealthResult{Agent: "claude", Err: "Not logged in · Please run /login", Source: models.HealthSourceStart})
+	shows("claude") // the words alone
+	editHealth(s, "worker", "claude", func(r *models.LauncherHealth) { r.CheckedAt = time.Now().Add(-models.HealthNotLoggedInRecheck) })
 	s.models().HealthRound(ctx, true)
-	if got := checkedCount(f, "worker/claude"); got != probesAfterFirst {
-		t.Fatalf("not_logged_in probed too early at 45m: got %d probes, want %d", got, probesAfterFirst)
+	probes := checkedCount(f, "worker/claude")
+	shows("aster")
+	nctx, note := models.WithLauncherNote(ctx)
+	if params, err := s.AgentStartParams(nctx, AgentStartParams{MachineID: "worker", Params: map[string]any{"cwd": "/home/me", "launcher": ""}}); err != nil || params["launcher"] != "aster" || !strings.Contains(*note, "aster") {
+		t.Fatalf("New Agent kept the default: %v %q %v", params, *note, err)
 	}
-
-	// After > 2h (healthNotLoggedInRecheck), periodic round re-probes and seamlessly recovers to ok once logged in!
+	if _, err := s.runTool(ctx, "server", "conv9", "agent_start", json.RawMessage(`{"machine":"worker","cwd":"/home/me","prompt":"hi"}`)); err != nil || startsOf(f)[0]["launcher"] != "aster" {
+		t.Fatalf("an agent's start: %v %v", startsOf(f), err)
+	}
+	if _, err := s.runTool(ctx, "server", "conv9", "agent_start", json.RawMessage(`{"machine":"worker","cwd":"/home/me","prompt":"hi","launcher":"claude"}`)); err == nil {
+		t.Fatalf("an agent's start named the signed-out launcher and ran: %v", startsOf(f))
+	}
+	if s.models().HealthRound(ctx, true); checkedCount(f, "worker/claude") != probes {
+		t.Fatal("checked again within healthNotLoggedInRecheck")
+	}
 	f.mu.Lock()
-	f.checks["worker/claude"] = proto.LauncherCheck{OK: true, Agent: "claude", Model: "claude-opus-5-5"}
+	f.checks["worker/claude"] = proto.LauncherCheck{OK: true, Agent: "claude", Model: "claude-opus-5-5"} // signed in
 	f.mu.Unlock()
-	editHealth(s, "worker", "claude", func(r *models.LauncherHealth) {
-		r.CheckedAt = time.Now().Add(-models.HealthNotLoggedInRecheck - time.Minute)
-	})
+	editHealth(s, "worker", "claude", func(r *models.LauncherHealth) { r.CheckedAt = time.Now().Add(-models.HealthNotLoggedInRecheck) })
 	s.models().HealthRound(ctx, true)
-	if got := checkedCount(f, "worker/claude"); got != probesAfterFirst+1 {
-		t.Fatalf("expected re-probe after 2h: got %d, want %d", got, probesAfterFirst+1)
-	}
-	if r := healthState(s, "worker", "claude"); r.State != models.HealthOK || r.Kind != "" || r.Fails != 0 {
-		t.Fatalf("did not seamlessly recover to ok after login: %+v", r)
-	}
+	shows("claude")
 }
 
 func TestMachinesListExcludesNotLoggedInFromFailingLaunchers(t *testing.T) {
@@ -1363,6 +1363,44 @@ func TestCodexSignInStartCountsAsAuth(t *testing.T) {
 		synctest.Wait()
 		if r := healthState(s, "l4", "work"); r.Kind != models.ErrKindAuth || r.Source != models.HealthSourceStart || r.State == models.HealthOK {
 			t.Fatalf("recorded %+v", r)
+		}
+		close(release)
+		synctest.Wait()
+	})
+}
+
+// An agy start whose bounded registration wait expired after the tab was opened and the command typed (#24107) is a
+// failure of that launcher/runtime on the computer (the embedded Antigravity runtime package may be missing), not a
+// pre-run request refusal: the code names a timeout for launcher health, the start is recorded against the launcher
+// health, and another launcher on the same computer stays a retry suggestion. The task keeps the agy_start_timeout
+// code for the hub to word in the user's language.
+func TestAgyStartTimeoutCountsAsLauncherTimeout(t *testing.T) {
+	s, f := launcherHealthHubOn(t, newStorelessService)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		release := make(chan struct{})
+		f.onCheck = func(*fakeHub) { <-release } // the start's record, before the check it calls for replaces it
+		err := fmt.Errorf("session.start: %w", &rpc.Error{Code: proto.CodeAgyStartTimeout,
+			Message: "Antigravity opened a terminal tab on this computer and the start command was typed, but its agent did not register in time, so the start failed. Check the Antigravity runtime in that terminal, then try again.\nthis personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)"})
+		if models.StartStalled(err) || models.StartRefused(err) {
+			t.Fatalf("agy start timeout must be a launcher/runtime failure, not a stalled or pre-run refusal: stalled=%v refused=%v", models.StartStalled(err), models.StartRefused(err))
+		}
+		if kind := models.CodedLauncherErrorKind(err); kind != models.ErrKindTimeout {
+			t.Fatalf("CodedLauncherErrorKind = %q, want %q", kind, models.ErrKindTimeout)
+		}
+		if !launcherSpecificFailure(err) {
+			t.Fatal("agy start timeout must count as a launcher-specific failure so another launcher is suggested")
+		}
+		if code, _ := models.CodedStartRefusal(err); code != proto.CodeAgyStartTimeout {
+			t.Fatalf("task code %q, want %q", code, proto.CodeAgyStartTimeout)
+		}
+		s.models().RecordStartFailure(ctx, "l4", "work", err)
+		synctest.Wait()
+		if r := healthState(s, "l4", "work"); r.Kind != models.ErrKindTimeout {
+			t.Fatalf("recorded kind = %q, want %q (full %+v)", r.Kind, models.ErrKindTimeout, r)
+		}
+		if r := healthState(s, "l4", "work"); r.Source != models.HealthSourceStart || r.State == models.HealthOK {
+			t.Fatalf("recorded source/state = %v/%v", r.Source, r.State)
 		}
 		close(release)
 		synctest.Wait()

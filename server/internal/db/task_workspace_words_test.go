@@ -3,6 +3,7 @@ package db
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -20,6 +21,19 @@ func TestTaskWorkspaceWords(t *testing.T) {
 		{ID: "todo_login", Title: "Fix the login page", Notes: "Users are sent back.", Project: "web", ItemType: ItemTypeTask, CreatedAt: base, UpdatedAt: base},
 		{ID: "todo_docs", Title: "Write the docs", ItemType: ItemTypeTask, CreatedAt: base, UpdatedAt: base.Add(time.Minute)},
 		{ID: "todo_personal", Title: "Buy milk", ItemType: ItemTypePersonal, CreatedAt: base, UpdatedAt: base},
+	} {
+		if err := d.CreateTodo(ctx, todo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Tasks of other times, for the span a batch is offered: a to-do from before item_type was kept (none), one done
+	// before the span, one done during it, and one made after it.
+	doneBefore, doneDuring := base.Add(-3*time.Hour), base.Add(-90*time.Minute)
+	for _, todo := range []TodoRow{
+		{ID: "todo_legacy", Title: "Renew the server", CreatedAt: base.Add(-24 * time.Hour), UpdatedAt: base.Add(-24 * time.Hour)},
+		{ID: "todo_done_before", Title: "Old", ItemType: ItemTypeTask, CreatedAt: base.Add(-24 * time.Hour), UpdatedAt: doneBefore, DoneAt: &doneBefore},
+		{ID: "todo_done_during", Title: "Publish the release", CreatedAt: base.Add(-24 * time.Hour), UpdatedAt: doneDuring, DoneAt: &doneDuring},
+		{ID: "todo_later", Title: "Later", ItemType: ItemTypeTask, CreatedAt: base.Add(30 * time.Minute), UpdatedAt: base.Add(30 * time.Minute)},
 	} {
 		if err := d.CreateTodo(ctx, todo); err != nil {
 			t.Fatal(err)
@@ -53,10 +67,25 @@ func TestTaskWorkspaceWords(t *testing.T) {
 		t.Fatalf("pending count %d %v, want 3 (the old line is past the window)", n, err)
 	}
 
-	tasks, err := d.OpenTriageTasks(ctx, 10)
-	if err != nil || len(tasks) != 2 || tasks[0].ID != "todo_docs" || tasks[1].ID != "todo_login" ||
+	ids := func(tasks []TriageTask) []string {
+		var out []string
+		for _, t := range tasks {
+			out = append(out, t.ID)
+		}
+		return out
+	}
+	span := TriageTaskSpan{From: base.Add(-2 * time.Hour), To: base.Add(time.Minute)}
+	tasks, err := d.TriageTasks(ctx, span, 10)
+	if want := []string{"todo_docs", "todo_login", "todo_done_during", "todo_legacy"}; err != nil || !slices.Equal(ids(tasks), want) ||
 		len(tasks[1].Sessions) != 1 || tasks[1].Sessions[0].Dir != "/work/web" || tasks[1].Project != "web" {
-		t.Fatalf("open tasks: %+v %v", tasks, err)
+		t.Fatalf("tasks of the span: %v %+v %v, want %v (no personal one, none done before it or made after it)", ids(tasks), tasks, err, want)
+	}
+	span.OpenedSince = base.Add(20 * time.Minute)
+	if tasks, err := d.TriageTasks(ctx, span, 10); err != nil || !slices.Contains(ids(tasks), "todo_later") {
+		t.Fatalf("a window run is offered the tasks it opened since it began: %v %v", ids(tasks), err)
+	}
+	if tasks, err := d.TriageTasks(ctx, span, 2); err != nil || !slices.Equal(ids(tasks), []string{"todo_later", "todo_docs"}) {
+		t.Fatalf("at most limit, the most recently updated first: %v %v", ids(tasks), err)
 	}
 
 	now := base.Add(time.Hour)
@@ -70,6 +99,9 @@ func TestTaskWorkspaceWords(t *testing.T) {
 	if err := sorted(b, "new:todo_docs", &TaskWordsLink{UtteranceID: b, TaskID: "todo_docs", By: TaskWordsByTriage, Opened: true, At: now},
 		&TaskWordsOpened{TaskID: "todo_docs", At: now, LaneMachine: "mac-1", LaneSession: "agent-1"}); err != nil {
 		t.Fatal(err)
+	}
+	if ids, err := d.TriageOpenedTaskIDs(ctx); err != nil || !slices.Equal(ids, []string{"todo_docs"}) {
+		t.Fatalf("the tasks the triage opened: %v %v (want only the one it opened, not the one a line was attached to)", ids, err)
 	}
 	words, err := d.TaskOwnerUtterances(ctx, "todo_login")
 	if err != nil || len(words) != 1 || words[0].ID != a || words[0].Triage != "task:todo_login" {
@@ -147,23 +179,40 @@ func TestTaskWorkspaceWords(t *testing.T) {
 	}
 }
 
-// The turns around a line are the chat search index's items just before and just after it, in order.
-func TestSearchTurnsAround(t *testing.T) {
+// A line's place is the chat search index's items just before it, and its reply: the assistant's last items before
+// the owner's next message, then that message (#24292).
+func TestSearchTurnReply(t *testing.T) {
 	d := open(t)
 	ctx := t.Context()
 	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	var items []SearchItemRow
-	for i, body := range []string{"one", "two", "the line", "four", "five"} {
-		items = append(items, SearchItemRow{Seq: i + 1, ItemID: "item-" + body, Role: "user", TS: at.Add(time.Duration(i) * time.Minute), Body: body, Folded: body})
+	for i, turn := range [][2]string{{"user", "one"}, {"assistant", "two"}, {"user", "the line"}, {"assistant", "let me look"},
+		{"assistant", "found three"}, {"assistant", "the answer"}, {"user", "thanks"}, {"assistant", "later"}, {"user", "last"}} {
+		items = append(items, SearchItemRow{Seq: i + 1, ItemID: "item-" + turn[1], Role: turn[0], TS: at.Add(time.Duration(i) * time.Minute),
+			Body: turn[1], Folded: turn[1]})
 	}
 	if err := d.PutSearchItems(ctx, "mac-1", "chat-1", "h1", 0, items, true); err != nil {
 		t.Fatal(err)
 	}
-	before, after, err := d.SearchTurnsAround(ctx, "mac-1", "chat-1", "item-the line", 1, 2)
-	if err != nil || len(before) != 1 || before[0].Body != "two" || len(after) != 2 || after[0].Body != "four" || after[1].Body != "five" {
-		t.Fatalf("before %+v after %+v (%v)", before, after, err)
+	bodies := func(rows []SearchItemRow) (out []string) {
+		for _, r := range rows {
+			out = append(out, r.Role+":"+r.Body)
+		}
+		return out
 	}
-	if before, after, err := d.SearchTurnsAround(ctx, "mac-1", "chat-1", "item-gone", 1, 1); err != nil || before != nil || after != nil {
+	before, after, err := d.SearchTurnReply(ctx, "mac-1", "chat-1", "item-the line", 1, 2)
+	if err != nil || !slices.Equal(bodies(before), []string{"assistant:two"}) ||
+		!slices.Equal(bodies(after), []string{"assistant:found three", "assistant:the answer", "user:thanks"}) {
+		t.Fatalf("before %v after %v (%v)", bodies(before), bodies(after), err)
+	}
+	if _, after, err := d.SearchTurnReply(ctx, "mac-1", "chat-1", "item-last", 1, 2); err != nil || len(after) != 0 {
+		t.Fatalf("the conversation's last line: %v (%v)", bodies(after), err)
+	}
+	if _, after, err := d.SearchTurnReply(ctx, "mac-1", "chat-1", "item-thanks", 1, 2); err != nil ||
+		!slices.Equal(bodies(after), []string{"assistant:later", "user:last"}) {
+		t.Fatalf("a line with one reply: %v (%v)", bodies(after), err)
+	}
+	if before, after, err := d.SearchTurnReply(ctx, "mac-1", "chat-1", "item-gone", 1, 2); err != nil || before != nil || after != nil {
 		t.Fatalf("an item the index lacks: %v %v %v", before, after, err)
 	}
 }

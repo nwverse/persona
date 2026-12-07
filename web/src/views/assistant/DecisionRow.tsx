@@ -6,11 +6,12 @@
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
+import { cardOffer } from "../../lib/card-actions";
 import { openTask } from "../../lib/handoff";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
-import { EvidenceLink } from "./EvidenceLink";
+import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
 import { clock, when } from "../../lib/format";
@@ -19,13 +20,15 @@ import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
 import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
+
+const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
 /** Where answering the round stands: not yet, being sent, or answered (with what the row then says). */
 type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "done"; text: string };
@@ -110,7 +113,12 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const [blocker, setBlocker] = useState<Blocker>();
   const replyId = useId();
   const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
-  const replyTarget = decisionReplyTarget(todo, ask, todoAsks);
+  const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
+  const secondOpinionTarget = `${todo.id}:${ask.asked_at}`;
+  const [secondOpinionOpenKey, setSecondOpinionOpenKey] = useState<string | null>(null);
+  const secondOpinionOpen = secondOpinionOpenKey === secondOpinionTarget;
+  // an answer of one's own where the hub offers it (`card.actions`, #24222); a hub before #24104 offers it wherever it can go
+  const replyTarget = cardOffer(ask.card, "write_other", true).offered ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   // Admit one answer synchronously, before React disables the other buttons.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
@@ -196,6 +204,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   }, [todo.id, ask.asked_at]);
   const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
   const canExpand = expanded || questionClamp.cut || Boolean(detail || source.length || ask.background || followUp);
+  const hasLinks = Boolean(ask.link || ask.links?.length);
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
@@ -216,40 +225,38 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
-      {expanded && <div data-decision-details className="flex min-w-0 flex-col gap-1.5">
-        {detail && (
-          <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-            {detail}
-          </p>
-        )}
-        {source.length > 0 && (
-          <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
-            <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
-            {source.map((line, i) => (
-              <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
-            ))}
-          </div>
-        )}
-        {/* an older manager sends no fields, only the line it glued together */}
-        {source.length === 0 && ask.background && (
-          <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
-            {ask.background}
-          </p>
-        )}
-        {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
-        {followUp && (
-          <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
-            <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
-              <Icon name="send" size={11} className="shrink-0" />
-              {t("assistant-decisionrow.follow_up_head")}
-            </span>
-            <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
-          </div>
-        )}
-      </div>}
-      {(ask.link || mark || canExpand) && (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <EvidenceLink link={ask.link} todoId={todo.id} chip={dock ? "field" : "surface"} />
+      {expanded && detail && (
+        <p data-decision-detail className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+          {detail}
+        </p>
+      )}
+      {expanded && source.length > 0 && (
+        <div data-decision-source className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-submeta font-medium text-ink-3">{t("assistant-decisionrow.source_head")}</span>
+          {source.map((line, i) => (
+            <span key={i} className="text-label leading-snug text-ink-2 [overflow-wrap:anywhere]">{line}</span>
+          ))}
+        </div>
+      )}
+      {/* an older manager sends no fields, only the line it glued together */}
+      {expanded && source.length === 0 && ask.background && (
+        <p data-decision-background className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+          {ask.background}
+        </p>
+      )}
+      {/* what an option would post to a group, and where: the very thing the "visible to others" chip warns about */}
+      {expanded && followUp && (
+        <div data-decision-follow-up className="flex min-w-0 flex-col gap-0.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+          <span className="flex items-center gap-1.5 text-submeta font-medium text-ink-3">
+            <Icon name="send" size={11} className="shrink-0" />
+            {t("assistant-decisionrow.follow_up_head")}
+          </span>
+          <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
+        </div>
+      )}
+      {(hasLinks || mark || canExpand) && (
+        <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <EvidenceLinks ask={ask} todoId={todo.id} chip={dock ? "field" : "surface"} />
           {mark && (
             <span data-decision-mark={ask.why_owner} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-label font-medium text-orange">
               <Icon name={ask.why_owner === "irreversible" ? "warning" : "users"} size={12} className="shrink-0" />
@@ -281,6 +288,27 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
             <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })} className="shrink-0">
               {t("assistant-decisionrow.open_terminal")}
             </Button>
+          )}
+        </div>
+      )}
+      {secondOpinionOn && answering.state !== "done" && !replyDone && (
+        <div data-decision-second-opinion className="flex min-w-0 flex-col gap-1.5">
+          {!secondOpinionOpen ? (
+            <div className="flex items-center">
+              <Button tone="quiet" disabled={disabled} onClick={() => setSecondOpinionOpenKey(secondOpinionTarget)} className="whitespace-nowrap">
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            </div>
+          ) : (
+            <Suspense fallback={<Loading />}>
+              <SecondOpinionPanel
+                key={secondOpinionTarget}
+                kind="decision"
+                decision={{ todo, ask }}
+                manager={todo.manager}
+                onClose={() => setSecondOpinionOpenKey(null)}
+              />
+            </Suspense>
           )}
         </div>
       )}

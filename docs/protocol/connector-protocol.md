@@ -74,7 +74,7 @@ Manifest fields:
 | `outbound.send` | `{request_key, option_key, channel, target, resolved_target?, text, mentions?, reply_to?, reply_in_thread?}` → `{outcome, message_ref?, recall_action?, target?, reason?}` | `outbound_send` declared only, **only after explicit owner approval** ("Outbound send" below). Dispatched to the single chosen `(connector, option_key)` with a 30-second timeout; hub never falls back to another connector or identity. `request_key` deduplicates in-flight calls and replays confirmed `sent` / `already_delivered` results. `outcome` is `sent`, `already_delivered`, `refused`, `unavailable`, or `unknown`; transport drops, timeouts, uncoded errors, or unrecognized outcomes map to `unknown`, never success or `refused` |
 | `inbox.collect` | `{}` → `{things: [InboxThing]}` | Memory-only |
 | `inbox.reply` | `{thread, item_id?, last?, text, client_id?, changes?}` → `{}` | User pressed Send, itself confirmation. App `client_id` ensures one send on retry, connector derives if absent. `changes: [{ref, field, value}]` first update document-row status (Change Status / AI-twin proposal), allowing empty text |
-| `archive.changes` | `{cursor, limit}` → `{batches: [{source?, chat: {id, name, kind, topic?, muted?, collapsed?, done?, updated_at?, state?, state_at?, source_url?}, messages}], next, more}` | Program-owned cursor, stored / returned unchanged, initial empty string. Chat flags and message fields below (“Chat flags and document signals”). Batches archive as `<source>-<chat.id>`; absent source uses connector ID, otherwise must be `archive_sources`; invalid source drops batch / logs |
+| `archive.changes` | `{cursor, limit}` → `{batches: [{source?, chat: {id, name, kind, bot?, topic?, muted?, collapsed?, done?, updated_at?, state?, state_at?, source_url?}, messages}], next, more}` | Program-owned cursor, stored / returned unchanged, initial empty string. Chat flags and message fields below (“Chat flags and document signals”). Batches archive as `<source>-<chat.id>`; absent source uses connector ID, otherwise must be `archive_sources`; invalid source drops batch / logs |
 | `archive.media` | `{ref}` → `{mime, data}` | Base64 archive media, max 20 MB, stored in chat attachments. Optional; absent yields [Attachment] row |
 | `history.chats` | `{}` → `{chats: [{id, name, kind, muted?, collapsed?, done?, bot?, estimate?, source?}]}` | History declared only, read-only. The conversations whose older history can be imported (“History” below) |
 | `archive.history` | `{chat, before?, after?, around?, limit?}` → `{messages?, older?, newer?, more?, unreadable?, pace?}` | History declared only, read-only. One page of one conversation, oldest first (“History” below) |
@@ -214,7 +214,7 @@ A connector read tool (`tools.call`) can return declarative UI views (`views: [V
 | `posts.pending` | `{limit?}` → `{posts: [{id, comment_count, at}]}` | Changed-comment-count posts needing reread within text retention, newest first, max 500 |
 | `archive.chats` | `{source?}` → `{chats: [{id, name, cursor, last_at, messages}]}` | Own source (ID or `archive_sources`) knowledge chats with upstream ID / cursor; initial archive resumes here, no duplicates / gaps |
 | `sent.record` (the hub's own name, not `connector.`) | `{target, text, summary?, session_id?, machine_id?, message_ref?, setting?}` → `{}` | Keeps a send the connector made in the user's name outside the write gate in the sent-as-user ledger (#5278). Only for a connector whose manifest has `sends_as_user`, else permission_denied; `text` and `target` (an object) are required; at most 60 calls at once per extension and then one a second, else rate_limited with `retry_after`; the hub sets the row's origin and `let_through` itself (`docs/extensions/extensions.md` "Sent as the user: `sent.record`") |
-| changed event | `{scope}` | Chats / items / inbox changed. Inbox: collected right away. Chats / items: the knowledge base reads that connector's chats (or the items) at its next round, a few seconds later, even before `poll_seconds`, at most once a minute (#1562). Unknown scope dropped / logged |
+| changed event | `{scope}` | Chats / items / inbox changed. Inbox events collect the connectors that sent them in the next round. The regular two-minute poll still collects every Inbox connector. Chats / items: the knowledge base reads that connector's chats (or the items) at its next round, a few seconds later, even before `poll_seconds`, at most once a minute (#1562). Unknown scope dropped / logged |
 
 If extension also contributes events (`docs/extensions/extensions.md` “Events”), hub event.<name> is delivered to `serve.Listener` connector Hear(ctx,name,params) in own goroutine, no response. Without implementation, drop as before. WeChat bot uses `agent.needs_you` (`docs/extensions/wechat.md`).
 
@@ -234,8 +234,13 @@ one leaves it out, and its chats or documents never match that rule; a hub that 
 
 - **A chat** (an `archive.changes` batch's `chat`, a `history.chats` entry): the selection's kind rules match `kind` dm
   (a person), group, bot (bots, apps, agents), official (an official or service account) and system (the service's own
-  notices). `history.chats` allows only these; a batch's chat may have another kind (`mail`, `issue`, `pr`…), which
-  matches no kind rule. `muted`: the owner
+  notices). `history.chats` allows only these; a batch's chat may have another kind (`mail`, `issue`, `pr`,
+  `subscription`…), which matches no kind rule and keeps the pre-selection full archive. A chat source (one that
+  declares `history`, or a built-in chat module) must report one of the five chat kinds: an empty or unrecognized
+  kind from such a source is normalized to `group` by the hub on both the daily and history paths, so a missing or
+  invented kind can never bypass the selection. `bot` says the other side is a bot/app/agent regardless of `kind`
+  (a dm with a bot, or a group of bots); it is optional on batch chats exactly as on `history.chats`, and the
+  selection's `bot` rule matches either `kind: "bot"` or `bot: true`. `muted`: the owner
   muted it, a source's automatic muting of large groups included; `collapsed`: the owner folded it away (a chat box,
   folded groups); `done`: the owner marked it done. A batch carries them every time it reports the chat, so a change at
   the source reaches the knowledge base with the next message.

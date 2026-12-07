@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -13,7 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -87,7 +90,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
 	}
-	tools = append(tools, s.moduleTools()...)
+	tools = append(tools, s.moduleTools(ctx)...)
 	return localizedMCPTools(append(tools, s.knowledgeFolderTools(ctx)...), s.toolLanguage(ctx))
 }
 
@@ -516,19 +519,21 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine   string `json:"machine"`
 			SessionID string `json:"session_id"`
 			Turns     int    `json:"turns"`
+			transcriptReadOptions
 		}
 		_ = json.Unmarshal(args, &a)
-		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns)
+		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns, a.transcriptReadOptions)
 	case "agent_send":
 		wait, waitErr := agentWaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
 		var a struct {
-			Machine   string `json:"machine"`
-			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
-			InboxItem string `json:"inbox_item"`
+			Machine   string          `json:"machine"`
+			SessionID string          `json:"session_id"`
+			Text      string          `json:"text"`
+			Message   json.RawMessage `json:"message"`
+			InboxItem string          `json:"inbox_item"`
 			// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
 			// still refuses the send.
 			DismissNotice bool `json:"dismiss_notice"`
@@ -549,6 +554,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
+		}
+		if strings.TrimSpace(a.Text) == "" && len(a.Message) != 0 {
+			var message string
+			if err := json.Unmarshal(a.Message, &message); err != nil {
+				return "", fmt.Errorf("arguments: message: %w", err)
+			}
+			a.Text = message
 		}
 		a.Task = givenTask(a.RawTask)
 		var review resumeReview
@@ -1068,7 +1080,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and runtime %s runs %s; no agent was started", resolved.Runtime, models.KindName(resolved.Runtime))
 		}
 		gated := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
-		if err := s.checkAgentStartInPool(ctx, am.ID, s.models().StartLauncher(ctx, gated), a.Pool); err != nil {
+		if _, err := s.placeStart(ctx, &PlanTask{Machine: am.ID, Cwd: a.Cwd, Launcher: s.models().StartLauncher(ctx, gated), Pool: a.Pool}, placementPreflight); err != nil {
 			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1179,7 +1191,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		} else if _, set := params["effort"]; !set {
 			params["effort"] = ""
 		}
-		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit)
+		intent.Readonly = resolved.Capability == "readonly"
+		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
 		}
@@ -1234,7 +1247,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// its admission slot across the session.start call before creating a to-do or feed card, so a pre-admission
 		// refusal never leaves a failed-start card behind (#21809).
 		final, _ := params["launcher"].(string)
-		release, err := s.admitAgentStartInPool(sctx, am.ID, s.models().StartLauncher(ctx, final), a.Pool)
+		finalCwd, _ := params["cwd"].(string)
+		release, err := s.placeStart(sctx, &PlanTask{Machine: am.ID, Cwd: cmp.Or(finalCwd, a.Cwd), Launcher: s.models().StartLauncher(ctx, final), Pool: a.Pool}, placementReserve)
 		if err != nil {
 			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
@@ -1268,7 +1282,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
 		}
 		decision.TaskID = task.ID
-		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		if s.supportsTodoCreationID(am) {
+			params["todo_creation_id"] = task.ID
+			if resume, _ := params["resume_session_id"].(string); resume == "" {
+				if turn, ok := s.verifiedShareTurn(sctx, machine, self); ok {
+					sctx = devicewire.WithShareDelegation(sctx, turn.Request())
+				}
+			}
+		} else {
+			params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		}
 		params["op_id"] = "op_" + randomHex(12)
 		if hand == nil && s.supportsStartIdempotency(am) {
 			params["idempotency_key"] = proto.NewStartIdempotencyKey(time.Now())
@@ -1383,7 +1406,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if slices.Contains(toolfold.TaskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
 		return s.toolKernelTask(ctx, machine, self, name, args)
 	}
-	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages (owner_agent_words.go)
+	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages, home_terminal_read (owner_agent_words.go)
 		if out, ok, err := s.kernel.RunTool(ctx, name, args); ok {
 			return out, err
 		}
@@ -1525,17 +1548,7 @@ func nodeMayHaveTaken(err error) bool {
 	return d == "unknown" || d == "yes"
 }
 
-func nodeDelivered(err error) string {
-	var re *rpc.Error
-	if !errors.As(err, &re) || len(re.Data) == 0 {
-		return ""
-	}
-	var d struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(re.Data, &d)
-	return d.Delivered
-}
+func nodeDelivered(err error) string { return callerror.Delivered(err) }
 
 // liveSendWait bounds a send to an agent that runs when the send may reopen its accepted task (agent_send), and the
 // owner's message on a task's card: its node types it in at once. A var so tests shorten it.
@@ -1650,32 +1663,30 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
 	expires := now.Add(askUserWait)
-	if !deadline.At.IsZero() {
-		// The deadline is kept as a time in the question's arguments (askDeadlineOf reads it back when it expires), and
-		// the card waits no longer than it.
-		var m map[string]any
+	if len(a.ContextView) > 0 || !deadline.At.IsZero() {
+		var m map[string]json.RawMessage
 		if err := json.Unmarshal(args, &m); err != nil {
 			return "", fmt.Errorf("arguments: %v", err)
 		}
-		m["deadline"] = deadline.At.Format(time.RFC3339Nano)
+		maps.DeleteFunc(m, func(key string, _ json.RawMessage) bool { return strings.EqualFold(key, "context_view") })
+		if !deadline.At.IsZero() { // askDeadlineOf recovers the absolute deadline at expiry.
+			m["deadline"], _ = json.Marshal(deadline.At.Format(time.RFC3339Nano))
+			if deadline.At.Before(expires) {
+				expires = deadline.At
+			}
+		}
 		if args, err = json.Marshal(m); err != nil {
 			return "", err
-		}
-		if deadline.At.Before(expires) {
-			expires = deadline.At
 		}
 	}
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: sessionID, SessionTitle: "Persona", Kind: proto.IxQuestion, CanCancel: true,
-		ToolName: "ask_user", ToolInput: args, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
+		ToolName: "ask_user", ToolInput: args, ContextView: a.ContextView, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
-	var sessionRow proto.Session
-	var hasSessionRow bool
-	if c, ok := s.session(ctx, machine, sessionID); ok {
-		ix.Cwd = c.Cwd
-		sessionRow = c
-		hasSessionRow = true
+	sessionRow, hasSessionRow := s.session(ctx, machine, sessionID)
+	if hasSessionRow {
+		ix.Cwd = sessionRow.Cwd
 	}
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	for i, q := range a.Questions {
@@ -1799,20 +1810,17 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 }
 
-// withdrawAskUser takes back the ask_user questions the conversation is waiting on, because the user wrote in it: the
-// turn that asked is blocked on the answer, so what they write would wait behind it (Claude queues a message sent
-// during a turn until the turn ends). The tool returns at once and says the new message follows. The card is closed
-// as dismissed, with the reason "replied in the chat" (proto.DismissedInChat). Other cards, and Agents' questions, are
-// not touched.
-func (s *Service) withdrawAskUser(session string) {
+// withdrawWaitingCards dismisses blocking ask_user and todo_delete cards so the conversation can handle new input.
+// A question that let go of its turn is still available to answer.
+func (s *Service) withdrawWaitingCards(session string) {
 	if session == "" {
 		return
 	}
 	s.questions.mu.Lock()
 	var mine []*question
 	for _, q := range s.questions.m {
-		// One asked without waiting holds no turn: its card stays up and can still be answered (ask_later.go).
-		if q.ix.SessionID == session && q.ix.ToolName == "ask_user" && !q.userSpoke && !q.withdrawn && !q.later {
+		tool := q.ix.ToolName
+		if q.ix.SessionID == session && (tool == "ask_user" || tool == "todo_delete") && !q.userSpoke && !q.withdrawn && !q.later {
 			q.userSpoke = true
 			mine = append(mine, q)
 		}
@@ -2446,10 +2454,10 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 }
 
 func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns int, _ string) (string, error) {
-	return s.toolAgentReadFor(ctx, "", "", machine, id, turns)
+	return s.toolAgentReadFor(ctx, "", "", machine, id, turns, transcriptReadOptions{})
 }
 
-func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, machine, id string, turns int) (string, error) {
+func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, machine, id string, turns int, opts transcriptReadOptions) (string, error) {
 	m, c, err := s.findAgentFor(ctx, callerMachine, self, machine, id, custody.ActionRead())
 	if err != nil {
 		return "", err
@@ -2481,7 +2489,7 @@ func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, mac
 			head += " · archived_at=" + c.ArchiveChangedAt.UTC().Format(time.RFC3339)
 		}
 	}
-	return transcriptText(head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items), nil
+	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items, opts), nil
 }
 
 // formatArchiveSourceText renders a concise, machine- and model-readable provenance summary for archived sessions.
@@ -2650,7 +2658,6 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
 }
 
-// askUserCall is what ask_user is called with.
 type askUserCall struct {
 	Questions []struct {
 		Question    string                 `json:"question"`
@@ -2658,15 +2665,14 @@ type askUserCall struct {
 		MultiSelect bool                   `json:"multiSelect"`
 		Options     []proto.QuestionOption `json:"options"`
 	} `json:"questions"`
-	// Wait false: the card goes up and the tool returns at once (ask_later.go). Unset is true.
-	Wait          *bool  `json:"wait"`
-	DecisionScope string `json:"decision_scope"`
-	WhyOwner      string `json:"why_owner"`
-	OwnerAction   string `json:"owner_action"`
+	Wait          *bool                `json:"wait"` // Unset waits for an answer.
+	DecisionScope string               `json:"decision_scope"`
+	WhyOwner      string               `json:"why_owner"`
+	OwnerAction   string               `json:"owner_action"`
+	ContextView   wire.ContextViewJSON `json:"context_view,omitempty"`
 }
 
-// parseAskUserArgs reads and checks an ask_user call as of now: questions, the decision rights and the deadline. The
-// notify judgment evaluation reads the model's calls with it too.
+// parseAskUserArgs validates question tool calls for the manager and notify judgment evaluation.
 func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da askDeadlineArgs, deadline askDeadline, err error) {
 	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
 		return a, da, deadline, fmt.Errorf("questions are required")
@@ -2703,6 +2709,13 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	}
 	if proto.HasDuplicateQuestionText(asked) {
 		return a, da, deadline, i18n.Err("hub-hub.duplicate_question")
+	}
+	if string(a.ContextView) == "null" {
+		a.ContextView = nil
+	} else if len(a.ContextView) != 0 {
+		if _, a.ContextView, err = wire.ParseContextView(a.ContextView); err != nil {
+			return a, da, deadline, fmt.Errorf("context_view: %w", err)
+		}
 	}
 	return a, da, deadline, nil
 }

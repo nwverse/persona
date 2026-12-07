@@ -65,7 +65,21 @@ export interface UserMessage {
   beforeCompact?: boolean;
   /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
   retiredSegment?: boolean;
+  /** Persona passed it to an Agent that holds another conversation's task (parseUserText, #24254). */
+  side?: SideRequest;
 }
+
+/** A message the hub wrapped as a side conversation (server/internal/prompts/assistant/side_conversation.md): a separate
+ *  request to an Agent that holds another conversation's task. `note` is what the hub told the Agent about it ("" when
+ *  the text carries only the marker). */
+export interface SideRequest {
+  note: string;
+}
+
+/** The context kind of the hub's side-conversation note, and its standalone marker (prompts/message_source.go reads
+ *  either as a side conversation). The marker is for the Agent and is never drawn, wherever it is in the text. */
+export const SIDE_REQUEST_KIND = "side-conversation";
+const SIDE_MARKER = /<persona-side-conversation\s*\/>[^\S\n]*\n?/g;
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
 export interface AttachedFile {
@@ -247,14 +261,20 @@ export function isInterjectContext(attrs: { kind?: string; title?: string }): bo
   return (attrs.kind ?? "context") === "context" && attrs.title === INTERJECT_TITLE;
 }
 
-export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[] } {
+export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[]; side?: SideRequest } {
   const contexts: Context[] = [];
+  let side: SideRequest | undefined;
   const files: AttachedFile[] = [];
   const photos: string[] = [];
   let text = replaceContextBlocks(withoutViewErrors(raw), (block) => {
     const { kind, title, url, ...rest } = tagAttrs(block.attrs);
     if (kind === "skill-instructions" || isInterjectContext({ kind, title })) return "";
     const words = unescapeContextBody(block.body).trim();
+    // the hub's note for the Agent: the bubble's label says what it means, never a quote the owner picked
+    if (kind === SIDE_REQUEST_KIND) {
+      side = { note: side?.note || words };
+      return "";
+    }
     contexts.push({ kind: kind ?? "context", title, url, text: kind === "forward" ? splitInlineTrailer(words).text : words, ...(Object.keys(rest).length ? { attrs: rest } : {}) });
     return "";
   });
@@ -279,7 +299,14 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
     })
     .replace(/\[Image #\d+\]\s?/g, "")
     .trim();
-  return { ...splitInlineTrailer(text), contexts, files, photos };
+  if (text.includes("<persona-side-conversation")) {
+    const bare = text.replace(SIDE_MARKER, "");
+    if (bare !== text) {
+      side ??= { note: "" };
+      text = bare.trim();
+    }
+  }
+  return { ...splitInlineTrailer(text), contexts, files, photos, ...(side ? { side } : {}) };
 }
 
 function isUserMessage(i: Item) {
@@ -288,8 +315,11 @@ function isUserMessage(i: Item) {
 
 /** A runtime can replay one accepted input under a new transcript record. Keep its latest record for display,
  *  without deleting the earlier work or treating equal words from distinct sends as the same input. All blocks
- *  of a record stay together; a queued record may also contain separate sends with their own client IDs. */
-function withoutReplayedInputs(items: Item[]): Item[] {
+ *  of a record stay together; a queued record may also contain separate sends with their own client IDs.
+ *  A message Claude Code took back before answering it (Item.withdrawn, #24231) is left out too: the model never had it,
+ *  so it is neither a sent message nor the start of a turn that waits for a reply. Its items stay in the transcript. */
+function withoutReplayedInputs(all: Item[]): Item[] {
+  const items = all.some((it) => it.withdrawn) ? all.filter((it) => !it.withdrawn) : all;
   const records = new Map<string, string>();
   for (const it of items) {
     if (isUserMessage(it) && it.client_msg_id && !injectedOf(it)) records.set(it.client_msg_id, it.id.split("#")[0]);
@@ -356,6 +386,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
           if (sw) cur.engineSwitch ??= sw;
           else cur.user!.contexts.push(c);
         }
+        if (p.side && !cur.user!.side?.note) cur.user!.side = p.side;
         if (p.files.length) cur.user!.files = [...(cur.user!.files ?? []), ...p.files];
         if (p.photos.length) cur.user!.photos = [...new Set([...(cur.user!.photos ?? []), ...p.photos])];
       }
@@ -1303,6 +1334,37 @@ export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
   const last = lines.at(-1);
   if (!last || last.kind !== "segment" || !last.seg.emptyResponse) return lines;
   return [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }];
+}
+
+/** The key a top-level segment's emptyResponse is confirmed under: the line and the message it answers. */
+export function emptyResponseKey(line: ChatLine): string | undefined {
+  if (line.kind !== "segment" || !line.seg.emptyResponse || !line.seg.user) return undefined;
+  return `${line.id}|${line.seg.user.id}`;
+}
+
+/** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended
+ *  without their reply in hand. They need not be the last line: a new message sent, queued or worked on right after
+ *  pushes an unconfirmed turn up the timeline before its reply has been read. */
+export function unconfirmedEmptyResponses(lines: ChatLine[], unconfirmed: (userId: string) => boolean): string[] {
+  const keys: string[] = [];
+  for (const line of lines) {
+    const key = emptyResponseKey(line);
+    if (key && line.kind === "segment" && unconfirmed(line.seg.user!.id)) keys.push(key);
+  }
+  return keys;
+}
+
+/** Clears emptyResponse on the top-level segments whose key is in `keys` while their confirming read is in flight. */
+export function withoutEmptyResponses(lines: ChatLine[], keys: ReadonlySet<string>): ChatLine[] {
+  if (!keys.size) return lines;
+  let changed = false;
+  const out = lines.map((line) => {
+    const key = emptyResponseKey(line);
+    if (!key || !keys.has(key) || line.kind !== "segment") return line;
+    changed = true;
+    return { ...line, seg: { ...line.seg, emptyResponse: undefined } };
+  });
+  return changed ? out : lines;
 }
 
 /** Several recaps in a row (nothing else between) are one line, keeping the first one's id. */

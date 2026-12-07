@@ -99,7 +99,9 @@ func (s *Service) triageInbox(ctx context.Context) {
 				defer func() { <-sem }()
 				if w := s.triage(ctx, it); w != nil {
 					// Undone, the item is untriaged again: the next pass asks the model again.
-					s.saveWrites(ctx, []*inboxWrite{w}, "its triage")
+					if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its triage"); !failed[it.ID] {
+						s.reconcileItemExternalEntityState(ctx, it)
+					}
 				}
 			}(it)
 		}
@@ -846,7 +848,8 @@ func replySendID(id, text, clientID string, changes []DocChange, mentions ...Inb
 func replyInDoubt(err error) bool {
 	var re *rpc.Error
 	return errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &re) && re.Code == assistantwire.CodeAssistantInDoubt
+		errors.As(err, &re) && (re.Code == assistantwire.CodeAssistantInDoubt ||
+			re.Code == assistantwire.CodeChannelSendInDoubt || re.Code == "delivery_unknown" || nodeDelivered(err) == "unknown")
 }
 
 // replyInboxFrom sends text as the user's reply to the item's source — in the Feishu chat, a document's comments, a

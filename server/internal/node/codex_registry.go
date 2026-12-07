@@ -630,9 +630,9 @@ func (n *Node) runCodex(ctx context.Context) {
 	}
 }
 
-// registerRollouts registers the rollouts rollouts(home) lists, with home resolved once for all of them.
-func (n *Node) registerRollouts(home string) {
-	list := rollouts(home)
+// registerRollouts registers the home index run's rollouts, with home resolved once for all of them.
+func (n *Node) registerRollouts(home string, run *codexHomeRun) {
+	list, _, _ := scanRollouts(home, nil, run)
 	if len(list) == 0 {
 		return
 	}
@@ -745,8 +745,11 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. It lives for one pass of one
 // caller, so nothing in it is shared or needs invalidating. A nil pass looks everything up each time.
 type codexListPass struct {
-	unavailable      map[string]bool          // previously observed rows whose filesystem is unavailable on this pass
-	unavailableHomes map[string]bool          // Codex homes whose index or rollout cache mutex was unavailable on this pass
+	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
+	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
+	refreshingHomes  map[string]bool             // homes where a rollout lookup may have used a completed snapshot
+	rolloutSnapshots map[string]*rolloutSnapshot // completed rollouts pinned while a home index scan is still running
+	index            *codexHomeIndex
 	liveRows         map[string]proto.Session // healthy live Codex pane rows observed on this pass, for stall fallback
 	real             map[string]string        // directory → realPath
 	stats            map[string]codexStat     // rollout path → os.Stat
@@ -765,8 +768,10 @@ type codexListPass struct {
 	apps map[string]*codexAppState
 	// looks is the missLook by Codex home that rolloutPathIn checks each thread with no rollout against.
 	looks map[string]*missLook
-	// titles is session_index.jsonl titles by Codex home, loaded once per pass instead of stat'ing per row.
-	titles map[string]map[string]string
+	// titles pins the published title snapshot for each Codex home used by this pass.
+	titles map[string]*threadTitleSnapshot
+	// checkedRolloutPaths records the homes checked before following an already known rollout path.
+	checkedRolloutPaths map[string]bool
 	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
 	// probe for a row sessionListIn already knows belongs to another agent. Nil/untagged ids keep the probe.
 	agentKinds map[string]string
@@ -777,18 +782,71 @@ type codexListPass struct {
 	liveClaudeByID map[string]claudeProc
 }
 
-func (p *codexListPass) markHomeUnavailable(home string) {
-	if p == nil || home == "" {
+func (p *codexListPass) markHomeUnavailable(home string, failure codexHomeFailure) {
+	if p == nil || home == "" || p.unavailableHomes[home] {
 		return
 	}
 	if p.unavailableHomes == nil {
 		p.unavailableHomes = make(map[string]bool)
 	}
 	p.unavailableHomes[home] = true
+	p.index.logUnavailable(home, failure)
 }
 
 func (p *codexListPass) homeUnavailable(home string) bool {
 	return p != nil && home != "" && p.unavailableHomes[home]
+}
+
+func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) codexHomeFailure {
+	if p == nil || refresh == nil {
+		return codexHomeFailure{reason: codexHomeCacheBusy}
+	}
+	if refresh.previous == nil {
+		return codexHomeFailure{reason: codexHomeNoRolloutSnapshot, refresh: refresh}
+	}
+	if failure := p.index.rolloutSnapshotFailure(home, refresh); failure.reason != "" {
+		return failure
+	}
+	p.markRefreshingRollouts(home, refresh.titles)
+	return codexHomeFailure{}
+}
+
+func (p *codexListPass) markRefreshingRollouts(home string, titles *threadTitleSnapshot) {
+	if p.refreshingHomes == nil {
+		p.refreshingHomes = make(map[string]bool)
+	}
+	p.refreshingHomes[home] = true
+	if _, ok := p.titles[home]; !ok {
+		p.titles[home] = titles
+	}
+}
+
+func (p *codexListPass) refreshingRollouts(home string) bool {
+	return p != nil && p.refreshingHomes[home]
+}
+
+// rolloutReadReady checks list readers that already have a rollout path and can skip the index lookup.
+func (p *codexListPass) rolloutReadReady(home string) bool {
+	if p == nil {
+		return true
+	}
+	if p.homeUnavailable(home) {
+		return false
+	}
+	if p.checkedRolloutPaths[home] {
+		return true
+	}
+	locked, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, p)
+	if locked != nil {
+		locked.mu.Unlock()
+	} else if snapshot == nil {
+		return false
+	}
+	if p.checkedRolloutPaths == nil {
+		p.checkedRolloutPaths = make(map[string]bool)
+	}
+	p.checkedRolloutPaths[home] = true
+	return true
 }
 
 // runtimeOf is the runtime session that names Codex thread as its conversation; the zero claim when none does.
@@ -807,7 +865,7 @@ type codexStat struct {
 func newCodexListPass() *codexListPass {
 	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, desktop: map[string]bool{},
 		desktopRun: map[string]bool{}, paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{},
-		looks: map[string]*missLook{}, desktopQueue: map[string]string{}}
+		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*threadTitleSnapshot{}}
 }
 
 func (p *codexListPass) realPath(dir string) string {
@@ -900,10 +958,23 @@ func (p *codexListPass) appState(home string) *codexAppState {
 	}
 	app, ok := p.apps[home]
 	if !ok {
-		app = loadCodexAppState(home)
+		if p.refreshingRollouts(home) {
+			if cached, ok := codexAppStates.Load(home); ok {
+				app = cached.(codexAppStateCache).state
+			}
+		} else {
+			app = loadCodexAppState(home)
+		}
 		p.apps[home] = app
 	}
 	return app
+}
+
+func (p *codexListPass) appThreads(home string) map[string]codexAppThread {
+	if p.refreshingRollouts(home) {
+		return cachedCodexAppThreads(home)
+	}
+	return codexAppThreads(home)
 }
 
 // missLook is newMissLook with each home's look taken once per pass, and again once it is a second old or a listing of
@@ -939,7 +1010,11 @@ func (p *codexListPass) paginatedThreadOf(src codexSource) (codexAppThread, bool
 	}
 	threads, ok := p.paginated[src.home]
 	if !ok {
-		threads = codexPaginatedThreads(src.home)
+		if p.refreshingRollouts(src.home) {
+			threads = cachedCodexPaginatedThreads(src.home)
+		} else {
+			threads = codexPaginatedThreads(src.home)
+		}
 		p.paginated[src.home] = threads
 	}
 	t, ok := threads[src.thread]
@@ -994,11 +1069,12 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	if pass == nil {
 		pass = newCodexListPass()
 	}
+	pass.index = &n.codices.index
 	cfg := n.codexInventory()
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
-		if !n.indexCodexHome(home, deadline) {
-			pass.markHomeUnavailable(home)
+		if ok, _, failure := n.codexListHomeStatus(home, deadline, pass); !ok {
+			pass.markHomeUnavailable(home, failure)
 		}
 	}
 	n.codices.mu.Lock()
@@ -1058,7 +1134,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			emitUnavailable(id, src)
 			continue
 		}
-		observed := src.path == "" && observation.fresh() && observation.status != ""
+		observed := src.path == "" && observation.fresh() && observation.status != "" && !n.codexSourceArchived(id, src, pass)
 		if !visible && !observed || n.isAssistantSessionIn(id, pass) || n.ownedAssistantSource(src.thread) {
 			continue
 		}
@@ -1114,7 +1190,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 				s.Title = title
 				untitled(&s, m)
 			}
-		} else if t, ok := codexAppThreadOf(src); ok {
+		} else if t, ok := codexAppThreadOfIn(src, pass); ok {
 			// A Codex App chat whose rollout is gone: its row in the App's database (codex_appdb.go).
 			if !n.sessionScopeAllows(t.Cwd) || identity.IsAssistantDir(t.Cwd) {
 				continue
@@ -1231,9 +1307,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 				s.Capabilities.AnswerQuestions = true
 				s.ReadOnlyReason = ""
 				if busUp {
-					n.codexDesktopEffortRow(&s, src, m) // codex_desktop_effort.go
+					n.codexDesktopEffortRowIn(&s, src, m, pass)
 				} else if s.Model == "" {
-					if app := codexAppThreads(src.home)[src.thread]; app.Model != "" {
+					if app := pass.appThreads(src.home)[src.thread]; app.Model != "" {
 						s.Model = app.Model
 						if s.Effort == "" {
 							s.Effort = app.Effort
@@ -1254,7 +1330,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			s.AgentName, s.AgentSurface = "Codex CLI", transcript.SurfaceCLI
 		}
 		if !nativeQueueRead[src.home] {
-			nativeQueues[src.home], _ = codexNativeQueue(src.home)
+			if !pass.refreshingRollouts(src.home) {
+				nativeQueues[src.home], _ = codexNativeQueue(src.home)
+			}
 			nativeQueueRead[src.home] = true
 		}
 		if queues := nativeQueues[src.home]; queues != nil {

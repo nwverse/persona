@@ -148,6 +148,7 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
                 }
             }
         } },
+        review = review?.inGroup(names),
     )
 }
 
@@ -303,6 +304,7 @@ internal fun MachineManagement.inGroup(names: GroupNames): MachineManagement {
         override suspend fun reconnect(machineId: String) = source.reconnect(names.rawMachine(machineId))
         override suspend fun startLinkSwitch(machineId: String) = source.startLinkSwitch(names.rawMachine(machineId))
         override suspend fun rename(machineId: String, name: String) = source.rename(names.rawMachine(machineId), name)
+        override suspend fun remove(machineId: String) = source.remove(names.rawMachine(machineId))
         override suspend fun deploy(machineId: String) = source.deploy(names.rawMachine(machineId))
         override suspend fun herdr(machineId: String) = source.herdr(names.rawMachine(machineId))
         override suspend fun startHerdr(machineId: String) = source.startHerdr(names.rawMachine(machineId))
@@ -385,6 +387,7 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))
         override suspend fun archiveConversation(session: SessionKey) = source.archiveConversation(names.raw(session))
         override suspend fun unarchiveConversation(session: SessionKey) = source.unarchiveConversation(names.raw(session))
+        override suspend fun deleteConversation(session: SessionKey) = source.deleteConversation(names.raw(session))
         override suspend fun setConversationTags(session: SessionKey, tags: List<String>) = source.setConversationTags(names.raw(session), tags)
         override suspend fun archivedConversations() = source.archivedConversations().map(names::session)
         override suspend fun searchChats(query: String, limit: Int) = source.searchChats(query, limit)?.let { answer ->
@@ -468,6 +471,8 @@ internal fun AssistantConversations.inGroup(names: GroupNames, scope: CoroutineS
         override suspend fun refresh() = source.refresh()
         override suspend fun updateRecentTaskChats(value: Boolean?) = source.updateRecentTaskChats(value)
         override suspend fun recentTaskChatsUpdater() = source.recentTaskChatsUpdater()
+        override suspend fun beginConversationArchive(session: SessionKey, archived: Boolean) =
+            source.beginConversationArchive(names.raw(session), archived)
         override suspend fun startConversation() = names.key(source.startConversation())
         override suspend fun startConversation(launcher: String) = names.key(source.startConversation(launcher))
         override suspend fun startConversation(pick: persona.core.contracts.ModelPick) = names.key(source.startConversation(pick))
@@ -575,6 +580,28 @@ internal fun PortOpener.inGroup(names: GroupNames): PortOpener {
         override suspend fun open(machineId: String, port: Int, path: String, secure: Boolean, listed: Boolean) =
             source.open(names.rawMachine(machineId), port, path, secure, listed)
         override suspend fun probe(machineId: String, port: Int) = source.probe(names.rawMachine(machineId), port)
+    }
+}
+
+internal fun ReviewApi.inGroup(names: GroupNames): ReviewApi {
+    if (names.plain) return this
+    val source = this
+    return object : ReviewApi {
+        override suspend fun getSessionReviewState(machine: String, session: String) =
+            source.getSessionReviewState(names.rawMachine(machine), session)
+        override suspend fun startSessionReview(machine: String, session: String, request: SessionReviewRequest) =
+            source.startSessionReview(names.rawMachine(machine), session, request)
+        override suspend fun getSecondOpinionStatus(manager: String?) =
+            source.getSecondOpinionStatus(manager)
+        override suspend fun requestSecondOpinion(request: SecondOpinionRequest, manager: String?) =
+            source.requestSecondOpinion(
+                request.copy(
+                    draftTasks = request.draftTasks?.map { task ->
+                        task.copy(machine = task.machine.takeIf(String::isNotBlank)?.let(names::rawMachine).orEmpty())
+                    },
+                ),
+                manager,
+            )
     }
 }
 
