@@ -3,6 +3,7 @@ package hub
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -635,8 +636,7 @@ func TestArtifactsInteractionResolveAutoUpdateBoundariesAndCrossOwner(t *testing
 	}
 	tokA, _ := makeEnrolled(subA.Subject)
 	tokB, _ := makeEnrolled(subB.Subject)
-	watchRaw := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_watch", Name: "watch", Kind: "watch", Role: roleAnswer}, hashToken(watchRaw))
+	watchRaw := artifactTestDevice(t, store, db.DeviceToken{Name: "watch", Kind: "watch", Role: roleAnswer})
 
 	// Bind assistant manager to Owner A.
 	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: "assistant"}, hashToken("asst-bus-tok-"+randomHex(4))); err != nil {
@@ -844,8 +844,7 @@ func TestArtifactsAdminTokenlessPauseForceOfflineAndLogMasking(t *testing.T) {
 	}
 
 	// Publish one site as human owner.
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_adm_test", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	draftReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=SecretLinkSite", strings.NewReader("<!doctype html><html><body>Live</body></html>"))
 	draftReq.Host = "app.example.com"
 	draftReq.Header.Set("Authorization", "Bearer "+humanTok)
@@ -1019,8 +1018,7 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 	h.public.id = randomToken()
 	h.public.mu.Unlock()
 
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_quota", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	postDraft := func(html string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=Q", strings.NewReader(html))
 		req.Host = "app.example.com"
@@ -1092,8 +1090,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	center.mesh.group = meshGroup{Center: "center-hub", Term: 1}
 
 	// Publish one site on center Hub.
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_mesh_1", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	draftReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=MeshSite", strings.NewReader("<!doctype html><html><body>FromCenter</body></html>"))
 	draftReq.Host = "app.example.com"
 	draftReq.Header.Set("Authorization", "Bearer "+humanTok)
@@ -1199,4 +1196,22 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	if aw.Code != http.StatusConflict || !strings.Contains(aw.Body.String(), "member_hub") {
 		t.Fatalf("member admin artifacts = %d body=%s, want 409 member_hub", aw.Code, aw.Body.String())
 	}
+}
+
+// artifactTestDevice stores a device token for this test under a fresh id, fails the test if it cannot, and revokes it
+// when the test ends; it returns the bearer token. The tests share one database across runs (go test -count=N), so a
+// fixed id would collide with the token an earlier run left and, with the error dropped, the new bearer would get a 401.
+func artifactTestDevice(t *testing.T, store *db.DB, tok db.DeviceToken) string {
+	t.Helper()
+	tok.ID = "dev_" + randomHex(6)
+	raw := "jd_" + randomToken()
+	if err := store.CreateDeviceToken(t.Context(), tok, hashToken(raw)); err != nil {
+		t.Fatalf("CreateDeviceToken(%s): %v", tok.ID, err)
+	}
+	t.Cleanup(func() {
+		if _, err := store.RevokeDeviceToken(context.Background(), tok.ID); err != nil {
+			t.Errorf("RevokeDeviceToken(%s): %v", tok.ID, err)
+		}
+	})
+	return raw
 }
