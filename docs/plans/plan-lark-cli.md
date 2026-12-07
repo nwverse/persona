@@ -220,9 +220,9 @@ Audience: Assistant users who run scripts, and Agents users diagnosing permissio
 whole-script Lark approval merely because its interpreter is opaque. A prepared Assistant process receives a PATH
 shim and a process/session-scoped node approval address. Each invocation sends actual argv and cwd to the node;
 the node selects the configured binary/profile, applies the existing ordered rules and risk/action classification,
-and returns permission before the shim executes. Reads and configured `allow` rules run without a Lark card;
-every other write still asks, including ordinary document updates, bot and user sends, deletion, high-risk and
-unknown operations, even in bypass (#22539). Space and remote
+and returns permission before the shim executes. Reads and applicable configured `allow` rules run without a
+Lark card. Bypass mode also allows ordinary writes and supported bot sends (#24982). Sends as the user,
+deletion, high-risk and unknown operations still require approval by default. Space and remote
 write confirmations, explicit rule denials and Inbox origin restrictions remain authoritative. Native runtime
 permissions for running the surrounding script are separate. Old/unprepared processes retain static checks.
 
