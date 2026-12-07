@@ -85,6 +85,8 @@ import PersonaWire
             ("an Orca chat", [orcaChat], "orca", "orca"),
             ("Tern", [session("a", pane: "tern:5", kind: "tern")], "tern", "tern"),
             ("botmux: no space kind", [session("a", pane: "botmux:x", kind: nil)], nil, "botmux"),
+            ("a companion conversation and a pane with no space kind", [companion, session("a", pane: "botmux:x", kind: nil)],
+             "agy", "botmux"),
             ("a plain directory", [session("a", pane: nil, kind: "directory")], "directory", "directory"),
         ]
         for c in cases {
@@ -95,6 +97,10 @@ import PersonaWire
         }
         #expect(NodeMenu.spaceItems(group([companion, session("a")]), abilities: .fallback("herdr"))
                     == NodeMenu.SpaceItems(runHere: true, newWorktree: true, git: true), "the workspace's herdr items")
+        // As the menus read them: the host's remembered abilities, else its kind's fallback (none remembered for this computer).
+        let unread = SpaceGroup(id: "nodemenu-24961/w1", machineID: "nodemenu-24961", spaceID: "w1", name: "app", index: 0,
+                                sessions: [companion, session("a")])
+        #expect(NodeMenu.spaceItems(unread) == NodeMenu.SpaceItems(runHere: true, newWorktree: true, git: true))
     }
 
     /// Both new tabs of a space (its page, a chat's tab list) open in its workspace on the space's host (#24961).
