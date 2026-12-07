@@ -230,7 +230,7 @@
           "external_event",
           "date"
         ],
-        "description": "parked (req); someone_else: wake_on"
+        "description": "parked (req); someone_else: prefer wake_on"
       },
       "until": {
         "type": "string",
@@ -609,7 +609,7 @@
             "description": "exact lark-cli ids"
           }
         },
-        "description": "parked: watch polls state; wake_on for replies"
+        "description": "parked: watch polls; wake_on for replies"
       }
     }
   }

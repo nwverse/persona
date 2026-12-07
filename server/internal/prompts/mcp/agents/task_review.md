@@ -110,7 +110,7 @@ Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/defe
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked (req); someone_else: wake_on"
+      "description": "parked (req); someone_else: prefer wake_on"
     },
     "until": {
       "type": "string",
@@ -277,7 +277,7 @@ Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/defe
           "description": "exact lark-cli ids"
         }
       },
-      "description": "parked: watch polls state; wake_on for replies"
+      "description": "parked: watch polls; wake_on for replies"
     }
   }
 }
