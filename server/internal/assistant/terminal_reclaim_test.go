@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -15,7 +16,16 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	row.UpdatedAt = now.Add(-time.Hour)
 	ft.d.setSessions("mac", []proto.Session{row})
 	allowed := func() bool {
-		return ft.s.terminalReclaimAllowed(t.Context(), "mac", q, now)
+		raw, err := json.Marshal(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, handled, err := ft.s.NodeRequest(t.Context(), "mac", assistantwire.NodeTerminalReclaim, raw)
+		reply, ok := out.(assistantwire.TerminalReclaimReply)
+		if err != nil || !handled || !ok {
+			t.Fatalf("reclaim request: handled=%v, reply=%v, err=%v", handled, out, err)
+		}
+		return reply.Allowed
 	}
 	if !allowed() {
 		t.Fatal("old session without a task or pending interaction must be eligible")
