@@ -173,41 +173,13 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		body       string
 		wantReason string
 	}{
-		{
-			name:       "non-agy claude launcher",
-			body:       `{"task":{"machine":"box"},"caller":{"launcher":"claude"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`,
-			wantReason: agyModeIgnoredNonAgy,
-		},
-		{
-			name:       "non-agy codex launcher",
-			body:       `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-			wantReason: agyModeIgnoredNonAgy,
-		},
-		{
-			name:       "origin:inbox blocked for teamwork",
-			body:       `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-			wantReason: agyModeIgnoredOriginInbox,
-		},
-		{
-			name:       "origin:inbox blocked for boost",
-			body:       `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy","agy_mode":"goal"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`,
-			wantReason: agyModeIgnoredOriginInbox,
-		},
-		{
-			name:       "guest session blocked",
-			body:       `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`,
-			wantReason: agyModeIgnoredGuestSession,
-		},
-		{
-			name:       "research work_mode blocks teamwork",
-			body:       `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-			wantReason: agyModeIgnoredReadonly,
-		},
-		{
-			name:       "lightweight workload blocks teamwork",
-			body:       `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-			wantReason: agyModeIgnoredLightweight,
-		},
+		{name: "non-agy claude launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"claude"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredNonAgy},
+		{name: "non-agy codex launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredNonAgy},
+		{name: "origin:inbox blocked for teamwork", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredOriginInbox},
+		{name: "origin:inbox blocked for boost", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy","agy_mode":"goal"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredOriginInbox},
+		{name: "guest session blocked", body: `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredGuestSession},
+		{name: "research work_mode blocks teamwork", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredReadonly},
+		{name: "lightweight workload blocks teamwork", body: `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredLightweight},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -229,16 +201,8 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string
 	}{
-		{
-			name: "research allows goal",
-			body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"goal"}}]}}`,
-			want: "goal",
-		},
-		{
-			name: "heavy writable allows teamwork",
-			body: `{"task":{"machine":"box","workload":"heavy"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`,
-			want: "teamwork",
-		},
+		{name: "research allows goal", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"goal"}}]}}`, want: "goal"},
+		{name: "heavy writable allows teamwork", body: `{"task":{"machine":"box","workload":"heavy"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, want: "teamwork"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -453,46 +417,12 @@ func TestAgyModeByteZeroInjectionMultilineDedupAndAgentStart(t *testing.T) {
 		wantPrefix string
 		forbid     []string
 	}{
-		{
-			name:       "multiline boost preserves exact body at byte 0",
-			mode:       "boost",
-			prompt:     multiline,
-			wantPrefix: "/boost " + multiline,
-		},
-		{
-			name:       "multiline teamwork preserves exact body at byte 0",
-			mode:       "teamwork",
-			prompt:     multiline,
-			wantPrefix: "/teamwork " + multiline,
-		},
-		{
-			name:       "already starts with /boost no duplicate",
-			mode:       "boost",
-			prompt:     "/boost existing instructions\nline 2",
-			wantPrefix: "/boost existing instructions\nline 2",
-			forbid:     []string{"/boost /boost"},
-		},
-		{
-			name:       "already starts with leading spaces + /goal no duplicate by teamwork",
-			mode:       "teamwork",
-			prompt:     "  \t/goal keep going\nline 2",
-			wantPrefix: "/goal keep going\nline 2",
-			forbid:     []string{"/teamwork /goal", "/teamwork  "},
-		},
-		{
-			name:       "already starts with another slash command /plan no duplicate",
-			mode:       "boost",
-			prompt:     "/plan outline first\nline 2",
-			wantPrefix: "/plan outline first\nline 2",
-			forbid:     []string{"/boost /plan"},
-		},
-		{
-			name:       "empty prompt never builds bare /boost",
-			mode:       "boost",
-			prompt:     "   \n\t ",
-			wantPrefix: "",
-			forbid:     []string{"/boost"},
-		},
+		{name: "multiline boost preserves exact body at byte 0", mode: "boost", prompt: multiline, wantPrefix: "/boost " + multiline},
+		{name: "multiline teamwork preserves exact body at byte 0", mode: "teamwork", prompt: multiline, wantPrefix: "/teamwork " + multiline},
+		{name: "already starts with /boost no duplicate", mode: "boost", prompt: "/boost existing instructions\nline 2", wantPrefix: "/boost existing instructions\nline 2", forbid: []string{"/boost /boost"}},
+		{name: "already starts with leading spaces + /goal no duplicate by teamwork", mode: "teamwork", prompt: "  \t/goal keep going\nline 2", wantPrefix: "/goal keep going\nline 2", forbid: []string{"/teamwork /goal", "/teamwork  "}},
+		{name: "already starts with another slash command /plan no duplicate", mode: "boost", prompt: "/plan outline first\nline 2", wantPrefix: "/plan outline first\nline 2", forbid: []string{"/boost /plan"}},
+		{name: "empty prompt never builds bare /boost", mode: "boost", prompt: "   \n\t ", wantPrefix: "", forbid: []string{"/boost"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := agyDefaultsHub(t)
