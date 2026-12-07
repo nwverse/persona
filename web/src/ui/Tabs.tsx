@@ -47,7 +47,7 @@ export function nextEnabled(i: number, key: string, disabled: readonly boolean[]
   return undefined;
 }
 
-// The look in one place (the owner's choice between an underline and the filled pill is still open, #24539).
+// The look in one place: an underline under the chosen tab, the owner's choice over a filled pill (#24539).
 const LOOK = {
   row: "flex w-full min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2",
   // the hairline under the tabs, beneath the row that scrolls, so the chosen tab's bar sits on it
