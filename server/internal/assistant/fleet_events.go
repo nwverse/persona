@@ -387,10 +387,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
-		if err == nil {
-			if msg := cardreceipt.DenyResolution(s.lang(ctx), p.Interaction.Kind, &r); msg != "" {
-				r.ReceiptMessage = msg
-			}
+		if err == nil && msg := cardreceipt.DenyResolution(s.lang(ctx), p.Interaction.Kind, &r); msg != "" {
+			r.ReceiptMessage = msg
 		}
 		return r, true, err
 	case assistantwire.MethodCloseoutCheck: // a turn that did work ends without a closeout (agents_closeout.go)

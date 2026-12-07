@@ -87,19 +87,15 @@ type a2aTaskView struct {
 	WaitingReason  string                           `json:"waiting_reason,omitempty"`
 	Notices        []assistantwire.LaunchNoticeWire `json:"notices,omitempty"`
 	LaunchNote     string                           `json:"launch_note,omitempty"`
-	// Capability and PermissionMode echo the unified resolved level and the concrete legacy mode the launch
-	// snapshot projects, so the dispatching conversation sees what the child runs at (X3/G20).
+	// Capability/PermissionMode echo the resolved level and concrete legacy mode the child runs at (X3/G20).
 	Capability     string `json:"capability,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
 }
 
 func (t *a2aTask) view() a2aTaskView {
 	out := a2aTaskView{ID: t.ID, Context: t.Context, Source: t.source(), Target: t.target(), State: t.State, Queued: t.State == a2aQueued, Events: t.Events, Disconnected: t.Disconnected}
-	if t.Launch != nil && t.Launch.Resolved != nil {
-		out.Capability, out.PermissionMode = t.Launch.Resolved.Capability, t.Launch.Resolved.LegacyMode
-		if len(t.Launch.Resolved.Notices) > 0 {
-			out.Notices = t.Launch.Resolved.Notices
-		}
+	if r := t.Launch; r != nil && r.Resolved != nil {
+		out.Capability, out.PermissionMode, out.Notices = r.Resolved.Capability, r.Resolved.LegacyMode, r.Resolved.Notices
 	}
 	if !a2aTerminal(t.State) {
 		for i := len(t.Events) - 1; i >= 0; i-- {

@@ -571,9 +571,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	if t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != "" && !t.Readonly {
-		// X3/G20: an explicit WRITABLE caller mode survives the allow-all absorption seam. Read-only tasks keep
-		// the deliberate readonly-ceiling normalization plus the Claude/Codex Allow-all delivery promotion in the
-		// settlement switch below (G19 already refuses prompt-only runtimes such as agy at resolution).
+		// X3/G20: an explicit writable caller mode survives allow-all absorption; read-only tasks keep the ceiling settlement below.
 		t.preservePermission = true
 	}
 	t.Model = resolved.EffectiveModel()
@@ -584,7 +582,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		case t.Readonly:
 			// Allow all and the first message's constraint, as for Claude Code: agy's ACP plan mode prompts on every
 			// Bash call (including read-only inspection commands), stalling autonomous tasks. Codex keeps plan.
-			// G19 refuses prompt-only runtimes such as agy at resolution before the start reaches this seam.
 			if fit.AllowAll() {
 				t.Permission = "bypassPermissions"
 			}

@@ -7,6 +7,7 @@
 package dispatchcap
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -68,4 +69,28 @@ func FailClosedReadonly(promptOnlyOrUnsupported bool) bool {
 // canonical level projected by capabilityadapt.ResolvedLevel from the resolved wire.
 func NonTaskPlanReadonly(origin, level string) bool {
 	return origin != "task_plan" && level == "readonly"
+}
+
+// LevelOf projects a resolved-launch wire's canonical level; the root injects capabilityadapt.ResolvedLevel so
+// this library stays free of the capability adapter package.
+type LevelOf func(capability, legacyMode string) string
+
+// CustodyRowPromotesReadonly interprets one custody resolved-launch JSON row for the X1/G4 promotion.
+func CustodyRowPromotesReadonly(origin string, resolvedLaunchJSON []byte, levelOf LevelOf) bool {
+	if origin == "task_plan" || len(resolvedLaunchJSON) == 0 || levelOf == nil {
+		return false
+	}
+	var w assistantwire.ResolvedLaunchWire
+	if json.Unmarshal(resolvedLaunchJSON, &w) != nil {
+		return false
+	}
+	return NonTaskPlanReadonly(origin, levelOf(w.Capability, w.LegacyMode))
+}
+
+// LinkPromotesReadonly interprets an in-memory subagent link's resolved launch for the X1/G4 promotion.
+func LinkPromotesReadonly(origin string, resolved *assistantwire.ResolvedLaunchWire, levelOf LevelOf) bool {
+	if resolved == nil || levelOf == nil {
+		return false
+	}
+	return NonTaskPlanReadonly(origin, levelOf(resolved.Capability, resolved.LegacyMode))
 }

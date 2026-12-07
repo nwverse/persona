@@ -455,8 +455,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 		if fitOK {
-			// X3/G20: an explicit caller-named mode is authoritative and must not be absorbed into bypass; a
-			// readonly task's CallerPermission is empty so its readonly settlement still applies.
+			// X3/G20: an explicit caller-named mode is authoritative and is not absorbed into bypass; readonly tasks have empty CallerPermission so their settlement still applies.
 			callerNamedMode := t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != ""
 			if !t.preservePermission && !callerNamedMode {
 				switch {

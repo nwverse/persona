@@ -236,11 +236,8 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 	// Mirror applyStartPreset before the real resolve: a matched rule clears blank caller launch fields even when it
 	// offers only extras. With no matching rule the raw caller fields stay, exactly as startTaskAgent leaves them.
 	rawEffort := effort
-	// Task permission (e.g. "plan") is the same readonly intent the real task_plan carries into resolution, so the
-	// illustrative resolve applies the G19 fail-closed gate exactly as a start would; the preview never advertises a
-	// launch the real dispatch would refuse.
-	previewTask := PlanTask{Machine: facts.Machine, Launcher: launcher, Model: model, Tier: tier,
-		Readonly: facts.Readonly, Permission: facts.Permission}
+	// Task permission (e.g. "plan") is the same readonly intent task_plan carries, so the preview resolve applies the G19 fail-closed gate.
+	previewTask := PlanTask{Machine: facts.Machine, Launcher: launcher, Model: model, Tier: tier, Readonly: facts.Readonly, Permission: facts.Permission}
 	if matched && !callerNamedLaunch {
 		previewTask.Launcher, previewTask.Model, previewTask.Tier = "", "", ""
 		rawEffort = strings.TrimSpace(effort)
