@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/host"
 )
 
 func TestLiveHerdrReclaimTail(t *testing.T) {
@@ -25,7 +25,6 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 		t.Fatalf("requires an empty disposable Herdr instance: %v", err)
 	}
 	n.hosts = herdrHosts(c)
-	h := n.hosts.Get(host.Herdr)
 	w, err := c.WorkspaceCreate(ctx, home, "persona-reclaim-workspace")
 	if err != nil {
 		t.Fatal(err)
@@ -35,19 +34,37 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := n.hosts.Ref(p.RootPane.ID)
-	if err := n.saveFinishedTerminalTail(ctx, h, ref, sidA); err != nil {
+	id := sidA
+	if err := c.PaneReportMetadata(ctx, ref.ID, "persona", map[string]*string{personaTabToken: &id}); err != nil {
 		t.Fatal(err)
+	}
+	start := time.Now()
+	for {
+		n.closeFinishedRound(ctx, time.Hour, start)
+		if _, ok := n.finishedSince[ref.String()]; ok {
+			break
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatal("fixture pane never became eligible")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Minute)); len(got) != 0 {
+		t.Fatalf("closed during grace period: %v", got)
+	}
+	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Hour)); len(got) != 1 || got[0] != ref.String() {
+		t.Fatalf("expected fixture pane to close: %v", got)
 	}
 	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("tail archive count %d: %v", len(files), err)
 	}
-	if err := h.(host.Organizer).Close(ctx, ref, w.Workspace.ID, p.Tab.ID); err != nil {
-		t.Fatal(err)
-	}
 	snap, err := c.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(snap.Panes) != 1 {
+		t.Fatalf("expected workspace's original pane to remain, got %d panes", len(snap.Panes))
 	}
 	for _, pane := range snap.Panes {
 		if strings.EqualFold(pane.PaneID, ref.ID) {
