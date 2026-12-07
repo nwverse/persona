@@ -968,7 +968,8 @@ struct AssistantActionBar: View {
                     }
                 } else if open == .needsYou {
                     // One shape for every Needs You row (as the web's since #24685): a waiting task and a start that failed
-                    // fold to their line too; opened, what it waits on, its Continue / Retry / Remove and Open Task.
+                    // fold to their line too; opened, what it waits on, its Continue / Retry / Remove (Mark Done on finished
+                    // work held for the owner's OK) and Open Task.
                     let lead = store.leadSession(todo)
                     opening(row.id, title: todo.title,
                             detail: activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting),
@@ -990,6 +991,16 @@ struct AssistantActionBar: View {
                                     .accessibilityIdentifier("action-tray.wait-line")
                             }
                             actions(todo, status: status, lead: lead)
+                            // finished work held for the owner's OK: nothing here approves it, Mark Done closes the task
+                            if todo.delivery?.waitsForOwner == true, todo.doneAt == nil, status != .interrupted {
+                                HStack(spacing: Theme.Space.s) {
+                                    Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
+                                    TrayMarkDone(todo: todo)
+                                }
+                                .font(Theme.Font.captionStrong)
+                                .padding(.horizontal, Theme.Space.m)
+                                .padding(.bottom, Theme.Space.s)
+                            }
                             HStack(spacing: Theme.Space.s) {
                                 Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
                                 Button {
@@ -1159,8 +1170,6 @@ struct AssistantActionBar: View {
         }
     }
 
-    /// What a row offers right under its words (#8237; the receipt card's buttons until then): Retry and Remove for a start
-    /// that failed, Continue for a turn the model service cut off (or a usage limit nothing continues by itself).
     /// A task row's mark: working, waiting, at its usage limit, cut off, starting, not started, else its state's.
     @ViewBuilder private func taskMark(status: AssistantEntries.Status, state: TaskState, activity: AssistantTrayActivity,
                                        starting: Bool) -> some View {
@@ -1186,6 +1195,8 @@ struct AssistantActionBar: View {
         }
     }
 
+    /// What a row offers right under its words (#8237; the receipt card's buttons until then): Retry and Remove for a start
+    /// that failed, Continue for a turn the model service cut off (or a usage limit nothing continues by itself).
     @ViewBuilder private func actions(_ todo: TodoItem, status: AssistantEntries.Status, lead: Session?) -> some View {
         let retry = status == .failed && store.state(todo) == .failed
         let invalid = TurnErrorReason.invalid(lead)
