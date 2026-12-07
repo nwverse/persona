@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,6 +71,10 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if slug == "" {
 		return "", nil
 	}
+	var delivered []proto.AssistantEntry
+	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
+	f := assembleFor{}
+	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
 	left := leaderProjectMemoryMax
 	seenNorm := map[string]bool{}
 	addLine := func(source, raw string) bool {
@@ -134,6 +139,9 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	}
 	var hits []matched
 	for idx, e := range visible {
+		if f.MemoryCheck && !memoryapp.Allows(e.Where, e.Who, e.When, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
+			continue
+		}
 		if checkDedup.Has(memoryExtensionIDPrefix+e.ID, normalizeMemoryLine(e.Text)) {
 			continue
 		}
@@ -150,6 +158,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	for _, h := range hits {
 		if addLine("project/"+slug+"/memory/"+h.entry.ID, h.entry.Text) {
 			dedup.Add(memoryExtensionIDPrefix+h.entry.ID, normalizeMemoryLine(h.entry.Text))
+			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + h.entry.ID), MemoryExtension: h.entry.Source})
 		}
 		if left == 0 {
 			break

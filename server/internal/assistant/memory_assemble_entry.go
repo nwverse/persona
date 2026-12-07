@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,29 +30,12 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 	return st
 }
 
-// entryTrackUnknown is the track of an entry whose track cannot be told (as track_kinds.go reads unknown information):
-// no conversation is of it and the registry knows no such track, so the entry is in no conversation's own track and
-// is not known.
+// entryTrackUnknown marks an entry whose track cannot be told: it is in no conversation's own track and not known.
 const entryTrackUnknown = "-"
 
-// memoryEntryUses is how usage sees each of entries (an infoUse), read for all of them at once:
-//
-//   - Its track (SourceTrack) is the one it was said in: the space of the conversation it names as its source, the
-//     space dimension of its scope until the entry type has one. An entry that states a track (OriginSpace) other
-//     than its conversation's is not known and takes the conversation's; one that states none (the main track, or a
-//     lookup that failed when it was written) whose conversation cannot be told now has no track it is used in as its
-//     own, and is not known. An entry naming no conversation keeps what it states ("" the main track).
-//   - Its categories are the ones it carries (Category) and its track's default categories, which everything from
-//     that track carries.
-//   - An entry that carries none was not tagged itself (nothing tags entries yet): it takes the categories the
-//     conversation it was said in was tagged with, whenever they are kept, and is known only when that conversation
-//     was tagged and none of its turns waits. Otherwise it is not known, so it is used as usual in its own track and
-//     taken for sensitive everywhere else.
-//   - With no model set up for info.tag nothing new is tagged: an entry then carries its track's default categories
-//     and those its conversation was tagged with before, as a conversation does (info_use.go), known when the track is
-//     registered and the conversation's categories could be read.
-//
-// An entry naming a category the manager does not know, or a track the registry does not, is not known.
+// memoryEntryUses classifies ledger entries for usage in one batch: their source track (the named conversation's
+// space, else OriginSpace), their own plus track-default categories, and the conversation tags/info-tag state for
+// untagged entries. An unknown category or track makes the entry not known; see info_use.go for the scene rules.
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
 	tagging := s.infoTagging(ctx)
 	type floor struct {
@@ -133,60 +117,42 @@ func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.Assistant
 	}
 }
 
-// The memory extension's entries are the assembler's second source, after the ledger's (#13532). The extension keeps
-// them in its own state and answers them through memory.entries once it declares memory_sources (#13586): each
-// carries the space it was first said in (origin_space, the slug, "" for the main space) and its categories
-// (categories). The extensions' manager reads them (memory_extension_source.go, the source Service.memoryExtension is
-// set to) and stops delivering that extension's text outlets directly; memoryExtensionUses is the rules they are held
-// to.
+// The memory extension is the assembler's second source (#13586): memory.entries supplies origin_space, categories,
+// standing/rank and the optional applicability triple; memoryExtensionUses applies the same scene rules as the ledger.
 
 // memoryExtensionIDPrefix starts the id of every entry of the memory extension as the assembler carries it, so a
 // to-do's brief tells them from the ledger's.
-const memoryExtensionIDPrefix = "memory-extension:"
+const memoryExtensionIDPrefix = memoryapp.ExtensionEntryIDPrefix
 
 // memoryExtensionEntry is an entry of the memory extension as a source hands it over.
 type memoryExtensionEntry struct {
-	ID   string
-	Text string
-	// OriginSpace is origin_space: the slug of the space the entry was first said in, "" the main space.
-	OriginSpace string
-	// Categories are the names in categories (health, finance, relationships, emotion, legal_id); none: general.
-	Categories []string
-	Tags       []string
-	// Facet is the extension's grouping, used only by explicit recall queries.
-	Facet string
-	// Standing is the extension's standing flag: it kept the entry in every conversation (always in context). Only
-	// a standing entry goes to a standing channel (memoryExtensionBatch.standingOnly); the others come in by relevance
-	// (their subjects or text) in a recall, a hand-off or the Inbox.
-	Standing bool
-	// Rank is the extension's importance rank (0..1000), used to order recall and entity-triggered matches.
-	Rank int
-	// Where, Who and When are the optional applicability triple decoded by memoryapp (H1); nil when the extension omits the blocks. Carried onto proto.AssistantEntry for the later H2 assembly check; never filtered here.
+	ID          string
+	Text        string
+	OriginSpace string   // origin_space slug, "" main
+	Categories  []string // information categories; none means general
+	Tags        []string
+	Facet       string // extension grouping for explicit recall
+	Standing    bool   // kept in every conversation; only these enter a standing channel
+	Rank        int    // 0..1000, ordering recall and entity matches
+	// Optional H1 applicability triple; nil when omitted.
 	Where *proto.AssistantEntryWhere
 	Who   *proto.AssistantEntryWho
 	When  *proto.AssistantEntryWhen
+	// Source is the authenticated extension id for the H2 delivery journal.
+	Source string
 }
 
-// memoryExtensionBatch is what a source hands over at once. Tagged says the extension that wrote the entries sets
-// origin_space and categories (0.2.0-beta.41 or later): both are left out when empty, so a missing field means the
-// main space or no category only then. From an older extension, or one whose version cannot be told, a missing
-// field means nothing is known.
+// memoryExtensionBatch is one source's batch. Tagged promises origin_space/categories were written on every entry;
+// otherwise a missing field means nothing is known (an older extension).
 type memoryExtensionBatch struct {
-	Entries []memoryExtensionEntry
-	Tagged  bool
-	// Names are the names of the extensions whose entries these are, for the Inbox's background block.
-	Names []string
-	// StandingBytes is the standing budget the extension stated (standing_bytes, the largest of its pages and of the
-	// sources); 0: none stated.
-	StandingBytes int
+	Entries       []memoryExtensionEntry
+	Tagged        bool
+	Names         []string // extension names for the Inbox background block
+	StandingBytes int      // stated standing budget; 0 none
 }
 
-// standingBudget is the bytes of b's standing entries a standing channel carries (#15312), with owner the owner's
-// choice (assistant.memory_extension_standing_bytes: 4096, 8192, 16384 or 32768; anything else is the default 4096): what the
-// extension stated, at most the larger of owner and memoryExtensionStandingMost, else owner. So the default choice
-// keeps the budgets from before the choice existed (4096 unless stated, a stated one up to 8192), and a larger choice
-// lets an extension that states none, or states more, carry up to that choice (the 32768 tier is capped by
-// memoryExtensionStandingCeiling in the assembler). It is the extension's own, never spent by the ledger's entries.
+// standingBudget is the extension's own standing budget (#15312): its stated bytes up to the larger of the owner's
+// valid choice and memoryExtensionStandingMost, or the owner choice when it states none. The assembler applies the ceiling.
 func (b memoryExtensionBatch) standingBudget(owner int) int {
 	if !slices.Contains(memoryExtensionStandingOptions, owner) {
 		owner = memoryExtensionStandingDefault
@@ -203,9 +169,7 @@ type memoryExtensionSource interface {
 	MemoryExtensionEntries(ctx context.Context, personal bool) (memoryExtensionBatch, error)
 }
 
-// memoryExtensionEntries is the memory extension's entries for an assembly: none while no source is set
-// (Service.memoryExtension, a test's until a source of the manager's lands) or when the receiver may not see
-// personal entries.
+// memoryExtensionEntries is the batch for an assembly: none without a source or when personal entries may not be seen.
 func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) memoryExtensionBatch {
 	if s.memoryExtension == nil || !personal {
 		return memoryExtensionBatch{}
@@ -218,28 +182,20 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 	return b
 }
 
-// assistantEntries are b's entries as the assembler carries them: personal, for any executor, ids prefixed. The applicability triple is carried through untouched (H1); the hardcoded scope line stays until H2 reads the blocks.
+// assistantEntries are b's entries as the assembler carries them: personal, for any executor, ids prefixed. The applicability triple and source ride along; with H2 off the scope stays exactly this hardcoded "any".
 func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
 	out := make([]proto.AssistantEntry, 0, len(b.Entries))
 	for _, e := range b.Entries {
 		out = append(out, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + e.ID), Text: e.Text, OriginSpace: e.OriginSpace,
 			Category: e.Categories, Tag: e.Tags, Scope: proto.AssistantEntryScope{Executor: "any", Personal: true}, Status: "active",
-			Where: e.Where, Who: e.Who, When: e.When})
+			Where: e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source})
 	}
 	return out
 }
 
-// memoryExtensionUses is how usage sees the memory extension's entries (assistantEntries), held to the ledger's
-// strict rules:
-//
-//   - From an extension that tags (tagged), an entry's track is the space it states, "" the main one: it names no
-//     conversation the manager could check it against, as a ledger entry naming none keeps what it states. Its
-//     categories are its own and its track's default categories, which the manager adds itself (an entry of a
-//     finance space the extension did not tag is finance all the same). A category or a track the manager does not
-//     know makes it not known.
-//   - From an extension that does not tag, where an entry was said cannot be told: it is in no track (entryTrackUnknown)
-//     and not known, so it is no conversation's own and is taken for sensitive everywhere. Its categories, when it
-//     names some, still count.
+// memoryExtensionUses applies the ledger's strict rules. A tagged extension's entry stays in its stated track and
+// inherits track-default categories; an untagged one is in no track, not known and sensitive outside its own scene.
+// An unknown category or track makes either not known.
 func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(proto.AssistantEntry) infoUse {
 	return func(e proto.AssistantEntry) infoUse {
 		cats, ok := normalCategories(e.Category)

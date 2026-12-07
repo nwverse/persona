@@ -43,8 +43,12 @@ func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session stri
 			OriginSpace: e.OriginSpace,
 			Category:    e.Categories,
 			Tag:         e.Tags,
-			Scope:       proto.AssistantEntryScope{Executor: "any", Personal: true},
+			Scope:       proto.AssistantEntryScope{Executor: f.MemoryRole, Personal: true},
 			Status:      "active",
+			Where:       e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source,
+		}
+		if !entryApplicable(ae, f) {
+			continue
 		}
 		u := info(ae)
 		if !u.Known || u.sensitive() {
@@ -125,6 +129,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		return true
 	}
 
+	var delivered []proto.AssistantEntry
 	b := s.cachedExtensionMemoryBatch(ctx)
 	if len(b.Entries) > 0 {
 		checkDedup := dedup
@@ -132,17 +137,21 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 			checkDedup = s.standingTurnDedup(ctx, session, b)
 		}
 		visible := s.nonSensitiveExtensionEntries(ctx, session, b)
+		sourceByID := map[string]string{}
 		candidates := make([]memrecall.EntityEntry, 0, len(visible))
 		for idx, e := range visible {
-			candidates = append(candidates, memrecall.NewEntityEntry(
-				memoryExtensionIDPrefix+e.ID, e.Text, e.Tags, e.Rank, idx))
+			id := memoryExtensionIDPrefix + e.ID
+			sourceByID[id] = e.Source
+			candidates = append(candidates, memrecall.NewEntityEntry(id, e.Text, e.Tags, e.Rank, idx))
 		}
 		for _, m := range memrecall.MatchEntityEntries(queryLower, candidates, checkDedup, normalizeMemoryLine) {
 			if left == 0 {
 				break
 			}
 			if appendLine(m.Entry().Text()) {
-				checkDedup.Add(m.Entry().ID(), normalizeMemoryLine(m.Entry().Text()))
+				id := m.Entry().ID()
+				checkDedup.Add(id, normalizeMemoryLine(m.Entry().Text()))
+				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: sourceByID[id]})
 			}
 		}
 	}
@@ -158,6 +167,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if len(d.Entries) == 0 {
 		return ""
 	}
+	s.journalMemory(ctx, session, "", "entity", delivered)
 	return prompts.RenderEntityMemory(d)
 }
 

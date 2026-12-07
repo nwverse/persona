@@ -5,27 +5,15 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"unicode"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): which of the memory ledger's entries go
-// where. It picks entries by their scope, then lets each through by usage (usage.go) for the scene it goes to:
-//
-//   - a conversation's standing channel (assembleStanding): its own track's entries (scene 1) and personal entries
-//     from elsewhere that are general (scene 2); never a sensitive entry from elsewhere;
-//   - a recall on request (assembleRecall: decisions_query, later space_search): its own track's entries, general
-//     ones from elsewhere, and sensitive ones from elsewhere only when the conversation carries every one of their
-//     categories (scene 2);
-//   - a dispatched task's first message (assembleHandOff): general entries the task's words bear on, and sensitive
-//     ones only when the owner confirmed a plan whose words were tagged with every one of their categories (scene 3);
-//     the to-do's brief lists what was carried (memory_handoff.go);
-//   - the Inbox's helper and drafts for other people (assembleInbox): general entries the message bears on, never a
-//     sensitive one (scene 5).
-//
-// It reads no track's name or kind. The ledger's entries reach it through memoryEntryUses, and the memory extension's,
-// its second source, through memoryExtensionUses (memory_assemble_entry.go).
+// The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage decide which ledger
+// and memory-extension entries reach a standing channel, recall, dispatched task hand-off or Inbox helper. It reads
+// no track name or kind; memoryEntryUses and memoryExtensionUses classify the two sources.
 
 // assembleRole is who an assembly is for.
 type assembleRole int
@@ -37,51 +25,42 @@ const (
 	assembleInbox
 )
 
-// Budgets, in bytes of entry text (#15312): the ledger's and the memory extension's are kept apart, so neither spends
-// the other's. Of the ledger, a standing channel takes at most memoryStandingSpaceMax of its own track's entries and
-// memoryStandingPersonalMax of personal ones from elsewhere, a hand-off at most memoryHandOffMax. Of the memory
-// extension, a standing channel takes at most the budget it states (memoryExtensionBatch.standingBudget: by default the
-// owner's choice, assistant.memory_extension_standing_bytes, 4096 unless changed; never more than the larger of that
-// choice and memoryExtensionStandingMost) whichever scene its entries are in, a hand-off at most
-// memoryExtensionHandOffMax.
+// Byte budgets for entry text (#15312): ledger and memory-extension entries spend apart. See docs/assistant/health.md
+// "Budgets" for the standing tiers and the scene rules.
 const (
 	memoryStandingSpaceMax    = 1536
 	memoryStandingPersonalMax = 1536
 	memoryHandOffMax          = 1536
-	// memoryExtensionStandingDefault is the memory extension's standing budget when it states none and the owner kept
-	// the default choice (memoryExtensionStandingOptions); about 30 short rules. Every main-conversation message's
-	// snapshot may carry it (sent again only when it changes).
+	// Default standing budget when the extension states none and the owner kept the default choice.
 	memoryExtensionStandingDefault = 4096
-	// memoryExtensionStandingMost caps the standing budget an extension may state while the owner's choice is below it,
-	// as before the choice existed (#15312); a larger choice raises the cap to itself.
+	// Most an extension may state while the owner's choice is below it; a larger choice raises the cap to itself.
 	memoryExtensionStandingMost = 8192
-	// memoryExtensionStandingCeiling is the largest standing budget there is: the largest of
-	// memoryExtensionStandingOptions (the fourth tier, 32768; H5), capping the owner's choice and stated budget.
+	// Largest owner tier and stated-budget cap (32768, H5).
 	memoryExtensionStandingCeiling = 32768
 	memoryExtensionHandOffMax      = 1536
-	// memoryAssemblePages bounds how many pages of the ledger an assembly reads, newest first: past them only older
-	// entries are left, which no budget would take before the newer ones.
+	// Ledger pages read newest first; older entries would not fit before newer ones.
 	memoryAssemblePages = 10
-	// memoryRelevantTerms is how many terms an entry shares with a task's or a message's text to bear on it.
-	memoryRelevantTerms = 2
 )
 
 // assembleFor is where entries go.
 type assembleFor struct {
 	Role assembleRole
-	// Space is the receiving conversation's track ("" the main one) and SpaceKnown whether it could be told: an entry
-	// is in its own track (scene 1) only when it is known and the same. A hand-off and the Inbox have none.
+	// Space is the receiving track ("" main); SpaceKnown says it could be told.
 	Space      string
 	SpaceKnown bool
-	// Topic are the categories that make sensitive entries relevant (normalCategories): the conversation's for a
-	// recall, the confirmed plan's for a hand-off (PlanTask.MemoryTopic). TopicKnown: they could all be told.
+	// Topic carries the categories that make sensitive entries relevant; TopicKnown says all were told.
 	Topic      []string
 	TopicKnown bool
-	// Query is the text general entries must bear on for a hand-off or the Inbox (memoryRelevantTerms).
-	Query string
-	// ExtensionStanding is the memory extension's standing budget (memoryExtensionBatch.standingBudget), at most
-	// memoryExtensionStandingCeiling; 0: memoryExtensionStandingDefault.
+	Query      string // text a hand-off or Inbox entry must bear on
+	// ExtensionStanding is the extension's stated/owner standing budget, capped by the ceiling.
 	ExtensionStanding int
+	// H2 facts; MemoryCheck is on only when the owner switch is on, and zero values keep the old path.
+	MemoryCheck      bool
+	MemoryPlace      [4]string
+	MemoryMain       bool
+	MemoryRole       string
+	MemoryNow        time.Time
+	MemoryTodoClosed func(string) bool
 }
 
 // assembled is what an assembly carries, in the ledger's order, and the ids of the sensitive ones among them.
@@ -99,9 +78,8 @@ func (a assembled) IDs() []string {
 	return out
 }
 
-// assembleEntries is entries (oldest first) as f takes them: each let through by entryCarried, then the newest that
-// fit the role's budget, the ledger's and the memory extension's entries each spending their own (an entry that does
-// not fit is left out, and a smaller older one may still fit). Pure: info is how usage sees each entry.
+// assembleEntries filters entries newest first, then keeps those that fit each source's budget; older smaller entries
+// may still fit. Pure: info is how usage sees each entry.
 func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse) assembled {
 	var out assembled
 	spaceLeft, personalLeft, handOffLeft := memoryStandingSpaceMax, memoryStandingPersonalMax, memoryHandOffMax
@@ -109,11 +87,16 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		u := info(e)
+		ext := strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix)
+		if ext && f.MemoryCheck && (e.Where != nil || e.Who != nil || e.When != nil) {
+			// H2: a triple-carrying entry no longer claims "any" executor; the
+			// assembly's actual role stands in for the old hardcoded fallback.
+			e.Scope.Executor = f.MemoryRole
+		}
 		if !entryCarried(e, u, f) {
 			continue
 		}
 		size := len(e.Text)
-		ext := strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix)
 		var left *int
 		switch {
 		case f.Role == assembleStanding && ext:
@@ -158,12 +141,22 @@ func entryScene(info infoUse, f assembleFor) scene {
 	return sceneElsewhere
 }
 
+// entryApplicable checks an extension entry's H2 triple. Ledger entries and
+// every entry while the switch is off are unchanged.
+func entryApplicable(e proto.AssistantEntry, f assembleFor) bool {
+	return !f.MemoryCheck || !strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) ||
+		memoryapp.Allows(e.Where, e.Who, e.When, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed)
+}
+
 // entryCarried: entry e, of info, goes where f says, by usage's rule for its scene.
 func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
+	if !entryApplicable(e, f) {
+		return false
+	}
 	switch usage(info, entryScene(info, f), extensionGrant{}) {
 	case usageAllow:
 		// Its own track's, or a general entry the Inbox's helper may use: there only when the message bears on it.
-		return f.Role != assembleInbox || entryRelevant(e, f.Query)
+		return f.Role != assembleInbox || memoryapp.EntryRelevant(e, f.Query)
 	case usageRelevant:
 		switch f.Role {
 		case assembleStanding:
@@ -171,7 +164,7 @@ func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
 		case assembleRecall:
 			return true
 		case assembleHandOff:
-			return entryRelevant(e, f.Query)
+			return memoryapp.EntryRelevant(e, f.Query)
 		}
 	case usageMinimal: // sensitive, elsewhere: recalled when on topic, never standing
 		return f.Role == assembleRecall && onTopic(info, f)
@@ -193,71 +186,6 @@ func onTopic(info infoUse, f assembleFor) bool {
 		}
 	}
 	return true
-}
-
-// entryRelevant: entry e's text and tags share memoryRelevantTerms terms with query. A placeholder for the ledger's
-// entity prefetch, which replaces it.
-func entryRelevant(e proto.AssistantEntry, query string) bool {
-	q := memoryTerms(query)
-	if len(q) == 0 {
-		return false
-	}
-	n := 0
-	for t := range memoryTerms(e.Text + " " + strings.Join(e.Tag, " ")) {
-		if q[t] {
-			n++
-			if n >= memoryRelevantTerms {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// memoryStopwords are English words of three letters or more too common to tell what a text is about: two texts
-// sharing them share nothing (memoryTerms leaves them out).
-var memoryStopwords = map[string]bool{
-	"the": true, "and": true, "for": true, "are": true, "but": true, "not": true, "you": true, "all": true, "any": true,
-	"can": true, "has": true, "had": true, "was": true, "our": true, "out": true, "its": true, "may": true, "who": true,
-	"how": true, "did": true, "yes": true, "with": true, "this": true, "that": true, "from": true, "have": true,
-	"will": true, "your": true, "they": true, "them": true, "then": true, "than": true, "into": true, "what": true,
-	"when": true, "where": true, "which": true, "there": true, "their": true, "about": true, "been": true, "were": true,
-	"also": true, "only": true, "just": true, "some": true, "such": true, "each": true, "more": true, "most": true,
-	"very": true, "should": true, "would": true, "could": true, "please": true,
-}
-
-// memoryTerms are text's terms: its words of three letters or digits or more, lower-cased, but for memoryStopwords,
-// and every two characters in a row of Chinese or Japanese.
-func memoryTerms(text string) map[string]bool {
-	out := map[string]bool{}
-	var word, cjk []rune
-	flush := func() {
-		if w := strings.ToLower(string(word)); len(word) >= 3 && !memoryStopwords[w] {
-			out[w] = true
-		}
-		for i := 0; i+1 < len(cjk); i++ {
-			out[string(cjk[i:i+2])] = true
-		}
-		word, cjk = word[:0], cjk[:0]
-	}
-	for _, r := range text {
-		switch {
-		case unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana):
-			if len(word) > 0 {
-				flush()
-			}
-			cjk = append(cjk, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if len(cjk) > 0 {
-				flush()
-			}
-			word = append(word, r)
-		default:
-			flush()
-		}
-	}
-	flush()
-	return out
 }
 
 // memoryEntriesFor reads the active entries p selects (personal: the receiver may see personal ones), oldest first:
@@ -306,7 +234,81 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 func (s *Service) assembleForConversation(ctx context.Context, sid string, r assembleRole) assembleFor {
 	space, known := s.conversationSpace(ctx, sid)
 	u := s.conversationUse(ctx, sid)
-	return assembleFor{Role: r, Space: space, SpaceKnown: known, Topic: u.Categories, TopicKnown: u.Known}
+	f := assembleFor{Role: r, Space: space, SpaceKnown: known, Topic: u.Categories, TopicKnown: u.Known}
+	s.checkMemoryApplicability(ctx, &f, sid, "", "", space)
+	return f
+}
+
+// memoryApplicabilityOn reports assistant.memory_applicability; unset or unreadable is off.
+func (s *Service) memoryApplicabilityOn(ctx context.Context) bool {
+	v, ok := s.settingsLastGood(ctx)
+	return ok && v.MemoryApplicability != nil && *v.MemoryApplicability
+}
+
+// checkMemoryApplicability fills f's place/role/time facts and returns at once off. space may be a value the caller
+// already read; project overrides the leader-bound project for a task.
+func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) {
+	if !s.memoryApplicabilityOn(ctx) {
+		return
+	}
+	if role == "" {
+		switch {
+		case s.isMain(ctx, session):
+			role = "main"
+		case s.isLeader(ctx, session):
+			role = "leader"
+		case s.isBackgroundSession(ctx, session):
+			role = "background"
+		}
+	}
+	sp := ""
+	if len(space) > 0 {
+		sp = space[0]
+	} else if session != "" {
+		sp, _ = s.conversationSpace(ctx, session)
+	}
+	if project == "" && role == "leader" && session != "" {
+		project, _ = s.leaderBoundProject(ctx, session)
+	}
+	f.MemoryCheck, f.MemoryMain, f.MemoryRole = true, role == "main", role
+	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, session)
+	f.MemoryNow = time.Now().In(s.location(ctx))
+	f.MemoryTodoClosed = func(ref string) bool {
+		if ref == "" {
+			return false
+		}
+		st, ok := s.store().(todoStore)
+		if !ok {
+			return false
+		}
+		row, err := st.GetTodo(ctx, ref)
+		return err == nil && row != nil && row.DoneAt != nil
+	}
+}
+
+// journalMemory records the extension entries one rendered section carried. It is a no-op off, without a DB or
+// without extension entries; a journal error never changes the memory shown.
+func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, project ...string) {
+	if !s.memoryApplicabilityOn(ctx) || len(entries) == 0 {
+		return
+	}
+	var f assembleFor
+	p := ""
+	if len(project) > 0 {
+		p = project[0]
+	}
+	s.checkMemoryApplicability(ctx, &f, session, role, p)
+	st, ok := s.store().(memoryapp.DeliveryStore)
+	if !ok {
+		return
+	}
+	err := memoryapp.RecordDeliveries(ctx, st, proto.AssistantMemoryDelivery{
+		DeliveredAt: time.Now().UTC(), ConversationID: proto.AssistantMemoryConversationID(session), Actor: proto.AssistantMemoryRole(f.MemoryRole), Scene: scene,
+		Space: f.MemoryPlace[memoryapp.PlaceSpace], Project: f.MemoryPlace[memoryapp.PlaceProject],
+	}, entries)
+	if err != nil {
+		s.logf("memory: delivery journal: %v", err)
+	}
 }
 
 // standingMemory is what conversation sid's standing channel carries of the ledger: its own track's entries and
@@ -328,5 +330,6 @@ func (s *Service) recallMemory(ctx context.Context, sid string, entries []proto.
 // on, never a sensitive one.
 func (s *Service) inboxMemory(ctx context.Context, text string) (assembled, error) {
 	f := assembleFor{Role: assembleInbox, Query: text}
+	s.checkMemoryApplicability(ctx, &f, "", "background", "")
 	return s.assembleMemory(ctx, f, proto.AssistantEntriesParams{Scope: &proto.AssistantEntryScopeFilter{Executor: "assistant"}}, true)
 }
