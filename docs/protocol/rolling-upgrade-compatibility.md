@@ -586,6 +586,14 @@ delivery went (`todo.answer_delivery`, offered by the hub's hello as `todo_answe
 | New hub, new manager | Pending is `unknown`, then `delivered` or `failed` once settled; a refusal is `failed`, the answer kept. A settlement the hub missed while the manager was away is told again when it connects (answers settled in the last day). |
 | Older app | It reads `todo_send_state` as before; `unknown` then a later final state for the same op id. |
 
+Since #25490 the refused round also stays among the owner's asks, its ask (`todo.ask`, the view's `asks`) saying
+`delivery: "blocked"` and the recorded answer as `chosen`, until it is answered again. Both fields are additive.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The round shows as an ordinary open ask: the same answer sends the recorded one again; any other answer is refused 409 `answer_recorded`, whose message names the recorded answer (#25534), and Don't handle hands that answer to the supervisor. |
+| New client, older manager | No refused round is listed: once refused it leaves the asks, as before. |
+
 ### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
 
 Two optional session fields the manager works out from the node's `activity` line, with words the hub already has in
@@ -670,7 +678,7 @@ pinned card takes it from the one before in the same write (the old card's next 
 
 | Pair | What happens |
 | --- | --- |
-| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
+| New client, new manager | The web draws the pinned card as the capsule row's Summary entry and one line in the transcript that opens it (#25535); the iPhone draws it under the conversation's top bar and leaves it out of the transcript. |
 | New client, older manager | No card carries `pin`; every card stays where it was shown. |
 | Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
 | Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
