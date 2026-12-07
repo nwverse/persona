@@ -137,7 +137,8 @@ without injected prompts or tools) is a few tens of MB at most: a scan of 10 to 
   #25046), never a deleted one or one noted in the health space. A computer's live list keeps only the last seven days
   of quiet conversations, and its history scan is no list of the manager's (on the hub only what it has a launch
   record of, on another computer its Agent sessions). A booked chat whose transcript is gone (`not_found`) is marked
-  read until it changes.
+  read until it changes. `owner_messages` lists the Persona conversations the same way, each booked one with its
+  latest message the index holds as its last activity.
 - **Several assistants**: each manager indexes its own chats in its own database.
 
 ## 6. Speed

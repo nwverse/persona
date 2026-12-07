@@ -33,4 +33,13 @@ func TestConversationOrigins(t *testing.T) {
 	if got, err := d.ConversationTitles(ctx); err != nil || len(got) != 1 || got["mine"] != "Find a flat" {
 		t.Fatalf("the titles: %v %v", got, err)
 	}
+	if err := d.PutSearchItems(ctx, "server", "mine", "h1", 0, []SearchItemRow{
+		{Seq: 1, ItemID: "i1", Role: "user", TS: at, Body: "words", Folded: "words"},
+		{Seq: 2, ItemID: "i2", Role: "assistant", TS: at.Add(time.Hour), Body: "reply", Folded: "reply"},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.SearchLastActivity(ctx); err != nil || !got["mine"].Equal(at.Add(time.Hour)) || len(got) != 1 {
+		t.Fatalf("the latest message each conversation's index holds: %v %v", got, err)
+	}
 }

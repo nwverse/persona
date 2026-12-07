@@ -21,6 +21,7 @@ type BookStore interface {
 	ConversationOrigins(ctx context.Context) (map[string]db.ConversationOrigin, error)
 	ConversationTitles(ctx context.Context) (map[string]string, error)
 	ConversationSpaces(ctx context.Context, sessions []string) (map[string]string, error)
+	SearchLastActivity(ctx context.Context) (map[string]time.Time, error)
 }
 
 // Book is the chat search index's list past the live one (#24999, #25046): every conversation of the manager's own,
@@ -35,7 +36,8 @@ type Book[T any] struct {
 }
 
 // Sessions are live, then a row for each conversation of the origin book live lacks: its computer and id, the title
-// and origin the manager keeps, offline, not deleted (deleted, the manager's ledger) and never noted in a space of
+// and origin the manager keeps, its latest message the index holds as UpdatedAt (none until it is read: a reader
+// filtering by activity reads it), offline, not deleted (deleted, the manager's ledger) and never noted in a space of
 // its own (the health space's stays out, as from the live list). st nil, or a book that cannot be read, adds nothing.
 func (b *Book[T]) Sessions(ctx context.Context, st BookStore, live []proto.Session, deleted func(ctx context.Context, machine, id string) (T, bool, error)) []proto.Session {
 	rows := b.read(ctx, st, deleted)
@@ -77,6 +79,10 @@ func (b *Book[T]) read(ctx context.Context, st BookStore, deleted func(ctx conte
 	if err != nil {
 		return b.rows
 	}
+	last, err := st.SearchLastActivity(ctx)
+	if err != nil {
+		return b.rows
+	}
 	rows := make([]proto.Session, 0, len(ids))
 	for _, id := range ids {
 		o := origins[id]
@@ -87,7 +93,7 @@ func (b *Book[T]) read(ctx context.Context, st BookStore, deleted func(ctx conte
 			continue
 		}
 		rows = append(rows, proto.Session{MachineID: o.MachineID, SessionID: id, Assistant: true, Title: titles[id],
-			Origin: o.Origin, OpenedBy: o.Ext, Status: proto.StatusOffline, UpdatedAt: o.At})
+			Origin: o.Origin, OpenedBy: o.Ext, Status: proto.StatusOffline, UpdatedAt: last[id]})
 	}
 	b.at, b.rows = time.Now(), rows
 	return rows

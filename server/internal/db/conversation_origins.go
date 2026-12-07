@@ -24,6 +24,26 @@ func (d *DB) ConversationOrigins(ctx context.Context) (map[string]ConversationOr
 	return m, nil
 }
 
+// SearchLastActivity is each conversation's latest message the chat search index holds, by session id: when a
+// conversation was last active, for one no computer lists any more.
+func (d *DB) SearchLastActivity(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := d.pool.Query(ctx, `SELECT session_id, max(ts) FROM assistant_search_items WHERE ts IS NOT NULL GROUP BY session_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at.UTC()
+	}
+	return out, rows.Err()
+}
+
 // ConversationTitles are the assistant conversations' titles, by session id (settings assistant.titles,
 // assistant/titles.go); none for a conversation without one.
 func (d *DB) ConversationTitles(ctx context.Context) (map[string]string, error) {

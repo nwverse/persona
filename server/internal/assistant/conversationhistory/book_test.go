@@ -16,6 +16,7 @@ type fakeBook struct {
 	origins map[string]db.ConversationOrigin
 	titles  map[string]string
 	spaces  map[string]string
+	last    map[string]time.Time
 	reads   int
 	fail    bool
 }
@@ -29,6 +30,9 @@ func (f *fakeBook) ConversationOrigins(context.Context) (map[string]db.Conversat
 }
 func (f *fakeBook) ConversationTitles(context.Context) (map[string]string, error) {
 	return f.titles, nil
+}
+func (f *fakeBook) SearchLastActivity(context.Context) (map[string]time.Time, error) {
+	return f.last, nil
 }
 func (f *fakeBook) ConversationSpaces(_ context.Context, ids []string) (map[string]string, error) {
 	out := map[string]string{}
@@ -56,6 +60,7 @@ func TestBookListsTheManagersOwnConversations(t *testing.T) {
 		},
 		titles: map[string]string{"old": "Find a flat"},
 		spaces: map[string]string{"old": "", "health": "health"},
+		last:   map[string]time.Time{"old": at.Add(time.Hour)},
 	}
 	deleted := func(_ context.Context, machine, id string) (struct{}, bool, error) {
 		return struct{}{}, id == "deleted", nil
@@ -71,7 +76,8 @@ func TestBookListsTheManagersOwnConversations(t *testing.T) {
 		t.Fatalf("listed %v (first %q), want %v", ids, got[0].Title, want)
 	}
 	old := got[2]
-	if old.Title != "Find a flat" || old.Origin != "user" || !old.Assistant || old.Status != proto.StatusOffline || !old.UpdatedAt.Equal(at) {
+	if old.Title != "Find a flat" || old.Origin != "user" || !old.Assistant || old.Status != proto.StatusOffline || !old.UpdatedAt.Equal(at.Add(time.Hour)) ||
+		!got[1].UpdatedAt.IsZero() {
 		t.Fatalf("a booked row: %+v", old)
 	}
 	if got[1].OpenedBy != "example-lark" {
