@@ -180,7 +180,7 @@ internal fun PrepareVisibleReplies(
         val stream = liveText[item.id]
         val external = updates[item.id]
         val streaming = external?.streaming ?: (stream != null || item.id in streamingIds)
-        val initial = external?.text ?: stream?.value ?: item.text.orEmpty()
+        val initial = external?.text ?: item.text.orEmpty()
         if (!streaming && initial.length < VIRTUAL_REPLY_CHARS && (item.fullSize ?: 0) < VIRTUAL_REPLY_CHARS &&
             !layout.hasPlan(lineKey, item)) continue
         key(lineKey, item.id) {
@@ -208,7 +208,7 @@ private fun rememberCoalescedReply(stream: StateFlow<String>?, initial: String):
             }
         }
     }
-    return frames.collectAsStateWithLifecycle(stream.value).value
+    return frames.collectAsStateWithLifecycle(initial).value
 }
 
 internal data class ReplyPartBody(
@@ -395,7 +395,7 @@ internal fun VirtualReplyTile(lineKey: String, itemId: String, tile: ReplyTile, 
         if (tile.section == ReplySection.Whole) {
             Column(Modifier.fillMaxWidth()) {
                 PickableMessageColumn(target, Modifier.fillMaxWidth().messageMenu(target)) {
-                    Box(selectionGeometry.track(body.tiles.firstOrNull { it.section == ReplySection.Leading }?.key)) {
+                    Box(Modifier.trackReplySelection(selectionGeometry, body.tiles.firstOrNull { it.section == ReplySection.Leading }?.key)) {
                         Column { MessageLeading(body.presentation, body.item, false) }
                     }
                     SelectableWords(target) {
@@ -403,12 +403,12 @@ internal fun VirtualReplyTile(lineKey: String, itemId: String, tile: ReplyTile, 
                             for (partTile in body.tiles) if (partTile.section in wordSections) {
                                 val words = body.words(partTile) ?: continue
                                 key(partTile.key) {
-                                    Box(selectionGeometry.track(partTile.key)) { ReplyWordsWithDisclosures(layout, words, partTile) }
+                                    Box(Modifier.trackReplySelection(selectionGeometry, partTile.key)) { ReplyWordsWithDisclosures(layout, words, partTile) }
                                 }
                             }
                         }
                     }
-                    Box(selectionGeometry.track(lineKey)) {
+                    Box(Modifier.trackReplySelection(selectionGeometry, lineKey)) {
                         Column { MessageTrailing(body.presentation, body.item, false, body.streaming) { layout.showFullText(body.item, it) } }
                     }
                 }

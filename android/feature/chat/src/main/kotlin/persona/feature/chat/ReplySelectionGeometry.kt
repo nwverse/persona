@@ -38,10 +38,10 @@ internal class ReplySelectionGeometry {
     }
 }
 
-internal fun ReplySelectionGeometry?.track(key: String?): Modifier {
-    if (this == null || key == null) return Modifier
-    return Modifier.onGloballyPositioned { coordinates ->
-        selection?.let {
+internal fun Modifier.trackReplySelection(geometry: ReplySelectionGeometry?, key: String?): Modifier {
+    if (geometry == null || key == null) return this
+    return onGloballyPositioned { coordinates ->
+        geometry.selection?.let {
             it.children[key] = coordinates
             if (key == it.key) it.laidOut.value = true
         }
