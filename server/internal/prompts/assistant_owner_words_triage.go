@@ -63,6 +63,8 @@ type OwnerWordsTriageTask struct {
 	Notes    string                    `json:"notes,omitempty"`
 	Project  string                    `json:"project,omitempty"`
 	Latest   []string                  `json:"latest,omitempty"`
+	// Suggested: an earlier sort suggested this task and the owner has not confirmed it yet; it is not on their list.
+	Suggested bool `json:"suggested,omitempty"`
 	Sessions []OwnerWordsTriageSession `json:"sessions,omitempty"`
 }
 
