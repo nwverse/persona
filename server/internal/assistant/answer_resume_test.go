@@ -278,6 +278,38 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 	}
 }
 
+func TestFullContextStartRefusalCanFallBack(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop-full")
+	c.ContextTokens, c.ContextWindow = 190000, 200000
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	now := time.Now()
+	s.todos.mu.Lock()
+	current := s.todos.todos[todo.ID]
+	current.Agents[0].ReleasedAt = &now
+	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
+	s.todos.mu.Unlock()
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
+		return nil, errors.New("launcher is unavailable")
+	})
+	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+	if err == nil || answerResumePostStartError(err) || !answerResumeCanTakeOver(err) {
+		t.Fatalf("definite start refusal was classified as post-start: %v", err)
+	}
+	starts := startCalls(f)
+	if len(starts) != 2 || starts[0]["resume_session_id"] != c.SessionID || starts[1]["resume_session_id"] != nil {
+		t.Fatalf("expected failed resume then successor, got %v", starts)
+	}
+	currentTodo := todoNow(s, todo.ID)
+	for _, a := range currentTodo.Agents {
+		if a.SessionID == c.SessionID && a.ReleasedAt == nil {
+			t.Fatalf("definitely refused start left an active link: %+v", currentTodo.Agents)
+		}
+	}
+}
+
 func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")

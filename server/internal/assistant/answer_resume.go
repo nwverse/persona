@@ -90,7 +90,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		// that second call is post-start even when the node gives a definite refusal. For an ordinary resume the
 		// prompt was part of session.start; uncertain writes keep the link, while a definite start refusal may roll
 		// back and use the original fallback.
-		postStart := contextFull(c)
+		postStart := answer != nil && answer.startSucceeded
 		if relinked && !postStart && !answerResumeUncertain(err) {
 			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
 		}

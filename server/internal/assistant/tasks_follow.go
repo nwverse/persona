@@ -1685,9 +1685,10 @@ func taskDecisionSend(ctx context.Context) (time.Time, bool) {
 }
 
 type ownerDecisionAnswer struct {
-	relay, answer string
-	item          FeedItem
-	feedErr       error
+	relay, answer  string
+	item           FeedItem
+	feedErr        error
+	startSucceeded bool
 }
 
 type ownerDecisionAnswerKey struct{}

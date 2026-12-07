@@ -396,6 +396,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		}
 		return "", task.sendFailed(sctx, s, resumeFailed(c, am, err))
 	}
+	if owner, ok := ownerAnswerContext(ctx); ok {
+		owner.startSucceeded = true
+	}
 	compacted := ""
 	if full {
 		send := maps.Clone(params)
