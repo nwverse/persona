@@ -466,6 +466,17 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	if !ok {
 		return false
 	}
+	if c.h.Kind() == host.Herdr && validID(c.id) && n.peer != nil {
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var reply assistantwire.TerminalReclaimReply
+		err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
+			SessionID: c.id, GraceSeconds: int64((grace-1)/time.Second) + 1,
+		}, &reply)
+		cancel()
+		if err != nil || !reply.Allowed {
+			return false
+		}
+	}
 	start := time.Now()
 	if err := n.refreshHosts(ctx, c.h); err != nil {
 		return false
@@ -483,19 +494,21 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		if again[0].id != c.id {
 			return false
 		}
-		if validID(c.id) && n.peer != nil {
-			check, cancel := context.WithTimeout(ctx, 5*time.Second)
-			var reply assistantwire.TerminalReclaimReply
-			err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
-				SessionID: c.id, GraceSeconds: int64((grace-1)/time.Second) + 1,
-			}, &reply)
-			cancel()
-			if err != nil || !reply.Allowed {
-				return false
-			}
-		}
 		if err := n.saveFinishedTerminalTail(ctx, c.h, n.hosts.Ref(p.PaneID), c.id); err != nil {
 			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)
+			return false
+		}
+		start = time.Now()
+		if err := n.refreshHosts(ctx, c.h); err != nil {
+			return false
+		}
+		again = n.finishedPanes(start, p.PaneID, herdrMarks)
+		if len(again) != 1 || again[0].id != c.id || again[0].p.TabID != p.TabID ||
+			again[0].p.WorkspaceID != p.WorkspaceID {
+			return false
+		}
+		now, state = n.finishedAtRest(ctx, again[0])
+		if state != restAtRest || now != screen {
 			return false
 		}
 	}

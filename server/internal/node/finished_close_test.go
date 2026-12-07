@@ -58,8 +58,11 @@ func TestFinishedHerdrTerminalSavesTailBeforeClose(t *testing.T) {
 	t0 := time.Now()
 	rounds(t, n, t0, 0, testGrace)
 	calls := f.trace("pane.read", "tab.close", "pane.close")
-	if len(calls) < 2 || !strings.Contains(calls[len(calls)-2], `"source":"recent"`) {
-		t.Fatalf("expected recent tail read immediately before close: %v", calls)
+	if len(calls) < 2 || !strings.Contains(calls[len(calls)-1], ".close") ||
+		!slices.ContainsFunc(calls[:len(calls)-1], func(call string) bool {
+			return strings.Contains(call, `"source":"recent"`)
+		}) {
+		t.Fatalf("expected recent tail read before close: %v", calls)
 	}
 	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
 	if err != nil || len(files) != 1 {
