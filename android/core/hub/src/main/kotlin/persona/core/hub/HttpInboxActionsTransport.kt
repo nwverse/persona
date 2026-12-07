@@ -36,9 +36,6 @@ class HttpInboxActionsTransport(
             .apply { segments.forEach(::addPathSegment) }.build()
     }
 
-    private suspend fun request(itemId: String? = null): String =
-        call(http, url(itemId ?: "refresh"), if (itemId == null) "{}" else null)
-
     private suspend fun call(client: OkHttpClient, url: HttpUrl, body: String?): String {
         if (!isCurrent()) throw CancellationException("Pairing changed")
         val request = Request.Builder().url(url.withRequestManager()).header("Authorization", "Bearer $token").apply {
@@ -51,9 +48,20 @@ class HttpInboxActionsTransport(
         }
     }
 
-    override suspend fun collectNow() { request() }
+    override suspend fun collectNow() {
+        val request = Request.Builder().url(url("refresh").withRequestManager())
+            .header("Authorization", "Bearer $token")
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        // The next list sync owns the cursor. The collection response's list is unused.
+        http.newCall(request).awaitConsumedResponse { response ->
+            if (!isCurrent()) throw CancellationException("Pairing changed")
+            if (!response.isSuccessful) throw HubFailure.from(response)
+        }
+    }
+
     override suspend fun context(itemId: String): InboxItemContext {
-        val result = JsonCodec.parseToJsonElement(request(itemId)).jsonObject
+        val result = JsonCodec.parseToJsonElement(call(http, url(itemId), null)).jsonObject
         val item = result["item"]?.jsonObject ?: result
         val text = item["context"]?.jsonPrimitive?.contentOrNull.orEmpty()
         // `mail_body_truncated` stands beside `context` (#15995). Only a real JSON boolean decides: absent, a string
