@@ -60,9 +60,11 @@ final class CodeBarPinUITests: XCTestCase {
                               "\(scheme): the bar did not leave with the block's bottom edge (code \(code.frame), bar \(gone), header \(header))")
             XCTAssertGreaterThan(gone.maxY, header, "\(scheme): the bar left before the block's bottom edge (bar \(gone))")
 
-            // The short block, at rest: its bar on its own top. Back past the whole long block: more drags.
+            // The short block, at rest: the top of the chat (the list stops there, so every run is framed alike), the
+            // question over the answer. Back past the whole long block: more drags.
+            drag(text("Write the loader"), to: window.height * 0.3, steps: 30) { $0.minY }
             let short = text("pip install -r requirements.txt")
-            drag(short, to: window.midY, steps: 20) { $0.midY }
+            XCTAssertTrue(short.isHittable, "\(scheme): the short block is not on screen at the top of the chat")
             save("short-\(scheme)")
             app.terminate()
         }
