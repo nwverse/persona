@@ -11,7 +11,7 @@ func TestOwnerWaitingNoticeBoundedSize(t *testing.T) {
 	now := time.Now().UTC()
 	longTitle := strings.Repeat("标题", 40) // 80 bytes of multibyte runes
 	longQuote := strings.Repeat("改令内容", 500)
-	text := RenderOwnerNotice(OwnerNotice{Count: 1, FromTitle: longTitle, At: now.Add(-time.Minute), QuoteText: longQuote}, now)
+	text := RenderOwnerNotice(OwnerNotice{count: 1, fromTitle: longTitle, at: now.Add(-time.Minute), quoteText: longQuote}, now)
 	if text == "" {
 		t.Fatal("expected notice")
 	}
@@ -33,7 +33,7 @@ func TestOwnerWaitingNoticeBoundedSizeFourByteTitle(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	// 48 four-byte runes = 192 bytes; the rune cap allows all 48 (plus the ellipsis path is not taken at exactly 48).
 	longTitle := strings.Repeat("😀", OwnerNoticeFromMaxRunes)
-	text := RenderOwnerNotice(OwnerNotice{Count: 1, FromTitle: longTitle, At: now.Add(-time.Minute), QuoteText: "short correction"}, now)
+	text := RenderOwnerNotice(OwnerNotice{count: 1, fromTitle: longTitle, at: now.Add(-time.Minute), quoteText: "short correction"}, now)
 	if text == "" {
 		t.Fatal("expected notice")
 	}
@@ -55,7 +55,7 @@ func TestOwnerWaitingNoticeBoundedSizeEscapableQuote(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	// 400 runes alternating quotes and backslashes: every rune is ASCII but each is doubled by %q escaping.
 	escapable := strings.Repeat(`\"`, 400)
-	text := RenderOwnerNotice(OwnerNotice{Count: 1, FromTitle: "Main conversation", At: now.Add(-time.Minute), QuoteText: escapable}, now)
+	text := RenderOwnerNotice(OwnerNotice{count: 1, fromTitle: "Main conversation", at: now.Add(-time.Minute), quoteText: escapable}, now)
 	if text == "" {
 		t.Fatal("expected notice")
 	}
@@ -71,7 +71,7 @@ func TestOwnerWaitingNoticeBoundedSizeEscapableQuote(t *testing.T) {
 
 	// Same hazard with a short fixed skeleton but a quote mixing escaped ASCII and 4-byte runes.
 	mixed := strings.Repeat(`"\😀`, 200)
-	text2 := RenderOwnerNotice(OwnerNotice{Count: 1, FromTitle: "主会话", At: now.Add(-2 * time.Minute), QuoteText: mixed}, now)
+	text2 := RenderOwnerNotice(OwnerNotice{count: 1, fromTitle: "主会话", at: now.Add(-2 * time.Minute), quoteText: mixed}, now)
 	if len(text2) > OwnerNoticeBlockMaxBytes {
 		t.Fatalf("mixed escaped/multibyte quote notice is %d bytes, exceeds %d", len(text2), OwnerNoticeBlockMaxBytes)
 	}
@@ -105,7 +105,7 @@ func TestOwnerWaitingNoticeBoundedSizeAdversarialSweep(t *testing.T) {
 	}
 	for ti, title := range titles {
 		for qi, quote := range quotes {
-			text := RenderOwnerNotice(OwnerNotice{Count: 1, FromTitle: title, At: now.Add(-time.Minute), QuoteText: quote}, now)
+			text := RenderOwnerNotice(OwnerNotice{count: 1, fromTitle: title, at: now.Add(-time.Minute), quoteText: quote}, now)
 			if len(text) > OwnerNoticeBlockMaxBytes {
 				t.Fatalf("title[%d] quote[%d]: rendered %d bytes exceeds %d (title=%q quote-len=%d)",
 					ti, qi, len(text), OwnerNoticeBlockMaxBytes, title, len(quote))
@@ -140,7 +140,7 @@ func TestNewestByTimeOwnerNoticeReorder(t *testing.T) {
 	if got.text != newer.text {
 		t.Fatalf("newest by timestamp must pick the head-positioned newer quote: %+v", got)
 	}
-	text := RenderOwnerNotice(OwnerNotice{Count: 2, FromTitle: "Main conversation", At: got.at, QuoteText: got.text}, now)
+	text := RenderOwnerNotice(OwnerNotice{count: 2, fromTitle: "Main conversation", at: got.at, quoteText: got.text}, now)
 	for _, want := range []string{"2 verified owner corrections are waiting", "newer correction: use the new endpoint instead", "1m ago"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("notice must contain %q: %s", want, text)

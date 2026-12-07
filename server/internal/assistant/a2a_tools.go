@@ -139,12 +139,11 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		peers := s.a2aDiscover(ctx, cfg, c.Ref, a.Machine)
 		kept, total, truncated := a2adirectory.Filter(peers, callerSpace, scope, a.SessionLimit)
 		kept, _ = a2adirectory.CapToBytes(kept, a2adirectory.MaxPeerJSONBytes)
-		return a2adirectory.SessionsResponse(a2adirectory.SessionsEnvelopeInput{
-			CatalogOnly: a.CatalogOnly, Presets: a.Presets, Scope: scope, Peers: kept,
-			Total: total, Returned: len(kept), Truncated: truncated,
-			Computers:     s.a2aComputers(ctx, cfg, a.Machine),
-			DispatchLimit: dispatchlimit.Advertised(s.hello(ctx).Agents.Dispatch.Limit()),
-		}), nil
+		return a2adirectory.SessionsResponse(
+			a.CatalogOnly, a.Presets, scope, kept, total, len(kept), truncated,
+			s.a2aComputers(ctx, cfg, a.Machine),
+			dispatchlimit.Advertised(s.hello(ctx).Agents.Dispatch.Limit()),
+		), nil
 	case "a2a_read":
 		return s.a2aRead(ctx, cfg, c.Ref, a.a2aRef, a.Turns)
 	case "a2a_get":

@@ -103,19 +103,14 @@ func (b *relayBook) ownerNoticeTextLocked(sessionID string, now time.Time, exclu
 	// announced set reset. Taking the slice's last element could therefore label an older tail message "newest".
 	// Select by the message's event time (At; QueuedAt only fills a zero At) with a stable slice-order tie-break.
 	latest := inturn.NewestByTime(fresh, ownerQuoteTime)
-	notice := inturn.OwnerNotice{
-		Count:     len(quotes),
-		FromTitle: latest.FromTitle,
-		At:        ownerQuoteTime(latest),
-		QuoteText: latest.Quote.Text,
+	fromTitle := strings.TrimSpace(latest.FromTitle)
+	if fromTitle == "" {
+		fromTitle = strings.TrimSpace(latest.From)
 	}
-	if strings.TrimSpace(notice.FromTitle) == "" {
-		notice.FromTitle = latest.From
+	if fromTitle == "" {
+		fromTitle = "the owner"
 	}
-	if strings.TrimSpace(notice.FromTitle) == "" {
-		notice.FromTitle = "the owner"
-	}
-	return inturn.RenderOwnerNotice(notice, now)
+	return inturn.RenderOwnerNotice(inturn.NewOwnerNotice(len(quotes), fromTitle, ownerQuoteTime(latest), latest.Quote.Text), now)
 }
 
 // ownerQuoteTime is the event time used to order verified owner corrections: the relay's At (the owner message

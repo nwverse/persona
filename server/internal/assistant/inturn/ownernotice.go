@@ -33,11 +33,18 @@ const ownerNoticeFormat = "%s %d verified owner %s %s waiting in this conversati
 	"this turn to receive the full message, then follow the newer instruction."
 
 // OwnerNotice is the summarized verified-quote batch rendered into one notice block.
+// Its fields are unexported: RenderOwnerNotice is the only reader and the root collector
+// builds it through NewOwnerNotice, so this library package adds no exported-field record.
 type OwnerNotice struct {
-	Count     int
-	FromTitle string
-	At        time.Time
-	QuoteText string
+	count     int
+	fromTitle string
+	at        time.Time
+	quoteText string
+}
+
+// NewOwnerNotice builds a renderer input from the root collector's newest verified quote batch.
+func NewOwnerNotice(count int, fromTitle string, at time.Time, quoteText string) OwnerNotice {
+	return OwnerNotice{count: count, fromTitle: fromTitle, at: at, quoteText: quoteText}
 }
 
 // RenderOwnerNotice builds the block with a hard byte cap on the FINAL rendered string. Both variable fields
@@ -48,7 +55,7 @@ type OwnerNotice struct {
 // ASCII escaping, so the result is always valid UTF-8. The fixed English skeleton with empty fields is well under 500
 // bytes, so the loop always terminates.
 func RenderOwnerNotice(n OwnerNotice, now time.Time) string {
-	count := n.Count
+	count := n.count
 	if count < 1 {
 		count = 1
 	}
@@ -56,9 +63,9 @@ func RenderOwnerNotice(n OwnerNotice, now time.Time) string {
 	if count != 1 {
 		noun, verb, newestLead = "corrections", "are", "newest "
 	}
-	age := formatOwnerNoticeAge(now.Sub(n.At))
-	title := clipOwnerNoticeRunes(strings.TrimSpace(n.FromTitle), OwnerNoticeFromMaxRunes)
-	quote := strings.TrimSpace(n.QuoteText)
+	age := formatOwnerNoticeAge(now.Sub(n.at))
+	title := clipOwnerNoticeRunes(strings.TrimSpace(n.fromTitle), OwnerNoticeFromMaxRunes)
+	quote := strings.TrimSpace(n.quoteText)
 
 	render := func(title, quote string) string {
 		return fmt.Sprintf(ownerNoticeFormat, OwnerNoticePrefix, count, noun, verb, newestLead, title, age, quote)
