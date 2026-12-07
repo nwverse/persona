@@ -6,7 +6,10 @@ until /mock/reset.
 
 =off and =restart: the module not loaded yet (#24893), the hello's `modules` without it: switched off, or switched on
 and waiting for the assistant's restart (GET / PUT /api/v1/assistant/modules). POST /api/v1/managers/{id}/restart
-loads it three seconds later, after which a new hello names it and its routes answer."""
+loads it three seconds later, after which a new hello names it and its routes answer.
+
+The assistant's `tasks_kernel` setting (Labs' switch, #24893) is served beside the others on GET / PUT /api/v1/assistant
+for a named assistant: on with MOCK_CORE_TASKS=1, off otherwise, and PUT changes it."""
 import copy
 import os
 from datetime import datetime, timedelta, timezone
@@ -117,6 +120,26 @@ def register(d):
             state["at"] = datetime.now().timestamp() + 3
         h.send_json({"ok": True, "manager": req.match["id"]})
 
+    kernel = {"on": bool(os.environ.get("MOCK_CORE_TASKS"))}
+    d.on_reset(lambda: kernel.update(on=bool(os.environ.get("MOCK_CORE_TASKS"))))
+
+    def assistant(h, req):
+        """The named assistant's settings with `tasks_kernel`; the mock's own answer otherwise."""
+        if not h.headers.get("X-Persona-Manager"):
+            return False
+        if req.method == "PUT":
+            body = req.json()
+            if not isinstance(body.get("tasks_kernel"), bool):
+                return False
+            kernel["on"] = body["tasks_kernel"]
+        answer = d.hub.assistant_for_manager(h)
+        if answer is None:  # the default assistant: the mock's own
+            answer = (d.hub.assistant_state("", False), 200)
+        if answer[1] != 200:
+            return False
+        h.send_json(dict(answer[0], tasks_kernel=kernel["on"]))
+
+    d.route(["GET", "PUT"], r"/api/v1/assistant", assistant)
     d.route("GET", r"/api/v1/assistant/modules", lambda h, req: h.send_json(modules_view()))
     d.route("PUT", r"/api/v1/assistant/modules", switch)
     d.route("POST", r"/api/v1/managers/(?P<id>[^/]+)/restart", restart)
