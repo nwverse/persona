@@ -14,9 +14,10 @@ import (
 // channelimages takes the pictures on lines of their own out of the text, and this says where each comes from. A web
 // address is fetched as the apps' pictures are, through remoteimage (the open internet only, checked and scaled), so a
 // channel never makes the manager fetch an address the apps would not. A file on this computer is another source
-// (#14462), which the apps do not draw: only for the owner's private answer (not a mention in someone else's chat, not
-// a push), only on a computer whose node this manager starts itself (a local computer), and only from this manager's
-// assistant directory there, under its real path (channelimages.Root). Any other picture is named with its address.
+// (#14462), which the apps do not draw: only in an answer the owner alone sees (channel.PrivateReply: not a group, a
+// topic, a mention in someone else's chat or a push), only on a computer whose node this manager starts itself (a local
+// computer), and only from this manager's assistant directory there, by real path (channelimages.Root). Any other
+// picture is named with its address.
 
 // channelImageSides are the long sides a picture a channel sends is drawn at, the first whose picture fits ImageMost:
 // as large as a remote image gets, then smaller (each drawn from the source remoteimage keeps).

@@ -1,8 +1,12 @@
 package channelimages
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg" // decodes checks them whole
+	_ "image/png"
 	"path/filepath"
 	"strings"
 
@@ -58,13 +62,17 @@ var (
 	errRelative = errors.New("not an absolute path")
 	errParent   = errors.New("the path has a '..' part")
 	errType     = errors.New("not a PNG or JPEG")
+	errBroken   = errors.New("does not decode")
+	errPixels   = fmt.Errorf("more than %d pixels", remoteimage.Pictures.MaxPixels)
 	errTooLarge = fmt.Errorf("larger than %d bytes and not made smaller", channel.ImageMost)
 )
 
 // Read is the picture at path as a channel sends it. path is absolute or under "~/", with no ".." part, and names a
-// file inside r's directory under its real path, never through a symbolic link out of it (localimage.Read, which also
-// refuses one over localimage.MaxBytes). The file's first bytes must be a PNG or JPEG. One larger than
-// channel.ImageMost goes through fit (nil: it is not sent), which must give a PNG or JPEG within it.
+// file whose real path (links followed, so a ~/.persona or /var that is a link names it either way) is inside r's
+// directory; it is opened there through os.Root (localimage.Read, which also refuses one over localimage.MaxBytes), so
+// a link swapped in meanwhile does not lead out. The file's first bytes must be a PNG or JPEG. One within
+// channel.ImageMost must decode whole, at most remoteimage.Pictures.MaxPixels; a larger one goes through fit (nil: it is
+// not sent), which decodes it and must give a PNG or JPEG within channel.ImageMost.
 func (r Root) Read(path string, fit func([]byte) (*remoteimage.Image, error)) (channel.Blob, error) {
 	if r.dir == "" {
 		return channel.Blob{}, errNoRoot
@@ -82,6 +90,9 @@ func (r Root) Read(path string, fit func([]byte) (*remoteimage.Image, error)) (c
 	if !filepath.IsAbs(abs) {
 		return channel.Blob{}, errRelative
 	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
 	_, data, _, err := localimage.Read(r.dir, abs)
 	if err != nil {
 		return channel.Blob{}, err
@@ -89,6 +100,9 @@ func (r Root) Read(path string, fit func([]byte) (*remoteimage.Image, error)) (c
 	if mime, ok := jpegOrPNG(data); !ok {
 		return channel.Blob{}, errType
 	} else if len(data) <= channel.ImageMost {
+		if err := decodes(data); err != nil {
+			return channel.Blob{}, err
+		}
 		return channel.Blob{MIME: mime, Data: data}, nil
 	}
 	if fit == nil {
@@ -114,6 +128,28 @@ func hasParent(path string) bool {
 		}
 	}
 	return false
+}
+
+// decoding holds the whole decodes decodes makes, two at a time: one may take remoteimage.Pictures.MaxPixels × 4
+// bytes.
+var decoding = make(chan struct{}, 2)
+
+// decodes checks that data decodes whole within remoteimage.Pictures.MaxPixels. Its first bytes do not show a file cut
+// short or broken, which the chat app would refuse after its line had left the answer.
+func decodes(data []byte) error {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return errBroken
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > remoteimage.Pictures.MaxPixels {
+		return errPixels
+	}
+	decoding <- struct{}{}
+	defer func() { <-decoding }()
+	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		return errBroken
+	}
+	return nil
 }
 
 // jpegOrPNG is the type data's first bytes say, when it is one a chat app shows: image/jpeg or image/png.

@@ -2,7 +2,9 @@ package channelimages
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -92,27 +94,26 @@ func TestIsLocal(t *testing.T) {
 	}
 }
 
-// A PNG or JPEG in the assistant directory is sent as it is, named by its absolute path, under "~/", through a
-// relative link inside the directory, and at exactly channel.ImageMost. A link with an absolute target is refused even
-// when the target is inside (os.Root takes every absolute target as leaving the root).
+// A PNG or JPEG in the assistant directory is sent as it is, named by its absolute path, under "~/", in <> with spaces
+// and parentheses, through a link inside the directory (relative or absolute: its real path is inside), and at exactly
+// channel.ImageMost (a picture followed by bytes its decoder does not read).
 func TestReadSendsPicturesInTheDirectory(t *testing.T) {
 	home, dir := assistantDir(t)
 	root := NewRoot(dir, home)
 	shot := write(t, filepath.Join(dir, "tmp-img", "shot.png"), pngOf(t, 8, 6, false))
 	photo := write(t, filepath.Join(dir, "photo.jpg"), encoded(t, func(b *bytes.Buffer) error { return jpeg.Encode(b, picture(8, 6, false), nil) }))
+	spaced := write(t, filepath.Join(dir, "tmp-img", "Screen Shot (1).png"), pngOf(t, 8, 6, false))
 	if err := os.Symlink(filepath.Join("tmp-img", "shot.png"), filepath.Join(dir, "latest.png")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(shot, filepath.Join(dir, "absolute.png")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := root.Read(filepath.Join(dir, "absolute.png"), noFit(t)); err == nil {
-		t.Error("a link with an absolute target was followed")
-	}
-	full := write(t, filepath.Join(dir, "full.png"), padded(channel.ImageMost))
+	small := pngOf(t, 8, 6, false)
+	full := write(t, filepath.Join(dir, "full.png"), append(small, make([]byte, channel.ImageMost-len(small))...))
 	for path, mime := range map[string]string{
-		shot: "image/png", photo: "image/jpeg", "~/.persona/assistant/tmp-img/shot.png": "image/png",
-		filepath.Join(dir, "latest.png"): "image/png", full: "image/png",
+		shot: "image/png", photo: "image/jpeg", "~/.persona/assistant/tmp-img/shot.png": "image/png", spaced: "image/png",
+		filepath.Join(dir, "latest.png"): "image/png", filepath.Join(dir, "absolute.png"): "image/png", full: "image/png",
 	} {
 		blob, err := root.Read(path, noFit(t))
 		if err != nil || blob.MIME != mime || len(blob.Data) == 0 {
@@ -122,29 +123,63 @@ func TestReadSendsPicturesInTheDirectory(t *testing.T) {
 	if blob, _ := root.Read(full, noFit(t)); len(blob.Data) != channel.ImageMost {
 		t.Errorf("the full one: %d bytes", len(blob.Data))
 	}
+	text, blobs := Take("![截图](<~/.persona/assistant/tmp-img/Screen Shot (1).png>)", func(_, address string) (channel.Blob, bool) {
+		blob, err := root.Read(address, nil)
+		return blob, err == nil
+	}, func(alt, address string) string { return alt + " " + address })
+	if len(blobs) != 1 || text != "" {
+		t.Errorf("a path in <>: %q, %d sent", text, len(blobs))
+	}
 }
 
-// The assistant directory reached through a symbolic link (a ~/.persona that is a link) reads the same files, named
-// either way.
-func TestReadThroughALinkedDirectory(t *testing.T) {
+// The assistant directory reached through links (a ~/.persona that is a link, inside a /var that is one too, as on a
+// Mac) reads the same files, named through either link or neither.
+func TestReadThroughLinkedDirectories(t *testing.T) {
 	base := t.TempDir()
-	real := filepath.Join(base, "real")
-	shot := write(t, filepath.Join(real, "assistant", "shot.png"), pngOf(t, 4, 4, false))
-	home := filepath.Join(base, "home")
+	private := filepath.Join(base, "private")
+	shot := write(t, filepath.Join(private, "real", "assistant", "shot.png"), pngOf(t, 4, 4, false))
+	if err := os.Symlink(private, filepath.Join(base, "var")); err != nil { // /var → /private/var
+		t.Fatal(err)
+	}
+	vars := filepath.Join(base, "var")
+	home := filepath.Join(vars, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, filepath.Join(home, ".persona")); err != nil {
+	if err := os.Symlink(filepath.Join(vars, "real"), filepath.Join(home, ".persona")); err != nil { // ~/.persona → /var/real
 		t.Fatal(err)
 	}
 	root := NewRoot(filepath.Join(home, ".persona", "assistant"), home)
-	if !root.IsDir(filepath.Join(real, "assistant")) || root.IsDir(real) {
+	if !root.IsDir(filepath.Join(private, "real", "assistant")) || root.IsDir(private) {
 		t.Error("the directory under its real path is not the root's")
 	}
-	for _, path := range []string{filepath.Join(home, ".persona", "assistant", "shot.png"), shot, "~/.persona/assistant/shot.png"} {
+	for _, path := range []string{filepath.Join(home, ".persona", "assistant", "shot.png"), shot, "~/.persona/assistant/shot.png",
+		filepath.Join(vars, "real", "assistant", "shot.png")} {
 		if blob, err := root.Read(path, noFit(t)); err != nil || blob.MIME != "image/png" {
 			t.Errorf("%s: %+v %v", path, blob.MIME, err)
 		}
+	}
+}
+
+// A file within channel.ImageMost that starts as a PNG or JPEG but does not decode whole (cut short, or nothing past
+// its signature) is not sent, nor one whose header says more than remoteimage.Pictures.MaxPixels.
+func TestReadRefusesPicturesThatDoNotDecode(t *testing.T) {
+	home, dir := assistantDir(t)
+	root := NewRoot(dir, home)
+	good := pngOf(t, 64, 64, true)
+	photo := encoded(t, func(b *bytes.Buffer) error { return jpeg.Encode(b, picture(64, 64, true), nil) })
+	ihdr := append([]byte("IHDR\x00\x01\x00\x00\x00\x01\x00\x00"), 8, 6, 0, 0, 0) // 65536 × 65536
+	huge := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"), ihdr...)
+	huge = binary.BigEndian.AppendUint32(huge, crc32.ChecksumIEEE(ihdr))
+	for name, data := range map[string][]byte{
+		"cut.png": good[:len(good)/2], "cut.jpg": photo[:len(photo)/2], "signature.png": []byte("\x89PNG\r\n\x1a\nchart"), "huge.png": huge,
+	} {
+		if _, err := root.Read(write(t, filepath.Join(dir, name), data), noFit(t)); !errors.Is(err, errBroken) && !errors.Is(err, errPixels) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := root.Read(filepath.Join(dir, "huge.png"), noFit(t)); !errors.Is(err, errPixels) {
+		t.Errorf("huge.png: %v", err)
 	}
 }
 

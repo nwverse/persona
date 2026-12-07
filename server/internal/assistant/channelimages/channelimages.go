@@ -18,8 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// markdownImage is one Markdown image: ![alt](address "title"), the address optionally in <>.
-var markdownImage = lazyre.New(`!\[([^\]\n]*)\]\(\s*<?([^\s()<>]+)>?(?:\s+"[^"\n]*")?\s*\)`)
+// markdownImage is one Markdown image: ![alt](address "title"), the address bare (no spaces or parentheses) or in <>,
+// where it may have them (a file "Screen Shot (1).png").
+var markdownImage = lazyre.New(`!\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\s*\)`)
 
 // blockImage is one picture of an answer's block-image line.
 type blockImage struct{ alt, address string }
@@ -208,7 +209,13 @@ func blockImages(line string) ([]blockImage, bool) {
 		if strings.TrimSpace(line[at:m[0]]) != "" {
 			return nil, false
 		}
-		pics = append(pics, blockImage{alt: strings.TrimSpace(line[m[2]:m[3]]), address: line[m[4]:m[5]]})
+		var address string
+		if m[4] >= 0 { // in <>
+			address = strings.TrimSpace(line[m[4]:m[5]])
+		} else {
+			address = line[m[6]:m[7]]
+		}
+		pics = append(pics, blockImage{alt: strings.TrimSpace(line[m[2]:m[3]]), address: address})
 		at = m[1]
 	}
 	if strings.TrimSpace(line[at:]) != "" {

@@ -1491,6 +1491,16 @@ Reading a conversation's files directly, as a channel's answer does for its pict
 conversation to share a file system. The device's kind says so: `devices.list` lists each manager its own computers
 only, and a `local` one's node is that manager's own child (`devices/machine.go`), so the built-in manager on the hub's
 machine and another manager running beside it on the same computer both qualify, each for its own assistant
-directory. "Built-in manager on the hub" is the wrong test. Read such files through `os.Root`
-(`assistant/localimage`): it refuses a `..` that leaves the directory and a link out of it, and also every link with
-an absolute target, even one that points inside; a picture reached through a relative link is read.
+directory. "Built-in manager on the hub" is the wrong test, and a Persona Link node on the same host is not one: the
+manager cannot tell that it shares the file system or the user account.
+
+Three more things the pictures of channel answers ran into:
+
+- "Not a mention" is not "private": an IM channel's messages also come from groups and topics, whose answers others
+  read. `channel.PrivateReply` decides from the run's routing (`chat_kind`, and for a channel that sends no kind, no
+  chat, topic or thread named), for the prompt and the send alike.
+- `os.Root` refuses every link with an absolute target, and a path through an alias of the root's own path (`/var` and
+  `/private/var` on a Mac): resolve the requested path to its real path first, check that against the root, and still
+  open it through `os.Root`, which keeps a link swapped in meanwhile from leading out.
+- `strings.TrimSpace` on an answer turns indented code on its first line into text, and a Markdown picture in it into
+  one to send: answers are trimmed with `channel.TrimAnswer`, which keeps that indent.
