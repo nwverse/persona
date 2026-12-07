@@ -55,12 +55,8 @@ func TestNodeUpdateFailedPushIdentityAndLink(t *testing.T) {
 	s.nodeUpdateFailed("studio", "Studio", "1", "2")
 	s.nodeUpdateFailed("studio", "Studio", "1", "3")
 	s.nodeUpdateFailed("my laptop", "My laptop", "1", "2")
-	deadline := time.Now().Add(5 * time.Second)
-	var got []Notification
-	for len(got) < 4 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		got = f.pushed()
-	}
+	waitFor(t, "four pushes", func() bool { return len(f.pushed()) >= 4 })
+	got := f.pushed()
 	if len(got) != 4 {
 		t.Fatalf("pushes: %+v", got)
 	}
