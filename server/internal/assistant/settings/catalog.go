@@ -61,6 +61,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"The topics bar and topic organization work either way. Applies from the next turn",
 			Value: "true or false",
 		},
+		"assistant.conversation_topics_auto": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_auto"),
+			About: "Off by default. Enable automatic topic updates after a conversation turn ends. You can refresh topics yourself at any time.",
+			Value: "true or false",
+		},
 		"assistant.main_tasks_quiet": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_main_tasks_quiet"),
 			About: "on (the default): tasks the main conversation opens (task_plan, agent_start) send no pushes, stay off the Live Activity and " +
@@ -698,6 +703,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next message, no restart; a larger choice adds up to that many bytes to every main-conversation snapshot",
 			Value: "4096, 8192, 16384 or 32768 (bytes)",
 		},
+		"assistant.memory_entity_non_main": {
+			Title: "Entity-mentioned memory in all own conversations",
+			About: "off (the default): entity-triggered memory (non-sensitive entries whose project, repository, person, machine or " +
+				"tool/service names are mentioned in the current message, plus compact communication-style notes) is attached only to the " +
+				"main conversation, exactly as before. On: the same bounded (1536 bytes), ranked and sensitivity/scene-filtered entity " +
+				"section is also attached to the owner's direction supervisor conversations, registered space/track conversations " +
+				"(including the life space) and ordinary owner-owned non-main conversations, sharing the per-turn deduplication with the " +
+				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
+				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
+			Value: "true or false (default false)",
+		},
 	}
 })
 
@@ -742,6 +758,9 @@ var CardTitleKeys = map[string]string{
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
+	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	"assistant.conversation_topics_context":         "title_conversation_topics_context",
+	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
@@ -785,6 +804,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.close_ended_terminals":               "title_close_ended_terminals",
 	"assistant.agent_card_supervision":              "title_agent_card_supervision",
 	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",

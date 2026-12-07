@@ -214,6 +214,8 @@ type Settings struct {
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
+	// ConversationTopicsAuto enables automatic topic organization after settled turns. An unset preference is off.
+	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
 	// TasksKernel enables the Task Kernel (#19908). Unset defaults to on. Explicit false opts out.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 enables the new Settings layout (#23334). An unset preference defaults to on.
@@ -260,6 +262,11 @@ type Settings struct {
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
 	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5). Read on every assembly, so a change applies from the next message.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
+	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
+	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
+	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
+	// one-step rollback. Read on every assembly, so a change applies from the next message.
+	MemoryEntityNonMain *bool `json:"memory_entity_non_main,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -1247,6 +1254,7 @@ type assistantView struct {
 	WorkGuide                    bool     `json:"work_guide"`
 	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
 	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
+	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
 	SettingsV2                   bool     `json:"settings_v2"`
 	TodosV2                      bool     `json:"todos_v2"`
@@ -1265,6 +1273,9 @@ type assistantView struct {
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
+	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
+	// owner's direction leaders, space/track and ordinary non-main conversations.
+	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
 	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
@@ -1398,6 +1409,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               settings.BoolOn(v.PromptRuntimeSlim),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
+		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     v.tasksKernelOn(),
 		SettingsV2:                      v.settingsV2On(),
 		TodosV2:                         v.todosV2On(),
@@ -1414,6 +1426,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
+		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
@@ -1487,6 +1500,7 @@ func (s *Service) viewMachineConversations(ctx context.Context, d Device) []prot
 		// Select the headless conversations before copying, decorating or serializing the inventory: coding
 		// sessions can outnumber them by thousands.
 		if m, found := s.fleetMachine(d.ID); found {
+			s.seedFleetSessionViews(ctx)
 			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false)
 		}
 		return nil

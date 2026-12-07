@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -111,12 +111,11 @@ type fleetBook struct {
 	heldRows map[string]map[string]proto.Session
 	prevConn map[string]time.Time
 
-	// sent: what is kept of each machine's last session list told the hub (fleet.sessions): its length and digest, not
-	// its bytes. sentMu is held while a list is decorated, encoded into enc and told (publishList), so the lists reach
-	// the hub in the order they were made; enc is the one buffer every list is encoded into, reused.
+	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
+	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
+	// the lists reach the hub in order.
 	sentMu sync.Mutex
-	sent   map[string]sentList
-	enc    bytes.Buffer
+	sent   sessionspatch.History
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -196,20 +195,21 @@ type fleetBook struct {
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
-	mu        sync.RWMutex
-	got       bool
-	seq       uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
-	sessions  map[string]SessionView // by session id
-	work      map[[2]string]proto.WorkState
-	workOn    bool
-	links     map[[2]string]TodoLink
-	completed map[[2]string]TodoLink
-	quiet     map[[2]string]bool
-	marks     map[[2]string][]string  // conversation → the channels its messages came from, newest first
-	turns     map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
-	inbox     map[string]bool         // the inbox agents' conversations
-	tasks     []TaskView              // the scheduled tasks (nil: not read yet)
-	profile   *Profile                // its settings as the hub's features need them (nil: not read yet)
+	mu           sync.RWMutex
+	got          bool
+	seedComplete bool
+	seq          uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
+	sessions     map[string]SessionView // by session id
+	work         map[[2]string]proto.WorkState
+	workOn       bool
+	links        map[[2]string]TodoLink
+	completed    map[[2]string]TodoLink
+	quiet        map[[2]string]bool
+	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
+	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
+	inbox        map[string]bool         // the inbox agents' conversations
+	tasks        []TaskView              // the scheduled tasks (nil: not read yet)
+	profile      *Profile                // its settings as the hub's features need them (nil: not read yet)
 }
 
 // fleetStore is what of the store the fleet keeps (db.DB); a store without it keeps nothing.
