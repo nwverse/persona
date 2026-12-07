@@ -271,7 +271,9 @@ const (
 	outcomeDone   = "done"
 	outcomeCannot = "cannot"
 	outcomeDecide = "decide"
-	defaultTaken  = "taken"
+	// deliveryBlocked: the ask's recorded answer was refused before anything was typed (#25490).
+	deliveryBlocked = "blocked"
+	defaultTaken    = "taken"
 
 	deliveryLive   = "live"
 	deliveryMerged = "merged"

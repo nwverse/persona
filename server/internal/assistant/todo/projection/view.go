@@ -479,6 +479,15 @@ func (r *reading) decisionAsk() *Ask {
 	return a
 }
 
+// blockedAsk is the to-do's own decision whose recorded answer the Agent's computer refused before anything was typed
+// (#25490): it waits on the owner again until answered again, though the persisted state moved on when it was answered.
+func (r *reading) blockedAsk() *Ask {
+	if a := r.decisionAsk(); a != nil && a.Delivery == deliveryBlocked {
+		return a
+	}
+	return nil
+}
+
 // dismissed: the owner chose Don't handle on the decision round, so it no longer waits on them.
 func (r *reading) dismissed() bool {
 	return r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != ""
