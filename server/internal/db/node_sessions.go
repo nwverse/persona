@@ -35,6 +35,7 @@ func normalizeSegmentInputs(ids []string) []string {
 // rows without a launcher or directory; newer nodes ignore those rows when loading
 // and write no rows for sessions they did not start (#5510).
 type NodeSession struct {
+	CodexGoalPause   json.RawMessage `json:"codex_goal_pause,omitempty"`
 	ModelSource      json.RawMessage `json:"model_source,omitempty"`
 	CreationID       string          `json:"creation_id,omitempty"`
 	TodoCreationID   string          `json:"todo_creation_id,omitempty"`
@@ -129,6 +130,13 @@ type NodeSession struct {
 	SegmentOperation string `json:"segment_operation,omitempty"`
 	// SegmentInputs holds bounded accepted logical client_msg_id receipts for assistant.segment.input reconciliation.
 	SegmentInputs []string `json:"segment_inputs,omitempty"`
+	// SegmentRetired marks a physical segment retired by a logical switch so it stops accepting new turns or idle recovery.
+	SegmentRetired bool `json:"segment_retired,omitempty"`
+	// RecoveryPending / RecoveryHookPending: the compaction checkpoint whose recovery block the conversation's next
+	// input still has to carry (node/session_state.go), node-owned. Every put carries the node's whole record, so the
+	// newest wins and an empty one clears it; kept so a node restart before that input does not drop it (#24652).
+	RecoveryPending     string `json:"recovery_pending,omitempty"`
+	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -140,35 +148,7 @@ func (s NodeSession) startedAtUnknown() bool {
 	return s.StartedAt.IsZero() && len(s.UltracodeProcess) > 0
 }
 
-func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
-	ctx = Background(ctx) // the node state writer's: the background pool (#18578)
-	// The table needs a timestamp for retention, but a row stored without a start time
-	// next to an ultracode observation returns without one: the node tells the rows
-	// #3782 wrote for sessions the user started by that (node.observationOnly).
-	unknownStart := s.startedAtUnknown()
-	var startedAt *time.Time
-	if !s.StartedAt.IsZero() {
-		startedAt = &s.StartedAt
-	}
-	tasks := s.Tasks
-	if tasks == nil {
-		tasks = []string{}
-	}
-	guest, err := json.Marshal(s.Guest) // null for none
-	if err != nil {
-		return err
-	}
-	// SQL NULL for none: the key holds a JSON null.
-	pendingSwitch, engineHistory, pendingHandoff := jsonOrNil(s.PendingSwitch), jsonOrNil(s.EngineHistory), jsonOrNil(s.PendingHandoff)
-	modelRecovery := jsonOrNil(s.ModelRecovery)
-	var segmentInputs json.RawMessage
-	if norm := normalizeSegmentInputs(s.SegmentInputs); len(norm) > 0 {
-		segmentInputs, err = json.Marshal(norm)
-		if err != nil {
-			return err
-		}
-	}
-	_, err = d.pool.Exec(ctx, `WITH saved AS (
+const putNodeSessionSQL = `WITH saved AS (
 		INSERT INTO node_sessions (machine_id, session_id, pane, launcher, cwd, started_at, tasks, updated_at, creation_id, incarnation)
 		VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()), $7, now(), $15, $16)
 		ON CONFLICT (machine_id, session_id) DO UPDATE SET pane = EXCLUDED.pane,
@@ -201,7 +181,11 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			'revoked_guest_room_id', CASE WHEN jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0
 				THEN COALESCE(NULLIF($57::text, ''), NULLIF($51::text, ''), '') ELSE $57::text END,
 			'segment_operation', $52::text, 'automatic_compacts', $53::jsonb,
-			'fresh_fork', $54::boolean, 'inherited_title', $55::text, 'todo_creation_id', $56::text), now() FROM saved
+			'fresh_fork', $54::boolean, 'inherited_title', $55::text, 'todo_creation_id', $56::text,
+			'codex_goal_pause', $58::jsonb)
+			-- a function takes at most 100 arguments: fields past that go in a second object.
+			|| jsonb_build_object('recovery_pending', $59::text, 'recovery_hook_pending', $60::boolean,
+				'segment_retired', $61::boolean), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -247,6 +231,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
 				'segment_operation', COALESCE(NULLIF(settings.value->>'segment_operation', ''), $52::text),
 				'automatic_compacts', COALESCE($53::jsonb, settings.value->'automatic_compacts'),
+				'codex_goal_pause', COALESCE($58::jsonb, settings.value->'codex_goal_pause'),
 				'inherited_title', COALESCE(NULLIF($55::text, ''), settings.value->>'inherited_title', ''),
 				'todo_creation_id', COALESCE(NULLIF(settings.value->>'todo_creation_id', ''), $56::text))
 			-- start_op_id is immutable once recorded: any later update keeps the original op id.
@@ -277,14 +262,45 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 					) kept
 				))
 				ELSE '{}'::jsonb END,
-			updated_at = now()`,
+			updated_at = now()`
+
+func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
+	ctx = Background(ctx) // the node state writer's: the background pool (#18578)
+	// The table needs a timestamp for retention, but a row stored without a start time
+	// next to an ultracode observation returns without one: the node tells the rows
+	// #3782 wrote for sessions the user started by that (node.observationOnly).
+	unknownStart := s.startedAtUnknown()
+	var startedAt *time.Time
+	if !s.StartedAt.IsZero() {
+		startedAt = &s.StartedAt
+	}
+	tasks := s.Tasks
+	if tasks == nil {
+		tasks = []string{}
+	}
+	guest, err := json.Marshal(s.Guest) // null for none
+	if err != nil {
+		return err
+	}
+	// SQL NULL for none: the key holds a JSON null.
+	pendingSwitch, engineHistory, pendingHandoff := jsonOrNil(s.PendingSwitch), jsonOrNil(s.EngineHistory), jsonOrNil(s.PendingHandoff)
+	modelRecovery := jsonOrNil(s.ModelRecovery)
+	var segmentInputs json.RawMessage
+	if norm := normalizeSegmentInputs(s.SegmentInputs); len(norm) > 0 {
+		segmentInputs, err = json.Marshal(norm)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = d.pool.Exec(ctx, putNodeSessionSQL,
 		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
 		modelRecovery, s.FollowsSetting, string(s.StopCause), s.StopCauseAt, s.AwaitingFirstMessage, jsonOrNil(s.IdleCompaction), s.Origin, s.OriginKnown,
 		s.EngineRuntime, jsonOrNil(s.ModelSource), s.DesktopPendingModel, s.DesktopPendingEffort, s.AppModeExplicit, s.RanAt, s.StartOpID, s.RemoteAgent,
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
-		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID)
+		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
+		s.RecoveryHookPending, s.SegmentRetired)
 	return err
 }
 
@@ -300,6 +316,7 @@ const nodeSessionsSQL = `SELECT n.session_id, n.pane, n.launcher, n.cwd, n.start
 
 // nodeModel is the node_model.<machine>.<session> settings value PutNodeSession writes.
 type nodeModel struct {
+	CodexGoalPause       json.RawMessage `json:"codex_goal_pause"`
 	Model                string          `json:"model"`
 	TodoCreationID       string          `json:"todo_creation_id"`
 	ModelFingerprint     string          `json:"model_fingerprint"`
@@ -353,7 +370,11 @@ type nodeModel struct {
 	RuntimeAssistant bool            `json:"runtime_assistant"`
 	SegmentOperation string          `json:"segment_operation"`
 	SegmentInputs    []string        `json:"segment_inputs"`
+	SegmentRetired   bool            `json:"segment_retired"`
 	OrcaTerminal     json.RawMessage `json:"orca_terminal"`
+	// The pending compaction checkpoint; a row written before it was kept has none (#24652).
+	RecoveryPending     string `json:"recovery_pending"`
+	RecoveryHookPending bool   `json:"recovery_hook_pending"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -397,6 +418,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.ModelRecovery = jsonOrNil(m.ModelRecovery)
 		s.IdleCompaction = jsonOrNil(m.IdleCompaction)
 		s.AutomaticCompacts = jsonOrNil(m.AutomaticCompacts)
+		s.CodexGoalPause = jsonOrNil(m.CodexGoalPause)
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
@@ -412,7 +434,9 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.RuntimeAssistant = m.RuntimeAssistant
 		s.SegmentOperation = m.SegmentOperation
 		s.SegmentInputs = m.SegmentInputs
+		s.SegmentRetired = m.SegmentRetired
 		s.OrcaTerminal = jsonOrNil(m.OrcaTerminal)
+		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
 		if m.StartedAtUnknown {

@@ -2,13 +2,34 @@ package cliwire
 
 import "encoding/json"
 
+// DiagnosticType is the closed set of source error categories safe for clients.
+type DiagnosticType string
+
+const (
+	DiagnosticValidation     DiagnosticType = "validation"
+	DiagnosticPermission     DiagnosticType = "permission"
+	DiagnosticAuthentication DiagnosticType = "authentication"
+	DiagnosticRateLimit      DiagnosticType = "rate_limit"
+	DiagnosticAPI            DiagnosticType = "api"
+)
+
+// Valid reports whether the source category is one of the allowlisted values.
+func (t DiagnosticType) Valid() bool {
+	switch t {
+	case DiagnosticValidation, DiagnosticPermission, DiagnosticAuthentication, DiagnosticRateLimit, DiagnosticAPI:
+		return true
+	default:
+		return false
+	}
+}
+
 // Diagnostic holds allowlisted metadata, never free-form CLI output.
 type Diagnostic struct {
-	Code    string `json:"code,omitempty"`
-	Type    string `json:"type,omitempty"`
-	Subtype string `json:"subtype,omitempty"`
-	Param   string `json:"param,omitempty"`
-	Reason  string `json:"reason"`
+	Code    string         `json:"code,omitempty"`
+	Type    DiagnosticType `json:"type,omitempty"`
+	Subtype string         `json:"subtype,omitempty"`
+	Param   string         `json:"param,omitempty"`
+	Reason  string         `json:"reason"`
 }
 
 // ParseDiagnostic extracts safe fields from structured failures.
@@ -44,9 +65,9 @@ func ParseDiagnostic(streams ...[]byte) *Diagnostic {
 				break
 			}
 		}
-		switch env.Error.Type {
-		case "validation", "permission", "authentication", "rate_limit", "api":
-			d.Type = env.Error.Type
+		typ := DiagnosticType(env.Error.Type)
+		if typ.Valid() {
+			d.Type = typ
 		}
 		switch env.Error.Subtype {
 		case "invalid_argument", "missing_scope", "permission_denied", "forbidden", "rate_limited", "too_many_requests", "token_expired", "not_logged_in", "unauthorized":

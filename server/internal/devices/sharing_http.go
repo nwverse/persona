@@ -55,10 +55,20 @@ func (d *Devices) shareRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/agent-shares/{share_id}/messages", wrap(d.shareMessages))
 	mux.HandleFunc("PATCH /api/v1/agent-shares/{share_id}", wrap(d.sharePatch))
 	mux.HandleFunc("DELETE /api/v1/agent-shares/{share_id}", wrap(d.shareRevoke))
+	mux.HandleFunc("GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-catalog", wrap(d.assistantShareCatalog))
+	mux.HandleFunc("POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview", wrap(d.assistantSharePreviewCreate))
+	mux.HandleFunc("GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview/{preview_id}", wrap(d.assistantSharePreviewRead))
+	mux.HandleFunc("POST /api/v1/assistant-shares", wrap(d.assistantShareCreate))
+	mux.HandleFunc("GET /api/v1/assistant-shares", wrap(d.assistantShareList))
+	mux.HandleFunc("GET /api/v1/assistant-shares/{share_id}", wrap(d.assistantShareGet))
+	mux.HandleFunc("GET /api/v1/assistant-shares/{share_id}/messages", wrap(d.assistantShareMessages))
+	mux.HandleFunc("PATCH /api/v1/assistant-shares/{share_id}", wrap(d.assistantSharePatch))
+	mux.HandleFunc("DELETE /api/v1/assistant-shares/{share_id}", wrap(d.assistantShareRevoke))
 	mux.HandleFunc("GET /api/public/agent-shares/{token}", wrap(d.shareReadPublic))
 	mux.HandleFunc("GET /api/v1/admin/sessions/{mid}/{sid}/ownership-inspection", wrap(d.shareInspect))
 	mux.HandleFunc("POST /api/v1/admin/sessions/{mid}/{sid}/owner", wrap(d.shareAttribute))
 	mux.HandleFunc("GET /api/v1/admin/sharing/inventory", wrap(d.shareAdminInventory))
+	mux.HandleFunc("DELETE /api/v1/admin/shares/{share_id}", wrap(d.shareAdminRevoke))
 }
 func shareEncode(w http.ResponseWriter, v any) error { return json.NewEncoder(w).Encode(v) }
 func (d *Devices) shareCatalog(w http.ResponseWriter, r *http.Request) error {
@@ -87,9 +97,17 @@ func (d *Devices) shareCatalog(w http.ResponseWriter, r *http.Request) error {
 				Messages:         []struct{}{},
 			}
 			if reason == "ownership_unbound" {
-				if a, ok := d.canClaimSession(r.Context(), r.PathValue("mid"), r.PathValue("sid")); ok {
-					denied.CanClaim = true
-					shareReport(w, a)
+				if a, claimKind, ok := d.canClaimSession(r.Context(), r.PathValue("mid"), r.PathValue("sid")); ok {
+					if capErr := d.checkShareNodeCapability(r.PathValue("mid"), r.PathValue("sid")); capErr != nil {
+						var cf shareFault
+						if errors.As(capErr, &cf) {
+							denied.Reason = cf.code
+						}
+					} else {
+						denied.CanClaim = true
+						denied.ClaimKind = claimKind
+						shareReport(w, a)
+					}
 				}
 			}
 			return shareEncode(w, denied)
@@ -244,6 +262,17 @@ func (d *Devices) shareCreate(w http.ResponseWriter, r *http.Request) error {
 			if err != nil || replay != nil {
 				return err
 			}
+			futureOwner, err = ownedShareTransaction(r.Context(), t, req.Machine, req.Session)
+			if err != nil {
+				var f shareFault
+				if errors.As(err, &f) && f.code == "ownership_unbound" && d.isAssistantSession(req.Machine, req.Session) {
+					return shareFail("source_unsupported")
+				}
+				return err
+			}
+			if d.isAssistantSession(req.Machine, req.Session) {
+				return shareFail("source_unsupported")
+			}
 			p, err := targetPolicy(sharePolicy{Operation: "create", SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion, Selection: &req.Selection, Future: &req.Future, Tools: &req.Tools, Days: req.Days}, nil)
 			if err != nil {
 				return err
@@ -251,13 +280,6 @@ func (d *Devices) shareCreate(w http.ResponseWriter, r *http.Request) error {
 			v, err := d.acknowledged(r.Context(), t, req.Ack, p, req.Machine, req.Session)
 			if err != nil {
 				return err
-			}
-			futureOwner, err = ownedShareTransaction(r.Context(), t, req.Machine, req.Session)
-			if err != nil {
-				return err
-			}
-			if d.isAssistantSession(req.Machine, req.Session) {
-				return shareFail("source_unsupported")
 			}
 			if futureOwner != v.Snapshot.Owner {
 				return shareFail("snapshot_changed")
@@ -287,6 +309,17 @@ func (d *Devices) shareCreate(w http.ResponseWriter, r *http.Request) error {
 			shareReport(w, replay.Authority)
 			return nil
 		}
+		owner, err := ownedShareTransaction(r.Context(), t, req.Machine, req.Session)
+		if err != nil {
+			var f shareFault
+			if errors.As(err, &f) && f.code == "ownership_unbound" && d.isAssistantSession(req.Machine, req.Session) {
+				return shareFail("source_unsupported")
+			}
+			return err
+		}
+		if d.isAssistantSession(req.Machine, req.Session) {
+			return shareFail("source_unsupported")
+		}
 		p, err := targetPolicy(sharePolicy{Operation: "create", SnapshotID: req.SnapshotID, SnapshotVersion: req.SnapshotVersion, Selection: &req.Selection, Future: &req.Future, Tools: &req.Tools, Days: req.Days}, nil)
 		if err != nil {
 			return err
@@ -294,13 +327,6 @@ func (d *Devices) shareCreate(w http.ResponseWriter, r *http.Request) error {
 		v, err := d.acknowledged(r.Context(), t, req.Ack, p, req.Machine, req.Session)
 		if err != nil {
 			return err
-		}
-		owner, err := ownedShareTransaction(r.Context(), t, req.Machine, req.Session)
-		if err != nil {
-			return err
-		}
-		if d.isAssistantSession(req.Machine, req.Session) {
-			return shareFail("source_unsupported")
 		}
 		if owner != v.Snapshot.Owner {
 			return shareFail("snapshot_changed")
@@ -358,6 +384,9 @@ func (d *Devices) manageShare(ctx context.Context, t *db.ShareTx, id string) (db
 	if err != nil {
 		return row, s, err
 	}
+	if row.TargetKind == db.ShareTargetAssistant || s.TargetKind == db.ShareTargetAssistant {
+		return row, s, shareMissing()
+	}
 	if !ownerMatches(devicewire.CallerOf(ctx), s.Owner) {
 		return row, s, shareMissing()
 	}
@@ -376,6 +405,9 @@ func (d *Devices) shareList(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		for _, row := range rows {
+			if row.TargetKind == db.ShareTargetAssistant {
+				continue
+			}
 			if m := r.URL.Query().Get("machine"); m != "" && row.Machine != m {
 				continue
 			}
@@ -694,6 +726,11 @@ func (d *Devices) shareReadPublic(w http.ResponseWriter, r *http.Request) error 
 		if s.Meta.Status != "active" || !s.Meta.Expires.After(time.Now()) {
 			return shareMissing()
 		}
+		if row.TargetKind == db.ShareTargetAssistant || s.TargetKind == db.ShareTargetAssistant {
+			var pubErr error
+			body, pubErr = d.shareReadPublicAssistant(w, r, t, row, s)
+			return pubErr
+		}
 		o, err := t.SessionShareOwner(s.Owner.Machine, s.Owner.SessionID)
 		if err != nil || o == nil || *o != s.Owner {
 			return shareMissing()
@@ -755,20 +792,34 @@ func (d *Devices) ingestShare(ctx context.Context, id string) error {
 	// Read the frontier, release the writer fence, call the node, then apply the
 	// result only if nothing about the share changed in the meantime.
 	var before sealedShare
+	var targetKind string
 	live := false
 	if err := d.shareDB().ShareTransaction(ctx, func(t *db.ShareTx) error {
-		_, s, err := loadSealed(t, id)
+		row, s, err := loadSealed(t, id)
 		if err != nil {
 			return err
 		}
 		if s.Meta.Status != "active" || !s.Meta.Future || s.Meta.Publication != "live" {
 			return nil
 		}
+		targetKind = row.TargetKind
+		if targetKind == "" {
+			targetKind = s.TargetKind
+		}
+		if targetKind == db.ShareTargetAssistant {
+			return nil
+		}
 		live = true
 		before = s
 		return t.MarkIngested(id)
-	}); err != nil || !live {
+	}); err != nil {
 		return err
+	}
+	if targetKind == db.ShareTargetAssistant {
+		return d.ingestAssistantShare(ctx, id)
+	}
+	if !live {
+		return nil
 	}
 	p, err := d.projectShare(ctx, before.Owner, &before.Frontier)
 	return d.shareDB().ShareTransaction(ctx, func(t *db.ShareTx) error {
@@ -937,6 +988,13 @@ func (d *Devices) shareAttribute(w http.ResponseWriter, r *http.Request) error {
 	if !req.Confirmed || req.Revision != 0 || req.Reason == "" || len(req.Reason) > 1000 || req.Subject != c.OwnerSubject || req.Subject == "" {
 		return shareFault{400, "invalid_request"}
 	}
+	machine, session := r.PathValue("mid"), r.PathValue("sid")
+	if d.isDerivedMachine(machine) {
+		return shareFail("mesh_machine_unsupported")
+	}
+	if d.isAssistantSession(machine, session) {
+		return shareFail("source_unsupported")
+	}
 	var inspection shareInspection
 	err := d.shareDB().ShareTransaction(r.Context(), func(t *db.ShareTx) error {
 		return t.Object(req.ID, "inspection", c.Issuer+"/"+string(c.CredentialID), &inspection)
@@ -979,21 +1037,41 @@ func (d *Devices) shareAttribute(w http.ResponseWriter, r *http.Request) error {
 }
 
 type adminInventorySession struct {
-	MachineID     string     `json:"machine_id"`
-	SessionID     string     `json:"session_id"`
-	Title         string     `json:"title"`
-	Agent         string     `json:"agent,omitempty"`
-	AgentLabel    string     `json:"agent_label,omitempty"`
-	Status        string     `json:"status,omitempty"`
-	Cwd           string     `json:"cwd,omitempty"`
-	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
-	OwnerSubject  *string    `json:"owner_subject"`
-	OwnerRevision int64      `json:"owner_revision"`
-	AttributedAt  *time.Time `json:"attributed_at,omitempty"`
+	MachineID               string     `json:"machine_id"`
+	SessionID               string     `json:"session_id"`
+	Title                   string     `json:"title"`
+	Agent                   string     `json:"agent,omitempty"`
+	AgentLabel              string     `json:"agent_label,omitempty"`
+	Status                  string     `json:"status,omitempty"`
+	Cwd                     string     `json:"cwd,omitempty"`
+	UpdatedAt               *time.Time `json:"updated_at,omitempty"`
+	OwnerSubject            *string    `json:"owner_subject"`
+	OwnerRevision           int64      `json:"owner_revision"`
+	AttributedAt            *time.Time `json:"attributed_at,omitempty"`
+	AttributionActorKind    string     `json:"attribution_actor_kind,omitempty"`
+	AttributionCredentialID string     `json:"attribution_credential_id,omitempty"`
+	ClaimCandidateSubject   string     `json:"claim_candidate_subject,omitempty"`
+	ClaimRecordedAt         string     `json:"claim_recorded_at,omitempty"`
+}
+
+type adminInventoryAttributionAudit struct {
+	AuditID         string    `json:"audit_id"`
+	MachineID       string    `json:"machine_id"`
+	SessionID       string    `json:"session_id"`
+	SessionTitle    string    `json:"session_title,omitempty"`
+	OwnerSubject    string    `json:"owner_subject"`
+	ActorKind       string    `json:"actor_kind"`
+	CredentialID    string    `json:"credential_id,omitempty"`
+	BindingRevision int64     `json:"binding_revision,omitempty"`
+	Reason          string    `json:"reason"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type adminInventoryShare struct {
 	ShareID           string    `json:"share_id"`
+	TargetKind        string    `json:"target_kind"`
+	Revision          int64     `json:"revision"`
+	ConversationRole  string    `json:"conversation_role,omitempty"`
 	OwnerSubject      string    `json:"owner_subject"`
 	MachineID         string    `json:"machine_id"`
 	SessionID         string    `json:"session_id"`
@@ -1008,9 +1086,11 @@ type adminInventoryShare struct {
 }
 
 type adminSharingInventoryResponse struct {
-	Ownerships []adminInventorySession `json:"ownerships"`
-	Sessions   []adminInventorySession `json:"sessions,omitempty"`
-	Shares     []adminInventoryShare   `json:"shares,omitempty"`
+	Ownerships        []adminInventorySession          `json:"ownerships"`
+	Candidates        []adminInventorySession          `json:"candidates,omitempty"`
+	Sessions          []adminInventorySession          `json:"sessions,omitempty"`
+	Shares            []adminInventoryShare            `json:"shares,omitempty"`
+	AttributionAudits []adminInventoryAttributionAudit `json:"attribution_audits,omitempty"`
 }
 
 func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) error {
@@ -1022,9 +1102,14 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
+	candidates, err := d.shareDB().AdminSessionClaimCandidates(r.Context(), c.Issuer, machineFilter)
+	if err != nil {
+		return err
+	}
 
 	sessionKey := func(mid, sid string) string { return mid + "\x00" + sid }
 	ownerByKey := make(map[string]db.AdminSessionOwnership, len(ownerships))
+	candByKey := make(map[string]db.SessionShareClaimCandidate, len(candidates))
 	machinesToRead := map[string]struct{}{}
 	if machineFilter != "" {
 		machinesToRead[machineFilter] = struct{}{}
@@ -1033,6 +1118,16 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 		ownerByKey[sessionKey(o.Machine, o.SessionID)] = o
 		if machineFilter == "" {
 			machinesToRead[o.Machine] = struct{}{}
+		}
+	}
+	for _, cand := range candidates {
+		key := sessionKey(cand.Machine, cand.SessionID)
+		if _, owned := ownerByKey[key]; owned {
+			continue
+		}
+		candByKey[key] = cand
+		if machineFilter == "" {
+			machinesToRead[cand.Machine] = struct{}{}
 		}
 	}
 
@@ -1058,11 +1153,13 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 		sub := o.Subject
 		attrAt := o.AttributedAt
 		row := adminInventorySession{
-			MachineID:     o.Machine,
-			SessionID:     o.SessionID,
-			OwnerSubject:  &sub,
-			OwnerRevision: o.Revision,
-			AttributedAt:  &attrAt,
+			MachineID:               o.Machine,
+			SessionID:               o.SessionID,
+			OwnerSubject:            &sub,
+			OwnerRevision:           o.Revision,
+			AttributedAt:            &attrAt,
+			AttributionActorKind:    o.AttributionActorKind,
+			AttributionCredentialID: o.AttributionCredentialID,
 		}
 		if live, ok := liveByKey[sessionKey(o.Machine, o.SessionID)]; ok {
 			row.Title = live.Title
@@ -1076,6 +1173,32 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 			}
 		}
 		out.Ownerships = append(out.Ownerships, row)
+	}
+	if len(candByKey) > 0 {
+		out.Candidates = make([]adminInventorySession, 0, len(candByKey))
+		for _, cand := range candidates {
+			if _, keep := candByKey[sessionKey(cand.Machine, cand.SessionID)]; !keep {
+				continue
+			}
+			row := adminInventorySession{
+				MachineID:             cand.Machine,
+				SessionID:             cand.SessionID,
+				ClaimCandidateSubject: cand.CandidateSubject,
+				ClaimRecordedAt:       cand.RecordedAt.UTC().Format(time.RFC3339),
+			}
+			if live, ok := liveByKey[sessionKey(cand.Machine, cand.SessionID)]; ok {
+				row.Title = live.Title
+				row.Agent = live.Agent
+				row.AgentLabel = live.AgentLabel
+				row.Status = live.Status
+				row.Cwd = live.Cwd
+				if !live.UpdatedAt.IsZero() {
+					u := live.UpdatedAt
+					row.UpdatedAt = &u
+				}
+			}
+			out.Candidates = append(out.Candidates, row)
+		}
 	}
 
 	if machineFilter != "" {
@@ -1103,6 +1226,11 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 				row.OwnerSubject = &sub
 				row.OwnerRevision = o.Revision
 				row.AttributedAt = &attrAt
+				row.AttributionActorKind = o.AttributionActorKind
+				row.AttributionCredentialID = o.AttributionCredentialID
+			} else if cand, ok := candByKey[sessionKey(machineFilter, s.SessionID)]; ok {
+				row.ClaimCandidateSubject = cand.CandidateSubject
+				row.ClaimRecordedAt = cand.RecordedAt.UTC().Format(time.RFC3339)
 			}
 			out.Sessions = append(out.Sessions, row)
 		}
@@ -1126,9 +1254,16 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 			if h.Meta.ID != row.ID || h.Owner.Issuer != c.Issuer || h.Owner.Subject != row.Subject {
 				continue
 			}
-			cur, ok := ownerByKey[sessionKey(h.Owner.Machine, h.Owner.SessionID)]
-			if !ok || cur.SessionShareOwnership != h.Owner {
-				continue
+			kind := row.TargetKind
+			if kind == "" {
+				kind = h.TargetKind
+			}
+			if kind != db.ShareTargetAssistant {
+				kind = db.ShareTargetAgent
+				cur, ok := ownerByKey[sessionKey(h.Owner.Machine, h.Owner.SessionID)]
+				if !ok || cur.SessionShareOwnership != h.Owner {
+					continue
+				}
 			}
 			status := h.Meta.Status
 			pub := h.Meta.Publication
@@ -1136,12 +1271,19 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 				status = "expired"
 				pub = "frozen"
 			}
-			title := ""
-			if live, ok := liveByKey[sessionKey(row.Machine, row.Session)]; ok {
-				title = live.Title
+			title := h.ConversationTitle
+			if title == "" {
+				if live, ok := liveByKey[sessionKey(row.Machine, row.Session)]; ok {
+					title = live.Title
+				} else if live, ok := d.Session(row.Machine, row.Session); ok {
+					title = live.Title
+				}
 			}
 			out.Shares = append(out.Shares, adminInventoryShare{
 				ShareID:           h.Meta.ID,
+				TargetKind:        kind,
+				Revision:          h.Meta.Revision,
+				ConversationRole:  h.ConversationRole,
 				OwnerSubject:      row.Subject,
 				MachineID:         row.Machine,
 				SessionID:         row.Session,
@@ -1153,6 +1295,32 @@ func (d *Devices) shareAdminInventory(w http.ResponseWriter, r *http.Request) er
 				ShowTools:         h.Meta.Tools,
 				CreatedAt:         h.Meta.Created,
 				ExpiresAt:         h.Meta.Expires,
+			})
+		}
+
+		audits, err := d.shareDB().AdminSessionAttributionAudits(r.Context(), c.Issuer, machineFilter)
+		if err != nil {
+			return err
+		}
+		out.AttributionAudits = make([]adminInventoryAttributionAudit, 0, len(audits))
+		for _, a := range audits {
+			title := ""
+			if live, ok := liveByKey[sessionKey(a.Machine, a.SessionID)]; ok {
+				title = live.Title
+			} else if live, ok := d.Session(a.Machine, a.SessionID); ok {
+				title = live.Title
+			}
+			out.AttributionAudits = append(out.AttributionAudits, adminInventoryAttributionAudit{
+				AuditID:         a.AuditID,
+				MachineID:       a.Machine,
+				SessionID:       a.SessionID,
+				SessionTitle:    title,
+				OwnerSubject:    a.Subject,
+				ActorKind:       a.ActorKind,
+				CredentialID:    a.CredentialID,
+				BindingRevision: a.BindingRevision,
+				Reason:          a.Reason,
+				CreatedAt:       a.CreatedAt,
 			})
 		}
 	}

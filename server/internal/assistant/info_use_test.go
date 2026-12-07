@@ -45,8 +45,13 @@ func TestExitUse(t *testing.T) {
 	f.mu.Lock()
 	f.infoTag = `{"categories":["legal_id"]}`
 	f.mu.Unlock()
-	if got := s.exitPolicy(ctx, "qa: a placeholder passport number", "qa-main", ""); got != strictPolicy {
-		t.Errorf("a sensitive text = %+v, want strict", got)
+	ix := proto.Interaction{SessionID: "qa-main", ContextView: []byte(`{"title":"Identity comparison","fallback":"Sample identity data","sections":[{"items":[{"type":"text","text":"qa: a placeholder passport number"}]}]}`)}
+	if !s.ixSensitive(ctx, ix) || len(f.infoTagAsked) != 2 || !strings.Contains(f.infoTagAsked[1].User, "qa: a placeholder passport number") {
+		t.Fatalf("visual evidence was not tagged as sensitive: %+v", f.infoTagAsked)
+	}
+	ix.Summary = strings.Repeat("x", infoTagTurnText)
+	if !s.ixSensitive(ctx, ix) || len(f.infoTagAsked) != 2 {
+		t.Fatal("a question whose evidence falls outside the tagging budget must not be broadcast")
 	}
 	if got := s.exitPolicy(ctx, "qa: the build passed", "qa-main", ""); got != (TrackPolicy{}) {
 		t.Errorf("the same general text again (cached) = %+v, want all off", got)
@@ -85,6 +90,24 @@ func TestExitUse(t *testing.T) {
 	}
 	if got := s.exitPolicy(ctx, "qa: new text 6", "qa-finance-1", "qa-finance"); got != strictPolicy {
 		t.Errorf("failed in sensitive-default space = %+v, want strict", got)
+	}
+}
+
+func TestQuestionBodyIsCoveredByChannelSensitivity(t *testing.T) {
+	ctx := context.Background()
+	s, f, _ := infoUseService(t)
+	f.mu.Lock()
+	f.infoTag = `{"categories":["legal_id"]}`
+	f.mu.Unlock()
+	const body = "A sample identity number is part of the draft."
+	ix := proto.Interaction{Kind: proto.IxQuestion, SessionID: "qa-main",
+		Questions: []proto.Question{{Question: "Approve the draft?", Body: body}}}
+	if !s.ixSensitive(ctx, ix) || len(f.infoTagAsked) != 1 || !strings.Contains(f.infoTagAsked[0].User, body) {
+		t.Fatalf("question body was not included in channel sensitivity tagging: %+v", f.infoTagAsked)
+	}
+	ix.Questions[0].Body = strings.Repeat("x", infoTagTurnText) + body
+	if !s.ixSensitive(ctx, ix) || len(f.infoTagAsked) != 1 {
+		t.Fatal("a question whose body exceeds the tagging budget must not be broadcast")
 	}
 }
 

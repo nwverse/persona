@@ -314,8 +314,12 @@ struct TodoAskRow: View {
 
     var body: some View {
         if ask.decisionOptions.isEmpty {
-            BriefAcceptRow(row: ask.row(for: todo), group: group, open: open, decision: deferrable ? todo : nil, card: ask.card,
-                           showsTitle: showsTitle)
+            if AssistantEntries.isCalmUserCheck(todo) {
+                ToVerifyCardView(todo: todo, ask: ask, group: group, open: open, showsTitle: showsTitle)
+            } else {
+                BriefAcceptRow(row: ask.row(for: todo), group: group, open: open, decision: deferrable ? todo : nil, card: ask.card,
+                               showsTitle: showsTitle)
+            }
         } else {
             DecisionRow(todo: todo, ask: ask, group: group, open: open, showsTitle: showsTitle, deferrable: deferrable,
                         openedChat: openedChat)
@@ -326,7 +330,8 @@ struct TodoAskRow: View {
 /// A decision that can be answered on its row (#3804; the web's views/assistant/DecisionRow.tsx): what is to be decided,
 /// where the task came from and where it stands, what each option leads to (the recommended one first and marked),
 /// what happens when nobody answers, then the options as buttons (the recommended one the only solid one), as many as
-/// fit, and "Other…", which opens the task to answer in words. Its ⋯ menu (#24224, as the web's) has, in the Needs You
+/// fit, and "Other…", which unfolds a field in the card to answer in words (#24485; it opens the task where the answer
+/// cannot go from here). Its ⋯ menu (#24224, as the web's) has, in the Needs You
 /// tray, **Put It Aside** (Later, Don't handle) and **Answer Another Way**: Ask in Main Chat, the answers that are no
 /// option ("You Decide", "This Isn't What I Asked For", "Tell Me the Background First") and the options that do not fit;
 /// elsewhere only the second group, without its title. Which of Later, Don't handle, Ask in Main Chat and Other… it has
@@ -345,6 +350,13 @@ struct DecisionRow: View {
     var answers: DecisionAnswers = .shared
     /// A Complete Directly the row's round had under way (#3038, as `BriefAcceptRow`'s button): the row waits for it.
     var actions: BriefActions = .shared
+    /// The round's answer in the owner's own words (#24485): what Other… unfolds in the card.
+    var replies: DecisionReplies = .shared
+    @State private var showSecondOpinion = false
+
+    private var secondOpinionEnabled: Bool {
+        AppModel.shared.features(group).contains(CrossModelReviewWire.secondOpinionFeature)
+    }
 
     private var options: [TodoAsk.Option] { ask.decisionOptions }
     /// Later, Don't handle, Ask in Main Chat and Other…, as the hub declares them (`CardActions`).
@@ -352,6 +364,10 @@ struct DecisionRow: View {
         CardActions.decision(ask.card, todo: todo, tray: deferrable, options: true)
     }
     private var state: DecisionAnswers.State? { answers.state(todo: todo.id, ask: ask, group: group) }
+    /// The round, as the answers and the typed answer keep it.
+    private var roundKey: String { DecisionAnswers.key(todo: todo.id, ask: ask, group: group) }
+    /// Where the typed answer goes; nil: nowhere from here, and Other… opens the task as it did.
+    private var replyTarget: DecisionReplies.Target? { TodoStore.shared.replyTarget(todo: todo, round: ask.askedAt) }
     private var armed: Int? { answers.armedOption(todo: todo.id, ask: ask, group: group) }
     /// Complete Directly's request for this round, or what it came to.
     private var completion: BriefActions.Outcome? { actions.outcome(accepting: todo.id, askedAt: ask.askedAt, group: group) }
@@ -384,11 +400,37 @@ struct DecisionRow: View {
                 // Held for the briefing (#5803): nothing was pushed for it, which is why it did not ring.
                 if ask.isForBriefing, state?.ended != true { BriefHeldMark(id: todo.id) }
                 footer.padding(.top, Theme.Space.xs)
+                if secondOpinionEnabled, state?.ended != true {
+                    if showSecondOpinion {
+                        SecondOpinionPanel(
+                            target: .decision(todo: todo, ask: ask),
+                            group: group,
+                            manager: AppModel.shared.itemManager(todo.manager),
+                            autoRun: true
+                        ) {
+                            withAnimation(Theme.Motion.standard) { showSecondOpinion = false }
+                        }
+                    } else {
+                        Button {
+                            Haptics.tap()
+                            withAnimation(Theme.Motion.standard) { showSecondOpinion = true }
+                        } label: {
+                            Label("Second opinion", systemImage: Theme.Icon.reviewChanges)
+                                .font(Theme.Font.captionStrong)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityIdentifier("decision.second-opinion.\(todo.id)")
+                    }
+                }
                 // A go-ahead the owner gave three times carries a suggested rule (#5802), under the row as on
                 // `BriefAcceptRow`.
                 RuleSuggestionLine(suggestion: ask.suggestion, card: .todo(todo.id, round: ask.askedAt), group: group)
             }
             .padding(.vertical, Theme.Space.xs)
+            .onChange(of: todo.id) { _, _ in showSecondOpinion = false }
+            .onChange(of: ask.askedAt) { _, _ in showSecondOpinion = false }
             .accessibilityElement(children: .contain)
         }
     }
@@ -434,6 +476,10 @@ struct DecisionRow: View {
                     // and "Other…" and ⋯ keep theirs.
                     HStack(spacing: Theme.Space.s) { controls(shown: 1) }
                 }
+                // Other…'s field, in the card (#24485): open, or holding words or what became of them.
+                if secondary.writeOther != nil, let target = replyTarget, replies.shows(roundKey) {
+                    DecisionReplyField(key: roundKey, todo: todo, ask: ask, target: target, disabled: busy, replies: replies)
+                }
             }
         }
     }
@@ -466,9 +512,19 @@ struct DecisionRow: View {
         ForEach(indices, id: \.self) { index in
             optionButton(options[index], index: index)
         }
-        if secondary.writeOther != nil {
+        // Other…: a field in the card where the answer can go from here (#24485), else the task, as before. Gone while
+        // its field shows.
+        if secondary.writeOther != nil, !(replyTarget != nil && replies.shows(roundKey)) {
+            let inCard = replyTarget != nil
             Button {
-                if let open { open() } else { TasksStore.shared.detailTask = todo.id }
+                if inCard {
+                    Haptics.tap()
+                    withAnimation(Theme.Motion.standard) { replies.open(roundKey) }
+                } else if let open {
+                    open()
+                } else {
+                    TasksStore.shared.detailTask = todo.id
+                }
             } label: {
                 Text("Other…").lineLimit(1).buttonLabelHeight()
             }
@@ -476,11 +532,13 @@ struct DecisionRow: View {
             .themedButton()
             .fixedSize()
             .disabled(busy)
-            .accessibilityLabel(String(localized: "Open \(todo.title) to answer another way"))
+            .accessibilityLabel(inCard ? String(localized: "Answer \(todo.title) in your own words")
+                                       : String(localized: "Open \(todo.title) to answer another way"))
             .accessibilityIdentifier("decision.other.\(todo.id)")
         }
         if Self.hasMenu(secondary, options: options.count, shown: indices.count, responses: !ask.fixedResponses.isEmpty)
-            || completion == .busy {
+            || completion == .busy
+            || secondOpinionEnabled {
             more(secondary, without: indices)
         }
     }
@@ -563,6 +621,16 @@ struct DecisionRow: View {
             Section(String(localized: "Answer Another Way")) { anotherWay(secondary, without: shown) }
         } else {
             anotherWay(secondary, without: shown)
+        }
+        if secondOpinionEnabled {
+            Section {
+                Button {
+                    withAnimation(Theme.Motion.standard) { showSecondOpinion.toggle() }
+                } label: {
+                    Label(showSecondOpinion ? String(localized: "Hide") : String(localized: "Second opinion"),
+                          systemImage: showSecondOpinion ? Theme.Icon.close : Theme.Icon.reviewChanges)
+                }
+            }
         }
     }
 

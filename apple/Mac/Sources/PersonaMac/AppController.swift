@@ -20,15 +20,17 @@ final class AppController {
     let store: HubAccountStore = KeychainHubAccountStore()
     private(set) var account: HubAccount?
     private(set) var client: HubClient?
+    private let windowShell: NSWindow
     private var socket: HubSocket?
     private(set) var counts = CountsBook()
     private(set) var link: HubLink = .signedOut
     private(set) var sessions: [Value] = []
 
-    lazy var window = MainWindow(controller: self)
+    lazy var window = MainWindow(controller: self, window: windowShell)
     lazy var statusMenu = StatusMenu(controller: self)
     lazy var island = IslandWindow(controller: self)
     lazy var notifier = Notifier(controller: self)
+    lazy var dictation = DictationController(controller: self)
 
     /// Route names the sidebar and shortcuts use, and the web path for each.
     static let paths: [String: String] = [
@@ -36,8 +38,9 @@ final class AppController {
         "machines": "/machines", "kb": "/kb", "starred": "/starred", "routines": "/routines", "settings": "/settings",
     ]
 
-    init() throws {
-        profile = try PersonaProfile.bundled()
+    init(profile: PersonaProfile, window: NSWindow) {
+        self.profile = profile
+        windowShell = window
         LoomHostProfile.current = profile.hostProfile
         account = store.load()
         if let account { client = HubClient(account: account) }
@@ -55,7 +58,6 @@ final class AppController {
         settings.onChange = { [weak self] _ in self?.applySettings() }
         statusMenu.install()
         notifier.start()
-        window.show()
         if account == nil { window.showSetup() } else { connect(); window.show(route: .persona) }
         applySettings()
     }
@@ -170,6 +172,7 @@ final class AppController {
     private func applySettings() {
         island.setEnabled(settings.island)
         notifier.enabled = settings.notifications
+        dictation.apply(settings)
     }
 
     // MARK: Navigation

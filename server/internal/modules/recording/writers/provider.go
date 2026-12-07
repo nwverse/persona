@@ -242,6 +242,24 @@ func (w *Writers) SetPrivate(rawID string, private bool) (Meeting, error) {
 	return w.engine().SetPrivate(rawID, private)
 }
 func (w *Writers) RoomMeetings() []Recording { return w.engine().RoomMeetings() }
+func (w *Writers) UpdateCapturePageToken(rawID, pageToken string) error {
+	return w.engine().UpdateCapturePageToken(rawID, pageToken)
+}
+func (w *Writers) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.ActiveCapture {
+	return w.engine().ActiveCaptures(kind)
+}
+func (w *Writers) ArtifactUpsert(rawID string, in ArtifactUpsert) (Artifact, bool, error) {
+	return w.engine().ArtifactUpsert(rawID, in)
+}
+func (w *Writers) Artifacts(rawID string) ([]Artifact, int64, error) {
+	return w.engine().Artifacts(rawID)
+}
+func (w *Writers) ArtifactsRev(rawID string) int64 {
+	return w.engine().ArtifactsRev(rawID)
+}
+func (w *Writers) ArtifactTexts(rawID string) []ArtifactText {
+	return w.engine().ArtifactTexts(rawID)
+}
 func (w *Writers) MeetingMaterial(rawID, question string) (MeetingMaterial, error) {
 	return w.engine().MeetingMaterial(rawID, question)
 }

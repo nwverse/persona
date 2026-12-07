@@ -35,6 +35,8 @@ import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motio
 import { setAgentDetails, useAgentDetails } from "../lib/context-usage";
 import { setConfirmationEnabled, useApprovalConfirmation } from "../lib/approval-confirmation";
 import { setSidebarTerminals, useSidebarTerminals } from "../lib/sidebar-terminals";
+import { setShellEntry, useHomeShells, useShellEntrySetting } from "../lib/shell-entry";
+import { setPutInTerminal, usePutInTerminalSetting } from "../lib/put-in-terminal-pref";
 import { HubList } from "./Hubs";
 import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
@@ -51,6 +53,7 @@ import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { StartPageGroup } from "./settings/StartPage";
 import { AgentsDisplayRow } from "./settings/AgentsDisplayRow";
 import { AgentGroup } from "./settings/AgentGroup";
+import { ReadGroup } from "./settings/ReadGroup";
 import { AssistantSettings } from "./settings/AssistantSettings";
 import { PersonaPicker } from "./assistant/PersonaPicker";
 import { TriageSettings } from "./settings/TriageSettings";
@@ -62,7 +65,7 @@ import { DevModeRows } from "./settings/DevModeSettings";
 import { ConnectDevice } from "./settings/ConnectDevice";
 import { isBrowserExtensionToken } from "./settings/browser-extension-credentials";
 import { settingsTarget } from "../lib/channels";
-import { otherManager, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../lib/manager-choice";
+import { otherManager, pinManagerAt, useChosenManager, useShownManager } from "../lib/manager-choice";
 import { HubSettings } from "./settings/HubSettings";
 import { RecoverySettings } from "./settings/RecoverySettings";
 import { ManagersSettings } from "./settings/ManagersSettings";
@@ -82,10 +85,9 @@ import { AgentOpenRow } from "./settings/AgentOpenSetting";
 import { ADVANCED_HUB_TABS, AGENT_KINDS, categoryState, FROM_LIST, integrationChildState, integrationParent, isAdvancedHubTab, isAssistantGroupTab, isAssistantModuleTab, isCoreTab, isModuleTab, itemIsPage, itemState, navGroups, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, stepsToList, tabInfo, TAB_INFO, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
 import { integrationHref, integrationManager, integrationScope, isIntegrationDetailRoute, type IntegrationsRoute, type IntegrationView } from "../lib/settings-href";
 import { decodeIntegrationsRoute, readIntegrationsAddress, readIntegrationsLink } from "./settings/integrations/compat/legacy-routes";
-import { useOtherManagerTasksKernel } from "./settings/use-manager-tasks-kernel";
 import { clearLastSettingsPage, lastSettingsHref, readLastSettingsPage, writeLastSettingsPage } from "./settings/last-page";
 import { moduleFeaturesSource } from "../core/module-features";
-import { moduleOn, useModuleStates } from "../core/module-host";
+import { useModuleStates } from "../core/module-host";
 import { ModuleSettingsPage } from "../core/ModuleSettingsPage";
 import { searchSettings, type SearchGroup } from "./settings/search";
 import { SettingsOverview, type OverviewApi } from "./settings/SettingsOverview";
@@ -254,23 +256,6 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     || (tab === "persona" && (rawHashAnchor === "default-permissions" || rawHashAnchor === "inbox-twin"))
     || isAssistantModuleTab(tab)
       ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
-  const taskWorkspaceOn = moduleOn("task-workspace");
-  const repoDeepLink = taskWorkspaceOn && !restoreHref && !redirect && !unavailable && at.tab === "persona" && at.section === "repositories";
-  const otherRepoManager = repoDeepLink && linkedManager && !sameManager(linkedManager, targetManager) ? linkedManager : undefined;
-  const currentTasksKernel = useStore((s) =>
-    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.tasks_kernel === true : "loading",
-  );
-  const otherTasksKernel = useOtherManagerTasksKernel(otherRepoManager);
-  const repoTasksKernel = otherRepoManager ? otherTasksKernel : currentTasksKernel;
-  const repoRedirect = repoDeepLink && repoTasksKernel === true
-    ? `${settingsHref("task-workspace", null, phone, linkedManager)}#repositories`
-    : null;
-  const repoPending = repoDeepLink && repoTasksKernel === "loading";
-  useLayoutEffect(() => {
-    if (!repoRedirect) return;
-    history.replaceState(history.state, "", BASE + repoRedirect);
-    setAddress(readSettingsLocation());
-  }, [repoRedirect]);
   const manager = namedManager ?? linkedManager ?? otherManager(picked ?? undefined);
   const parent = integration ? integrationParent(address.state) : null;
   // one scroller shows the list and every page: each keeps its own spot, and Back to the list lands where it was (#5133).
@@ -289,7 +274,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     .filter((g) => g.tabs.length > 0);
   const overviewTabs = overviewGroups.flatMap((g) => g.tabs);
   const itemPageOpen = (Boolean(sub) && tab !== "models") || Boolean(integration && integration.view.kind !== "list" && integration.view.kind !== "data-flow");
-  const overview = !phone && !listed && !restoreHref && !repoPending && !repoRedirect && !unavailable && !itemPageOpen && overviewTabs.includes(tab);
+  const overview = !phone && !listed && !restoreHref && !unavailable && !itemPageOpen && overviewTabs.includes(tab);
   // the page of Models on show, kept while the address names another section of the long page
   const lastModelsPage = useRef<ModelsPage | null>(null);
   // Settings as one long page is one page whichever section is being read: Back to it lands where it was
@@ -326,7 +311,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
     setAddress(readSettingsLocation());
   }, [tab, assistantTab, phone, picked]);
-  const settled = !restoreHref && !redirect && !repoRedirect && !repoPending && offered;
+  const settled = !restoreHref && !redirect && offered;
   useEffect(() => {
     if (!settled) return;
     const current = readSettingsLocation();
@@ -632,6 +617,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <HubSettings onOpenRecovery={() => pick("hub", "recovery")} />
                 <SettingsChapter id="hub-agents" title={t("workspace-board.setting_group")} showHeading={false}>
                   <AgentGroup />
+                  <ReadGroup />
                 </SettingsChapter>
               </>)}
               {k === "managers" && <ManagersSettings />}
@@ -639,7 +625,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     </>
     );
   };
-  const tabBody = restoreHref || repoPending || repoRedirect ? <Loading /> : bodyFor(tab, true);
+  const tabBody = restoreHref ? <Loading /> : bodyFor(tab, true);
   const overviewApi = useRef<OverviewApi>(null);
   // the section being read names the address (no new history entry, no new draw of the page): a reload, a copied link and
   // the remembered page land there
@@ -1158,6 +1144,9 @@ function AssistantProfile({ onTriageModel, manager, revealAnchor }: { onTriageMo
 function AgentPreferences() {
   const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
   const sidebarTerminals = useSidebarTerminals();
+  const homeShells = useHomeShells();
+  const shellEntry = useShellEntrySetting();
+  const putInTerminal = usePutInTerminalSetting();
   const agentDetails = useAgentDetails();
   return (
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
@@ -1165,6 +1154,12 @@ function AgentPreferences() {
       <TerminalModeRow />
       {!workBrowserReady && <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
         <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.sidebar_shell")} hint={t("settings.sidebar_shell_hint")} wrapHint anchor="sidebar-shell">
+        <Switch on={shellEntry} onChange={setShellEntry} label={t("settings.sidebar_shell")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.put_in_terminal")} hint={t("settings.put_in_terminal_hint")} wrapHint anchor="put-in-terminal">
+        <Switch on={putInTerminal} onChange={setPutInTerminal} label={t("settings.put_in_terminal")} />
       </Row>}
       <Row label={t("context.details")} hint={t("context.details_hint")} wrapHint anchor="agent-details">
         <Switch on={agentDetails} onChange={setAgentDetails} label={t("context.details")} />

@@ -53,12 +53,19 @@ type rolloutMeta struct {
 
 // rolloutCache is one rollout home's scan (Codex: ~/.codex, a compatible CLI: the CLI-specific data directory — the same layout).
 type rolloutCache struct {
-	mu        sync.Mutex // protects this home while its filesystem may be waiting for access
-	at        time.Time
-	completed *rolloutSnapshot
-	refresh   atomic.Pointer[rolloutRefresh] // non-nil only while the holder of mu is scanning rollouts
-	older     []rolloutFile                  // rollouts in day directories before the window and archived ones, listed once a minute
-	olderAt   time.Time
+	mu             sync.Mutex // protects rollout data while the filesystem may be waiting for access
+	holder         atomic.Pointer[rolloutLockHolder]
+	at             time.Time
+	completed      *rolloutSnapshot
+	published      atomic.Pointer[rolloutSnapshot] // the last completed snapshot, readable without mu
+	refresh        atomic.Pointer[rolloutRefresh]  // non-nil only while the holder of mu is scanning rollouts
+	unavailableLog struct {
+		sync.Mutex
+		last       time.Time
+		suppressed int
+	}
+	older   []rolloutFile // rollouts in day directories before the window and archived ones, listed once a minute
+	olderAt time.Time
 	// misses are the ids rolloutPath globbed for and found nowhere: a thread with no rollout (an app-server thread that
 	// never wrote one, an App chat whose rollout Codex deleted) was globbed across all of
 	// history every second. A miss holds while the directories a new rollout appears in (missDirs) are unchanged; when
@@ -76,10 +83,43 @@ type rolloutCache struct {
 	relistedAt  time.Time              // when the look of the last relistMisses was taken
 	metaMu      sync.RWMutex           // protects cached metadata readers while a refresh holds mu; never held across I/O
 	metas       map[string]rolloutMeta // path → its session_meta (never changes once written); gone paths leave it once a minute
-	titles      map[string]string
-	lastTitles  map[string]string   // the last threadTitles result, including nil after a failed stat
-	former      map[string][]string // id → the names session_index.jsonl gave the thread before its latest (a rename)
-	titlesAt    time.Time
+	titles      threadTitleCache
+}
+
+type rolloutLockHolder struct {
+	site    string
+	started time.Time
+}
+
+func (c *rolloutCache) lock(site string) {
+	c.mu.Lock()
+	c.holder.Store(&rolloutLockHolder{site: site, started: time.Now()})
+}
+
+func (c *rolloutCache) tryLock(site string) bool {
+	if !c.mu.TryLock() {
+		return false
+	}
+	c.holder.Store(&rolloutLockHolder{site: site, started: time.Now()})
+	return true
+}
+
+func (c *rolloutCache) unlock() {
+	c.holder.Store(nil)
+	c.mu.Unlock()
+}
+
+func (c *rolloutCache) lockHolder() (string, time.Duration) {
+	if holder := c.holder.Load(); holder != nil {
+		return holder.site, time.Since(holder.started)
+	}
+	return "", 0
+}
+
+// publishCompleted runs with mu held. Readers must treat the published snapshot as immutable.
+func (c *rolloutCache) publishCompleted(snapshot *rolloutSnapshot) {
+	c.completed = snapshot
+	c.published.Store(snapshot)
 }
 
 // The slice and index are built anew each scan. Segments also include older files of a continued thread.
@@ -92,7 +132,7 @@ type rolloutSnapshot struct {
 type rolloutRefresh struct {
 	started  time.Time
 	previous *rolloutSnapshot
-	titles   map[string]string
+	titles   *threadTitleSnapshot
 	indexRun *codexHomeRun // the home index run performing this refresh, if any
 }
 
@@ -205,24 +245,45 @@ func rolloutCacheFor(home string) *rolloutCache {
 	return cacheFor(home)
 }
 
-// tryLockRolloutCache returns the locked cache or the completed view held by an eligible
-// rollout refresh. Other contention may be a blocked filesystem read.
-func (c *rolloutCache) tryLockRolloutCache(home string, pass *codexListPass) (*rolloutCache, *rolloutRefresh) {
+// tryLockRolloutCache returns the locked cache or a completed snapshot for this list pass.
+func (c *rolloutCache) tryLockRolloutCache(home string, pass *codexListPass, site string) (*rolloutCache, *rolloutSnapshot) {
 	if pass == nil {
-		c.mu.Lock()
+		c.lock(site)
 		return c, nil
 	}
 	if pass.homeUnavailable(home) {
 		return nil, nil
 	}
-	if c.mu.TryLock() {
+	if snapshot := pass.rolloutSnapshots[home]; snapshot != nil {
+		return nil, snapshot
+	}
+	if c.tryLock(site) {
 		return c, nil
 	}
-	if refresh := c.refresh.Load(); pass.useRolloutRefresh(home, refresh) {
-		return nil, refresh
+	return nil, c.useRolloutSnapshotOnContention(home, pass)
+}
+
+// useRolloutSnapshotOnContention handles a failed TryLock without joining the holder's work.
+func (c *rolloutCache) useRolloutSnapshotOnContention(home string, pass *codexListPass) *rolloutSnapshot {
+	if pass == nil {
+		return nil
 	}
-	pass.markHomeUnavailable(home)
-	return nil, nil
+	holder, held := c.lockHolder()
+	refresh := c.refresh.Load()
+	failure := pass.useRolloutRefresh(home, refresh)
+	if failure.reason == "" {
+		return refresh.previous
+	}
+	// The mutex can be held before its holder is recorded or after the record is cleared.
+	if refresh == nil {
+		if snapshot := c.published.Load(); snapshot != nil && pass.index.canUseRolloutSnapshotForBusyCache(home, held) {
+			pass.pinRolloutSnapshot(home, snapshot, c.titles.published.Load())
+			return snapshot
+		}
+	}
+	failure.holder, failure.held = holder, held
+	pass.markHomeUnavailable(home, failure)
+	return nil
 }
 
 // rollouts lists a home's rollouts written in the last two weeks, newest first; cached for 5s. A rollout lives in the
@@ -245,19 +306,19 @@ func rolloutsWithIndexIn(home string, pass *codexListPass) ([]codexRollout, map[
 }
 
 func scanRollouts(home string, pass *codexListPass, indexRun *codexHomeRun) ([]codexRollout, map[string]string, bool) {
-	c, refresh := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
-	if refresh != nil {
-		return refresh.previous.rollouts, refresh.previous.byID, true
+	c, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "scanRollouts")
+	if snapshot != nil {
+		return snapshot.rollouts, snapshot.byID, true
 	}
 	if c == nil {
 		return nil, nil, false
 	}
-	defer c.mu.Unlock()
+	defer c.unlock()
 	now := time.Now()
 	if c.completed != nil && now.Sub(c.at) < rolloutScanInterval {
 		return c.completed.rollouts, c.completed.byID, true
 	}
-	c.refresh.Store(&rolloutRefresh{started: now, previous: c.completed, titles: c.lastTitles, indexRun: indexRun})
+	c.refresh.Store(&rolloutRefresh{started: now, previous: c.completed, titles: c.titles.published.Load(), indexRun: indexRun})
 	defer c.refresh.Store(nil)
 	var files []rolloutFile
 	recent := map[string]bool{}
@@ -332,8 +393,8 @@ func scanRollouts(home string, pass *codexListPass, indexRun *codexHomeRun) ([]c
 		}
 	}
 	out = unique
-	c.completed = &rolloutSnapshot{rollouts: out, byID: byID, segments: segments}
 	c.at = now
+	c.publishCompleted(&rolloutSnapshot{rollouts: out, byID: byID, segments: segments})
 	return out, byID, true
 }
 
@@ -345,8 +406,8 @@ var rolloutRefreshGlob = filepath.Glob // the older-day and archive scan, replac
 func rolloutSegments(home string) []codexRollout {
 	rollouts(home)
 	c := rolloutCacheFor(home)
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lock("rolloutSegments")
+	defer c.unlock()
 	if c.completed == nil {
 		return nil
 	}
@@ -498,8 +559,8 @@ func metaOf(home, path string) rolloutMeta {
 
 func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 	cache := rolloutCacheFor(home)
-	c, refresh := cache.tryLockRolloutCache(home, pass)
-	if refresh != nil {
+	c, snapshot := cache.tryLockRolloutCache(home, pass, "metaOfIn.lookup")
+	if snapshot != nil {
 		cache.metaMu.RLock()
 		m, ok := cache.metas[path]
 		cache.metaMu.RUnlock()
@@ -512,7 +573,7 @@ func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 		return rolloutMeta{}, false
 	}
 	m, cached := c.metas[path]
-	c.mu.Unlock()
+	c.unlock()
 	if cached && m.valid {
 		return m, true
 	}
@@ -525,16 +586,16 @@ func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 	}
 	m, whole := readRolloutMeta(path)
 	if whole && m.valid {
-		if c, _ := cache.tryLockRolloutCache(home, pass); c != nil {
+		if c, _ := cache.tryLockRolloutCache(home, pass, "metaOfIn.keepMeta"); c != nil {
 			c.keepMeta(path, m)
-			c.mu.Unlock()
+			c.unlock()
 		}
 	} else {
-		if c, _ := cache.tryLockRolloutCache(home, pass); c != nil {
+		if c, _ := cache.tryLockRolloutCache(home, pass, "metaOfIn.keepNegative"); c != nil {
 			if cur, exists := c.metas[path]; !exists || !cur.valid {
 				c.keepMeta(path, rolloutMeta{negSize: st.Size(), negMtime: st.ModTime()})
 			}
-			c.mu.Unlock()
+			c.unlock()
 		}
 	}
 	return m, true
@@ -605,7 +666,7 @@ func rolloutPathIn(home, id string, pass *codexListPass) string {
 	if look == nil {
 		return ""
 	}
-	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
+	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "rolloutPathIn")
 	if c == nil {
 		return ""
 	}
@@ -615,7 +676,7 @@ func rolloutPathIn(home, id string, pass *codexListPass) string {
 		missed.asked = look.at
 		c.misses[id] = missed
 	}
-	c.mu.Unlock()
+	c.unlock()
 	if hitOK {
 		var matches []string
 		if slices.Equal(dirStampsIn(hit.dirs, pass), hit.dirStamp) {
@@ -754,11 +815,11 @@ func relistedSince(home string, at time.Time) bool {
 }
 
 func relistedSinceIn(home string, at time.Time, pass *codexListPass) (bool, bool) {
-	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
+	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "relistedSinceIn")
 	if c == nil {
 		return false, false
 	}
-	defer c.mu.Unlock()
+	defer c.unlock()
 	return c.relistedAt.After(at), true
 }
 
@@ -766,7 +827,7 @@ func relistedSinceIn(home string, at time.Time, pass *codexListPass) (bool, bool
 // and a miss for one id cannot coexist. The older-day listing lets a hit go when it names a rollout of the thread the
 // hit does not have (a continuation in another old day directory), and the next lookup reads the current set once.
 func (l *missLook) keepHit(id string, paths []string) {
-	if !l.settled() {
+	if l.pass.refreshingRollouts(l.home) || !l.settled() {
 		return
 	}
 	dirs := rolloutMatchDirs(paths)
@@ -774,11 +835,11 @@ func (l *missLook) keepHit(id string, paths []string) {
 	if slices.Max(dirStamp) >= l.at.Add(-time.Second).UnixNano() {
 		return // a segment was added or moved in the old directory just now: the next look checks it again
 	}
-	c, _ := rolloutCacheFor(l.home).tryLockRolloutCache(l.home, l.pass)
+	c, _ := rolloutCacheFor(l.home).tryLockRolloutCache(l.home, l.pass, "missLook.keepHit")
 	if c == nil {
 		return
 	}
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.relistedAt.After(l.at) {
 		return
 	}
@@ -807,11 +868,11 @@ func (l *missLook) keepMiss(id string) {
 	if !l.settled() {
 		return
 	}
-	c, _ := rolloutCacheFor(l.home).tryLockRolloutCache(l.home, l.pass)
+	c, _ := rolloutCacheFor(l.home).tryLockRolloutCache(l.home, l.pass, "missLook.keepMiss")
 	if c == nil {
 		return
 	}
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.relistedAt.After(l.at) {
 		return
 	}
@@ -834,12 +895,12 @@ func (l *missLook) recentNames() string {
 		return *l.names
 	}
 	cache := rolloutCacheFor(l.home)
-	c, _ := cache.tryLockRolloutCache(l.home, l.pass)
+	c, _ := cache.tryLockRolloutCache(l.home, l.pass, "missLook.recentNames.lookup")
 	if c == nil {
 		return ""
 	}
 	names, ok := c.recentNames, c.recentStamp != nil && slices.Equal(c.recentStamp, l.stamp)
-	c.mu.Unlock()
+	c.unlock()
 	if !ok {
 		var paths []string
 		for _, dir := range l.dirs {
@@ -850,9 +911,9 @@ func (l *missLook) recentNames() string {
 		// Kept only when no directory changed while they were listed: a rollout moved between two of them meanwhile
 		// may be in neither list.
 		if l.settled() && slices.Equal(dirStamps(l.dirs), l.stamp) {
-			if c, _ := cache.tryLockRolloutCache(l.home, l.pass); c != nil {
+			if c, _ := cache.tryLockRolloutCache(l.home, l.pass, "missLook.recentNames.keep"); c != nil {
 				c.recentNames, c.recentStamp = names, l.stamp
-				c.mu.Unlock()
+				c.unlock()
 			}
 		}
 	}
@@ -1038,44 +1099,25 @@ func threadTitle(home, id string) string {
 }
 
 func threadTitleIn(home, id string, pass *codexListPass) (string, bool) {
+	if pass == nil {
+		return rolloutCacheFor(home).titles.reload(home).title(id), true
+	}
 	if pass.homeUnavailable(home) {
 		return "", false
 	}
-	if pass != nil {
-		if titles, ok := pass.titles[home]; ok {
-			return titles[id], true
-		}
-	}
-	c, refresh := rolloutCacheFor(home).tryLockRolloutCache(home, pass)
-	var titles map[string]string
-	switch {
-	case c != nil:
-		titles = c.threadTitles(home)
-		c.mu.Unlock()
-	case refresh != nil:
-		titles = refresh.titles
-	default:
-		return "", false
-	}
-	if pass != nil {
-		if pass.titles == nil {
-			pass.titles = map[string]map[string]string{}
-		}
+	titles, ok := pass.titles[home]
+	if !ok {
+		titles = rolloutCacheFor(home).titles.published.Load()
 		pass.titles[home] = titles
 	}
-	return titles[id], true
+	return titles.title(id), true
 }
 
 // threadFormerlyNamed says whether session_index.jsonl gave thread id a name that passes match before its latest one:
 // the thread was renamed, and a title that still shows the earlier name is that same thread's.
 func threadFormerlyNamed(home, id string, match func(string) bool) bool {
-	c := rolloutCacheFor(home)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.threadTitles(home) == nil {
-		return false // no index (any more): what it said before is no evidence now
-	}
-	for _, t := range c.former[id] {
+	titles := rolloutCacheFor(home).titles.reload(home)
+	for _, t := range titles.former[id] {
 		if match(t) {
 			return true
 		}
@@ -1085,11 +1127,9 @@ func threadFormerlyNamed(home, id string, match func(string) bool) bool {
 
 // threadsNamed lists the threads whose name passes match.
 func threadsNamed(home string, match func(string) bool) []string {
-	c := rolloutCacheFor(home)
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	titles := rolloutCacheFor(home).titles.reload(home)
 	var out []string
-	for id, t := range c.threadTitles(home) {
+	for id, t := range titles.byID {
 		if match(t) {
 			out = append(out, id)
 		}
@@ -1097,36 +1137,79 @@ func threadsNamed(home string, match func(string) bool) []string {
 	return out
 }
 
-// threadTitles reads a home's session_index.jsonl when it changed; the caller holds the home cache lock.
-func (c *rolloutCache) threadTitles(home string) map[string]string {
+type threadTitleCache struct {
+	mu        sync.Mutex
+	parsed    *threadTitleSnapshot // retained under mu so a reappearing index with the same mtime can be reused
+	published atomic.Pointer[threadTitleSnapshot]
+}
+
+// The maps and former-name slices are immutable after publication.
+type threadTitleSnapshot struct {
+	byID   map[string]string
+	former map[string][]string
+	mtime  time.Time
+}
+
+var emptyThreadTitleSnapshot threadTitleSnapshot
+
+func (s *threadTitleSnapshot) title(id string) string {
+	if s == nil {
+		return ""
+	}
+	return s.byID[id]
+}
+
+func (c *threadTitleCache) reload(home string) *threadTitleSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reloadLocked(home)
+}
+
+// reloadLocked reads a home's session_index.jsonl when it changed. The title mutex serializes publication.
+func (c *threadTitleCache) reloadLocked(home string) *threadTitleSnapshot {
 	path := filepath.Join(home, "session_index.jsonl")
 	st, err := os.Stat(path)
 	if err != nil {
-		c.lastTitles = nil
-		return nil
+		// A missing index supplies neither a title nor evidence of a rename.
+		c.published.Store(&emptyThreadTitleSnapshot)
+		return &emptyThreadTitleSnapshot
 	}
-	if c.titles == nil || st.ModTime().After(c.titlesAt) {
-		titles, former := map[string]string{}, map[string][]string{}
-		if f, err := os.Open(path); err == nil {
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 64<<10), 1<<20)
-			for sc.Scan() {
-				var e struct {
-					ID   string `json:"id"`
-					Name string `json:"thread_name"`
-				}
-				if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID != "" && strings.TrimSpace(e.Name) != "" {
-					name := strings.TrimSpace(e.Name)
-					if last, ok := titles[e.ID]; ok && last != name {
-						former[e.ID] = append(former[e.ID], last)
-					}
-					titles[e.ID] = name
-				}
-			}
-			f.Close()
+	if c.parsed == nil || !st.ModTime().Equal(c.parsed.mtime) {
+		titles, former := readThreadTitleIndex(path)
+		c.parsed = &threadTitleSnapshot{byID: titles, former: former, mtime: st.ModTime()}
+	}
+	c.published.Store(c.parsed)
+	return c.parsed
+}
+
+// Tests can block or count title index opens, including opens on index workers.
+var openThreadTitleIndex atomic.Pointer[func(string) (*os.File, error)]
+
+func readThreadTitleIndex(path string) (map[string]string, map[string][]string) {
+	titles, former := map[string]string{}, map[string][]string{}
+	open := os.Open
+	if hook := openThreadTitleIndex.Load(); hook != nil {
+		open = *hook
+	}
+	f, err := open(path)
+	if err != nil {
+		return titles, former
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		var e struct {
+			ID   string `json:"id"`
+			Name string `json:"thread_name"`
 		}
-		c.titles, c.former, c.titlesAt = titles, former, st.ModTime()
+		if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID != "" && strings.TrimSpace(e.Name) != "" {
+			name := strings.TrimSpace(e.Name)
+			if last, ok := titles[e.ID]; ok && last != name {
+				former[e.ID] = append(former[e.ID], last)
+			}
+			titles[e.ID] = name
+		}
 	}
-	c.lastTitles = c.titles
-	return c.titles
+	return titles, former
 }

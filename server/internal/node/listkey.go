@@ -24,6 +24,9 @@ func listKeySized(list []proto.Session, size int) string {
 		w.str(s.Title, '|')
 		w.str(s.PaneID, '|')
 		w.str(s.SpaceName, '|')
+		if s.SpaceRole != proto.SessionSpaceOrdinary { // a space becomes the home space under the same id and label
+			w.str(string(s.SpaceRole.PaneSpaceRole()), '|')
+		}
 		w.str(s.ParentSpaceID, '|')
 		w.str(s.SlotName, '|')
 		w.str(s.LastText, '|')
@@ -78,6 +81,7 @@ func listKeySized(list []proto.Session, size int) string {
 		if s.Activity != "" { // a new step shows at once, not with the next 10 s of updated_at
 			w.b.WriteString("activity:")
 			w.str(s.Activity, '/')
+			w.str(s.ActivityOriginal(), '/') // words past the line's 40 characters (#24758)
 			w.int(unixOf(s.ActivityAt), '\n')
 		}
 		// Restored runtime metadata changes assistant classification without a new runtime event. An engine runtime's

@@ -240,6 +240,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if head := n.claudeDialogOn(id, a, resting); head != "" {
 				s.Status, s.AttentionReason = proto.StatusBlocked, head
 			}
+		} else if s.Status == proto.StatusBlocked && !onList[id] && !n.isDriving(id) {
+			n.lookForPluginAsk(id, a) // the read above skips it: only for "Turn on the plugin …?" (claudeplugin_ask.go)
 		}
 		// An allow its Claude did not take: the dialog it left holds the terminal, whatever herdr says (allowwatch.go).
 		if head := n.allowDialog(id); head != "" && !onList[id] && !n.isDriving(id) {
@@ -282,7 +284,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					s.Model = n.shownModel(id, m.model) // the pick made in the app until a reply shows the real one (model_switch.go)
 				}
 				m.turnErr.set(&s)
-				s.Activity, s.ActivityAt = m.activityOf()
+				m.putActivity(&s)
 				n.setSessionContext(&s, m)
 				s.ModelFallback = m.modelFallback
 				s.WokeByTask = m.wake
@@ -297,6 +299,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				if m.agentIntroduced {
 					s.SetAgentIntroduced(true)
 				}
+				n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
 			}
 		}
 		if codexPaneHome != "" && pass.homeUnavailable(codexPaneHome) {
@@ -624,11 +627,35 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	from = len(out)
 	out = n.appendOffline(out, seen)
 	n.markInterrupted(out[from:], seen) // the restart cut these off (#1917)
+	// The offline JSONL scan is the last real Claude source. Register its rows in the dedup ledger only after
+	// markInterrupted (which reads seen as "ids covered by live sources") has run: the last-resort fileless
+	// compaction snapshot below must then skip an id that has a real transcript row instead of appending a stale
+	// idle snapshot that shadows the offline record (#24951).
+	for _, s := range out[from:] {
+		seen[s.SessionID] = true
+	}
 	// omp's stopped sessions (ompdisk.go)
 	out = append(out, n.ompOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStopped(&out[i]) // read-only (stopped.go, #4754)
+	}
+	// Fileless compaction-done snapshots are the last-resort rows: the first-turn overflow heal removed the only
+	// JSONL and started no replacement process, so at settle time no real source has a row for the id and the
+	// snapshot publishes the settled Compaction=Done state (attached from n.state by decorateIn) so clients waiting
+	// on the compaction receive done and can resend. It is appended only AFTER every real source — live panes and
+	// agents, starting/switching rows, runtimes, assistant rows, external Claude processes, TRAE/Codex rows and the
+	// offline JSONL scan — has run and marked its ids seen. If a real transcript or process reappears for the id
+	// inside the 30-minute TTL (a resend wrote a fresh JSONL and the process exited), that real row wins with its
+	// status, last reply and revision; inserting the idle snapshot first would mark the id seen and shadow the real
+	// offline record's state, reply and version (#24951).
+	for _, s := range n.compactDoneSnapshotRows(now) {
+		if seen[s.SessionID] {
+			continue
+		}
+		n.decorateIn(&s, pass)
+		out = append(out, s)
+		seen[s.SessionID] = true
 	}
 	n.listRows.Store(int32(max(peak, len(out))))
 	// Terminal-owned Codex parents were already seen before history was added: over the whole list, before any row goes.
@@ -642,6 +669,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
+	dirs := newGuestDirMemo(own)                           // the guest-directory checks of CanFork, once per working directory
 	j = 0
 	for i := range out {
 		s := &out[i]
@@ -662,14 +690,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if s.Status == proto.StatusWorking && (s.Agent == "" || s.Agent == "claude" || s.Agent == "codex") {
 			s.ToolLoop = n.toolLoopOf(s.SessionID)
 		}
+		if s.Agent == "codex" && s.Goal != nil && s.PaneID != "" && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
+			n.guardCodexGoal(s.SessionID, s.PaneID, s.Goal, pass) // codex_goal_guard.go
+		}
 		// The row leaves with a title it can show (#16343): whatever source named it (a Codex thread name, a runtime's
 		// own title, a terminal's) may hold a whole opening prompt, which the list would otherwise carry everywhere.
 		// Every lookup by title above has read the whole one already.
 		s.Title = transcript.ListTitle(s.Title)
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
-			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			fillGitPlace(s)                    // project, worktree and branch for the apps' tree (gitplace.go)
+			s.CanFork = n.forkableIn(*s, dirs) // "Branch to New Chat" (fork.go)
 			n.claudeTakeoverRow(s)
 		}
 		if j != i {
@@ -706,10 +737,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
 	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
-	linkHostChildren(out, agents)              // herdr's sub-agent terminals and Orca's workers under the pane that started them
-	linkOrcaBotRuns(out, n.orcaBotHomes())     // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
-	placeClaudeDesktop(out, origins, n.home)   // and in their projects (#8521)
-	n.joinFolderSpaces(out)                    // one folder, one space, whichever app placed a session there (folderspace.go)
+	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
+	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(),
+		dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
+	linkHostChildren(out, agents)            // herdr's sub-agent terminals under the pane that started them
+	linkOrcaBotRuns(out, n.orcaBotHomes())   // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
+	placeClaudeDesktop(out, origins, n.home) // and in their projects (#8521)
+	n.joinFolderSpaces(out)                  // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
 	}

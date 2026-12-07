@@ -146,6 +146,9 @@ type Machine struct {
 	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
 	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
 	deployIdleSkip chan struct{}
+	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
+	// own lock: deciding reads and writes the Store.
+	deployNotice deployNoticeState
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -1447,7 +1450,9 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // managerOnly: a node's request that carries what only its manager may read, never the hub: the lines the owner and
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
-func managerOnly(method string) bool { return method == assistantwire.MethodOwnerLines }
+func managerOnly(method string) bool {
+	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait
+}
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
 func (m *Machine) machinePending() bool {

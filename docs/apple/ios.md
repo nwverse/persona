@@ -604,7 +604,7 @@ Chat page:
   Repeated identical errors separated only by Continue-like retries merge with count (`ChatView.foldAPIErrors`). Retry (sends "继续", "Continue") only when last item, idle Agent and transient.
   Currently text parsing; Claude Code also provides `apiErrorStatus`, `error`, `requestId` fields, preferred once hub reads them. DEBUG `-showErrorDetails YES` opens by default.
   Screenshots mock `MOCK_API_ERRORS=1`, assistant main and review chats.
-- Refusal fallback (#4489, the iOS half of #2528; web #4487, Android #4488): a notice with `model_refusal` is a line of its own after the exchange (`RefusalNotice`; `ChatStore` puts it with the turn's trailing rows, never in the work row): the upstream refused, which model Claude Code switched from and to (or that no switch is recorded), "later turns may keep using it" for scope `session`, the category, the explanation and the refusal's own words. Models go by their short names (`SessionModes.modelName`), where the web shows ids. While the session has `model_fallback`, a card above the composer (`ModelFallbackCard`, a `ReadinessCard`) names both models and the error since: a terminal session gets only the "type /model in Claude Code" step; a Persona conversation gets **Switch Back** (zh-Hans 回到配置的模型, ja 元に戻す; `POST …/restore-model`, refusals said in words by `ModelFallbackText.restoreError`), and the main conversation also **New Main Chat** (the card's own key, ja 新しいチャット: at the largest text size, stacked, the longer Japanese and English words still ended in "…", `docs/design/DESIGN_SYSTEM.md` 1.2 rule 3 (a), #5202). While `model_restore` is pending the card says only that the next start uses the configured model, and names it. The API error card offers no Retry while `turn_error_code` is `model_fallback_unavailable`. Items keep the refusal's words as their text, never an older hub's whole record line (`Item.publicRefusal`); `ChatCache` went to `chats-v17` so notices cached without `model_refusal` are dropped. In a Persona conversation (`plainRefusals`, set by `ChatView` from `session.assistant`; #5202) the line is one sentence with the model's short name and the record under a closed Details, and the card's title says which model answers now, with the configured model while pending; the rest goes under `ReadinessCard`'s Details. Tests: `ModelFallbackTests`, `ModelFallbackUITests` (mock `MOCK_MODEL_FALLBACK=1 MOCK_MAIN_ACTIONS=1`).
+- Refusal fallback (#4489, the iOS half of #2528; web #4487, Android #4488): a notice with `model_refusal` is a line of its own after the exchange (`ChatStore` puts it with the turn's trailing rows, never in the work row). Since #24333 (the web's #23233 and #24276, the cards audit's D3) every chat says the switch once and quietly: `ModelChanges.mark` puts the refusal's reason on the exchange's own model divider when that divider names the same switch and leaves the notice out ("⇄ Opus 5.5 → Opus 5 · ⚠ 被拒绝", or the node's recovery cause, never "upstream"; `ChatLine.refusalReason`); otherwise `RefusalNotice` is that divider itself, and the next reply on its model gets none. A refusal whose record names no switch is one quiet line ("这条请求被拒绝了"). Models go by their short names only. While the session has `model_fallback`, `ModelFallbackCard` over the composer is a quiet card with an orange mark (a check once the configured model answered a probe): one plain sentence ("这段对话暂时由 Opus 5 回复"), why, the way back, then **Details** (`DisclosureButton`): original model, answering now and what happens, and the record (category, explanation, the refusal's own words, the error since) under its own **Original** fold with Copy (`docs/design/DESIGN_SYSTEM.md` 3.10.1). A Persona conversation's way back is **Switch Back to Opus 5.5** (`POST …/restore-model`, refusals said in words by `ModelFallbackText.restoreError`), and the main conversation also has **New Main Chat**; a terminal session's is the /model step in words and no button, since the node does not type /model for the user. ✕ puts the card away on this device until it has news (`DismissedFallbacks`). While `model_restore` is pending the card says only that the next message goes back. DEBUG `-showFallbackDetails 1|2` opens Details (and Original) for screenshots. The API error card offers no Retry while `turn_error_code` is `model_fallback_unavailable`. Items keep the refusal's words as their text, never an older hub's whole record line (`Item.publicRefusal`); `ChatCache` went to `chats-v17` so notices cached without `model_refusal` are dropped. Tests: `ModelFallbackTests`, `ModelChangeTests`, `ModelFallbackUITests` (mock `MOCK_MODEL_FALLBACK=1 MOCK_MAIN_ACTIONS=1`; `MOCK_MODEL_FALLBACK=answering` is the fallback that keeps answering).
 - **Changed Files card** (`TurnChanges.swift`, `TurnChangesCard.swift`, #12016; parity with web #5157/#5294): shown after the final answer of a completed Agent exchange (`ChatStyle.dev`, never Assistant conversations, subagent views, running exchanges, clipped mid-exchange pages without a user start, interrupted/error turns, or exchanges containing an older fold without `fold.changes`). Lists up to 3 files initially with `FoldToggle` expansion (**Show All N Files** / **Show Less**, #23900) pinned in place (`chatPinned`), reusing `CodeChangeCounts` (`+N`/`−N` omitted when any edit input was clipped) and `FileViewer.symbol(for:)`. Counts match `spec/fixtures/fold-changes/cases.json` across both unfolded work and folded `Fold.changes` (`ChatCache` bumped to `chats-v24` so cached folds preserve `changes`). **Review** opens `ReviewPage` in `.branch` scope; tapping a workspace file opens `.branch` review focused and unfolded on that file (`ReviewLogic.resolveTargetFile` resolves against `review.root` falling back to `cwd`), or falls back cleanly on dismiss to `FileViewer` when the hub lacks `git_review`, `cwd` is empty, the file is outside `cwd`, the review fails to load, or the review does not contain that file. Tests: `TurnChangesTests`.
 - Suggested next message (`SuggestionPill`): with session `suggestion`, an idle chat and an empty input, the shared Agent / Persona
   composer shows "✦ Suggestion … Use" above it (AI purple, not accent). This includes the main Persona conversation and other
@@ -786,7 +786,10 @@ Chat page:
 - Terminal needs you (AskUserQuestion/permissions not caught by hooks, `ScreenForm`): parse screen dialog (`ScreenParser.dialog`: ☐ heading, │ quoted question,
   numbered choices and indented descriptions, "Type something.", "Chat about this"), render like question card titled Terminal has a question; choice sends number,
   Other answer… first number for Type something then text+Enter (`Resolution.preKeys`), Chat instead sends Chat about this number; raw terminal,
-  keys/input under View terminal; unparseable dialog shows terminal directly. DEBUG `-showSampleScreen YES`.
+  keys/input under View terminal; unparseable dialog shows terminal directly: its end, where the prompt is, at most six rows tall however its lines wrap,
+  the top row fading when more lies above, with Show All N Lines opening the whole screen in the full-text sheet (`CardTerminal`, #24269; it was a
+  box scrolling both ways inside the card, every line cut at its right edge). DEBUG `-showSampleScreen YES`,
+  `-showSampleRawScreen YES` (no dialog read).
   A command's permission prompt (the hub's `dialog.command`, #5266) reads as a tool approval instead: "Claude Wants to Run a Command", the agent's words,
   the command (`ScreenCommandAskBody`, eight lines until Show All N Lines opens it whole, fewer when the card is short, two in Beautiful UI; `CardCode`, #6605), the warning in plain words (Show Original: Claude Code's own), the countdown running
   (`ScreenCountdown`), Deny / Allow for its No / Yes (`ScreenParser.Dialog.allowDeny`). Mock: `MOCK_SCREEN_DANGER=before|after`.
@@ -1132,6 +1135,74 @@ One App for iPhone and iPad (`TARGETED_DEVICE_FAMILY` 1,2). Previously only 1, g
   switching between Lark chats shows the new chat's own messages and draft on the right, switching back preserves the draft). XCUITest's own landscape screenshots are rotated;
   inspect landscape by holding with `TEST_RUNNER_PERSONA_HOLD=<seconds>` and capturing with `simctl io screenshot`.
 
+## Tab Bar layout (#24480)
+
+The iPhone's places lie along the foot: **Agents**, **Assistant**, the pages the owner pinned there (at most two) and
+**More** (the owner's order, 2026-12-06). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
+with nothing picked it is what a phone gets (`NavigationLayout.effective`); regular width (the iPad, the open Duo) is
+Merged as before, and the folded Duo keeps the side rail it was given (#4231).
+
+- **The bar** (`ShellTabBar`, `apple/Persona/DesignSystem/ShellTabBar.swift`): symbols only, flat along the foot with
+  no capsule and no box around the chosen one (the owner, 2026-12-06: a box around it looked odd, and the places should simply lie
+  along the foot). The chosen place is in the text
+  color and the others in the quiet one; chosen Assistant shows the persona's face, as the Duo's bar does. A page's
+  count rests at its symbol's corner (`TabBarCount`), and More carries a dot while something under it waits on the
+  owner. It is a bar of fixed items (`DESIGN_SYSTEM.md` 6.2): the default text size at every size, each name shown
+  large on a long press, one container VoiceOver reads as a tab bar. The page fades out under it, so a row scrolled
+  behind never meets the symbols.
+- **Its room**: the bar is drawn on the shell, whose foot is the screen's, and the strip's pages stand `tabBarHeight`
+  shorter so the composer, the lists and More's search end above it. The room comes out of the frame the strip gives
+  each page, and it is taken and given back **outside any animation** (`ShellView.room`): a page hangs its composer in
+  a bottom safe-area inset of its own, inside its own stack, which neither an inset nor padding on the strip reaches,
+  and a height that changes while something moves lays the page's content out for the height it is heading to — which
+  is what left a bare band at the foot for the length of every push (#25140). The bar does not ask for the home
+  indicator a second time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
+- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
+  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Every card of More
+  opens inside More's own stack and keeps the bar, **Health** included since #24916 (`ShellRoute.health`,
+  `HealthPlacePage`); it was the one exception while its home was only the Assistant page's
+  (`AssistantView.healthPage`). Tapping a place switches
+  to it, and so does a drag across the middle of the page: the places lie side by side on the strip in the bar's own
+  order (Agents, Assistant, Messages — `ShellState.slot(for:)`), so both ways go the way the bar reads, the target on
+  the left coming in from the left. The drawer is the screen's left edge there (`DrawerPan.edgeOpens`, the band the
+  system's back gesture reads), ☰ and the face as always; a drag to the right across the middle of Agents, the
+  leftmost place, has nowhere to go and does nothing. A page pushed over a place keeps the system's back edge, which
+  is refused to the drawer before the edge is read.
+- **The top bars** lose the Assistant | Agents switch: the conversation keeps the drawer row (the face opens the
+  drawer, the name holds its menu, New Chat on the right, `AssistantTopBar.drawerRow`), and the Agents page keeps the
+  drawer button with its options menu and New Session.
+- **More** (`MoreTab`, `MorePage`): every page of the owner's navigation as two columns of cards, in their saved order
+  (`SidebarNavigationCatalog`), each its name over its page's symbol in the web's sidebar color
+  (`DESIGN_SYSTEM.md` "Sidebar icon colors"); a page this app does not have is passed over, and the pages put away on
+  the web come last under **Put Away**, so none is lost on the phone. Search sits over the bar and Settings at the top
+  right. It keeps a stack of its own: a page opened from the cards is a place's root, so it carries ☰ and no Back
+  (`ShellPlaceRoot`, as the same page does on the other tabs), and choosing More again while one is open goes back to
+  the cards.
+- **Health inside More** (#24916): its card pushes `ShellRoute.health`, whose page is the `health` module's, as every
+  other card pushes its place. Its composer picks from the window's own set (`AssistantStarterPicks`, the set the
+  Assistant page's composer writes too, so the launcher picked on either is the one the conversation starts on), and
+  the first message is handed to the Assistant page to start (`ShellState.startInSpace`): the start, the message
+  drawn coming and a first message that did not start all belong there, wherever the composer that sent it was. The
+  place is left as the message goes, and More, chosen again, is back at its cards. A route to Health from anywhere
+  else in this layout (`-openShellPage health`, a deep link) lands in More too (`ShellState.openInMore`).
+- **The drawer** in this layout (the owner picked it on 2026-12-06 from two drafts): the bar's own places over the
+  chats, in the bar's order and from the bar's own list (`ShellTabBar.Item.places`), so the two never drift; the place
+  in front is shaded. No Main Chat row — Assistant is the way back to that conversation — and no pages, which are
+  More's cards; the drawer is the assistant's chats. **All** sits at the trailing end of their heading
+  (`sidebar-all-chats`, the same full list as the row it replaces) instead of in a row under them. The bar is not
+  drawn while the drawer is out, since the drawer is the navigation then, but the page keeps the bar's room
+  throughout, so nothing moves under the drawer as it slides (`ShellView.barRoom`).
+- **The first screen says where the navigation went** (`TabBarNotice`): one notice over the composer with **Switch
+  Back**, for the phones that never picked a layout, since the places moved under them (`PRINCIPLES.md`, principle 3).
+  Its ✕, and switching back, put it away on that device for good; a phone whose owner picked a layout keeps it and is
+  never told. Switching back leaves the phone on Separate and offers Undo in a toast. The choice is the device's
+  (`app.navigation`), so no other device changes.
+- The pages pinned to the bar are the owner's, kept on the hub (`navigation`'s `tabs`,
+  `docs/protocol/protocol.md` "Navigation", #24479); pinning them is #24480's own change.
+- Tests: `PersonaUITests/TabBarLayoutTests` (the order, each place opening, a page from More keeping the bar, the
+  notice switching back), `PersonaTests/SidebarLayoutRoutingTests` (which layout a width and a pick give).
+  DEBUG: `-app.navigation tabs` launches in it, `-shell.tabs.noticeSeen NO` brings the notice back.
+
 ## Sidebar layout (#6332)
 
 Settings › Appearance › Sidebar chooses how the app lays out Persona and the Agents (`NavigationLayout`, this device's
@@ -1260,6 +1331,19 @@ finished for the current hub, these entries use that result immediately and refr
 shortcut tapped before the phone can read its saved pairing waits for that pairing to become available; the request does
 not follow a different hub. If the selected hub was disconnected, the app remembers the replacement it selected for the
 next launch. The underlying items and APIs remain available to other features and tools.
+
+## Arranging the sidebar's pages (#23392, #24252)
+
+Settings › Appearance › Sidebar › Sidebar Pages (`Features/NavigationSchedules/SidebarPagesSettingsView.swift`) edits the
+hub's `pages` arrangement that the web shares (`docs/protocol/protocol.md` "Navigation"): drag to reorder, each page
+Default / Shown / Hidden, Save to send it to every device, Discard to drop the draft. **Reset to Default** forgets the
+whole arrangement, as the web's Reset does; it is a draft like the other edits and shows only while something is
+arranged. A reorder keeps the place of a page this app does not list (a web-only page, a module or extension that is
+off), so it comes back there (`NavigationArrangement.applying(.reorder)`).
+
+The sidebar opens the editor too: each synced page is its own row of the sidebar's list, and its long press offers
+**Edit Pages…** (`AssistantSidebar.swift`). `SidebarPagesEditUITests` checks it against the mock hub, and Reset
+reaching the hub.
 
 ## Home-screen quick actions (#3199)
 
@@ -2506,8 +2590,10 @@ built in stages behind the hub's `todo_view`; this section grows with it.
   merged into another: `TodosV1.forget`) loses its own, since the app's stored pick, written only when the owner picks
   a hub, can still name that group at the next launch. The gate turns on at the first hello that lists `todo_view`, also in the
   middle of a run: holding that change while To-dos is on screen, so a visible page never swaps, is the page's job
-  (`TodosPlacePage`, below); the gate stays a plain value. It is off in every Release build until the switch-on
-  (`TodosV1.released`), and on the iPhone and iPad only (`TodosV1.platform`): visionOS keeps today's To-dos. The data
+  (`TodosPlacePage`, below); the gate stays a plain value. It stays off in Release builds (`TodosV1.released = false`):
+  iOS intentionally skips graduating the transitional `todos_v2` / `todo_view` surface and moves directly to
+  `tasks-kernel` (Core Tasks `/tasks` + Personal To-dos `/todos`, #19908). On DEBUG/non-Release builds it remains
+  iPhone and iPad only (`TodosV1.platform`): visionOS keeps today's To-dos. The data
   and model files under `apple/Persona/Features/Todos/` compile on every platform, since `TodoStore` (shared with
   visionOS) names them; the V1 views are iOS only (`List/`). The socket reads the hub's `todo_send_state` marker
   ("Send receipts", below).
@@ -3346,7 +3432,7 @@ Files mentioned in chats, tool rows and the chat's Files page all open in `FileV
 - **Not done**: a long-press menu on individual paths (copy path / open in Files) and Mac hover "path · Line N": links inside SwiftUI `Text` have no individual long-press or hover handling; message long-press opens the whole-message action bar. Copy path is in the file viewer's ⋯ menu.
 
 **Code blocks, inline code and quotes** (#2984, as Telegram draws them; `Views/Chat/ReplyBlocks.swift`, the `.persona` theme; the frozen Mac keeps its hover Copy and plain quotes):
-- **Code block** (`ReplyCodeBlock`): a title bar (`Theme.codeBar`) on top of the block with the fence's language (nothing when it names none) and Copy, which copies the whole block (trailing line breaks dropped) with a light haptic and the "Code copied" toast. The code under it is monospaced (`.fontDesign(.monospaced)`: the style's font design set on the root won over MarkdownUI's monospaced variant, so code blocks were drawn in the body font) and scrolls sideways as before, so a sideways drag on a wide block still goes to the code. A block still being written gets its bar at once.
+- **Code block** (`ReplyCodeBlock`): a title bar (`Theme.codeBar`) on top of the block with the fence's language (nothing when it names none) and Copy, which copies the whole block (trailing line breaks dropped) with a light haptic and the "Code copied" toast. The code under it is monospaced (`.fontDesign(.monospaced)`: the style's font design set on the root won over MarkdownUI's monospaced variant, so code blocks were drawn in the body font) and scrolls sideways as before, so a sideways drag on a wide block still goes to the code. A block still being written gets its bar at once. In a chat, the bar of a block taller than the screen stays right under the header while the block scrolls under it and leaves with the block's bottom edge, so Copy is in reach wherever the block is read (#25186; the web's since #25133): `PinnedCodeBar` offsets it in a `visualEffect` from the list's frame (`CodeBarTop.list`) and the block's (`ReplyCodeBlock.space`), under the Agents header as it is folded now (`ChatChrome.shownHeight`) or the Persona chat's bar room; the arithmetic is `CodeBarPin` (`CodeBarPinTests`). Nothing is measured into state, so pinning redraws nothing. The block clips to its rounded corners, so a pinned bar is square across it. A long press's lifted copy (`liftCopy`) keeps the bar at the block's top; the share card and the chat export draw code with their own theme. Mock: `MOCK_CODE_BAR=1`; test: `CodeBarPinUITests`.
 - **Inline code**: on no background (#9477), monospaced as the code blocks are, at 0.94 em (`ReplyMetrics.inlineCode`; SF Mono's x-height is the body's, its wider letters made it look larger), in `Theme.Reply.codeInk`, a step quieter than the body; words in an ink of their own (a quote, H4–H6, an agent's quiet words) keep theirs for their code, and code in a written link is the link's (`InlineCodeInk`). Chinese and Japanese inside it fall back to the body's system face (PingFang SC / TC / HK, Hiragino Sans), SF Mono's own cascade. Where a code span meets a Han, kana, Hangul or bopomofo letter directly, a thin space (U+2009, about 0.12 em) goes on that side before parsing (`InlineCodeGap` in PersonaKit, beside `CJKEmphasis`), none beside a space or CJK punctuation; Select Text's overlay adds the same room, which copies as nothing. The style's font design in the environment replaces every run's font, monospaced and named ones included, so the blocks that draw words (paragraphs, headings, table cells) clear it and give it to their runs as their family instead (`RunFonts`); body text keeps the style's design. In a chat a tap copies it ("Copied"): its spans are made links of their own (`persona-copy:`, `CodeCopyURL` / `CodeCopyMarkdown` in PersonaKit) that the chat's `openURL` answers; the code style is applied after the link's, so they keep the code's ink. Blue is for what opens: a path's code span that is there is linked as its words (`PathMarkdown.linked(plainCode:)`), not as code, so it stays a blue link that opens the file. A long press still lifts the message. The Mac keeps its inline code as it was.
 - **Quote** (`ReplyQuote`): the accent bar on the left of a faint accent card (`Theme.quoteBackground`), a quote mark at its top right (`Theme.Icon.quoteMark`); its words keep clear of the mark and the chevron by a room that grows with the text size. One more than a line taller than `Theme.Size.quoteFold` (about four lines, scaled with the text) is folded with its end faded: a tap on it opens it, its chevron folds it again. A reply still being written (`replyStreaming`) never folds its quotes.
 
@@ -3616,6 +3702,44 @@ group's. With one installed manager, or a hub without a roster, nothing below sh
   default (on), starts over at it for another hub, keeps it through a read without an answer, and a `push_grading` event
   without `enabled` reads the switch again instead of turning it off. Tests `LowDistractionSettingsTests`,
   `AssistantNotificationsTests`. `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
+- **Extension alerts** (#13402): the last section of Settings › Notifications, after push grading, is **Extension alerts**
+  (`ExtensionAlertsModel` / `ExtensionAlertsSection.swift`): one switch per declared `notification_categories` item of every
+  enabled extension from `GET /api/v1/extensions/-/notification-categories` (`APIClient.extensionAlertCategories`, the
+  generated `ExtensionAlertCategories` PersonaWire type; nil on 404). The model fetches only when the hub features contain
+  `extension_notify_categories` and the section draws only when the list is non-empty, so an older hub or manager hides it
+  exactly as the web and Android clients do. Each row is a `SettingsSwitchRow` keyed on the stable
+  `ExtensionAlertCategory.rowKey` (`extension/id`), using only `Theme` tokens and `Theme.Icon.notifications`, with the
+  category title and a secondary line from `ExtensionAlertsModel.rowDetail(_:)`: the extension name, plus a middle dot and
+  a plain-language reason when the switch is dimmed — a read-only extension's category (`can_disable == false`, configured
+  in the assistant's configuration file) shows "Set in this assistant's configuration file; change it there" (en / zh-Hans /
+  ja, matching the web and Android clients), and an in-flight write appends "Saving…"; a client without full owner
+  credentials also disables the switch. Toggling updates the row at once and calls the same contribution PUT as an
+  extension page's Provides list (`APIClient.setExtensionContribution(..., point: "notification_categories", ...)`); a
+  refusal reverts the switch and the footer shows "Couldn't change this alert: …" (en / zh-Hans / ja in
+  `Localizable.xcstrings`, exact words from design section 14). The mute is owner-wide and enforced by the hub on every
+  device. Tests `ExtensionAlertsModelTests` (feature gate, load, optimistic toggle, revert with FakeHub, 404, credential
+  gating, read-only row detail in zh-Hans, and stable `rowKey` identity).
+- **Automatic runs on an extension's page** (#13402): the extension detail page (`ExtensionDetailView`) draws an
+  **Automatic runs** section (`ExtensionsViews.schedules(_:)`) immediately after **Provides** when the details carry
+  `schedules: [ExtensionScheduleView]` (`HubExtensionDetail.schedules`, generated PersonaWire `ExtensionSchedulesWire`); an
+  older hub or an extension with no jobs omits the field and the section stays hidden. Each row shows the translated job
+  title on the first line and, on the second, the server's `rule_text` verbatim, then the Next component, the state word
+  `Off` / the held sentence when `state` is `off` / `held` (the server computes state; the client never does), and
+  `Last: <status_text>` from the newest run. The Next component is the server-worded `next_text` (T13402-10b) whenever the
+  hub sends it: one phrase in the request language built in the owner's configured time zone — the same zone the scheduler
+  matches the cron rule in — carrying an explicit GMT offset label (for example `Next: Mon, Dec 7, 07:00 GMT+8`); the app
+  shows it verbatim and never derives the owner's zone, so the rule and the next run cannot disagree when the device is
+  elsewhere. Only an older hub that omits `next_text` falls back to formatting `next_run` in the device zone and appending
+  the same locale-independent offset label (`ExtensionScheduleText.zoneLabel`, shaped like the server's `GMT+8` / `GMT-5` /
+  `GMT+5:30`), so the fallback zone is stated explicitly. The composed line is the pure
+  `ExtensionScheduleText.secondaryLine` / `nextComponent` in `ExtensionsModel.swift`, tested against every case of
+  `spec/fixtures/extension-schedules/views.json` and by dedicated `next_text`-verbatim, older-hub device-zone fallback,
+  blank-`next_text` and offset-label cases in `ExtensionSchedulesTextTests` (the suite runs in zh-Hans and asserts the
+  Chinese Off / Held / Next / Last words). The per-job on/off switch remains the existing
+  `schedules/<id>` contribution switch in the Provides list above; the section footer says the jobs run on the hub machine
+  and to stop one there. The new point labels `Automatic run` and `Alert` are added to `ExtensionText.point` so the
+  Provides rows name the `schedules` and `notification_categories` points instead of showing their raw ids. The regenerated
+  PersonaWire types are shared by the iOS app, the Mac (iOS-on-Mac) and the watch target.
 - **Quiet hours**: Settings › Notifications has this device's quiet hours (a switch, then From / Until), only when the prefs answer
   has `quiet`; each change sends `quiet` alone with this device's time zone (`APIClient.setQuietHours`), as the web does. Hours set
   in another zone: the section's footer names that zone instead of this device's (`QuietHours.elsewhere`) until they are changed here.

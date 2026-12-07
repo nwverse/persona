@@ -66,7 +66,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
 	go h.extensionUpgradeLoop(ctx)
-	go h.extensionMetricsLoop(ctx)
+	go h.extensionMetricsLoop(ctx, metricsFlushCheckEvery)
 	// The schedule loop is tracked with its dispatches so shutdown joins their fenced finishes
 	// before Run returns and the outer manager releases its store/lease (#13402 review).
 	if h.schedules != nil {
@@ -80,7 +80,8 @@ func (h *Manager) Run(ctx context.Context) error {
 	}
 	go h.pageLoop(ctx)
 	go h.sentLedgerLoop(ctx)
-	go h.larkSyncLoop(ctx) // the Lark user sync's daily runs (larksync_host.go)
+	go h.larkSyncLoop(ctx)     // the Lark user sync's daily runs (larksync_host.go)
+	go h.larkMeetingStart(ctx) // the Lark meeting service (larkmeeting_host.go)
 	h.apiMux = http.NewServeMux()
 	h.registerRoutes(h.apiMux)
 	close(h.started)
@@ -102,6 +103,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.pageDropExtension("")
 	h.webBundleUses.cancel("")
 	h.stopExtensions()
+	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
 		h.schedules.waitRuns() // join the schedule loop and all dispatched runs through their fenced finishes
 	}
@@ -158,6 +160,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
 	h.inboxTwinSettingsRoutes(api)
+	h.collabRoutes(api) // multi-agent group collaboration (collab_host.go)
 	h.avatarRoutes(api)
 	h.mapTileRoutes(api)
 	h.larkDocsRoutes(api) // a Feishu document for the native reader, through lark-cli (lark_docs.go)

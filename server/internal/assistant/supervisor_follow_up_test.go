@@ -237,10 +237,18 @@ func TestWorkerReportReceiptSurvivesManagerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	args, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Investigation ready", "report_id": "11111111-1111-4111-8111-111111111111", "reported_at": time.Now().UTC()})
+	s.taskSpaces.mu.Lock()
+	locksBefore := len(s.taskSpaces.locks)
+	s.taskSpaces.mu.Unlock()
 	first, err := s.reportToSupervisor(t.Context(), "box", "worker", args, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.taskSpaces.mu.Lock()
+	if len(s.taskSpaces.locks) != locksBefore {
+		t.Fatalf("report UUID retained a task-space lock: before=%d after=%d", locksBefore, len(s.taskSpaces.locks))
+	}
+	s.taskSpaces.mu.Unlock()
 	// A fresh manager has no in-memory rate counter or pending reports. The database receipt still acknowledges it.
 	next := newServiceOn(t, f, store)
 	next.id = s.id
@@ -248,15 +256,11 @@ func TestWorkerReportReceiptSurvivesManagerRestart(t *testing.T) {
 	if err := next.ensureTodosLoaded(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	second, err := next.reportToSupervisor(t.Context(), "box", "worker", args, time.Now().Add(time.Minute))
-	if err != nil || second != first {
-		t.Fatalf("replay: %q %v; want %q", second, err, first)
-	}
-	next.upReports.mu.Lock()
-	count := len(next.upReports.seen)
-	next.upReports.mu.Unlock()
-	if count != 0 {
-		t.Fatal("acknowledged report ran again")
+	for i := 0; i <= reportLimit; i++ {
+		second, err := next.reportToSupervisor(t.Context(), "box", "worker", args, time.Now().Add(time.Minute))
+		if err != nil || second != first {
+			t.Fatalf("replay %d: %q %v; want %q", i, second, err, first)
+		}
 	}
 }
 

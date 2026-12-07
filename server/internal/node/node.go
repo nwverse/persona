@@ -64,6 +64,7 @@ type Node struct {
 	managerNetTunnel      atomic.Bool
 	managerRouteLeases    atomic.Bool
 	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
+	managerGoalWait       atomic.Bool // the manager answers structured goal wait queries
 	routeFences           routeFenceState
 	netTunnels            netTunnelState
 
@@ -74,6 +75,7 @@ type Node struct {
 
 	memoryMu           sync.Mutex
 	scratchMu          sync.Mutex
+	homeSpaceMu        sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
 	Version            string
 	skillImports       assistantskills.Importer
 	updater            *nodeupdate.Manager // resident-owned, shared across attach connections
@@ -213,6 +215,11 @@ type Node struct {
 	files   map[string]*transcript.File // session id -> parsed transcript
 	paths   map[string]string           // session id -> transcript path
 	pathsAt map[string]time.Time        // when a path was last reported or chosen (transcriptPath looks again after 30 s)
+	// compactDoneSnapshots keeps recent Compaction=Done rows for assistant conversations that have neither a live
+	// process nor a transcript file (the first-turn context-overflow heal removes the only JSONL, #24951). The
+	// ordinary row sources then have no row for the id, so without this snapshot the done state never reaches
+	// clients waiting on the compaction. Guarded by mu; entries expire and are skipped once a real row exists.
+	compactDoneSnapshots map[string]compactDoneSnapshot
 	// agyShown: agy pane row -> the conversation it showed when it was last listed (agyaliases.go).
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
@@ -270,6 +277,7 @@ type Node struct {
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas               map[string]quickMeta              // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
+	orcaHeads           orcaWorkerHeads                   // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
 	goneDirs            map[string]time.Time              // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
 	bgScans             map[string]*bgScan                // transcript path -> incremental background-task scan
 	panePIDs            map[string]panePID                // pane -> its claude pid (machines without herdr's claude integration)
@@ -286,6 +294,7 @@ type Node struct {
 	driving             map[string]bool                   // session id -> Persona is working its TUI (a picker it opened is not "blocked")
 	blockedAt           map[string]time.Time              // session id -> when host status first became blocked without clearing
 	dialogs             paneDialogs                       // pane -> the dialog its last screen read showed (dialogstatus.go)
+	pluginAsks          pluginAsks                        // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
 	allowed             allowWatches                      // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup                    // first messages being checked (firstprompt.go)
 	engLists            sync.WaitGroup                    // new engines' session lists being built in the background (useEngine)
@@ -331,6 +340,8 @@ type Node struct {
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
 	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
+	goalGuard       codexGoalGuards   // Codex goals paused while their Agent waits (codex_goal_guard.go)
+	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
 	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
 	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
 	cx              codexCards        // Codex questions and approvals listed to the hub (codexask.go)
@@ -373,7 +384,11 @@ type Node struct {
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
 	ompDisk    *ompDiskState
-	ompFiles   map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
+	// ompFullIndex is the uncapped catalog of every omp session file (sessions.history and old stopped sessions);
+	// ompTranscripts caches the parsed pi-compatible JSONL of stopped omp sessions for session.items paging.
+	ompFullIndex   *ompFullIndex
+	ompTranscripts *ompTranscriptCache
+	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -632,6 +647,7 @@ func New(version string) (*Node, error) {
 		screens:  newScreenLogins(),
 	}
 	n.sessionScope = scope
+	n.codices.index.logf = n.logf
 	// Seed the hub-capability snapshot from the node-local cache so a HUP/deploy
 	// process replacement's startup mcp.json write keeps the confirmed namespace
 	// policy instead of briefly rewriting the dual legacy registration (ST3c).
@@ -1168,78 +1184,80 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.claudeTakeoverCall(ctx, method, params)
 	}
 	var p struct {
-		Path                    string             `json:"path"`
-		SessionID               string             `json:"session_id"`
-		CreationID              string             `json:"creation_id"`
-		Incarnation             string             `json:"incarnation"`
-		TodoCreationID          string             `json:"todo_creation_id"`
-		OpID                    string             `json:"op_id"`
-		ExclusiveWorkspace      bool               `json:"exclusive_workspace"`
-		CodexEffortFallback     string             `json:"codex_effort_fallback"`
-		TaskTerminalToken       string             `json:"task_terminal_token"`
-		Cwd                     string             `json:"cwd"`
-		Launcher                string             `json:"launcher"`
-		RequireLauncher         bool               `json:"require_launcher"`
-		AgentType               string             `json:"agent_type"`
-		Model                   string             `json:"model"`
-		ModelAliases            proto.ModelAliases `json:"model_aliases"`
-		ExplicitModel           string             `json:"explicit_model"`
-		ModelFingerprint        string             `json:"model_fingerprint"`
-		ProcFingerprint         string             `json:"proc_fingerprint"`
-		SupervisionInstructions *string            `json:"supervision_instructions"`
-		ConfigDir               string             `json:"config_dir"`
-		Prompt                  string             `json:"prompt"`
-		ResumeSessionID         string             `json:"resume_session_id"`
-		ResumeAutomatic         bool               `json:"resume_automatic"`
-		A2AWakeOnSend           bool               `json:"a2a_wake_on_send"`
-		ResumeOutsideHealth     bool               `json:"resume_outside_health"` // session.start: an extension's resume the hub does not list (resumeOutsideHealth)
-		Host                    string             `json:"host"`                  // session.start: the enabled host to open in ("" the default host, #2576)
-		TaskID                  string             `json:"task_id"`
-		WorkspaceID             string             `json:"workspace_id"`
-		WorkspaceLabel          string             `json:"workspace_label"`
-		ReopenWorktreeWorkspace bool               `json:"reopen_worktree_workspace"`
-		NameHint                string             `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (codexapp_new.go)
-		Text                    string             `json:"text"`
-		SkillOwner              string             `json:"skill_owner"` // manager-owned identity for explicit skill selections
-		Images                  []proto.Image      `json:"images"`
-		PreKeys                 []string           `json:"pre_keys"`
-		Keys                    []string           `json:"keys"`
-		Lines                   int                `json:"lines"`
-		Dialog                  bool               `json:"dialog"` // session.screen: a newer hub's screen-card read (readScreen's card, #23323)
-		BeforeSeq               int                `json:"before_seq"`
-		AfterSeq                *int               `json:"after_seq"`
-		Limit                   int                `json:"limit"`
-		SinceSeq                int                `json:"since_seq"`
-		Source                  string             `json:"source"`
-		Format                  string             `json:"format"`
-		Turns                   int                `json:"turns"`
-		LazyImages              bool               `json:"lazy_images"`
-		UserInputs              bool               `json:"user_inputs"`
-		MetaOnly                bool               `json:"meta_only"`
-		Highlights              bool               `json:"highlights"`
-		PendingToolUseIDs       []string           `json:"pending_tool_use_ids,omitempty"`
-		StarredItemIDs          []string           `json:"starred_item_ids,omitempty"`
-		StrictRead              bool               `json:"strict_read"`
-		FoldWork                bool               `json:"fold_work"`
-		FromSeq                 int                `json:"from_seq"`
-		ThroughSeq              int                `json:"through_seq"`
-		Name                    string             `json:"name"`
-		Pane                    string             `json:"pane"`      // panes.*: a pane the host lists
-		InPane                  string             `json:"in_pane"`   // session.start: a failed start's kept tab to start in (startremedy.go)
-		Direction               string             `json:"direction"` // panes.split: right or down
-		TabID                   string             `json:"tab_id"`    // tabs.*, guarded session tab rename
-		Label                   string             `json:"label"`     // tabs.rename
-		Kind                    string             `json:"kind"`      // tabs.*, panes.git: the host kind ("" the engine's)
-		Op                      string             `json:"op"`        // panes.git: fetch, pull or push
-		Action                  string             `json:"action"`    // launchers.repair: which of its fixed repairs
-		TabName                 *string            `json:"tab_name"`
-		ExpectedTabName         string             `json:"expected_tab_name"` // guarded session tab rename from automatic naming
-		TZ                      string             `json:"tz"`                // the user's time zone
-		DesktopApp              string             `json:"desktop_app"`
-		DesktopProjectID        string             `json:"desktop_project_id"`
-		CreateDirectory         bool               `json:"create_directory"`
-		IdempotencyKey          string             `json:"idempotency_key"`
-		BoundDirectories        []string           `json:"bound_directories"`
+		Path                    string                         `json:"path"`
+		SessionID               string                         `json:"session_id"`
+		CreationID              string                         `json:"creation_id"`
+		Incarnation             string                         `json:"incarnation"`
+		TodoCreationID          string                         `json:"todo_creation_id"`
+		OpID                    string                         `json:"op_id"`
+		ExclusiveWorkspace      bool                           `json:"exclusive_workspace"`
+		CodexEffortFallback     string                         `json:"codex_effort_fallback"`
+		TaskTerminalToken       string                         `json:"task_terminal_token"`
+		Cwd                     string                         `json:"cwd"`
+		Launcher                string                         `json:"launcher"`
+		RequireLauncher         bool                           `json:"require_launcher"`
+		AgentType               string                         `json:"agent_type"`
+		Model                   string                         `json:"model"`
+		ModelAliases            proto.ModelAliases             `json:"model_aliases"`
+		ExplicitModel           string                         `json:"explicit_model"`
+		ModelFingerprint        string                         `json:"model_fingerprint"`
+		ProcFingerprint         string                         `json:"proc_fingerprint"`
+		SupervisionInstructions *string                        `json:"supervision_instructions"`
+		SupervisionRole         *assistantwire.SupervisionRole `json:"supervision_role"`
+		StoppedBackgroundTasks  []string                       `json:"stopped_background_tasks"`
+		ConfigDir               string                         `json:"config_dir"`
+		Prompt                  string                         `json:"prompt"`
+		ResumeSessionID         string                         `json:"resume_session_id"`
+		ResumeAutomatic         bool                           `json:"resume_automatic"`
+		A2AWakeOnSend           bool                           `json:"a2a_wake_on_send"`
+		ResumeOutsideHealth     bool                           `json:"resume_outside_health"` // session.start: an extension's resume the hub does not list (resumeOutsideHealth)
+		Host                    string                         `json:"host"`                  // session.start: the enabled host to open in ("" the default host, #2576)
+		TaskID                  string                         `json:"task_id"`
+		WorkspaceID             string                         `json:"workspace_id"`
+		WorkspaceLabel          string                         `json:"workspace_label"`
+		ReopenWorktreeWorkspace bool                           `json:"reopen_worktree_workspace"`
+		NameHint                string                         `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (codexapp_new.go)
+		Text                    string                         `json:"text"`
+		SkillOwner              string                         `json:"skill_owner"` // manager-owned identity for explicit skill selections
+		Images                  []proto.Image                  `json:"images"`
+		PreKeys                 []string                       `json:"pre_keys"`
+		Keys                    []string                       `json:"keys"`
+		Lines                   int                            `json:"lines"`
+		Dialog                  bool                           `json:"dialog"` // session.screen: a newer hub's screen-card read (readScreen's card, #23323)
+		BeforeSeq               int                            `json:"before_seq"`
+		AfterSeq                *int                           `json:"after_seq"`
+		Limit                   int                            `json:"limit"`
+		SinceSeq                int                            `json:"since_seq"`
+		Source                  string                         `json:"source"`
+		Format                  string                         `json:"format"`
+		Turns                   int                            `json:"turns"`
+		LazyImages              bool                           `json:"lazy_images"`
+		UserInputs              bool                           `json:"user_inputs"`
+		MetaOnly                bool                           `json:"meta_only"`
+		Highlights              bool                           `json:"highlights"`
+		PendingToolUseIDs       []string                       `json:"pending_tool_use_ids,omitempty"`
+		StarredItemIDs          []string                       `json:"starred_item_ids,omitempty"`
+		StrictRead              bool                           `json:"strict_read"`
+		FoldWork                bool                           `json:"fold_work"`
+		FromSeq                 int                            `json:"from_seq"`
+		ThroughSeq              int                            `json:"through_seq"`
+		Name                    string                         `json:"name"`
+		Pane                    string                         `json:"pane"`      // panes.*: a pane the host lists
+		InPane                  string                         `json:"in_pane"`   // session.start: a failed start's kept tab to start in (startremedy.go)
+		Direction               string                         `json:"direction"` // panes.split: right or down
+		TabID                   string                         `json:"tab_id"`    // tabs.*, guarded session tab rename
+		Label                   string                         `json:"label"`     // tabs.rename
+		Kind                    string                         `json:"kind"`      // tabs.*, panes.git: the host kind ("" the engine's)
+		Op                      string                         `json:"op"`        // panes.git: fetch, pull or push
+		Action                  string                         `json:"action"`    // launchers.repair: which of its fixed repairs
+		TabName                 *string                        `json:"tab_name"`
+		ExpectedTabName         string                         `json:"expected_tab_name"` // guarded session tab rename from automatic naming
+		TZ                      string                         `json:"tz"`                // the user's time zone
+		DesktopApp              string                         `json:"desktop_app"`
+		DesktopProjectID        string                         `json:"desktop_project_id"`
+		CreateDirectory         bool                           `json:"create_directory"`
+		IdempotencyKey          string                         `json:"idempotency_key"`
+		BoundDirectories        []string                       `json:"bound_directories"`
 		// HTTP is a quota plugin's request to send to a launcher's gateway (launchers.http); nil asks for the gateway.
 		HTTP             *quota.Request                `json:"http,omitempty"`
 		Async            bool                          `json:"async"`
@@ -1757,6 +1775,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
 				n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
 				n.managerListPatch.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionListPatch))
+				n.managerGoalWait.Store(slices.Contains(q.ManagerFeatures, assistantwire.NodeGoalWait))
 			})
 			if q.RouteEpochPrefix != "" {
 				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
@@ -1950,7 +1969,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			transcript.LocalMachine.Store(c.MachineID)
 		}
 		if c.Keep != nil {
-			n.setKept(*c.Keep)
+			if n.setKept(*c.Keep) && c.MachineID == "" {
+				n.notifySessionsSoon()
+			}
 		}
 		if c.Botmux != nil {
 			n.useBotmux(*c.Botmux, false)
@@ -2074,7 +2095,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(ls)), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withManagedCodexReadonly(ls))), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}
@@ -2176,9 +2197,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		list := n.sessionList(ctx, true)
 		visible := n.visibleSessions(list)
 		n.rememberSessionProbeList(visible)
-		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": visible, "update_busy": busy}, nil
+		// E1: the node no longer refuses an update while conversations are busy — every session is held by a
+		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
+		// update_busy from older nodes; the current session_host_v1 flow does not read it.
+		return map[string]any{"sessions": visible}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -2677,7 +2699,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 		sctx, queued := withSendQueued(sctx)
 		send := func() (string, error) {
-			return n.assistantSend(sctx, p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions))
+			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -2771,7 +2793,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		return n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
 	case "assistant.warm":
-		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions)))
+		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole)))
 	case "assistant.memory":
 		var a memoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -2845,7 +2867,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 					}
-					_, err := n.assistantSend(withSkillOwner(msgCtx, p.SkillOwner), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
@@ -4014,10 +4036,10 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
-		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
+		Runners:            n.runnerInventory(), // runner_handover.go: the resident keeper's runner inventory
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
-		Handover:           n.handoverReport(), // runner_handover.go: only with session_host_v1
+		Handover:           n.handoverReport(), // runner_handover.go: reported with session_host_v1
 		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }

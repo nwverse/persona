@@ -2383,6 +2383,8 @@ LN = {"on": bool(os.environ.get("MOCK_LN"))}
 # Delete conversation (DELETE /api/v1/sessions/{mid}/{sid}): what was taken out, so /mock/reset puts it back.
 SESSION_DELETED = []
 PINS = {"spaces": ["macbook/weather"], "sessions": []}  # GET / PUT /api/v1/pins: what the Agents list keeps on top
+# GET / PUT /api/v1/read-settings (#7356, hub/read_settings.go): Manual mark as read; MOCK_MANUAL_READ=1 starts it on.
+READ_SETTINGS = {"manual": os.environ.get("MOCK_MANUAL_READ") == "1"}
 # GET / PUT /api/v1/agents/display-settings (server/internal/assistant/agents_display.go): both new switches are off by default
 AGENTS_DISPLAY = {"show_botmux": True, "configured": False, "use_herdr_tab_name": False, "sort_by_activity": False, "show_filter": False,
                   "botmux_owner_union_id": "", "grouping": "", "sort": "", "row_style": ""}
@@ -2402,7 +2404,10 @@ if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
 
-def mark_seen(sid):
+def mark_seen(sid, manual=False):
+    # Manual mark as read: only the user's Mark as read counts, as the manager records it
+    if READ_SETTINGS["manual"] and not manual:
+        return False
     SEEN.append(sid)
     changed = None
     for s in SESSIONS + ASSISTANT:
@@ -2418,6 +2423,7 @@ def mark_seen(sid):
     # socket landed (SeenOutbox, #1588). Without it the app sends every one again over HTTP 5 s later (#2061).
     if changed:
         push_machine(changed)
+    return True
 
 
 HITS = {}  # "GET /api/v1/machines" -> how many (GET /mock/hits): pull to refresh and reloads
@@ -15251,6 +15257,77 @@ NEW_AGENT_PANEL = os.environ.get("MOCK_NEW_AGENT_PANEL") == "1"
 if NEW_AGENT_PANEL:
     LAUNCHER_MODELS["codex"]["models"].append({"id": "gateway/glm-5.3", "name": "glm-5.3", "description": "From gateway", "efforts": ["low", "medium", "high"], "default_effort": "medium"})
 
+# MOCK_REFERENCE_PRICES=1 (#25200; model_prices_mock.py turns it on): the hub has read OpenRouter's model list
+# (server/internal/assistant/models/models_reference_prices.go), here the Go tests' trimmed copy of it. The catalog
+# lookup and the launchers' model lists price what the catalog has no price for from it, by the same rules:
+# closed-weight entries priced in input and output, no variant (":batch") or alias ("~…"), a Google model's cache write
+# at its input price, a key two entries price differently left out, and an id ending in -low / -medium / -high / -xhigh
+# priced as its base. Codex's GPT-5.5 row then has a price.
+REFERENCE_PRICES = False
+REFERENCE_PRICES_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
+                                     "models", "testdata", "openrouter_models.json")
+REFERENCE_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
+_REFERENCE_BOOK = {}
+
+
+def _reference_key(model_id):
+    """referencePriceKey: the catalog's key without a date, a dot between two digits written as a dash."""
+    key = model_id.strip().lower().rsplit("/", 1)[-1]
+    while True:
+        prev, key = key, re.sub(r"-\d{8}$", "", key.removesuffix("[1m]")).removesuffix("[1m]")
+        if key == prev: break
+    return re.sub(r"(?<=\d)\.(?=\d)", "-", key)
+
+
+def _reference_book():
+    if _REFERENCE_BOOK or not REFERENCE_PRICES: return _REFERENCE_BOOK
+    with open(REFERENCE_PRICES_JSON, encoding="utf-8") as f:
+        data = json.load(f)["data"]
+    ambiguous = set()
+    for m in data:
+        mid, pricing = m["id"].strip(), m.get("pricing") or {}
+        if not mid or ":" in mid or " " in mid or mid.startswith("~") or m.get("is_open_weight") is not False: continue
+        vals = {}
+        for ours, theirs in (("input", "prompt"), ("output", "completion"), ("cache_read", "input_cache_read"),
+                             ("cache_write", "input_cache_write"), ("cache_write_1h", "input_cache_write_1h")):
+            if theirs in pricing:
+                vals[ours] = round(float(pricing[theirs]) * 1e12) / 1e6
+        if any(v < 0 for v in vals.values()) or vals.get("input", 0) <= 0 or vals.get("output", 0) <= 0: continue
+        price = {k: v for k, v in vals.items() if v > 0}
+        if mid.lower().startswith("google/"):
+            price.pop("cache_write_1h", None)
+            price["cache_write"] = price["input"]
+        key = _reference_key(mid)
+        if key in ambiguous: continue
+        if key in _REFERENCE_BOOK and _REFERENCE_BOOK[key] != price:
+            del _REFERENCE_BOOK[key]; ambiguous.add(key); continue
+        _REFERENCE_BOOK[key] = price
+    return _REFERENCE_BOOK
+
+
+def reference_price(model_id):
+    """The list's price of model_id (the catalog's own comes first, in the caller); None without MOCK_REFERENCE_PRICES."""
+    return _reference_book().get(_reference_key(model_id))
+
+
+def with_effort_base(model_id):
+    """model_id, then the id without a trailing thinking level when it ends in one (modelPrice)."""
+    yield model_id
+    key = model_id.strip().lower().rsplit("/", 1)[-1].removesuffix("[1m]")
+    for level in REFERENCE_EFFORT_SUFFIXES:
+        if key.endswith("-" + level) and len(key) > len(level) + 1:
+            yield key[:-len(level) - 1]; return
+
+
+def price_launchers_from_reference():
+    """Each launcher's model rows the catalog has no price for, priced from the list (model_prices_mock.py, once every
+    launcher is listed)."""
+    for listing in LAUNCHER_MODELS.values():
+        for row in listing["models"]:
+            if "price" not in row:
+                found = next(filter(None, map(reference_price, with_effort_base(row.get("resolved") or row["id"]))), None)
+                if found: row["price"] = dict(found)
+
 # Typing a model ID (#1644, docs/assistant/model-config.md "Typing a model ID"): MOCK_CUSTOM_MODELS=1 lists the IDs typed
 # before after a Claude Code / Codex launcher's own models (`custom: true`, none for a locked one), takes Forget
 # (DELETE …/launchers/{name}/models/custom?model=) and remembers a start's or a running session's typed model the list
@@ -16300,7 +16377,9 @@ def parse_route(h, body):
 
 
 # POST /api/v1/launchers/catalog (#4975): the hub's built-in model catalog for ids typed by hand, read from the file the
-# hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not).
+# hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not). Prices as the
+# hub's modelPrice gives them: the row's, else OpenRouter's list (MOCK_REFERENCE_PRICES), also for an id with a
+# thinking level whose base has one.
 MODEL_CATALOG_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
                                   "models", "models_catalog.json")
 _MODEL_CATALOG = {}
@@ -16336,9 +16415,24 @@ def _catalog_route(h, body):
     for model_id in (x.strip() for x in ids):
         if not model_id or model_id in seen: continue
         seen.add(model_id)
-        row = _MODEL_CATALOG.get(_catalog_key(model_id)) or _MODEL_CATALOG.get(_catalog_key(model_id, dated=False))
-        if row: out.append({"id": model_id, **{k: v for k, v in row.items() if k != "id"}})
+        row = _catalog_row(model_id)
+        price = _catalog_price(model_id)
+        if row: out.append({"id": model_id, **{k: v for k, v in row.items() if k not in ("id", "price")}, **({"price": price} if price else {})})
+        elif price: out.append({"id": model_id, "price": price})
     h.send_json({"models": out})
+
+
+def _catalog_row(model_id):
+    return _MODEL_CATALOG.get(_catalog_key(model_id)) or _MODEL_CATALOG.get(_catalog_key(model_id, dated=False))
+
+
+def _catalog_price(model_id):
+    """modelPrice: the catalog's exact row's price, else the list's (MOCK_REFERENCE_PRICES), else the same for the id
+    without a trailing thinking level."""
+    for mid in with_effort_base(model_id):
+        price = (_catalog_row(mid) or {}).get("price") or reference_price(mid)
+        if price: return price
+    return None
 
 
 # A probe's `auth` (#5329): "" (what is stored for `name`, else both headers as older clients get), a method, or "auto".
@@ -19263,7 +19357,7 @@ def session_catalog(rows, revision, state_of):
     """catalog=1 (sessions_catalog): the filtered rows' projects and spaces, as the hub's sessionCatalogOf builds them.
     A directory whose computer names a network remote (CATALOG_ORIGINS) is that repository's project wherever it is
     checked out; any other goes by its folder's name. needs_you (left out when 0) is by the state the list filters by."""
-    places, groups, names, folders = {}, {}, {}, {}
+    places, groups, names, folders, roles = {}, {}, {}, {}, {}
     waiting = lambda n: {"needs_you": n} if n else {}
     for s in rows:
         needs = 1 if state_of(s) == "needs_you" else 0
@@ -19275,6 +19369,8 @@ def session_catalog(rows, revision, state_of):
         at[0] += 1; at[1] += needs
         if group and s.get("space_name"):
             names.setdefault((s["machine_id"], group), s["space_name"])
+        if group and s.get("space_role") == "home":  # the home space (My terminals): role "home", as the hub marks it
+            roles[(s["machine_id"], group)] = "home"
         # a space's folder: the one most of its rows are in (workspace_cwd, else cwd), the first among equals
         folder = s.get("workspace_cwd") or s.get("cwd") or ""
         if group and folder:
@@ -19301,7 +19397,8 @@ def session_catalog(rows, revision, state_of):
     def space_path(key):
         tally = folders.get(key)
         return {"path": max(tally, key=tally.get)} if tally else {}  # max keeps the first of equals
-    spaces = [{"machine_id": mid, "id": group, "name": names.get((mid, group), group), **space_path((mid, group)), "total": n, **waiting(needs)}
+    spaces = [{"machine_id": mid, "id": group, "name": names.get((mid, group), group), **space_path((mid, group)),
+               **({"role": roles[(mid, group)]} if (mid, group) in roles else {}), "total": n, **waiting(needs)}
               for (mid, group), (n, needs) in groups.items()]
     return {"revision": revision, "total": len(rows),
             "projects": sorted(projects.values(), key=lambda p: (not p["id"], -p["total"], p["name"].lower(), p["id"])),
@@ -26793,6 +26890,7 @@ MOCK_HELP = [
     "MOCK_SIDE_SESSIONS=1  Three Claude desktop side sessions of the PR review (parent_agent_id, #5935): one waiting for you with its card, one a stopped side of a side; the hub folds them into the review's chat (sessions_side_fold, #7944) unless MOCK_SIDE_FOLD=0",
     "MOCK_SESSIONS_CATALOG=1  With MOCK_SESSIONS_LIST=1: catalog=1, place= and space= on the paged list, a Windows PC, one repository on two computers and a plain notes folder on two",
     "MOCK_MANUAL_HERDR=1  没挂待办的 herdr Agent 算手动开的（started_by_persona 为假），Agents「按待办」里出「手动开的」一段（#2917）",
+    "MOCK_MANUAL_READ=1  Manual mark as read starts on (#7356): opening a chat leaves it Unread; only its Mark as read clears it",
     "MOCK_ORCA_CHILDREN=1  MacBook 上一个 Orca 工作区带三个子工作区（其中一个还有子项，parent_space_id，#2073）",
     "MOCK_CHILD_SESSIONS=1  The Paseo computer (MOCK_PASEO) with its agent's four created agents (one waiting for you, one working with a Codex subagent of its own, one done, one failed) and an agent whose creator is not listed: the hub folds them (folded_under / children) and the lead's chat draws a card for each (#5120)",
     "MOCK_PASEO=1  A computer that enables Paseo beside herdr: a project with its main checkout, two titled worktree workspaces and one with no agent, all in the workspace catalog (New worktree… makes one in Paseo's folder, #6295; Rename, Delete worktree and Rename space as the node answers them, the login flow's worktree with two uncommitted changes, #6297), an agent with the two agents it created (one waiting for you), and a Codex agent whose thread has a subagent",
@@ -27838,6 +27936,7 @@ class H(BaseHTTPRequestHandler):
             if PREFS_FAIL[0]: return self.send_json({"error": "mock: prefs unavailable"}, 503)  # #1860
             return self.send_json(PREFS)
         if p == "/api/v1/pins": return self.send_json(PINS)
+        if p == "/api/v1/read-settings": return self.send_json({**READ_SETTINGS, "can_write": True})
         if p == "/api/v1/agents/display-settings": return self.send_json(AGENTS_DISPLAY)
         if p == "/api/v1/agents/botmux-owner-candidates": return self.send_json({"candidates": BOTMUX_OWNER_CANDIDATES})
         if p == "/api/v1/mutes": return self.send_json({"spaces": [], "sessions": TREE_MUTED, "allowed": []})
@@ -29890,8 +29989,16 @@ class H(BaseHTTPRequestHandler):
                 if s["session_id"] == sid and body.get("title"): s["title"] = body["title"]
             return self.send_json({"ok": True})
         if p.startswith("/api/v1/sessions/") and p.endswith("/seen"):
-            mark_seen(p.split("/")[5])
-            return self.send_json({"ok": True})
+            body = json.loads(self.last_body or b"{}")
+            return self.send_json({"ok": True, "recorded": mark_seen(p.split("/")[5], bool(body.get("manual")))})
+        if p == "/api/v1/read-settings" and self.command == "PUT":
+            body = json.loads(self.last_body or b"{}")
+            if not isinstance(body.get("manual"), bool): return self.send_json({"error": "manual is required"}, 400)
+            READ_SETTINGS["manual"] = body["manual"]
+            for send, _ in list(LIVE):
+                try: send({"type": "read_settings", "manual": body["manual"]})
+                except Exception: pass
+            return self.send_json({**READ_SETTINGS, "can_write": True})
         if p.startswith("/api/v1/assistant/directions/") and p.endswith("/notes") and self.command == "PUT":  # #10086
             lead = p.split("/")[5]
             if lead not in MOCK_LEADERS: return self.send_json({"error": "no such direction"}, 404)
@@ -30750,7 +30857,7 @@ class H(BaseHTTPRequestHandler):
                         TOOL_RESULTS.append(msg)
                     continue
                 if msg.get("type") == "seen":
-                    mark_seen(msg.get("session_id"))
+                    mark_seen(msg.get("session_id"), bool(msg.get("manual")))
                     continue
                 if TERMINAL_FULL and herdr_message(msg, send, full_views):
                     continue
@@ -33952,8 +34059,14 @@ def _usage(model, i, o, read, write=0, write1h=0, **kw):
     return [dict(u, **kw)]
 
 
+# The model each MOCK_TURN_USAGE mode's exchanges ran on, and the items mock_turn_usage gave usage on that model to.
+TURN_USAGE_MODELS = {"1": "claude-opus-5-5", "multi": "claude-opus-5-5", "unpriced": "claude-haiku-5-5"}
+TURN_USAGE_ITEMS = []
+
+
 def mock_turn_usage(mode):
-    model = "claude-haiku-5-5" if mode == "unpriced" else "claude-opus-5-5"
+    # MOCK_TURN_USAGE_MODEL puts another model on these afterwards (model_prices_mock.py, TURN_USAGE_MODELS)
+    model = TURN_USAGE_MODELS[mode]
     w = "/Users/me/code/recipes"
     r = [it("user", "text", 31, text="搜索功能做好了吗？"), it("assistant", "text", 30.8, text="做好了，支持按食材和用时筛选。",
                                                            usage=_usage(model, 4, 96, 0, 15_400, 15_400))]
@@ -33985,6 +34098,7 @@ def mock_turn_usage(mode):
         x["usage"] = _usage(model, 2, 180 + 60 * k, 21_000 + 1_800 * k, 2_400 if k == 0 else 600)
     if mode == "multi" and replies:
         replies[-1]["usage"] = replies[-1]["usage"] + _usage("claude-sonnet-5-5", 9, 1_260, 30_400, 5_200, id="agent:mainhelper")
+    TURN_USAGE_ITEMS[:] = [x for x in r + replies if x.get("usage")]
 
 
 if MOCK_TURN_USAGE in ("1", "multi", "unpriced"):

@@ -271,6 +271,23 @@ describe("Agent panel new-window destination", () => {
     expect(new Set(labels()).size).toBe(labels().length);
   });
 
+  it("keeps the open conversation and its focused draft when another task Agent becomes more urgent", async () => {
+    await open({ kind: "task", todo: "example-task" }, task([first, second]), [first, second]);
+    const field = host.querySelector<HTMLTextAreaElement>("aside textarea")!;
+    expect(field).not.toBeNull();
+    act(() => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "Part of a reply");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => applyCompleteSessions([first, { ...second, state: "needs_you" }]));
+    expect(host.querySelector("aside textarea")).toBe(field);
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe("Part of a reply");
+    await expectSessionWindow();
+  });
+
   it("follows the Agent selected in a multi-Agent task, including its machine", async () => {
     await open({ kind: "task", todo: "example-task" }, task([first, second]), [first, second]);
     await expectSessionWindow();
@@ -567,5 +584,30 @@ describe("task panel dispatch feedback (#7552)", () => {
     await settle();
     expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
     expectNeutral();
+  });
+
+  it("renders a superseded failed start calmly in TaskPanel with navigation to the covering task (#21809)", async () => {
+    const superseded = emptyTask("superseded-task", {
+      title: "Retry #412 login timeout",
+      start_error: "machine offline",
+      done_at: at,
+      view: {
+        phase: "done",
+        section: "done",
+        reason: "superseded",
+        rank: 8,
+        line: { key: "superseded", args: { todo_id: "cover-task", todo_title: "Fix #412 login timeout" } },
+      },
+    });
+    await open({ kind: "task", todo: superseded.id }, superseded, []);
+    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
+    expect(host.querySelector("aside [role=alert]")).toBeNull();
+    expect(panelText()).not.toContain(t("assistant-taskpanel.retry"));
+    const notice = host.querySelector("[data-testid=task-panel-superseded]");
+    expect(notice?.textContent).toContain(t("todos.covered_by_todo", { title: "Fix #412 login timeout" }));
+    const openCover = host.querySelector<HTMLButtonElement>("[data-testid=task-panel-superseded-open]")!;
+    expect(openCover).not.toBeNull();
+    act(() => openCover.click());
+    expect(getPanel()).toEqual({ kind: "task", todo: "cover-task" });
   });
 });

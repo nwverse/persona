@@ -8,12 +8,15 @@ import {
   adminApi,
   AdminError,
   attributeSessionOwner,
+  bindManagerOwner,
   createOwnerSubject,
   errorText,
   getAdminSessions,
   getOwnerSubjectsOverview,
   inspectSessionOwnership,
   renameOwnerSubject,
+  revokeAdminShare,
+  unbindManagerOwner,
 } from "../api";
 import { AdminIcon, type AdminIconName } from "../icons";
 import { centerName, countdown, dateTime, deviceKindLabel } from "../logic";
@@ -23,10 +26,13 @@ import { useShared } from "../store";
 import type {
   AdminMachine,
   AdminOwnerDevice,
+  AdminOwnerEnrollmentAudit,
+  AdminOwnerManager,
   AdminOwnerOverviewResponse,
   AdminOwnerSession,
   AdminOwnerShare,
   AdminOwnerSubjectDetail,
+  AdminSessionAttributionAudit,
   AdminSessionRow,
   AdminSessionsResponse,
   MachinesView,
@@ -40,6 +46,8 @@ type SessionFilter = "all" | "unbound" | "owned";
 const KIND_ICON: Record<string, AdminIconName> = { phone: "phone", watch: "pulse", link: "link", web: "web", other: "web" };
 const CREATE_OWNER_REASON = "Created owner subject from hub admin Sharing page";
 const RENAME_OWNER_REASON = "Renamed owner subject from hub admin Sharing page";
+const BIND_MANAGER_REASON = "Bound assistant manager to owner subject from hub admin Sharing page";
+const UNBIND_MANAGER_REASON = "Unbound assistant manager from owner subject from hub admin Sharing page";
 const ATTRIBUTE_SESSION_REASON = "Attributed session from hub admin Sharing page after inspection preview";
 const NEW_SUBJECT_OPTION = "__new__";
 const COLLAPSE_LIMIT = 5;
@@ -71,6 +79,13 @@ function sessionDisplayTitle(title: string): string {
   return title.trim() || t("admin-pages-sharing.session_untitled");
 }
 
+function attributionTagLabel(actorKind?: string): string {
+  if (actorKind === "owner_self_claim") return t("admin-pages-sharing.attribution_self_claimed");
+  if (actorKind === "candidate_device") return t("admin-pages-sharing.attribution_candidate_confirmed");
+  if (actorKind === "admin") return t("admin-pages-sharing.attribution_admin");
+  return "";
+}
+
 export function Sharing() {
   const [tab, setTab] = useState<Tab>(initialTab);
   const { mesh } = useShared();
@@ -79,6 +94,9 @@ export function Sharing() {
 
   const [creatingOwner, setCreatingOwner] = useState(() => devDialog() === "create");
   const [renamingOwner, setRenamingOwner] = useState<AdminOwnerSubjectDetail | null>(null);
+  const [bindingManager, setBindingManager] = useState<AdminOwnerManager | null>(null);
+  const [unbindingManager, setUnbindingManager] = useState<AdminOwnerManager | null>(null);
+  const [revokingShare, setRevokingShare] = useState<{ share: AdminOwnerShare; ownerLabel: string } | null>(null);
   const [devOpened, setDevOpened] = useState(false);
 
   const refused = overviewLoad.error instanceof AdminError && overviewLoad.error.code === "member_hub";
@@ -186,6 +204,9 @@ export function Sharing() {
               onRetry={overviewLoad.reload}
               onCreate={() => setCreatingOwner(true)}
               onRename={setRenamingOwner}
+              onBindManager={setBindingManager}
+              onUnbindManager={setUnbindingManager}
+              onRevokeShare={(share, ownerLabel) => setRevokingShare({ share, ownerLabel })}
             />
           ) : (
             <ClaimTab
@@ -223,6 +244,60 @@ export function Sharing() {
           setRenamingOwner(null);
         }}
       />
+
+      <BindManagerDialog
+        manager={member ? null : bindingManager}
+        subjects={subjects}
+        onClose={() => setBindingManager(null)}
+        onCreateOwner={() => {
+          setBindingManager(null);
+          setCreatingOwner(true);
+        }}
+        onConflict={() => {
+          setBindingManager(null);
+          overviewLoad.reload();
+        }}
+        onBound={() => {
+          setBindingManager(null);
+          overviewLoad.reload();
+        }}
+      />
+
+      <UnbindManagerDialog
+        manager={member ? null : unbindingManager}
+        onClose={() => setUnbindingManager(null)}
+        onConflict={() => {
+          setUnbindingManager(null);
+          overviewLoad.reload();
+        }}
+        onUnbound={() => {
+          setUnbindingManager(null);
+          overviewLoad.reload();
+        }}
+      />
+
+      <RevokeShareDialog
+        target={member ? null : revokingShare}
+        onClose={() => setRevokingShare(null)}
+        onConflict={() => {
+          setRevokingShare(null);
+          overviewLoad.reload();
+        }}
+        onRevoked={(shareId, revision) => {
+          overviewLoad.set((cur) => {
+            if (!cur) return cur;
+            return {
+              ...cur,
+              subjects: cur.subjects.map((sub) => ({
+                ...sub,
+                shares: sub.shares.map((sh) => (sh.share_id === shareId ? { ...sh, status: "revoked", revision } : sh)),
+              })),
+            };
+          });
+          setRevokingShare(null);
+          overviewLoad.reload();
+        }}
+      />
     </>
   );
 }
@@ -234,6 +309,9 @@ function OwnersTab({
   onRetry,
   onCreate,
   onRename,
+  onBindManager,
+  onUnbindManager,
+  onRevokeShare,
 }: {
   data: AdminOwnerOverviewResponse | undefined;
   error: unknown;
@@ -241,16 +319,34 @@ function OwnersTab({
   onRetry: () => void;
   onCreate: () => void;
   onRename: (s: AdminOwnerSubjectDetail) => void;
+  onBindManager: (m: AdminOwnerManager) => void;
+  onUnbindManager: (m: AdminOwnerManager) => void;
+  onRevokeShare: (sh: AdminOwnerShare, ownerLabel: string) => void;
 }) {
   if (!data) {
     return loading ? <Loader /> : <ErrorBox error={error} onRetry={onRetry} />;
   }
+  const managers = data.managers ?? [];
+  const enrollmentAudits = data.enrollment_audits ?? [];
+  const attributionAudits = data.attribution_audits ?? [];
   return (
     <>
       {data.inventory_partial && (
         <Notice tone="orange" icon="alert" title={t("admin-pages-sharing.partial_notice_title")}>
           {t("admin-pages-sharing.partial_notice_body")}
         </Notice>
+      )}
+      {managers.length > 0 && (
+        <Card title={t("admin-pages-sharing.section_managers")} footer={t("admin-pages-sharing.managers_footer")}>
+          {managers.map((mgr) => (
+            <ManagerBindingRow
+              key={mgr.id}
+              manager={mgr}
+              onBind={() => onBindManager(mgr)}
+              onUnbind={() => onUnbindManager(mgr)}
+            />
+          ))}
+        </Card>
       )}
       {data.subjects.length === 0 ? (
         <Card>
@@ -270,16 +366,85 @@ function OwnersTab({
       ) : (
         <>
           {data.subjects.map((subject) => (
-            <OwnerCard key={subject.owner_subject} subject={subject} onRename={() => onRename(subject)} />
+            <OwnerCard
+              key={subject.owner_subject}
+              subject={subject}
+              onRename={() => onRename(subject)}
+              onRevokeShare={(sh) => onRevokeShare(sh, subject.label)}
+            />
           ))}
         </>
+      )}
+      {(enrollmentAudits.length > 0 || attributionAudits.length > 0) && (
+        <AuditActivityCard enrollmentAudits={enrollmentAudits} attributionAudits={attributionAudits} />
       )}
       <p className="px-1 text-submeta leading-relaxed text-ink-3">{t("admin-pages-sharing.owners_footer")}</p>
     </>
   );
 }
 
-function OwnerCard({ subject, onRename }: { subject: AdminOwnerSubjectDetail; onRename: () => void }) {
+function ManagerBindingRow({
+  manager,
+  onBind,
+  onUnbind,
+}: {
+  manager: AdminOwnerManager;
+  onBind: () => void;
+  onUnbind: () => void;
+}) {
+  const bound = Boolean(manager.owner_subject);
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+      <div className="min-w-[180px] flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <Dot tone={manager.online ? "green" : "gray"} />
+          <span className="truncate text-meta font-medium text-ink">{manager.name || manager.id}</span>
+          {!manager.online && <Tag tone="gray">{t("admin-pages-sharing.computer_offline")}</Tag>}
+          {manager.online && !manager.sharing_capable && (
+            <Tag tone="orange">{t("admin-pages-sharing.manager_update_needed")}</Tag>
+          )}
+          <Tag tone={bound ? "green" : "gray"}>
+            {bound
+              ? manager.owner_label
+                ? t("admin-pages-sharing.owner_status_owned", { owner: manager.owner_label })
+                : t("admin-pages-sharing.owner_status_owned_unknown")
+              : t("admin-pages-sharing.owner_status_unbound")}
+          </Tag>
+          {bound && manager.auto_bound && (
+            <Tag tone="gray">{t("admin-pages-sharing.manager_auto_bound")}</Tag>
+          )}
+        </div>
+        {bound && manager.bound_at && (
+          <div className="mt-0.5 text-submeta text-ink-3">
+            {t(manager.auto_bound ? "admin-pages-sharing.manager_bound_auto_at" : "admin-pages-sharing.manager_bound_at", {
+              time: dateTime(manager.bound_at),
+            })}
+          </div>
+        )}
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <Button size="sm" tone={bound ? "quiet" : "primary"} onClick={onBind}>
+          {bound ? t("admin-pages-sharing.change_manager_owner") : t("admin-pages-sharing.bind_manager")}
+        </Button>
+        {bound && (
+          <Button size="sm" tone="danger" onClick={onUnbind}>
+            {t("admin-pages-sharing.unbind_manager")}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OwnerCard({
+  subject,
+  onRename,
+  onRevokeShare,
+}: {
+  subject: AdminOwnerSubjectDetail;
+  onRename: () => void;
+  onRevokeShare: (sh: AdminOwnerShare) => void;
+}) {
   const [showAllSessions, setShowAllSessions] = useState(false);
   const [showAllShares, setShowAllShares] = useState(false);
 
@@ -363,7 +528,7 @@ function OwnerCard({ subject, onRename }: { subject: AdminOwnerSubjectDetail; on
           <>
             <div className="space-y-1.5">
               {visibleShares.map((sh) => (
-                <OwnerShareRow key={sh.share_id} sh={sh} />
+                <OwnerShareRow key={sh.share_id} sh={sh} onRevoke={() => onRevokeShare(sh)} />
               ))}
             </div>
             {subject.shares.length > COLLAPSE_LIMIT && (
@@ -391,7 +556,16 @@ function OwnerDeviceRow({ dev }: { dev: AdminOwnerDevice }) {
       <Tag tone={active ? "green" : "gray"}>
         {active ? t("admin-pages-sharing.device_active") : t("admin-pages-sharing.device_revoked")}
       </Tag>
+      {dev.auto_enrolled && <Tag tone="gray">{t("admin-pages-sharing.device_auto_enrolled")}</Tag>}
       <span className="text-submeta text-ink-3">{deviceKindLabel(dev.kind)}</span>
+      {dev.auto_enrolled && dev.approved_by_device_name && (
+        <>
+          <span className="text-submeta text-ink-3">·</span>
+          <span className="text-submeta text-ink-3">
+            {t("admin-pages-sharing.device_auto_enrolled_by", { device: dev.approved_by_device_name })}
+          </span>
+        </>
+      )}
       <span className="text-submeta text-ink-3">·</span>
       <span className="text-submeta text-ink-3">
         {!active && dev.revoked_at
@@ -405,10 +579,12 @@ function OwnerDeviceRow({ dev }: { dev: AdminOwnerDevice }) {
 }
 
 function OwnerSessionRow({ sess }: { sess: AdminOwnerSession }) {
+  const attrLabel = attributionTagLabel(sess.attribution_actor_kind);
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-control bg-inset px-3 py-2 shadow-hairline">
       <AdminIcon name="machine" size={14} className="shrink-0 text-ink-3" />
       <span className="min-w-0 flex-1 truncate text-meta text-ink">{sessionDisplayTitle(sess.title)}</span>
+      {attrLabel && <Tag tone="gray">{attrLabel}</Tag>}
       <Tag tone="gray">{sess.machine_name}</Tag>
       <span className="text-submeta text-ink-3">
         {sess.updated_at
@@ -421,14 +597,159 @@ function OwnerSessionRow({ sess }: { sess: AdminOwnerSession }) {
   );
 }
 
-function OwnerShareRow({ sh }: { sh: AdminOwnerShare }) {
+type MergedAuditItem =
+  | { kind: "enrollment"; id: string; createdAt: string; entry: AdminOwnerEnrollmentAudit }
+  | { kind: "attribution"; id: string; createdAt: string; entry: AdminSessionAttributionAudit };
+
+function enrollmentAuditTag(action: string): { label: string; tone: "green" | "orange" | "gray" | "accent" } {
+  switch (action) {
+    case "auto_enrolled":
+      return { label: t("admin-pages-sharing.audit_action_auto_enrolled"), tone: "accent" };
+    case "enrolled":
+      return { label: t("admin-pages-sharing.audit_action_enrolled"), tone: "green" };
+    case "enrollment_confirmed":
+      return { label: t("admin-pages-sharing.audit_action_enrollment_confirmed"), tone: "gray" };
+    case "credential_revoked":
+      return { label: t("admin-pages-sharing.audit_action_credential_revoked"), tone: "orange" };
+    case "subject_created":
+      return { label: t("admin-pages-sharing.audit_action_subject_created"), tone: "gray" };
+    case "subject_renamed":
+      return { label: t("admin-pages-sharing.audit_action_subject_renamed"), tone: "gray" };
+    default:
+      return { label: action, tone: "gray" };
+  }
+}
+
+function enrollmentAuditSummary(entry: AdminOwnerEnrollmentAudit): string {
+  const owner = entry.owner_label || t("admin-pages-sharing.owner_status_owned_unknown");
+  const device = entry.device_name || t("admin-pages-sharing.audit_unknown_device");
+  switch (entry.action) {
+    case "auto_enrolled":
+      return entry.approving_device_name
+        ? t("admin-pages-sharing.audit_summary_auto_enrolled_by", {
+            device,
+            owner,
+            approver: entry.approving_device_name,
+          })
+        : t("admin-pages-sharing.audit_summary_auto_enrolled", { device, owner });
+    case "enrolled":
+      return t("admin-pages-sharing.audit_summary_enrolled", { device, owner });
+    case "enrollment_confirmed":
+      return t("admin-pages-sharing.audit_summary_enrollment_confirmed", { device, owner });
+    case "credential_revoked":
+      return t("admin-pages-sharing.audit_summary_credential_revoked", { device, owner });
+    case "subject_created":
+      return t("admin-pages-sharing.audit_summary_subject_created", { owner });
+    case "subject_renamed":
+      return t("admin-pages-sharing.audit_summary_subject_renamed", { owner });
+    default:
+      return entry.reason;
+  }
+}
+
+function attributionAuditSummary(entry: AdminSessionAttributionAudit): string {
+  const title = sessionDisplayTitle(entry.session_title ?? "");
+  const owner = entry.owner_label || t("admin-pages-sharing.owner_status_owned_unknown");
+  if (entry.actor_kind === "owner_self_claim") {
+    return entry.device_name
+      ? t("admin-pages-sharing.audit_summary_self_claimed_on", { title, owner, device: entry.device_name })
+      : t("admin-pages-sharing.audit_summary_self_claimed", { title, owner });
+  }
+  if (entry.actor_kind === "candidate_device") {
+    return entry.device_name
+      ? t("admin-pages-sharing.audit_summary_candidate_confirmed_on", { title, owner, device: entry.device_name })
+      : t("admin-pages-sharing.audit_summary_candidate_confirmed", { title, owner });
+  }
+  return t("admin-pages-sharing.audit_summary_admin_attributed", { title, owner });
+}
+
+function AuditActivityCard({
+  enrollmentAudits,
+  attributionAudits,
+}: {
+  enrollmentAudits: AdminOwnerEnrollmentAudit[];
+  attributionAudits: AdminSessionAttributionAudit[];
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const items = useMemo<MergedAuditItem[]>(() => {
+    const merged: MergedAuditItem[] = [
+      ...enrollmentAudits.map((entry) => ({
+        kind: "enrollment" as const,
+        id: `enroll:${entry.audit_id}`,
+        createdAt: entry.created_at,
+        entry,
+      })),
+      ...attributionAudits.map((entry) => ({
+        kind: "attribution" as const,
+        id: `attr:${entry.audit_id}`,
+        createdAt: entry.created_at,
+        entry,
+      })),
+    ];
+    merged.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return merged;
+  }, [enrollmentAudits, attributionAudits]);
+
+  const visible = showAll ? items : items.slice(0, COLLAPSE_LIMIT);
   return (
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-control bg-inset px-3 py-2 shadow-hairline">
+    <Card title={t("admin-pages-sharing.section_audit")} footer={t("admin-pages-sharing.audit_footer")}>
+      <div className="space-y-1.5 px-4 py-3" data-sharing-audit-log>
+        {visible.map((item) => {
+          if (item.kind === "enrollment") {
+            const tag = enrollmentAuditTag(item.entry.action);
+            return (
+              <div
+                key={item.id}
+                className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-control bg-inset px-3 py-2 shadow-hairline"
+              >
+                <AdminIcon name="shield" size={14} className="shrink-0 text-ink-3" />
+                <Tag tone={tag.tone}>{tag.label}</Tag>
+                <span className="min-w-0 flex-1 text-meta text-ink">{enrollmentAuditSummary(item.entry)}</span>
+                <span className="text-submeta text-ink-3">{dateTime(item.entry.created_at)}</span>
+              </div>
+            );
+          }
+          const tagLabel = attributionTagLabel(item.entry.actor_kind) || t("admin-pages-sharing.attribution_admin");
+          const tone = item.entry.actor_kind === "owner_self_claim" ? "accent" : "gray";
+          return (
+            <div
+              key={item.id}
+              className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-control bg-inset px-3 py-2 shadow-hairline"
+            >
+              <AdminIcon name="machine" size={14} className="shrink-0 text-ink-3" />
+              <Tag tone={tone}>{tagLabel}</Tag>
+              <span className="min-w-0 flex-1 text-meta text-ink">{attributionAuditSummary(item.entry)}</span>
+              {item.entry.machine_name && <Tag tone="gray">{item.entry.machine_name}</Tag>}
+              <span className="text-submeta text-ink-3">{dateTime(item.entry.created_at)}</span>
+            </div>
+          );
+        })}
+        {items.length > COLLAPSE_LIMIT && (
+          <div className="pt-1">
+            <Button size="sm" tone="quiet" onClick={() => setShowAll((v) => !v)}>
+              {showAll
+                ? t("admin-pages-sharing.show_fewer")
+                : t("admin-pages-sharing.show_all", { count: items.length })}
+            </Button>
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function OwnerShareRow({ sh, onRevoke }: { sh: AdminOwnerShare; onRevoke: () => void }) {
+  const isAssistant = sh.target_kind === "assistant";
+  return (
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-control bg-inset px-3 py-2 shadow-hairline">
       <AdminIcon name="link" size={14} className="shrink-0 text-ink-3" />
       <div className="min-w-[160px] flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-meta text-ink">{sessionDisplayTitle(sh.session_title)}</span>
-          <Tag tone="gray">{sh.machine_name}</Tag>
+          <Tag tone={isAssistant ? "accent" : "gray"}>
+            {isAssistant ? t("admin-pages-sharing.share_kind_assistant") : t("admin-pages-sharing.share_kind_agent")}
+          </Tag>
+          {sh.machine_name && <Tag tone="gray">{sh.machine_name}</Tag>}
           <Tag tone={shareStatusTone(sh.status)}>{shareStatusLabel(sh.status)}</Tag>
         </div>
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-submeta text-ink-3">
@@ -439,6 +760,11 @@ function OwnerShareRow({ sh }: { sh: AdminOwnerShare }) {
           <span>{t("admin-pages-sharing.share_expires", { time: dateTime(sh.expires_at) })}</span>
         </div>
       </div>
+      {sh.status === "active" && (
+        <Button size="sm" tone="danger" onClick={onRevoke}>
+          {t("admin-pages-sharing.revoke_share")}
+        </Button>
+      )}
     </div>
   );
 }
@@ -610,6 +936,290 @@ function RenameOwnerDialog({
   );
 }
 
+function BindManagerDialog({
+  manager,
+  subjects,
+  onClose,
+  onCreateOwner,
+  onConflict,
+  onBound,
+}: {
+  manager: AdminOwnerManager | null;
+  subjects: AdminOwnerSubjectDetail[];
+  onClose: () => void;
+  onCreateOwner: () => void;
+  onConflict: () => void;
+  onBound: () => void;
+}) {
+  const [selectedOwner, setSelectedOwner] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!manager) return;
+    setSelectedOwner(manager.owner_subject ?? subjects[0]?.owner_subject ?? "");
+    setReason("");
+    setError("");
+    setBusy(false);
+  }, [manager, subjects]);
+
+  const canSubmit = Boolean(manager && selectedOwner && reason.trim().length <= 1000 && !busy);
+  const submit = async () => {
+    if (!manager || !canSubmit) return;
+    setBusy(true);
+    setError("");
+    try {
+      await bindManagerOwner(manager.id, selectedOwner, manager.binding_revision, reason.trim() || BIND_MANAGER_REASON);
+      const ownerName = subjects.find((s) => s.owner_subject === selectedOwner)?.label ?? "";
+      toast(t("admin-pages-sharing.manager_bound_toast", { name: manager.name || manager.id, owner: ownerName }), "ok");
+      onBound();
+    } catch (e) {
+      const msg = errorText(e);
+      setError(msg);
+      toast(msg, "error");
+      if (e instanceof AdminError && e.status === 409) onConflict();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={Boolean(manager)}
+      onClose={() => !busy && onClose()}
+      title={manager ? t("admin-pages-sharing.bind_manager_dialog_title", { name: manager.name || manager.id }) : ""}
+      width={460}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={onClose}>
+            {t("admin-parts.cancel")}
+          </Button>
+          {subjects.length === 0 ? (
+            <Button tone="primary" onClick={onCreateOwner}>
+              {t("admin-pages-sharing.new_owner")}
+            </Button>
+          ) : (
+            <Button tone="primary" busy={busy} disabled={!canSubmit} onClick={() => void submit()}>
+              {t("admin-pages-sharing.bind_manager_confirm")}
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-meta leading-relaxed text-ink-2">{t("admin-pages-sharing.bind_manager_dialog_intro")}</p>
+        {subjects.length === 0 ? (
+          <p className="text-meta text-ink-3">{t("admin-pages-sharing.bind_manager_no_owners")}</p>
+        ) : (
+          <fieldset className="space-y-2">
+            <legend className="mb-1 text-label font-medium text-ink-2">
+              {t("admin-pages-sharing.bind_manager_owner_legend")}
+            </legend>
+            {subjects.map((sub) => (
+              <label
+                key={sub.owner_subject}
+                className="flex cursor-pointer items-center gap-2.5 rounded-control bg-inset px-3 py-2 text-meta text-ink shadow-hairline"
+              >
+                <input
+                  type="radio"
+                  name="bind-manager-owner"
+                  value={sub.owner_subject}
+                  checked={selectedOwner === sub.owner_subject}
+                  disabled={busy}
+                  onChange={() => setSelectedOwner(sub.owner_subject)}
+                />
+                <span className="flex-1 truncate font-medium">{sub.label}</span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {subjects.length > 0 && (
+          <Field
+            label={t("admin-pages-sharing.audit_note_optional_label")}
+            placeholder={t("admin-pages-sharing.audit_note_optional_placeholder")}
+            value={reason}
+            onChange={setReason}
+            maxLength={1000}
+            disabled={busy}
+          />
+        )}
+        {error && <p className="text-label leading-relaxed text-red">{error}</p>}
+      </div>
+    </Dialog>
+  );
+}
+
+function UnbindManagerDialog({
+  manager,
+  onClose,
+  onConflict,
+  onUnbound,
+}: {
+  manager: AdminOwnerManager | null;
+  onClose: () => void;
+  onConflict: () => void;
+  onUnbound: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!manager) return;
+    setReason("");
+    setError("");
+    setBusy(false);
+  }, [manager]);
+
+  const submit = async () => {
+    if (!manager || busy || reason.trim().length > 1000) return;
+    setBusy(true);
+    setError("");
+    try {
+      await unbindManagerOwner(manager.id, manager.binding_revision, reason.trim() || UNBIND_MANAGER_REASON);
+      toast(t("admin-pages-sharing.manager_unbound_toast", { name: manager.name || manager.id }), "ok");
+      onUnbound();
+    } catch (e) {
+      const msg = errorText(e);
+      setError(msg);
+      toast(msg, "error");
+      if (e instanceof AdminError && e.status === 409) onConflict();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={Boolean(manager)}
+      onClose={() => !busy && onClose()}
+      title={manager ? t("admin-pages-sharing.unbind_manager_dialog_title", { name: manager.name || manager.id }) : ""}
+      width={440}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={onClose}>
+            {t("admin-parts.cancel")}
+          </Button>
+          <Button tone="danger" busy={busy} disabled={busy || reason.trim().length > 1000} onClick={() => void submit()}>
+            {t("admin-pages-sharing.unbind_manager_confirm")}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-meta leading-relaxed text-ink-2">{t("admin-pages-sharing.unbind_manager_dialog_intro")}</p>
+        <Field
+          label={t("admin-pages-sharing.audit_note_optional_label")}
+          placeholder={t("admin-pages-sharing.audit_note_optional_placeholder")}
+          value={reason}
+          onChange={setReason}
+          maxLength={1000}
+          disabled={busy}
+        />
+        {error && <p className="text-label leading-relaxed text-red">{error}</p>}
+      </div>
+    </Dialog>
+  );
+}
+
+function RevokeShareDialog({
+  target,
+  onClose,
+  onConflict,
+  onRevoked,
+}: {
+  target: { share: AdminOwnerShare; ownerLabel: string } | null;
+  onClose: () => void;
+  onConflict: () => void;
+  onRevoked: (shareId: string, revision: number) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!target) return;
+    setReason("");
+    setError("");
+    setBusy(false);
+  }, [target]);
+
+  const trimmed = reason.trim();
+  const canSubmit = Boolean(target && trimmed.length > 0 && trimmed.length <= 1000 && !busy);
+
+  const submit = async () => {
+    if (!target || !canSubmit) return;
+    setBusy(true);
+    setError("");
+    const { share } = target;
+    try {
+      const res = await revokeAdminShare(share.share_id, {
+        ...(share.manager_id ? { manager_id: share.manager_id } : {}),
+        expected_revision: share.revision ?? 1,
+        reason: trimmed,
+      });
+      toast(t("admin-pages-sharing.share_revoked_toast", { title: sessionDisplayTitle(share.session_title) }), "ok");
+      onRevoked(res.share_id, res.revision);
+    } catch (e) {
+      const msg = errorText(e);
+      setError(msg);
+      toast(msg, "error");
+      if (e instanceof AdminError && e.status === 409) onConflict();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={Boolean(target)}
+      onClose={() => !busy && onClose()}
+      title={t("admin-pages-sharing.revoke_dialog_title")}
+      width={460}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={onClose}>
+            {t("admin-parts.cancel")}
+          </Button>
+          <Button tone="danger" busy={busy} disabled={!canSubmit} onClick={() => void submit()}>
+            {t("admin-pages-sharing.revoke_confirm_submit")}
+          </Button>
+        </>
+      }
+    >
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        {target && (
+          <p className="text-meta leading-relaxed text-ink-2">
+            {t("admin-pages-sharing.revoke_dialog_intro", {
+              title: sessionDisplayTitle(target.share.session_title),
+              owner: target.ownerLabel,
+            })}
+          </p>
+        )}
+        <Field
+          label={t("admin-pages-sharing.revoke_reason_label")}
+          placeholder={t("admin-pages-sharing.revoke_reason_placeholder")}
+          hint={t("admin-pages-sharing.revoke_reason_hint")}
+          value={reason}
+          onChange={setReason}
+          multiline
+          maxLength={1000}
+          disabled={busy}
+          autoFocus
+        />
+        {error && <p className="text-label leading-relaxed text-red">{error}</p>}
+      </form>
+    </Dialog>
+  );
+}
+
 function ClaimTab({
   machines,
   machinesLoading,
@@ -669,6 +1279,7 @@ function ClaimTab({
       return (
         s.title.toLowerCase().includes(q) ||
         (s.owner_label ?? "").toLowerCase().includes(q) ||
+        (s.claim_candidate_label ?? "").toLowerCase().includes(q) ||
         (s.agent ?? "").toLowerCase().includes(q) ||
         (s.agent_label ?? "").toLowerCase().includes(q) ||
         (s.cwd ?? "").toLowerCase().includes(q)
@@ -787,7 +1398,15 @@ function ClaimTab({
               ...cur,
               sessions: cur.sessions.map((s) =>
                 s.machine_id === claimedSession.machine_id && s.session_id === claimedSession.session_id
-                  ? { ...s, owner_subject: owner.owner_subject, owner_label: owner.label, owner_revision: 1 }
+                  ? {
+                      ...s,
+                      owner_subject: owner.owner_subject,
+                      owner_label: owner.label,
+                      owner_revision: 1,
+                      claim_candidate_subject: undefined,
+                      claim_candidate_label: undefined,
+                      claim_recorded_at: undefined,
+                    }
                   : s,
               ),
             };
@@ -806,7 +1425,9 @@ function ClaimTab({
 
 function ClaimSessionRow({ row, onInspect }: { row: AdminSessionRow; onInspect: () => void }) {
   const owned = Boolean(row.owner_subject);
+  const pendingCandidate = !owned && Boolean(row.claim_candidate_subject);
   const agentName = row.agent_label || row.agent;
+  const attrLabel = owned ? attributionTagLabel(row.attribution_actor_kind) : "";
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
       <div className="min-w-[200px] flex-1">
@@ -814,10 +1435,19 @@ function ClaimSessionRow({ row, onInspect }: { row: AdminSessionRow; onInspect: 
           <span className="truncate text-meta font-medium text-ink">{sessionDisplayTitle(row.title)}</span>
           {agentName && <Tag tone="gray">{agentName}</Tag>}
           {owned ? (
-            <Tag tone="green">
-              {row.owner_label
-                ? t("admin-pages-sharing.owner_status_owned", { owner: row.owner_label })
-                : t("admin-pages-sharing.owner_status_owned_unknown")}
+            <>
+              <Tag tone="green">
+                {row.owner_label
+                  ? t("admin-pages-sharing.owner_status_owned", { owner: row.owner_label })
+                  : t("admin-pages-sharing.owner_status_owned_unknown")}
+              </Tag>
+              {attrLabel && <Tag tone="gray">{attrLabel}</Tag>}
+            </>
+          ) : pendingCandidate ? (
+            <Tag tone="accent">
+              {row.claim_candidate_label
+                ? t("admin-pages-sharing.owner_status_pending_candidate", { owner: row.claim_candidate_label })
+                : t("admin-pages-sharing.owner_status_pending_unknown")}
             </Tag>
           ) : (
             <Tag tone="orange">{t("admin-pages-sharing.owner_status_unbound")}</Tag>
@@ -827,9 +1457,17 @@ function ClaimSessionRow({ row, onInspect }: { row: AdminSessionRow; onInspect: 
           {row.updated_at && (
             <span title={dateTime(row.updated_at)}>{t("admin-pages-sharing.session_active_ago", { ago: ago(row.updated_at) })}</span>
           )}
-          {row.cwd && (
+          {pendingCandidate && row.claim_recorded_at && (
             <>
               {row.updated_at && <span>·</span>}
+              <span title={dateTime(row.claim_recorded_at)}>
+                {t("admin-pages-sharing.session_candidate_recorded_at", { time: dateTime(row.claim_recorded_at) })}
+              </span>
+            </>
+          )}
+          {row.cwd && (
+            <>
+              {(row.updated_at || (pendingCandidate && row.claim_recorded_at)) && <span>·</span>}
               <span className="truncate font-mono">{row.cwd}</span>
             </>
           )}
@@ -844,6 +1482,49 @@ function ClaimSessionRow({ row, onInspect }: { row: AdminSessionRow; onInspect: 
       )}
     </div>
   );
+}
+
+const CLAIM_ERROR_CODES = new Set([
+  "node_outdated",
+  "source_unsupported",
+  "source_incomplete",
+  "source_limit",
+  "source_changed",
+  "inspection_changed",
+  "ownership_conflict",
+  "machine_offline",
+  "mesh_machine_unsupported",
+  "authority_unavailable",
+  "manager_unsupported",
+  "member_hub",
+  "enrollment_conflict",
+  "invalid_request",
+  "not_found",
+]);
+
+interface ClaimErrorState {
+  code: string;
+  message: string;
+}
+
+function toClaimError(e: unknown): ClaimErrorState {
+  return {
+    code: e instanceof AdminError ? e.code : "",
+    message: errorText(e),
+  };
+}
+
+function claimErrorNotice(err: ClaimErrorState): { title: string; next: string } {
+  if (CLAIM_ERROR_CODES.has(err.code)) {
+    return {
+      title: t(`admin-pages-sharing.claim_err_${err.code}_title`),
+      next: t(`admin-pages-sharing.claim_err_${err.code}_next`),
+    };
+  }
+  return {
+    title: err.message,
+    next: t("admin-pages-sharing.claim_err_fallback_next"),
+  };
 }
 
 function InspectAndClaimDialog({
@@ -863,7 +1544,7 @@ function InspectAndClaimDialog({
 }) {
   const [inspection, setInspection] = useState<OwnershipInspection | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ClaimErrorState | null>(null);
   const [selection, setSelection] = useState(NEW_SUBJECT_OPTION);
   const [newLabel, setNewLabel] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -874,14 +1555,14 @@ function InspectAndClaimDialog({
 
   const runInspection = useCallback(async (target: AdminSessionRow) => {
     setLoading(true);
-    setError("");
+    setError(null);
     setInspection(null);
     setConfirming(false);
     try {
       const res = await inspectSessionOwnership(target.machine_id, target.session_id);
       setInspection(res);
     } catch (e) {
-      setError(errorText(e));
+      setError(toClaimError(e));
     } finally {
       setLoading(false);
     }
@@ -890,13 +1571,17 @@ function InspectAndClaimDialog({
   useEffect(() => {
     if (!session) {
       setInspection(null);
-      setError("");
+      setError(null);
       setConfirming(false);
       setSubmitting(false);
       setDevConfirmOpened(false);
       return;
     }
-    setSelection(subjects.length > 0 ? subjects[0].owner_subject : NEW_SUBJECT_OPTION);
+    const matchedCandidate =
+      session.claim_candidate_subject && subjects.some((s) => s.owner_subject === session.claim_candidate_subject)
+        ? session.claim_candidate_subject
+        : "";
+    setSelection(matchedCandidate || (subjects.length > 0 ? subjects[0].owner_subject : NEW_SUBJECT_OPTION));
     setNewLabel(t("admin-pages-sharing.default_owner_name"));
     void runInspection(session);
     // Re-initialize only when inspecting a different session; preserve freshly created owner across retries.
@@ -940,7 +1625,7 @@ function InspectAndClaimDialog({
   const submitClaim = async () => {
     if (!session || !inspection || !canContinue) return;
     setSubmitting(true);
-    setError("");
+    setError(null);
     try {
       let targetOwner: OwnerSubject;
       if (creating) {
@@ -975,10 +1660,10 @@ function InspectAndClaimDialog({
       setConfirming(false);
       onClaimed(session, targetOwner);
     } catch (e) {
-      const msg = errorText(e);
+      const nextErr = toClaimError(e);
       setConfirming(false);
-      setError(msg);
-      toast(msg, "error");
+      setError(nextErr);
+      toast(claimErrorNotice(nextErr).title, "error");
       if (e instanceof AdminError && e.code === "ownership_conflict") {
         onConflictRefresh();
       }
@@ -1018,11 +1703,36 @@ function InspectAndClaimDialog({
               <div className="mt-0.5 text-submeta text-ink-3">{session.machine_name}</div>
             </div>
 
+            {!session.owner_subject && session.claim_candidate_subject && (
+              <Notice
+                tone="accent"
+                icon="info"
+                title={t("admin-pages-sharing.inspect_candidate_notice_title", {
+                  owner:
+                    session.claim_candidate_label ||
+                    subjects.find((s) => s.owner_subject === session.claim_candidate_subject)?.label ||
+                    t("admin-pages-sharing.owner_status_pending_unknown"),
+                })}
+              >
+                {t("admin-pages-sharing.inspect_candidate_notice_body", {
+                  owner:
+                    session.claim_candidate_label ||
+                    subjects.find((s) => s.owner_subject === session.claim_candidate_subject)?.label ||
+                    t("admin-pages-sharing.owner_status_pending_unknown"),
+                })}
+              </Notice>
+            )}
+
             {loading && <Loader label={t("admin-pages-sharing.inspect_loading")} />}
 
-            {error && (
-              <Notice tone="red" icon="alert" title={error} />
-            )}
+            {error && (() => {
+              const detail = claimErrorNotice(error);
+              return (
+                <Notice tone="red" icon="alert" title={detail.title}>
+                  <div data-claim-error={error.code || "unknown"}>{detail.next}</div>
+                </Notice>
+              );
+            })()}
 
             {inspection && (
               <>

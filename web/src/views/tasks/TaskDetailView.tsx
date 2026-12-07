@@ -10,6 +10,7 @@ import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { answerTaken, recordedRefusal } from "../../lib/answer-taken";
 import { ago, safeWebURL } from "../../lib/format";
 import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
@@ -25,7 +26,9 @@ import { itemRoute } from "../../lib/inbox";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { todoStageIndex } from "../../lib/todo-stage";
-import { askOptions, askTake, openAsk, type AskResponse, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { useStore } from "../../lib/store";
+import { askOptions, askTake, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { HandoverDialog } from "../../features/todos/dialogs/lazy-dialogs";
 import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { DisclosureSection } from "../../ui/DisclosureSection";
@@ -733,6 +736,30 @@ export function TaskDetailView({
 
   const task = detail?.task;
   const targetManager = task?.manager || requestedManager || undefined;
+  // Hand to an Agent (D4, #24893): the To-dos page's own dialog, on the to-do with the task's id (one ledger, one id)
+  const [handingOver, setHandingOver] = useState(false);
+  // its chunk once there is a button to press, off the first screen
+  const offersHandOver = Boolean(canWrite && detail?.task && !isTerminalTaskPhase(detail.task.phase) && !detail.task.agents.some((a) => !a.released_at && !a.dismissed_at));
+  useEffect(() => {
+    if (offersHandOver) void HandoverDialog.preload();
+  }, [offersHandOver]);
+  const machines = useStore((s) => s.machines);
+  const handoverTodo = useMemo<Todo | undefined>(
+    () =>
+      task && {
+        id: task.id,
+        title: task.title,
+        notes: task.notes,
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        done_at: task.done_at,
+        start_error: task.start_error,
+        agents: task.agents,
+        item_type: "task",
+        ...(task.manager ? { manager: task.manager } : {}),
+      },
+    [task],
+  );
   const notesBody = task?.notes?.trim() ?? "";
 
   useLayoutEffect(() => {
@@ -887,6 +914,9 @@ export function TaskDetailView({
           toast(t("tasks-core.ask_stale"), "ok");
           reload();
           onMutated?.();
+        } else if (recordedRefusal(err)) { // kept, refused before anything was typed: answering again sends it (#25289)
+          toast(t("assistant-brief.recorded_refused"));
+          reload();
         } else {
           toast(t("tasks-core.action_failed", { error: errorText(err) }), "error");
         }
@@ -968,15 +998,21 @@ export function TaskDetailView({
   const takeKind = visibleAsk ? askTake(visibleAsk) : undefined;
   const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
 
+  // What an answer the hub took says (#25289): on its way while recorded and not yet with the Agent, recorded for the
+  // supervisor when no Agent could take it, answered once the Agent has it.
+  const answeredToast = (delivered: string | undefined) => {
+    const taken = answerTaken(delivered);
+    if (taken === "pending") toast(t("assistant-brief.recorded_pending_delivery"));
+    else toast(t(taken === "recorded" ? "assistant-brief.recorded_not_delivered" : "tasks-core.ask_answered"), "ok");
+  };
+
   const answerAskOption = (option: string) => {
     if (!task || !ask || !canWrite) return;
     void runAction(`opt:${option}`, async () => {
-      if (decisionAskId && ask.outcome === "decide") {
-        await answerTaskAsk(task.id, decisionAskId, { option }, targetManager);
-      } else {
-        await acceptTask(task.id, { asked_at: ask.asked_at, option }, targetManager);
-      }
-      toast(t("tasks-core.ask_answered"), "ok");
+      const res = decisionAskId && ask.outcome === "decide"
+        ? await answerTaskAsk(task.id, decisionAskId, { option }, targetManager)
+        : await acceptTask(task.id, { asked_at: ask.asked_at, option }, targetManager);
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -985,12 +1021,10 @@ export function TaskDetailView({
   const answerAskResponse = (response: AskResponse) => {
     if (!task || !ask || !canWrite) return;
     void runAction(`resp:${response}`, async () => {
-      if (decisionAskId && ask.outcome === "decide") {
-        await answerTaskAsk(task.id, decisionAskId, { response }, targetManager);
-      } else {
-        await acceptTask(task.id, { asked_at: ask.asked_at, response }, targetManager);
-      }
-      toast(t("tasks-core.ask_answered"), "ok");
+      const res = decisionAskId && ask.outcome === "decide"
+        ? await answerTaskAsk(task.id, decisionAskId, { response }, targetManager)
+        : await acceptTask(task.id, { asked_at: ask.asked_at, response }, targetManager);
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1001,9 +1035,9 @@ export function TaskDetailView({
     const text = askReplyText.trim();
     if (!text) return;
     void runAction("ask-text", async () => {
-      await answerTaskAsk(task.id, decisionAskId, { text }, targetManager);
+      const res = await answerTaskAsk(task.id, decisionAskId, { text }, targetManager);
       setAskReplyText("");
-      toast(t("tasks-core.ask_answered"), "ok");
+      answeredToast(res?.delivered);
       onMutated?.();
       reload();
     });
@@ -1652,19 +1686,57 @@ export function TaskDetailView({
                   </Button>
                 )}
               </>
+            ) : canWrite && !terminal ? (
+              <>
+                {/* nobody works on it: hand it to an Agent first, as the To-dos page does; Complete steps back */}
+                <Button
+                  tone="primary"
+                  size="sm"
+                  icon="hand"
+                  testId="task-hand-over"
+                  onClick={() => setHandingOver(true)}
+                  className="whitespace-nowrap"
+                >
+                  {t("tasks-core.action_hand_over")}
+                </Button>
+                <Button
+                  tone="secondary"
+                  size="sm"
+                  icon="check"
+                  busy={busyAction === "done"}
+                  testId="task-toggle-done"
+                  onClick={toggleDone}
+                  className="whitespace-nowrap"
+                >
+                  {t("tasks-core.action_complete")}
+                </Button>
+              </>
             ) : canWrite ? (
               <Button
                 tone="primary"
                 size="sm"
-                icon={terminal ? "undo" : "check"}
+                icon="undo"
                 busy={busyAction === "done"}
                 testId="task-toggle-done"
                 onClick={toggleDone}
                 className="whitespace-nowrap"
               >
-                {terminal ? t("tasks-core.action_reopen") : t("tasks-core.action_complete")}
+                {t("tasks-core.action_reopen")}
               </Button>
             ) : null}
+            {handoverTodo && handingOver && (
+              <HandoverDialog
+                key={handoverTodo.id}
+                open={handingOver}
+                todo={handoverTodo}
+                kind="task"
+                machines={machines}
+                onClose={() => {
+                  setHandingOver(false);
+                  reload();
+                }}
+              />
+            )}
 
             <span data-testid="task-detail-more-menu" className="inline-flex">
               <IconButton

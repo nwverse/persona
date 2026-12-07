@@ -133,7 +133,15 @@ The node writes the plugin to `~/.persona/claude-code-plugin` (under `PERSONA_HO
 - A plugin turned off in Claude Code (`claude plugin disable`, or **+ › Plugins** in the desktop app) stays off and is not updated; the state is `disabled`. Turned on again there, it is kept up to date again.
 - A plugin removed in Claude Code after the node installed it is not put back (`opted_out: uninstalled`). `persona-link plugin install`, `persona-link plugin on` or the desktop toggle undo either choice.
 
-**Running sessions.** Claude Code loads plugins when a session starts. After an install or update, new sessions (terminal and desktop app alike) have it, and sessions already open keep what they loaded until they restart or run `/reload-plugins`. Nothing is restarted for it; `changed: true` in the status says a check installed or updated it. A first install is different: Claude Code asks every session of that config directory that was already open whether to turn the new plugin on, a question only a person can answer and one a running Agent waits on (#24458). So the automatic first install into a directory waits while a Claude Code process of this user runs with it (`CLAUDE_CONFIG_DIR`, or `~/.claude` when none is set; the node's process scan), and happens at the first check with none. Updates of an installed plugin do not ask and are never held back, and `persona-link plugin install` installs at once.
+**Running sessions.** Claude Code loads plugins when a session starts. After an install or update, new sessions (terminal and desktop app alike) have it, and sessions already open keep what they loaded until they restart or run `/reload-plugins`. Nothing is restarted for it; `changed: true` in the status says a check installed or updated it. A first install is different: Claude Code asks every session of that config directory that was already open whether to turn the new plugin on, a question only a person can answer and one a running Agent waits on (#24458). So the resident node answers that question itself, with "Turn it on", in the terminals it drives, and the automatic first install waits only for the sessions it cannot answer (#24553).
+
+The node presses nothing unless all of this holds, and leaves the question for a person whenever anything is unclear:
+
+- the screen shows exactly that question for exactly the plugin this build carries, word for word, with the choices "Not now" and "Turn it on" and the cursor drawn, and still does when the screen is read again right before the key goes. A question about another plugin, about several at once, one that would update another plugin along with it, and every other dialog are left alone;
+- the session is a Claude Code pane the node lists in an engine whose screens it reads (herdr, herdr-core, Orca, Tern, Rex), not one on Claude's own agents list, and one Persona shows: where the computer shows only the sessions Persona started, only those. Sessions in a terminal the user drives themselves and the desktop app's Code sessions are never touched;
+- the config directory that session's own `claude` runs with has this plugin installed at the user scope, turned on, at the bundled version, read from the node's own folder (`~/.persona/claude-code-plugin`), which holds exactly the files of this build. This is read with `claude plugin list --json` and `claude plugin marketplace list --json` under the check lock, so it never reads a directory a check is still changing.
+
+The automatic first install into a directory therefore waits while a Claude Code process of this user runs with it (`CLAUDE_CONFIG_DIR`, or `~/.claude` when none is set; the node's process scan) **and** that process runs a session the node cannot answer for; a directory whose sessions are all in panes it answers in is installed into at once. Updates of an installed plugin do not ask and are never held back, and `persona-link plugin install` installs at once.
 
 | Command | What it does |
 | --- | --- |
@@ -192,9 +200,24 @@ persona-link ── WSS /api/v1/link ──▶ hub TLS port (public.tls_listen)
 Both sides ignore a message type they don't know.
 
 **Route selection**
-- Candidate addresses are ordered "LAN → public IPv6 → domain → public IPv4", with manually added addresses first within their category.
-- Starts trying the next candidate every 300 ms, several concurrently; the first connection wins and late successes are closed. Each candidate has an 8-second timeout.
-- Away from home, even if LAN addresses fail or hang, it waits only another 300 ms before trying the next. These are configured values, not measured results.
+- The initial order is "LAN → public IPv6 → domain → public IPv4", with manually added addresses first within their category.
+- Link gives an automatically supplied public address up to 200 ms before trying the next address in the same group.
+  An authenticated WebSocket upgrade and pong verify each racing connection. After the first verified result, Link compares
+  attempts already under way in that group for up to another 200 ms and keeps the quickest. LAN and manual entries retain
+  their ranked positions and the existing 300 ms stagger and first-success behavior. Each candidate has an 8-second
+  timeout, and unused connections are closed.
+- Reconnects start with the last verified preference within each eligible automatic group for the current network. Link
+  uses smoothed round-trip times to rank known routes and still verifies every connection. This history stays in memory,
+  scoped to the pairing, active interfaces and their usable addresses. An IPv6 privacy address change within the same
+  prefix keeps the history.
+- While connected through an automatic public address with an equivalent alternative, Link checks the current and
+  alternative addresses every five minutes. It uses small, unauthenticated HTTPS health requests with the pairing's TLS
+  policy and checks the response against the configured hub ID, either directly or through the mesh center. Link switches
+  when the same alternative is at least 50 ms and 25% faster on both the latest and smoothed measurements in two consecutive
+  checks. It also switches when the active route fails both checks and the same alternative verifies both times. Link keeps
+  the current connection until the replacement completes an authenticated WebSocket upgrade and answers a ping. Heartbeat
+  and reconnect backoff continue to handle actual connection loss.
+- A lone direct address goes straight to its WebSocket upgrade. Single-use pairing token redemption retains its existing 300 ms stagger.
 - With an optional SSH tunnel (`ssh` in `link.json`, see "[SSH tunnel](#ssh-tunnel)" below): **Always use SSH** dials only the tunnel; otherwise direct candidates are raced first and the tunnel is used if all fail (and tried first on the next reconnect when the tunnel was the last working route, while probing direct candidates every 2 minutes to switch back).
 - With an outbound HTTP(S) proxy (`proxy` in `link.json`, or `HTTPS_PROXY` / `ALL_PROXY`, see "[Outbound proxy](#outbound-proxy)" below): when every direct candidate fails, the candidates are raced through the proxy, before the SSH tunnel; it is sticky and switches back to direct the same way. With **Always use the proxy** (`proxy_always`), only the proxy route is dialed.
 
@@ -274,6 +297,8 @@ Both sides ignore a message type they don't know.
   - If still present, ping immediately (3 seconds, or the hub-configured heartbeat timeout if longer), reconnecting on failure;
   - If already disconnected, retry immediately.
 - Linux: persona-link watches address changes itself with netlink (`internal/netaddr`); Windows: with `NotifyIpInterfaceChange` (same package).
+- After a detected network change on an eligible direct link, a fresh route check follows any in-flight check.
+  Measurements from the previous network do not count toward a switch.
 - **Reconnect now** is `SIGUSR2`. Windows has no such signals: there `persona-link reconnect` and the pairing flow set the corresponding named events ([windows.md](windows.md), "Install and start at logon"). Waiting for pong blocks neither this nor the network-change check: on a slow link, ping may wait the hub's entire configured timeout.
 
 **Forwarding**
@@ -345,6 +370,11 @@ A computer that reaches the internet only through an HTTP(S) proxy (common on co
 - **Credentials**: proxy credentials stay in `link.json` (0600) and are sent only in each `CONNECT`'s `Proxy-Authorization` header (Basic), which an `http://` proxy receives in plain text, as with any HTTP proxy; prefer `https://` when the proxy offers it. `persona-link proxy`, `persona-link status` (text and `--json`) and errors show the proxy without its user name and password; the log says only `(proxy)`, never the proxy's address. A failing proxy has its own sentence (cannot reach it, its certificate is not trusted, it did not complete TLS, it refused with HTTP `<status>`, it did not open the connection, the setting is not a usable URL), shown as **Proxy** `<hub address>`: `<sentence>`; a tunnel that breaks later fails as the hub's handshake does, without the proxy's address.
 - **Status**: connected through the proxy, the status line has `"kind": "proxy"`, `address` the hub URL reached through it and `proxy` the proxy without credentials. `persona-link status` shows **Connected · Proxy** `<hub>` and lists the proxy after the direct addresses (marked **In use**); `status --json` also has `proxy`, the `link.json` setting without credentials, `off`, or `invalid`, and `proxy_always: true` with **Always use the proxy**. Then `persona-link status` lists the proxy first, marked **always uses the proxy**, and marks the direct addresses and the tunnel as skipped.
 - **Changing it while connected**: `persona-link proxy` does not interrupt the running link; the link reads `link.json` itself, and a new proxy setting reconnects a link on a fallback route (the proxy, or an SSH tunnel without **Always use SSH**, as the proxy comes before the tunnel). A direct link stays as it is. With **Always use the proxy**, a new proxy URL also reconnects the link, through the new proxy. Turning **Always use the proxy** on moves a direct or tunnel link to the proxy; turning it off moves a proxy link back to direct when a direct candidate answers.
+- **Mesh entry-hub tunnel** ([mesh.md](../server/mesh.md) ("Link tunnel through a member")): when the primary hub runs in a private network and is joined to a public mesh member ("entry hub") whose TLS listener serves a public-CA certificate directly (with no layer-7 reverse proxy stripping `CONNECT`; a layer-4 PROXY protocol v2 forwarder and `h2` ALPN on the entry hub's TLS listener both work), `persona-link` (`v0.10.1` or later for `--proxy-always`) can pair directly with the primary hub using the entry hub as `--proxy`:
+  ```sh
+  persona-link pair --proxy https://<entry-hub-host>:<tls-port> --proxy-always '<primary-hub-pairing-link>'
+  ```
+  The primary hub includes `https://<primary_hub_id>.persona.invalid:<primary_tls_port>` in the pairing link's `alt` list and subsequent `endpoints` updates when it has mesh members; the entry hub accepts `CONNECT` strictly for that target and forwards the raw encrypted stream over the existing primary-dialed mesh link without decrypting inner TLS. Because the primary hub terminates the pinned TLS session and verifies credentials directly, the computer becomes a direct known computer of the primary hub (enabling Agent session sharing, [agent-sharing.md](../server/agent-sharing.md)), and a compromised entry hub cannot read or alter its traffic.
 
 ## SSH tunnel
 

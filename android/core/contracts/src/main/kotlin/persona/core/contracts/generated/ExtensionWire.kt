@@ -462,6 +462,11 @@ data class ExtensionPermissions(
      */
     @SerialName("routine_facts") val routineFacts: Boolean? = null,
     /**
+     * The manager asks this extension over its local HTTP socket to stream decoded meeting audio into the meeting
+     * recording capture port, and supplies per-meeting endpoints when requested. Needed by contributes.meeting_audio.
+     */
+    @SerialName("meeting_audio") val meetingAudio: Boolean? = null,
+    /**
      * It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens,
      * user names, machine names or IP addresses). Needed by contributes.error_reports.
      */
@@ -506,6 +511,7 @@ data class ExtensionContributes(
     val connectors: List<ExtensionConnectorItem>? = null,
     val voice: List<ExtensionNamedItem>? = null,
     val transcription: List<ExtensionNamedItem>? = null,
+    @SerialName("meeting_audio") val meetingAudio: List<ExtensionMeetingAudioItem>? = null,
     val speech: List<ExtensionNamedItem>? = null,
     val computer: List<ExtensionNamedItem>? = null,
     val browser: List<ExtensionNamedItem>? = null,
@@ -557,6 +563,7 @@ private data class ExtensionContributesKnown(
     val connectors: List<ExtensionConnectorItem>? = null,
     val voice: List<ExtensionNamedItem>? = null,
     val transcription: List<ExtensionNamedItem>? = null,
+    @SerialName("meeting_audio") val meetingAudio: List<ExtensionMeetingAudioItem>? = null,
     val speech: List<ExtensionNamedItem>? = null,
     val computer: List<ExtensionNamedItem>? = null,
     val browser: List<ExtensionNamedItem>? = null,
@@ -603,7 +610,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -615,6 +622,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             connectors = fields.connectors,
             voice = fields.voice,
             transcription = fields.transcription,
+            meetingAudio = fields.meetingAudio,
             speech = fields.speech,
             computer = fields.computer,
             browser = fields.browser,
@@ -667,6 +675,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             connectors = value.connectors,
             voice = value.voice,
             transcription = value.transcription,
+            meetingAudio = value.meetingAudio,
             speech = value.speech,
             computer = value.computer,
             browser = value.browser,
@@ -1504,6 +1513,26 @@ value class ExtensionRoutineContributionID(val raw: String) {
 data class ExtensionRoutineFactsItem(
     val id: ExtensionRoutineContributionID = ExtensionRoutineContributionID(""),
     val title: String = "",
+)
+
+/**
+ * Identifies one meeting audio contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionMeetingAudioContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A meeting audio stream decoder served over the extension's HTTP socket (/meeting-audio/<id>/ws), dialed only by the
+ * manager. Requires an HTTP runtime and permissions.meeting_audio.
+ */
+@Serializable
+data class ExtensionMeetingAudioItem(
+    val id: ExtensionMeetingAudioContributionID = ExtensionMeetingAudioContributionID(""),
+    val name: String? = null,
+    val kinds: List<String> = emptyList(),
 )
 
 /**
@@ -2623,6 +2652,16 @@ data class ExtensionInitializeResult(
 )
 
 /**
+ * The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified
+ * callers. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionViewerDeviceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 @Serializable
@@ -2642,6 +2681,7 @@ data class ExtensionUIParams(
     val tz: String? = null,
     val locale: String? = null,
     val platform: String? = null,
+    @SerialName("viewer_device_id") val viewerDeviceId: ExtensionViewerDeviceID? = null,
     val machine: ExtensionUIMachine? = null,
     val launcher: ExtensionUILauncher? = null,
     val item: ExtensionUIInboxItem? = null,
@@ -3686,6 +3726,10 @@ data class ExtensionView(
 @Serializable
 data class ExtensionSection(
     /**
+     * Whether to show this section. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    /**
      * Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots.
      */
     val key: String? = null,
@@ -3826,6 +3870,10 @@ object ExtensionComponentSerializer : KSerializer<ExtensionComponent> {
 @Serializable
 data class ExtensionTextComponent(
     override val type: String = "text",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val text: String = "",
     val style: String? = null,
@@ -3837,6 +3885,10 @@ data class ExtensionTextComponent(
 @Serializable
 data class ExtensionMetricComponent(
     override val type: String = "metric",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val label: String = "",
     val value: String = "",
@@ -3853,6 +3905,10 @@ data class ExtensionMetricComponent(
 @Serializable
 data class ExtensionProgressComponent(
     override val type: String = "progress",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val label: String = "",
     val ratio: Double = 0.0,
@@ -3872,6 +3928,10 @@ data class ExtensionProgressComponent(
 @Serializable
 data class ExtensionRowComponent(
     override val type: String = "row",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String = "",
     val subtitle: String? = null,
@@ -3903,6 +3963,10 @@ data class ExtensionRowComponent(
 @Serializable
 data class ExtensionButtonComponent(
     override val type: String = "button",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String = "",
     val action: ExtensionAction = ExtensionAction(),
@@ -3915,6 +3979,10 @@ data class ExtensionButtonComponent(
 @Serializable
 data class ExtensionLinkComponent(
     override val type: String = "link",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String = "",
     val url: String = "",
@@ -3926,6 +3994,10 @@ data class ExtensionLinkComponent(
 @Serializable
 data class ExtensionFieldComponent(
     override val type: String = "field",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val name: String = "",
     val label: String = "",
@@ -3953,6 +4025,10 @@ data class ExtensionFieldComponent(
 @Serializable
 data class ExtensionDividerComponent(
     override val type: String = "divider",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
 ) : ExtensionComponent
 
@@ -3964,6 +4040,10 @@ data class ExtensionDividerComponent(
 @Serializable
 data class ExtensionChartComponent(
     override val type: String = "chart",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val kind: String = "",
     val series: List<ExtensionChartSeries> = emptyList(),
@@ -3987,6 +4067,10 @@ data class ExtensionChartComponent(
 @Serializable
 data class ExtensionStatGridComponent(
     override val type: String = "stat_grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val stats: List<ExtensionStat> = emptyList(),
 ) : ExtensionComponent
@@ -3997,6 +4081,10 @@ data class ExtensionStatGridComponent(
 @Serializable
 data class ExtensionSegmentedComponent(
     override val type: String = "segmented",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val name: String = "",
     val choices: List<ExtensionChoice> = emptyList(),
@@ -4012,6 +4100,10 @@ data class ExtensionSegmentedComponent(
 @Serializable
 data class ExtensionMarkdownComponent(
     override val type: String = "markdown",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val text: String = "",
 ) : ExtensionComponent
@@ -4023,11 +4115,31 @@ data class ExtensionMarkdownComponent(
 @Serializable
 data class ExtensionTableComponent(
     override val type: String = "table",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val columns: List<ExtensionTableColumn> = emptyList(),
     val rows: List<List<String>> = emptyList(),
     val caption: String? = null,
+    /**
+     * Whether the person can sort rows by a column locally.
+     */
+    val sortable: Boolean? = null,
+    /**
+     * Optional styles tied to the original row and column indexes.
+     */
+    @SerialName("cell_styles") val cellStyles: List<ExtensionTableCellStyle>? = null,
 ) : ExtensionComponent
+
+@Serializable
+data class ExtensionTableCellStyle(
+    val row: Int = 0,
+    val col: Int = 0,
+    val tone: String? = null,
+    val badge: ExtensionBadge? = null,
+)
 
 /**
  * An empty state: nothing here yet, and maybe one thing to do about it. An older app gets a text and a button.
@@ -4035,6 +4147,10 @@ data class ExtensionTableComponent(
 @Serializable
 data class ExtensionEmptyComponent(
     override val type: String = "empty",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String = "",
     val detail: String? = null,
@@ -4050,6 +4166,10 @@ data class ExtensionEmptyComponent(
 @Serializable
 data class ExtensionLoadingComponent(
     override val type: String = "loading",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
 ) : ExtensionComponent
@@ -4061,6 +4181,10 @@ data class ExtensionLoadingComponent(
 @Serializable
 data class ExtensionHtmlComponent(
     override val type: String = "html",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val html: String = "",
     val height: Int? = null,
@@ -4074,6 +4198,10 @@ data class ExtensionHtmlComponent(
 @Serializable
 data class ExtensionHeaderComponent(
     override val type: String = "header",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String = "",
     val subtitle: String? = null,
@@ -4088,6 +4216,10 @@ data class ExtensionHeaderComponent(
 @Serializable
 data class ExtensionBreadcrumbComponent(
     override val type: String = "breadcrumb",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val crumbs: List<ExtensionCrumb> = emptyList(),
 ) : ExtensionComponent
@@ -4100,6 +4232,10 @@ data class ExtensionBreadcrumbComponent(
 @Serializable
 data class ExtensionFileTreeComponent(
     override val type: String = "file_tree",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val entries: List<ExtensionTreeEntry> = emptyList(),
     val selected: String? = null,
@@ -4114,6 +4250,10 @@ data class ExtensionFileTreeComponent(
 @Serializable
 data class ExtensionCodeComponent(
     override val type: String = "code",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val path: String? = null,
     val language: String? = null,
@@ -4145,6 +4285,10 @@ data class ExtensionCodeComponent(
 @Serializable
 data class ExtensionDiffComponent(
     override val type: String = "diff",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val path: String = "",
     @SerialName("old_path") val oldPath: String? = null,
@@ -4202,6 +4346,10 @@ data class ExtensionDiffComponent(
 @Serializable
 data class ExtensionCommentThreadComponent(
     override val type: String = "comment_thread",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
     val comments: List<ExtensionComment> = emptyList(),
@@ -4216,6 +4364,10 @@ data class ExtensionCommentThreadComponent(
 @Serializable
 data class ExtensionComposerComponent(
     override val type: String = "composer",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val name: String = "",
     val placeholder: String? = null,
@@ -4231,6 +4383,10 @@ data class ExtensionComposerComponent(
 @Serializable
 data class ExtensionImageComponent(
     override val type: String = "image",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val src: ExtensionImageSource = ExtensionImageSource(),
     /**
@@ -4253,6 +4409,10 @@ data class ExtensionImageComponent(
 @Serializable
 data class ExtensionGridComponent(
     override val type: String = "grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val tiles: List<ExtensionTile> = emptyList(),
     @SerialName("max_columns") val maxColumns: Int? = null,
@@ -4265,6 +4425,10 @@ data class ExtensionGridComponent(
 @Serializable
 data class ExtensionCarouselComponent(
     override val type: String = "carousel",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
     val tiles: List<ExtensionTile> = emptyList(),
@@ -4284,11 +4448,19 @@ data class ExtensionCarouselComponent(
 data class ExtensionGraphComponent(
     override val type: String = "graph",
     /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    /**
      * Keeps the person's pan, zoom and folding across redraws of the page.
      */
     val key: String? = null,
     val nodes: List<ExtensionGraphNode> = emptyList(),
     val edges: List<ExtensionGraphEdge>? = null,
+    /**
+     * An ordered walkthrough that highlights nodes and edges already in the graph.
+     */
+    val steps: List<ExtensionGraphStep>? = null,
     val layout: String? = null,
     val direction: String? = null,
     /**
@@ -4363,6 +4535,22 @@ data class ExtensionGraphNodeLink(
 data class ExtensionGraphEdge(
     val from: String = "",
     val to: String = "",
+    val label: String? = null,
+    val tone: String? = null,
+)
+
+@Serializable
+data class ExtensionGraphStepEdge(
+    val from: String = "",
+    val to: String = "",
+)
+
+@Serializable
+data class ExtensionGraphStep(
+    val title: String = "",
+    val detail: String? = null,
+    val nodes: List<String>? = null,
+    val edges: List<ExtensionGraphStepEdge>? = null,
 )
 
 /**
@@ -4397,6 +4585,10 @@ object ExtensionGraphDirection {
 @Serializable
 data class ExtensionSceneComponent(
     override val type: String = "scene",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     /**
      * Keeps the person's camera across redraws of the page.
      */
@@ -4617,6 +4809,10 @@ object ExtensionSceneWarmth {
 @Serializable
 data class ExtensionMapComponent(
     override val type: String = "map",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     /**
      * Keeps camera state across redraws of the page.
      */
@@ -5816,6 +6012,10 @@ data class ExtensionCellItem(
 @Serializable
 data class ExtensionCellStripComponent(
     override val type: String = "cell_strip",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
     val caption: String? = null,
@@ -5829,6 +6029,10 @@ data class ExtensionCellStripComponent(
 @Serializable
 data class ExtensionMatrixGridComponent(
     override val type: String = "matrix_grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
     val columns: Int = 0,
@@ -5927,6 +6131,10 @@ data class ExtensionDiagramNode(
 @Serializable
 data class ExtensionDiagramComponent(
     override val type: String = "diagram",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val alt: String = "",
     @SerialName("view_box") val viewBox: List<Double> = emptyList(),
@@ -6001,6 +6209,10 @@ data class ExtensionFormulaTerm(
 @Serializable
 data class ExtensionFormulaComponent(
     override val type: String = "formula",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val title: String? = null,
     val terms: List<ExtensionFormulaTerm> = emptyList(),
@@ -6037,6 +6249,10 @@ data class ExtensionControlBarOption(
 @Serializable
 data class ExtensionControlBarComponent(
     override val type: String = "control_bar",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     val key: String? = null,
     val kind: String = "",
     val label: String? = null,

@@ -122,8 +122,10 @@ Before an availability decision, the manager also reconciles cached sessions tha
 `usage_limit` with a future reset. This covers limits already present when the hub reconnects, without another
 model request. Expired limits are ignored, and an old stopped turn cannot override a newer successful check.
 Tier dispatch records and synchronous task-plan responses include skipped candidates' reasons and known resets.
-Antigravity's `Individual quota reached` check output is a subscription limit; its `Resets in 72h` duration is
-anchored to the check time and kept within the existing maximum recovery horizon.
+Antigravity reports both `Individual quota reached` and `Third-party quota reached` as subscription limits.
+A check can return either warning on its own or with a `RESOURCE_EXHAUSTED (code 429):` prefix. Health records the
+cooldown for the model that failed and uses the check time to turn a duration such as `Resets in 5h38m11s` into
+an estimated reset within the existing maximum recovery horizon.
 
 ### Account-aware tier dispatch
 
@@ -274,11 +276,11 @@ Decided with the owner (2026-11-24, #14535): New Agent still does not offer such
   with the owner 2026-12-06): nothing at the form fixes a sign-in, so it leaves `launchers` for `unavailable` like the
   others, and New Agent's `default` becomes the first usable launcher of the same kind of agent on that computer
   (`SignedInStandIn`, plain `claude` → a signed-in Claude Code wrapper). The person sees it in the form and can change it;
-  a New Agent start that keeps the default runs it, with a note. A start no person makes (a task, the assistant's
-  `agent_start`) that names no launcher is left as it was since #19468: the resolver runs it on a ready channel of the
-  same runtime, without saying so (whether it should say so is still open). A start that names the signed-out launcher
-  is refused with the alternatives (`channel_not_logged_in`). With nothing of its kind left the default stays and a
-  New Agent start is refused.
+  a New Agent start that keeps the default runs it. So does any other start that names no launcher (a task, the
+  assistant's `agent_start`); before #24433 the resolver already moved those to another channel of the same runtime
+  without a word. Every such start now says it in its answer and the task's note ("claude isn't signed in on <computer>,
+  so this runs on <launcher> …"). A start that names the signed-out launcher is refused with the alternatives
+  (`channel_not_logged_in`). With nothing of its kind left the default stays and the start is refused.
 - Because the list no longer carries the other failing entries, a client's gray-out with the reason, its **Try Anyway** and the help panel now appear for `not_in_terminal`, for that default, or with an older hub that still sends `health` on a blocked launcher (`LauncherBlockedHelp`, `NewAgent.tsx`). The list itself (iOS / Mac `AppModel.launchersForStart`, the web per dialog) is read fresh each time it opens, so a change behind any cache shows at once.
 - The same route feeds **Run Agent here** and the web's hand-off of a to-do to a new agent, so they follow the same rule; the `not_in_terminal` exception is what keeps a launcher those paths must be able to start.
 - A model configuration that names a hidden launcher is otherwise left alone: an explicit configuration is never silently changed.
@@ -315,10 +317,15 @@ bind to the requested computer. They take no admission claim. Assistant conversa
 Available memory (total minus used), load1 and core count come from the retained node sample. The concurrency line
 counts working sessions in the latest fleet snapshot on every platform, including a snapshot with zero working sessions.
 Only when the manager has no session snapshot does the node's optional `claude_procs` reading stand in.
-In-flight claims count toward concurrency. Defaults in `assistant.admission` are 2.5 GiB free on the hub computer,
-2 GiB elsewhere, 20 working sessions, load1 at most four times the core count and eight running Agents per direction.
-A direction override takes precedence over a project override. A retained computer with missing or stale metrics
-(older than 30 seconds), unknown cores or ambiguous memory fails admission. Missing optional load or process readings
+In-flight claims count toward concurrency. Defaults in `assistant.admission` are 4 GiB free on macOS (`darwin`) when
+no explicit memory floor is configured (#22207), 2.5 GiB free on a non-macOS hub computer, 2 GiB free on other
+non-macOS computers, 20 working sessions, load1 at most four times the core count on non-macOS computers, and unlimited
+running Agents per direction (`direction_cap: 0`). Explicit global, hub, or per-machine `min_memory_bytes` overrides
+continue to apply on every OS. On macOS, `vm.loadavg` frequently spikes from background efficiency-core queues,
+indexing, and sleep/wake bursts while CPU capacity and memory are healthy, so macOS skips the hard 1-minute load
+refusal and uses load per core only as a low-priority tie-breaker during automatic selection. A direction override takes
+precedence over a project override. A retained computer with missing or stale metrics
+(older than 30 seconds), unknown cores or ambiguous memory fails admission on every OS. Missing optional load or process readings
 skip their respective lines. A computer outside the resource layer skips machine checks.
 
 The swap line (#16757, #18742) refuses a computer whose swap reaches `max_swap_percent` (80 by default, settable for
@@ -331,10 +338,10 @@ reports dynamically sized 1 GiB swapfiles whose `total` tracks `used` closely (s
 under normal pressure and can even rise when swap is freed); there, `max_swap_percent` scales a reference swap budget of
 40% of physical memory (32% of physical memory at the default 80%, e.g. 5.1 GiB on a 16 GiB Mac or 11.5 GiB on a 36 GiB
 Mac), keeping the check monotonic in `swap_used` and responsive to global and per-machine overrides. A sample with no
-swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The load
-multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size would
-also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
-`machines.<id>.load_per_core`.
+swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. On non-macOS
+computers the load multiplier stays four by default (memory is the swap line's job, and a load line scaled by memory
+size would hold back CPU-light Agents on a small computer that has room); a non-macOS computer that needs a tighter
+load line sets `machines.<id>.load_per_core`. macOS skips the hard 1-minute load refusal (#22207).
 
 The health line (#20496) refuses a computer whose latest sample carries a machine problem that would make every start
 fail there ([machines.md](machines.md) "Health problems"): the user's processes or the node's open files at their limit,

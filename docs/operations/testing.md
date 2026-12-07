@@ -100,6 +100,20 @@ tests, rather than inferring runtime from `Sleep` inside fake-clock tests, and e
 PR watcher's report, still says what failed (`scripts/ci/server-shards.py`). The full scripts suite splits complete sorted discovery
 across two independently isolated jobs, scheduled one at a time; each has its own synthetic HOME and mock ports.
 
+The shard's pre-compile warms only the non-partitioned packages (`go test -list ^$` over the `rest` set): the partitioned giant
+packages (`internal/assistant`, `internal/hub`, `internal/modules/voice`, `internal/node`, `internal/devices`, `internal/extmgr`,
+`internal/db`) are compiled by their own concurrent `go test -list .*` listing calls through the same `server_test_env.py` wrapper
+and flags, so each giant test binary is compiled once in the warm/listing phase instead of once by the warm mega-process and again
+by listing. The warm and listing budgets default to 1200 s and 900 s (`WARM_TIMEOUT_SECONDS` / `LISTING_TIMEOUT_SECONDS` in
+`scripts/ci/server-shards.py`) and accept validated positive-integer overrides `PERSONA_SERVER_WARM_TIMEOUT_SECONDS` and
+`PERSONA_SERVER_LISTING_TIMEOUT_SECONDS`; a timeout reaps the whole process group and prints a redacted, length-bounded tail of the
+phase output (and the package whose listing timed out), so a kill at 124 names the stuck package instead of ending bare. The outer
+`ci_run` budgets in `scripts/ci/server.sh` are 600 s for node and other and 1800 s for managers (the managers shard held 169 packages
+on 2026-12-07 and was killed at the old 900 s outer bound around 903–917 s after clearing the warm phase); the inner per-partition
+Go `-timeout=10m` and the hosted workflow job-level `timeout-minutes: 20` are unchanged. The core-only sample gate
+(`scripts/ci/core-sample.py`) derives its expected `dist/<id>-<version>.tar.gz` name from `sdk/examples/quicknotes/persona-extension.json`
+rather than pinning a version, matching `personad extension pack`'s manifest-derived filename.
+
 The Web suite's default file-worker count is `min(8, max(availableParallelism() - 1, 1))` (`web/test-scheduling.ts`, #12458). Vitest otherwise starts one fork per host CPU; under a CPU quota that can leave dozens of processes initializing isolated module graphs at once. On main `c866b5a377`, Node 24.22.3 under a four-CPU quota and 8 GiB memory limit, the complete suite took 79.06 seconds with two concurrency-sensitive assertion failures at the default 63 workers, 448.08 seconds with three workers, and 175.31 seconds with eight workers. Eight preserved all 1,542 files / 17,295 assertions (one skip in each count) and reduced CPU time from 2,301.7 to 1,660.4 seconds. The cap does not remove or reuse isolated test environments, and explicit project or command-line `maxWorkers` settings still override it for diagnosis. Measure wall time, test counts and failures together when changing it; the 600-second Web test deadline stays unchanged.
 
 Each Web test file runs in a fresh worker process that loads jsdom, React and Vitest's own runtime again. The workers run with Node's compile cache (`NODE_COMPILE_CACHE`, set by `testCompileCacheEnv` in `web/test-scheduling.ts` to `node-compile-cache` in the web package's `node_modules/.cache` unless the caller chose a directory), so a file reuses the bytecode V8 compiled for those files in an earlier one instead of compiling it again. Node writes the cache when a process exits, but Vitest stops each worker with `SIGTERM`, so `web/src/test-compile-cache.ts` (a setup file) writes it as each file's tests end. The cache changes no code that runs, only how it is compiled; `NODE_DISABLE_COMPILE_CACHE=1` turns it off. Importing jsdom, which every jsdom file does, took about 370 ms in a fresh process and about 260 ms from the cache (#23131).
@@ -1125,6 +1139,9 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
   twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
   price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
+  `=soon` keeps the cache warm until `MOCK_PROMPT_CACHE_IN` seconds (default 120) after the mock starts: the open chat
+  shows no line first and the line by itself at that time. `PersonaTests/PromptCacheNoteTests` hosts the note and checks
+  the same timing (nothing before the expiry, the line at it, a newer reply hiding it until the new expiry).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -1422,14 +1439,17 @@ legacy 404 intact. `python3 -I scripts/mock/test_direction_tree_mock.py` checks 
 `OutsideDirectionsUITests` uses it through `PERSONA_OUTSIDE_DIRECTIONS_HUB` for the mixed sidebar's interactions and for
 sidebar / To-dos / Agents captures in light and dark, at default and AX5 text (`PERSONA_SHOTS` saves them).
 
-`MOCK_DASHBOARDS=1|off|empty|removed|pinned` (`scripts/mock/dashboards_mock.py`, #15017) plays the default manager's
+`MOCK_DASHBOARDS=1|off|empty|removed|pinned|watch` (`scripts/mock/dashboards_mock.py`, #15017, #13020, #24378) plays the default manager's
 Dashboards for the clients: the `assistant_pages` feature, the `dashboards` switch in `GET`/`PUT /api/v1/assistant`, the
 `-pages` places appended to `GET /api/v1/extensions/-/ui` (the index while a page is kept or one waits in Recently
-removed, then up to three pinned pages) and their pages over `POST /api/v1/extensions/-pages/-/ui/{index|pg_…}`. A tap on
+removed, then up to three pinned pages, plus `g_…` Overview cards with `?pages_overview=1`) and their pages over
+`POST /api/v1/extensions/-pages/-/ui/{index|pg_…|g_…}`. A tap on
 the running page's Done today answers the toast and a footer line "Received"; `GET /mock/dashboards?advance=1` moves it
 on to delivered, working and the page's update. Pinning, removing and the switch push `assistant_pages` and
 `extension_ui {invalidate}`. `off` keeps the pages with the switch off and `empty` has the switch on with nothing kept:
-both list nothing, for before / after captures; `removed` lists the index alone; `pinned` three pinned pages. Without
+both list nothing, for before / after captures; `removed` lists the index alone; `pinned` three pinned pages; `watch`
+the four fixture watch pages plus Morning run. **Show on Overview** works for watch and non-watch pages; non-watch
+cards exercise the bounded read-only root projection, fallback and timestamp. Without
 `MOCK_EXTENSIONS=1` it also announces UI slots and lists only its own places. `python3 scripts/mock/test_dashboards_mock.py`
 checks it.
 

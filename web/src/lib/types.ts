@@ -397,6 +397,10 @@ export interface Session {
   started_by_persona?: boolean;
   space_id?: string;
   space_name?: string;
+  /** What the node keeps the space for, when it is more than an ordinary one: "home" for the computer's home space, the
+   *  user's own shells (My terminals, docs/integrations/terminal.md §19). The web draws that space as My terminals, never
+   *  by `space_name` (lib/space-name.ts); left out for every other space and by an older hub. */
+  space_role?: string;
   space_index?: number;
   /** The space this one is nested under in its host, same machine and kind (Orca: a child worktree's parent, #2073). */
   parent_space_id?: string;
@@ -423,6 +427,15 @@ export interface Session {
   /** Its latest step when that is a tool call no text came after ("running tests", "reading tasks.go"), and when it started. */
   activity?: string;
   activity_at?: string;
+  /** That step in the owner's language, without the Agent's own words, worked out by the manager (#24549): a fixed
+   *  line or a step on something named is itself ("Running tests", "Reading tasks.go"); one that quotes the Agent
+   *  says only what kind of step it is ("Running a command"). Absent for a line the manager does not know, and from
+   *  an older hub: the row then says its step count alone (docs/protocol/rolling-upgrade-compatibility.md). */
+  activity_summary?: string;
+  /** The Agent's own words that step quotes (a command or its description, a gh command, a subtask, a search), as
+   *  the node clipped them (#24549, within 40 characters, a long one ending in "…"); shown only in an opened row,
+   *  never on a folded line. Absent when the line quotes nothing, and from an older hub. */
+  activity_original?: string;
   /** Its latest turn ended in a model API error (the hub sets it while it is stopped, #1516): its task is interrupted. */
   turn_error?: string;
   /** What the agent's record says of turn_error: "transient" (worth a "Continue"), "user" (the user must act),
@@ -865,6 +878,11 @@ export interface Item {
   /** The client_msg_id of the message this came from, as the hub tied it (every item of it: the text, its images, a
    *  queued copy, or the notice it became); older hubs never send it (lib/echo.ts). */
   client_msg_id?: string;
+  /** Claude Code took this message back before answering it (Esc before any reply, #24231): set by the node on every
+   *  item of the message (its words, its pictures); absent otherwise and from older nodes. It stays in the transcript for
+   *  history and search, but is never drawn as a sent message nor starts a turn (lib/turns.ts), and only the tab that sent
+   *  it gets the words back in its composer (lib/own-sends.ts). docs/protocol/protocol.md "Withdrawn messages". */
+  withdrawn?: boolean;
   /** This notice is where the context was compacted (Claude Code's compact_boundary). */
   compact?: CompactInfo;
   /** A notice for a Claude Code model_refusal_* record (#2289), kept as recorded. */
@@ -1063,6 +1081,8 @@ export interface ItemsPage {
 
 export interface Question {
   question: string;
+  body?: string;
+  body_format?: string;
   header?: string;
   recommend?: string;
   multi_select?: boolean;
@@ -1189,6 +1209,8 @@ export interface Interaction {
   /** The transcript call that raised this card, when its runtime supplies one. */
   tool_use_id?: string;
   questions?: Question[];
+  /** Optional read-only evidence from ask_user. Decoded independently of the question. */
+  context_view?: unknown;
   /** The hub accepts a bare cancellation for this question. */
   can_cancel?: boolean;
   plan?: string;
@@ -1390,6 +1412,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   leaders?: string[];
   /** "Fold background rounds" in effect (#4314, docs/assistant/assistant.md "Background rounds"); absent from an older hub, which means on. */
   main_background_folded?: boolean;
+  /** "Follow-up messages while replying" in effect. Off by default and absent from older managers. */
+  interject_background?: boolean;
   /** Opt-in to fold routine relay replies and skip their finished notification in the main conversation. */
   fold_routine_relay_replies?: boolean;
   /** "Show scheduled task chats" in the sidebar's Recent (#8324, lib/recent-task-chats.ts): one value on the hub for all
@@ -1408,7 +1432,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
-  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
   tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
@@ -1428,7 +1452,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
-  /** Settings preview Labs toggle (#23352); off by default and absent from older hubs. */
+  /** Settings preview Labs toggle (#23352). On by default and absent from older hubs. */
   settings_v2?: boolean;
   /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
   visual_answers_density?: "auto" | "compact" | "text_only";
@@ -1510,6 +1534,11 @@ export interface LiveEvent {
 }
 
 /** One of Session.undelivered: an owner's message kept after it could not go in (proto.UndeliveredMessage). */
+export interface BlockingBackgroundTask {
+  description?: string;
+  started_at?: string;
+}
+
 export interface UndeliveredMessage {
   /** Its client_msg_id. */
   id: string;
@@ -1527,6 +1556,12 @@ export interface UndeliveredMessage {
   /** True when a waiting kept message is queued behind active conversation work (busy, compacting, or earlier queued
    *  messages) rather than delayed by an offline computer or startup failure. */
   queued?: boolean;
+  /** Set when a waiting kept message is blocked only by running background tasks/monitors after the turn ended. */
+  blocker?: "background_tasks";
+  /** Running background tasks blocking delivery of this message. */
+  background_tasks?: BlockingBackgroundTask[];
+  /** Total count of running background tasks blocking delivery (may exceed background_tasks.length). */
+  background_tasks_count?: number;
   /** Held for an Agent while its computer was away (#10661): that computer's name. `error` is then the whole line to
    *  show under the bubble, and Retry / Delete go to the session's held routes (lib/undelivered-actions.ts). */
   computer?: string;

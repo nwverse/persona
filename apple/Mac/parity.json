@@ -77,6 +77,10 @@
       "status": "web",
       "note": "Assistant profile."
     },
+    "published": {
+      "status": "web",
+      "note": "Published pages: no Mac screen; listing, previewing and confirming drafts open on the web."
+    },
     "request": {
       "status": "web",
       "note": "Request detail."
@@ -96,8 +100,16 @@
       "screen": "settings",
       "note": "This Mac's settings and sign-out are native; hub settings open on the web."
     },
+    "shell": {
+      "status": "web",
+      "note": "The Terminal page: a computer's interactive shells."
+    },
     "space": {
       "status": "web"
+    },
+    "split": {
+      "status": "web",
+      "note": "Split Stage: several live sessions side by side."
     },
     "starred": {
       "status": "native",
@@ -209,6 +221,11 @@
     },
     "close-to-menu-bar": {
       "status": "native"
+    },
+    "dictation": {
+      "status": "native",
+      "screen": "dictation",
+      "note": "Mac only: hold a key in any app, speak, release; on-device Apple speech, pasted through Accessibility or copied, password fields skipped."
     }
   },
   "client_features_deferred": [

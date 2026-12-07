@@ -22,6 +22,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -68,6 +69,11 @@ func shareReport(w http.ResponseWriter, a devicewire.ShareAuthority) {
 		x.SetShareAuthority(a)
 	}
 }
+func shareReportAssistant(w http.ResponseWriter, a devicewire.AssistantShareAuthority) {
+	if x, ok := w.(devicewire.AssistantShareAuthorityReporter); ok {
+		x.SetAssistantShareAuthority(a)
+	}
+}
 func shareErrorKey(code string) string {
 	switch code {
 	case "owner_enrollment_required":
@@ -80,6 +86,14 @@ func shareErrorKey(code string) string {
 		return "sharing.machine_offline"
 	case "mesh_machine_unsupported":
 		return "sharing.mesh_machine_unsupported"
+	case "manager_owner_unbound":
+		return "sharing.manager_owner_unbound"
+	case "empty_after_filter":
+		return "sharing.empty_after_filter"
+	case "conversation_cleared":
+		return "sharing.conversation_cleared"
+	case "conversation_archived":
+		return "sharing.conversation_archived"
 	case "not_found":
 		return "sharing.not_found"
 	default:
@@ -122,20 +136,30 @@ type shareMetadata struct {
 	Pause       *string   `json:"pause_reason"`
 }
 type sealedShare struct {
-	Meta           shareMetadata
-	Owner          db.SessionShareOwnership
-	Authority      devicewire.ShareAuthority
-	Selection      devicewire.ShareSelection
-	Messages       []devicewire.ShareProjectionMessage
-	Frontier       devicewire.ShareFrontier
-	WindowEOF      int64
-	WindowSequence int64
-	Excluded       map[string]bool
+	TargetKind         string `json:"target_kind,omitempty"`
+	ConversationRole   string `json:"conversation_role,omitempty"`
+	ConversationTitle  string `json:"conversation_title,omitempty"`
+	Meta               shareMetadata
+	Owner              db.SessionShareOwnership
+	Authority          devicewire.ShareAuthority
+	AssistantAuthority *devicewire.AssistantShareAuthority `json:"assistant_authority,omitempty"`
+	Selection          devicewire.ShareSelection
+	Messages           []devicewire.ShareProjectionMessage
+	Frontier           devicewire.ShareFrontier
+	AssistantFrontier  *assistantshare.Frontier `json:"assistant_frontier,omitempty"`
+	WindowEOF          int64
+	WindowSequence     int64
+	AssistantWindowSeq int64 `json:"assistant_window_seq,omitempty"`
+	Excluded           map[string]bool
 }
 type sealedShareHeader struct {
-	Meta      shareMetadata
-	Owner     db.SessionShareOwnership
-	Authority devicewire.ShareAuthority
+	TargetKind         string `json:"target_kind,omitempty"`
+	ConversationRole   string `json:"conversation_role,omitempty"`
+	ConversationTitle  string `json:"conversation_title,omitempty"`
+	Meta               shareMetadata
+	Owner              db.SessionShareOwnership
+	Authority          devicewire.ShareAuthority
+	AssistantAuthority *devicewire.AssistantShareAuthority `json:"assistant_authority,omitempty"`
 }
 
 type sharePolicy struct {
@@ -309,6 +333,43 @@ func classifyShareProjectionCallErr(m *Machine, err error) error {
 	}
 }
 
+func (d *Devices) isAgyShareSession(machine, session string) bool {
+	if strings.HasPrefix(session, "agy-") || strings.HasPrefix(session, "desktop-agy-") {
+		return true
+	}
+	if s, ok := d.Session(machine, session); ok && strings.EqualFold(s.Agent, "agy") {
+		return true
+	}
+	return false
+}
+
+func (d *Devices) checkShareNodeCapability(machine, session string) error {
+	m := d.machineByID(machine)
+	if m == nil {
+		return nil
+	}
+	agySession := d.isAgyShareSession(machine, session)
+	m.mu.Lock()
+	peer := m.peer
+	info := m.info
+	m.mu.Unlock()
+	if peer == nil {
+		return nil
+	}
+	if c := compatOf(info); c.Incompatible == incompatibleNodeNew {
+		return shareFail("manager_unsupported")
+	} else if c.Incompatible == incompatibleNodeOld {
+		return shareFail(proto.CodeNodeOutdated)
+	}
+	if !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
+		return shareFail(proto.CodeNodeOutdated)
+	}
+	if agySession && !slices.Contains(info.Capabilities, devicewire.AgyProjectionCapability) {
+		return shareFail(proto.CodeNodeOutdated)
+	}
+	return nil
+}
+
 func (d *Devices) projectShare(ctx context.Context, o db.SessionShareOwnership, previous *devicewire.ShareFrontier) (devicewire.ShareProjection, error) {
 	if _, err := d.requireAuthority(ctx, o); err != nil {
 		return devicewire.ShareProjection{}, err
@@ -323,25 +384,23 @@ func (d *Devices) projectShare(ctx context.Context, o db.SessionShareOwnership, 
 	if !m.reachable() && m.firstDone() {
 		return devicewire.ShareProjection{}, shareFault{http.StatusServiceUnavailable, devicewire.CodeMachineOffline}
 	}
-	m.mu.Lock()
-	peer := m.peer
-	info := m.info
-	m.mu.Unlock()
-	if peer != nil {
-		if c := compatOf(info); c.Incompatible == incompatibleNodeNew {
-			return devicewire.ShareProjection{}, shareFail("manager_unsupported")
-		} else if c.Incompatible == incompatibleNodeOld {
-			return devicewire.ShareProjection{}, shareFail(proto.CodeNodeOutdated)
-		}
-		if !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
-			return devicewire.ShareProjection{}, shareFail(proto.CodeNodeOutdated)
-		}
+	agySession := d.isAgyShareSession(o.Machine, o.SessionID)
+	if err := d.checkShareNodeCapability(o.Machine, o.SessionID); err != nil {
+		return devicewire.ShareProjection{}, err
 	}
 	var p devicewire.ShareProjection
 	if err := m.call(ctx, devicewire.ProjectionMethod, devicewire.ShareProjectionRequest{Inspect: o.Subject == "", SessionID: wireids.SessionID(o.SessionID), Incarnation: o.Incarnation, Previous: previous}, &p); err != nil {
 		return p, classifyShareProjectionCallErr(m, err)
 	}
 	if !p.Complete {
+		if agySession && p.Reason == "source_unsupported" {
+			m.mu.Lock()
+			hasAgy := slices.Contains(m.info.Capabilities, devicewire.AgyProjectionCapability)
+			m.mu.Unlock()
+			if !hasAgy {
+				return p, shareFail(proto.CodeNodeOutdated)
+			}
+		}
 		return p, classifyShareProjectionReason(p.Reason)
 	}
 	receipts, err := d.shareDB().ShareSubmissions(ctx, o.Machine, o.SessionID, p.Frontier.Incarnation)
@@ -571,9 +630,22 @@ func saveSealed(t *db.ShareTx, r db.ShareRow, s sealedShare) error {
 	if len(raw) > 16<<20 || len(s.Messages) > 10000 {
 		return shareFail("source_limit")
 	}
-	header, err := json.Marshal(sealedShareHeader{Meta: s.Meta, Owner: s.Owner, Authority: s.Authority})
+	header, err := json.Marshal(sealedShareHeader{
+		TargetKind:         s.TargetKind,
+		ConversationRole:   s.ConversationRole,
+		ConversationTitle:  s.ConversationTitle,
+		Meta:               s.Meta,
+		Owner:              s.Owner,
+		Authority:          s.Authority,
+		AssistantAuthority: s.AssistantAuthority,
+	})
 	if err != nil {
 		return err
+	}
+	if s.TargetKind == db.ShareTargetAssistant {
+		r.TargetKind = db.ShareTargetAssistant
+	} else if r.TargetKind == "" {
+		r.TargetKind = db.ShareTargetAgent
 	}
 	r.Body, r.Header, r.Expires = raw, header, s.Meta.Expires
 	r.Active = s.Meta.Status == "active"
@@ -647,7 +719,21 @@ func (d *Devices) preparePreview(ctx context.Context, t *db.ShareTx, p sharePoli
 		if !ownerMatches(devicewire.CallerOf(ctx), s.Owner) || s.Owner.Machine != machine || s.Owner.SessionID != session {
 			return sharePreview{}, shareMissing()
 		}
+		if d.isAssistantSession(machine, session) {
+			return sharePreview{}, shareFail("source_unsupported")
+		}
 		sealed = &s
+	} else if p.Operation == "create" {
+		if _, err := ownedShareTransaction(ctx, t, machine, session); err != nil {
+			var f shareFault
+			if errors.As(err, &f) && f.code == "ownership_unbound" && d.isAssistantSession(machine, session) {
+				return sharePreview{}, shareFail("source_unsupported")
+			}
+			return sharePreview{}, err
+		}
+		if d.isAssistantSession(machine, session) {
+			return sharePreview{}, shareFail("source_unsupported")
+		}
 	}
 	p, err := targetPolicy(p, sealed)
 	if err != nil {

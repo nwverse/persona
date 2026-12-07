@@ -1047,6 +1047,9 @@ func (s *Service) todo(ctx context.Context, id string) (Todo, bool, error) {
 
 // todoNow is a copy of todo id as it is now.
 func (s *Service) todoNow(id string) (Todo, bool) {
+	if s == nil {
+		return Todo{}, false
+	}
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	t, ok := s.todos.todos[id]
@@ -1221,7 +1224,7 @@ var errTodosUnavailable = errors.New("todos service unavailable")
 
 func (s *Service) todoRoutes() {
 	s.parkWatchRoutes()
-	s.criterionReviewRoutes()
+	s.criterionEvidenceRefreshRoutes()
 	s.todoCategoryRoutes()
 	s.todoImageRoutes()
 	s.todoRepositoryRoutes()
@@ -1280,19 +1283,13 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
 		}
-		listFields := false
-		for _, fields := range query["fields"] {
-			switch fields {
-			case "":
-			case "list":
-				listFields = true
-			default:
-				apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_fields", errors.New("fields must be list"))
-				return
-			}
+		fields, err := parseTodoListFields(query)
+		if err != nil {
+			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeInvalidTodoFields, err)
+			return
 		}
 		filtered := filterConvID != "" || filterWaitingKind != ""
-		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, listFields: listFields, conversation: filterConvID, waitingKind: filterWaitingKind}
+		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, fields: fields, conversation: filterConvID, waitingKind: filterWaitingKind}
 		if after != nil {
 			key.after = *after
 		}
@@ -1368,7 +1365,7 @@ func (s *Service) todoRoutes() {
 				rejectTodoListCache(ctx)
 			}
 			if paged {
-				writeTodoPage(w, list, p, sharedBlockers, limit, after, listFields)
+				writeTodoPage(w, list, p, sharedBlockers, limit, after, fields)
 				return
 			}
 			if !isExtension && !filtered && categoriesRead {
@@ -1387,15 +1384,22 @@ func (s *Service) todoRoutes() {
 				Counts:           counts,
 				Partial:          partial,
 			}
-			if listFields {
+			switch fields {
+			case todoFieldsList:
 				rows := make([]todoListRow, len(list))
 				for i := range list {
 					rows[i] = list[i].listRow()
 				}
 				apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
-				return
+			case todoFieldsNotes:
+				rows := make([]todoNotesRow, len(list))
+				for i := range list {
+					rows[i] = list[i].notesRow()
+				}
+				apierr.WriteJSON(w, notesTodosList{todosList: response, Todos: rows})
+			default:
+				apierr.WriteJSON(w, response)
 			}
-			apierr.WriteJSON(w, response)
 		})
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)
@@ -2655,13 +2659,17 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	s.onTodoWorkspaceReleased(ctx, before, false)
+	if becameFailed {
+		s.evaluateParentCloseoutForChild(ctx, id)
+	}
 	return true, nil
 }
 
-// autoDoneTodo marks todo id done by the assistant's judge when it is still open and was not reopened after work
-// began; false when the user got there first (done it, reopened it), it is gone, or it is a concern (never closed on
-// its own, concerns.go).
+// autoDoneTodo marks an open todo done by the assistant, fencing completion against a later reopen.
 func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
+	return s.autoDoneTodoWithGuard(ctx, id, reason, work, nil, runs...)
+}
+func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, work time.Time, protectionGuard db.TodoProtectionGuard, runs ...*db.TodoRun) (bool, error) {
 	if err := s.outboundCompletionError(ctx, id); err != nil {
 		return false, err
 	}
@@ -2704,11 +2712,16 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	if err := guard(); err != nil {
 		return false, err
 	}
+	if protectionGuard != nil {
+		if err := protectionGuard(ctx, nil, db.TodoRow{ID: id}); err != nil {
+			return false, err
+		}
+	}
 	now := time.Now().UTC()
 	var row db.TodoRow
 	st := s.todoDB()
 	if st != nil {
-		r, ok, err := st.AutoDoneTodo(ctx, id, reason, now, work, guard, runs...)
+		r, ok, err := db.AutoDoneTodoWithProtection(ctx, st, id, reason, now, work, guard, protectionGuard, runs...)
 		if errors.Is(err, db.ErrTodoNotFound) {
 			return false, nil
 		}
@@ -2734,10 +2747,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 				return false
 			}
 		}
-		// With a store its conditional write decided it (open, not reopened since work began) and, writing held, no
-		// writer that stores a row committed after it (all of them take writing): memory takes the stored row even
-		// when an in-memory bump (an agent's title synced) moved updated_at past it. Memory alone has only its own
-		// state to judge by.
+		// With a store its conditional write decides and writing stays held; memory accepts the stored row after an in-memory bump.
 		if st == nil && (t.UpdatedAt.After(row.UpdatedAt) || t.DoneAt != nil || t.ReopenedAt != nil && !t.ReopenedAt.Before(work)) {
 			return false
 		}

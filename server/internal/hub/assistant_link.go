@@ -37,12 +37,13 @@ import (
 // assistantState is what one manager last reported and was told: h.assistant is the assistant the hub starts
 // (assistantwire.AssistantID), every other manager has its own (manager_state.go).
 type assistantState struct {
-	mu       sync.RWMutex
-	got      bool // a snapshot came in
-	epoch    string
-	seq      uint64
-	sessions map[string]assistantwire.SessionView // by session id; replaced, never written into
-	profile  *assistantwire.Profile               // its settings (assistant_profile.go); nil before it reported them
+	mu              sync.RWMutex
+	got             bool // a snapshot came in
+	profileReported bool // a snapshot carried a profile in this hub process
+	epoch           string
+	seq             uint64
+	sessions        map[string]assistantwire.SessionView // by session id, guarded by mu
+	profile         *assistantwire.Profile               // its settings, possibly restored from the database (assistant_profile.go)
 
 	toolsMu sync.Mutex
 	tools   []proto.Tool // its MCP tools (assistant.tools), asked for when it connects
@@ -254,9 +255,10 @@ func (l assistantLink) Hello(ctx context.Context) (assistantwire.Hello, error) {
 func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
-	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
+	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
+	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		WebBundleReviewSelection: true}
+		SessionsPatch: proto.DecodeChangedSessions, WebBundleReviewSelection: true, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -521,35 +523,54 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	h := l.h
 	from := c.managerID()
 	a := h.assistantOf(from)
-	views := make(map[string]assistantwire.SessionView, len(s.Sessions))
-	for _, v := range s.Sessions {
-		views[v.SessionID] = v
-	}
 	a.mu.Lock()
 	if a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
 		a.mu.Unlock()
 		return assistantwire.SnapshotResult{}, assistantwire.ErrStaleSnapshot
 	}
 	oldProfile := a.profile
-	a.got, a.epoch, a.seq, a.sessions = true, s.Epoch, s.Seq, views
+	if !s.Partial || !a.got {
+		a.sessions = make(map[string]assistantwire.SessionView, len(s.Sessions))
+		for _, v := range s.Sessions {
+			a.sessions[v.SessionID] = v
+		}
+	} else if s.Profile != nil {
+		a.revokeMainExtension(oldProfile)
+	}
+	a.got, a.epoch, a.seq = true, s.Epoch, s.Seq
 	if s.Profile != nil {
 		a.profile = s.Profile
+		a.profileReported = true
 	}
+	a.revokeMainExtension(a.profile)
 	c.extensionOwnerProfile.Store(s.Profile)
 	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
+	// Apply the projections in snapshot order. Only the built-in assistant's profile is kept in the database.
+	saveProfile := from == assistantwire.AssistantID && s.Profile != nil && !jsonSame(oldProfile, s.Profile)
+	if saveProfile {
+		h.queueAssistantProfile(s.Profile)
+	}
+	h.takeTodoReport(from, s.Todos) // the task notices on the items (injected.go)
 	a.mu.Unlock()
 	if taskContractsChanged {
 		h.tellManagers()
 	}
-	// The hub keeps one profile as its own (assistant_profile.go): the assistant it starts.
-	if s.Profile != nil && !jsonSame(oldProfile, s.Profile) && from == assistantwire.AssistantID {
-		h.keepAssistantProfile(context.Background(), s.Profile)
+	if saveProfile {
+		h.flushAssistantProfile(context.Background())
 	}
-	// What the nodes keep listing (s.Profile.Keep) the manager tells them itself (internal/devices SetKeep).
-	// The session lists' decoration (its titles, todos, work, channels, inbox agents) and its own cards on the phone
-	// are the manager's (fleet.go there).
-	h.takeTodoReport(from, s.Todos) // the task notices on the items (injected.go)
 	return assistantwire.SnapshotResult{OK: true, Seq: s.Seq}, nil
+}
+
+// revokeMainExtension clears the origin by conversation ID, as the manager does when setting Main.
+// The revocation survives subsequent partial snapshots that preserve the cached session. Caller holds a.mu.
+func (a *assistantState) revokeMainExtension(p *assistantwire.Profile) {
+	if p == nil || p.Main == "" {
+		return
+	}
+	if v := a.sessions[p.Main]; v.OpenedBy != "" {
+		v.OpenedBy = ""
+		a.sessions[p.Main] = v
+	}
 }
 
 // ---- on the bus: what the assistant calls ----

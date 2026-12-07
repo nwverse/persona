@@ -145,9 +145,10 @@ var UIIcons = wire.NavIcons
 // downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
 // graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
 // DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
-// primitives. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
+// primitives; 15 conditional visibility, graph edge labels and tones, graph steps, and sortable tables with sparse
+// cell styles. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
 // what the app does not know, or draws it with what it knows (Fit).
-const UIVersion = 14
+const UIVersion = 15
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -203,13 +204,14 @@ type UIParams struct {
 	Placement    string `json:"placement"`
 	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
-	UIVersion int          `json:"ui_version"`
-	TZ        string       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
-	Locale    string       `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
-	Platform  string       `json:"platform,omitempty"`
-	Machine   *UIMachine   `json:"machine,omitempty"`
-	Launcher  *UILauncher  `json:"launcher,omitempty"`
-	Item      *UIInboxItem `json:"item,omitempty"`
+	UIVersion      int                 `json:"ui_version"`
+	TZ             string              `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
+	Locale         string              `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
+	Platform       string              `json:"platform,omitempty"`
+	ViewerDeviceID wire.ViewerDeviceID `json:"viewer_device_id,omitempty"` // authenticated viewing device id (dev_<12hex>), omitted when unknown
+	Machine        *UIMachine          `json:"machine,omitempty"`
+	Launcher       *UILauncher         `json:"launcher,omitempty"`
+	Item           *UIInboxItem        `json:"item,omitempty"`
 }
 
 // BadgeEvent is ui.badge, sent by a plugin: the badge on its nav_page's entry (no text clears it).
@@ -362,6 +364,11 @@ func InboxSourceURL(itemID string) string {
 func SettingsURL(id string) string {
 	return "persona://settings/extensions/" + url.PathEscape(id)
 }
+
+// PhoneSettingsURL is the one link besides an extension's own settings that an action may open in another app page:
+// the phone's own settings (Settings › Connectors › This phone on Android), where the user manages what Persona may do
+// on that phone. It is matched exactly; clients without that page say where to open it instead.
+const PhoneSettingsURL = "persona://settings/connectors/phone"
 
 // Limits of a View.
 const (

@@ -14,12 +14,14 @@ import { ApiError, errorText } from "../../lib/api";
 import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
+import { recordedRefusal } from "../../lib/answer-taken";
 import { clock, when } from "../../lib/format";
 import { navigate } from "../../lib/router";
 import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
 import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
+import { CardHead } from "../../ui/CardHead";
 import { Button, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { DisclosureButton } from "../../ui/Disclosure";
@@ -35,7 +37,7 @@ type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "
 
 /** A dialog that has the Agent's terminal and kept the answer from it (423 dialog_open, #7343): its first line ("" when the
  *  hub could not read it) and the Agent whose terminal it is, when the hub said. */
-type Blocker = { dialog: string; mid?: string; sid?: string };
+type Blocker = { dialog: string; mid?: string; sid?: string; recorded?: boolean };
 
 /** The blocker a failed answer is, or undefined for any other failure. */
 export function dialogBlocker(e: unknown): Blocker | undefined {
@@ -125,7 +127,8 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const menu = useMenu();
   const fit = Math.min(options.length, OPTION_ROWS);
   const busy = answering.state === "busy";
-  const disabled = busy || blocked || replyBusy || replyUncertain;
+  const done = answering.state === "done";
+  const disabled = busy || done || blocked || replyBusy || replyUncertain;
   const open = () => openTask(todo.id);
 
 
@@ -137,11 +140,21 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
     setBlocker(undefined);
     acceptBrief(todo.id, ask.asked_at, body).then(
       (res) => {
-        setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : done });
+        setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : res === "pending" ? t("assistant-brief.recorded_pending_delivery") : done });
         onAnswered?.();
         if (res === "handled") void refreshTodos(); // acceptBrief reads them again only when the hub took it
       },
       (e) => {
+        // The hub kept the answer but the Agent's computer refused it, nothing typed (#25289): not a failure, and not
+        // on its way either. Said on the card with the way to the terminal; the options stay, and choosing again sends
+        // the same recorded answer.
+        if (recordedRefusal(e)) {
+          admitted.current = false;
+          onBusyChange?.(false);
+          setAnswering({ state: "idle" });
+          setBlocker({ ...(dialogBlocker(e) ?? { dialog: "" }), recorded: true });
+          return;
+        }
         admitted.current = false;
         onBusyChange?.(false);
         setAnswering({ state: "idle" });
@@ -210,18 +223,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
 
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
-      {!hideTitle && (
-        <div className="flex min-w-0 items-center gap-1.5 text-label text-ink-2">
-          <span className="flex shrink-0 items-center gap-1 font-semibold text-status-needs-ink">
-            <Icon name="hand" size={13} className="shrink-0" />
-            {t("assistant-tasks.review_needs_user")}
-          </span>
-          <span aria-hidden className="shrink-0 text-ink-3">·</span>
-          <button type="button" onClick={open} className="block min-w-0 flex-1 truncate text-left hover:underline" title={t("assistant-brief.open_row", { title: todo.title })}>
-            {todo.title}
-          </button>
-        </div>
-      )}
+      {/* the shell every waiting card has (card audit P1): what it waits on you for and the task, on one line (the task
+          is what the question is about, so it is cut when long), then the question */}
+      {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} />}
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
@@ -276,13 +280,14 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && answering.state === "idle" && !replyDone && (
+      {terminal && !ask.terminal_option && answering.state !== "busy" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && answering.state === "idle" && !replyDone && (
+      {blocker && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-            {blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed")}
+            {blocker.recorded && <span data-decision-recorded className="block">{t("assistant-brief.recorded_refused")}</span>}
+            {(blocker.dialog || !blocker.recorded) && (blocker.dialog ? t("assistant-decisionrow.dialog_open", { dialog: blocker.dialog }) : t("assistant-decisionrow.dialog_open_unnamed"))}
           </span>
           {blocker.mid && blocker.sid && (
             <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })} className="shrink-0">

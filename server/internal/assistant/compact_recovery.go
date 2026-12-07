@@ -36,22 +36,32 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 		return ""
 	}
 	// Reserve space for each category; the complete rendered block, including escaped text and wrappers, is bounded.
-	add := func(entries []prompts.RecoveryEntry, target *[]prompts.RecoveryEntry, capBytes int, truncate bool) int {
+	add := func(entries []prompts.RecoveryEntry, target *[]prompts.RecoveryEntry, capBytes int, state bool) int {
 		used := 0
+		var seen map[string]bool
+		if !state {
+			seen = make(map[string]bool, len(entries))
+		}
 		for _, e := range entries {
-			e.Source = html.EscapeString(e.Source)
-			e.Text = html.EscapeString(e.Text)
-			if strings.TrimSpace(e.Text) == "" {
+			key := ""
+			if seen != nil {
+				key = strings.Join(strings.Fields(e.Text), " ")
+				if key == "" || seen[key] {
+					continue
+				}
+			} else if strings.TrimSpace(e.Text) == "" {
 				continue
 			}
+			e.Source = html.EscapeString(e.Source)
+			e.Text = html.EscapeString(e.Text)
 			before := len(render())
 			*target = append(*target, e)
 			cost := len(render()) - before
 			entryLimit := capBytes - used
-			if truncate && len(entries) > 1 {
+			if state && len(entries) > 1 {
 				entryLimit = min(entryLimit, capBytes/2)
 			}
-			if truncate && cost > entryLimit {
+			if state && cost > entryLimit {
 				excess := cost - entryLimit
 				n := len(e.Text) - excess - 4
 				if n > 0 {
@@ -68,6 +78,10 @@ func assembleCompactRecovery(language, id string, data compactRecoveryData, budg
 				continue
 			}
 			used += cost
+			// An entry whose provenance did not fit must not hide a later copy that can fit.
+			if seen != nil {
+				seen[key] = true
+			}
 		}
 		return used
 	}
@@ -131,7 +145,8 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	}
 	_ = s.ensureTodosLoaded(ctx)
 	worker, isWorker := s.openTodoOfAgent(p.MachineID, p.SessionID)
-	if !main && !leader && !isWorker {
+	// The owner's other conversations read their own scope, as a leader does, once the budget admits them (#24669).
+	if !main && !leader && !isWorker && s.compactRecoveryBudget(ctx, p) == 0 {
 		return out
 	}
 	var todos []Todo
@@ -233,7 +248,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			Text:   r.Choice,
 		})
 	}
-	if main || leader {
+	if !isWorker {
 		projectSlug := ""
 		if leader {
 			projectSlug, _ = s.leaderBoundProject(ctx, p.SessionID)
@@ -277,7 +292,8 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	return out
 }
 
-// Only platform-owned roles get recovery. A machine/session pair must match the recorded owner.
+// Platform-owned roles and the owner's other Assistant conversations (not guests) get recovery. A machine/session
+// pair must match the recorded owner.
 func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) int {
 	if p.SessionID == "" || len(p.RecoveryID) > 128 {
 		return 0
@@ -294,6 +310,11 @@ func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) in
 	if s.ensureTodosLoaded(ctx) == nil {
 		if _, ok := s.openTodoOfAgent(p.MachineID, p.SessionID); ok {
 			return 3 * 1024
+		}
+	}
+	if p.MachineID == cfg.MachineID && !s.isGuest(ctx, p.MachineID, p.SessionID) {
+		if c, ok := s.session(ctx, p.MachineID, p.SessionID); ok && c.Assistant {
+			return compactRecoveryBytes
 		}
 	}
 	return 0

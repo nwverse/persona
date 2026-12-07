@@ -4,7 +4,9 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Physical equivalence comes from authenticated device configuration, never
@@ -67,4 +69,39 @@ func (s *Service) physicalLogicalIndex(index map[[2]string]*db.LogicalConversati
 		found = c
 	}
 	return found, nil
+}
+
+func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
+	var dirMachine string
+	if d := s.directionOf(sid); d != nil && d.Outside == nil {
+		dirMachine = d.MachineID
+	}
+	return logicalrow.ExplicitOwner(sid, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID, dirMachine)
+}
+
+func (s *Service) listsAssistantSession(machine, sid string) bool {
+	if machine == "" || sid == "" || s.devs == nil {
+		return false
+	}
+	m, ok := s.fleetMachine(machine)
+	if !ok {
+		return false
+	}
+	sess, listed := s.nodeSession(machine, sid)
+	return listed && (sess.Assistant || m.isAssistant(sess))
+}
+
+func (s *Service) dedupeAssistantConversations(cfg Settings, rows []proto.Session) []proto.Session {
+	logical, _, _ := s.readLogicalIndex(false)
+	return logicalrow.DedupeConversations(rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical)
+}
+
+func (s *Service) isShadowedAssistant(cfg Settings, machine, sid string) bool {
+	logical, _, _ := s.readLogicalIndex(false)
+	return logicalrow.IsShadowedAssistant(machine, sid, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
+}
+
+func (s *Service) shadowedAssistantKeys(cfg Settings, machine string, rows []proto.Session) map[[2]string]bool {
+	logical, _, _ := s.readLogicalIndex(true)
+	return logicalrow.ShadowedAssistantKeys(machine, rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
 }

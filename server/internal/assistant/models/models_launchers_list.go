@@ -375,7 +375,7 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 		if (proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource) && !d.ExternalInventory {
 			continue // a historical snapshot never replaces the current node's enabled-source handshake
 		}
-		if slices.Contains(hidden, l.Name) || slices.ContainsFunc(managed, func(m StoredLauncher) bool { return m.Name == l.Name }) {
+		if l.Source == "persona" || slices.Contains(hidden, l.Name) || slices.ContainsFunc(managed, func(m StoredLauncher) bool { return m.Name == l.Name }) {
 			continue
 		}
 		l.Source = compat.Source(l.Source)
@@ -412,6 +412,9 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 			continue
 		}
 		out = append(out, proto.Launcher{Name: m.Name, BaseURL: m.BaseURL, Model: m.Model, Source: "persona", Agent: m.Agent,
+			ReadonlyUnsupported: m.Agent == "codex" && slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
+				return l.Name == m.Name && l.ReadonlyUnsupported
+			}),
 			Assistant: m.Agent == "agy" && agyAssistant, SupervisionPolicy: m.Agent == "agy" && agyPolicy,
 			BuiltinCompanion: m.Agent == "agy" && agyBuiltin, InboxPolicy: m.Agent == "agy" && agyInboxPolicy,
 			GuestIsolation: m.Agent == "agy" && agyGuestIsolation,
@@ -767,6 +770,7 @@ func (s *Component) LauncherModelResolution(ctx context.Context, machine, launch
 // the plugin gateway behind it, one row per model (oneRowPerModel). A Claude Code row no one gave levels (not Claude
 // Code, not the provider's saved models) takes the catalog's for its model (catalogClaudeEfforts), unless the provider
 // explicitly declared it takes no effort (NoEffort); a typed one keeps none, as the apps offer every level for it.
+// Each row's price is its model's reference price (modelPrice: the catalog's, else OpenRouter's list).
 func (s *Component) AskLauncherModels(ctx context.Context, machine, name string, refresh bool) (proto.LauncherModels, error) {
 	res, err := s.LauncherModelRows(ctx, machine, name, refresh)
 	if err != nil {
@@ -787,10 +791,7 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		if m.Resolved != "" {
 			id = m.Resolved
 		}
-		res.Models[i].Price = nil
-		if c, ok := CatalogModel(id); ok && c.InheritedFrom == "" {
-			res.Models[i].Price = c.Price
-		}
+		res.Models[i].Price = s.modelPrice(id)
 		if claude && len(m.Efforts) == 0 && !m.Custom && !savedModelForEffort(saved, m).NoEffort {
 			res.Models[i].Efforts = catalogClaudeEfforts(id)
 		}

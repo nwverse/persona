@@ -416,7 +416,8 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 		}
 	}
 	picks := map[string]*proto.ModelPick{}
-	for _, sess := range ft.s.decoratedUnarchived("mac") {
+	rows, _ := ft.s.decoratedUnarchived("mac", true)
+	for _, sess := range rows {
 		picks[sess.SessionID] = sess.ModelPick
 	}
 	if p := picks["conv"]; p == nil || p.Launcher != "claude" || p.Model != "opus" {
@@ -429,18 +430,11 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 		t.Fatal(err)
 	}
 	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}})
-	for _, sess := range ft.s.decoratedUnarchived("mac") {
+	rows, _ = ft.s.decoratedUnarchived("mac", true)
+	for _, sess := range rows {
 		if sess.SessionID == "conv2" && (sess.ModelPick == nil || sess.ModelPick.Model != "sonnet") {
 			t.Fatalf("another assistant conversation's pick: %+v", sess.ModelPick)
 		}
-	}
-	old := map[string]SessionView{"conv": {MachineID: "mac", SessionID: "conv"}}
-	now := map[string]SessionView{"conv": {MachineID: "mac", SessionID: "conv", ModelPick: &proto.ModelPick{Launcher: "claude"}}}
-	if got := changedMachines(old, now); !slices.Equal(got, []string{"mac"}) {
-		t.Fatalf("a new pick changes nothing: %v", got)
-	}
-	if got := changedMachines(now, now); len(got) != 0 {
-		t.Fatalf("the same pick changed: %v", got)
 	}
 }
 

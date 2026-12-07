@@ -74,6 +74,12 @@ func TestRunnerChild(t *testing.T) {
 }
 func startHost(t *testing.T, orphan time.Duration) (runnerproto.Metadata, <-chan error, context.CancelFunc) {
 	t.Helper()
+	return startHostCommand(t, orphan, []string{os.Args[0], "-test.run=^TestRunnerChild$"})
+}
+
+// startHostCommand is startHost with command as the hosted child.
+func startHostCommand(t *testing.T, orphan time.Duration, command []string) (runnerproto.Metadata, <-chan error, context.CancelFunc) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "nr-")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +90,7 @@ func startHost(t *testing.T, orphan time.Duration) (runnerproto.Metadata, <-chan
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Options{dataDir: dir, conv: "test", command: []string{os.Args[0], "-test.run=^TestRunnerChild$"}, orphanTimeout: orphan})
+		done <- Run(ctx, Options{dataDir: dir, conv: "test", command: command, orphanTimeout: orphan})
 	}()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -319,21 +325,11 @@ func TestMalformedHandshake(t *testing.T) {
 	cancel()
 	waitExit(t, done)
 }
-func TestConfigDefaultsAndPaths(t *testing.T) {
-	var c runnerproto.Config
-	if e := json.Unmarshal([]byte(`{}`), &c); e != nil || c.RunnerHost {
-		t.Fatal("runner hosting must default off")
-	}
+func TestPathsRejectUnsafeIDs(t *testing.T) {
 	for _, id := range []string{"../x", "", "a/b", "a.b"} {
 		if _, _, e := paths(t.TempDir(), id); e == nil {
 			t.Fatal("unsafe id", id)
 		}
-	}
-}
-
-func TestDisabledLaunchHasNoSideEffects(t *testing.T) {
-	if cmd, err := Start(runnerproto.Config{}, "missing", "missing", "missing", "test", []string{"missing"}); cmd != nil || !errors.Is(err, ErrDisabled) {
-		t.Fatalf("disabled launch: %v %v", cmd, err)
 	}
 }
 

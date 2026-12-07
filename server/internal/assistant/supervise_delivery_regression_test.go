@@ -22,8 +22,18 @@ func TestWorkerReportBookkeepsWhenAutomaticSupervisionIsOff(t *testing.T) {
 	now := time.Now()
 	ctx := context.WithValue(t.Context(), queuedReportDeliveryKey{}, true)
 	a := task.Agents[0]
-	if _, err := s.reportNowSignal(ctx, task, a.MachineID, a.SessionID, upReportBlocked, "blocked", "blocked", nil, 0, 0, now, true); err != nil {
+	s.taskSpaces.mu.Lock()
+	locksBefore := len(s.taskSpaces.locks)
+	s.taskSpaces.mu.Unlock()
+	args, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "blocked", "report_id": "11111111-1111-4111-8111-111111111111", "reported_at": now})
+	if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args, now); err != nil {
 		t.Fatalf("worker report rejected with supervision off: %v", err)
+	}
+	s.taskSpaces.mu.Lock()
+	locksAfter := len(s.taskSpaces.locks)
+	s.taskSpaces.mu.Unlock()
+	if locksAfter != locksBefore {
+		t.Fatalf("report UUID retained a task-space lock: before=%d after=%d", locksBefore, locksAfter)
 	}
 	if pending := storedSupervisePending(t, s); len(pending) != 0 {
 		t.Fatalf("supervision-off report was spooled as a wake: %+v", pending)

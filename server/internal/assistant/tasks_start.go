@@ -123,6 +123,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if task.CloseTabOnAccept && (task.ReuseTodo != "" || task.Continues != "" || task.Parent != "") {
 			return nil, planInvalid{errors.New("close_tab_on_accept requires a new to-do from this plan")}
 		}
+		if task.Parent == "" { // Recheck waiting cards against the current to-do before resolving permissions.
+			if err := s.takeOver(ctx, p.Conversation, task, false); err != nil {
+				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
+			}
+		}
 		if task.Continues != "" && task.HandoffOperationID != "" {
 			if strings.TrimSpace(task.Permission) == "plan" {
 				task.Readonly = true
@@ -190,12 +195,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
-		// Recheck waiting cards, including ones saved before continuations always reused their original to-do.
-		if p.Tasks[i].Parent == "" {
-			if err := s.takeOver(ctx, p.Conversation, &p.Tasks[i]); err != nil {
-				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
-			}
-		}
 		if task.Continues != "" {
 			if prevTodo, ok := s.todoNow(task.Continues); ok {
 				resolvedLauncher := cmp.Or(task.Launcher, preview.Launcher)
@@ -733,8 +732,7 @@ func (s *Service) taskTodoForConversation(conversation, id string) (Todo, error)
 func (s *Service) reusableTodo(ctx context.Context, conversation, id string, taking bool) (stopped []TodoAgent, err error) {
 	t, err := s.taskTodoForConversation(conversation, id)
 	if err != nil && ownerStarts(ctx) && ctx.Value(ownerBackendTodoKey{}) == id {
-		// An owner's manual to-do has no originating conversation. The owner
-		// route binds this one exact to-do; all ordinary takeover checks follow.
+		// The owner route authorized this exact manual to-do.
 		if manual, ok := s.todoNow(id); ok && manual.Origin == "" && supervisorOf(manual) == "" {
 			t, err = manual, nil
 		}
@@ -999,6 +997,10 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 	if err := s.claimTodoTakeover(id); err != nil {
 		return Todo{}, err
 	}
+	if err := s.takeOver(ctx, conversation, task, false); err != nil {
+		s.releaseTakenTodo(id)
+		return Todo{}, err
+	}
 	var stopped []TodoAgent
 	var err error
 	if task.Continues == id {
@@ -1184,20 +1186,6 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				sess, hasSess = liveRow, true
 			} else {
 				sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
-			}
-		}
-		if refused, why := sessionSafetyRefusal(sess); refused {
-			return nil, handoffBlockerError{
-				code: "safety_refusal",
-				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
-			}
-		}
-		if listed {
-			if refused, why := sessionSafetyRefusal(liveRow); refused {
-				return nil, handoffBlockerError{
-					code: "safety_refusal",
-					msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
-				}
 			}
 		}
 		if s.sessionUnresolvedApproval(sess) || (listed && s.sessionUnresolvedApproval(liveRow)) {
@@ -2143,6 +2131,9 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	p, i, err := s.currentPlanAssignment(ctx, cur)
 	if err != nil {
 		return nil, false, err
+	}
+	if s.todoStages(ctx)[todoID].Readonly {
+		p.Tasks[i].Readonly, p.Tasks[i].Capability = true, "readonly"
 	}
 	p.Tasks[i].normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 	t := p.Tasks[i]

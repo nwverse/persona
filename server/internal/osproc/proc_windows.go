@@ -29,6 +29,9 @@ func HiddenGroupAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW, HideWindow: true}
 }
 
+// HostedChildAttr is how a runner, which has no console, starts the conversation it hosts: HiddenGroupAttr.
+func HostedChildAttr() *syscall.SysProcAttr { return HiddenGroupAttr() }
+
 // DetachedAttr starts a child without this process's console, so it outlives this process.
 func DetachedAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS}
@@ -41,6 +44,9 @@ func StopGroup(pid int, _ bool) error {
 	taskkill := filepath.Join(os.Getenv("SystemRoot"), "System32", "taskkill.exe")
 	return exec.Command(taskkill, "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
 }
+
+// StopSession is StopGroup here: taskkill /T walks the whole tree, whatever groups a shell put its commands in.
+func StopSession(pid int, force bool) error { return StopGroup(pid, force) }
 
 // SweepGroup is StopGroup's follow-up on Unix (proc_unix.go); taskkill /T has already walked the tree, so there is
 // no group to sweep here.

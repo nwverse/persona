@@ -560,6 +560,53 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### A Today card row's time (`at` on `done`, `pending_review`, `waiting`, #25119)
+
+An optional time on each task row of the Today card's body, the key `failed` rows already have. No route, column or
+capability.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The client ignores `at` and shows the rows as before. |
+| New client, older manager | No `at`: the client shows the row without a time. |
+| New client, card made before the change | The day's card is kept as made: its rows have no `at` until the next day's card. |
+
+### A recorded answer's delivery (`delivered: "pending"`, `delivery_ref`, `todo.answer_delivery`, #25289)
+
+A manager records an owner's answer before its Agent has it (#24952). One whose send is in doubt is answered `200`
+`delivered: "pending"` with a `delivery_ref`; one the Agent's computer refused, typing nothing, is the refusal with
+`recorded: true`. The hub keeps a pending answer's op id `unknown` and settles it when the manager tells it how the
+delivery went (`todo.answer_delivery`, offered by the hub's hello as `todo_answer_delivery`). No route or column.
+
+| Pair | What happens |
+| --- | --- |
+| New hub, older manager (before #24952) | Answers are not recorded first: no `pending`, as before. |
+| New hub, #24952's manager | Its `pending` answers have no `delivery_ref`: `unknown` until the op id is asked again; a refusal says `pending` and stays `unknown` instead of `failed`. |
+| Older hub, new manager | The hub reads a `200` `pending` as delivered, as with #24952's manager; its hello has no `todo_answer_delivery`, so the manager tells it nothing. |
+| New hub, new manager | Pending is `unknown`, then `delivered` or `failed` once settled; a refusal is `failed`, the answer kept. A settlement the hub missed while the manager was away is told again when it connects (answers settled in the last day). |
+| Older app | It reads `todo_send_state` as before; `unknown` then a later final state for the same op id. |
+
+### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
+
+Two optional session fields the manager works out from the node's `activity` line, with words the hub already has in
+each language; `activity` itself is unchanged. No route, capability or node change.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The client ignores both fields and shows `activity` as before. |
+| New client, older manager | No summary: the client shows "Step n/m" from `plan`, or `activity` without a plan, as it decides. |
+| New manager, older or newer node | A line the manager does not know (another node version's wording) gets no summary and no original; `activity` passes as before. |
+
+Since #24758 the node also sends `activity_original` itself: the words its line quotes, the first line up to 400
+characters, where the 40-character line clips them. The manager keeps those words when the line quotes some.
+
+| Pair | What happens |
+| --- | --- |
+| New node, older manager | The manager sets `activity_original` from the line as before, over the node's: the words stay clipped. |
+| Older node, new manager | No words from the node: the manager takes the line's, clipped, as before. |
+| New node, hub older than #24549 | The hub's session type has no `activity_original` and drops it on the way to the manager: the line's words, clipped. |
+| New node, new manager | The opened row gets the whole words; a line that quotes none, or one the manager does not know, still gets no original. |
+
 ### A pending card's class and actions (`card`, #24104)
 
 `card` (`PendingCard`: `card_class` and the ordered `actions`) is a new optional field on an Agent's card (written by
@@ -571,6 +618,48 @@ column or capability.
 | --- | --- |
 | Any client, new hub and managers | No client reads `card` yet: each draws its secondary actions by its own rules, as before. The web client reads `suggestion.actions` only for `edit`, and the iPhone client does not read it, so `later` there changes nothing. |
 | A client that reads `card`, older hub or manager | No `card`, or a card made before it (a stored reply draft): the client keeps its own rules. A `card_class` or action key it does not know is treated as absent. |
+
+### `ask_user` visual evidence
+
+`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. UI v15 adds static `graph` to the display subset, including edge `label` and `tone` and graph `steps`. Static table `sortable` and `cell_styles` are allowed. The manager still rejects every action, model, and `$expr`. The byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route or database column.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new manager | The client ignores `context_view` and shows the ordinary question and options. The question should carry the facts needed to answer. The new server disables one-tap answers, and fallback text is available in Lark question cards and expired to-do notes. |
+| Older hub, new manager | The hub omits `context_view_push` from the manager handshake. While the same question is pending and unexpired, the manager uses the hub's existing reply reminder with no one-tap decision options. This also applies on reconnect. The hub applies its usual reply-reminder priority. A tap opens the conversation, where the ordinary question keeps its options. |
+| New client, older manager or stored legacy question | The field is absent, so the ordinary question and existing answer flow apply. Models should use the parameter only when the current tool catalog lists it. |
+| Any node or runtime, new manager | The manager discards a node-supplied attachment. A new node also strips it from runtime-originated interactions. |
+
+See [Decision questions and their evidence](../assistant/assistant-views.md#decision-questions-and-their-evidence) for the display subset and the boundary between `ask_user` and chat cards.
+
+### `ask_user` question bodies
+
+`questions[].body` and `questions[].body_format` are optional fields on the tool input and interaction. They use
+the existing saved interaction payload. The original `question` remains the answer-map key and the short
+headline on notifications and expired to-dos.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new manager | The client ignores the additive fields and keeps the ordinary headline and options. A new hub removes one-tap options from the notification. Channel cards and expired to-do notes can show a bounded plain-text excerpt. |
+| Older hub, new manager | A hub that decodes and re-encodes question cards may omit the new fields. Without `question_body_push`, a push for the same still-pending, unexpired question becomes the existing conversation reply reminder with no quick-answer options. This also applies after reconnect and when the hub advertises only `context_view_push`. |
+| New client, older manager or legacy question | With the fields absent, the existing question display and answer flow apply. Callers use the new fields when advertised by the current tool catalog. |
+| Older and newer nodes or runtimes, new manager | Only the manager's `ask_user` accepts previews. New nodes and the manager discard them at runtime and node ingress. |
+
+### UI v15 negotiation
+
+The View schema adds `visible` on sections and components, `label` and `tone` on graph edges, graph `steps`, and
+table `sortable` and `cell_styles`. Existing table rows remain arrays of strings. The UI version still comes from the
+client's `context.ui_version`, with version 1 assumed if omitted.
+
+| Pair | What happens |
+| --- | --- |
+| Client advertising 15, v15 hub | Extension views can carry the new fields after validation. |
+| Client advertising up to 14, v15 hub | The hub removes the new fields during extension fitting. Earlier fallbacks still apply, such as graph rows for clients below 10. |
+| Client advertising 15, hub up to 14 | The hub negotiates to its own supported version. The client can read the previous View shape with all v15 fields absent. |
+| Native stream protocol 1 | The stream input keeps its narrower vocabulary. It rejects section or component `visible`, graph `steps`, and table `sortable` and `cell_styles`. Fitting strips accepted graph edge annotations and converts the graph to rows regardless of the client's UI version. |
+
+An earlier manager may reject a decision attachment with new fields or a graph. Use ordinary question text and options
+as the portable source of the decision. See [UI v15 visibility, graphs, and tables](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables).
 
 ### A live card pinned to the top of its conversation (#23000)
 
@@ -647,6 +736,36 @@ sends itself is named from its own `session.start` answer, whatever the hub's ve
 | New node, hub and manager | The folder name shows until the model's name arrives, then the automatic name. |
 | Older node, new hub and manager | The older node still seeds the first message as the title; the manager names the session the same way and the automatic name stands over that title. |
 | New node, older hub or older manager | An older hub sends no `started`, and an older manager ignores it: an app's start keeps the folder name until **Auto Rename** or a rename. With an older manager, so does a start it sends. |
+
+### A computer's home terminal space (`pane_home_space`, #24420)
+
+`panes.home` is a new node method (`func init(){ nodeRPC(...) }`, so an older node answers it as an unknown method), and
+`pane_home_space` is both a node capability and a hub feature. `POST /api/v1/machines/{mid}/panes` gains the optional
+`home` and `reuse`; the listing gains the optional `workspaces[].role` and `abilities.home_space`, and a session the
+optional `space_role`. The home space is the classic herdr workspace labelled `Persona ~/`, which herdr never gives on
+its own; herdr's own `~` workspace stays an ordinary one on every version (docs/integrations/terminal.md "Home space").
+
+| Pair | What happens |
+| --- | --- |
+| New client, new hub, new node | The client offers the home terminal on a computer whose listing says `home_space`; `{home: true, reuse}` opens or reuses a shell in the workspace marked `role: "home"`. |
+| New client, new hub, older node | The listing has no `role` and no `home_space`, so the client does not offer it there; a request that asks anyway is answered 409 `node_outdated` by the hub (the node never hears it). A node from before the handshake counts as lacking the capability (devices `nodeHas`, hub `hasCapability`); a node the hub has not heard from yet counts as able, and its "unknown method" answer is turned into the same 409. Its sessions carry no `space_role`, and it renames any workspace it is asked to. |
+| New client, older hub | No `pane_home_space` feature: the client must not ask, and gates every home request on the feature. An older hub ignores `home`: without `cwd` it answers 400 `workspace_id is required`, but with `cwd` it opens an ordinary shell (`panes.new`) in the first workspace, or a new one for the folder, not in the home space. A newer node's `role` and `home_space` still pass through the older hub's raw listing and mean nothing without the feature. An older hub or manager decodes sessions without `space_role` and drops it, so a client reads a session without it as in an ordinary space. A newer node's `home_space_rename` refusal reaches the client in the node's words, without the older hub's translation. |
+| Older client, new hub or node | The fields are optional and additive: an older client's terminal browser draws the home space as one more workspace (labelled `Persona ~/`), shows its sessions in a space of that name, ignores `space_role` and never sends `home`. A newer node leaves the home space out of its workspace catalog (`workspaces.list`), so no client's workspace tree, board or task picker lists it, and refuses to rename it (409 `home_space_rename`); herdr's own `~` workspace keeps its row and its renames on every version. |
+| Any manager | The route and the listing are the hub's relays, and the capability rides in `node.info` as every other one. Only a session's `space_role` needs a manager that knows it: an older one drops it (above). |
+
+### Pages pinned to a phone's tab bar (`tabs`, #24479)
+
+`tabs` is a new top-level field of the navigation record (`GET` / `PUT /api/v1/navigation`, protocol.md "Navigation"):
+the page keys pinned to a phone's tab bar, in order, one list for all the user's devices. The default manager names
+`navigation_tabs` in its `manager.hello` capabilities and the hub lists it in `hello.features`. No new route, column or
+setting key: it is stored in the existing `navigation` record.
+
+| Pair | What happens |
+| --- | --- |
+| New iPhone, new hub and manager | Pins are saved with `PUT {"tabs": […]}` on their own and every device of the user follows the `navigation` push. |
+| New iPhone, older manager (no `navigation_tabs`) | The iPhone keeps its pins on the device and says so where they are arranged. It never sends `tabs` then: an older manager answers a `PUT` of only `tabs` with 400 and drops `tabs` from a `PUT` with another field. Once the feature is there, the iPhone sends its pins once if the record has none. |
+| Older iPhone, web, Android or HarmonyOS client, new manager | They never read or send `tabs`. Their `PUT`s carry only the fields they change (`start`, `pages`, `overview`), so they cannot clear the pins. |
+| Any client, manager rolled back | The older manager reads the record without `tabs` and drops it at the next write; a newer iPhone falls back to its own copy, as with an older manager. |
 
 ## Start-defaults field convergence (#11719)
 
@@ -751,6 +870,26 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | New node with older backup watchdog (disk drift) | Because the watchdog process is launched from the backup binary on disk, `BeginDrain` both marks `draining: true` in the marker and slides `deadline` forward while the draining resident is alive, so even an older backup binary that ignores `draining` never rolls back a live draining resident. Adopted external binaries (#15708) refresh only their adoption deadline and never create a backup or watchdog. |
 | Older client and new hub | `deploy_phase: "draining"` is an optional string alongside `deploying: true`; clients that do not know `"draining"` keep treating the machine as actively deploying until completion. |
 
+## Withdrawn messages (`withdrawn`, #24231)
+
+A message Claude Code took back before answering it (`docs/protocol/protocol.md` "Withdrawn messages") changes three
+things, all additive: an item field (`withdrawn`), a field in the node's echo record of the send (`withdrawn`, a time)
+and a history token suffix (`.w<hash>`). No state value, no table, no column, no migration: the send's row in
+`sent_messages` keeps `state = 'delivered'` (the message did go into the terminal; Claude took it back), and the
+withdrawal is in the row's `echo` record, which every hub already stores as JSON and hands back to a node that starts
+again (`session.echoes`). A new value of `state` was rejected: an older hub's send path takes any state it does not
+know for an unclaimed send (`hub/send.go`, `default:`) and would type a retry of the same `client_msg_id` into the
+terminal again after a rollback.
+
+| Pair | Behavior |
+| --- | --- |
+| New node, new hub, new clients | The node marks the items and the echo record; clients stop drawing the message, and the sending device gets the words back once. A retry of the id is answered as delivered and never typed again. |
+| New node, older hub | The older hub relays items as they are (the field is part of the item) and stores the echo record with its `withdrawn` field (`RecordEcho` stores the JSON whole). Its send path sees `delivered`: a retry is answered as delivered, never typed again. |
+| Older node (or rollback of the node), any hub | No item is marked; clients draw the message as sent and the session settles as before this change. An echo record from a newer node, handed back by the hub, decodes with the field ignored (Go's JSON decoding drops unknown fields). |
+| Rollback of the hub after withdrawn sends | Rows keep `state = 'delivered'`, which every hub version reads; the `echo` JSON with `withdrawn` is stored, read and handed back unchanged. Nothing to undo. Pinned by `db.TestWithdrawnEchoKeepsTheSendDelivered` (the row stays delivered with the withdrawal in its echo, Postgres) and `hub.TestSendRetryIsNotTypedTwice` (a delivered row is never typed again). |
+| New hub, older clients (web, iPhone, Android) | The item field and the token suffix are ignored by older clients: they draw the message as sent (the behaviour before this change), and a token they do not recognise makes them read the chat again, as for any token change. |
+| New clients, older node | Nothing is ever withdrawn; nothing changes. |
+
 ## Connector starting state (#18455)
 
 `ConnectorState` adds the additive `"starting"` value for connectors that are initializing or preparing their runtime environment before they are ready to handle requests. No protocol version floor changes.
@@ -776,13 +915,15 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 ### Session list patches (#18637)
 
-Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. Only the devices manager reads a node's `sessions.patch`: it rebuilds the whole list and hands it on as the node's `sessions.changed`, so the hub, the assistant and every client get whole lists from any node.
+Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. The devices manager rebuilds a node's `sessions.patch` into the node's `sessions.changed`.
 
 | Pair | Behavior |
 | --- | --- |
 | New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
+
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ## Outbound sender selection and `outbound_send`
 

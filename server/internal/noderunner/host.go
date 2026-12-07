@@ -80,6 +80,24 @@ type host struct {
 
 func (h *host) requestStop() { h.stopOnce.Do(func() { close(h.stop) }) }
 
+// stopChild stops the child. The CLI a shell runs is not necessarily in the shell's group: with job control, an
+// interactive zsh or bash starts it in a group of its own. A stop that signalled the shell's group alone and left stdin
+// open let that CLI run on, holding the output pipes the runner reads to EOF before it waits for the child: the runner
+// never reaped the shell, never reported the end and never exited, and the node kept the conversation running.
+//
+// So stdin always closes first, and a CLI waiting for input ends on EOF, as it does when a node stops a direct child.
+// Then term signals the shell's group (SIGTERM), as a node's stop does; kill, the fallback a stop sends when term was
+// not enough, signals every process group of the child's session (SIGKILL, osproc.StopSession), so a CLI that neither
+// read EOF nor ended is still reached. Term does not reach the other groups: a CLI killed by SIGTERM under an
+// interactive shell left the shell running until that kill, seconds later. Call it only before the child is reaped.
+func (h *host) stopChild(force bool) error {
+	_ = h.stdin.Close()
+	if force {
+		return osproc.StopSession(h.child.Process.Pid, true)
+	}
+	return osproc.StopGroup(h.child.Process.Pid, false)
+}
+
 // Run owns the CLI pipes and its private rendezvous until graceful shutdown.
 // It never reads or writes conversation business state.
 func Run(ctx context.Context, o Options) error {
@@ -132,9 +150,11 @@ func Run(ctx context.Context, o Options) error {
 		})
 	}
 	h.child = exec.Command(o.command[0], o.command[1:]...)
-	// A runner has no console (osproc.RunnerCommand), so on Windows the child gets a console without a window of
-	// its own: a plain new console would open a Windows Terminal window for every hosted child (#24417).
-	h.child.SysProcAttr = osproc.HiddenGroupAttr()
+	// The child starts as a node starts its own: on Unix a session and process group of its own (no controlling
+	// terminal to stop it; stopChild signals every group of the session, so it reaches all the child starts). A runner
+	// has no console (osproc.RunnerCommand), so on Windows the child gets a console without a window of its own: a plain
+	// new console would open a Windows Terminal window for every hosted child (#24417).
+	h.child.SysProcAttr = osproc.HostedChildAttr()
 	h.child.Env, h.child.Dir = o.environment, o.cwd
 	applyCommandLine(h.child, o.commandLine)
 	h.stdin, err = h.child.StdinPipe()
@@ -193,7 +213,7 @@ func Run(ctx context.Context, o Options) error {
 	defer func() {
 		// A retained cache can outlive its CLI by an hour. Never signal a reused pid.
 		if (osproc.ProcIdentity{Start: h.meta.ChildStartTime}).StillIs(h.child.Process.Pid) {
-			_ = osproc.StopGroup(h.child.Process.Pid, true)
+			_ = osproc.StopSession(h.child.Process.Pid, true)
 		}
 	}()
 	data, err := json.Marshal(h.meta)
@@ -211,13 +231,13 @@ func Run(ctx context.Context, o Options) error {
 		defer os.Remove(metaPath)
 	}
 	if err != nil {
-		_ = osproc.StopGroup(h.child.Process.Pid, true)
+		_ = osproc.StopSession(h.child.Process.Pid, true)
 		<-exited
 		return err
 	}
 	if o.ready != nil {
 		if err := o.ready(h.meta); err != nil {
-			_ = osproc.StopGroup(h.child.Process.Pid, true)
+			_ = osproc.StopSession(h.child.Process.Pid, true)
 			<-exited
 			return err
 		}
@@ -307,12 +327,11 @@ func Run(ctx context.Context, o Options) error {
 				running = false
 				continue
 			}
-			_ = h.stdin.Close()
-			_ = osproc.StopGroup(h.child.Process.Pid, false)
+			_ = h.stopChild(false)
 			select {
 			case result = <-exited:
 			case <-time.After(5 * time.Second):
-				_ = osproc.StopGroup(h.child.Process.Pid, true)
+				_ = h.stopChild(true)
 				result = <-exited
 			}
 			running = false
@@ -461,9 +480,9 @@ func (h *host) serve(c net.Conn) {
 				}
 				switch r.Signal {
 				case "term":
-					err = osproc.StopGroup(h.child.Process.Pid, false)
+					err = h.stopChild(false)
 				case "kill":
-					err = osproc.StopGroup(h.child.Process.Pid, true)
+					err = h.stopChild(true)
 				default:
 					err = errors.New("unsupported runner signal")
 				}
@@ -495,12 +514,15 @@ func (h *host) serve(c net.Conn) {
 		}
 	}
 	for {
-		if !notifyTripped() {
-			return
-		}
 		events, wake, ended, err := h.journal.read(cursor)
 		if err != nil {
 			_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: err.Error()})
+			return
+		}
+		// A trip goes out before output read after it: the proxy trips before it answers the CLI's failed request, so
+		// whatever the CLI wrote about that failure (its turn's error result) reaches the node after the trip, and the
+		// node's result reader recycles the conversation instead of keeping a CLI whose proxy no longer forwards.
+		if !notifyTripped() {
 			return
 		}
 		for _, e := range events {

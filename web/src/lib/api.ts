@@ -1,4 +1,4 @@
-import { storedCredentials, storeCredentials, CLIENT_HEADERS, OP_HEADERS, compatibleEnvelope, requestForHub } from "./compatibility";
+import { storedCredentials, storeCredentials, OP_HEADERS, compatibleEnvelope, requestForHub } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
@@ -11,6 +11,10 @@ import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
+import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_VERSION, READ_TIMEOUT_MS } from "./early-contract";
+import { thumbEpoch } from "./thumb-epoch";
+
+export { CLIENT_FEATURES, CLIENT_PLATFORM, CLIENT_VERSION, READ_TIMEOUT_MS } from "./early-contract";
 
 let ownerToken: string | undefined;
 let ownerEpoch: string | undefined;
@@ -199,32 +203,12 @@ export function notifyUnauthorized(): void {
 }
 
 /**
- * Who this page is to the hub: the platform and version its socket's client_hello names, and every request's
- * X-Persona-Client and X-Persona-Features. X-Persona-Client-Instance names this tab and matches client_hello.instance,
- * so approval_mirrors cannot be borrowed from another tab. MCP forms and links are answered only to a request whose
- * platform and version match a connection that declared them (docs/protocol/protocol.md "MCP elicitation").
- */
-export const CLIENT_PLATFORM = "web";
-export const CLIENT_VERSION = "1";
-/** What this page can render beyond the basics (client_hello `features`). `persona_card_ring`: it draws ```persona-card
- *  rings (lib/assistant-view.ts); a client without it gets each ring as a stacked bar (the hub's card_compat.go). */
-/** `managers`: the hub pushes {"type":"managers"} when its roster changes (Settings › Managers, lib/managers.ts). */
-/** `agent_message_hold`: it shows a message the hub holds for an Agent whose computer is away (lib/undelivered.ts,
- *  #10661); each message send declares it too (lib/message-send.ts). */
-/**
  * The pong timeout (seconds) this page asks the hub for in client_hello. The hub's default of 15 s is tight on a
  * high-latency public link whose outbound path changes now and then: a ping or its pong lost across a switch closed
  * the socket (pong_timeout) every 30-250 s. 45 s rides through a switch yet stays under the page's own 70 s quiet
  * limit, so a dead link is still dropped. Only the timeout is asked for: the 20 s interval stays the hub's.
  */
 export const CLIENT_PONG_TIMEOUT = 45;
-// Keep the socket replay features at 4–6 so the store can reuse them without repeating their strings.
-export const CLIENT_FEATURES = ["elicitation", "extension_operations", "extension_auth", "managers", "extension_ui_stream_v1", "persona_contracts_v1", "approval_mirrors", "persona_card_ring", "closeout.markdown.v1", "agent_message_hold", "tool_views", "counts_view", "urgent_call_ring", "feed_full"];
-
-// A read the hub has not answered by then fails instead of loading forever (#4492): a restarting hub, a stuck node or a
-// half-dead network. Longer than the hub's own cut-offs for asking a computer (30–40 s), so when the hub has an error
-// that says which computer, that one arrives first. Writes have none: one that took effect must not read as failed.
-export const READ_TIMEOUT_MS = 45_000;
 
 /** The `timeout` for a read the hub itself gives `hubMs` or longer (a node that starts a CLI, a gateway): a few seconds
  *  past the hub's own limit, so the hub's error (which computer, which launcher) or a late answer comes first (#5035). */
@@ -328,6 +312,7 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   // the hub writes its error and status text in the interface language (docs/protocol/i18n.md "Protocol")
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
   CLIENT_HEADERS.forEach(name => headers.set(name, `${CLIENT_PLATFORM}/${CLIENT_VERSION}`));
+  // Match client_hello.instance so approval_mirrors cannot be borrowed from another tab.
   headers.set(CLIENT_HEADERS[0] + "-Instance", clientInstance);
   if (!headers.has("X-Persona-Features")) headers.set("X-Persona-Features", CLIENT_FEATURES.join(","));
   const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
@@ -667,13 +652,14 @@ export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: {
   return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}&token=${enc(getToken())}`;
 }
 
-// Fresh legacy URLs must miss the browser cache after this client upgrades. A page-load identity also retries
-// after the node upgrades later; the same URL remains reusable while this page is open.
-const thumbnailCacheEpoch = `v2-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-
-/** A machine file's thumbnail, at most `size` px on its long side; 404 `no_thumbnail` when the machine can't draw it. */
-export function fileThumbURL(mid: string, path: string, cwd?: string, size = 256) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&token=${enc(getToken())}&thumb=${thumbnailCacheEpoch}`;
+/** A machine file's thumbnail, at most `size` px on its long side, or 404 `no_thumbnail`.
+ * A caller that adds the file's version can reuse the URL across reloads with `thumb=v2-<node_version>`.
+ * This bypasses legacy cache entries and changes after a node upgrade. Bump the prefix if web processing changes.
+ * A path-only caller or an unknown node version uses a page-load epoch. A stored version can be corrected once by
+ * the machine list. An epoch chosen from this page's list or from the page-load fallback stays fixed for the page.
+ * A local node rebuild with the same version relies on the processing version in the ETag after the one-day cache expires. */
+export function fileThumbURL(mid: string, path: string, cwd?: string, size = 256, opts?: { versioned?: boolean }) {
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&token=${enc(getToken())}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;
 }
 
 export function isAbort(e: unknown): e is DOMException {

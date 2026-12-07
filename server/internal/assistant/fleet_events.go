@@ -20,17 +20,16 @@ import (
 
 // ---- the nodes' events and requests ----
 
-// nodeEventCheckWait bounds the tombstone check of a node's event.
+// nodeEventCheckWait bounds the tombstone check of a node's event (#18578: never hold the node's read loop).
 const nodeEventCheckWait = 3 * time.Second
 
-// NodeEvent takes a node's event before the hub does (devices.Options.Event); false: the hub does not get it (the
-// manager tells it what follows instead).
+// NodeEvent takes a node's event before the hub does (devices.Options.Event); false: the hub does not get it.
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
 		s.models().LaunchersChanged(machine)
+		s.resumeSetupRelays(context.Background(), machine, "", false)
 		return false
 	}
-	// Bounded (#18578): a stalled database drops this event after a few seconds instead of holding the node's read loop.
 	check, cancel := context.WithTimeout(context.Background(), nodeEventCheckWait)
 	err := s.conversationParamsAvailable(check, machine, params)
 	cancel()
@@ -118,9 +117,8 @@ type nodeInteractionEnd struct {
 	target    *pending  // exact live occurrence pinned before admission, including legacy zero timestamps
 }
 
-// endNodeInteraction applies a node's cancellation only to the occurrence that
-// node was waiting on. Occurrence-less events retain legacy ID-only behavior;
-// newer peers never let a delayed cancel/dismiss end a same-ID replacement.
+// endNodeInteraction applies a node's cancellation only to the occurrence that node was waiting on (occurrence-less
+// events: by id only), so a delayed cancel never ends a same-ID replacement.
 func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText string, resolution *proto.Resolution) {
 	runCtx := s.runCtx()
 	retry := func(event nodeInteractionEnd) {
@@ -274,11 +272,22 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	}
 }
 
-// NodeRequest answers what of a node's requests is the manager's (devices.Options.Answer, with NodeAnswer's).
+// NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
-	// These ids name a direction and its optional coding Agent, not a Persona conversation on the calling node; do not
-	// run conversation-tombstone validation over them.
 	switch method {
+	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
+		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
+		return out, true, err
+	case assistantwire.NodeGoalWait:
+		var q assistantwire.GoalWaitQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		return assistantwire.GoalWaitReply{Waiting: ok && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil}, true, nil
 	case "direction.create":
 		if !s.fleetOn() {
 			return nil, false, nil
@@ -540,16 +549,22 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 	return nil, false, nil // a nil any, not a nil json.RawMessage in one: the passOn-to-hub fallback takes it (notify, #24499)
 }
 
-// FleetUp: the connection to the hub is (again) up: it gets every pending interaction, every session list and the
-// fleet again (it may have restarted and know nothing).
+// FleetUp: the hub connection is (again) up: it gets every pending interaction, session list and the fleet again.
 func (s *Service) FleetUp(ctx context.Context) {
+	s.fleetUpReset(ctx, true)
+}
+
+func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	if !s.fleetOn() {
 		return
 	}
 	s.fleetStart(ctx)
 	defer s.boardFleetUp() // the pending cards are read: the board may have changed while the assistant was away
 	s.fleet.sentMu.Lock()
-	s.fleet.sent, s.fleet.archived = nil, nil
+	if resetSent {
+		s.fleet.sent.Reset()
+	}
+	s.fleet.archived = nil
 	s.fleet.sentMu.Unlock()
 	s.tellPendingInteractions(ctx)
 	// Reconnect reads only session reviews. Other phone cards still belong to their
@@ -558,6 +573,7 @@ func (s *Service) FleetUp(ctx context.Context) {
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
+	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
@@ -567,6 +583,15 @@ func (s *Service) FleetUp(ctx context.Context) {
 // FleetEvent takes the hub's fleet.* events.
 func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMessage) bool {
 	switch name {
+	case assistantwire.EventFleetSessionsResync:
+		var p assistantwire.FleetSessionsResync
+		if json.Unmarshal(params, &p) == nil && p.MachineID != "" {
+			machine := string(p.MachineID)
+			s.fleet.sentMu.Lock()
+			s.fleet.sent.Forget(machine)
+			s.fleet.sentMu.Unlock()
+			s.publishSessions(machine)
+		}
 	case assistantwire.EventClients:
 		var c assistantwire.Clients
 		if json.Unmarshal(params, &c) == nil {
@@ -632,6 +657,13 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
+		}
+	case assistantwire.EventArtifactDraftSettled:
+		var ev assistantwire.ArtifactDraftSettledEvent
+		if json.Unmarshal(params, &ev) == nil {
+			if wp := s.modules.WebPublish(); wp != nil {
+				wp.OnDraftSettled(ev)
+			}
 		}
 	default:
 		return false

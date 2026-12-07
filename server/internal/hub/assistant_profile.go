@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -63,9 +64,9 @@ func (h *Hub) loadAssistantProfile(ctx context.Context) {
 	a.mu.Unlock()
 }
 
-// keepAssistantProfile stores p as the hub's copy (assistantProfileKey).
-func (h *Hub) keepAssistantProfile(ctx context.Context, p *assistantwire.Profile) {
-	if h.store == nil || p == nil {
+// queueAssistantProfile stages p in snapshot order before the snapshot lock is released.
+func (h *Hub) queueAssistantProfile(p *assistantwire.Profile) {
+	if h.store == nil {
 		return
 	}
 	cp := *p
@@ -73,7 +74,6 @@ func (h *Hub) keepAssistantProfile(ctx context.Context, p *assistantwire.Profile
 	h.assistantProfileSave.pending = &cp
 	h.assistantProfileSave.gen++
 	h.assistantProfileSave.mu.Unlock()
-	h.flushAssistantProfile(ctx)
 }
 
 func (h *Hub) flushAssistantProfile(ctx context.Context) {
@@ -156,6 +156,34 @@ func (h *Hub) assistantProfileOf(id string) assistantwire.Profile {
 		return *p
 	}
 	return h.assistantProfile()
+}
+
+// rosterMainConversation reads the startup hint from this manager's own snapshot state.
+// It requires a profile reported in the current hub process.
+func (h *Hub) rosterMainConversation(id string) (string, string) {
+	a := &h.assistant
+	if id != assistantwire.AssistantID {
+		h.others.mu.Lock()
+		a = h.others.by[id]
+		h.others.mu.Unlock()
+		if a == nil {
+			return "", ""
+		}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	p := a.profile
+	if !a.profileReported || p == nil || p.Main == "" {
+		return "", ""
+	}
+	machineID := p.MainMachineID
+	if machineID == "" {
+		machineID = cmp.Or(a.sessions[p.Main].MachineID, p.MachineID)
+	}
+	if machineID == "" {
+		return "", ""
+	}
+	return p.Main, machineID
 }
 
 // isMainOn: session on machine is the assistant's main conversation, as it reported.
