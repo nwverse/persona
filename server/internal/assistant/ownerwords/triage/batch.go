@@ -175,7 +175,7 @@ func newBatch(ctx context.Context, g ground, lines []db.OwnerUtteranceRow) (*bat
 		short := taskIDPrefix + strconv.Itoa(i+1)
 		b.tasks[short], b.taskOf[t.ID] = t.ID, short
 		task := prompts.OwnerWordsTriageTask{ID: short, Title: textfmt.OneLine(t.Title),
-			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Created: day(t.CreatedAt), Done: day(t.DoneAt)}
+			Notes: textfmt.Clip(strings.TrimSpace(t.Notes), notesMax), Project: t.Project, Created: day(t.CreatedAt), Done: day(t.Finished)}
 		for _, l := range latest {
 			if l.TaskID == t.ID {
 				task.Latest = append(task.Latest, textfmt.Clip(textfmt.OneLine(l.Text), latestMax))

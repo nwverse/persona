@@ -253,7 +253,7 @@ type TriageTask struct {
 	ID, Title, Notes, Project string
 	UpdatedAt                 time.Time
 	CreatedAt                 time.Time
-	DoneAt                    time.Time // zero while it is open
+	Finished                  time.Time // when it was done; zero while it is open
 	Sessions                  []TriageTaskSession
 }
 
@@ -298,7 +298,7 @@ func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([
 		}
 		t.UpdatedAt, t.CreatedAt = t.UpdatedAt.UTC(), t.CreatedAt.UTC()
 		if done != nil {
-			t.DoneAt = done.UTC()
+			t.Finished = done.UTC()
 		}
 		at[t.ID] = len(out)
 		out = append(out, t)
