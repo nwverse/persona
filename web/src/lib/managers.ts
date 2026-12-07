@@ -346,9 +346,14 @@ export function installedManagers(list: ManagerList): Manager[] {
 }
 
 /** The installed managers the switcher lists, in its order: a hidden one (the built-in, kept out while it is not used,
- *  #9055) is left out. It still counts as installed: scoping, badges and the Default tag go by `managerOrder`. */
+ *  #9055) is left out. It still counts as installed: scoping and the Default tag go by `managerOrder`. */
 export function switcherManagers(list: ManagerList): Manager[] {
   return managerOrder(list).filter((m) => !m.hidden);
+}
+
+/** Whether the switcher has another assistant whose waiting count it can show. */
+export function switcherShowsSeveral(list: ManagerList | null): list is ManagerList {
+  return !!list && switcherManagers(list).length > 1;
 }
 
 /** Whether there is more than one manager: only then do the pages switch and group by manager. */

@@ -209,3 +209,35 @@ describe("navigation badge catalog reads", () => {
     expect(scoped).toMatchObject({ badge: 1, quietCounted: false });
   });
 });
+
+describe("assistant switcher badge catalog reads", () => {
+  beforeEach(async () => {
+    hubRoster = { default: "m-two", managers: [
+      { id: "m-two", name: "Studio", online: true, default: true },
+      { id: "assistant", name: "Personal", online: true, builtin: true, hide: true, hidden: true },
+    ] };
+    setRoster(hubRoster);
+    completeRows = [typedAgent("waiting", true)];
+    Object.assign(getState(), { features: ["sessions_list"], countsViews: {}, sessions: {} });
+    await act(async () => openFirstScreenGate());
+  });
+
+  it("skips the complete catalog when the built-in assistant is hidden", async () => {
+    await render(<SwitcherProbe />);
+    expect(completeReads).toEqual([]);
+    expect(badges).toEqual({});
+    expect(othersWaiting).toBe(false);
+  });
+
+  it("reads the complete catalog and counts badges when the built-in assistant becomes visible", async () => {
+    await render(<SwitcherProbe />);
+    hubRoster = {
+      ...hubRoster,
+      managers: hubRoster.managers.map((manager) => manager.builtin ? { ...manager, hidden: undefined, inbox_needs_you: 1 } : manager),
+    };
+    await act(async () => setRoster(hubRoster));
+    expect(completeReads).toEqual(["?summary=0&limit=200"]);
+    expect(badges).toEqual({ "m-two": 0, assistant: 2 });
+    expect(othersWaiting).toBe(true);
+  });
+});
