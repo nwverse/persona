@@ -187,3 +187,31 @@ func TestPlaceCoordCollapsesInternalWhitespace(t *testing.T) {
 		t.Fatal("whitespace-normalized place ids did not match")
 	}
 }
+
+func TestWhereReincludedNearestDepthWins(t *testing.T) {
+	spaceX := qaPlace(proto.AssistantEntryPlaceSpace, "qa-space-x")
+	projectY := qaPlace(proto.AssistantEntryPlaceProject, "qa-project-y")
+	taskZ := qaPlace(proto.AssistantEntryPlaceTask, "qa-task-z")
+	w := &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityUnstated,
+		Excluded:   []proto.AssistantEntryPlace{spaceX, taskZ},
+		Reincluded: []proto.AssistantEntryPlace{projectY}}
+	at := func(project, task string) [4]string {
+		return CurrentPlace(SystemPersona, "qa-space-x", project, task)
+	}
+	if got := Allows(w, nil, nil, at("qa-project-y", "qa-task-z"), false, "leader", qaNow, nil); got {
+		t.Fatal("Z's deeper exclusion must win over Y's shallower reinclude")
+	}
+	if got := Allows(w, nil, nil, at("qa-project-y", ""), false, "leader", qaNow, nil); !got {
+		t.Fatal("Y outside Z should be reinstated over X's shallower exclusion")
+	}
+	if got := Allows(w, nil, nil, at("", ""), false, "leader", qaNow, nil); got {
+		t.Fatal("X outside Y must remain excluded")
+	}
+
+	same := &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityUnstated,
+		Excluded:   []proto.AssistantEntryPlace{projectY},
+		Reincluded: []proto.AssistantEntryPlace{projectY}}
+	if got := Allows(same, nil, nil, at("qa-project-y", ""), false, "leader", qaNow, nil); got {
+		t.Fatal("equal-depth excluded and reincluded must resolve to excluded")
+	}
+}

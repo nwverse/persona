@@ -9115,8 +9115,8 @@ export interface AssistantEntryWhere {
   /** Places the owner corrected as not applicable. */
   excluded?: AssistantEntryPlace[];
   /**
-   * Places where a later correction restores applicability after an exclusion; a matching node lifts excluded for
-   * this assembly, while the limited places check still applies.
+   * Places where a later correction restores applicability after an exclusion; the deepest covering
+   * excluded/reincluded node wins (equal depth excludes), while the limited places check still applies.
    */
   reincluded?: AssistantEntryPlace[];
 }
@@ -10852,9 +10852,10 @@ export interface MemoryPlaceRef {
 /**
  * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
  * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
- * applicable to it; reincluded names places where a later correction restores applicability and lifts excluded for a
- * matching assembly. With the opt-in H2 assembly switch on, the hub matches the receiving conversation's place on the
- * same wide-to-narrow line; unknown facts fail open. Off or absent, the block never filters.
+ * applicable to it; reincluded names places where a later correction restores applicability; the deepest
+ * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in H2 assembly
+ * switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail
+ * open. Off or absent, the block never filters.
  */
 export interface MemoryWhere {
   mode: MemoryApplicabilityMode;
@@ -10865,9 +10866,10 @@ export interface MemoryWhere {
   /** Places the owner said the entry does not apply to; corrections are evidence on the entry itself. */
   excluded?: MemoryPlaceRef[];
   /**
-   * Places where a later correction restores applicability after an exclusion. When one covers the current session,
-   * this block's excluded set does not hide the entry for this assembly; the limited places positive check still
-   * applies. Left out: no reinstatement and fully backward compatible.
+   * Places where a later correction restores applicability after an exclusion. The deepest excluded or reincluded
+   * node covering the current session wins; equal depth keeps the exclusion. A strictly deeper reincluded node lifts
+   * the shallower exclusion, and the limited places positive check still applies. Left out: no reinstatement and
+   * fully backward compatible.
    */
   reincluded?: MemoryPlaceRef[];
 }

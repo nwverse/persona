@@ -801,7 +801,7 @@
           "items": {
             "$ref": "#/$defs/AssistantEntryPlace"
           },
-          "description": "Places where a later correction restores applicability after an exclusion; a matching node lifts excluded for this assembly, while the limited places check still applies."
+          "description": "Places where a later correction restores applicability after an exclusion; the deepest covering excluded/reincluded node wins (equal depth excludes), while the limited places check still applies."
         }
       },
       "required": [

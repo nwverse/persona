@@ -66,41 +66,25 @@ func Allows(where *proto.AssistantEntryWhere, who *proto.AssistantEntryWho, when
 	return whereAllows(where, place, main) && whoAllows(who, role) && whenAllows(when, now, todoClosed)
 }
 
-// whereAllows applies explicit exclusions first, then a limited block's
-// positive places. any and unstated impose no positive constraint, but their
-// excluded corrections still hold.
+// whereAllows resolves excluded and reincluded by the deepest place covering
+// the current session: the nearest correction wins, and at equal depth the
+// exclusion does. Only when a strictly deeper reincluded node wins do the
+// excluded nodes stop applying; a limited block's positive places still run.
 func whereAllows(w *proto.AssistantEntryWhere, place [4]string, main bool) bool {
 	if w == nil {
 		return true
 	}
-	session := sessionPlaceNode(place, main)
-	reinstated := false
+	maxExcl, maxReinc := -1, -1
+	for _, x := range w.Excluded {
+		maxExcl = max(maxExcl, placeCoverDepth(x, place, main))
+	}
 	for _, r := range w.Reincluded {
-		rn := referencePlaceNode(r, place[PlaceSystem])
-		if mainExplicitlyNames(r, place, main) {
-			reinstated = true
-			break
-		}
-		switch placeCompare(rn, session) {
-		case placeEqual, placeAncestor:
-			reinstated = true
-		}
-		if reinstated {
-			break
-		}
+		maxReinc = max(maxReinc, placeCoverDepth(r, place, main))
 	}
-	if !reinstated {
-		for _, x := range w.Excluded {
-			xn := referencePlaceNode(x, place[PlaceSystem])
-			if mainExplicitlyNames(x, place, main) {
-				return false
-			}
-			switch placeCompare(xn, session) {
-			case placeEqual, placeAncestor:
-				return false
-			}
-		}
+	if maxExcl >= 0 && maxExcl >= maxReinc {
+		return false
 	}
+	session := sessionPlaceNode(place, main)
 	if w.Mode != proto.AssistantEntryApplicabilityLimited || len(w.Places) == 0 {
 		return true
 	}
@@ -119,6 +103,37 @@ func whereAllows(w *proto.AssistantEntryWhere, place [4]string, main bool) bool 
 	// No proven line match but at least one uncomparable coordinate: carry
 	// rather than treating missing evidence as a mismatch.
 	return matched || indeterminate
+}
+
+// placeCoverDepth is how specifically ref covers the current session:
+// PlaceSystem(0) through PlaceTask(3), or -1 when it does not cover it. Main
+// is the system root, so only a same-system ref or an explicit main-space /
+// main-session name covers it; ordinary lower refs do not.
+func placeCoverDepth(ref proto.AssistantEntryPlace, place [4]string, main bool) int {
+	if main {
+		if ref.Kind == proto.AssistantEntryPlaceSystem {
+			if system := place[PlaceSystem]; system != "" && placeCoord(ref.ID) == system {
+				return PlaceSystem
+			}
+			return -1
+		}
+		if mainExplicitlyNames(ref, place, main) {
+			switch ref.Kind {
+			case proto.AssistantEntryPlaceSpace:
+				return PlaceSpace
+			case proto.AssistantEntryPlaceTask:
+				return PlaceTask
+			}
+		}
+		return -1
+	}
+	session := sessionPlaceNode(place, false)
+	rn := referencePlaceNode(ref, place[PlaceSystem])
+	switch placeCompare(rn, session) {
+	case placeEqual, placeAncestor:
+		return finestPlaceLevel(rn.coords)
+	}
+	return -1
 }
 
 // mainExplicitlyNames covers the two ways a flat place ref can name the main
