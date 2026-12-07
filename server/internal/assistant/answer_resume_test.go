@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func ownerAnswerRoute(ctx context.Context, askedAt time.Time) context.Context {
@@ -242,6 +243,62 @@ func TestVerificationFeedbackStartsSuccessorAfterDefiniteResumeRefusal(t *testin
 	starts := startCalls(f)
 	if len(starts) != 2 || starts[0]["resume_session_id"] != c.SessionID || starts[1]["resume_session_id"] != nil {
 		t.Fatalf("expected one failed resume followed by one successor, got %v", starts)
+	}
+}
+
+func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop-full")
+	c.ContextTokens, c.ContextWindow = 190000, 200000
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	now := time.Now()
+	s.todos.mu.Lock()
+	current := s.todos.todos[todo.ID]
+	current.Agents[0].ReleasedAt = &now
+	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
+	s.todos.mu.Unlock()
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"session": proto.Session{SessionID: c.SessionID, Agent: "claude"}}, nil
+	})
+	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "compaction failed"}
+	})
+	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Please fix the remaining tests", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
+	if err == nil || !answerResumePostStartError(err) || answerResumeCanTakeOver(err) {
+		t.Fatalf("post-start compaction failure was treated as pre-start: %v", err)
+	}
+	if len(startCalls(f)) != 1 || len(sentToAgent(f)) != 0 {
+		t.Fatalf("post-start failure caused another start/send: starts=%v sends=%v", startCalls(f), sentToAgent(f))
+	}
+	currentTodo := todoNow(s, todo.ID)
+	if len(current.Agents) != 1 || current.Agents[0].ReleasedAt != nil {
+		t.Fatalf("resumed Agent link was released: %+v", currentTodo.Agents)
+	}
+}
+
+func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	now := time.Now()
+	s.todos.mu.Lock()
+	current := s.todos.todos[todo.ID]
+	current.Agents[0].ReleasedAt = &now
+	delete(s.todos.activeBySession, [2]string{"box", c.SessionID})
+	s.todos.mu.Unlock()
+	err := &completedNodeWriteError{error: errors.New("undecodable start answer")}
+	f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) { return nil, err })
+	_, routeErr := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply once", "Apply", nil)
+	if routeErr == nil || !answerResumeUncertain(routeErr) {
+		t.Fatalf("route error = %v, want uncertain", routeErr)
+	}
+	currentTodo := todoNow(s, todo.ID)
+	if len(current.Agents) != 1 || current.Agents[0].ReleasedAt != nil {
+		t.Fatalf("uncertain start released the Agent link: %+v", currentTodo.Agents)
 	}
 }
 

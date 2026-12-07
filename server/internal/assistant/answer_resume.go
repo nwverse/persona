@@ -86,8 +86,16 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	_, err := s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
 	if err != nil {
-		if relinked && !startResultUnknown(err) {
+		// A full-context resume starts the session without a prompt and sends the answer afterwards. Any error from
+		// that second call is post-start even when the node gives a definite refusal. For an ordinary resume the
+		// prompt was part of session.start; uncertain writes keep the link, while a definite start refusal may roll
+		// back and use the original fallback.
+		postStart := contextFull(c)
+		if relinked && !postStart && !answerResumeUncertain(err) {
 			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+		}
+		if postStart {
+			err = answerResumeAfterStartError{error: err}
 		}
 		return FeedItem{}, false, err
 	}
@@ -223,6 +231,17 @@ type answerResumePreflightError struct{ error }
 
 func (e answerResumePreflightError) Unwrap() error { return e.error }
 
+// answerResumeAfterStartError marks a failure after session.start succeeded (the optional compaction send). The
+// Agent may be running even when this later error is definite, so no successor or link rollback is allowed.
+type answerResumeAfterStartError struct{ error }
+
+func (e answerResumeAfterStartError) Unwrap() error { return e.error }
+
+func answerResumePostStartError(err error) bool {
+	var afterStart answerResumeAfterStartError
+	return errors.As(err, &afterStart)
+}
+
 // answerResumeCanTakeOver excludes state/store failures and uncertain writes from the supervisor fallback. A coded
 // node refusal is a definite "nothing started" for session.start and is exactly when a replacement may be considered.
 func answerResumeUncertain(err error) bool {
@@ -242,6 +261,10 @@ func answerResumeCanTakeOver(err error) bool {
 	}
 	var notKept errSendNotKept
 	if errors.As(err, &notKept) {
+		return false
+	}
+	var afterStart answerResumeAfterStartError
+	if errors.As(err, &afterStart) {
 		return false
 	}
 	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) ||
