@@ -301,5 +301,8 @@
   "today_sec_past": "Since last night",
   "today_sec_today": "Today",
   "today_sec_messages": "Messages",
-  "today_review_detail": "Waiting for your check"
+  "today_review_detail": "Waiting for your check",
+  "tray_wrapup": "Wrap up",
+  "tray_empty_wrapup": "Nothing to wrap up",
+  "tray_inbox": "Inbox"
 }

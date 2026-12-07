@@ -282,5 +282,8 @@
   "today_sec_past": "昨晚以来",
   "today_sec_today": "今天",
   "today_sec_messages": "消息",
-  "today_review_detail": "等你验收"
+  "today_review_detail": "等你验收",
+  "tray_wrapup": "收尾",
+  "tray_empty_wrapup": "暂无要收尾的事",
+  "tray_inbox": "收件箱"
 }

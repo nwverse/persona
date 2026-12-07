@@ -282,5 +282,8 @@
   "today_sec_past": "昨夜から",
   "today_sec_today": "今日",
   "today_sec_messages": "メッセージ",
-  "today_review_detail": "確認待ち"
+  "today_review_detail": "確認待ち",
+  "tray_wrapup": "仕上げ",
+  "tray_empty_wrapup": "仕上げるものはありません",
+  "tray_inbox": "受信トレイ"
 }
