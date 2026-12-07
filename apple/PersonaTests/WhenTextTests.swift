@@ -86,7 +86,7 @@ struct WhenTextTests {
     @Test func aTimeAheadSaysHowLongIsLeft() throws {
         let now = try Self.date("2026-12-06T10:00:00+08:00")
         let said = WhenText.ahead(now.addingTimeInterval(2 * 3600), now: now)
-        #expect(!said.isEmpty && said.contains("2"), said)
+        #expect(!said.isEmpty && said.contains("2"), "\(said)")
         #expect(WhenText.ahead(now.addingTimeInterval(-3600), now: now) == "")
         #expect(WhenText.ahead(nil, now: now) == "")
         #expect(WhenText.ahead(Date(timeIntervalSince1970: 0), now: now) == "")
