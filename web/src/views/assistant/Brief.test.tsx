@@ -302,7 +302,8 @@ describe("a brief item", () => {
     const row = { id: "rounds", title: "Example", asked_at: ASKED };
     const todo: Todo = { ...row, created_at: ASKED, updated_at: ASKED, ask: { asked_at: ASKED, verdict: "Verify" } };
     const before = getState().todos;
-    const pass = () => rows("accept").map((r) => [...r.querySelectorAll("button")].some((b) => b.textContent === "通过" && !b.disabled));
+    // Pass: the row's button, or the answer row of an acceptance drawn as a card (card audit P1)
+    const pass = () => rows("accept").map((r) => [...r.querySelectorAll<HTMLButtonElement>("button")].some((b) => (b.textContent === "通过" || b.dataset.testid === "accept-pass") && !b.disabled));
     try {
       act(() => updateTodoCache(() => ({ todos: [{ ...todo, manager: "other", ask: { asked_at: next, verdict: "Verify" } }, todo] })));
       draw(item(body({ accept: [row, { ...row, asked_at: next }] })));
@@ -311,6 +312,28 @@ describe("a brief item", () => {
       expect(pass()).toEqual([false, true]);
       act(() => putTodo({ ...todo, manager: defaultManager(), reopened_at: next, ask: { asked_at: next, verdict: "Verify" } }));
       expect(pass()).toEqual([false, true]);
+    } finally {
+      act(() => updateTodoCache(() => ({ todos: before })));
+    }
+  });
+
+  it("draws an acceptance in the brief as a card: what it waits for, the question, Pass as an answer row (card audit P1)", () => {
+    const row = { id: "card", title: "Example snapshots", asked_at: ASKED, verdict: "Added twelve snapshots" };
+    const todo: Todo = { ...row, created_at: ASKED, updated_at: ASKED, ask: { asked_at: ASKED, verdict: "Added twelve snapshots" } };
+    const before = getState().todos;
+    try {
+      act(() => putTodo(todo, true));
+      draw(item(body({ accept: [row] })));
+      const card = host.querySelector("[data-accept-card]")!;
+      expect(card).not.toBeNull();
+      expect(card.querySelector("[data-card-head]")?.textContent).toContain(t("assistant-brief.accept_card_word"));
+      expect(card.querySelector("[data-card-head]")?.textContent).toContain("Example snapshots");
+      expect(card.textContent).toContain(t("assistant-brief.accept_card_question"));
+      expect(card.querySelector("[data-card-block]")?.textContent).toContain("Added twelve snapshots");
+      const pass = card.querySelector<HTMLButtonElement>('[data-testid="accept-pass"]')!;
+      expect(pass.textContent).toContain(t("assistant-brief.accept_card_pass_detail"));
+      expect(pass.className).toContain("min-h-11");
+      expect(card.textContent).toContain(t("assistant-brief.accept_card_look"));
     } finally {
       act(() => updateTodoCache(() => ({ todos: before })));
     }
@@ -630,4 +653,16 @@ it("keeps live-round evidence beside historical brief guards without exposing an
   } finally {
     act(() => updateTodoCache(() => ({ todos: before })));
   }
+});
+
+it.each([undefined, "done", "decide"] as const)("keeps every evidence link in a Brief conclusion for %s (#22595)", (outcome) => {
+  const links = [{ label: "Preview", url: "https://example.com/preview" }, { label: "Report", url: "https://example.com/report" }];
+  drawDecision({ id: "demo", title: "Review the plan", waited_s: 0, asked_at: ASKED, verdict: "Ready", outcome, links });
+  expect([...host.querySelectorAll<HTMLAnchorElement>("a[data-decision-link]")].map(a => [a.textContent, a.href])).toEqual(links.map(link => [link.label, link.url]));
+});
+
+it("renders both canonical links from a stored serialized briefing", () => {
+  const links = [{ label: "Search change", url: "https://example.com/search" }, { label: "API change", url: "https://example.com/api" }];
+  draw(item(body({ waiting: [], failed: [], done: [], accept: [{ id: "stored-links", title: "Review changes", waited_s: 0, asked_at: ASKED, verdict: "Ready", links }] })));
+  expect([...host.querySelectorAll<HTMLAnchorElement>("a[data-decision-link]")].map(a => [a.textContent?.trim(), a.href])).toEqual(links.map(link => [link.label, link.url]));
 });

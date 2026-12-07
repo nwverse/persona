@@ -1751,10 +1751,11 @@ const (
 	HubCapabilityInboxGroupState = "inbox_group_state"
 	HubCapabilityToolImages      = "tool_images"
 	HubCapabilityToolViews       = "tool_views"
+	HubCapabilityReleaseEntities = "release_entities"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -2663,9 +2664,16 @@ type View struct {
 	// (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for
 	// none. The card's root only: a detail page carries none, and extension views leave it out.
 	Counts []ViewCount `json:"counts,omitempty"`
+	// An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+	// owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or
+	// nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's
+	// root only: a detail page carries none, and extension views leave it out.
+	NeedsLook bool `json:"needs_look,omitempty"`
 }
 
 type Section struct {
+	// Whether to show this section. Defaults to true. A binding can read the local view model.
+	Visible *BindableBoolean `json:"visible,omitempty"`
 	// Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots.
 	Key    string      `json:"key,omitempty"`
 	Title  string      `json:"title,omitempty"`
@@ -2686,24 +2694,26 @@ type Section struct {
 // Component: one component of a view, told apart by type. A type an app does not know is skipped and the rest drawn.
 // One struct for every variant: type says which fields mean something.
 type Component struct {
-	Type      string     `json:"type"`
-	Key       string     `json:"key,omitempty"`
-	Text      string     `json:"text,omitempty"`
-	Style     string     `json:"style,omitempty"`
-	Label     string     `json:"label,omitempty"`
-	Value     string     `json:"value,omitempty"`
-	Detail    string     `json:"detail,omitempty"`
-	Tone      string     `json:"tone,omitempty"`
-	Icon      string     `json:"icon,omitempty"`
-	IconColor string     `json:"icon_color,omitempty"`
-	Spark     *Spark     `json:"spark,omitempty"`
-	Ratio     *float64   `json:"ratio,omitempty"`
-	Title     string     `json:"title,omitempty"`
-	Subtitle  string     `json:"subtitle,omitempty"`
-	Badge     *Badge     `json:"badge,omitempty"`
-	Action    *Action    `json:"action,omitempty"`
-	Avatar    *Avatar    `json:"avatar,omitempty"`
-	Thumbnail *Thumbnail `json:"thumbnail,omitempty"`
+	Type string `json:"type"`
+	// Whether to show this item. Defaults to true. A binding can read the local view model.
+	Visible   *BindableBoolean `json:"visible,omitempty"`
+	Key       string           `json:"key,omitempty"`
+	Text      string           `json:"text,omitempty"`
+	Style     string           `json:"style,omitempty"`
+	Label     string           `json:"label,omitempty"`
+	Value     string           `json:"value,omitempty"`
+	Detail    string           `json:"detail,omitempty"`
+	Tone      string           `json:"tone,omitempty"`
+	Icon      string           `json:"icon,omitempty"`
+	IconColor string           `json:"icon_color,omitempty"`
+	Spark     *Spark           `json:"spark,omitempty"`
+	Ratio     *float64         `json:"ratio,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Subtitle  string           `json:"subtitle,omitempty"`
+	Badge     *Badge           `json:"badge,omitempty"`
+	Action    *Action          `json:"action,omitempty"`
+	Avatar    *Avatar          `json:"avatar,omitempty"`
+	Thumbnail *Thumbnail       `json:"thumbnail,omitempty"`
 	// A switch, a slider or a stepper; the row then has a key.
 	Control *RowControl `json:"control,omitempty"`
 	// Extra actions in the row's menu and under a swipe: shortcuts only, the same must be possible on the page the row
@@ -2725,26 +2735,30 @@ type Component struct {
 	// donut: the words in the hole (a total).
 	Center string `json:"center,omitempty"`
 	// candlestick: the color of a rising candle.
-	Rising    string        `json:"rising,omitempty"`
-	Stats     []Stat        `json:"stats,omitempty"`
-	Columns   []TableColumn `json:"columns,omitempty"`
-	Rows      [][]string    `json:"rows,omitempty"`
-	Caption   string        `json:"caption,omitempty"`
-	Button    *EmptyButton  `json:"button,omitempty"`
-	Html      string        `json:"html,omitempty"`
-	Height    int           `json:"height,omitempty"`
-	Badges    []Badge       `json:"badges,omitempty"`
-	Facts     []Fact        `json:"facts,omitempty"`
-	Crumbs    []Crumb       `json:"crumbs,omitempty"`
-	Entries   []TreeEntry   `json:"entries,omitempty"`
-	Selected  string        `json:"selected,omitempty"`
-	Expand    *Action       `json:"expand,omitempty"`
-	Path      string        `json:"path,omitempty"`
-	Language  string        `json:"language,omitempty"`
-	StartLine int           `json:"start_line,omitempty"`
-	Highlight *LineRange    `json:"highlight,omitempty"`
-	Truncated bool          `json:"truncated,omitempty"`
-	Load      *Action       `json:"load,omitempty"`
+	Rising  string        `json:"rising,omitempty"`
+	Stats   []Stat        `json:"stats,omitempty"`
+	Columns []TableColumn `json:"columns,omitempty"`
+	Rows    [][]string    `json:"rows,omitempty"`
+	Caption string        `json:"caption,omitempty"`
+	// Whether the person can sort rows by a column locally.
+	Sortable bool `json:"sortable,omitempty"`
+	// Optional styles tied to the original row and column indexes.
+	CellStyles []TableCellStyle `json:"cell_styles,omitempty"`
+	Button     *EmptyButton     `json:"button,omitempty"`
+	Html       string           `json:"html,omitempty"`
+	Height     int              `json:"height,omitempty"`
+	Badges     []Badge          `json:"badges,omitempty"`
+	Facts      []Fact           `json:"facts,omitempty"`
+	Crumbs     []Crumb          `json:"crumbs,omitempty"`
+	Entries    []TreeEntry      `json:"entries,omitempty"`
+	Selected   string           `json:"selected,omitempty"`
+	Expand     *Action          `json:"expand,omitempty"`
+	Path       string           `json:"path,omitempty"`
+	Language   string           `json:"language,omitempty"`
+	StartLine  int              `json:"start_line,omitempty"`
+	Highlight  *LineRange       `json:"highlight,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
+	Load       *Action          `json:"load,omitempty"`
 	// An https link to lines of this file on its site, {start} and {end} standing for the lines
 	// (…/blob/<sha>/a.go#L{start}-L{end}).
 	LineURL string `json:"line_url,omitempty"`
@@ -2796,8 +2810,10 @@ type Component struct {
 	Width      string      `json:"width,omitempty"`
 	Nodes      []GraphNode `json:"nodes,omitempty"`
 	Edges      []GraphEdge `json:"edges,omitempty"`
-	Layout     string      `json:"layout,omitempty"`
-	Direction  string      `json:"direction,omitempty"`
+	// An ordered walkthrough that highlights nodes and edges already in the graph.
+	Steps     []GraphStep `json:"steps,omitempty"`
+	Layout    string      `json:"layout,omitempty"`
+	Direction string      `json:"direction,omitempty"`
 	// Ids of nodes whose children start folded. Once the person folds or unfolds one, the app keeps their choice for
 	// this key.
 	Folded []string `json:"folded,omitempty"`
@@ -2973,6 +2989,13 @@ func (v Component) MarshalJSON() ([]byte, error) {
 // ComponentSince is the UI version that brought each type.
 var ComponentSince = map[string]int{"text": 1, "metric": 1, "progress": 1, "row": 1, "button": 1, "link": 1, "field": 1, "divider": 1, "chart": 2, "stat_grid": 2, "segmented": 2, "markdown": 3, "table": 3, "empty": 3, "loading": 3, "html": 4, "header": 4, "breadcrumb": 4, "file_tree": 4, "code": 4, "diff": 4, "comment_thread": 4, "composer": 4, "image": 6, "grid": 6, "carousel": 6, "graph": 10, "scene": 11, "map": 12, "cell_strip": 14, "matrix_grid": 14, "diagram": 14, "formula": 14, "control_bar": 14}
 
+type TableCellStyle struct {
+	Row   int    `json:"row"`
+	Col   int    `json:"col"`
+	Tone  string `json:"tone,omitempty"`
+	Badge *Badge `json:"badge,omitempty"`
+}
+
 // GraphNode: one node of a graph (UI version 10): a box with a title, a state line, a badge, an icon and a progress
 // bar, in tone's role color or color's named color (never both), with optional timing and inspector details.
 type GraphNode struct {
@@ -3009,8 +3032,22 @@ type GraphNodeLink struct {
 
 // GraphEdge: an edge from one node to another (UI version 10): from is the parent, to the child.
 type GraphEdge struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Label string `json:"label,omitempty"`
+	Tone  string `json:"tone,omitempty"`
+}
+
+type GraphStepEdge struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+type GraphStep struct {
+	Title  string          `json:"title"`
+	Detail string          `json:"detail,omitempty"`
+	Nodes  []string        `json:"nodes,omitempty"`
+	Edges  []GraphStepEdge `json:"edges,omitempty"`
 }
 
 // GraphLayout: tree (the default): every node has at most one parent, children under it, a parent centred over its
@@ -5569,10 +5606,14 @@ type ConnectorToolImage struct {
 	Caption string `json:"caption,omitempty"`
 }
 
-// ConnectorAction: A write as the card names it: visible says who will see it.
+// ConnectorAction: A write as the card names it: visible says who will see it, and format how the card draws its
+// text.
 type ConnectorAction struct {
 	Name    string `json:"name,omitempty"`
 	Visible string `json:"visible,omitempty"`
+	// "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty
+	// or any other value: the text as written.
+	Format string `json:"format,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -6027,9 +6068,13 @@ type ConnectorInboxThing struct {
 	// An event's own state, kept and handed back by the hub as it is.
 	Meta          json.RawMessage         `json:"meta,omitempty"`
 	Parent        *ConnectorThingParent   `json:"parent,omitempty"`
-	OwnerPromise  *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
-	OwnerResponse *ConnectorOwnerResponse `json:"owner_response,omitempty"`
-	Channel       *ConnectorThingChannel  `json:"channel,omitempty"`
+	ReleaseEntity *ConnectorReleaseEntity `json:"release_entity,omitempty"`
+	// Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery
+	// ledgers.
+	ReleaseLegacyThreads []string                `json:"release_legacy_threads,omitempty"`
+	OwnerPromise         *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
+	OwnerResponse        *ConnectorOwnerResponse `json:"owner_response,omitempty"`
+	Channel              *ConnectorThingChannel  `json:"channel,omitempty"`
 }
 
 // ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
@@ -6184,6 +6229,22 @@ type ConnectorThingGroup struct {
 	New   []string `json:"new"`
 }
 
+// ConnectorReleaseID: the original provider release identifier, kept as a string: leading zeroes and values larger
+// than a JavaScript integer are preserved.
+type ConnectorReleaseID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorReleaseID) String() string { return string(v) }
+
+// ConnectorReleaseEntity: A verified release identity. All four nonempty strings participate in identity; scope is
+// the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
+type ConnectorReleaseEntity struct {
+	Platform string             `json:"platform"`
+	Site     string             `json:"site"`
+	Scope    string             `json:"scope"`
+	ID       ConnectorReleaseID `json:"id"`
+}
+
 // ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding
 // Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).
 type ConnectorThingParent struct {
@@ -6332,9 +6393,14 @@ type ConnectorArchiveChat struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// The selection's kind rules match dm, group, bot, official (an official or service account) and system (the
-	// service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule.
-	Kind  string `json:"kind"`
-	Topic bool   `json:"topic,omitempty"`
+	// service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat
+	// source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr,
+	// subscription…), which match no kind rule and keep the pre-selection full archive.
+	Kind string `json:"kind"`
+	// The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind
+	// says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out.
+	Bot   bool `json:"bot,omitempty"`
+	Topic bool `json:"topic,omitempty"`
 	// The owner muted it (a source's automatic muting of large groups included).
 	Muted bool `json:"muted,omitempty"`
 	// The owner folded it away (a chat box, folded groups).
@@ -7949,8 +8015,10 @@ type LeaderReportEvent struct {
 // status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content
 // filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal);
 // timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after
-// one more try; data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed;
-// data ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).
+// one more try; data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept
+// image input; data ModelImageInputUnsupported: retry without images or pick a vision-capable model);
+// model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each
+// did; a single candidate that fails answers with its own code and data).
 const (
 	ModelErrorCodeInvalidParams         = "invalid_params"
 	ModelErrorCodeAssistantOffline      = "assistant_offline"
@@ -7961,15 +8029,54 @@ const (
 	ModelErrorCodeTimeout               = "timeout"
 	ModelErrorCodeInvalidOutput         = "invalid_output"
 	ModelErrorCodeModelCandidatesFailed = "model_candidates_failed"
+	ModelErrorCodeImageInputUnsupported = "image_input_unsupported"
 )
 
 // ModelErrorCodes are the values of ModelErrorCode, in order.
-var ModelErrorCodes = []string{"invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"}
+var ModelErrorCodes = []string{"invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"}
 
-// ModelMessage: one turn of the conversation: the user's, or the model's earlier answer.
+// ModelContentPartType: the kind of a structured content block in a ModelMessage: plain text or inline base64 image.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelContentPartType string
+
+const (
+	ModelContentPartTypeText  ModelContentPartType = "text"
+	ModelContentPartTypeImage ModelContentPartType = "image"
+)
+
+// ModelContentPartTypes are the values of ModelContentPartType, in order.
+var ModelContentPartTypes = []ModelContentPartType{ModelContentPartTypeText, ModelContentPartTypeImage}
+
+// Valid reports whether v is one of ModelContentPartTypes.
+func (v ModelContentPartType) Valid() bool {
+	switch v {
+	case ModelContentPartTypeText, ModelContentPartTypeImage:
+		return true
+	}
+	return false
+}
+
+// ModelImageMimeType: MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or
+// image/gif).
+// It is free text, not a closed set of values.
+type ModelImageMimeType string
+
+// ModelContentPart: one structured content block of a ModelMessage: type "text" carries text; type "image" carries
+// mime_type and base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).
+type ModelContentPart struct {
+	Type        ModelContentPartType `json:"type"`
+	Text        string               `json:"text,omitempty"`
+	MimeType    ModelImageMimeType   `json:"mime_type,omitempty"`
+	ImageBase64 string               `json:"image_base64,omitempty"`
+}
+
+// ModelMessage: one turn of the conversation: the user's, or the model's earlier answer. Provide content (plain
+// text), parts (structured text/image blocks), or both (content is prepended as a leading text block). Image parts
+// are allowed only on user turns.
 type ModelMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string             `json:"role"`
+	Content string             `json:"content,omitempty"`
+	Parts   []ModelContentPart `json:"parts,omitempty"`
 }
 
 // Values of ModelRole.
@@ -8082,6 +8189,12 @@ type ModelRefusal struct {
 	// The upstream's reason: refusal (a refusal stop or part) or content_filter.
 	StopReason string     `json:"stop_reason,omitempty"`
 	Usage      ModelUsage `json:"usage"`
+}
+
+// ModelImageInputUnsupported: the data of image_input_unsupported: which model does not accept image input and why.
+type ModelImageInputUnsupported struct {
+	Model  string `json:"model"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type ModelChannelDescribeParams struct {
@@ -8429,18 +8542,22 @@ type AssistantEntryDecision struct {
 }
 
 type AssistantLedgerEntry struct {
-	ID          string                  `json:"id"`
-	Type        string                  `json:"type"`
-	Text        string                  `json:"text"`
-	Quote       string                  `json:"quote"`
-	Source      AssistantEntrySource    `json:"source"`
-	RelayedVia  []string                `json:"relayed_via"`
-	Scope       AssistantEntryScope     `json:"scope"`
-	At          time.Time               `json:"at"`
-	ExpiresAt   json.RawMessage         `json:"expires_at"`
-	Supersedes  string                  `json:"supersedes"`
-	Trust       string                  `json:"trust"`
-	Status      string                  `json:"status"`
+	ID         string               `json:"id"`
+	Type       string               `json:"type"`
+	Text       string               `json:"text"`
+	Quote      string               `json:"quote"`
+	Source     AssistantEntrySource `json:"source"`
+	RelayedVia []string             `json:"relayed_via"`
+	Scope      AssistantEntryScope  `json:"scope"`
+	At         time.Time            `json:"at"`
+	ExpiresAt  json.RawMessage      `json:"expires_at"`
+	Supersedes string               `json:"supersedes"`
+	Trust      string               `json:"trust"`
+	Status     string               `json:"status"`
+	// The publisher. Reserved values are "user" (the owner, including an owner write on the extension's app screen),
+	// "agent", "import" and the legacy managed-rulebook curator id. A managed factbook self-write is stamped by the hub
+	// with the calling extension's authenticated id (the manifest id, a lowercase slug of at most 32 characters); the
+	// request cannot assert or override it.
 	By          string                  `json:"by"`
 	Tag         []string                `json:"tag"`
 	Decision    *AssistantEntryDecision `json:"decision,omitempty"`
@@ -8448,11 +8565,15 @@ type AssistantLedgerEntry struct {
 	OriginSpace string                  `json:"origin_space"`
 	Category    []string                `json:"category"`
 	Rule        *AssistantEntryRule     `json:"rule,omitempty"`
+	// The structured part of a managed factbook entry (type "fact"). Its book is mirrored as the tag factbook:<book>.
+	Fact *AssistantFactEntry `json:"fact,omitempty"`
 }
 
 type AssistantEntriesParams struct {
-	After  string                     `json:"after,omitempty"`
-	Limit  int                        `json:"limit,omitempty"`
+	After string `json:"after,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+	// Optional publisher filter: one of the reserved values "user", "agent", "enkeep", "import", or the authenticated
+	// extension id that wrote managed factbook entries (a lowercase slug).
 	By     string                     `json:"by,omitempty"`
 	Trust  string                     `json:"trust,omitempty"`
 	Status string                     `json:"status,omitempty"`
@@ -8484,6 +8605,58 @@ type AssistantEntryRule struct {
 	UntilCondition string `json:"until_condition,omitempty"`
 	SupersedeNote  string `json:"supersede_note,omitempty"`
 	ProvenanceNote string `json:"provenance_note,omitempty"`
+}
+
+// AssistantFactValidTime: the optional validity-time block of a managed fact entry (vt). f/t are open or closed
+// interval endpoints as YYYY, YYYY-MM or YYYY-MM-DD; p is the precision (day, month, year or unknown); b is the time
+// basis (stated, event, calendar or observed). The hub stores and mirrors the block without interpreting it.
+type AssistantFactValidTime struct {
+	F string `json:"f,omitempty"`
+	T string `json:"t,omitempty"`
+	P string `json:"p,omitempty"`
+	B string `json:"b,omitempty"`
+}
+
+// AssistantFactKind: the extension-defined category of a managed fact entry (AssistantFactEntry.kind). Free text, not
+// a closed set: the hub holds no fact ontology and unknown categories pass through.
+// It is free text, not a closed set of values.
+type AssistantFactKind string
+
+// AssistantFactEntry: the structured part of a managed factbook entry (type fact). It mirrors one slot event of a
+// managed factbook the owner set up in assistant.factbooks; the book is mirrored as the tag factbook:<book>. All
+// fields are bounded strings (or the nested vt block); the hub validates shape and the book's write policy only and
+// holds no fact ontology or settlement rules. Unknown fields are rejected at the strict write boundary.
+type AssistantFactEntry struct {
+	// The managed factbook slug; required and slug-shaped, same rule as a rulebook slug.
+	Book string `json:"book"`
+	// The stable slot key within the book, for example a namespaced subject/predicate key.
+	Slot string            `json:"slot,omitempty"`
+	Kind AssistantFactKind `json:"kind,omitempty"`
+	// The slot value or event value as the extension publishes it.
+	Value string `json:"value,omitempty"`
+	// Optional qualification or qualifier that scopes the value.
+	Qual string                  `json:"qual,omitempty"`
+	Vt   *AssistantFactValidTime `json:"vt,omitempty"`
+	// Optional channel marker describing how the fact was observed.
+	Ch string `json:"ch,omitempty"`
+	// Event fingerprint / deduplication key of an append-only fact event.
+	Fp string `json:"fp,omitempty"`
+	// Optional version marker of the fact sub-structure.
+	Schema string `json:"schema,omitempty"`
+}
+
+// AssistantFactbookConfig: one managed factbook the owner set up (the assistant setting assistant.factbooks),
+// returned by assistant.rulebooks.list alongside rulebooks.
+type AssistantFactbookConfig struct {
+	Slug        string                  `json:"slug"`
+	Title       string                  `json:"title,omitempty"`
+	Description string                  `json:"description,omitempty"`
+	Scope       *AssistantRulebookScope `json:"scope,omitempty"`
+	// Owner opt-in: extensions holding the live assistant.entries.write grant may append and withdraw this book's fact
+	// entries. Default false.
+	ExtensionSelfWrite bool `json:"extension_self_write,omitempty"`
+	// Optional extension id allowlist; empty means every extension with the live grant may write.
+	AllowedExtensions []string `json:"allowed_extensions,omitempty"`
 }
 
 // AssistantRulebookScope: the scope a rulebook's entries are written with.
@@ -8573,12 +8746,17 @@ type AssistantRulebooksListParams struct {
 
 type AssistantRulebooksListResult struct {
 	Rulebooks []AssistantRulebookConfig `json:"rulebooks"`
+	// The managed factbooks the owner set up in assistant.factbooks; absent or empty when none.
+	Factbooks []AssistantFactbookConfig `json:"factbooks,omitempty"`
 }
 
-// AssistantEntriesWriteParams: assistant.entries.write (assistant.entries.write): one type rule entry of a registered
-// rulebook. replace_ids are active entries of the same rulebook it merges (each gets a superseded record);
-// expected_head_id must still be the newest entry of its chain; idempotency_key makes a repeat answer the first write
-// with deduplicated true.
+// AssistantEntriesWriteParams: assistant.entries.write (assistant.entries.write): one managed entry of a registered
+// managed book. A type rule entry with a rule part targets a registered rulebook and follows the rulebook writer
+// policy; a type fact entry with a fact part targets a registered factbook whose extension_self_write is on (and
+// whose allowed_extensions lists the caller when set) and is stored with by=<authenticated extension id>, trust
+// agent. replace_ids are active entries of the same book it merges (each gets a superseded record); expected_head_id
+// must still be the newest entry of its chain; idempotency_key makes a repeat answer the first write with
+// deduplicated true. Unknown fields anywhere in the entry, including fact and fact.vt, fail the strict decode.
 type AssistantEntriesWriteParams struct {
 	Entry          AssistantLedgerEntry     `json:"entry"`
 	OwnerUIToken   string                   `json:"owner_ui_token,omitempty"`
@@ -8597,7 +8775,9 @@ type AssistantEntriesWriteResult struct {
 }
 
 // AssistantEntriesWithdrawParams: assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark
-// wrong one active rule of a registered rulebook, with a reason.
+// wrong one active managed entry of a registered rulebook or factbook, with a reason. Rule withdrawals keep the
+// reason in rule.supersede_note; fact withdrawals keep it on the withdrawal record's text. The same book, grant and
+// self-write checks as the write apply.
 type AssistantEntriesWithdrawParams struct {
 	ID             AssistantLedgerEntryID       `json:"id"`
 	Status         AssistantEntryWithdrawStatus `json:"status"`
@@ -8620,6 +8800,8 @@ type AssistantEntriesChangedEvent struct {
 	Status   string `json:"status"`
 	// The managed rulebook of the changed entry; absent for any other entry.
 	Rulebook string `json:"rulebook,omitempty"`
+	// The managed factbook of the changed fact entry; absent for any other entry.
+	Factbook string `json:"factbook,omitempty"`
 }
 
 // AssistantEventSeverity: how much the user should care. info: tell them only if it matters to what they are doing;
@@ -11969,9 +12151,12 @@ var newDef = map[string]func() any{
 	"View":                           func() any { return new(View) },
 	"Section":                        func() any { return new(Section) },
 	"Component":                      func() any { return new(Component) },
+	"TableCellStyle":                 func() any { return new(TableCellStyle) },
 	"GraphNode":                      func() any { return new(GraphNode) },
 	"GraphNodeLink":                  func() any { return new(GraphNodeLink) },
 	"GraphEdge":                      func() any { return new(GraphEdge) },
+	"GraphStepEdge":                  func() any { return new(GraphStepEdge) },
+	"GraphStep":                      func() any { return new(GraphStep) },
 	"SceneCamera":                    func() any { return new(SceneCamera) },
 	"SceneShape":                     func() any { return new(SceneShape) },
 	"SceneLabel":                     func() any { return new(SceneLabel) },
@@ -12151,6 +12336,7 @@ var newDef = map[string]func() any{
 	"ConnectorTag":                   func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":            func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":            func() any { return new(ConnectorThingGroup) },
+	"ConnectorReleaseEntity":         func() any { return new(ConnectorReleaseEntity) },
 	"ConnectorThingParent":           func() any { return new(ConnectorThingParent) },
 	"ConnectorInboxReply":            func() any { return new(ConnectorInboxReply) },
 	"ConnectorInboxMention":          func() any { return new(ConnectorInboxMention) },
@@ -12290,6 +12476,7 @@ var newDef = map[string]func() any{
 	"TodoDecisionEvent":              func() any { return new(TodoDecisionEvent) },
 	"LeaderChangedEvent":             func() any { return new(LeaderChangedEvent) },
 	"LeaderReportEvent":              func() any { return new(LeaderReportEvent) },
+	"ModelContentPart":               func() any { return new(ModelContentPart) },
 	"ModelMessage":                   func() any { return new(ModelMessage) },
 	"ModelCompleteParams":            func() any { return new(ModelCompleteParams) },
 	"ModelUsage":                     func() any { return new(ModelUsage) },
@@ -12300,6 +12487,7 @@ var newDef = map[string]func() any{
 	"ModelPause":                     func() any { return new(ModelPause) },
 	"ModelInvalidOutput":             func() any { return new(ModelInvalidOutput) },
 	"ModelRefusal":                   func() any { return new(ModelRefusal) },
+	"ModelImageInputUnsupported":     func() any { return new(ModelImageInputUnsupported) },
 	"ModelChannelDescribeParams":     func() any { return new(ModelChannelDescribeParams) },
 	"ModelChannelEndpointSpec":       func() any { return new(ModelChannelEndpointSpec) },
 	"ModelChannelDiscoverSpec":       func() any { return new(ModelChannelDiscoverSpec) },
@@ -12329,6 +12517,9 @@ var newDef = map[string]func() any{
 	"AssistantEntriesParams":         func() any { return new(AssistantEntriesParams) },
 	"AssistantEntriesResult":         func() any { return new(AssistantEntriesResult) },
 	"AssistantEntryRule":             func() any { return new(AssistantEntryRule) },
+	"AssistantFactValidTime":         func() any { return new(AssistantFactValidTime) },
+	"AssistantFactEntry":             func() any { return new(AssistantFactEntry) },
+	"AssistantFactbookConfig":        func() any { return new(AssistantFactbookConfig) },
 	"AssistantRulebookScope":         func() any { return new(AssistantRulebookScope) },
 	"AssistantRulebookAudience":      func() any { return new(AssistantRulebookAudience) },
 	"AssistantRulebookWriters":       func() any { return new(AssistantRulebookWriters) },

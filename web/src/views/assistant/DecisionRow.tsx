@@ -6,11 +6,12 @@
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
+import { cardOffer } from "../../lib/card-actions";
 import { openTask } from "../../lib/handoff";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useId, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
-import { EvidenceLink } from "./EvidenceLink";
+import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
 import { clock, when } from "../../lib/format";
@@ -19,13 +20,16 @@ import { hubHas, refreshTodos, useStore } from "../../lib/store";
 import { askOptions, type AskResponse, type Todo, type TodoAsk } from "../../lib/todos";
 import { parseTodoDecisionOutsideKind } from "../../lib/todo-board-wire";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { CardHead } from "../../ui/CardHead";
+import { Button, cx, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { useClamped } from "../../ui/use-clamped";
 import type { MenuItem } from "../../ui/menu-model";
 import { RecommendedTag } from "../../ui/RecommendedTag";
 import { BriefingMark } from "./BriefingMark";
+
+const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
 /** Where answering the round stands: not yet, being sent, or answered (with what the row then says). */
 type Answering = { state: "idle" } | { state: "busy"; key: string } | { state: "done"; text: string };
@@ -110,7 +114,12 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const [blocker, setBlocker] = useState<Blocker>();
   const replyId = useId();
   const todoAsks = useStore((s) => hubHas(s.features, "todo_asks"));
-  const replyTarget = decisionReplyTarget(todo, ask, todoAsks);
+  const secondOpinionOn = useStore((s) => hubHas(s.features, "module.second-opinion"));
+  const secondOpinionTarget = `${todo.id}:${ask.asked_at}`;
+  const [secondOpinionOpenKey, setSecondOpinionOpenKey] = useState<string | null>(null);
+  const secondOpinionOpen = secondOpinionOpenKey === secondOpinionTarget;
+  // an answer of one's own where the hub offers it (`card.actions`, #24222); a hub before #24104 offers it wherever it can go
+  const replyTarget = cardOffer(ask.card, "write_other", true).offered ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   // Admit one answer synchronously, before React disables the other buttons.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
@@ -196,23 +205,15 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   }, [todo.id, ask.asked_at]);
   const questionClamp = useClamped<HTMLParagraphElement>(expanded, "y", question);
   const canExpand = expanded || questionClamp.cut || Boolean(detail || source.length || ask.background || followUp);
+  const hasLinks = Boolean(ask.link || ask.links?.length);
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("flex min-w-0 flex-col gap-1.5 px-3 py-2.5", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
-      {!hideTitle && (
-        <div className="flex min-w-0 items-center gap-1.5 text-label text-ink-2">
-          <span className="flex shrink-0 items-center gap-1 font-semibold text-status-needs-ink">
-            <Icon name="hand" size={13} className="shrink-0" />
-            {t("assistant-tasks.review_needs_user")}
-          </span>
-          <span aria-hidden className="shrink-0 text-ink-3">·</span>
-          <button type="button" onClick={open} className="block min-w-0 flex-1 truncate text-left hover:underline" title={t("assistant-brief.open_row", { title: todo.title })}>
-            {todo.title}
-          </button>
-        </div>
-      )}
+      {/* the shell every waiting card has (card audit P1): what it waits on you for and the task, on one line (the task
+          is what the question is about, so it is cut when long), then the question */}
+      {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} />}
       <p ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere]${expanded ? "" : " line-clamp-2"}`}>
         {question}
       </p>
@@ -245,9 +246,9 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           <span className="text-label leading-snug whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{followUp}</span>
         </div>
       )}
-      {(ask.link || mark || canExpand) && (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <EvidenceLink link={ask.link} todoId={todo.id} chip={dock ? "field" : "surface"} />
+      {(hasLinks || mark || canExpand) && (
+        <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <EvidenceLinks ask={ask} todoId={todo.id} chip={dock ? "field" : "surface"} />
           {mark && (
             <span data-decision-mark={ask.why_owner} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-label font-medium text-orange">
               <Icon name={ask.why_owner === "irreversible" ? "warning" : "users"} size={12} className="shrink-0" />
@@ -279,6 +280,27 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
             <Button tone="secondary" onClick={() => navigate({ name: "session", mid: blocker.mid!, sid: blocker.sid!, view: "term" })} className="shrink-0">
               {t("assistant-decisionrow.open_terminal")}
             </Button>
+          )}
+        </div>
+      )}
+      {secondOpinionOn && answering.state !== "done" && !replyDone && (
+        <div data-decision-second-opinion className="flex min-w-0 flex-col gap-1.5">
+          {!secondOpinionOpen ? (
+            <div className="flex items-center">
+              <Button tone="quiet" disabled={disabled} onClick={() => setSecondOpinionOpenKey(secondOpinionTarget)} className="whitespace-nowrap">
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            </div>
+          ) : (
+            <Suspense fallback={<Loading />}>
+              <SecondOpinionPanel
+                key={secondOpinionTarget}
+                kind="decision"
+                decision={{ todo, ask }}
+                manager={todo.manager}
+                onClose={() => setSecondOpinionOpenKey(null)}
+              />
+            </Suspense>
           )}
         </div>
       )}

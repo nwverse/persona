@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,9 +43,9 @@ func TestDayRecapClockIsTheEveningRoutines(t *testing.T) {
 	if h, m := s.eveningClock(); h != 19 || m != 15 {
 		t.Fatalf("off %d:%d", h, m)
 	}
-	sc, _ := s.lockedSchedule(context.Background())
-	sc.tasks = slices.DeleteFunc(sc.tasks, func(t Task) bool { return t.ID == "evening" })
-	sc.mu.Unlock()
+	sc, _ := s.schedule().LockedSchedule(context.Background())
+	sc.Tasks = slices.DeleteFunc(sc.Tasks, func(t schedule.Task) bool { return t.ID == "evening" })
+	sc.Mu.Unlock()
 	if h, m := s.eveningClock(); h != -1 || m != -1 {
 		t.Fatalf("without one %d:%d", h, m)
 	}
@@ -1001,7 +1002,8 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft.s.titleFixed("mac", sid, started, titleMeeting, "Design review")
 	ft.s.originSet(ctx, "mac", "agent", OriginTask, "task1", "")
 	rows := map[string]proto.Session{}
-	for _, sess := range ft.s.decoratedUnarchived("mac") {
+	list, _ := ft.s.decoratedUnarchived("mac", true)
+	for _, sess := range list {
 		rows[sess.SessionID] = sess
 	}
 	if r := rows[sid]; !r.Assistant || r.Origin != OriginMeeting || r.OriginRef != meetingRec || !strings.Contains(r.Title, "Design review") {

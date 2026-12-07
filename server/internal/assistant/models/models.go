@@ -58,10 +58,13 @@ type ModelProvider struct {
 	HasKey          bool                    `json:"has_key,omitempty"`
 	PermissionModes proto.PermissionModeSet `json:"permission_modes,omitempty"`
 	Models          []proto.ProviderModel   `json:"models,omitempty"`
-	ModelAliases    map[string]string       `json:"model_aliases,omitempty"`
-	Status          string                  `json:"status,omitempty"`
+	// ModelEfforts are exact API capabilities known to the request encoder. They can be used before discovery.
+	ModelEfforts map[string][]string `json:"model_efforts,omitempty"`
+	ModelAliases map[string]string   `json:"model_aliases,omitempty"`
+	Status       string              `json:"status,omitempty"`
 	// Internal provenance for model.run, assistant, and inbox compatibility checks (never serialized).
 	builtinCompanion         bool
+	companionMachines        []string
 	modelRunMachines         []string
 	assistantMachines        []string
 	assistantCheckedMachines []string
@@ -121,7 +124,7 @@ func (p ModelPurpose) LaunchForm() string {
 		switch id {
 		case "assistant", "schedule", "inbox.agent", "lark.agent":
 			return "headless"
-		case "agent.new":
+		case "agent.new", PurposeReviewCode:
 			return "engine"
 		}
 		if strings.HasPrefix(id, "task.") {
@@ -135,9 +138,9 @@ var ModelCategoryIDs = []string{"assistant", "agent.new", "kb", "inbox.triage", 
 
 // The catalog also includes the uses set apart from their category: the opt-in overrides of Agents (agentsOverride),
 // in the order of Agents' uses, then the background supervisor's (#5806), then the In-meeting conversation's and
-// Meeting minutes' (#7980), last so the rows the apps drew before each was listed keep their order; category-default
-// assignment and model profiles must not write them.
-var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain)
+// Meeting minutes' (#7980), then Main chat and Code review (review.code), last so the rows the apps drew before each
+// was listed keep their order; category-default assignment and model profiles must not write them.
+var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
 
 // AgentsOverride: a use of Agents the user may set apart, the AI twin (#4232) or Lark /agent. With nothing saved it
 // follows Agents; every other use follows its category only.
@@ -194,6 +197,10 @@ const (
 	PurposeSupervise = "assistant.supervise"
 	// PurposeTimelineImportance judges a chat timeline's highlights (assistant/views/timeline_importance.go).
 	PurposeTimelineImportance = "timeline.importance"
+	// PurposeReviewCode is the opt-in model purpose for independent code reviews.
+	PurposeReviewCode = "review.code"
+	// PurposeReviewPlan is the opt-in direct-API model purpose for second opinions on plans and decisions.
+	PurposeReviewPlan = "review.plan"
 )
 
 // ModelPurposes are the uses; Name, Group and Uses hold catalog names (assistant-models), read in a language by
@@ -259,6 +266,10 @@ var ModelPurposes = []ModelPurpose{
 	// The room conversation of a recorded meeting (meeting_room.go, #7980): the main chat's launcher, model and effort
 	// until it is given its own, Claude Code only and never a runtime (models_room.go).
 	{ID: kb.PurposeMeetingRoom, Group: "group_assistant", Kind: "launcher", Parent: "assistant"},
+	// Independent code reviews: opt-in launcher purpose, cross-machine and read-only compatible only.
+	{ID: PurposeReviewCode, Group: "group_agents", Kind: "launcher", Uses: []modelUse{{Name: "use_review_code"}}},
+	// Plan & decision second opinion: opt-in direct-API purpose, empty means disabled (never falls back to legacy.ai).
+	{ID: PurposeReviewPlan, Group: "group_agents", Kind: "api", Uses: []modelUse{{Name: "use_review_plan"}}},
 }
 
 // OwnModelRecord: a use under a category that keeps a record of its own, so it can be set apart from the category:
@@ -456,7 +467,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 		if p.ID == id {
 			p = p.Localized(l)
 			p.CategoryID = ModelCategoryID(id)
-			if p.Kind == "launcher" && p.ID != "agent.new" {
+			if p.Kind == "launcher" && p.ID != "agent.new" && p.ID != PurposeReviewCode {
 				p.MachineID = c.host.Settings(ctx).machineID
 			}
 			if p.ID == "inbox.agent" {
@@ -566,7 +577,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 		if apiName == "" {
 			apiName = "messages"
 		}
-		out = append(out, ModelProvider{ID: x.id, Name: x.name, Kind: "api", API: apiName, ChatEffort: apiName == "chat", Model: c.Model, HasKey: c.APIKeyFile != "" || c.APIKey != ""})
+		out = append(out, ModelProvider{ID: x.id, Name: x.name, Kind: "api", API: apiName, ChatEffort: apiName == "chat", Model: c.Model, HasKey: c.APIKeyFile != "" || c.APIKey != "", ModelEfforts: ai.KnownConnectionEfforts(c.BaseURL, apiName)})
 	}
 	for _, v := range s.launcherViewsOf(ctx, launchers) {
 		kind := v.Kind
@@ -596,7 +607,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: Mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

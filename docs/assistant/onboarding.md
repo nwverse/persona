@@ -248,7 +248,7 @@ Failures are cards, never toasts:
 - **Computer asleep / offline**: "Your MacBook is offline, possibly asleep. Open the lid to continue." Do not describe this as failure to connect to hub (Android currently does).
 - **Model errors**: Claude Code's synthesized replies such as "Not logged in" and "Invalid API key" no longer appear as ordinary bubbles. Show a "Model not connected: not logged in / incorrect key" card + "Fix it." Add `Not logged in` to `APIErrorMarkers` (`assistantwire/handler.go:123-124`); use the existing `user` for `turn_error_kind` (`proto/session.go:271-275`; `auth` is a health-check category, not a turn kind). `CutOff` also drives `TurnError` in hub's session list and scheduled-task / to-do handling (comment at `handler.go:118-122`), so this PR needs scheduled-task and to-do tests, not just a main-chat card.
 
-**Scheduled tasks**: new hubs enable a weekday 09:00 morning briefing by default (`assistant/schedule.go:212`); with zero computers, it will always fail. Change this to skip while readiness is not `full`, record "Skipped: computer or model setup is incomplete," and send no failure notification. Mention it in main chat before the first run after setup. Do not change the default itself; old hubs are unaffected.
+**Scheduled tasks**: new hubs enable a weekday 09:00 morning briefing by default (`assistant/schedule/schedule.go:212`); with zero computers, it will always fail. Change this to skip while readiness is not `full`, record "Skipped: computer or model setup is incomplete," and send no failure notification. Mention it in main chat before the first run after setup. Do not change the default itself; old hubs are unaffected.
 
 Differences and additions in the implementation (#4253, `assistant/schedule_ready.go`):
 
@@ -304,6 +304,10 @@ Extend Android's readiness checklist (`ReadinessScreen` / `ReadinessRecords.kt`,
 5. Phone-side items (notifications, background activity, local network, cellular-network test…; already exist).
 
 The checklist does not block entry: users can enter the main UI at any time, and the main-chat guidance card is a compact version of it. "Later" persists in Postgres (dismiss in 5.1); the full-page checklist then stops appearing, but the card still returns if readiness worsens.
+
+On Apple clients (#24089), the first readiness answer after pairing skips the full-page checklist when all four steps
+are done or skipped, or when the hub already records "Later". A later readiness dip leaves the user in the main UI.
+When the checklist opens with unfinished steps, it stays open through completion so the user can tap **Get started**.
 
 #### Rewriting empty states
 

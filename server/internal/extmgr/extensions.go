@@ -166,12 +166,13 @@ type hubExtension struct {
 	// proxyTransport is proxy's: closeIdle closes its idle connections.
 	proxyTransport *http.Transport
 
-	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
-	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
-	conns   []*proc.Conn // its connectors
-	links   []*proc.Link // theirs, to proc
-	status  string       // when proc is nil
-	err     string
+	pending   bool // made before the plugins start (newExtensions): startExtensions runs it
+	builtinUI func(context.Context, extension.UIParams) *extension.View
+	proc      *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
+	conns     []*proc.Conn // its connectors
+	links     []*proc.Link // theirs, to proc
+	status    string       // when proc is nil
+	err       string
 
 	// gateCommands are the commands of its assistant gates (the gate files' command), read when it starts, for an enabled
 	// extension without a problem whether or not it runs a program (the ones assistantGates reads): which writes the
@@ -599,6 +600,13 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		return directUsageKeyNeedsURL(p, name, config)
 	}
 	reg.SettingsCheck = ps.settingsCheck // settings_check (extension_settings_check.go)
+	// The official imessage package is the built-in Messages connector's hand-off successor with the same inbox
+	// admission (its Inbox items enter through the host's built-in path, not extension triage), and its manifest
+	// carries only the machines setting by the hand-off shape; exempt that verified official-market package from the
+	// generic triage_rules install gate. The exemption is source- and slot-aware (imessageTriageRulesExempt): the
+	// id/shape alone is not proof of admission, so a dev directory, browser upload, remote plugin or private-market
+	// package with the same shape keeps the gate.
+	reg.TriageRulesExempt = imessageTriageRulesExempt
 	var own []string
 	for _, c := range h.connectors.All() {
 		if !slices.Contains(connector.MigratableConnectors, c.ID()) { // a plugin may take these over (connectors_migrate.go)
@@ -626,8 +634,14 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if m := imessageManifest(h); m != nil { // which Mac's Messages (imessage_extension.go); none without the module
 		if err := reg.AddBuiltin(m, "", false); err != nil {
 			h.logf("plugin imessage: %v", err)
+		} else {
+			// #16271: the official imessage package may take this row over (catalog upgrade, rollback and orphan
+			// adoption as for volc/voice); a node that announces builtin_handoffs runs the package's reader instead of
+			// the compiled-in one.
+			reg.AllowBuiltinHandoff(imessageExtensionID)
 		}
 	}
+	h.addCacheMonitor(reg)
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
 	h.addVolcExtension(ctx, reg, store)  // `personad volc`, off until the owner turns it on (volc_extension.go)
 	// The rows of a module an installed extension may supply wait unread while nothing may serve them: a built-in's
@@ -1018,6 +1032,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		l := ps.h.contextLang(ctx)
 		hp.status, hp.err = extensionNeedsSetup, i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))})
 	case p.Manifest.Runtime == nil:
+		hp.builtinUI = ps.cacheMonitorUI(p)
 		hp.status = host.StateRunning // nothing to run: its declarations are in effect
 	default:
 		spec, err := ps.spec(ctx, p, hp)

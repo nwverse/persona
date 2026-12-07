@@ -190,6 +190,8 @@ func (h *fakeHost) DayRecap() modapi.DayRecapPort              { return nil }
 func (h *fakeHost) Prompts() modapi.PromptPort                 { return nil }
 func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort      { return h.port }
 func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort { return nil }
+func (h *fakeHost) SecondOpinion() modapi.SecondOpinionPort    { return nil }
+func (h *fakeHost) WebPublish() modapi.WebPublishPort          { return nil }
 
 func (p *fakePort) read() error {
 	p.mu.Lock()

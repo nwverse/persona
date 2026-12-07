@@ -3,11 +3,10 @@ package assistant
 import (
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// Wording of an interaction and how it was answered, shared by the cards, the briefing and the asks (moved out of feishu_cards.go, #13404).
 
 // cmpOr is s, or fallback when s is blank. The models component keeps its own (#23574).
 func cmpOr(s, fallback string) string {
@@ -21,13 +20,18 @@ func cmpOr(s, fallback string) string {
 // terminal last.
 func interactionText(ix proto.Interaction) string {
 	parts := []string{ix.Summary}
+	if ix.Delegate != nil {
+		for _, link := range ix.Delegate.Links {
+			parts = append(parts, link.Label, link.URL)
+		}
+	}
 	for _, q := range ix.Questions {
 		parts = append(parts, q.Header, q.Question)
 		for _, o := range q.Options {
 			parts = append(parts, o.Label, o.Description)
 		}
 	}
-	parts = append(parts, ix.Plan, ix.Reason, ix.EditableText, ix.ReviewReport)
+	parts = append(parts, ix.Plan, ix.Reason, ix.EditableText, ix.ReviewReport, wire.ContextViewPolicyText(ix.ContextView))
 	for _, o := range ix.SenderOptions {
 		parts = append(parts, o.Label, o.Detail, o.UnavailableReason, o.Hint)
 	}

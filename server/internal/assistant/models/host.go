@@ -10,7 +10,6 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -27,6 +26,9 @@ import (
 // package"). The root's models_wire.go implements it.
 type Host interface {
 	platform.Base
+	platform.Routes
+	platform.SessionLookup
+	platform.Request
 
 	// AdmissionLauncherGroups is Service.admissionLauncherGroups.
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
@@ -52,8 +54,6 @@ type Host interface {
 	FleetOn() bool
 	// GatewayPool is Service.gatewayPool.
 	GatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool)
-	// Handle is Service.handle.
-	Handle(pattern string, fn http.HandlerFunc)
 	// LauncherNow is Service.launcherNow.
 	LauncherNow(ctx context.Context) string
 	// LogicalAdapterPick is Service.logicalAdapterPick.
@@ -78,8 +78,6 @@ type Host interface {
 	NameDesktopStart(machine string, started assistantwire.StartedSession)
 	// NewLinkedTodo is Service.newLinkedTodo.
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	// NodeSession is Service.nodeSession.
-	NodeSession(machine string, id string) (proto.Session, bool)
 	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
 	// OrcaChatDefault is Service.orcaChatDefault.
@@ -94,8 +92,6 @@ type Host interface {
 	PlacementReason(ctx context.Context, key string)
 	// ProfileChanged is Service.ProfileChanged.
 	ProfileChanged(p0 context.Context)
-	// RequestLang is Service.requestLang.
-	RequestLang(r *http.Request) i18n.Lang
 	// SameMachine is Service.sameMachine.
 	SameMachine(a string, b string) bool
 	// SavedEffectiveLauncher is Service.savedEffectiveLauncher.
@@ -133,8 +129,6 @@ type Host interface {
 
 	// LimitOfTurn is the root's limitOfTurn: sess's latest turn error decorated with what it says of a usage limit.
 	LimitOfTurn(sess proto.Session) proto.Session
-	// UsageLimitReset is the root's usageLimitReset: when the usage limit that ended sess's turn resets, if known.
-	UsageLimitReset(sess proto.Session) (time.Time, bool)
 	// LatestTurnError is the root's latestTurnError: sess's turn error and its kind, whatever its state now.
 	LatestTurnError(sess proto.Session) (text, kind string)
 	// MissingCode is the root's missingCode: the start refusal's code a launcher error reads as, "" else.

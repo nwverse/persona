@@ -129,11 +129,13 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 	var out []LauncherView
 	checkedMachines := []string{}
 	agyAssistantMachines := []string{}
+	agyCompanionMachines := []string{}
 	agyInboxMachines := []string{}
 	agyGuestMachines := []string{}
 	for _, m := range zshrc {
 		hasOwnCatalog := false
 		hasAgyAssistant := false
+		hasAgyCompanion := false
 		hasAgyInbox := false
 		hasAgyGuest := false
 		for _, l := range m.Launchers {
@@ -141,13 +143,18 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 			if src != "persona" && src != "builtin" {
 				hasOwnCatalog = true
 			}
-			if l.Agent == "agy" && l.Assistant {
-				hasAgyAssistant = true
-				if l.BuiltinCompanion && l.InboxPolicy {
-					hasAgyInbox = true
+			if l.Agent == "agy" {
+				if l.BuiltinCompanion || src == proto.HostAgy {
+					hasAgyCompanion = true
 				}
-				if l.GuestIsolation {
-					hasAgyGuest = true
+				if l.Assistant {
+					hasAgyAssistant = true
+					if l.BuiltinCompanion && l.InboxPolicy {
+						hasAgyInbox = true
+					}
+					if l.GuestIsolation {
+						hasAgyGuest = true
+					}
 				}
 			}
 		}
@@ -156,6 +163,9 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 		}
 		if hasAgyAssistant && !slices.Contains(agyAssistantMachines, m.MachineID) {
 			agyAssistantMachines = append(agyAssistantMachines, m.MachineID)
+		}
+		if hasAgyCompanion && !slices.Contains(agyCompanionMachines, m.MachineID) {
+			agyCompanionMachines = append(agyCompanionMachines, m.MachineID)
 		}
 		if hasAgyInbox && !slices.Contains(agyInboxMachines, m.MachineID) {
 			agyInboxMachines = append(agyInboxMachines, m.MachineID)
@@ -177,6 +187,7 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 			case "agy":
 				v.assistantCheckedMachines = slices.Clone(checkedMachines)
 				v.assistantMachines = slices.Clone(agyAssistantMachines)
+				v.companionMachines = slices.Clone(agyCompanionMachines)
 				// Managed agy is fail-closed for inbox.agent and meeting.room: it requires a scanned machine whose
 				// verified runtime explicitly advertises InboxPolicy / GuestIsolation.
 				v.inboxMachines = slices.Clone(agyInboxMachines)
@@ -328,14 +339,20 @@ func WithLauncherStartRead(ctx context.Context) context.Context {
 
 // known distinguishes an explicit node list (including []) from a missing/null catalog on an older node.
 func (c *Component) MachineLaunchersOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool, err error) {
-	var res MachineLauncherListing
-	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
-	start, _ := ctx.Value(launcherStartReadKey{}).(bool)
-	if err := c.readMachineLauncherListing(ctx, machine, launcherlist.ReadIn(host).WithRefresh(refresh).WithRetryFailed(start), &res); err != nil {
+	res, err := c.machineLauncherListing(ctx, machine, host)
+	if err != nil {
 		return nil, false, false, err
 	}
 	list, hostRuntime = c.MachineLaunchersFrom(ctx, machine, res, true)
 	return list, hostRuntime, res.Launchers != nil, nil
+}
+
+func (c *Component) machineLauncherListing(ctx context.Context, machine, host string) (MachineLauncherListing, error) {
+	var res MachineLauncherListing
+	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
+	start, _ := ctx.Value(launcherStartReadKey{}).(bool)
+	err := c.readMachineLauncherListing(ctx, machine, launcherlist.ReadIn(host).WithRefresh(refresh).WithRetryFailed(start), &res)
+	return res, err
 }
 
 // MachineLaunchersFrom is machine's list from res, its node's answer. ask: a provider's own-service rule may ask the
@@ -358,7 +375,7 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 		if (proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource) && !d.ExternalInventory {
 			continue // a historical snapshot never replaces the current node's enabled-source handshake
 		}
-		if slices.Contains(hidden, l.Name) || slices.ContainsFunc(managed, func(m StoredLauncher) bool { return m.Name == l.Name }) {
+		if l.Source == "persona" || slices.Contains(hidden, l.Name) || slices.ContainsFunc(managed, func(m StoredLauncher) bool { return m.Name == l.Name }) {
 			continue
 		}
 		l.Source = compat.Source(l.Source)
@@ -395,6 +412,9 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 			continue
 		}
 		out = append(out, proto.Launcher{Name: m.Name, BaseURL: m.BaseURL, Model: m.Model, Source: "persona", Agent: m.Agent,
+			ReadonlyUnsupported: m.Agent == "codex" && slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
+				return l.Name == m.Name && l.ReadonlyUnsupported
+			}),
 			Assistant: m.Agent == "agy" && agyAssistant, SupervisionPolicy: m.Agent == "agy" && agyPolicy,
 			BuiltinCompanion: m.Agent == "agy" && agyBuiltin, InboxPolicy: m.Agent == "agy" && agyInboxPolicy,
 			GuestIsolation: m.Agent == "agy" && agyGuestIsolation,

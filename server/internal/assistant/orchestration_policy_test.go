@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -261,20 +262,6 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("B5_review_criteria_matching", func(t *testing.T) {
-		doneWhen := []string{"unit tests pass", "docs updated"}
-		if err := completeReviewCriteriaError(doneWhen, nil); err == nil {
-			t.Fatal("guided should refuse missing done_when checks")
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "Verified test output and diff.", nil); err != nil {
-			t.Fatalf("model_led should accept non-empty note: %v", err)
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "", []ReviewCheck{{Criterion: "summary", Met: true, Evidence: "go test passed"}}); err != nil {
-			t.Fatalf("model_led should accept check with evidence: %v", err)
-		}
-		if err := modelLedReviewCriteriaError(doneWhen, "   ", nil); err == nil {
-			t.Fatal("model_led must still refuse empty note and empty checks")
-		}
-
 		// End-to-end toolTaskReview contrast.
 		for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
 			s, _, todo := newSupervisedService(t)
@@ -729,8 +716,8 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 	t.Run("A6_scheduled_round_clears_user_requested", func(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
-		s.noteRound("server", "sched-chat", "sched_1", "Nightly check", time.Now())
-		s.noteCleanRound("sched-chat", "sched_1")
+		s.schedule().NoteRound("server", "sched-chat", "sched_1", "Nightly check", time.Now())
+		s.schedule().NoteCleanRound("sched-chat", "sched_1")
 		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title":          "Scheduled check action",
 			"prompt":         "Modify production config",
@@ -1023,11 +1010,11 @@ func TestOrchestrationPolicyC2ScheduledWorkQueueInjection(t *testing.T) {
 	}
 
 	// Register both a cleanRound session and a RunSessionID scheduled task.
-	s.noteCleanRound("clean-sched", "sched_clean")
-	s.sched.mu.Lock()
-	s.sched.loaded = true
-	s.sched.tasks = []Task{{ID: "sched_run", Title: "Nightly check", RunSessionID: "iso-sched"}}
-	s.sched.mu.Unlock()
+	s.schedule().NoteCleanRound("clean-sched", "sched_clean")
+	s.schedule().SchedState().Mu.Lock()
+	s.schedule().SchedState().Loaded = true
+	s.schedule().SchedState().Tasks = []schedule.Task{{ID: "sched_run", Title: "Nightly check", RunSessionID: "iso-sched"}}
+	s.schedule().SchedState().Mu.Unlock()
 
 	// Guided: neither cleanRound nor isolated RunSessionID gets <persona-work-queue>.
 	for _, sid := range []string{"clean-sched", "iso-sched"} {

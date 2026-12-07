@@ -36,7 +36,7 @@ extension Theme {
         static let someday = "moon.stars.fill"
         /// An agent that only waits on background commands (Waiting in the Background, #6045): the mark in place of its dot.
         static let backgroundWaiting = "clock.fill"
-        /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
+        /// Agents grouped or ordered by their state (the Agents list's By Status grouping and its Priority order).
         static let byState = "circle.grid.2x1"
         /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
         static let fixedOrder = listView
@@ -772,6 +772,8 @@ extension Theme {
         static let credentials = "key"
         /// Cannot be changed from here: a session the phone cannot send to, a launcher that fixes its own model.
         static let locked = "lock"
+        /// Password-protected content that can't be read here: an encrypted archive or a file in one (#23801).
+        static let encrypted = "lock.fill"
         /// Generic protection status supplied by a messaging source.
         static let protection = "shield"
         static let memory = "brain"

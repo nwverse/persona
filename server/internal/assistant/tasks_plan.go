@@ -17,10 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -143,11 +144,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WorkspaceError = nil
 		requestedPermission := strings.TrimSpace(t.Permission)
 		asked := requestedPermission // the caller's own, before read-only replaces it
-		if t.Readonly {
+		if t.Readonly && (requestedPermission != "plan" || t.Continues == "" && t.ReuseTodo == "") {
 			asked = ""
 		}
 		callerPermission := asked
 		t.CallerPermission = &callerPermission
+		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel = false // the hub's: a tool call cannot import another start's native-default choice
 		t.StartPermission = ""
 		t.RetryFromAgent, t.RetryFromAllowAll = "", false // a new plan cannot import another retry's provenance
@@ -271,7 +273,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Brief = nil // the hub's (planBriefs below), never the tool call's
 		t.Goal, t.OutOfBounds = clip(oneLine(t.Goal), 300), cleanDoneWhen(t.OutOfBounds)
-		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.StartedWhy = clip(oneLine(t.StartedWhy), 300)
 		t.EstimateSource, t.EstimateEvidence = "", nil
 		t.EstimateCalibration = true // hub-owned provenance of this tool's dispatch
@@ -284,8 +285,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			policyWarnings = append(policyWarnings, advisory)
 		}
 		if scope == nil {
-			if err := s.takeOver(ctx, sessionID, t); err != nil {
-				return "", fmt.Errorf("task %d: %v", i+1, err)
+			if err := s.takeOver(ctx, sessionID, t, true); err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 		}
 		t.InboxOptOut = false
@@ -327,8 +328,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				Capability: t.Capability, LegacyPermissionMode: t.Permission,
 				ReadonlyWork: t.Readonly, Todo: t.TodoID,
 			}
-			if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(draftIn)); df != nil {
-				return "", fmt.Errorf("task %d: %w", i+1, models.FormatLaunchFailure(df, s.lang(ctx)))
+			if err := s.models().PreflightUnplacedTask(ctx, draftIn, s.lang(ctx)); err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 			if t.Tier != "" {
 				if _, err := s.models().PickTierCandidate(ctx, t.Tier, models.TierFacts{Launcher: t.Launcher, Model: t.Model, TaskDispatch: true}); err != nil {
@@ -397,9 +398,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		} else {
 			t.Resolved = preview.Resolved
 		}
-		if notice := models.FormatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
+		t.noteWhy(models.FormatLaunchNotices(resolved, s.lang(ctx)))
+		if resolved.SwappedLauncher() {
 			t.Launcher, t.Model, t.Effort = cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.EffectiveModel(), resolved.Effort
-			t.noteWhy(notice)
 		}
 		resolvedLauncher, configuredMode := cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.ConfiguredLegacyMode()
 		// Evaluate continuation blockers and provider-switch handoff guards after healthyPlace and fitPlanTask have
@@ -523,7 +524,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	// A round the hub started for a scheduled task (schedule_grant.go, #8045): its plan names the schedule, so the card
 	// can offer to let it start these by itself, and that schedule's grant may start them now. Never for a plan whose
 	// words are confirmed before they leave (policy below), which always waits for Start.
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.inScheduledTurn(ctx, machine, sessionID) {
+	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.schedule().InScheduledTurn(ctx, machine, sessionID) {
 		// A round the hub started has no message of the owner's: "the user asked for this" is only the model's word.
 		for i := range a.Tasks {
 			a.Tasks[i].UserRequested = false
@@ -578,12 +579,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			a.Tasks[i].ConfirmOutbound = &confirmOutbound
 		}
 	}
-	var round Task
+	var round schedule.Task
 	var inRound bool
 	if scope == nil && !policy.ConfirmOutbound {
-		if round, inRound = s.scheduledRoundOf(ctx, machine, sessionID); inRound && round.grantEligible() && s.claudeConversation(ctx, machine, sessionID) {
+		if round, inRound = s.schedule().ScheduledRoundOf(ctx, machine, sessionID); inRound && round.GrantEligible() && s.schedule().ClaudeConversation(ctx, machine, sessionID) {
 			for i := range a.Tasks { // the card offers to let this schedule start these by itself
-				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.labelIn(s.lang(ctx)), round.runGrantBasis
+				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.LabelIn(s.lang(ctx)), round.RunGrantBasis
 			}
 		}
 	}
@@ -624,7 +625,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	step := planOwnerStep(p.Tasks)
 	needsOwner := policy.ConfirmOutbound || step != "" ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
+			return task.RequestGate != "" || task.ReadonlyScopeChange || task.continuationNeedsOwner(orchestrates)
 		})
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
@@ -682,7 +683,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(taskPlanRoutingNotes(started.Tasks) + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews))
 		return b.String(), nil
 	}
+	var shareTurn *sharedelegation.VerifiedTurn
+	if scope == nil && !inRound {
+		if turn, ok := s.verifiedShareTurn(ctx, machine, sessionID); ok {
+			shareTurn = &turn
+		}
+	}
 	if !automatic {
+		if shareTurn != nil {
+			s.recordTaskPlanShareOrigin(ctx, p.ID, shareTurn.Issuer(), shareTurn.OwnerSubject())
+		}
 		showPlan(ctx, p)
 		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
 		s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
@@ -735,7 +745,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		return b.String(), nil
 	}
-	started, err := s.startPlanWithRelease(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement})
+	var startOpts planStartOptions
+	if shareTurn != nil {
+		req := shareTurn.Request()
+		startOpts.shareDelegation = &req
+	}
+	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)

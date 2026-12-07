@@ -21,6 +21,7 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
+import { Disclosure, DisclosureChevron } from './Disclosure';
 
 @ComponentV2
 export struct PhoneBackgroundActivity {
@@ -31,6 +32,7 @@ export struct PhoneBackgroundActivity {
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
 
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
   @Event onCreateAgent: (todo: ResourceRow) => void = (_todo: ResourceRow) => {};
   @Local taskSheet: boolean = false;
   @Local detailTask: ResourceRow | undefined = undefined;
@@ -236,20 +238,15 @@ export struct PhoneBackgroundActivity {
   }
 
   @Builder disclosure(label: string, key: string, identity: string) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 8 }) {
-        SymbolGlyph(Symbols.down).fontSize('11vp').fontColor([Colors.secondary])
-          .rotate({ angle: this.opened.includes(key) ? 0 : -90 })
-          .animation(Motion.state(this.env.reduceMotion))
-        Text(label)
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary).textAlign(TextAlign.Start)
-      }.width('100%').padding({ top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
-    }.width('100%').padding(0).backgroundColor(Color.Transparent)
-      .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-      .accessibilityText(label).accessibilitySelected(this.opened.includes(key)).onClick(() => this.toggle(key)).id(identity)
+    Disclosure({
+      open: this.opened.includes(key),
+      label: label,
+      tint: Colors.secondary,
+      compact: false,
+      fullWidth: true,
+      viewId: identity,
+      onToggle: () => this.toggle(key)
+    })
   }
 
   @Builder dispatch(item: Record<string, Object>, agent?: TodoWorkspaceAgent, disambiguate: boolean = false) {
@@ -303,6 +300,7 @@ export struct PhoneBackgroundActivity {
     Column({ space: 6 }) {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 6 }) {
+          DisclosureChevron({ open: this.opened.includes(Wire.text(item, 'id')), tint: Colors.secondary, chevronSize: '10vp' })
           SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.secondary])
           Text(this.taskTitle(item) + ' · ' + (Wire.text(Wire.object(item, 'body'), 'answer') || tr('activity_answered')))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -310,7 +308,6 @@ export struct PhoneBackgroundActivity {
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          SymbolGlyph(this.opened.includes(Wire.text(item,'id')) ? Symbols.down : Symbols.expand).fontSize('10vp').fontColor([Colors.secondary])
         }.padding({ left: 11, right: 11, top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
       }.padding(0).backgroundColor($r('app.color.activity_answer_chip')).constraintSize({ maxWidth: '100%' })
         .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
@@ -430,6 +427,7 @@ export struct PhoneBackgroundActivity {
           onOpen: (row: ResourceRow) => { this.taskSheet = false; this.onOpen(row); },
           onOpenResource: (row: ResourceRow) => { this.taskSheet = false; this.onOpen(row); },
           onLink: (address: string) => this.onLink(address),
+          onScopedLink: (address: string, manager: string) => { if (this.onScopedLink) { this.onScopedLink(address, manager); } else { this.onLink(address); } },
           onCreateAgent: (row: ResourceRow) => { this.taskSheet = false; this.onCreateAgent(row); } })
       }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('activity.task.page')
     }

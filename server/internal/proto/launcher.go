@@ -34,6 +34,8 @@ type Launcher struct {
 	// PromptOptional: a Codex launcher this node starts with no first message too (docs/integrations/codex.md
 	// "Starting without a first message"). Older nodes leave it out: their Codex starts need the first message.
 	PromptOptional bool `json:"prompt_optional,omitempty"`
+	// ReadonlyUnsupported reports a Codex launcher whose arguments conflict with a read-only start.
+	ReadonlyUnsupported bool `json:"readonly_unsupported,omitempty"`
 	// RunHere: a Codex launcher this node starts in a shell pane the user picked (Run Agent Here) and never closes or
 	// queues that pane for cleanup when the start fails (#5504; docs/integrations/terminal.md, section 21). Older
 	// nodes leave it out: Run Agent Here offers them Claude Code only.
@@ -433,6 +435,11 @@ type ProviderModel struct {
 	InheritedFrom string `json:"inherited_from,omitempty"`
 	// Price is the exact catalog entry's reference price. It is never inherited from an earlier generation.
 	Price *ModelPrice `json:"price,omitempty"`
+	// Manual is wizard provenance: the row was typed by hand through the add-by-id row rather than returned by a
+	// gateway discovery. The web catalog reconciliation keeps such rows when a fresh complete discovery no longer
+	// lists the id (#22753); persisting the marker with the model list makes that protection survive save and
+	// reopen. It is metadata only and never changes how the model is resolved or launched.
+	Manual bool `json:"manual,omitempty"`
 }
 
 // BearerAuth: the launcher's key goes as Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) rather than x-api-key.

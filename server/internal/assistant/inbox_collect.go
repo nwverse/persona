@@ -51,6 +51,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		b.epoch, b.seq = r.Epoch, r.Seq
 	}
 	cfg := s.inboxConfig(ctx)
+	recon := s.entityReconContext(ctx)
 	b.knowExtensions(cfg.Extensions)
 	b.srcMu.Lock()
 	for id, name := range r.Names {
@@ -75,6 +76,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	b.externalCapture = captureExternal
 	b.larkAccount = cfg.LarkAccount
 	b.batch = newInboxBatch()
+	b.batch.recon = recon
 	if r.Replay {
 		b.batch.only = map[string]bool{}
 	} else {
@@ -146,12 +148,26 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	changed = append(changed, b.roundMuted(b.applyMutes(now, batch.only))...)
 	if !r.Replay {
 		// Normal merge maintenance may change rows outside an explicit recovery's selection.
+		changed = b.correlateReleases(changed, now)
 		changed = b.followMerged(append(changed, b.releaseMembers()...), now)
 	}
 	b.mu.Unlock()
 	s.prepareExternalInbox(ctx, changed)
 	b.mu.Lock()
 	changed, todo := b.sortBatch(batch, changed, now)
+	if !r.Replay && len(batch.items) > 0 {
+		var admitted []*InboxItem
+		for _, it := range changed {
+			if batch.items[it.ID] != nil {
+				admitted = append(admitted, it)
+			}
+		}
+		for _, x := range b.reconcileExternalEntityStateItemsLocked(admitted, nil, now, true, batch.recon) {
+			if !containsItem(changed, x) {
+				changed = append(changed, x)
+			}
+		}
+	}
 	b.applyRuledPolicies(changed)
 	b.settleRound()
 	ws := b.roundSaved(changed)
@@ -192,6 +208,12 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	s.settleInbox(ctx) // "Needs you" events the owner answered in the source, or that were closed there (inbox_settle.go)
 	s.translateInbox(ctx)
 	s.admitInbox(ctx, batch, todo)
+	if slices.ContainsFunc(changed, func(it *InboxItem) bool {
+		return it.open() && it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetExternalEntity &&
+			(it.Follow.Due || it.Follow.CheckAt != nil && !it.Follow.CheckAt.After(now))
+	}) {
+		s.handInbox(ctx)
+	}
 	return nil
 }
 
@@ -339,7 +361,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	// The conversations that wrote into a batch's chat as the user hear of it (chat_reply.go); the batch goes on as it is.
 	s.tellChatWriters(ctx, src)
 	// Follow-ups waiting for a reply in one of these chats look at it now (schedule_wake_on.go); the things go on as they are.
-	s.noteWakeOnThings(src)
+	s.schedule().NoteWakeOnThings(src)
 	// State reports update their existing events; batches of new messages go to the model, not the list.
 	things, changed := s.applyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
 	things = s.relateBatches(ctx, src, things)

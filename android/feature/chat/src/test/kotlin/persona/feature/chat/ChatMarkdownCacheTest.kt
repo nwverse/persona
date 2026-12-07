@@ -28,12 +28,20 @@ class ChatMarkdownCacheTest {
     private val release = CountDownLatch(1)
 
     /** A cache whose parses count, and wait for [release] when [held]. */
-    private fun cache(held: Boolean = false) = ChatMarkdownCache({ markdown ->
-        parses.incrementAndGet()
-        started.complete(Unit)
-        if (held) release.await()
-        parseMarkdown(markdown, flavour = PersonaGfmFlavourDescriptor())
-    })
+    private fun cache(
+        held: Boolean = false,
+        maxEntryTextChars: Int = ChatMarkdownCache.MAX_ENTRY_TEXT_CHARS,
+        maxCachedTextChars: Long = ChatMarkdownCache.MAX_CACHED_TEXT_CHARS,
+    ) = ChatMarkdownCache(
+        parseWhole = { markdown ->
+            parses.incrementAndGet()
+            started.complete(Unit)
+            if (held) release.await()
+            parseMarkdown(markdown, flavour = PersonaGfmFlavourDescriptor())
+        },
+        maxEntryTextChars = maxEntryTextChars,
+        maxCachedTextChars = maxCachedTextChars,
+    )
 
     @Test fun aRowAndThePrewarmAskingAtOnceShareOneParse() = runBlocking {
         val cache = cache(held = true)
@@ -128,5 +136,36 @@ class ChatMarkdownCacheTest {
         assertSame(final, cache.parse("a1#0/0", text))
         assertSame(final, cache.parse("a1#0/0", text, streaming = false))
         assertEquals(2, parses.get())
+    }
+
+    @Test fun aNewShortReplyParsesInPlaceForItsFirstFrame() = runBlocking {
+        val cache = cache()
+        val first = cache.firstRenderStateNow("a2#0/0", "# What", streaming = true)
+        assertNotNull("a short new reply draws Markdown from its first frame", first)
+        assertTrue(first!!.result is MarkdownResult.Success)
+        assertEquals(1, parses.get())
+        // The row's background parse of the same text finds it, and the next delta parses as before.
+        assertSame(first.result, cache.parse("a2#0/0", "# What", streaming = true))
+        assertEquals(1, parses.get())
+        assertTrue(cache.parse("a2#0/0", "# What crypto", streaming = true) is MarkdownResult.Success)
+        // Only a reply with no parse yet, and only a short one, parses on the caller's thread.
+        assertNull(cache.firstRenderStateNow("a2#0/0", "# What crypto problem", streaming = true))
+        assertNull(cache.firstRenderStateNow("a3#0/0", "x".repeat(ChatMarkdownCache.FIRST_PARSE_INLINE_MAX + 1)))
+    }
+
+    @Test fun anOversizedReplyIsParsedButNotRetained() = runBlocking {
+        val cache = cache(maxEntryTextChars = 4)
+        val text = "long reply"
+        assertNotNull(cache.parse("a1#0/0", text))
+        assertNull(cache.cached("a1#0/0", text))
+    }
+
+    @Test fun theCharacterBudgetAlsoEvictsPrewarmedEntries() = runBlocking {
+        val cache = cache(maxCachedTextChars = 10)
+        cache.keep(listOf("a", "b"))
+        cache.parse("a", "aaaaaa")
+        cache.parse("b", "bbbbbb")
+        assertNull(cache.cached("a", "aaaaaa"))
+        assertNotNull(cache.cached("b", "bbbbbb"))
     }
 }

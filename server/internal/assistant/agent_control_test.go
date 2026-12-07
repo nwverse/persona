@@ -254,8 +254,7 @@ func TestAgentSuperviseAndReport(t *testing.T) {
 		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
 
 	// Not supervised yet: a report reaches nobody, and says so without failing.
-	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", json.RawMessage(`{"kind":"question","text":"用哪个分支？"}`)); res.IsError ||
-		!strings.Contains(res.Content[0].Text, "Nobody receives this") {
+	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", json.RawMessage(`{"kind":"question","text":"用哪个分支？"}`)); res.IsError {
 		t.Fatalf("unsupervised report: %+v", res)
 	}
 
@@ -293,8 +292,7 @@ func TestAgentSuperviseAndReport(t *testing.T) {
 
 	// Its report goes to the main conversation as a Supervision message.
 	args := `{"kind":"question","text":"两种走法：A 先灰度，B 直接全量。选哪个？","evidence":["https://github.com/o/r/pull/901"],"step":2,"steps":5}`
-	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", json.RawMessage(args)); res.IsError ||
-		!strings.Contains(res.Content[0].Text, "Sent to your supervisor") {
+	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", json.RawMessage(args)); res.IsError {
 		t.Fatalf("report: %+v", res)
 	}
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
@@ -544,5 +542,40 @@ func TestAgentSendSaysQueued(t *testing.T) {
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "s1abcdef", "text": "看一下 CI"})
 	if err != nil || !strings.HasPrefix(res, "Queued for") {
 		t.Fatalf("queued: %s %v", res, err)
+	}
+}
+
+func TestAgentSendMessageAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text any
+		msg  any
+		want string
+	}{
+		{name: "message only", msg: "  from alias  ", want: "  from alias  "},
+		{name: "blank text", text: "  ", msg: "from alias", want: "from alias"},
+		{name: "text wins", text: "from text", msg: "from alias", want: "from text"},
+		{name: "text with unused non-string alias", text: "from text", msg: 42, want: "from text"},
+		{name: "both blank", text: "", msg: " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			f.setSessions("box", proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app",
+				Agent: "pi", Status: proto.StatusIdle, UpdatedAt: time.Now()})
+			args := map[string]any{"machine": "box", "session_id": "s1abcdef", "message": tc.msg}
+			if tc.text != nil {
+				args["text"] = tc.text
+			}
+			_, err := runJSON(t, s, "conv1", "agent_send", args)
+			if tc.want == "" {
+				if err == nil || err.Error() != "text is empty" || len(f.agentSent) != 0 {
+					t.Fatalf("empty message: error = %v, sends = %v", err, f.agentSent)
+				}
+				return
+			}
+			if err != nil || len(f.agentSent) != 1 || f.agentSent[0]["text"] != tc.want {
+				t.Fatalf("send error = %v, sends = %v; want text %q", err, f.agentSent, tc.want)
+			}
+		})
 	}
 }

@@ -14,11 +14,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Inbox events (#1680, docs/assistant/inbox.md "Event grouping"). A connector that declares group hands a conversation's new messages
@@ -53,11 +54,7 @@ var (
 	groupRetryWait   = time.Second      // before an append is tried again (doubling)
 )
 
-// InboxGroup is an event's place: the connector that writes it and the conversation (thread) it is in.
-type InboxGroup struct {
-	Connector string `json:"connector"`
-	Thread    string `json:"thread"`
-}
+type InboxGroup = assistantwire.InboxGroup
 
 // inboxGrouping is the batches being related: one conversation at a time (two batches of one conversation would
 // write the same event's meta over each other), a batch handed again meanwhile is left alone.
@@ -201,16 +198,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 var errNoFallback = errors.New("no group.fallback")
 
 // unsupported says whether a connector answered that it has no such method.
-func unsupported(err error) bool {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		switch re.Code {
-		case "unknown_method", "unsupported", "no_capability":
-			return true
-		}
-	}
-	return false
-}
+func unsupported(err error) bool { return callerror.Unsupported(err) }
 
 // noteGroupWhy logs when a connector's batches start going by rules (or why changes), and when the model is back.
 func (s *Service) noteGroupWhy(id, why string) {
@@ -654,8 +642,36 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 	// No rollback here (#4366): the batch is spent once its events are written (a connector with meta stops sending
 	// what group.append took, and a repeated batch is related once), so an undone event would never come back and an
 	// existing one would hand the connector stale meta. Memory keeps the events; the row catches up at their next save.
+	rc := s.entityReconContext(ctx)
 	b.mu.Lock()
-	saved = b.followMerged(saved, time.Now())
+	now := time.Now()
+	saved = b.followMerged(saved, now)
+	savedIDs := make(map[string]bool, len(saved))
+	for _, it := range saved {
+		savedIDs[it.ID] = true
+	}
+	saved = b.reconcileExternalEntityStateItemsLocked(saved, savedIDs, now, false, rc)
+	if rc.ok {
+		ti := inboxVisibilityThingItem(c.ID, t)
+		if ti.Lark == nil {
+			for _, it := range saved {
+				if it.Lark != nil {
+					ti.Lark = it.Lark
+					break
+				}
+			}
+		}
+		setInboxExternalPath(ti, c.Via, t)
+		if ref, st, ok := inboxview.ExtractTerminalEntityState(ti.ExternalPath, t.ThreadState, t.Tags); ok &&
+			rc.providerAllowed != nil && rc.providerAllowed(c.ID) && !inboxVisibilityExcluded(ti, rc.visCfg) && mutedBy(b.mutes, ti) == nil {
+			extra, _ := b.reconcileExternalEntityStateLocked(savedIDs, ref, st, now, false, rc, nil)
+			for _, x := range extra {
+				if !containsItem(saved, x) {
+					saved = append(saved, x)
+				}
+			}
+		}
+	}
 	b.mu.Unlock()
 	s.prepareExternalInbox(ctx, saved)
 	for id := range s.saveInbox(ctx, saved) {

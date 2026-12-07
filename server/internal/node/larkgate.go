@@ -26,10 +26,10 @@ import (
 //
 //   - only gated calls (and a few output filters): each call goes by its gate's rules (the first match: allow, confirm
 //     on the phone first with method, path and body on the card, or deny; none matching is confirmed); lark-cli's
-//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads and calls
-//     allowed by configured or per-chat rules; every other Lark write (#22539) and calls it cannot classify still
-//     ask. Non-Lark commands such as rm, git and tee remain outside this gate. Local redirect targets do not
-//     change a call's classification.
+//     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads, ordinary
+//     writes, and calls allowed by configured or per-chat rules; explicit extension write confirmations,
+//     unconfigured Lark sends as the user, deletion and calls it cannot classify still ask. Non-Lark commands such as
+//     rm, git and tee remain outside this gate. Local redirect targets do not change a call's classification.
 //     Opaque execution requires confirmation when the
 //     command text names the CLI (including paths or interpreter code), or an expansion supplies
 //     a command name. A script file with no CLI name in the command text is outside this gate:
@@ -87,11 +87,16 @@ func (n *Node) larkGate(ctx context.Context, in hookInput, ix proto.Interaction)
 	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
 		return nil, nil
 	}
-	decision, reason, err := n.larkCheck(ctx, in.SessionID, in.Cwd, a.Command, ix)
-	if err != nil || decision == "" {
+	out, err := n.larkCheckOutcome(ctx, in.SessionID, in.Cwd, a.Command, ix)
+	if err != nil || out.decision == "" {
 		return nil, err
 	}
-	return preToolDecision(decision, reason), nil
+	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
+		if guest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); guest {
+			return nil, nil
+		}
+	}
+	return preToolDecision(out.decision, out.reason), nil
 }
 
 // larkCheckOutcome carries the full decision details from larkCheckOutcome for callers that apply edited text or
@@ -131,9 +136,9 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	inSpace := n.gates().spaceSession(session) || identity.InSpace(cwd)
 	remote := n.isRemoteRuntimeSession(session)
-	confirmWrites := inSpace || remote
+	guest, _, _, _, _ := n.guestSessionInfo(session, cwd)
+	confirmWrites := inSpace || remote || guest
 	mode, _ := n.modesOf(session)
-	guest := n.guestOf(session) != nil
 	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(session) && !guest
 	origin, launchCwd := n.assistantOriginCwd(session)
 	effectivePolicy := cfg.Policy
@@ -299,7 +304,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 					"或者用 -o 写到 /tmp。这样手机上能逐条确认，确认过的才发得出去。"}, nil
 			}
 		}
-		// Classified reads can be mixed with non-Lark commands in bypass; a write asks (#22539).
+		// Classified reads and ordinary writes can be mixed with non-Lark commands in bypass.
 		// Unknown CLI-related execution or an expanded command name must ask; ordinary
 		// interpreter calls and argument substitutions without a CLI name stay outside this gate.
 		// Proxy-authenticated writes above must remain standalone so their one-use grants cannot be lost.
@@ -361,7 +366,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 				bypassed = append(bypassed, c)
 				continue
 			}
-			decision = "confirm" // every Lark write asks the owner, whatever the permission mode (#22539)
+			decision = "confirm" // hard boundaries and explicit extension write confirmations still ask
 		}
 		if decision == "allow" && confirmWrites && !larkCallRead(cfg.Gates, c) {
 			decision = "confirm"

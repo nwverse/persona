@@ -135,6 +135,7 @@ internal fun TaskDecisionAnswers(
                 )
             }
             if (ask.forBriefing) ForBriefingMark()
+            TodoCardLinks(ask.links, ask.link)
             Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
                 options.forEachIndexed { index, option ->
                     val isArmed = ask.confirmsOptions && armed == index && answered == null
@@ -243,6 +244,14 @@ internal fun TaskDecisionAnswers(
                             host.tasks.finishTaskNow(todo, { failure = operationFeedback(it).text.resolve(resources) }, { changed = true })
                         },
                         overflowLabel = stringResource(R.string.chat_decision_more), modifier = Modifier.testTag("decision-answers"), busy = sending,
+                    )
+                    DecisionSecondOpinionSection(
+                        todoId = todo.id,
+                        title = todo.title,
+                        ask = ask,
+                        manager = todo.manager ?: host.manager,
+                        reviewApi = host.review,
+                        enabled = enabled && !sending,
                     )
                     if (sending) JSpinner()
                 }

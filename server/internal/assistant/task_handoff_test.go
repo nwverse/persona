@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,33 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestWorkerPromptCriteria(t *testing.T) {
+	task := PlanTask{
+		Prompt: "Inspect the regression.\n1. **Summarize the root cause**.\n- [x] Include the   `go test` output!\n\n" +
+			"For the closeout, cite the exact command that reproduced\n the original failure; include other observations if relevant.\n" +
+			"Do not copy the existing report into the issue. Run the original checks on Linux.",
+		Context: "１、__列出受影响的调用路径__。\nObserved: reproduced during an unrelated run.", // i18n-ignore: assignment text supplied by the caller
+		DoneWhen: []string{
+			"Summarize the root cause",
+			"2) Include the go test output.",
+			"cite the exact command that reproduced the original failure.",
+			"列出受影响的调用路径！", // i18n-ignore: criterion supplied by the caller
+			"reproduced",
+			"copy the existing report into the issue",
+			"Run the original checks",
+			"Run the original checks on macOS.",
+		},
+	}
+	original := slices.Clone(task.DoneWhen)
+	want := original[4:]
+	if got := workerPromptCriteria(&task); !slices.Equal(got, want) {
+		t.Fatalf("criteria = %q, want %q", got, want)
+	}
+	if !slices.Equal(task.DoneWhen, original) {
+		t.Fatalf("original criteria were changed: %q", task.DoneWhen)
+	}
+}
 
 func taskHandoffTestFixture(t *testing.T, agent string) (*Service, *fakeHub, *taskHandoffTestHub) {
 	t.Helper()
@@ -498,7 +526,7 @@ func taskLeaderTestStart(t *testing.T, s *Service, f *fakeHub) string {
 // A task leader's note follows the entry its handoff note verified (#12136): a leader whose entry is the terminal one
 // (Codex, no Persona MCP) is told to run task_plan and task_review through it, beside the MCP names; a leader with the
 // Persona MCP gets the note it always got. Both in each caller language.
-func TestGoldenTaskLeaderEntries(t *testing.T) {
+func TestGoldenTaskHandoffLeaderEntries(t *testing.T) {
 	for _, entry := range []string{"terminal", "mcp"} {
 		for _, locale := range []string{"en", "zh-Hans", "ja"} {
 			t.Run(entry+"/"+locale, func(t *testing.T) {
