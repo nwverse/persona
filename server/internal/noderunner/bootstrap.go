@@ -156,6 +156,9 @@ func (p *Prepared) Launch(ctx context.Context, child runnerproto.Child) (*Client
 	if err != nil {
 		return nil, m, errors.New("runner child launch failed")
 	}
+	if m.LaunchError != "" {
+		return nil, m, fmt.Errorf("runner child launch failed: %s", m.LaunchError)
+	}
 	p.meta = m
 	// Commit startup before dialing the persistent control socket. If the caller
 	// disappears before this acknowledgement, Run tears down its new child.
@@ -214,7 +217,9 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		o.cachePolicy = resources.CachePolicy
 	}
 	o.commandLine = child.CommandLine
+	ready := false
 	o.ready = func(m runnerproto.Metadata) error {
+		ready = true
 		if err := json.NewEncoder(c).Encode(m); err != nil {
 			return err
 		}
@@ -227,7 +232,13 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		}
 		return nil
 	}
-	return Run(ctx, o)
+	err = Run(ctx, o)
+	if err != nil && !ready {
+		// The node is waiting for the child's metadata: say why there is none, as a direct start's error does, rather
+		// than only closing the connection on it.
+		_ = json.NewEncoder(c).Encode(runnerproto.Metadata{LaunchError: err.Error()})
+	}
+	return err
 }
 
 func resourceProxy(env map[string]string) func(*http.Request) (*url.URL, error) {

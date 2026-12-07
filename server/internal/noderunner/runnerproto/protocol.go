@@ -18,6 +18,10 @@ type Metadata struct {
 	// Runtime names what the child is (claude, codex, ...) for the session host's list; empty for a runner launched
 	// before it was recorded. It is not conversation state.
 	Runtime string `json:"runtime,omitempty"`
+	// LaunchError is set, and nothing else, when the runner could not start the child it was given (a working
+	// directory that is gone, a program that cannot run): why, as the system said it. Only the launch handshake carries
+	// it; recorded metadata never does.
+	LaunchError string `json:"launch_error,omitempty"`
 }
 
 type Handshake struct {
