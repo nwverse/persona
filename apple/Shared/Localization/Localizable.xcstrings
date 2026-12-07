@@ -116249,7 +116249,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "过去 %1$lld 小时：做完 %2$lld · 没成 %3$lld"
+            "value": "过去 %1$lld 小时：已完成 %2$lld · 未成功 %3$lld"
           }
         }
       }
@@ -249877,6 +249877,30 @@
         }
       }
     },
+    "Today [Today Card Title]": {
+      "comment": "The title of the Today card at the top of the day in the main conversation (the web's today_title)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日の確認事項"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日概览"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Today [Today Card]": {
       "comment": "The Today card's section for today: the work under way, meetings and reminders",
       "localizations": {
@@ -249896,29 +249920,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "今天"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Today at a Glance": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Today at a Glance"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今日のポイント"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今天要知道的"
           }
         }
       },

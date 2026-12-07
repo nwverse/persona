@@ -95,9 +95,9 @@ final class DigestCardsUITests: XCTestCase {
 
     // MARK: -
 
-    /// The Today card's head (before #25225 its label alone, after it the head with its time).
+    /// The Today card's head: 「今天要知道的」 before #25225, the web's 「今日概览」 (with its time) after it.
     private var todayCard: XCUIElement {
-        app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "今天要知道的")).firstMatch
+        app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@", "今日概览", "今天要知道的")).firstMatch
     }
 
     @MainActor private func launch(_ look: String) {

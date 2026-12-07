@@ -108,7 +108,7 @@ struct TodayDigest: Equatable {
     }
 }
 
-/// Today at a Glance: the hub's `today` item, plus the phone's reminders due today when the app may read them.
+/// The Today card: the hub's `today` item, plus the phone's reminders due today when the app may read them.
 struct TodayCard: View {
     var item: FeedItem
     var today: TodayBody
@@ -123,7 +123,7 @@ struct TodayCard: View {
     var body: some View {
         let digest = TodayDigest(today, asks: asks, reminders: reminders, routines: TodayCard.showRoutines != nil)
         VStack(alignment: .leading, spacing: 0) {
-            DigestHead(title: String(localized: "Today at a Glance"), at: item.at)
+            DigestHead(title: String(localized: "Today [Today Card Title]"), at: item.at)
                 .padding(.bottom, Theme.Space.xs)
             if digest.sections.isEmpty {
                 Text("Nothing needs you, and your calendar is clear.").font(Theme.Font.secondary).foregroundStyle(.secondary)
