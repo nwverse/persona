@@ -78,8 +78,7 @@ func (a assembled) IDs() []string {
 	return out
 }
 
-// assembleEntries filters entries newest first, then keeps those that fit each source's budget; older smaller entries
-// may still fit. Pure: info is how usage sees each entry.
+// assembleEntries filters newest first and keeps what fits each source's budget; pure: info classifies each entry.
 func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse) assembled {
 	var out assembled
 	spaceLeft, personalLeft, handOffLeft := memoryStandingSpaceMax, memoryStandingPersonalMax, memoryHandOffMax
@@ -126,8 +125,7 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 	return out
 }
 
-// entryScene is the scene an entry of info is used in for f: its own track's when it goes to a conversation of that
-// track, else elsewhere; a hand-off is always one, and the Inbox's helper always works for other people.
+// entryScene is source-track for the same track, elsewhere otherwise; hand-off and Inbox have fixed scenes.
 func entryScene(info infoUse, f assembleFor) scene {
 	switch f.Role {
 	case assembleHandOff:
@@ -141,8 +139,7 @@ func entryScene(info infoUse, f assembleFor) scene {
 	return sceneElsewhere
 }
 
-// entryApplicable checks an extension entry's H2 triple. Ledger entries and
-// every entry while the switch is off are unchanged.
+// entryApplicable checks an extension entry's H2 triple; ledger entries and the off path are unchanged.
 func entryApplicable(e proto.AssistantEntry, f assembleFor) bool {
 	return !f.MemoryCheck || !strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) ||
 		memoryapp.Allows(e.Where, e.Who, e.When, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed)
@@ -174,8 +171,7 @@ func entryCarried(e proto.AssistantEntry, info infoUse, f assembleFor) bool {
 	return false
 }
 
-// onTopic: f's topic carries every category of info, all known. An entry whose categories are not known is never on
-// topic.
+// onTopic requires every category known and carried by f's topic.
 func onTopic(info infoUse, f assembleFor) bool {
 	if !info.Known || !f.TopicKnown || len(info.Categories) == 0 {
 		return false
@@ -188,8 +184,7 @@ func onTopic(info infoUse, f assembleFor) bool {
 	return true
 }
 
-// memoryEntriesFor reads the active entries p selects (personal: the receiver may see personal ones), oldest first:
-// the newest memoryAssemblePages pages of them; none without a ledger.
+// memoryEntriesFor reads up to memoryAssemblePages newest active pages, oldest first; none without a ledger.
 func (s *Service) memoryEntriesFor(ctx context.Context, p proto.AssistantEntriesParams, personal bool) ([]proto.AssistantEntry, error) {
 	src := s.memoryEntrySrc()
 	if src == nil {
@@ -213,8 +208,7 @@ func (s *Service) memoryEntriesFor(ctx context.Context, p proto.AssistantEntries
 	return out, err
 }
 
-// assembleMemory is the entries p selects, and the memory extension's (memoryExtensionEntries; for a standing channel
-// only its standing ones), as f takes them.
+// assembleMemory reads the selected ledger and extension entries (standing-only for that scene) and assembles them.
 func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool) (assembled, error) {
 	entries, err := s.memoryEntriesFor(ctx, p, personal)
 	ext := s.memoryExtensionEntries(ctx, personal)
@@ -229,8 +223,7 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 	return assembleEntries(all, f, info), err
 }
 
-// assembleForConversation is where entries go for conversation sid in role r: its track, and its categories as the
-// topic (conversationUse).
+// assembleForConversation fills the conversation's track and category topic.
 func (s *Service) assembleForConversation(ctx context.Context, sid string, r assembleRole) assembleFor {
 	space, known := s.conversationSpace(ctx, sid)
 	u := s.conversationUse(ctx, sid)
@@ -288,14 +281,21 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 
 // journalMemory records the extension entries one rendered section carried. It is a no-op off, without a DB or
 // without extension entries; a journal error never changes the memory shown.
-func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, project ...string) {
+func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, extra ...string) {
 	if !s.memoryApplicabilityOn(ctx) || len(entries) == 0 {
 		return
 	}
 	var f assembleFor
 	p := ""
-	if len(project) > 0 {
-		p = project[0]
+	if len(extra) > 0 {
+		p = extra[0]
+	}
+	if session == "" && len(extra) > 1 && extra[1] != "" {
+		if st, ok := s.store().(todoStore); ok {
+			if row, err := st.GetTodo(ctx, extra[1]); err == nil && row != nil {
+				session = row.Origin
+			}
+		}
 	}
 	s.checkMemoryApplicability(ctx, &f, session, role, p)
 	st, ok := s.store().(memoryapp.DeliveryStore)
@@ -311,8 +311,7 @@ func (s *Service) journalMemory(ctx context.Context, session, role, scene string
 	}
 }
 
-// standingMemory is what conversation sid's standing channel carries of the ledger: its own track's entries and
-// personal general ones, the assistant's (executor assistant or any).
+// standingMemory is the ledger's standing-channel selection for sid (assistant/any executor).
 func (s *Service) standingMemory(ctx context.Context, sid string) (assembled, error) {
 	f := s.assembleForConversation(ctx, sid, assembleStanding)
 	return s.assembleMemory(ctx, f, proto.AssistantEntriesParams{Scope: &proto.AssistantEntryScopeFilter{Executor: "assistant"}}, true)
@@ -326,8 +325,7 @@ func (s *Service) recallMemory(ctx context.Context, sid string, entries []proto.
 	return assembleEntries(entries, s.assembleForConversation(ctx, sid, assembleRecall), s.memoryEntryUses(ctx, entries))
 }
 
-// inboxMemory is what the Inbox's helper may use of the ledger for message text: general entries the message bears
-// on, never a sensitive one.
+// inboxMemory is the ledger's general, message-relevant Inbox selection, never sensitive entries.
 func (s *Service) inboxMemory(ctx context.Context, text string) (assembled, error) {
 	f := assembleFor{Role: assembleInbox, Query: text}
 	s.checkMemoryApplicability(ctx, &f, "", "background", "")

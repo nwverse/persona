@@ -53,7 +53,7 @@ func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine 
 	if len(a.Entries) == 0 {
 		return "", assembled{}
 	}
-	s.journalMemory(ctx, t.Supervisor, "worker", "handoff", a.Entries, t.Project)
+	s.journalMemory(ctx, t.Supervisor, "worker", "handoff", a.Entries, t.Project, t.TodoID)
 	return s.renderMemoryEntries(ctx, a), a
 }
 
