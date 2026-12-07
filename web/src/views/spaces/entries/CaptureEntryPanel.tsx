@@ -8,13 +8,16 @@ import { Button, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { Empty, Field, Segmented, Tag, inputClass, textareaClass } from "../../assistant/parts";
 import { t } from "../../../i18n";
-import { captureStatusLabel } from "./labels";
+import { captureStatusLabel, captureSourceLabel } from "./labels";
 import { PanelError, PanelLoading } from "./EntryBits";
 
-export function CaptureEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
+export function CaptureEntryPanel({ slug, spaceTitle, readOnly, captureTarget = true, onMutated }: {
   slug: string;
   spaceTitle: string;
   readOnly?: boolean;
+  /** False for spaces the server rejects as a capture target (health, archived, capture_target=false): then the
+   *  capture is sent without space_hint and the hub sorts/files it itself (captures.go checkCapture). */
+  captureTarget?: boolean;
   onMutated?: () => void;
 }) {
   const [captures, setCaptures] = useState<Capture[] | null>(null);
@@ -62,9 +65,14 @@ export function CaptureEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
         text: kind === "text" ? note : undefined,
         url: kind === "url" ? link : undefined,
         kind,
-        spaceHint: slug,
+        // Only a track the server accepts as a capture target may carry space_hint; otherwise omit it so the hub
+        // sorts the capture itself (a rejected space_hint is a 400, captures.go checkCapture).
+        spaceHint: captureTarget ? slug : undefined,
       });
-      toast(t("space-entries.capture_added", { space: spaceTitle || slug }), "ok");
+      toast(
+        captureTarget ? t("space-entries.capture_added", { space: spaceTitle || slug }) : t("space-entries.capture_added_generic"),
+        "ok",
+      );
       setText("");
       setUrl("");
       await load();
@@ -97,7 +105,11 @@ export function CaptureEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
                 className={textareaClass}
                 rows={3}
                 value={text}
-                placeholder={t("space-entries.capture_note_placeholder", { space: spaceTitle || slug })}
+                placeholder={
+                  captureTarget
+                    ? t("space-entries.capture_note_placeholder", { space: spaceTitle || slug })
+                    : t("space-entries.capture_note_placeholder_generic")
+                }
                 onChange={(e) => setText(e.target.value)}
               />
             </Field>
@@ -126,7 +138,11 @@ export function CaptureEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
             testId="space-capture-submit"
             onClick={() => void submit()}
           >
-            {busy ? t("space-entries.capture_adding") : t("space-entries.capture_add")}
+            {busy
+              ? t("space-entries.capture_adding")
+              : captureTarget
+                ? t("space-entries.capture_add")
+                : t("space-entries.capture_add_generic")}
           </Button>
         </div>
       )}
@@ -154,7 +170,7 @@ export function CaptureEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
                     <Tag tone={c.status === "failed" ? "red" : c.status === "filed" ? "green" : c.status === "new" ? "attention" : "neutral"}>
                       {captureStatusLabel(c.status)}
                     </Tag>
-                    <span>{t("space-entries.capture_source_web")}</span>
+                    {c.source && <span data-testid="space-capture-source">{captureSourceLabel(c.source)}</span>}
                     {c.created_at && <span>{ago(c.created_at)}</span>}
                     {c.filed_to?.ref && <span data-testid="space-capture-filed">{t("space-entries.capture_filed_ref", { ref: c.filed_to.ref })}</span>}
                   </p>

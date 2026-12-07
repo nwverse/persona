@@ -105,7 +105,7 @@ export function AttentionEntryPanel({ slug, spaceTitle, readOnly, onMutated }: {
           </span>
         )}
         {active && canWrite && (
-          <Button size="sm" tone="quiet" icon="x" busy={busy} disabled={busy} data-testid="space-attention-off" onClick={() => void apply("normal")}>
+          <Button size="sm" tone="quiet" icon="x" busy={busy} disabled={busy} testId="space-attention-off" onClick={() => void apply("normal")}>
             {t("space-entries.turn_off")}
           </Button>
         )}

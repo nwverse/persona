@@ -15,6 +15,25 @@ export function captureStatusLabel(status: string): string {
   return t(CAPTURE_STATUS_KEY[status] ?? "space-entries.capture_status_new");
 }
 
+// The seven CaptureSource values the server accepts (assistantwire/captures.go): a capture may arrive from any of the
+// user's devices and surfaces, so the list must label each real source instead of hard-coding Web. Unknown newer
+// sources fall back to the raw wire string.
+export const CAPTURE_SOURCE_KEY: Record<string, string> = {
+  web: "space-entries.capture_source_web",
+  share_ios: "space-entries.capture_source_share_ios",
+  share_android: "space-entries.capture_source_share_android",
+  watch: "space-entries.capture_source_watch",
+  siri: "space-entries.capture_source_siri",
+  feishu: "space-entries.capture_source_feishu",
+  shortcut: "space-entries.capture_source_shortcut",
+};
+
+export function captureSourceLabel(source: string | undefined): string {
+  if (!source) return "";
+  const key = CAPTURE_SOURCE_KEY[source];
+  return key ? t(key) : source;
+}
+
 export const ATTENTION_MODE_KEY: Record<AttentionMode, string> = {
   normal: "space-entries.mode_normal",
   fragment: "space-entries.mode_fragment",

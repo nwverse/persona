@@ -51,7 +51,13 @@ const DIALOG_TITLE_KEY: Record<EntryKind, string> = {
   recordings: "space-entries.recordings_title",
 };
 
-export function SpaceEntriesSection({ slug, spaceTitle, readOnly }: { slug: string; spaceTitle: string; readOnly?: boolean }) {
+export function SpaceEntriesSection({ slug, spaceTitle, readOnly, captureTarget = true }: {
+  slug: string;
+  spaceTitle: string;
+  readOnly?: boolean;
+  /** Whether this track accepts capture space_hint (non-health, not archived, config.capture_target). */
+  captureTarget?: boolean;
+}) {
   const [open, setOpen] = useState<EntryKind | null>(null);
   const [counts, setCounts] = useState<EntryCounts>(EMPTY_COUNTS);
 
@@ -97,7 +103,11 @@ export function SpaceEntriesSection({ slug, spaceTitle, readOnly }: { slug: stri
       <h2 className="mb-1.5 px-1 text-[12px] font-medium text-ink-3">{t("space-entries.section_title")}</h2>
       <p className="mb-3 px-1 text-label leading-relaxed text-ink-3">{t("space-entries.section_hint")}</p>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {ENTRY_META.map((entry) => (
+        {ENTRY_META.map((entry) => {
+          const descKey = entry.kind === "captures" && !captureTarget
+            ? "space-entries.card_captures_desc_generic"
+            : entry.descKey;
+          return (
           <button
             key={entry.kind}
             type="button"
@@ -113,11 +123,12 @@ export function SpaceEntriesSection({ slug, spaceTitle, readOnly }: { slug: stri
                 <span className="truncate text-[13.5px] font-semibold text-ink">{t(entry.titleKey)}</span>
                 {badgeFor(entry.kind)}
               </span>
-              <span className="mt-0.5 block text-[12px] leading-relaxed text-ink-3">{t(entry.descKey)}</span>
+              <span className="mt-0.5 block text-[12px] leading-relaxed text-ink-3">{t(descKey)}</span>
             </span>
             <Icon name="chevronRight" size={15} className="mt-1 shrink-0 text-ink-3 transition-transform group-hover:translate-x-0.5" />
           </button>
-        ))}
+          );
+        })}
       </div>
 
       <Dialog
@@ -128,7 +139,7 @@ export function SpaceEntriesSection({ slug, spaceTitle, readOnly }: { slug: stri
       >
         {open && (
           <Suspense fallback={<div className="flex justify-center py-10" data-testid="space-entry-panel-suspense"><Loading /></div>}>
-            {open === "captures" && <CaptureEntryPanel slug={slug} spaceTitle={spaceTitle} readOnly={readOnly} onMutated={() => void reloadCounts()} />}
+            {open === "captures" && <CaptureEntryPanel slug={slug} spaceTitle={spaceTitle} readOnly={readOnly} captureTarget={captureTarget} onMutated={() => void reloadCounts()} />}
             {open === "attention" && <AttentionEntryPanel slug={slug} spaceTitle={spaceTitle} readOnly={readOnly} onMutated={() => void reloadCounts()} />}
             {open === "tasks" && <SpaceTasksEntryPanel slug={slug} spaceTitle={spaceTitle} readOnly={readOnly} onMutated={() => void reloadCounts()} />}
             {open === "recordings" && <SpaceRecordingsEntryPanel slug={slug} spaceTitle={spaceTitle} onMutated={() => void reloadCounts()} />}

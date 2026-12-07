@@ -112,8 +112,8 @@ describe("SpaceEntriesSection", () => {
     expect(recordingsCard.querySelector(`[aria-label="${t("space-entries.aria_recordings_count", { count: "2" })}"]`)).not.toBeNull();
   });
 
-  it("creates a capture with source web and the space hint", async () => {
-    act(() => root.render(<SpaceEntriesSection slug="money" spaceTitle="Money" />));
+  it("creates a capture with source web and the space hint when the space takes captures", async () => {
+    act(() => root.render(<SpaceEntriesSection slug="money" spaceTitle="Money" captureTarget />));
     await flush();
     await click(document.querySelector('[data-testid="space-entry-card-captures"]'));
     await waitForTestId("space-entry-panel-captures");
@@ -126,6 +126,76 @@ describe("SpaceEntriesSection", () => {
     // The panel owns the space scope and kind; the client module adds source:"web" and the client id.
     const call = vi.mocked(entries.createCapture).mock.calls[0]?.[0];
     expect(call).toMatchObject({ text: "Buy office chairs", kind: "text", spaceHint: "money" });
+    expect(document.querySelector('[data-testid="space-capture-submit"]')?.textContent).toContain(t("space-entries.capture_add"));
+  });
+
+  it("omits space_hint and uses generic copy when the space is not a capture target", async () => {
+    act(() => root.render(<SpaceEntriesSection slug="health" spaceTitle="Health" captureTarget={false} />));
+    await flush();
+    await click(document.querySelector('[data-testid="space-entry-card-captures"]'));
+    await waitForTestId("space-entry-panel-captures");
+    await flush();
+
+    await typeInto(document.querySelector<HTMLTextAreaElement>('[data-testid="space-capture-text"]')!, "A note for the hub to sort");
+    await click(document.querySelector('[data-testid="space-capture-submit"]'));
+
+    expect(entries.createCapture).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(entries.createCapture).mock.calls[0]?.[0];
+    expect(call).toMatchObject({ text: "A note for the hub to sort", kind: "text" });
+    // No space_hint: the server rejects hints for health/archived/capture_target=false tracks with 400.
+    expect(call?.spaceHint).toBeUndefined();
+    expect(document.querySelector('[data-testid="space-capture-submit"]')?.textContent).toContain(t("space-entries.capture_add_generic"));
+    expect(document.querySelector<HTMLTextAreaElement>('[data-testid="space-capture-text"]')?.placeholder).toBe(t("space-entries.capture_note_placeholder_generic"));
+  });
+
+  it("labels captures from every real source instead of hard-coding Web", async () => {
+    const nonWeb = [
+      { id: "cw", client_id: "w1", created_at: "2026-12-05T10:00:00Z", source: "watch", kind: "text", text: "Watch note", status: "new", categories: [], tagged: true },
+      { id: "cs", client_id: "s1", created_at: "2026-12-05T11:00:00Z", source: "shortcut", kind: "text", text: "Shortcut note", status: "sorted", categories: [], tagged: true },
+      { id: "cx", client_id: "x1", created_at: "2026-12-05T12:00:00Z", source: "future-source", kind: "text", text: "Newer source", status: "new", categories: [], tagged: true },
+    ];
+    const impl = vi.mocked(entries.listCaptures).getMockImplementation();
+    vi.mocked(entries.listCaptures).mockImplementation(async () => nonWeb as never);
+    try {
+      act(() => root.render(<SpaceEntriesSection slug="money" spaceTitle="Money" />));
+      await flush();
+      await click(document.querySelector('[data-testid="space-entry-card-captures"]'));
+      await waitForTestId("space-capture-list");
+      await flush();
+
+      const sourceSpans = document.querySelectorAll('[data-testid="space-capture-source"]');
+      expect(sourceSpans.length).toBe(3);
+      expect(document.body.textContent).toContain(t("space-entries.capture_source_watch"));
+      expect(document.body.textContent).toContain(t("space-entries.capture_source_shortcut"));
+      // Unknown newer sources fall back to the raw wire string.
+      expect(document.body.textContent).toContain("future-source");
+      // The old hard-coded Web label must not be attached to these rows.
+      expect([...sourceSpans].every((s) => s.textContent !== t("space-entries.capture_source_web"))).toBe(true);
+    } finally {
+      vi.mocked(entries.listCaptures).mockImplementation(impl!);
+    }
+  });
+
+  it("turns an active attention mode back to normal from the banner button", async () => {
+    const active = {
+      attention: { mode: "immersive", until: new Date(Date.now() + 3_600_000).toISOString(), focus: { track: "money" } },
+      modes: ["normal", "fragment", "immersive", "quiet"], can_write: true, max_minutes: 1440,
+    };
+    const impl = vi.mocked(entries.getAttention).getMockImplementation();
+    vi.mocked(entries.getAttention).mockImplementation(async () => active as never);
+    try {
+      act(() => root.render(<SpaceEntriesSection slug="money" spaceTitle="Money" />));
+      await flush();
+      await click(document.querySelector('[data-testid="space-entry-card-attention"]'));
+      await waitForTestId("space-entry-panel-attention");
+      await waitForTestId("space-attention-off");
+      await flush();
+
+      await click(document.querySelector('[data-testid="space-attention-off"]'));
+      expect(entries.setAttention).toHaveBeenCalledWith(expect.objectContaining({ mode: "normal" }));
+    } finally {
+      vi.mocked(entries.getAttention).mockImplementation(impl!);
+    }
   });
 
   it("sets immersive attention focused on this space", async () => {

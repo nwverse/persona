@@ -232,7 +232,14 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
             </>
           )}
 
-          <SpaceEntriesSection slug={slug} spaceTitle={track.title || slug} readOnly={readOnly} />
+          <SpaceEntriesSection
+            slug={slug}
+            spaceTitle={track.title || slug}
+            readOnly={readOnly}
+            // Mirrors the server's captureTarget (captures.go): never the health space or an archived track, and only
+            // a kind/config that takes captures; otherwise the panel omits space_hint to avoid a 400.
+            captureTarget={!track.archived && slug !== HEALTH_TRACK && track.config.capture_target}
+          />
 
           <section className="mt-7">
             <SectionTitle>{t("spaces.recent")}</SectionTitle>
