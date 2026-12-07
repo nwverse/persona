@@ -16,6 +16,9 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 MODE = os.environ.get("MOCK_PERSONAL_TODOS", "")
+# how long a restart takes before the module is up (MOCK_PERSONAL_TODOS_RESTART seconds, default 3): screenshots of the
+# restart under way
+RESTART_S = float(os.environ.get("MOCK_PERSONAL_TODOS_RESTART") or 3)
 PREFIX = r"/api/v1/modules/personal-todos"
 
 
@@ -121,9 +124,9 @@ def register(d):
 
     def restart(h, req):
         if state["enabled"]:
-            state["at"] = datetime.now().timestamp() + 3
+            state["at"] = datetime.now().timestamp() + RESTART_S
             # comes up by itself, as a restarted assistant does, whoever asks next
-            timer = threading.Timer(3.1, up)
+            timer = threading.Timer(RESTART_S + 0.1, up)
             timer.daemon = True
             timer.start()
         h.send_json({"ok": True, "manager": req.match["id"]})
