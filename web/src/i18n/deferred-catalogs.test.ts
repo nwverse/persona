@@ -36,8 +36,8 @@ function lazyImport(targetModuleId: string, load: () => string): Promise<string>
   const target = { fileName: "assets/Target-!~{001}~.js", facadeModuleId: targetModuleId, moduleIds: [targetModuleId], modules: {} };
   const meta = { chunks: { [app.fileName]: app, [target.fileName]: target } };
   const context = { error: (message: string): never => { throw new Error(message); } };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rendered = (holdLazyImports.renderChunk as any).call(context, code, app, {}, meta) as string | null;
+  const render = holdLazyImports.renderChunk as unknown as (this: typeof context, ...args: unknown[]) => string | null;
+  const rendered = render.call(context, code, app, {}, meta);
   const expression = (rendered ?? code).replace('import("./Target-!~{001}~.js")', "load()");
   return new Function("globalThis", "load", `return ${expression}`)(globalThis, load);
 }
