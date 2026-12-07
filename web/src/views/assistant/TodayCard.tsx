@@ -11,6 +11,8 @@ import { stateName } from "../../lib/state-labels";
 type TodayCardViewProps = {
   body: TodayBody;
   conversation: string;
+  /** When the hub wrote the card (its feed item's time), for the head. */
+  at?: string;
   /** Each waiting task's question, in `body.waiting`'s order ("" where it has none): read from the store by the wrapper. */
   waitingAsks: string[];
 };
@@ -24,7 +26,7 @@ const SECTION_ROWS = 3;
  * per thing, the whole row opening it; Prepare and Go through keep their buttons, as they say something to Persona.
  * "N tasks in progress" opens the In progress tray, the one way to the list of running work.
  */
-export function TodayCardView({ body, conversation, waitingAsks }: TodayCardViewProps) {
+export function TodayCardView({ body, conversation, at, waitingAsks }: TodayCardViewProps) {
   const say = useSayToPersona(conversation);
   const more = (n: number) => (n > 0 ? <div className="py-1 text-label text-ink-2">{t("assistant-tasks.more_asks", { count: n })}</div> : null);
   const open = (id: string) => () => openTask(id);
@@ -44,14 +46,14 @@ export function TodayCardView({ body, conversation, waitingAsks }: TodayCardView
   const pastRows = [
     ...failed.map((x) => (
       <DigestRow key={`f:${x.kind}:${x.id}:${x.at}`} testId="failed" mark={{ icon: "stop", tone: "text-attention" }} title={x.title}
-        detail={failedLine(x)}
+        detail={failedLine(x)} at={x.at}
         open={x.kind === "task" ? open(x.id) : () => navigate({ name: "routines" })} />
     )),
     ...done.map((d) => <DigestRow key={`d:${d.id}`} testId="done" mark={{ icon: "check", tone: "text-green" }} title={d.title} open={open(d.id)} />),
   ];
   return (
     <div className="flex flex-col rounded-card bg-surface p-4 shadow-card" data-testid="today-card">
-      <DigestHead title={t("assistant-tasks.today_title")} />
+      <DigestHead title={t("assistant-tasks.today_title")} at={at} />
       {nothing && <div className="text-meta text-ink-2">{t("assistant-tasks.today_empty")}</div>}
       {needs > 0 && (
         <DigestSection title={stateName("needs_you")} count={needs} testId="needs">

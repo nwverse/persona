@@ -22,7 +22,6 @@ import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } 
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
 import { timeNs } from "./times";
-import { when } from "./format";
 import { MountReferences } from "./mount-references";
 
 export type TaskWorkspace = "new" | "none" | { existing: string } | { new: { branch?: string } };
@@ -183,14 +182,14 @@ export interface BriefFailed {
 
 /** How one thing that did not go through ended, in the brief and on the "Today" card: did not start, run failed, skipped. */
 export function failedKey(x: BriefFailed): string {
-  if (x.kind === "routine") return x.skipped ? "assistant-brief.failed_skipped" : "assistant-brief.failed_run";
-  return "assistant-brief.failed_task";
+  if (x.kind === "routine") return x.skipped ? "assistant-brief.failed_skipped_how" : "assistant-brief.failed_run_how";
+  return "assistant-brief.failed_task_how";
 }
 
-/** "did not start · 3 hours ago — rpc: connection closed": how it ended, when by the one time rule (D12), and why when
- *  the hub said. The Today card's and a brief's failed rows. */
+/** "did not start — rpc: connection closed": how it ended, and why when the hub said. When it ended is the row's own
+ *  time column (the Today card's and a brief's failed rows, S16). */
 export function failedLine(x: BriefFailed): string {
-  const how = t(failedKey(x), { time: when(x.at) });
+  const how = t(failedKey(x));
   const why = x.why?.trim();
   return why ? `${how} — ${why}` : how;
 }

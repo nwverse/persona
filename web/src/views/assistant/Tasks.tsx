@@ -316,7 +316,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
         </div>
       );
     case "today":
-      return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} />;
+      return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} at={item.at} />;
     case "brief":
       return <Suspense fallback={null}><BriefCard item={item} /></Suspense>;
     case "message":
@@ -441,11 +441,11 @@ function todayWaitingAsks(s: State, waiting: { id: string; title: string }[]): s
   });
 }
 
-function TodayCard({ body, conversation }: { body: TodayBody; conversation: string }) {
+function TodayCard({ body, conversation, at }: { body: TodayBody; conversation: string; at?: string }) {
   // one string, so useStore's compare keeps the card still while nothing it shows changes
   const asks = useStore((s) => (body.waiting?.length ? todayWaitingAsks(s, body.waiting).join(ASK_SEP) : ""));
   return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={null}>
-    <LoadedTodayCard body={body} conversation={conversation} waitingAsks={asks ? asks.split(ASK_SEP) : []} />
+    <LoadedTodayCard body={body} conversation={conversation} at={at} waitingAsks={asks ? asks.split(ASK_SEP) : []} />
   </Suspense></AssistantCardBoundary>;
 }
 const ASK_SEP = "\u001f";
