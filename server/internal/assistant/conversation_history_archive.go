@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -12,7 +13,7 @@ import (
 // Check its opaque generation on demand. Readers can use the new export immediately while
 // its pages replace the previously stored generation, starting at sequence zero.
 func (s *Service) archivedAgyChanged(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory) bool {
-	if !agyHistorySession(h.SessionID) || ctx.Value(frozenSegmentReadKey{}) != nil || s.historyMachineOffline(ctx, h.MachineID) {
+	if !agyHistorySession(h.SessionID) || histguard.HasFrozenSegment(ctx) || s.historyMachineOffline(ctx, h.MachineID) {
 		return false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, historyDurableReadTimeout)
@@ -24,7 +25,8 @@ func (s *Service) archivedAgyChanged(ctx context.Context, st conversationHistory
 		return false
 	}
 	s.history.archiveSync.DoChan(h.MachineID+"\x00"+h.SessionID+"\x00"+probe.History, func() (any, error) {
-		syncCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), histguard.ReadTimeout)
+		live, _ := devicelist.LiveContext(ctx)
+		syncCtx, stop := context.WithTimeout(context.WithoutCancel(live), histguard.ReadTimeout)
 		defer stop()
 		cancelOnShutdown := context.AfterFunc(s.runCtx(), stop)
 		defer cancelOnShutdown()
