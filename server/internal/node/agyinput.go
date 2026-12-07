@@ -512,13 +512,9 @@ func (n *Node) commandInputAnswer(ctx context.Context, session, id string, r pro
 		return refusal(codeCommandInputLine, i18n.T(i18n.Default, "command-input.line_"+problem), map[string]any{"problem": problem})
 	}
 	now := time.Now()
-	p, w, state := n.agyCardState(ctx, session, id, now)
-	switch state {
-	case agyCardMoved:
-		return refusal(screen.PromptChanged, i18n.T(i18n.Default, "command-input.prompt_changed"), nil)
-	case agyCardOver:
-		n.logf("command input %s: the task waits for nothing any more", id)
-		return n.commandInputGone(session, id)
+	p, w, err := n.agyCardFor(ctx, session, id, now)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, agyInputSendWait)
 	defer cancel()
@@ -559,40 +555,34 @@ func (n *Node) commandInputGone(session, id string) error {
 	return refusal(codeCommandInputGone, i18n.T(i18n.Default, "command-input.gone"), nil)
 }
 
-// agyCardState is where the task of a command-input card stands when an answer comes.
-type agyCardState int
-
-const (
-	agyCardMoved   agyCardState = iota // the output went on past the card's prompt, or the card is not known here
-	agyCardWaiting                     // the task still waits on the card's prompt
-	agyCardOver                        // the task waits for nothing any more (agyTaskWords.over)
-)
-
-// agyCardState is the pane and the task of card id of session, and whether the task still waits on the prompt the card
-// was made from.
-func (n *Node) agyCardState(ctx context.Context, session, id string, now time.Time) (agyInputPane, agyWaitingTask, agyCardState) {
+// agyCardFor is the pane and the task of card id of session while the task still waits on the prompt the card was made
+// from. Otherwise it is the refusal to answer: prompt_changed when the output went on past the prompt (or the card is
+// not known here), command_input_gone, the card ended, when the task waits for nothing any more (agyTaskWords.over).
+func (n *Node) agyCardFor(ctx context.Context, session, id string, now time.Time) (agyInputPane, agyWaitingTask, error) {
+	moved := refusal(screen.PromptChanged, i18n.T(i18n.Default, "command-input.prompt_changed"), nil)
 	for _, p := range n.agyInputPanes() {
 		if p.id != session {
 			continue
 		}
 		for _, w := range n.agyWaiting(ctx, p, now, false) {
 			if commandInputID(w) == id {
-				return p, w, agyCardWaiting
+				return p, w, nil
 			}
 		}
 		// Not waiting on that prompt: over, when the card's task is (its log as it looks now), else moved on.
 		task := n.cx.input.cardTask(id)
 		if task == "" {
-			return p, agyWaitingTask{}, agyCardMoved
+			return p, agyWaitingTask{}, moved
 		}
 		path := filepath.Join(n.agyRootFor(p.conversation), "brain", p.conversation, ".system_generated", "tasks", task+".log")
 		info, err := os.Stat(path)
 		if err != nil || n.cx.input.isOver(path, info, now) || n.agyTaskWordsOf(p.conversation, now).over(ctx, p, task, info) {
-			return p, agyWaitingTask{}, agyCardOver
+			n.logf("command input %s: the task waits for nothing any more", id)
+			return p, agyWaitingTask{}, n.commandInputGone(session, id)
 		}
-		return p, agyWaitingTask{}, agyCardMoved
+		return p, agyWaitingTask{}, moved
 	}
-	return agyInputPane{}, agyWaitingTask{}, agyCardMoved
+	return agyInputPane{}, agyWaitingTask{}, moved
 }
 
 // agyLS is an agy language server: where it listens, and the CSRF token it asks for.

@@ -23,10 +23,6 @@ import (
 // commandInputLangWait bounds reading the owner's language for a card's words.
 const commandInputLangWait = 2 * time.Second
 
-// commandInputGone is the node's refusal of an answer to a command that waits for nothing any more (it ended, or the
-// Agent answered the prompt itself): nothing was typed and the card ends, as with prompt_changed (codexPending).
-const commandInputGone = "command_input_gone"
-
 // commandInputCard is a node's command-input card as the owner reads it: what it asks in their language, the prompt
 // as the field's label, the tool's name for people. Nothing the node sent decides what the card may do: its one field
 // stays secret and required (proto.IsCommandInputCard checked it).
@@ -94,13 +90,11 @@ func commandInputError(err error) error {
 	}
 	switch re.Code {
 	case "command_input_line":
-		var d struct {
-			Problem string `json:"problem"`
-		}
+		var d map[string]string // {"problem": …}
 		_ = json.Unmarshal(re.Data, &d)
-		switch d.Problem {
+		switch problem := d["problem"]; problem {
 		case "empty", "too_long", "not_text", "control":
-			return commandInputRefused(re.Code, "command-input.line_"+d.Problem)
+			return commandInputRefused(re.Code, "command-input.line_"+problem)
 		}
 		return commandInputRefused(re.Code, "command-input.line_control")
 	case "command_input_unreachable":
@@ -109,7 +103,7 @@ func commandInputError(err error) error {
 		return commandInputRefused(re.Code, "command-input.refused_plain")
 	case "command_input_unconfirmed":
 		return commandInputRefused(re.Code, "command-input.unconfirmed")
-	case commandInputGone:
+	case "command_input_gone": // the command waits for nothing any more: the card ends (codexPending)
 		return commandInputRefused(re.Code, "command-input.gone")
 	}
 	return err
