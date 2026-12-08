@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,79 @@ type agyMetaEntry struct {
 	file os.FileInfo
 	path string
 	meta agySessionMeta
+	dirs agyMetaDirs
+}
+
+// agyMetaDirs records the data root and every directory below it down to the export's parent.
+type agyMetaDirs [5]os.FileInfo
+
+func (d agyMetaDirs) matches(previous agyMetaDirs) bool {
+	for i, info := range d {
+		old := previous[i]
+		if info == nil || old == nil || !os.SameFile(info, old) || info.Mode() != old.Mode() ||
+			!fileChangeTime(info).Equal(fileChangeTime(old)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *agyMetaEntry) reusable(path string, info os.FileInfo, now time.Time) bool {
+	return e != nil && info != nil && e.path == path && sameAgyFile(info, e.file) && now.Sub(info.ModTime()) > time.Second &&
+		(e.meta.background.nextExpiry.IsZero() || now.Before(e.meta.background.nextExpiry))
+}
+
+type agyMetaFiles struct {
+	dirs agyMetaDirs
+	file os.FileInfo
+	path string
+}
+
+func (f agyMetaFiles) matches(path string, info os.FileInfo) bool {
+	return f.file != nil && f.path == path && sameAgyFile(f.file, info)
+}
+
+// probeAgyMetaFiles can only revalidate metadata from a successful rooted read. Symlinks below the data root,
+// changed directory identities or permissions, and ambiguous lookups all go back through agyBrain.
+func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
+	// The fast path needs directory change times to detect changes to access (including ACLs).
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir ||
+		(preferred != agyTranscriptPath && preferred != agyFullTranscriptPath) {
+		return agyMetaFiles{}
+	}
+	var files agyMetaFiles
+	info, err := os.Stat(dir) // agyBrain accepts a linked data root.
+	if err != nil || !info.IsDir() || fileChangeTime(info).IsZero() {
+		return agyMetaFiles{}
+	}
+	files.dirs[0] = info
+	parent := dir
+	for i, component := range [...]string{"brain", conversation, ".system_generated", "logs"} {
+		parent = filepath.Join(parent, component)
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() || fileChangeTime(info).IsZero() {
+			return agyMetaFiles{}
+		}
+		files.dirs[i+1] = info
+	}
+	files.path = preferred
+	info, err = os.Lstat(filepath.Join(parent, filepath.Base(files.path)))
+	if errors.Is(err, os.ErrNotExist) {
+		files.path = agyOtherTranscriptPath(preferred)
+		info, err = os.Lstat(filepath.Join(parent, filepath.Base(files.path)))
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return agyMetaFiles{}
+	}
+	files.file = info
+	return files
+}
+
+func agyOtherTranscriptPath(path string) string {
+	if path == agyFullTranscriptPath {
+		return agyTranscriptPath
+	}
+	return agyFullTranscriptPath
 }
 
 type agySessionMeta struct {
@@ -486,34 +560,62 @@ func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel 
 	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
+	key := filepath.Join(dir, conversation)
+	cached := n.cachedAgyMeta(key)
+	files := probeAgyMetaFiles(dir, conversation, rel)
+	if cached.reusable(files.path, files.file, now) && files.dirs.matches(cached.dirs) {
+		return cached.meta, true
+	}
+	return n.readAgyTranscriptMeta(dir, conversation, now, rel, key, cached, files)
+}
+
+func (n *Node) cachedAgyMeta(key string) *agyMetaEntry {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.agyMetas == nil {
+		return nil
+	}
+	cached, _ := n.agyMetas.get(key)
+	return cached
+}
+
+func (n *Node) forgetMissingAgyMeta(key string, cached *agyMetaEntry, err error) {
+	if cached == nil || !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if current, _ := n.agyMetas.peek(key); current == cached {
+		n.agyMetas.delete(key)
+	}
+}
+
+func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, rel, key string, cached *agyMetaEntry, files agyMetaFiles) (agySessionMeta, bool) {
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
+		n.forgetMissingAgyMeta(key, cached, err)
 		return agySessionMeta{}, false
 	}
 	defer root.Close()
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
-		fallback := agyFullTranscriptPath
-		if rel == agyFullTranscriptPath {
-			fallback = agyTranscriptPath
-		}
-		rel = fallback
+		rel = agyOtherTranscriptPath(rel)
 		info, err = root.Stat(rel)
 	}
 	if err != nil || !info.Mode().IsRegular() {
+		n.forgetMissingAgyMeta(key, cached, err)
 		return agySessionMeta{}, false
 	}
-	key := filepath.Join(dir, conversation)
-	n.mu.Lock()
-	if n.agyMetas != nil {
-		if cached, ok := n.agyMetas.get(key); ok && cached.path == rel && sameAgyFile(info, cached.file) && now.Sub(info.ModTime()) > time.Second {
-			if expiry := cached.meta.background.nextExpiry; expiry.IsZero() || now.Before(expiry) {
-				n.mu.Unlock()
-				return cached.meta, true
-			}
-		}
+	var dirs agyMetaDirs
+	if files.matches(rel, info) {
+		dirs = files.dirs
 	}
-	n.mu.Unlock()
+	if cached.reusable(rel, info, now) {
+		if dirs[0] != nil {
+			n.storeAgyMeta(key, &agyMetaEntry{file: info, path: rel, meta: cached.meta, dirs: dirs})
+		}
+		return cached.meta, true
+	}
 
 	raw, err := root.ReadFile(rel)
 	if err != nil {
@@ -528,14 +630,17 @@ func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel 
 	usage.size = info.Size()
 	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now), completeRead: completeRead}
 	meta.ownStrings()
-
-	n.mu.Lock()
-	if n.agyMetas == nil {
-		n.agyMetas = newLRU[string, agyMetaEntry](agyMetaCacheMax)
-	}
-	n.agyMetas.put(key, agyMetaEntry{file: info, path: rel, meta: meta})
-	n.mu.Unlock()
+	n.storeAgyMeta(key, &agyMetaEntry{file: info, path: rel, meta: meta, dirs: dirs})
 	return meta, true
+}
+
+func (n *Node) storeAgyMeta(key string, entry *agyMetaEntry) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.agyMetas == nil {
+		n.agyMetas = newLRU[string, *agyMetaEntry](agyMetaCacheMax)
+	}
+	n.agyMetas.put(key, entry)
 }
 
 // ownStrings copies the text the cache keeps out of the parsed steps, so a cached entry holds its own few bytes

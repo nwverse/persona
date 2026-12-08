@@ -136,11 +136,15 @@ func codexResolvedEndpoint(home, endpoint string) string {
 // (Codex not used yet when the node starts) canonicalizes the same as it will once it does, so LegacyHome, fixed on
 // the first configure, still equals that home in Homes later under a linked ancestor (macOS's /var, a linked /home).
 func canonicalCodexHome(home, base string) string {
+	return canonicalCodexHomeIn(home, base, nil)
+}
+
+func canonicalCodexHomeIn(home, base string, pass *codexListPass) string {
 	p := proto.ExpandHome(home, base)
 	if !filepath.IsAbs(p) {
 		return ""
 	}
-	return realPath(filepath.Clean(p))
+	return pass.realPath(filepath.Clean(p))
 }
 
 func codexSourceID(home, raw, legacy string) string {
@@ -1152,7 +1156,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	cfg := n.codexInventory()
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
-		if n.codexDirBlocked(home) {
+		if n.codexDirBlockedIn(home, pass) {
 			continue
 		}
 		if ok, _, failure := n.codexListHomeStatus(home, deadline, pass); !ok {
@@ -1201,7 +1205,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	}
 	suppressed := map[string]bool{}
 	for id, src := range sources {
-		if n.codexDirBlocked(src.home) {
+		if n.codexDirBlockedIn(src.home, pass) {
 			continue
 		}
 		if pass.homeUnavailable(src.home) {
