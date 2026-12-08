@@ -29,7 +29,10 @@ export function stillRunningThings(sr: TodoStillRunning): string {
  */
 export function sayStillRunning(sr: TodoStillRunning | null | undefined, title: string, passed: boolean, undo?: () => void): boolean {
   if (!sr?.kinds?.length) return false;
-  const text = t(passed ? "todos.still_running_passed" : "todos.still_running_done", { title, agent: sr.agent, things: stillRunningThings(sr) });
+  // An Agent started for the task usually carries its title: "its Agent" then, not the same name twice
+  const own = !sr.agent.trim() || sr.agent.trim() === title.trim();
+  const key = passed ? (own ? "todos.still_running_passed_own" : "todos.still_running_passed") : (own ? "todos.still_running_done_own" : "todos.still_running_done");
+  const text = t(key, { title, agent: sr.agent, things: stillRunningThings(sr) });
   const view = { label: t("todos.still_running_view"), run: () => openPanel({ kind: "background", mid: sr.machine_id, sid: sr.session_id }) };
   toast(text, "ok", undo
     ? { label: t("lib-agents.undo"), run: undo, durationMs: 8000, second: view }

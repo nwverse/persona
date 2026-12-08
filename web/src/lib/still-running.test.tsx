@@ -66,4 +66,12 @@ describe("still running after the owner's close", () => {
     act(() => buttons(row)[1].click());
     expect(undo).toHaveBeenCalledOnce();
   });
+
+  it("an Agent named after the task, or with no name, is \"its Agent\", not the name twice", () => {
+    act(() => void sayStillRunning(sr({ agent: "补齐示例快照" }), "补齐示例快照", false));
+    act(() => void sayStillRunning(sr({ agent: "" }), "把发布说明发到群里", true));
+    const [same, unnamed] = rows();
+    expect(same.textContent).toContain("已完成「补齐示例快照」· 它的 Agent 还在监听");
+    expect(unnamed.textContent).toContain("已通过「把发布说明发到群里」· 它的 Agent 还在监听");
+  });
 });

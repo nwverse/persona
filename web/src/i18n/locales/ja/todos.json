@@ -6,6 +6,8 @@
   "completed": "ToDoを完了しました",
   "still_running_done": "「{title}」を完了しました · Agent「{agent}」はまだ{things}",
   "still_running_passed": "「{title}」を承認しました · Agent「{agent}」はまだ{things}",
+  "still_running_done_own": "「{title}」を完了しました · その Agent はまだ{things}",
+  "still_running_passed_own": "「{title}」を承認しました · その Agent はまだ{things}",
   "still_running_loop": "/loop を実行中",
   "still_running_background": "バックグラウンド作業を実行中",
   "still_running_monitor": "監視中",
