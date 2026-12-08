@@ -1802,7 +1802,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
 		// hand-off stays inside this existing branch.
 		if ph := n.pluginHostIfAny(); ph != nil {
-			if out, ok, err := ph.callHandoff(ctx, imessagewire.ID, method, params); ok {
+			call := proto.PluginNodeCall{
+				ID:     proto.PluginNodeExtensionID(imessagewire.ID),
+				Method: method,
+				Params: proto.PluginNodeCallParams(params),
+			}
+			if out, ok, err := ph.callHandoff(ctx, call); ok {
 				return out, err
 			}
 		}
@@ -3112,8 +3117,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.screenBefore(ctx, a.SessionID, a.Anchor, a.Lines, a.Loaded, a.Format == "ansi")
 	case "session.screen":
-		text, status, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
+		text, status, approvalOwned, err := n.readScreen(ctx, p.SessionID, p.Lines, p.Source, p.Format == "ansi", p.Dialog)
 		res := map[string]any{"text": text, "status": status}
+		if approvalOwned {
+			res["codex_approval_owned"] = true
+		}
 		if rev := dialogRev(text, p.Lines, p.Source, p.Format); rev != "" {
 			res["dialog_rev"] = rev
 		}
