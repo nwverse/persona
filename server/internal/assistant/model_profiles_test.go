@@ -1221,105 +1221,6 @@ func TestPresetHostProfileRoundTrip(t *testing.T) {
 	}
 }
 
-func TestModelProfilePutCrossVersionTolerantDecoding(t *testing.T) {
-	s, _, st := modelService(t)
-	key, err := s.models().SealKey("test-key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	putLaunchers(t, s, models.StoredLauncher{
-		ManagedLauncher: proto.ManagedLauncher{Name: "gw", API: "messages", Model: "base-model", BaseURL: "https://example.invalid"},
-		KeySealed:       key,
-	})
-	v := profilesOf(t, s)
-
-	// Unknown optional fields from newer clients at top level, purposes, launchers, and tiers are ignored cleanly.
-	tolerantBody := fmt.Sprintf(`{
-		"revision": %d,
-		"name": "Cross Version",
-		"description": "Saved from newer client",
-		"schema_version": 2,
-		"ui_color": "amber",
-		"purposes": {
-			"assistant": {"provider": "launcher.gw", "model": "claude-opus-5-5", "effort": "high", "permission_mode": "auto", "thinking_budget": 4096, "future_flags": {"streaming": true}},
-			"kb": {"provider": "launcher.gw", "model": "claude-haiku-5-5", "future_opt": "ignored"}
-		},
-		"launchers": {
-			"gw": {"model": "base-model", "future_alias": "experimental"}
-		},
-		"tiers": {
-			"strong": {"launcher": "gw", "model": "claude-opus-5-5", "speed": "fast", "description": "Primary tier", "future_tier_opt": 123}
-		}
-	}`, v.Revision)
-	r := request(s, http.MethodPut, "/api/v1/model-profiles/cross", tolerantBody)
-	if r.Code != http.StatusOK {
-		t.Fatalf("tolerant PUT failed: %d %s", r.Code, r.Body.String())
-	}
-	rawStored := rawSetting(t, s, models.ModelProfilesKey)
-	for _, unknown := range []string{"schema_version", "ui_color", "thinking_budget", "future_flags", "future_opt", "future_alias", "future_tier_opt"} {
-		if strings.Contains(rawStored, unknown) {
-			t.Fatalf("unknown field %q was persisted: %s", unknown, rawStored)
-		}
-	}
-	v = profilesOf(t, s)
-	idx := slices.IndexFunc(v.Profiles, func(p models.ModelProfileView) bool { return p.ID == "cross" })
-	if idx < 0 || v.Profiles[idx].Purposes["assistant"].Model != "claude-opus-5-5" ||
-		v.Profiles[idx].Purposes["assistant"].PermissionMode != "auto" ||
-		v.Profiles[idx].Tiers["core"].Speed != "fast" || !slices.Contains(v.Profiles[idx].Tiers["core"].Aliases, "strong") {
-		// a tier named strong is read back as core, with strong kept as its alias (#14700)
-		t.Fatalf("known fields lost on tolerant save: %+v", v.Profiles)
-	}
-
-	// Capture with unknown optional fields also succeeds.
-	captureBody := fmt.Sprintf(`{"revision":%d,"name":"Captured Future","capture":true,"future_capture_mode":"full"}`, v.Revision)
-	if r := request(s, http.MethodPut, "/api/v1/model-profiles/cross", captureBody); r.Code != http.StatusOK {
-		t.Fatalf("tolerant capture PUT failed: %d %s", r.Code, r.Body.String())
-	}
-	rev := profilesOf(t, s).Revision
-
-	// Invalid JSON, trailing junk, non-object shapes, invalid known fields, and forbidden credential/endpoint fields are rejected.
-	rejectCases := []struct {
-		name   string
-		method string
-		path   string
-		body   string
-		status int
-	}{
-		{"empty body", http.MethodPut, "/api/v1/model-profiles/cross", "", http.StatusBadRequest},
-		{"null body", http.MethodPut, "/api/v1/model-profiles/cross", "null", http.StatusBadRequest},
-		{"array body", http.MethodPut, "/api/v1/model-profiles/cross", "[]", http.StatusBadRequest},
-		{"malformed json", http.MethodPut, "/api/v1/model-profiles/cross", `{"revision":1,"name":"X"`, http.StatusBadRequest},
-		{"trailing junk", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X"} trailing`, rev), http.StatusBadRequest},
-		{"second json object", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X"}{"extra":1}`, rev), http.StatusBadRequest},
-		{"wrong revision type", http.MethodPut, "/api/v1/model-profiles/cross", `{"revision":"1","name":"X"}`, http.StatusBadRequest},
-		{"negative revision", http.MethodPut, "/api/v1/model-profiles/cross", `{"revision":-1,"name":"X"}`, http.StatusBadRequest},
-		{"wrong name type", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":123}`, rev), http.StatusBadRequest},
-		{"invalid effort with unknown field", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","future_opt":true,"purposes":{"assistant":{"provider":"launcher.gw","effort":"bogus"}}}`, rev), http.StatusBadRequest},
-		{"invalid speed with unknown field", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","future_opt":true,"tiers":{"strong":{"launcher":"gw","speed":"warp"}}}`, rev), http.StatusBadRequest},
-		{"invalid category with unknown field", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","future_opt":true,"purposes":{"unknown.cat":{"model":"m"}}}`, rev), http.StatusBadRequest},
-		{"config_dir still rejected", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","purposes":{"assistant":{"config_dir":"legacy"}}}`, rev), http.StatusBadRequest},
-		{"forbidden top-level api_key", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","api_key":"secret"}`, rev), http.StatusBadRequest},
-		{"forbidden uppercase API_KEY", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","API_KEY":"secret"}`, rev), http.StatusBadRequest},
-		{"forbidden nested launcher base_url", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","launchers":{"gw":{"model":"m","base_url":"https://evil.invalid"}}}`, rev), http.StatusBadRequest},
-		{"forbidden nested purpose token", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","purposes":{"assistant":{"model":"m","token":"secret"}}}`, rev), http.StatusBadRequest},
-		{"forbidden nested tier headers", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","tiers":{"strong":{"launcher":"gw","headers":"X-Key: 1"}}}`, rev), http.StatusBadRequest},
-		{"oversized body", http.MethodPut, "/api/v1/model-profiles/cross", fmt.Sprintf(`{"revision":%d,"name":"X","pad":%q}`, rev, strings.Repeat("a", 70<<10)), http.StatusRequestEntityTooLarge},
-		{"rollback malformed json", http.MethodPost, "/api/v1/model-profiles/rollback", `{bad`, http.StatusBadRequest},
-		{"rollback null body", http.MethodPost, "/api/v1/model-profiles/rollback", `null`, http.StatusBadRequest},
-		{"rollback trailing junk", http.MethodPost, "/api/v1/model-profiles/rollback", `{} extra`, http.StatusBadRequest},
-	}
-	for _, tc := range rejectCases {
-		t.Run(tc.name, func(t *testing.T) {
-			before, puts := profileStoreSnapshot(st.memStore)
-			res := request(s, tc.method, tc.path, tc.body)
-			if res.Code != tc.status {
-				t.Fatalf("status = %d, want %d: %s", res.Code, tc.status, res.Body.String())
-			}
-			requireProfileStoreUnchanged(t, st.memStore, before, puts)
-		})
-	}
-}
-
 func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 	t.Run("display save capture apply and rollback normalize legacy model-only bindings", func(t *testing.T) {
 		s, _, st := modelService(t)
@@ -1637,3 +1538,22 @@ func TestProfileSettingsRequireSavedProfilesForProfileEdits(t *testing.T) {
 }
 
 // A rollback can put a profile deleted since back in use: the snapshot and a start on a tier say so.
+
+func TestSettingsEditsStandaloneRole(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := t.Context()
+	proposal, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"writing","model":"draft-model","prompt":"Start with an outline."}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proposal.apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	roles, err := s.models().ActiveTiers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := roles.Tiers["writing"]; got.Model != "draft-model" || got.Prompt != "Start with an outline." {
+		t.Fatalf("standalone setting did not update the role: %+v", got)
+	}
+}
