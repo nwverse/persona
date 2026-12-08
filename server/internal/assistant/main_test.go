@@ -59,6 +59,17 @@ func productionWait(t testing.TB, wait *time.Duration) {
 	t.Cleanup(func() { *wait = old })
 }
 
+// shorten sets *v to short until the test ends; given the product's value, it first checks *v still is that.
+func shorten[T comparable](t *testing.T, v *T, short T, product ...T) {
+	t.Helper()
+	old := *v
+	if len(product) > 0 && old != product[0] {
+		t.Fatalf("the product's value is %v now, not %v: look at the test's short one again", old, product[0])
+	}
+	*v = short
+	t.Cleanup(func() { *v = old })
+}
+
 // staleListedCheck fails a run in which a GET listed an item from bytes that were not its encoding any more.
 func staleListedCheck(code int) int {
 	notes := inboxMemoStale.taken()

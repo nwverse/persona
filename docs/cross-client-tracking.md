@@ -19,6 +19,8 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
+| [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
@@ -50,6 +52,47 @@
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### automatic-memory-organization
+
+**Title:** Automatic memory organization status, history, and undo · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the hub's current status, last outcome, and recent changes in Memory settings.
+   - Open available source messages and show when the original conversation was deleted.
+   - Confirm undo and show whether it succeeded, is pending, or would overwrite a newer edit.
+2. **Impact**: People can see what Persona changed in their memory and undo changes safely.
+3. **Rollout**: Automatic organization defaults to off and honors saved choices. History and undo stay available when it is off. Older hubs keep their existing Memory settings.
+4. **Client status**:
+   - **Server** (`gap`): The manager records attempts and coordinates idempotent writes and undo with the node and knowledge base. History checks source visibility when read. Pending release.
+   - **Web** (`gap`): The standard and Settings v2 Memory entries show current and last status, history, source links, and undo. Pending release.
+   - **iOS** (`gap`): Apple Memory settings use the shared contract. Native visual acceptance and release are pending.
+   - **Android** (`gap`): The Assistant profile's Memory settings show the shared status and history. Pending release.
+   - **Harmony** (`gap`): Memory settings show the shared status and history. Native visual acceptance and release are pending.
+5. **Exit bar**: Ship the shared status and undo contract with compatible clients, and verify the Memory entry, source visibility, and safe undo on each supported client.
+6. **Evidence**:
+   - Issues: [#26247](https://github.com/nwverse/persona/issues/26247)
+   - Paths: `docs/assistant/assistant.md`, `schema/wire/memory-dream.schema.json`, `web/src/views/settings/MemoryDreams.tsx`, `apple/Persona/Views/Settings/MemoryDreamHistory.swift`, `android/feature/assistant/src/main/kotlin/persona/feature/assistant/settings/MemoryDreamFeedback.kt`, `harmony/entry/src/main/ets/components/MemoryDreamHistoryPanel.ets`
+
+### agent-communication-grants
+
+**Title:** Owner-confirmed scoped Agent communication · **Priority:** `P1` · **Kind:** `api-migration`
+
+1. **Client changes** (`api-migration`):
+   - Show the default-off communication switch and complete grant scope with revocation on Settings, task and Agent surfaces.
+   - Reuse the existing owner-only permission card for one complete grant approval.
+2. **Impact**: Native clients can answer the existing permission card but do not yet expose the new setting or scoped grant panel.
+3. **Rollout**: Default off; exact-session grants enforce recipient, identity, deadline, task completion and revocation on the server. Delivery remains Draft pending owner acceptance and supervised deployment.
+4. **Client status**:
+   - **Server** (`experiment`): Built-in default-off enforcement and auditable send/read through identity-aware connectors; topic is descriptive rather than semantic content classification.
+   - **Web** (`experiment`): Default-off switch in outward-message settings; task details and Agent session information show exact scope and owner-confirmed revocation. Local full-app light/dark desktop/phone verification uses synthetic APIs; deployed transport acceptance remains pending.
+   - **iOS** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
+   - **Android** (`gap`): Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
+   - **Harmony** (`gap`): Settings default-off agent communication switch (`202` owner-approval flow), scoped delegation list, and one-tap revocation shipped; Task Detail and Agent Session Info inline scope panels remain pending for Wave 44.
+5. **Exit bar**: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
+6. **Evidence**:
+   - Issues: [#22464](https://github.com/nwverse/persona/issues/22464)
+   - Paths: `server/internal/assistant/agent_communication.go`, `server/internal/assistant/agent_communication_test.go`, `web/src/views/settings/OutboundMessages.tsx`, `web/src/views/settings/StandingAuthorizations.tsx`, `harmony/entry/src/main/ets/core/AgentCommunication.ts`, `harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets`, `harmony/tests/wave43b-autonomy-comms-held.test.mjs`
 
 ### assistant-view-v15
 

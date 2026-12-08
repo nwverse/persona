@@ -47,7 +47,7 @@ import { agentKey, isSpacePinned, pinnedSessions } from "../lib/pins";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { isAside, recentConversations } from "../lib/conversation-origins";
 import { availableConversation } from "../lib/conversation-deleted";
-import { groupConversationsByPinnedTags } from "../lib/conversation-tag-groups";
+import { conversationGroups, groupConversations, groupOf, groupsSupported, moveGroupTo, usePendingTags, withPendingTags } from "../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
@@ -86,8 +86,8 @@ import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } fro
 import type { LinkTargetSpace } from "./LinkTodoDialog";
 import { lazyDialog } from "./LazyOverlay";
 import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
-import { scrollBehavior } from "../ui/stream/motion";
 import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
+import { useSidewaysRow } from "../ui/use-sideways-row";
 import { FoldScope, useFolded } from "../lib/use-folded";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { AGENTS_FOLD, onGrouping, pagedAgentList, PREVIOUS_GROUPING_KEY, sidebarScrollHeld } from "../lib/sidebar-api";
@@ -175,7 +175,8 @@ function PinnedAgentsButton({ onNavigate, sessions }: { onNavigate?: () => void;
 const ConversationRowMenu = lazyPage(() => import("./ConversationRowMenu").then((m) => m.default));
 const preloadRowMenu = () => void ConversationRowMenu.preload().catch(() => {});
 const SidebarTagGroups = lazy(() => import("./SidebarTagGroups"));
-const SidebarTagGroupsEditor = lazy(() => import("./assistant/SidebarTagGroupsEditor"));
+const ConversationGroupEditor = lazy(() => import("./ConversationGroupEditor"));
+const groupWrites = () => import("../lib/conversation-groups-save");
 const ClearSeenButton = lazy(() => import("./agents/ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
@@ -399,7 +400,7 @@ function glideStore() {
 function GlideHighlight({ box }: { box: ReturnType<typeof glideStore> }) {
   // box.get is the server snapshot too: the shell views are also rendered to a string (shell-views.test)
   const { at, on, snap } = useSyncExternalStore(box.subscribe, box.get, box.get);
-  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-[7px] bg-hover" style={glideStyle(at, on, EASE, snap)} />;
+  return <span aria-hidden data-glide className="pointer-events-none absolute rounded-row bg-hover" style={glideStyle(at, on, EASE, snap)} />;
 }
 
 
@@ -506,16 +507,24 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const recentCount = useRecentCount();
   const ownChats = recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order);
   // a press and hold on a Recent row moves it (hold-arrange-trigger.ts), in the order the list is drawn from
-  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
-  const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
-  const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
-  const [editingTagGroups, setEditingTagGroups] = useState(false);
+  // the sidebar's groups (#25940): the hub's list (an older hub: the filter entries, drawn but not edited), with the
+  // tags this page just wrote drawn at once (lib/conversation-groups.ts)
+  const canGroup = groupsSupported(assistant);
+  const groupList = useMemo(() => conversationGroups(assistant), [assistant]);
+  const pendingTags = usePendingTags();
+  const shownChats = withPendingTags(ownChats, pendingTags);
+  const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
+  const moveToGroup = (id: string, group: string) => {
+    const chat = shownChats.find((c) => c.session_id === id);
+    if (chat) void groupWrites().then((m) => m.moveToGroup(chat, group));
+  };
+  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
   // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
   // row repeating what that row says. When pinned tag groups are on, pinned-tag chats render in their groups while
   // ungrouped chats stay capped to recentCount, so header counts only see rows actually drawn in the sidebar.
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
-    () => groupConversationsByPinnedTags(ownChats, assistant?.conversation_tag_filters),
-    [ownChats, assistant?.conversation_tag_filters],
+    () => groupConversations(shownChats, groupList),
+    [shownChats, groupList],
   );
   const hasPinnedTags = pinnedTagGroups.length > 0;
   const codeProjectsLabs = useCodeProjectsEnabled();
@@ -660,7 +669,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       {allChatsFooter}
     </>
   );
-  const arrangeRecent = hasPinnedTags ? {} : { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange };
+  // a held row moves within and between the groups and Recent: one list for the drag (hold-arrange.ts)
+  const arrange = { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange };
 
   const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, onMenu: onMainMenu };
   return (
@@ -758,18 +768,6 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   </span>
                 )}
                 {personaFolded && <UnreadTally n={unreadDrawn} />}
-                {tagFiltersSupported && (
-                  <SectionAdd
-                    icon="tag"
-                    label={t("sidebar.tag_groups_customize")}
-                    active={editingTagGroups}
-                    className={!hasPinnedTags && !editingTagGroups ? "opacity-0 group-hover/sec:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" : undefined}
-                    onClick={() => {
-                      if (personaFolded) togglePersona();
-                      setEditingTagGroups((v) => !v);
-                    }}
-                  />
-                )}
                 <SectionAdd icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
               </>
             }
@@ -777,44 +775,47 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in. */}
             <div className={hasSubgroups ? "sidebar-indent" : undefined}>
               <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} onReorder={onReorderDirections} />
-              {editingTagGroups && tagFiltersSupported && (
-                <Suspense fallback={null}>
-                  <SidebarTagGroupsEditor filters={assistant?.conversation_tag_filters} chats={ownChats} customized={tagFiltersCustomized} onClose={() => setEditingTagGroups(false)} />
-                </Suspense>
-              )}
-              {hasPinnedTags ? (
-                <Suspense fallback={null}>
-                  <SidebarTagGroups
-                    groups={pinnedTagGroups}
-                    isGroupFolded={isTagGroupFolded}
-                    onToggleGroup={toggleTagGroup}
-                    counts={counts}
-                    renderRow={recentRow}
-                  />
-                </Suspense>
-              ) : null}
-              {hasRecentGroup ? (
-                <>
-                  <SubHeading
-                    label={t("sidebar.recent_chats")}
-                    folded={recentFolded}
-                    onToggle={toggleRecent}
-                    help={t("sidebar.recent_chats_help")}
-                    tally={recentFolded && <UnreadTally n={unreadRecent} />}
-                  />
-                  <Collapse open={!recentFolded} sidebarFold>
-                    <div className="sidebar-indent" inert={recentFolded || undefined} {...arrangeRecent}>
+              <div {...arrange}>
+                {hasPinnedTags ? (
+                  <Suspense fallback={null}>
+                    <SidebarTagGroups
+                      groups={pinnedTagGroups}
+                      isGroupFolded={isTagGroupFolded}
+                      onToggleGroup={toggleTagGroup}
+                      counts={counts}
+                      renderRow={recentRow}
+                      editable={canGroup}
+                      onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
+                      onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
+                      onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
+                    />
+                  </Suspense>
+                ) : null}
+                {hasRecentGroup ? (
+                  <>
+                    <div data-arrange-group-head={hasPinnedTags && canGroup ? "" : undefined} className="rounded-control">
+                      <SubHeading
+                        label={t("sidebar.recent_chats")}
+                        folded={recentFolded}
+                        onToggle={toggleRecent}
+                        help={t("sidebar.recent_chats_help")}
+                        tally={recentFolded && <UnreadTally n={unreadRecent} />}
+                      />
+                    </div>
+                    <Collapse open={!recentFolded} sidebarFold>
+                      <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
+                        {recentContent}
+                      </div>
+                    </Collapse>
+                  </>
+                ) : recent.length > 0 ? (
+                  <InGroupFill.Provider value>
+                    <div className={GROUP_FILL} data-arrange-group="">
                       {recentContent}
                     </div>
-                  </Collapse>
-                </>
-              ) : recent.length > 0 ? (
-                <InGroupFill.Provider value>
-                  <div className={GROUP_FILL} {...arrangeRecent}>
-                    {recentContent}
-                  </div>
-                </InGroupFill.Provider>
-              ) : allChatsFooter}
+                  </InGroupFill.Provider>
+                ) : allChatsFooter}
+              </div>
             </div>
           </Section>
           </div>
@@ -848,7 +849,36 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               onNavigate={onNavigate}
               order={activeSession.session_id !== activeOffWindowId && ownChats.includes(activeSession) ? ownChats : undefined}
               leaderOrder={isLeader(activeSession.session_id) && directionIds.length > 1 ? directionIds : undefined}
-              onEditTagGroups={tagFiltersSupported ? () => { if (personaFolded) togglePersona(); setEditingTagGroups(true); } : undefined}
+              {...(canGroup && ownChats.includes(activeSession) ? {
+                groups: groupList,
+                group: groupOf(shownChats.find((c) => c.session_id === activeSession.session_id)?.tags ?? activeSession.tags, groupList),
+                onGroup: (action: { kind: "new" } | { kind: "move"; tag: string }) => {
+                  if (action.kind === "new") setGroupEditor({ anchor: convMenu.anchor, chat: activeSession });
+                  else moveToGroup(activeSession.session_id, action.tag);
+                },
+              } : {})}
+            />
+          </Suspense>
+        );
+      })()}
+      {groupEditor && (groupEditor.chat || groupList.some((g) => g.tag === groupEditor.tag)) && (() => {
+        const { chat, tag, anchor } = groupEditor;
+        const index = groupList.findIndex((g) => g.tag === tag);
+        return (
+          <Suspense fallback={null}>
+            <ConversationGroupEditor
+              mode={chat ? "new" : "edit"}
+              anchor={anchor}
+              group={groupList[index]}
+              groups={groupList}
+              conversations={shownChats}
+              chatId={chat?.session_id}
+              onCreate={(name, color) => chat && void groupWrites().then((m) => m.moveToGroup(shownChats.find((c) => c.session_id === chat.session_id) ?? chat, name, color))}
+              onRename={(to) => tag && void groupWrites().then((m) => m.renameGroup(tag, to))}
+              onColor={(color) => void groupWrites().then((m) => m.saveGroups(groupList.map((g) => (g.tag === tag ? { ...g, color } : g))))}
+              onMove={(by) => tag && void groupWrites().then((m) => m.saveGroups(moveGroupTo(groupList, tag, index + by)))}
+              onUngroup={() => tag && void groupWrites().then((m) => m.ungroup(tag))}
+              onClose={() => setGroupEditor(null)}
             />
           </Suspense>
         );
@@ -2164,7 +2194,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />
       )} />
       {recent.length > 8 && (
-        <button type="button" onClick={() => setShowAllRecent((x) => !x)} className="relative z-10 w-full rounded-[7px] px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
+        <button type="button" onClick={() => setShowAllRecent((x) => !x)} className="relative z-10 w-full rounded-row px-2 py-1 text-left text-[12px] text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
           {showAllRecent ? t("sidebar.show_less") : t("sidebar.show_more", { count: recent.length - recentShown.length })}
         </button>
       )}
@@ -2271,7 +2301,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {!folded && <HerdrNotices />}
 
       {unreadShown.length > 0 && !snapshot && (
-        <button type="button" onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
+        <button type="button" onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-row px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
           <span className="flex size-3.5 shrink-0 items-center justify-center text-green"><Icon name="check" size={13} stroke={2.4} /></span>
           <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{markAllSeenLabel()}</span>
           <span className="shrink-0 text-[11px] whitespace-nowrap text-ink-3 tabular-nums">{stateCount("unread", unreadShown.length)}</span>
@@ -2446,8 +2476,6 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
 /** The chips' line fades out at its end, so one cut by the sidebar's edge reads as more to scroll to; the room after the
  *  last chip keeps a line that fits clear of the fade. */
 const CHIPS_FADE = { maskImage: "linear-gradient(to right, #000 calc(100% - 16px), transparent)" };
-/** How far inside the machine strip a selected tab is kept: its 4 px padding at the start, the 16 px fade at the end. */
-const MACHINE_TAB_EDGE = { start: 4, end: 16 };
 
 /** Where a dragged pinned row would land: the row it is over, and which half. */
 type PinDrop = { key: string; over: string; after: boolean };
@@ -2511,21 +2539,8 @@ const MachineTabs = memo(function MachineTabs({ machines, all, selection, onChoo
   // a filter: one computer, or all of them, picked in a radio group (#24539: not a tab bar)
   const ids = ["", ...machines.map((m) => m.machine.id)];
   // the selected tab is kept in view (#23823): past the strip's edge, or under its fade, it scrolls in — at once when the
-  // strip first draws, gliding when the selection moves, as reduced motion allows
-  const strip = useRef<HTMLDivElement>(null);
-  const drawn = useRef(false);
-  useEffect(() => {
-    const el = strip.current;
-    const on = el?.querySelector<HTMLElement>("[role=radio][data-selected=true]");
-    const first = !drawn.current;
-    drawn.current = true;
-    if (!el || !on) return;
-    const box = el.getBoundingClientRect();
-    const tab = on.getBoundingClientRect();
-    const dx = tab.left < box.left + MACHINE_TAB_EDGE.start ? tab.left - box.left - MACHINE_TAB_EDGE.start
-      : tab.right > box.right - MACHINE_TAB_EDGE.end ? tab.right - box.right + MACHINE_TAB_EDGE.end : 0;
-    if (dx) el.scrollBy?.({ left: dx, behavior: first ? "auto" : scrollBehavior() });
-  }, [selection]);
+  // strip first draws, gliding when the selection moves, as reduced motion allows; a mouse wheel scrolls the strip (#26203)
+  const strip = useSidewaysRow({ chosen: selection });
   const tab = (id: string, label: React.ReactNode, name: string, dim?: boolean) => {
     const on = id === selection;
     return (
@@ -2556,10 +2571,11 @@ const MachineTabs = memo(function MachineTabs({ machines, all, selection, onChoo
  *  out); the pinned Agents are a button on the title row (PinnedAgentsButton), not a filter. */
 const FilterBar = memo(function FilterBar({ selection, counts, pending, onChoose }: { selection: AgentFilter; counts: FilterCounts; pending?: boolean; onChoose: (f: AgentFilter) => void }) {
   const keys = shownFilters(selection, counts);
+  const row = useSidewaysRow({ chosen: selection });
   if (keys.length < 2) return null;
   return (
-    // one line that scrolls sideways, as the phone's chips do, never a second row under the title
-    <div className="scrollbar-none mt-1.5 flex gap-0.5 overflow-x-auto px-1" style={CHIPS_FADE}>
+    // one line that scrolls sideways, as the phone's chips do (and with a mouse wheel), never a second row under the title
+    <div ref={row} className="scrollbar-none mt-1.5 flex gap-0.5 overflow-x-auto px-1" style={CHIPS_FADE}>
       <SegmentedTrack role="radiogroup" label={t("sidebar.quick_filters")} className="inline-flex shrink-0 items-center gap-0.5 rounded-full p-0.5" thumbClassName="rounded-full">
       {keys.map((k) => {
         const f = AGENT_FILTERS.find((x) => x.key === k)!;

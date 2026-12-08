@@ -2924,7 +2924,7 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     new user messages restore it (`unarchiveOnSend` in `sendMessage`), as does another chat's `conversation_send`.
   - node lists only recent sessions: old archived chats can disappear from Archived (as they do from normal lists), but archive records remain and `conversation_unarchive` can retrieve by id.
 - **Delete a conversation** (#6172, server and web): after confirmation, an ordinary or archived former main chat disappears permanently from Persona lists and history reads. A Postgres setting (`assistant.deleted_conversations`) retains only machine/session identity, space and deletion time. Old links say **Conversation deleted**; task plans, to-dos, run records, saved briefs and extracted knowledge keep their references and content, and delegated Agents continue untouched. The computer's transcript file is retained; this is not an erasure of previously derived knowledge or a filesystem cleanup. A new node inventory, send or unarchive never restores a deleted chat. Active turns, compaction, queued messages and pending requests must finish or be stopped first. A chat that still owns or supervises an unfinished task also refuses deletion (409); finish or move that task first. Former-main work uses the existing handover once a successor main exists, so a historical reference alone does not block deletion; an idle process is allowed because later Persona sends, tool calls and reads are refused. The main chat, the built-in supervisor and a current direction's lead conversation (Pinned) cannot be deleted (400 `conversation_protected`); a lead conversation deletes as any other once it is unpinned (#11392). To remove the main chat's previous history, use **Clear context**, then delete the archived former main chat. Native deletion controls are not included in this phase; native Clear context remains #5100.
-- **Conversation tags** (#9719, server and web): user-defined labels on a chat, zero or more short strings each. They live only in the assistant's settings store as `assistant.conversation_tags` (session id → machine id, tag list, change time, actor `user` / `assistant`), the same shape and lazy-loaded book as `assistant.archived`; no database table or migration. Every write trims surrounding whitespace, drops empty entries and de-duplicates to the first occurrence; a tag is at most 32 runes and a chat carries at most 10 tags, an over-limit write refused (HTTP 400 / tool error) before anything changes. An empty tag set deletes the record; deleting the chat deletes its tags with it. The health space and the assistant's own space cannot tag each other's chats. Decorated session rows carry the tags over the same snapshot / push path as titles and archives, so the apps' lists update live; `GET /api/v1/assistant?tag=<tag>` filters the list to one exact tag, and `PUT /api/v1/assistant/conversations/{id}/tags` (full-role only) replaces a chat's tags with `{"tags": [...]}`. The web "All chats" page shows one filter chip per tag in use, each row's tags, and an "Edit tags" dialog from the row menu (the main chat is taggable; the built-in supervisor is not); the sidebar is unchanged. Default: no chat has tags.
+- **Conversation tags** (#9719, server and web): user-defined labels on a chat, zero or more short strings each. They live only in the assistant's settings store as `assistant.conversation_tags` (session id → machine id, tag list, change time, actor `user` / `assistant`), the same shape and lazy-loaded book as `assistant.archived`; no database table or migration. Every write trims surrounding whitespace, drops empty entries and de-duplicates to the first occurrence; a tag is at most 32 runes and a chat carries at most 10 tags, an over-limit write refused (HTTP 400 / tool error) before anything changes. An empty tag set deletes the record; deleting the chat deletes its tags with it. The health space and the assistant's own space cannot tag each other's chats. Decorated session rows carry the tags over the same snapshot / push path as titles and archives, so the apps' lists update live; `GET /api/v1/assistant?tag=<tag>` filters the list to one exact tag, and `PUT /api/v1/assistant/conversations/{id}/tags` (full-role only) replaces a chat's tags with `{"tags": [...]}`. The web "All chats" page shows one filter chip per tag in use, each row's tags, and an "Edit tags" dialog from the row menu (the main chat is taggable; the built-in supervisor is not). Default: no chat has tags. **Conversation groups** (#25940, `assistant/convtags`): the sidebar's groups are tags. The setting `conversation_groups` (`[{tag, color}]`, at most 20, colors from `assistantwire.ConversationGroupColors`) keeps their order and colors, separate from the filter entries `conversation_tag_filters`, which stand in (colored in order, nothing written) until it is set. `PUT /api/v1/assistant/conversations/{id}/group` with `{"group", "color"}` moves a chat into a group, adding the group at the end when it is new, and `{"group": ""}` takes it out: only group tags change and the 10-tag limit holds. `POST /api/v1/assistant/conversation-groups/rename` with `{"from", "to"}` renames the tag on every chat carrying it (archived ones too), in the list and in the filter entries; a taken name is 409, a missing group 404. A chat is in one group, and the hub holds that on every write that tags a chat (`setConversationTags`: the tags route, `conversation_tags_set`, `conversation_new`, the group route): when the new tags carry more than one group tag, the group tag the chat did not carry before wins (it is moving there; among several, the first in list order), the other group tags are dropped and its ordinary tags stay; `conversation_tags_set` reports the tags it saved and says so. Changes to the list itself rewrite no other chat (a new group named after a tag in use, a rename onto one, a reorder), so a chat tagged before its tag became a group can carry two group tags: it is in the first of them in list order (`convtags.GroupOf`), and its next tag write keeps that one. Rows carry no group of their own, since `proto.Session` is at its size class; the clients apply `GroupOf`'s rule to the tags and the list.
 - **Inter-chat messages** (`conversation_send`, `conversation_new` opening):
   - Prepend `<persona-context kind="context" title="来自对话「…」">` (`title`: "From chat ‘…’", `prompts/assistant/relay.md`), explaining it's not user-authored, source chat, hop count;
     if a reply is needed, use `conversation_send`; do not reply merely to acknowledge receipt. `Item.source.kind="conversation"` retains the stable sender id and title, separately from the runtime role and native peer `from`. Clients show a source message rather than a user bubble; the relay's instructions remain inspectable as Context. Explicit source metadata is persisted in a separate `message-source` context, not a selectable Context card. Full canonical legacy relay contexts remain recognizable; user-pasted templates are protected at the entry point.
@@ -3264,11 +3264,36 @@ marked excerpts of up to 3,000 bytes. A message that does not fit in the remaini
 while it is within the latest eight turns.
 
 When there is no new eligible text, the manager skips the model and leaves the message checkpoint and daily attempt
-time alone. The manager log records the first such skip in a quiet stretch.
+time alone. Memory settings shows that Persona is waiting for new information.
 
 The model consolidates durable preferences and explicit corrections into `dreaming.md` in the existing assistant memory,
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
 the note and index still match the version reviewed by the model. The assistant stores the last attempt time and checkpoints processed messages so they survive a restart. If the transcript is replaced, the new history starts a fresh checkpoint.
+
+The same switch also allows Persona to learn how the owner writes from eligible edits made before sending a message. This
+pass has its own daily limit and only updates existing contact or conversation styles after enough examples pass the
+personal-space and visibility checks. Finished-task lessons have their own switch and history.
+
+The **Memory** settings page shows whether automatic organization is off, waiting or running, with the last result and
+recent history alongside it. A completed review records whether it changed a memory, found no change or failed. Changes
+show a short summary, before and after text, and links to source messages or conversations. The manager checks the
+original conversation’s visibility each time it returns the history. When the original conversation has been deleted,
+history explains the deletion and withholds its link and the run’s summary and versions, which can combine content
+from several conversations. The run and its Undo status remain visible, as do links to any other sources that are
+still visible. Private or temporarily unavailable conversations lose their links while they are inaccessible.
+Routine completions appear in this history without a push or chat message.
+
+Undo restores the previous value only if that memory has not been edited since the recorded change. A later edit wins,
+including a change that put the same words back. A confirmed Undo can be retried without restoring the value again.
+The page keeps 30 recent attempts and offers Undo for up to 45 days. Turning organization off still lets the owner
+review history and undo previous changes. The history is available when the assistant's computer is offline. A note
+write waits for an updated Persona Link if that computer cannot keep the operation receipt needed for Undo.
+
+The owner-only `GET /api/v1/assistant/memory/dreams` returns current state, the last completed run and recent history.
+`POST /api/v1/assistant/memory/dreams/{id}/undo` returns the refreshed history. It can return 202 while the action is
+awaiting confirmation, or 409 with the same history if the memory changed after the recorded run or the Undo expired.
+The assistant records write intent before touching the note or style and confirms the history and message checkpoint
+after it has the target's receipt. A restart resumes that intent rather than requesting the same update from the model.
 
 ## Codex (2026-11-01, `codex app-server`)
 
@@ -3562,7 +3587,7 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 queued items after a restart.
 
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
-(including `agy` transcript `CHECKPOINT.content`, capped at 12,000 UTF-8 bytes) before falling back to
+(including `agy` transcript `CHECKPOINT.content`, capped at 24 KiB of valid UTF-8) before falling back to
 `summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
 (60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
 on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
@@ -3573,8 +3598,9 @@ completes. Waiting out a paused model used to keep switches
 unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted or rendered, `boundLogicalHandoff` and `renderLogicalHandoff` strip any nested or
 escaped `<persona-context>`, `<persona-view-errors>`, and `<system-reminder>` blocks (preventing recursive snowball
 growth or duplication with live snapshots, Conversation Topics, and `RecoveryOnly` compaction recovery across repeated
-rotations) and enforce UTF-8 safe byte ceilings: at most 12,000 bytes for the summary, 1,200 bytes per recent turn,
-6,000 bytes across recent turns, and 16 KiB for the entire rendered `<persona-context>` handoff block without ever
+rotations) and enforce UTF-8 safe byte ceilings: at most 24 KiB for the summary, 1,200 bytes per recent turn,
+6,000 bytes across recent turns, and a whole rendered `<persona-context>` block ceiling sized to hold those
+components plus open to-dos, execution metadata and the localized template (about 36 KiB), without ever
 truncating the user's message. Any truncation keeps valid UTF-8, appends the trailing ellipsis, and marks the handoff
 partial.
 
@@ -3722,3 +3748,46 @@ those tests. No gateway changes or deployment are part of this feature.
 
 Provider references: [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 and [manual thinking constraints](https://platform.claude.com/docs/en/build-with-claude/extended-thinking).
+
+## Scoped Agent communication grants
+
+Who this serves: owners delegating an ongoing conversation to one coding Agent. The built-in
+`assistant.agent_communication` setting defaults to **false**. Enabling it does not create a grant.
+
+A standing message grant may carry `messages.delegation`: exact `machine_id` and `session_id`, optional
+`todo_id`, nonempty exact `recipients`, a one-sentence `topic`, `expires_at` within the next 24 hours,
+`allow_groups` and `allow_everyone` (both false by default). The message scope supplies `channel`,
+`identity` (`user` or `bot`), `scenario: assistant_message` and the reserved legacy `target: agent_communication`.
+That non-`oc_` value is rejected by older builds, which would otherwise interpret an empty target as every chat in
+the channel; it is not a destination. Recipients come only from `delegation.recipients`. The outer grant
+allows only reversible `send`, with no computer/directory actions or unverified conditions. Existing grant IDs
+cannot be edited; changed scope receives a new ID and requires another owner approval.
+
+Only the main conversation may propose the complete scope through `persona_settings`. Alternatively,
+`agent_send.communication_scope` creates a durable phone permission card for that exact Agent and returns
+`pending_owner_approval` without dispatching. After the owner confirms, retry `agent_send` without the scope,
+optionally naming `communication_authorization_id`. An Agent cannot approve that card or issue itself a grant.
+
+`agent_communication` lists the caller's active grants, sends a scoped message, or reads the newest page of
+messages since approval. The authenticated caller supplies its identity; arguments cannot impersonate another
+session. Every operation checks the default-off switch, grant existence, exact session, deadline, recipient
+and optional task completion. When `todo_id` is present, the exact session must still be actively attached to that
+same task; detaching or reassigning the Agent ends usability even if the task remains open. Unknown grants,
+revocation, expiry and out-of-scope recipients fail with a reason;
+there is no fallback to per-message confirmation. Reads verify the destination, strip quoted history and other
+chat metadata, and recheck revocation and current conversation privacy policy before returning data. Groups and everyone mentions need explicit permission; unknown chat types fail closed.
+
+Sending uses the existing identity-aware connector prepare/send protocol, visibility and privacy checks,
+idempotency claim and durable sent-as-user audit. Every attempt is recorded before transport, with authorization,
+Agent, recipient, identity, content and outcome; database time records when it happened. Audit failure prevents
+delivery. Authorization is rechecked after audit persistence immediately before transport, and after visibility
+queries immediately before returning read results. Final authorization checks and delivery serialize with revocation. The topic describes the owner's
+purpose; it is not a semantic classifier or a guarantee that arbitrary model text stays on topic. The grant
+exposes only message sending and reading, never spending, deletion or approval actions.
+
+Web Settings reuses Outward messages and Standing authorizations. Task details expose matching grants under
+Agent communication; an Agent's Session info exposes grants for its exact manager, computer and session. The
+scope lists recipients, topic, identity, deadline and group/everyone permission, with the existing confirmation
+before revocation. The switch stays off until the owner confirms and the effective setting is read back. The existing phone permission card confirms the complete scope. Other native settings
+surfaces do not yet have the new toggle or scope panel; the phone can still answer the existing approval card.
+Tests use fake recipients and transports; local test evidence does not establish deployed delivery.

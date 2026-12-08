@@ -1296,9 +1296,13 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   );
 }
 
+/** A message Claude Code held (#25941), as its own card: its own chunk, loaded only when such a card appears. */
+const HeldMessageCard = lazyPage(() => import("./HeldMessageCard").then((m) => m.HeldMessageCard));
+
 function ScreenCard({ ix }: { ix: Interaction }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
   const plain = <PlainScreenCard ix={ix} />;
+  if (ix.dialog?.held) return <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><HeldMessageCard ix={ix} /></Suspense>;
   return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} /></Suspense> : plain;
 }
 
@@ -1603,7 +1607,17 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   useOwnerCardSeen(ix, !held);
   const renderer = useCardRenderer(ix.kind);
   const decision = useContext(DecisionCardContext);
-  const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
+  const submittedQuestion = ix.kind === "question" && ix.agent === "codex" && ix.tool_name === "request_user_input_async" &&
+    (ix.answer_delivery === "queued" || ix.answer_delivery === "unconfirmed");
+  const card = submittedQuestion ? (
+    <div className="rounded-control border border-line bg-surface px-3 py-2">
+      {ix.questions?.map((q, index) => <p key={index} className="text-label text-ink-2">{q.question}</p>)}
+      <p className="mt-1 text-sm font-medium text-ink">{t("chat-interactions.question_submitted")}</p>
+      <p data-card-pending role="status" className="mt-0.5 text-label text-ink-2">
+        {ix.answer_delivery === "unconfirmed" && ix.native_question_indices?.length ? t("chat-interactions.question_awaiting_receipt") : line}
+      </p>
+    </div>
+  ) : held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "web_publish" ? (
@@ -1660,8 +1674,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
-            {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
-            {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
+            {block && !pending && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
+            {!held && !submittedQuestion && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
             </CardAbout.Provider>
           </AskedFrom.Provider>
         </SendingAnswer.Provider>

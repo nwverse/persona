@@ -536,11 +536,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", waitErr
 		}
 		var a struct {
-			Machine   string          `json:"machine"`
-			SessionID string          `json:"session_id"`
-			Text      string          `json:"text"`
-			Message   json.RawMessage `json:"message"`
-			InboxItem string          `json:"inbox_item"`
+			CommunicationScope           *MessageAuthorization `json:"communication_scope"`
+			CommunicationAuthorizationID string                `json:"communication_authorization_id"`
+			Machine                      string                `json:"machine"`
+			SessionID                    string                `json:"session_id"`
+			Text                         string                `json:"text"`
+			Message                      json.RawMessage       `json:"message"`
+			InboxItem                    string                `json:"inbox_item"`
 			// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
 			// still refuses the send.
 			DismissNotice bool `json:"dismiss_notice"`
@@ -578,6 +580,38 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
+		if c.Assistant && a.CommunicationScope != nil {
+			return "", errors.New("communication grants bind coding Agents only")
+		}
+		if a.CommunicationScope != nil {
+			if machine != s.settings(ctx).MachineID || self != s.settings(ctx).Main || self == "" {
+				return "", errors.New("only the main conversation may request communication authorization")
+			}
+			d := a.CommunicationScope.Delegation
+			if d == nil || d.MachineID != am.ID || d.SessionID != c.SessionID {
+				return "", errors.New("communication scope must bind this exact Agent")
+			}
+			before, err := s.standingAuthorizations(ctx)
+			if err != nil {
+				return "", err
+			}
+			ix, err := s.createOutboundSettingsCard(ctx, outboundSettingsProposal{Revision: before.Revision, Scope: a.CommunicationScope})
+			if err != nil {
+				return "", err
+			}
+			s.tellApps(ix)
+			b, err := json.Marshal(map[string]string{"status": "pending_owner_approval", "approval_id": ix.ID, "next": "After owner approval, retry agent_send without communication_scope; the Agent can list its confirmed grants with agent_communication."})
+			return string(b), err
+		}
+		if a.CommunicationAuthorizationID != "" {
+			s.standingMu.Lock()
+			_, err := s.agentCommunicationGrant(ctx, am.ID, c.SessionID, a.CommunicationAuthorizationID, "", time.Now())
+			s.standingMu.Unlock()
+			if err != nil {
+				return "", err
+			}
+		}
+
 		if c.Assistant {
 			return "", fmt.Errorf("that is an assistant conversation, not a coding agent")
 		}
@@ -603,13 +637,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		resume := ""
 		// A same-session resume onto the agent's own still-open to-do (#13192): non-empty only while the link is
-		// reactivated, so a failed start can release it again (sendFailed).
-		resumeTodo := ""
-		origMachine, origSession := am.ID, c.SessionID
+		var resumeUndo resumeTodoUndo
+		var pendingReopenTodo Todo
+		needsReopen := false
 		rollbackResume := func() {
-			if resumeTodo != "" {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, origMachine, origSession)
-				resumeTodo = ""
+			if resumeUndo.todoID != "" {
+				s.rollbackResumeState(context.WithoutCancel(ctx), resumeUndo)
+				resumeUndo = resumeTodoUndo{}
 			}
 		}
 		if stoppedAgent(c) { // read-only (#4754): a message does not start it; only a resume asked for does (#8099)
@@ -633,14 +667,27 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", errors.New("task and todo_id are alternatives: task adopts the agent as a new task, todo_id resumes it onto its existing to-do")
 			}
 			if strings.TrimSpace(a.ResumeTodoID) != "" {
-				todo, err := s.resumeTodoForAgent(ctx, self, am, c, a.ResumeTodoID)
+				todo, _, reopen, err := s.checkResumeTodo(ctx, self, am, c, a.ResumeTodoID)
 				if err != nil {
 					return "", fmt.Errorf("%w. Nothing was started or sent", err)
 				}
-				resumeTodo = todo.ID
-			}
-			if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
-				rollbackResume()
+				if reopen {
+					if err := s.resumePrecheck(ctx, self, am, c, resume, review); err != nil {
+						return "", err
+					}
+					pendingReopenTodo, needsReopen = todo, true
+				} else {
+					_, undo, err := s.activateResumeTodo(ctx, self, am, c, a.ResumeTodoID)
+					if err != nil {
+						return "", fmt.Errorf("%w. Nothing was started or sent", err)
+					}
+					resumeUndo = undo
+					if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
+						rollbackResume()
+						return "", err
+					}
+				}
+			} else if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
 				return "", err
 			}
 		} else if strings.TrimSpace(a.ResumeTodoID) != "" {
@@ -673,6 +720,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			var onTask bool
 			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
+			if needsReopen {
+				inboxTodo, mayLink = pendingReopenTodo, true
+			}
 			if handoff != nil {
 				inboxTodo, mayLink = s.todoNow(handoff.origin)
 			}
@@ -705,6 +755,28 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			rollbackResume()
 			return "", err
+		}
+		if needsReopen {
+			if said, err := s.confirmReopenForResume(ctx, machine, self, pendingReopenTodo, am, c, resume, a.Text, approvalInput); err != nil || said != "" {
+				return said, err
+			}
+			ctx = ownerConfirmed(ctx)
+			am, c, err = s.findAgentFor(ctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
+			if err != nil {
+				return "", err
+			}
+			if !stoppedAgent(c) {
+				return "", errors.New("the Agent is no longer stopped; nothing was reopened or sent")
+			}
+			_, undo, err := s.activateResumeTodo(ctx, self, am, c, a.ResumeTodoID)
+			if err != nil {
+				return "", fmt.Errorf("%w. Nothing was started or sent", err)
+			}
+			resumeUndo = undo
+			if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
+				rollbackResume()
+				return "", err
+			}
 		}
 		ownedFollowUp := a.Task == nil && resume == "" && s.ownedAgentFollowUp(ctx, machine, self, am, c)
 		internalDelegation := ownedFollowUp || s.sameOwnerInternalAgentSend(ctx, machine, self, am, c)
@@ -808,7 +880,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		params := sendParams(c.SessionID, text, a.DismissNotice)
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
 		if me, ok := s.session(ctx, machine, self); ok {
-			params["relay_from"] = agentLabel(me) // who wrote it: an outside Claude's inbox names them, not the user (#25790)
+			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941)
+			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
 		}
 		inputID := ""
 		if handoff != nil {
@@ -843,14 +916,15 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resume != "" {
 			result, err := s.resumeAndSend(ctx, self, am, c, params, resume, a.Text, handed.said(), task)
 			if err != nil {
-				if resumeTodo != "" && startResultUnknown(err) {
-					// The node may still start the session: keep the link so its next turn stays supervised.
+				if resumeUndo.todoID != "" && startResultUnknown(err) {
+					// The node may still start the session: keep the reopen and link so its next turn stays supervised.
 					return result, err
 				}
-				if resumeTodo != "" {
-					s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-				}
+				rollbackResume()
 				return result, err
+			}
+			if resumeUndo.reopened != nil {
+				result = "Reopened " + resumeUndo.todoID + ". " + result
 			}
 			return finish(ctx, result)
 		}

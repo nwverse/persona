@@ -3,11 +3,14 @@ package screencard
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -63,5 +66,150 @@ func TestWholeDialogsAsBefore(t *testing.T) {
 	}
 	if d := Dialog(fixture(t, "claude-2.1.312-empty-162.txt"), "noderev00004", i18n.En); d != nil {
 		t.Errorf("a dialog on an empty prompt: %+v", d)
+	}
+}
+
+func TestCardAndAnswerUseTheNodesRevision(t *testing.T) {
+	text := fixture(t, "claude-2.1.312-trust-162.txt")
+	d := screen.ParseDialog(text)
+	for revision, want := range map[string]string{"0123456789ab": "0123456789ab", d.Rev: d.Rev, "": d.LegacyRev} {
+		dialog := Dialog(text, revision, i18n.En)
+		ix := Interaction("mac", proto.Session{SessionID: "s1"}, text, dialog, time.Now())
+		p, err := Answer(ix.SessionID, ix.Dialog, proto.Resolution{Option: dialog.Options[0].Key})
+		if ix.ID != "scr_mac_s1_"+want || err != nil || p["rev"] != want {
+			t.Fatalf("revision %q: card %s, answer %v, error %v", revision, ix.ID, p, err)
+		}
+	}
+}
+
+func TestCommandApprovalCoverageRequiresTheSamePaneAndCommand(t *testing.T) {
+	native := proto.Interaction{MachineID: "mac", SessionID: "child", ToolName: "Bash", Summary: "git status"}
+	terminal := proto.Interaction{MachineID: "mac", SessionID: "root"}
+	command := &screen.CodexApprovalDialog{Command: "git status"}
+	for _, tc := range []struct {
+		name, pane, parent, root string
+		want                     bool
+	}{
+		{"same pane", "a", "", "", true},
+		{"native child with no pane", "", "root", "root", true},
+		{"unlisted intermediate thread", "", "middle", "root", true},
+		{"separate child pane", "b", "root", "root", false},
+		{"no relationship", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := SessionIndex([]proto.Session{
+				{SessionID: "root", Agent: "codex", PaneID: "a"},
+				{SessionID: "child", Agent: "codex", PaneID: tc.pane, ParentSessionID: tc.parent, RootSessionID: tc.root},
+			})
+			if got := CoversApproval(native, terminal, command, rows); got != tc.want {
+				t.Fatalf("coverage = %v, want %v", got, tc.want)
+			}
+			if CoversApproval(native, terminal, nil, rows) ||
+				CoversApproval(native, terminal, &screen.CodexApprovalDialog{Command: "git diff"}, rows) {
+				t.Fatal("native approval covers an unrelated dialog")
+			}
+			otherMachine := terminal
+			otherMachine.MachineID = "another"
+			if CoversApproval(native, otherMachine, command, rows) {
+				t.Fatal("native approval covers another machine")
+			}
+		})
+	}
+}
+
+func TestTrimScreen(t *testing.T) {
+	if got := Trim("\n  \n⏺ hi\n> \n\n"); got != "⏺ hi\n>" {
+		t.Fatalf("trimScreen = %q", got)
+	}
+	if Trim("") != "" {
+		t.Fatal("empty screen should stay empty")
+	}
+}
+
+func TestScreenAnswer(t *testing.T) {
+	d := screen.ParseDialog("────────────────────\n Do you want to proceed?\n ❯ 1. Yes\n   2. Type something.\n   3. No\n")
+	p, err := Answer("s1", d, proto.Resolution{Option: "3"})
+	if err != nil || p["rev"] != d.Rev || p["option"] != "3" || !slices.Equal(p["keys"].([]string), []string{"3"}) {
+		t.Fatalf("%v %v", p, err)
+	}
+	p, _ = Answer("s1", d, proto.Resolution{Option: "2", Text: "use the staging db"})
+	if !slices.Equal(p["pre_keys"].([]string), []string{"2"}) || !slices.Equal(p["keys"].([]string), []string{"enter"}) || p["text"] != "use the staging db" {
+		t.Fatalf("type something: %v", p)
+	}
+	p, _ = Answer("s1", d, proto.Resolution{Keys: []string{"1"}})
+	if p["rev"] != d.Rev || p["option"] != nil || !slices.Equal(p["keys"].([]string), []string{"1"}) {
+		t.Fatalf("legacy: %v", p)
+	}
+	if _, err := Answer("s1", d, proto.Resolution{Option: "9"}); err == nil {
+		t.Fatal("no such option")
+	}
+	if p, _ := Answer("s1", nil, proto.Resolution{Keys: []string{"esc"}}); p["rev"] != nil {
+		t.Fatalf("%v", p)
+	}
+}
+
+// A card's conversation title made by clipping a first message inside its injected tag (an older node's).
+func TestCleanTitleDropsInjectedTags(t *testing.T) {
+	for title, want := range map[string]string{
+		`<persona-context kind="context" title="接上…`:                 "demo",
+		`<persona-context kind="context" title="接上旧主对话">` + "\n摘要被截": "接上旧主对话",
+		"修一下登录": "修一下登录",
+		"":      "",
+	} {
+		if got := CleanTitle(proto.Interaction{SessionTitle: title, Cwd: "/work/demo"}).SessionTitle; got != want {
+			t.Errorf("CleanTitle(%q) = %q, want %q", title, got, want)
+		}
+	}
+}
+
+// A held message's card (#25941) in each language: who wrote it and all of it when the sender's node kept it, its own
+// words on the two choices, and the same revision as the screen. With nothing kept it shows the screen's rows and names
+// nobody; with no keys worked out it offers no choice at all; any other dialog is left as it is.
+func TestHeldCard(t *testing.T) {
+	text := fixture(t, "claude-2.1.337-held-message-120.txt")
+	const full = "Pause the database migration you are running now and wait until I confirm the backup is done.\n\nThen paste the rollback script."
+	sent := &dialogwire.HeldSend{From: "Release lead", FromRuntime: "Antigravity", FromSession: "agy-lead", Text: full}
+	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		plain := Dialog(text, "noderev00002", l)
+		d := WithHeld(Dialog(text, "noderev00002", l), sent, l)
+		if d.Rev != plain.Rev || d.Detail != full || d.Held.From != "Release lead" || d.Held.FromSession != "agy-lead" ||
+			d.Header != i18n.T(l, "assistant-screen_cards.held_header") || !strings.Contains(d.Question, "Release lead") {
+			t.Fatalf("%s: %+v", l, d)
+		}
+		if d.Options[0].Label != i18n.T(l, "assistant-screen_cards.held_deny") || d.Options[1].Label != i18n.T(l, "assistant-screen_cards.held_deliver") ||
+			len(d.Options[1].Keys) == 0 {
+			t.Fatalf("%s: options %+v", l, d.Options)
+		}
+		unknown := WithHeld(Dialog(text, "noderev00002", l), nil, l)
+		if unknown.Held.From != "" || unknown.Question != i18n.T(l, "assistant-screen_cards.held_title_unknown") || unknown.Rev != plain.Rev {
+			t.Fatalf("%s: nothing kept: %+v", l, unknown)
+		}
+		// Nothing kept: the screen's rows without Persona's head for the model, nor the name it carries (message text,
+		// not a sender), nor Claude Code's cut row (#25941).
+		const want = "Pause the database migration you are running now and wait until I confirm the backup is done (about 20 more…"
+		if unknown.Detail != want {
+			t.Fatalf("%s: nothing kept, detail %q", l, unknown.Detail)
+		}
+	}
+	other := fixture(t, "claude-2.1.312-trust-162.txt")
+	scoped := strings.Replace(strings.Replace(text, " ❯ Deny", "   Deny", 1), "   Deliver this message to Claude",
+		"   Deliver this message to Claude\n ❯ Always deliver in this session", 1)
+	if d := WithHeld(Dialog(scoped, "", i18n.En), sent, i18n.En); d == nil || d.Held == nil || d.Options == nil || len(d.Options) != 0 {
+		t.Fatalf("no keys, yet choices (or options null, which the iPhone cannot read): %+v", d)
+	}
+	d := WithHeld(Dialog(text, "", i18n.En), sent, i18n.En)
+	for _, bad := range []struct {
+		option, text string
+		keys         []string
+	}{{"", "yes", nil}, {"", "", []string{"enter"}}, {"3", "", nil}, {"", "", nil}, {d.Held.Deliver, "", []string{"enter"}}} {
+		if HeldAnswer(d, bad.option, bad.text, bad.keys) == nil {
+			t.Errorf("answer %+v taken", bad)
+		}
+	}
+	if HeldAnswer(d, d.Held.Deliver, "", nil) != nil || HeldAnswer(d, d.Held.Deny, "", nil) != nil || HeldAnswer(Dialog(other, "", i18n.En), "", "x", nil) != nil {
+		t.Error("a deliver, a deny, or another dialog's answer refused")
+	}
+	if a, b := Dialog(other, "", i18n.En), WithHeld(Dialog(other, "", i18n.En), sent, i18n.En); b.Held != nil || b.Question != a.Question || b.Detail != a.Detail {
+		t.Fatalf("another dialog changed: %+v", b)
 	}
 }

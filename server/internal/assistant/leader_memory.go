@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,6 +38,7 @@ func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, sn
 		return snapshot
 	}
 	snapshot = appendSnapshotSection(snapshot, s.leaderProjectMemorySectionWith(ctx, machine, session, dedup))
+	snapshot = appendSnapshotSection(snapshot, s.leaderKBMemorySection(ctx, machine, session))
 	return appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -70,9 +73,13 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if slug == "" {
 		return "", nil
 	}
+	var delivered []proto.AssistantEntry
+	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
+	f := assembleFor{}
+	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
 	left := leaderProjectMemoryMax
 	seenNorm := map[string]bool{}
-	addLine := func(source, raw string) bool {
+	addLine := func(source, raw string, whole ...bool) bool {
 		line := oneLine(prompts.ContextBody(raw))
 		if line == "" || left <= 0 {
 			return false
@@ -82,7 +89,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 			return false
 		}
 		if len(line) > left {
-			if left < 32 {
+			if len(whole) > 0 && whole[0] || left < 32 {
 				return false
 			}
 			line = clipUTF8Bytes(line, left)
@@ -127,7 +134,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if checkDedup == nil {
 		checkDedup = s.standingTurnDedup(ctx, session, b)
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b)
+	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
 	type matched struct {
 		entry memoryExtensionEntry
 		order int
@@ -148,8 +155,13 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 		return cmp.Compare(y.order, x.order)
 	})
 	for _, h := range hits {
-		if addLine("project/"+slug+"/memory/"+h.entry.ID, h.entry.Text) {
+		text := h.entry.Text
+		if f.MemoryCheck {
+			text += memoryapp.ProvenanceTail(h.entry.Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+		}
+		if addLine("project/"+slug+"/memory/"+h.entry.ID, text, f.MemoryCheck) {
 			dedup.Add(memoryExtensionIDPrefix+h.entry.ID, normalizeMemoryLine(h.entry.Text))
+			delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + h.entry.ID), MemoryExtension: h.entry.Source})
 		}
 		if left == 0 {
 			break
@@ -164,14 +176,56 @@ func (s *Service) leaderProjectMemorySection(ctx context.Context, machine, sessi
 
 func (s *Service) leaderProjectMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	projectName, entries := s.leaderProjectMemoryEntriesWith(ctx, machine, session, dedup)
+	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderProjectMemory)
+}
+
+func renderLeaderProjectSection(lang, projectName string, entries []prompts.RecoveryEntry, fn func(prompts.LeaderProjectMemory) string) string {
 	if len(entries) == 0 {
 		return ""
 	}
-	d := prompts.LeaderProjectMemory{Language: answerLanguage(s.hello(ctx).Locale), Project: projectName}
-	for _, e := range entries {
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: e.Text})
+	d := prompts.LeaderProjectMemory{Language: lang, Project: projectName, Entries: make([]prompts.MemoryEntry, len(entries))}
+	for i, e := range entries {
+		d.Entries[i] = prompts.MemoryEntry{Text: e.Text}
 	}
-	return prompts.RenderLeaderProjectMemory(d)
+	return fn(d)
+}
+
+func (s *Service) leaderKBMemoryEntries(ctx context.Context, machine, session string) (string, []prompts.RecoveryEntry) {
+	if !s.isLeader(ctx, session) || !s.ownersPersonal(ctx, machine, session) {
+		return "", nil
+	}
+	if space, known := s.conversationSpace(ctx, session); known && space != "" && workerOutcomeBlocked(s.trackPolicy(ctx, space)) {
+		return "", nil
+	}
+	if c, ok := s.session(ctx, machine, session); ok && workerOutcomeBlocked(s.trackPolicy(ctx, runSpace(c))) {
+		return "", nil
+	}
+	slug, name := s.leaderBoundProject(ctx, session)
+	e, err := s.knowledge.Get(ctx)
+	if slug == "" || err != nil || e == nil {
+		return "", nil
+	}
+	mem, ok := e.ProjectMemoryForDispatch(slug, 0, projectDecisionsMost, projectPitfallsMost)
+	var lessons []kb.ProjectMemoryRecord
+	if s.taskLessons(ctx) {
+		lessons = kb.LessonsToShow(e.ProjectLessons(slug).Live, time.Now())
+	}
+	if !ok && len(lessons) == 0 {
+		return "", nil
+	}
+	raw := kb.FormatLeaderKBMemory(slug, mem, lessons, leaderProjectMemoryMax)
+	out := make([]prompts.RecoveryEntry, 0, len(raw))
+	for _, r := range raw {
+		if text := oneLine(prompts.ContextBody(r.Text)); text != "" {
+			out = append(out, prompts.RecoveryEntry{Source: r.Source, Text: text})
+		}
+	}
+	return name, out
+}
+
+func (s *Service) leaderKBMemorySection(ctx context.Context, machine, session string) string {
+	projectName, entries := s.leaderKBMemoryEntries(ctx, machine, session)
+	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
 }
 
 func formatLedgerUserDecision(e proto.AssistantEntry) string {

@@ -50,6 +50,17 @@ while retaining every existing path; pass each printed path as one argument, not
 spaces cannot select another identity. Never fall back to an ad-hoc, Debug or alternate certificate. Verify the formal
 archive **and** export, then entitlements, and keep TestFlight processing as a separate result.
 
+## A hosted release config must carry every value the local one did (2026-12-08, #25892)
+
+The first TestFlight build archived by the hosted iOS release workflow shipped an empty `PersonaPushRelay`:
+`ci_release_config.py apple` builds the config from protected values and had no `app.push_relay`, which the local
+config of every earlier release carried. Nothing failed. The archive, export, upload and TestFlight processing all
+passed, and the phones that installed it told their hubs they had no relay, so the hubs dropped it and background
+pushes stopped. An empty build setting is a valid build setting. When a release moves to another source of
+configuration, check every value the App reads from Info.plist against the old build (`plutil -p` on both
+archives), and give each value the App cannot work without a release check that fails on empty
+(`scripts/release/check_push_relay.py`), not only a key in the generated config.
+
 ## What a development build redid with nothing changed (2026-11-19, #10713)
 
 `scripts/app/sim.sh` rebuilt more than the change it was run for (`docs/operations/testing.md`, "Development builds"):
@@ -297,6 +308,21 @@ launched there, not only after a page is opened again.
 ## A UI test cannot see a label that is cut (#9121)
 
 The Agents capsule drew a filter that was neither chosen nor in the strip's middle as its first two characters and an ellipsis (「工作…」), while VoiceOver and `XCUIElement.label` read the whole name: the button carries its own accessibility label, so the drawn text is not in the accessibility tree and a UI test that asserts labels passes whatever is painted. A width check does not catch it either, since three Chinese or Japanese characters and two characters with an ellipsis take the same room. Guard what is drawn by its pixels: `FilterCapsuleTests` renders a chip and the bare name with `ImageRenderer`, crops both to the ink and compares them, after checking that the comparison tells 「工作中」 from 「工作…」. Screenshots in every shipped language are the other evidence.
+
+## A UI test's burst of typed Chinese can be lost; a person's typing and a paste are not (2026-12-08, #26013)
+
+An eight-character Chinese comment typed with one `typeText` in the Feishu doc comments sheet reached the field as its
+first two characters and nothing more, and the recording showed the keyboard going down: it looked like the box losing
+a user's typing. A build logging the field's every text change, its focus and its appearing showed a single change,
+from empty to those two characters, with no focus change, no field rebuilt and nothing reverted; the same words typed
+one character every 0.5 s, English at 0.3 s a character and a whole sentence pasted from the edit menu all arrived
+whole (the chat's box, the same `LarkComposer`, kept the burst too). XCUITest sends a whole string as one synthesized
+event, which a heavier page can lose past its first characters. Type Chinese in a UI test one character at a time and
+wait for the field to hold what has been typed (`XCTNSPredicateExpectation` on `value == …`,
+`FeishuDocCommentsTests.typeSteadily`): a condition, not a longer sleep. Test a user's "many characters at once" with a
+paste (`UIPasteboard.general.string` set in the test runner, then the field's Paste menu item), asserting every
+character arrives. Before calling lost typing a product bug, log the field's text changes and compare a burst with
+steady typing.
 
 ## Words cut off by a clip still take touches, over the rows below them (2026-11-13, #6645)
 
@@ -2812,7 +2838,9 @@ A worktree's display name and its Agents' conversation names are different comma
   needs a real touch through `idb`), so a DEBUG switch picks the launcher for the screenshot instead (`-showRunHereLauncher`).
 - **DisclosureGroup**: `.tint(.secondary)` on it leaves its chevron in the primary color, so a gray "Details" label sat
   next to a black / white chevron that read as a navigation link. Use a borderless button with the expand / collapse icon
-  in `.secondary`, as `ReadinessCard`'s Details does.
+  in `.secondary`, as `ReadinessCard`'s Details does. Since #23900 a section's own fold is `DisclosureSection`
+  (`apple/Persona/DesignSystem/Disclosure.swift`), which draws its chevron in the accent; the app has no
+  `DisclosureGroup` left.
 
 ## A `Menu` draws no section header over an inline picker (2026-11-11, #3719)
 
@@ -3626,3 +3654,52 @@ else.** Chrome over a shell whose bars are overlays takes its own room instead �
 at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
 place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
 its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
+
+## A UI test's row below the screen does not exist yet (2026-12-08, #26184)
+
+The drawer is a `List`, and a `List` makes only the rows on screen. When the Separate layout's drawer gained more places,
+the All Chats row slid below the screen, and three UI tests that waited for `sidebar-all-chats` to exist failed with
+"no All Chats row". Nothing in the app had broken: a person scrolls to the row. The tests had passed only while the row
+happened to fit. Wait for something that is always on screen (the Recent heading), then
+`for _ in 0..<8 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }`, and swipe back down before
+looking for anything above. Look a heading up with `app.descendants(matching: .any)[id]`, not `app.buttons[id]`: the
+fold's identifier is on its cell, so it is not a button.
+
+The same day, #26012 reordered the tab bar and left `TabBarDrawerTests` asserting the old order of the drawer's places,
+which read the bar's list (#26229). **When you change an order the app reads from one list, grep the UI tests for the
+identifiers it orders** (`sidebar-place-…` as well as `shell-tab-…`), not only for the words.
+
+## An answer's delivery states exist only while To-dos V1 is on (2026-12-08, #24893)
+
+The answer states #25906 added (on its way: the asks route said `delivered: "pending"`; not reached: a 423 with
+`recorded: true`) come from the held answer: `DecisionAnswers.answer` holds it in `TodoOutbox` and sends it through the
+asks route only while `Hold.live` has a value, which needs `TodosV1.shared.isOn`. With V1 off, and it is off in every
+build while `TodosV1.released` is `false`, the answer goes straight to `POST …/todos/{id}/accept` and the card says
+"Answered" whatever the hub did with it. The Tasks page's ask card (#25381) and the To-dos page behave alike, so there
+was no defect; the screenshots just could not exist yet. Three rounds of shots were spent before the mock's own log
+showed `accept` every time.
+
+- Before shooting an answer's outcome, check which route the mock received (its request log), not the pixels.
+- A to-do answer reaches the asks route only with both: the hub's hello listing `todo_view` and `todo_asks`, and V1 on
+  (`-showTodosV1 YES` in a DEBUG build, as `TodosV1AnswersTests` launches). With V1 forced on, the To-dos place opens
+  the V1 list, so a launch argument aimed at another page there may not land.
+- The release issue (#18023) carries the shots still owed, so they are taken when V1 ships.
+
+## A `Task { … }` as a closure's only expression can be ambiguous (2026-12-08, #25687)
+
+`EmptyStateView`'s `action: (title: String, run: () -> Void)` written as `run: { Task { await store.send(.loadNextPage) } }`
+failed to build with "ambiguous use of `init(name:priority:operation:)`", and `Task { @MainActor in … }` did not help:
+the closure's single expression is the `Task` itself, and Swift tries to match the `Task` value against the closure's
+`Void` result. Give the action a method (`private func loadMore() { Task { await store.send(.loadNextPage) } }`) and pass
+`loadMore`; a statement before the `Task`, or `_ = Task { … }`, also works.
+
+## An identifier on a `DisclosureSection` replaces its rows' own (2026-12-08, #26282)
+
+- `DisclosureSection` (`apple/Persona/DesignSystem/Disclosure.swift`) lays its header and its body out as rows of the
+  section, so a modifier on it reaches every row. `.accessibilityIdentifier("model-config-advanced")` on Models' Advanced
+  section was written onto the category list and Providers and Keys as well, and replaced their own
+  `model-config-scope` and `settings-model-providers`: the UI hierarchy listed every row of the open section as
+  `model-config-advanced`, and the tests looking for those rows failed with the section open. The outer identifier wins.
+- Name a fold on its label (`label: { Text("Advanced").accessibilityIdentifier(…) }`), as the purpose editor does; the
+  header's button takes it from there. A UI test that finds a row inside an identified section only by its words (as
+  `ProviderKeyReferencesUITests` does under the provider wizard's Advanced) is a sign of the same override.

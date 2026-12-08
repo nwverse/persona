@@ -9,5 +9,16 @@
   "page_of": "{count} 枚中 {n} 枚目",
   "page_alt": "{n} 枚目",
   "include_detail": "各回答の前の質問も一緒に含めます",
-  "title_and_date": "タイトルと日付"
+  "title_and_date": "タイトルと日付",
+  "theme": "テーマ",
+  "theme_auto": "自動",
+  "theme_light": "ライト",
+  "theme_dark": "ダーク",
+  "width": "幅",
+  "width_narrow": "標準",
+  "width_wide": "ワイド",
+  "card_frame": "カード枠",
+  "brand_footer": "ブランドフッターを表示",
+  "expand_edges": "前後の段落を補完",
+  "expand_edges_detail": "途中で切れた最初と最後のブロックを完全な段落に広げます"
 }

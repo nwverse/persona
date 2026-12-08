@@ -13,7 +13,8 @@ import { statusWord } from "../../lib/todo-wait-reason";
 import { TodoAskLine } from "../TodoAsk";
 import { decisionDismissed, progressLine, reportText, reviewState } from "../../lib/supervision";
 import { VerificationReport } from "./VerificationReport";
-import { openPanel, type TaskPanelAgent } from "../../lib/panel";
+import { getPanel, openPanel, type TaskPanelAgent } from "../../lib/panel";
+import { leaveChat } from "../../lib/handoff";
 import { TaskWaitInfo } from "./TaskWaitInfo";
 import { LatestReport } from "./Supervision";
 import { taskSessionLookup, useStore } from "../../lib/store";
@@ -153,8 +154,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
           key={`${target.mid}/${target.sid}`}
           mid={target.mid}
           sid={target.sid}
-          // the bubble before × opens the Agent shown (the one ⌄ picked) as its own page
-          panel={{ kind: "task", onClose, page, title: todo.title, sub: subtitle, items: taskItems, beside: <>
+          panel={{ kind: "task", onClose, openPage: page && <OpenAgentPage page={page} onClose={onClose} />, title: todo.title, sub: subtitle, items: taskItems, beside: <>
             {switcher.length > 1 && <AgentSwitch agents={switcher} />}
             {head && <span data-task-panel-status className="ml-1.5 max-w-28 shrink-0 truncate text-label text-ink-3">{head}</span>}
             <Button size="sm" tone="quiet" className="touch-hit" expanded={showDetails} aria-controls={detailsId}
@@ -312,7 +312,7 @@ function ParentSubtasksBody({ todo, subtasks }: { todo: Todo; subtasks: readonly
           {sorted.map((child) => <SubtaskPanelRow key={child.id} child={child} />)}
         </div>
       ) : (
-        <div className="flex flex-col items-start gap-3 rounded-card border border-line bg-surface p-4 text-[13px] text-ink-2">
+        <div className="flex flex-col items-start gap-3 rounded-card border border-line bg-surface p-4 text-meta text-ink-2">
           <span>{t("assistant-taskpanel.subtasks_empty_hint")}</span>
           <Button icon="todo" onClick={() => navigate({ name: "todos", id: todo.id, manager: todo.manager })}>
             {t("assistant-taskpanel.open_todo_detail")}
@@ -340,7 +340,7 @@ function SubtaskPanelRow({ child }: { child: Todo }) {
         {finished ? <TaskMark status="done" size={8} /> : <StatusMark state={agentRowMark(rowKey)} size="sm" />}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-medium text-ink">{child.title}</span>
+        <span className="block truncate text-meta font-medium text-ink">{child.title}</span>
         {subline && <span className="block truncate text-xs text-ink-2">{subline}</span>}
       </span>
       <span className={cx("shrink-0 text-xs", finished ? "text-ink-3" : agentRowTone(rowKey, task?.wait))}>
@@ -376,9 +376,17 @@ function PanelMore({ items }: { items: MenuItem[] }) {
 /** An agent the main conversation's dock shows that no task stands for (#1113; iOS opens it in the task's sheet): its
  * own chat, whose header is the panel's (its state, title and machine; ⋯ opens it in a new window). */
 export function AgentPanel({ mid, sid, onClose }: { mid: string; sid: string; onClose: () => void }) {
+  const page: Route = { name: "session", mid, sid };
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} panel={{ kind: "agent", onClose, page: { name: "session", mid, sid }, items: [openInWindow({ name: "session", mid, sid })] }} />
+      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} panel={{ kind: "agent", onClose, openPage: <OpenAgentPage page={page} onClose={onClose} />, items: [openInWindow(page)] }} />
     </div>
   );
+}
+
+function OpenAgentPage({ page, onClose }: { page: Route; onClose: () => void }) {
+  return <IconButton icon="chat" label={t("sidepanel.open_agent_page")} onClick={() => {
+    leaveChat(page, true, getPanel() ?? undefined);
+    onClose();
+  }} />;
 }
