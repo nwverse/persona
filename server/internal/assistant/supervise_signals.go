@@ -1717,7 +1717,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.pruneAllStoppedDedup(ctx)
 	s.prunePRMergeWakes(ctx)
 	s.startParkWatchSweep(ctx, now)
-	s.sweepAgentWaits(ctx, now)
+	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
 	if err := s.replayPRStatusClaims(ctx); err != nil {

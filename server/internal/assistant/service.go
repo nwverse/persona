@@ -130,6 +130,7 @@ type Options struct {
 type Service struct {
 	parkWatchSweep        sync.Mutex
 	agentWaitSweep        sync.Mutex
+	agentWaitWg           sync.WaitGroup
 	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 

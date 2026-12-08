@@ -32,8 +32,9 @@ type agentWaitState struct {
 }
 
 const (
-	agentWaitOutcomeHit     = "hit"
-	agentWaitOutcomeTimeout = "timeout"
+	agentWaitOutcomeHit       = "hit"
+	agentWaitOutcomeTimeout   = "timeout"
+	agentWaitOutcomeCancelled = "cancelled"
 )
 
 func (w *agentWaitState) clone() *agentWaitState {
@@ -126,8 +127,14 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 			return "", errors.New("wait_until requires a supervised open task; report to your supervisor instead")
 		}
 	}
-	if p := t.Supervision.parking(); p != nil && p.AgentWait != nil && p.AgentWait.Session == session && p.AgentWait.WakeSentAt.IsZero() && !p.AgentWait.Fallback {
+	if p := t.Supervision.parking(); p != nil {
+		if p.AgentWait == nil || p.AgentWait.Session != session || !p.AgentWait.WakeSentAt.IsZero() {
+			return "", errors.New("the task already has a supervisor-owned wait or review; end this turn and let the supervisor decide")
+		}
 		return waitUntilExistingAnswer(t.ID, p), nil
+	}
+	if t.Supervision.State == reviewPending || t.Supervision.State == reviewNeedsUser {
+		return "", errors.New("the task is already waiting for supervisor review or an owner decision; wait for that outcome instead of registering another external wait")
 	}
 	if r := latestAgentWaitReview(t); r != nil && r.AgentWait.Session == session && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {
 		return waitUntilExistingAnswer(t.ID, r), nil
@@ -220,7 +227,7 @@ func waitUntilString(v string) *string { return &v }
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
 // each round is created by the worker's own new turn and names an observable condition.
 func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
-	if _, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
 			return false
 		}
@@ -243,6 +250,8 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		return true
 	}); err != nil {
 		return err
+	} else if !changed {
+		return errors.New("the task already has another wait, review or released worker; no new wait was registered")
 	}
 	on := strings.TrimSpace(p.Evidence.Target)
 	if on == "" {
@@ -296,10 +305,34 @@ func latestAgentWaitReview(t Todo) *TaskReview {
 		return nil
 	}
 	r := &t.Supervision.Reviews[len(t.Supervision.Reviews)-1]
-	if r.AgentWait == nil {
+	if r.AgentWait == nil || r.AgentWait.Outcome == agentWaitOutcomeCancelled {
 		return nil
 	}
 	return r
+}
+
+// cancelAgentWaitOnWork retires a wait when the worker resumes for a reason other than the hub's own wake. The
+// caller has already observed a new turn; late command/PR results must not interrupt that newer work.
+func (s *Service) cancelAgentWaitOnWork(ctx context.Context, t Todo) {
+	if t.Supervision == nil || t.Supervision.State != reviewParked {
+		return
+	}
+	p := t.Supervision.parking()
+	if p == nil || p.AgentWait == nil || p.AgentWait.Outcome != "" || !p.AgentWait.WakeSentAt.IsZero() {
+		return
+	}
+	_, _, err := s.updateAgentWait(ctx, t.ID, p.At, func(cur *TaskReview) bool {
+		if cur.AgentWait.Outcome != "" || !cur.AgentWait.WakeSentAt.IsZero() {
+			return false
+		}
+		cur.AgentWait.Outcome = agentWaitOutcomeCancelled
+		cur.WatchStopped = true
+		return true
+	})
+	if err != nil {
+		s.logf("wait_until: task %s: cancel superseded wait: %v", t.ID, err)
+	}
+	s.restoreAgentWaitTodo(ctx, t, p)
 }
 
 // interceptAgentWaitReview turns a provider's ordinary "condition met, supervisor review" signal into a worker wake.
@@ -326,11 +359,19 @@ func (s *Service) interceptAgentWaitReview(g superviseSignal) bool {
 
 // sweepAgentWaits performs timeout fan-out and retries the exact worker wake without holding the supervision lock
 // across a node RPC. It runs from the existing minute watch, so no model call and no new scheduler is involved.
-func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
-	if s.stopping.Load() || !s.agentWaitSweep.TryLock() {
+func (s *Service) startAgentWaitSweep(ctx context.Context, now time.Time) {
+	if s.stopping.Load() || ctx.Err() != nil || !s.agentWaitSweep.TryLock() {
 		return
 	}
-	defer s.agentWaitSweep.Unlock()
+	s.agentWaitWg.Go(func() {
+		defer s.agentWaitSweep.Unlock()
+		bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer cancel()
+		s.sweepAgentWaits(bounded, now)
+	})
+}
+
+func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
@@ -519,6 +560,7 @@ func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at
 	if err != nil || !changed {
 		return
 	}
+	_ = changed
 	timeoutWake := false
 	_, _, _ = s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		latest := v.parking()

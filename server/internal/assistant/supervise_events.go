@@ -443,7 +443,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 			if w := p.AgentWait; w != nil && w.Outcome == agentWaitOutcomeTimeout && p.DueAt.IsZero() && p.DueDeliveredAt.IsZero() {
 				return false // the timeout's parked_due has not entered delivery yet
 			}
-			if p.Evidence != nil && p.Evidence.Kind == "watch" {
+			if p.Evidence != nil && p.Evidence.Kind == "watch" && (p.AgentWait == nil || p.AgentWait.Outcome != agentWaitOutcomeCancelled) {
 				return false // Agent activity cannot satisfy an external command watch.
 			}
 		}

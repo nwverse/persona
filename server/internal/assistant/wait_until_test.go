@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -189,4 +190,58 @@ func TestWaitUntilDiscoveryIsOptInAndSessionBound(t *testing.T) {
 		t.Fatalf("assistant conversation got wait_until: %v", err)
 	}
 	_ = task
+}
+
+func TestWaitUntilRealMCPDispatchAndSecondWorkerRefused(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	enableWaitUntilForTest(t, s)
+	ctx := context.Background()
+	raw := waitUntilTestArgs("1h")
+	if res := s.mcpCall(ctx, "box", "s1", "wait_until", raw, false); res.IsError {
+		t.Fatalf("real mcp dispatch: %s", resultText(res))
+	}
+	if err := s.linkTodoAgent(ctx, task.ID, "box", "s2", "Second worker", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if res := s.mcpCall(ctx, "box", "s2", "wait_until", raw, false); !res.IsError || !strings.Contains(resultText(res), "supervisor-owned wait or review") {
+		t.Fatalf("second worker result = %+v", res)
+	}
+}
+
+func TestAgentWaitCancelledByOtherWork(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	enableWaitUntilForTest(t, s)
+	ctx := context.Background()
+	if res := s.agentTool(ctx, "box", "s1", "wait_until", waitUntilTestArgs("1h")); res.IsError {
+		t.Fatal(resultText(res))
+	}
+	before := todoNow(s, task.ID)
+	s.cancelAgentWaitOnWork(ctx, before)
+	got := todoNow(s, task.ID)
+	r := latestAgentWaitReview(got)
+	if r != nil {
+		t.Fatalf("cancelled wait still scannable: %+v", r.AgentWait)
+	}
+	p := got.Supervision.parking()
+	if p == nil || p.AgentWait.Outcome != agentWaitOutcomeCancelled || !p.WatchStopped {
+		t.Fatalf("cancelled park = %+v", p)
+	}
+}
+
+func TestAgentWaitSkipsGenericPRRouter(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	enableWaitUntilForTest(t, s)
+	ctx := context.Background()
+	if res := s.agentTool(ctx, "box", "s1", "wait_until", waitUntilTestArgs("1h")); res.IsError {
+		t.Fatal(resultText(res))
+	}
+	cur := todoNow(s, task.ID)
+	held := cur.Supervision.parking()
+	routes, err := s.routePREvents(ctx, cur, todoStage{}, held, TodoPRStatus{URL: "https://github.com/acme/widgets/pull/42", State: "closed", Conflicts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes.terminal || routes.conflict || routes.review || routes.terminalFallback != (todoruntime.Key{}) || routes.conflictFallback != (todoruntime.Key{}) || routes.reviewFallback != (todoruntime.Key{}) {
+		t.Fatalf("generic PR route handled Agent wait: %+v", routes)
+	}
 }

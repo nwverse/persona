@@ -709,6 +709,14 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 	}
 	v.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 	v.UpdatedAt = now.UTC()
+	if v.State == reviewPending && len(v.Reviews) > 0 {
+		// Provider wakes are not all the requested result. An Agent-owned wait stays parked and quiet until its
+		// exact condition is observed; the signal interceptor handles the matching pending review below.
+		if p := &v.Reviews[len(v.Reviews)-1]; p.AgentWait != nil && p.AgentWait.Outcome == "" && !agentWaitConditionMet(t, p) {
+			v.State = reviewParked
+			v.PendingSince = nil
+		}
+	}
 	if p := v.parking(); !parkedAt.IsZero() && (p == nil || !p.At.Equal(parkedAt)) {
 		for i := len(v.Reviews) - 1; i >= 0; i-- {
 			r := &v.Reviews[i]
