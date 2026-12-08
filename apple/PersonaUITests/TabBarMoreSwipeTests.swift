@@ -71,8 +71,10 @@ final class TabBarMoreSwipeTests: XCTestCase {
     @MainActor func testTheConversationSwipesLeftToMoreAndBack() throws {
         launch(["-tab", "assistant"])
         openTabBar()
-        XCTAssertEqual(app.shellShown?.more, false, "it did not start on the conversation:\n\(app.shellTrace)")
+        // Photographed before it is asserted, so a run against an older build (the before half of a before/after
+        // pair, where this drag goes nowhere) still writes the frames it is there for.
         shot("more-swipe-1-conversation")
+        XCTAssertEqual(app.shellShown?.isMore, false, "it did not start on the conversation:\n\(app.shellTrace)")
 
         dragMiddle(by: -1)
         // The move itself, before it comes to rest: on the merge base these frames are the evidence that a drag to
@@ -80,7 +82,7 @@ final class TabBarMoreSwipeTests: XCTestCase {
         burst("more-swipe-2-moving")
         let onMore = settled()
         XCTAssertEqual(onMore?.drawerOpen, false, "a drag across the middle opened the drawer:\n\(app.shellTrace)")
-        XCTAssertEqual(onMore?.more, true,
+        XCTAssertEqual(onMore?.isMore, true,
                        "a drag to the left off the conversation did not reach More, which the bar puts to its "
                        + "right:\n\(app.shellTrace)")
         XCTAssertEqual(onMore?.strip, "more", "the strip does not rest on More:\n\(app.shellTrace)")
@@ -89,7 +91,7 @@ final class TabBarMoreSwipeTests: XCTestCase {
         dragMiddle(by: 1)
         burst("more-swipe-4-back")
         let back = settled()
-        XCTAssertEqual(back?.more, false, "a drag to the right on More did not come back:\n\(app.shellTrace)")
+        XCTAssertEqual(back?.isMore, false, "a drag to the right on More did not come back:\n\(app.shellTrace)")
         XCTAssertEqual(back?.selected, "assistant", "it came back to the wrong place:\n\(app.shellTrace)")
         shot("more-swipe-5-conversation")
     }
@@ -99,10 +101,10 @@ final class TabBarMoreSwipeTests: XCTestCase {
         launch(["-tab", "assistant"])
         openTabBar()
         element("shell-tab-more").tap()
-        XCTAssertEqual(settled()?.more, true, "the bar did not open More:\n\(app.shellTrace)")
+        XCTAssertEqual(settled()?.isMore, true, "the bar did not open More:\n\(app.shellTrace)")
         dragMiddle(by: -1)
         let still = settled()
-        XCTAssertEqual(still?.more, true, "a drag to the left took the last place somewhere:\n\(app.shellTrace)")
+        XCTAssertEqual(still?.isMore, true, "a drag to the left took the last place somewhere:\n\(app.shellTrace)")
         XCTAssertEqual(still?.drawerOpen, false, "it opened the drawer instead:\n\(app.shellTrace)")
     }
 
@@ -112,7 +114,7 @@ final class TabBarMoreSwipeTests: XCTestCase {
         launch(["-tab", "assistant"])
         openTabBar()
         dragMiddle(by: -1)
-        XCTAssertEqual(settled()?.more, true, "the swipe did not reach More:\n\(app.shellTrace)")
+        XCTAssertEqual(settled()?.isMore, true, "the swipe did not reach More:\n\(app.shellTrace)")
         let inbox = element("more-card-inbox")
         XCTAssertTrue(inbox.waitForExistence(timeout: 10), "no cards on More:\n\(app.debugDescription)")
         XCTAssertTrue(inbox.isHittable, "the cards are not reachable after the swipe:\n\(app.debugDescription)")
@@ -124,14 +126,14 @@ final class TabBarMoreSwipeTests: XCTestCase {
         launch(["-tab", "assistant"])
         openTabBar()
         dragMiddle(by: -1)
-        XCTAssertEqual(settled()?.more, true, "the swipe did not reach More:\n\(app.shellTrace)")
+        XCTAssertEqual(settled()?.isMore, true, "the swipe did not reach More:\n\(app.shellTrace)")
         let inbox = element("more-card-inbox")
         guard inbox.waitForExistence(timeout: 10) else { return XCTFail("no cards:\n\(app.debugDescription)") }
         inbox.tap()
         settled()
         dragMiddle(by: 1)
         let after = settled()
-        XCTAssertEqual(after?.more, true,
+        XCTAssertEqual(after?.isMore, true,
                        "a drag across a page opened from More paged off it instead of leaving the back gesture "
                        + "alone:\n\(app.shellTrace)")
         XCTAssertEqual(after?.drawerOpen, false, "it opened the drawer:\n\(app.shellTrace)")
