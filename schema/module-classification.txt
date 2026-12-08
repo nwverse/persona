@@ -130,6 +130,7 @@ go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
+go server/internal/assistant/convtags core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
@@ -215,6 +216,7 @@ go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
+go server/internal/assistant/repomirrors core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core

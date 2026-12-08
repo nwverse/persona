@@ -1131,6 +1131,20 @@ export interface ScreenDialog {
   deadline?: string;
   deadline_action?: string;
   deadline_at?: string;
+  /** Claude Code's "Held message from another session" (#25941): why it held it, the keys of its Deliver and Deny
+   *  options (both absent when Persona cannot press them), and, when the node that sent it kept it, who wrote it and
+   *  all of it. The card offers only those two choices, never "always deliver". */
+  held?: HeldMessage;
+}
+
+export interface HeldMessage {
+  cause?: "no_mode" | "mismatch" | "setting" | (string & {});
+  deliver?: string;
+  deny?: string;
+  from?: string;
+  from_runtime?: string;
+  from_session?: string;
+  text?: string;
 }
 
 /** What an MCP server asks for: a form (`requested_schema`, a JSON Schema subset) or a link to open (`url`). */
@@ -1397,6 +1411,15 @@ export interface TodosV2AttentionPrefs {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
 }
 
+/** One sidebar group of Persona chats (#25940): a chat is in it when it carries the tag. */
+export interface ConversationGroup {
+  tag: string;
+  color: ConversationGroupColor;
+}
+
+/** The colors a group takes, named as the --hue-* tokens (the hub's assistantwire.ConversationGroupColors). */
+export type ConversationGroupColor = "gray" | "blue" | "green" | "amber" | "orange" | "pink" | "purple" | "teal";
+
 export interface AssistantInfo extends TodoReadMetadata {
   /** The assistant can save and track an owner-confirmed move in its main chat. */
   machine_handoffs?: boolean;
@@ -1437,6 +1460,9 @@ export interface AssistantInfo extends TodoReadMetadata {
   conversation_order?: string[];
   /** Exact user-chosen tag filter entries (#12018); null or absent means the automatic all-in-use-tag row. */
   conversation_tag_filters?: string[] | null;
+  /** The sidebar's groups of chats (#25940), in order, each a tag and its color; the hub derives them from the filter
+   *  entries until the user sets them. Null is no group; absent is a hub without groups (lib/conversation-groups.ts). */
+  conversation_groups?: ConversationGroup[] | null;
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
