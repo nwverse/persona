@@ -53,7 +53,7 @@ final class StillRunningUITests: XCTestCase {
                 if view.exists && view.isHittable {
                     view.tap()
                     _ = app.staticTexts["后台任务"].waitForExistence(timeout: 15)
-                    sleep(1)
+                    sleep(2)
                     shot("view-\(look)")
                 }
             }
@@ -101,7 +101,11 @@ final class StillRunningUITests: XCTestCase {
         XCTAssertTrue(view.exists, "no View")
         XCTAssertEqual(view.label, "查看")
         view.tap()
-        XCTAssertTrue(app.staticTexts["后台任务"].waitForExistence(timeout: 15), "View did not open its background tasks:\n\(app.debugDescription)")
+        let section = app.staticTexts["后台任务"]
+        XCTAssertTrue(section.waitForExistence(timeout: 15), "View did not open its background tasks:\n\(app.debugDescription)")
+        sleep(2)
+        XCTAssertTrue(section.isHittable && app.windows.firstMatch.frame.contains(section.frame),
+                      "the overview is not on its background tasks: \(section.frame)")
     }
 
     /// Passing a finished task whose Agent still runs something says so, as passed; Undo opens it again.
