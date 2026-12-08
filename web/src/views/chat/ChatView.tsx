@@ -84,6 +84,7 @@ import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
 import type { GlideOptions } from "./glide";
 import { AGENT_COMMANDS, Composer, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
+import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
 import { CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
@@ -1096,6 +1097,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const [picker, setPicker] = useState<MessagePick>();
   const endPick = useCallback(() => setPicker(undefined), []);
   const [reviewShare, setReviewShare] = useState<{ open: boolean; draft?: ReviewDraftInput }>({ open: false });
+  // one function for the chat's life, so the memoized Header does not draw again on every push
+  const manageReviews = useCallback(() => setReviewShare({ open: true }), []);
   // a Persona conversation's side chat: its replies can go back to the conversation it was asked from (ReplyBar)
   const canSideQuestion = useStore((s) => canAskOnTheSide(session, s.features, s.assistant));
   const asideOf = session?.folded_as === "side" || (assistant && session && isAside(session)) ? session?.origin_ref || session?.folded_under : undefined;
@@ -1121,6 +1124,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       sideQuestion: canSideQuestion ? openSelectionSide : undefined,
       // `now`: the message menu's Select messages (#9469), Forward to's chunk starts picking with it, showing nothing
       forward: (p: ForwardPick, now?: boolean) => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now }),
+      shareImage: (p: ForwardPick) => void import("../../lib/share-image").then(
+        (m) => m.openShareMessage(forwardFrom(), p),
+        (e: unknown) => toast(errorText(e), "error"),
+      ),
       pick: picker,
       speaker: assistant ? persona.name : "Agent",
       images: () => items.current.filter((i) => i.kind === "image"),
@@ -4125,7 +4132,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onInterrupt={interrupt}
         last={faceLast}
         onSearch={openSearch}
-        onManageReviews={() => setReviewShare({ open: true })}
+        onManageReviews={manageReviews}
         onImportantTurns={timelineHighlightsOn && !embedded ? openImportant : undefined}
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
@@ -4628,6 +4635,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           disabled={composerDisabled}
           top={short ? undefined : queue}
           hideTopWhenCollapsed={!hasQueue}
+          modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
           {({ autoFocus, top }) => (
             <Composer

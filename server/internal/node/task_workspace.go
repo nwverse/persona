@@ -34,13 +34,15 @@ type workspaceJournal struct {
 	LastGitStderrSummary string            `json:"last_git_stderr_summary,omitempty"`
 }
 type workspaceExecutor struct {
-	n                *Node
-	journal          workspaceJournal
-	path             string
-	locks            []*os.File
-	mirrorRepos      []string
-	mirrorTTLSeconds int
-	coldFetchTimeout time.Duration
+	n                    *Node
+	journal              workspaceJournal
+	path                 string
+	locks                []*os.File
+	mirrorRepos          []string
+	mirrorTTLSeconds     int
+	mirrorCacheOnlyRepos []string
+	mirrorSyncResults    []repository.MirrorInfo
+	coldFetchTimeout     time.Duration
 }
 
 func workspaceWrite(path string, v any) error {
@@ -363,6 +365,9 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	if json.Unmarshal(raw, &req) != nil || !taskworkspace.ValidRequest(req) {
 		return taskworkspace.Record{Error: taskworkspace.Failure("invalid_input", "validation", req.OperationID, "", "")}, nil
 	}
+	if method == taskworkspace.ReclaimMethod && (req.Reclaim == nil || req.Reclaim.Attempt <= 0 || req.Force || req.DeleteBranch || !n.safeWorkspaceReclaim()) {
+		return taskworkspace.Record{Error: taskworkspace.Failure("unsupported", "reclaim", req.OperationID, "", req.Plan.RootPath)}, nil
+	}
 	// A digest detects accidental changes; re-resolve on the target to validate
 	// paths and templates rather than trusting a caller-computed digest.
 	preview := n.resolveRequestedWorkspacePlan(req.Plan)
@@ -372,14 +377,12 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	if problem := n.workspacePlanPathProblem(preview.Plan); problem != nil {
 		return taskworkspace.Record{Error: taskworkspace.Failure(problem.Code, "validation", req.OperationID, problem.RepoID, req.Plan.RootPath)}, nil
 	}
-	remoteRepos := 0
 	for _, source := range req.Plan.Source.Repositories.Repositories {
 		// An existing receipt must remain inspectable and cleanable if the source
 		// checkout disappears. The local store is attested before any Git use.
 		if source.Local != nil {
 			continue
 		}
-		remoteRepos++
 		if !n.repositorySourceAllowed(source.SourceSnapshot.Identity, source.SourceSnapshot.CloneURL) {
 			return taskworkspace.Record{Error: taskworkspace.Failure("source_invalid", "validation", req.OperationID, source.RepoID, "")}, nil
 		}
@@ -396,7 +399,10 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 		return nil, err
 	}
 	keys := []string{"workspace-" + taskworkspace.Hash(req.WorkspaceID), "root-" + taskworkspace.Hash(req.Plan.RootPath)}
-	e := &workspaceExecutor{n: n, mirrorRepos: req.MirrorRepos, mirrorTTLSeconds: req.MirrorTTLSeconds}
+	e := &workspaceExecutor{
+		n: n, mirrorRepos: req.MirrorRepos, mirrorTTLSeconds: req.MirrorTTLSeconds,
+		mirrorCacheOnlyRepos: req.MirrorCacheOnlyRepos,
+	}
 	defer func() {
 		for _, f := range e.locks {
 			f.Close()
@@ -490,6 +496,10 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	}
 	j.Error = nil
 	switch method {
+	case taskworkspace.ReclaimMethod:
+		reclaimCtx, cancel := context.WithTimeout(ctx, taskworkspace.RPCTimeout-time.Minute)
+		defer cancel()
+		return e.reclaim(reclaimCtx, *req.Reclaim)
 	case devicewire.MethodStartBackendSession:
 		return e.startSession(ctx, req, start)
 	case "inspect":
@@ -532,12 +542,13 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 		}
 		// The Node RPC context may have no deadline. Bound preparation,
 		// including time queued for network Git, with the shared RPC budget.
-		prepareCtx, cancel := context.WithTimeout(ctx, taskworkspace.PrepareTimeout(remoteRepos))
+		prepareCtx, cancel := context.WithTimeout(ctx, req.PrepareTimeout())
 		defer cancel()
 		result := e.prepare(prepareCtx)
 		if err = e.save(); err != nil {
 			return nil, err
 		}
+		result.MirrorSyncResults = e.mirrorSyncResults
 		return result, nil
 	case "cancel":
 		if j.State != "removed" {
@@ -587,6 +598,13 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 // inspectIdleWorkspace checks for owners outside the managed launch receipt
 // and for files outside the repositories that Git inspection covers.
 func (e *workspaceExecutor) inspectIdleWorkspace(ctx context.Context) *taskworkspace.Problem {
+	if problem := e.inspectWorkspaceOccupancy(ctx); problem != nil {
+		return problem
+	}
+	return e.inspectWorkspaceContainer()
+}
+
+func (e *workspaceExecutor) inspectWorkspaceOccupancy(ctx context.Context) *taskworkspace.Problem {
 	j := &e.journal
 	root := j.Plan.RootPath
 	if e.n.agentRunsIn(root) {
@@ -602,6 +620,12 @@ func (e *workspaceExecutor) inspectIdleWorkspace(ctx context.Context) *taskworks
 	}) {
 		return taskworkspace.Failure("worktree_in_use", "inspect", j.OperationID, "", root)
 	}
+	return nil
+}
+
+func (e *workspaceExecutor) inspectWorkspaceContainer() *taskworkspace.Problem {
+	j := &e.journal
+	root := j.Plan.RootPath
 	if slices.ContainsFunc(j.Plan.Repositories, func(repo workspacenaming.RepositoryPlan) bool { return repo.AbsolutePath == root }) {
 		return nil
 	}
@@ -611,7 +635,9 @@ func (e *workspaceExecutor) inspectIdleWorkspace(ctx context.Context) *taskworks
 	}
 	for _, entry := range entries {
 		path := filepath.Join(root, entry.Name())
-		if !slices.ContainsFunc(j.Plan.Repositories, func(repo workspacenaming.RepositoryPlan) bool { return repo.AbsolutePath == path }) {
+		if !slices.ContainsFunc(j.Repositories, func(repo taskworkspace.Instance) bool {
+			return !repo.Removed && managedworkspace.SamePath(repo.Path, path)
+		}) {
 			return taskworkspace.Failure("worktree_dirty", "inspect", j.OperationID, "", path)
 		}
 	}
@@ -701,6 +727,7 @@ func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request
 		j.LocalGitIdentity = ""
 	}
 	j.Cleanup = nil
+	j.ReclaimAttempt, j.ReclaimError = 0, nil
 	j.Error = nil
 	return e.save()
 }

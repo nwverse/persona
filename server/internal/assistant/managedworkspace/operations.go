@@ -19,7 +19,7 @@ import (
 type OperationStore interface {
 	TaskWorkspace(context.Context, string, string) (*taskworkspace.Record, error)
 	BeginTaskWorkspace(context.Context, string, string, string, ...*taskworkspace.Record) (*taskworkspace.Record, error)
-	MutateTaskWorkspace(context.Context, string, string, int64, string, string, ...time.Time) (*taskworkspace.Record, error)
+	MutateTaskWorkspace(context.Context, string, string, int64, string, string) (*taskworkspace.Record, error)
 	SaveTaskWorkspaceResult(context.Context, string, string, int64, taskworkspace.Record) (*taskworkspace.Record, error)
 }
 
@@ -76,13 +76,7 @@ func (c Component) call(ctx context.Context, method string, req taskworkspace.Re
 	var result taskworkspace.Record
 	timeout := taskworkspace.RPCTimeout
 	if method == "prepare" {
-		remoteRepos := 0
-		for _, source := range req.Plan.Source.Repositories.Repositories {
-			if source.Local == nil {
-				remoteRepos++
-			}
-		}
-		timeout = taskworkspace.PrepareTimeout(remoteRepos)
+		timeout = req.PrepareTimeout()
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -196,9 +190,10 @@ func (c Component) Prepare(ctx context.Context, id, op string, replacing ...*tas
 			}
 		}
 	}
-	req := r.Request()
-	req.MirrorRepos = c.host.PrepareEnabledMirrors(ctx, r)
-	result, err := c.call(ctx, "prepare", req)
+	result, err := c.host.PrepareWithMirrors(ctx, r.Request(), support.MirrorCacheOnly,
+		func(ctx context.Context, req taskworkspace.Request) (taskworkspace.Record, error) {
+			return c.call(ctx, "prepare", req)
+		})
 	if err != nil {
 		result = *r
 		result.Error = err.(*taskworkspace.Problem)
@@ -272,18 +267,13 @@ func (c Component) Cancel(ctx context.Context, id, op string) (*taskworkspace.Re
 	}
 	return r, nil
 }
-func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBranch bool, closedBefore ...time.Time) (*taskworkspace.Record, error) {
+func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBranch bool) (*taskworkspace.Record, error) {
 	st, r, err := c.readOperation(ctx, id, op)
 	if err != nil {
 		return r, err
 	}
 	if r.State == "removed" {
 		return r, nil
-	}
-	if len(closedBefore) > 0 && (r.NodeOperationID == "" || r.NodeOperationID == r.OperationID) {
-		if err := c.inspectCleanup(ctx, r); err != nil {
-			return r, err
-		}
 	}
 	if slices.ContainsFunc(r.Uses, func(use string) bool { return strings.HasPrefix(use, "launch_") }) {
 		if err := c.ReleaseStoppedUses(ctx, r, "", false); err != nil {
@@ -302,7 +292,7 @@ func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBran
 		if owned == nil || owned.WorkspaceID != r.WorkspaceID || owned.NodeOperationID != "" && owned.NodeOperationID != owned.OperationID {
 			return r, taskworkspace.Failure("identity_mismatch", "cleanup", r.OperationID, "", r.Plan.RootPath)
 		}
-		physical, err := c.Cleanup(ctx, id, owned.OperationID, force, deleteBranch, closedBefore...)
+		physical, err := c.Cleanup(ctx, id, owned.OperationID, force, deleteBranch)
 		if err != nil {
 			return r, err
 		}
@@ -310,7 +300,7 @@ func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBran
 			r.Error = physical.Error
 			return r, nil
 		}
-		r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "", closedBefore...)
+		r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "")
 		if err != nil {
 			return r, err
 		}
@@ -321,7 +311,7 @@ func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBran
 		result.Error = nil
 		return st.SaveTaskWorkspaceResult(ctx, id, r.OperationID, r.Revision, result)
 	}
-	r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "", closedBefore...)
+	r, err = st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "cleanup", "")
 	if err != nil {
 		return r, err
 	}
@@ -427,18 +417,6 @@ func (c Component) inspectCrossHostWorkspace(ctx context.Context, old *taskworks
 		return observed, err
 	}
 	return observed, cleanRemainingCheckouts(check)
-}
-
-func (c Component) inspectCleanup(ctx context.Context, old *taskworkspace.Record) error {
-	observed, err := c.inspectIdleReceipt(ctx, old)
-	if err != nil {
-		return err
-	}
-	observed.Plan = old.Plan
-	if err := taskworkspace.ValidateCleanup(observed); err != nil {
-		return err
-	}
-	return cleanRemainingCheckouts(observed)
 }
 
 func cleanRemainingCheckouts(observed taskworkspace.Record) error {

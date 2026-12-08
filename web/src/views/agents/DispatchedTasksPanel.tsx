@@ -5,6 +5,7 @@ import { href, navigate, type Route } from "../../lib/router";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
+import { SidebarFilterSegments } from "../SidebarFilterSegments";
 import { GROUP_FILL } from "../SidebarParts";
 
 interface DispatchedTasksPanelProps {
@@ -38,36 +39,21 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
 
   return (
     <div data-dispatched-panel className="mt-1.5 flex flex-col gap-1.5">
-      <div className="flex items-center gap-1 border-b border-line/70 px-1">
-        <div role="tablist" data-task-status-tabs className="flex min-w-0 flex-1 items-center gap-3">
-          {tabs.map((tab) => {
-            const selected = bucket === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                data-task-status-tab={tab.key}
-                onClick={() => setBucket(tab.key)}
-                className={cx(
-                  "relative -mb-px flex h-7 shrink-0 items-center gap-1 border-b-2 px-0.5 text-[12px] transition-colors",
-                  selected ? "border-ink font-medium text-ink" : "border-transparent text-ink-3 hover:text-ink-2",
-                )}
-              >
-                {tab.key === "active" && (
-                  <StatusMark state={model.active.some((i) => i.needs > 0) ? "needs_you" : "working"} size="sm" />
-                )}
-                <span className="truncate">{tab.label}</span>
-                {tab.count > 0 && (
-                  <span className={cx("shrink-0 text-[11px] tabular-nums", selected ? "text-ink-2" : "text-ink-3/80")}>
-                    {tab.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+      <div className="flex min-w-0 items-center gap-1 px-1">
+        <SidebarFilterSegments
+          label={t("sidebar.camp_dispatched")}
+          value={bucket}
+          onChange={setBucket}
+          data-task-status-tabs
+          className="min-w-0 flex-1"
+          options={tabs.map((tab) => ({
+            id: tab.key,
+            label: tab.label,
+            count: tab.count,
+            attrs: { "data-task-status-tab": tab.key },
+            leading: tab.key === "active" ? <StatusMark state={model.active.some((i) => i.needs > 0) ? "needs_you" : "working"} size="sm" /> : undefined,
+          }))}
+        />
         {trailing}
       </div>
 
@@ -101,7 +87,7 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
                   }
                 }}
                 className={cx(
-                  "sidebar-row relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 text-meta transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11",
+                  "sidebar-row relative z-10 flex w-full items-center gap-2 rounded-row px-2 text-meta transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11",
                   (todoActive || popoverOpen) && "bg-hover-2 font-medium text-ink",
                 )}
               >
@@ -118,15 +104,15 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
                 </span>
                 <span className="min-w-0 flex-1 truncate text-ink" title={label}>{label}</span>
                 {item.needs > 0 ? (
-                  <span className="shrink-0 whitespace-nowrap text-[11px] font-medium text-attention tabular-nums">
+                  <span className="shrink-0 whitespace-nowrap text-submeta font-medium text-attention tabular-nums">
                     {t("sidebar.derived_needs", { count: item.needs })}
                   </span>
                 ) : item.working > 0 ? (
-                  <span className="shrink-0 whitespace-nowrap text-[11px] text-orange tabular-nums">
+                  <span className="shrink-0 whitespace-nowrap text-submeta text-orange tabular-nums">
                     {item.working}/{item.total}
                   </span>
                 ) : item.total > 0 ? (
-                  <span className="shrink-0 whitespace-nowrap text-[11px] text-ink-3 tabular-nums">{item.total}</span>
+                  <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums">{item.total}</span>
                 ) : null}
                 {hasPopover && <Icon name="chevronRight" size={11} stroke={2} className="shrink-0 text-ink-3/70" />}
               </a>
@@ -134,18 +120,18 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
           })}
         </div>
       ) : bucket === "active" && (model.queued.length > 0 || model.done.length > 0) ? (
-        <div className="flex items-center justify-center gap-2 px-2 py-3 text-[12px] text-ink-3">
+        <div className="flex items-center justify-center gap-2 px-2 py-3 text-label text-ink-3">
           <span>{t("sidebar.no_match")}</span>
           <button
             type="button"
             onClick={() => setBucket(model.done.length > 0 ? "done" : "queued")}
-            className="touch-hit rounded-control px-1.5 py-0.5 text-[12px] font-medium text-accent-ink hover:bg-hover"
+            className="touch-hit rounded-control px-1.5 py-0.5 text-label font-medium text-accent-ink hover:bg-hover"
           >
             {model.done.length > 0 ? t("sidebar.task_tab_done") : t("sidebar.task_tab_queued")}
           </button>
         </div>
       ) : (
-        <p className="px-2 py-3 text-center text-[12px] text-ink-3">{t("sidebar.no_match")}</p>
+        <p className="px-2 py-3 text-center text-label text-ink-3">{t("sidebar.no_match")}</p>
       )}
 
       {bucket === "done" && list.length > shown.length && (
@@ -157,7 +143,7 @@ export const DispatchedTasksPanel = memo(function DispatchedTasksPanel({
             navigate({ name: "todos" });
             onNavigate?.();
           }}
-          className="flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] text-ink-3 hover:bg-hover hover:text-ink-2"
+          className="flex h-7 items-center gap-1.5 rounded-row px-2 text-label text-ink-3 hover:bg-hover hover:text-ink-2"
         >
           <span className="min-w-0 flex-1 truncate">{t("sidebar.view_all_todos")}</span>
           <Icon name="chevronRight" size={11} stroke={2} />
