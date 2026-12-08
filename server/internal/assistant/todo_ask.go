@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -201,6 +202,15 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			if w.ask.VisualEvidence.HasAny() {
 				a.VisualEvidence = w.ask.VisualEvidence.ToTodoView()
+				if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
+					for i := range a.VisualEvidence.Screenshots {
+						shot := &a.VisualEvidence.Screenshots[i]
+						if shot.FileIndex > 0 {
+							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
+								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
+						}
+					}
+				}
 				if plain := formatVisualEvidencePlain(l, w.ask.VisualEvidence); plain != "" {
 					a.Question = strings.TrimPrefix(a.Question+"\n\n"+plain, "\n\n")
 				}
@@ -215,17 +225,17 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				a.Suggestion = decisionAskSuggestion(*suggestion)
 			}
 			switch {
-			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents):
+			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
 				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
-				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, or its
-				// default did not reach the agent.
+				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
+				// default did not reach the agent, or its answer is recorded (blocked: no default and no deadline, #25490).
 				a.Default = defaultNever
 				// Kept once handled at or after it (the reminder, a default that failed there): the decision still waits and
 				// its row says by how long (#18758). One handled before it (the owner answered, asked for the background) has
 				// nothing more to happen at it and stays unlisted. By the record, not the clock, so the list stays the same
 				// bytes while nothing changes.
-				if d := w.ask.Deadline; !d.IsZero() && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
+				if d := w.ask.Deadline; !d.IsZero() && !answerBlocked(&w.ask) && (w.ask.DueAt.IsZero() || !w.ask.DueAt.Before(d)) {
 					a.Deadline = d
 				}
 			}

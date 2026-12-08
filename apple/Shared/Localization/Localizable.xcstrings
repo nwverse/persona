@@ -9404,6 +9404,29 @@
       },
       "extractionState": "manual"
     },
+    "%lld covered [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld covered"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応済み%lld件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个已覆盖"
+          }
+        }
+      }
+    },
     "%lld criteria": {
       "extractionState": "manual",
       "localizations": {
@@ -72751,6 +72774,52 @@
         }
       }
     },
+    "Covered by another task [To-dos Line]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Covered by another task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のタスクで対応済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由其他任务覆盖"
+          }
+        }
+      }
+    },
+    "Covered by “%@” [To-dos Line]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Covered by “%@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」で対応済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由「%@」覆盖"
+          }
+        }
+      }
+    },
     "Crashes, hangs, uncaught exceptions": {
       "extractionState": "manual",
       "localizations": {
@@ -82888,6 +82957,30 @@
           }
         }
       }
+    },
+    "Done [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Done Chats": {
       "extractionState": "manual",
@@ -93292,6 +93385,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个版本的 node 多报的项"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Failed [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失敗"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已失败"
           }
         }
       },
@@ -104846,6 +104963,29 @@
         }
       }
     },
+    "Hold to add note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to add note"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按住 补充说明"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しで補足"
+          }
+        }
+      }
+    },
     "Hold to speak": {
       "extractionState": "manual",
       "localizations": {
@@ -104865,6 +105005,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "長押しして話してください"
+          }
+        }
+      }
+    },
+    "Hold to transcribe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to transcribe"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按住 转文字"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しで文字起こし"
           }
         }
       }
@@ -108251,6 +108414,30 @@
           }
         }
       }
+    },
+    "In progress [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In progress"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "In Screen & System Audio Recording in the same place (Screen Recording on older macOS), turn on Cua Driver too": {
       "localizations": {
@@ -157008,29 +157195,6 @@
       },
       "extractionState": "manual"
     },
-    "Only applies to Lark /agent, not other Agents. Empty fields follow Agents. Changing the provider clears the previous model and thinking effort. Choose Follow Agents and save to clear the independent settings.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only applies to Lark /agent, not other Agents. Empty fields follow Agents. Changing the provider clears the previous model and thinking effort. Choose Follow Agents and save to clear the independent settings."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lark /agent のみに適用され、他の Agents には影響しません。空欄は Agents の設定に従います。プロバイダーを変更すると、以前のモデルと思考量がクリアされます。「Agents に従う」を選んで保存すると、個別設定を解除できます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅用于飞书 /agent，不影响其他 Agents。留空的字段跟随 Agents。更换供应商会清除原来的模型和思考深度。选择「跟随 Agents」并保存，即可清除独立设置。"
-          }
-        }
-      }
-    },
     "Only applies to the Inbox's AI twin, not other Agents. Empty fields follow Agents. Changing the provider clears the previous model and thinking effort. Choose Follow Agents and save to clear the independent settings.": {
       "extractionState": "manual",
       "localizations": {
@@ -161567,6 +161731,30 @@
       },
       "extractionState": "manual"
     },
+    "Open “%@”, %@ [Row Steps]": {
+      "comment": "VoiceOver: a subtask in an opened In Progress row; its title and its state",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open “%1$@”, %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」を開く、%2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开「%1$@」，%2$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Open: %@": {
       "extractionState": "manual",
       "localizations": {
@@ -162736,6 +162924,30 @@
       }
     },
     "Original": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Original [Row Steps]": {
+      "comment": "Marks the Agent's own words in an opened In Progress row (the web's ui-disclosure raw)",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -164386,6 +164598,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "PDF 文档"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Pending [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待开始"
           }
         }
       },
@@ -195189,6 +195425,30 @@
       },
       "extractionState": "manual"
     },
+    "Skipped [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "SMS": {
       "localizations": {
         "en": {
@@ -216330,6 +216590,30 @@
       },
       "extractionState": "manual"
     },
+    "Step %lld/%lld [Row Steps]": {
+      "comment": "An In Progress row's count from its Agent's progress report or checklist (the web's progress_steps)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Step %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ステップ %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %1$lld/%2$lld 步"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Step %lld/%lld · %@": {
       "localizations": {
         "en": {
@@ -219134,6 +219418,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "子任务"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Subtasks %lld/%lld [Row Steps]": {
+      "comment": "An In Progress row's count of its subtasks done (the web's progress_subtasks)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtasks %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブタスク %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子任务 %1$lld/%2$lld"
           }
         }
       },
@@ -223592,6 +223900,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "轻点开始说，说完再点一下；也可以按住说，松手发出。"
+          }
+        }
+      }
+    },
+    "Tap to type, or touch and hold to transcribe.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap to type, or touch and hold to transcribe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轻点输入文字，按住可语音转文字。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タップして入力、長押しで文字起こし。"
           }
         }
       }
@@ -234537,6 +234868,98 @@
         }
       }
     },
+    "The minutes couldn't be written because the model declined the request. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model declined the request. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルが作成を拒否したため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型拒绝生成本次纪要，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the model took too long repeatedly. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model took too long repeatedly. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの応答が繰り返しタイムアウトしたため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型多次响应超时，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the model's reply couldn't be used. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model's reply couldn't be used. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの出力を議事録にまとめられませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型返回的内容无法整理为纪要，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the reply exceeded its length limit. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the reply exceeded its length limit. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの出力が長さの上限に達したため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型输出超出长度上限，请尝试重新生成。"
+          }
+        }
+      }
+    },
     "The minutes couldn't be written.": {
       "extractionState": "manual",
       "localizations": {
@@ -238889,6 +239312,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "These are the earlier minutes. %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These are the earlier minutes. %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示しているのは前回の議事録です。%1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前显示的是上一次生成的纪要。%1$@"
+          }
+        }
+      }
     },
     "These extensions depend on it and will be turned off too: %@. They're only turned off, not uninstalled; their settings and data stay.": {
       "localizations": {
@@ -266910,6 +267356,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "View Task [To-dos Superseded]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看任务"
+          }
+        }
+      }
     },
     "View Terminal": {
       "localizations": {
@@ -296167,6 +296636,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂不支持的记录类型（如搜索卡片或子任务事件）"
+          }
+        }
+      }
+    },
+    "Only applies to Lark /agent requests started by the trigger prefix or self-mention, not the main chat or scheduled tasks. Empty fields follow Conversation defaults. Changing the provider clears the previous model and thinking effort. Choose Follow Conversation defaults and save to clear the independent settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only applies to Lark /agent requests started by the trigger prefix or self-mention, not the main chat or scheduled tasks. Empty fields follow Conversation defaults. Changing the provider clears the previous model and thinking effort. Choose Follow Conversation defaults and save to clear the independent settings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark のトリガー接頭辞（既定は /agent）または自分へのメンションから開始した会話のみに適用され、メインチャットと定时タスクには影響しません。空欄は会話の既定値に従います。プロバイダーを変更すると、以前のモデルと思考量がクリアされます。「会話の既定値に従う」を選んで保存すると、個別設定を解除できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅用于飞书触发前缀（默认 /agent）或 @自己开启的对话，不影响主对话和定时任务。留空的字段跟随对话默认值。更换供应商会清除原来的模型和思考深度。选择「跟随对话默认值」并保存，即可清除独立设置。"
+          }
+        }
+      }
+    },
+    "Follow Conversation defaults": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow Conversation defaults"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随对话默认值"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の既定値に従う"
+          }
+        }
+      }
+    },
+    "Conversation defaults": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation defaults"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话默认值"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の既定値"
           }
         }
       }
