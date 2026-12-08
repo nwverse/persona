@@ -202,9 +202,6 @@ func (e *engine) EditSpeakers(rawID string, rev int64, ops []SpeakerEditOp, owne
 				return err
 			}
 		}
-		if err := e.wakeDayRecapNotes(r); err != nil {
-			return err
-		}
 		changed = true
 		undo = out.Undo
 		if undo == nil {
@@ -216,6 +213,9 @@ func (e *engine) EditSpeakers(rawID string, rev int64, ops []SpeakerEditOp, owne
 		return nil, err
 	}
 	if changed {
+		if err := e.wakeDayRecapNotes(id); err != nil {
+			return nil, err
+		}
 		e.meetingChanged(id, []string{PartSpeakers})
 		st.notify(KindRecording, id, "summary")
 		e.afterSpeakerEdit(id)
@@ -297,9 +297,6 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		}
 		if prevTurnsFile != nil && prevTurnsFile.Run == req.Run {
 			if prevTurnsFile.RunDigest == reqDigest {
-				if err := e.wakeDayRecapNotes(r); err != nil {
-					return err
-				}
 				return nil // idempotent retry of the exact same run and body
 			}
 			return ErrOpIDReused
@@ -382,9 +379,6 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		if _, err := e.rerenderMinutesLocked(r, &m, &turnsFile, hub.EffectiveTiming(), false); err != nil {
 			return err
 		}
-		if err := e.wakeDayRecapNotes(r); err != nil {
-			return err
-		}
 		changed = true
 		return nil
 	}()
@@ -392,6 +386,9 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		return false, err
 	}
 	if changed {
+		if err := e.wakeDayRecapNotes(id); err != nil {
+			return false, err
+		}
 		e.meetingChanged(id, []string{PartSpeakers})
 		st.notify(KindRecording, id, "summary")
 		e.afterSpeakerTimelineStored(id)
