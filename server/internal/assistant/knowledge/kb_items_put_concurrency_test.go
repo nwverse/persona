@@ -133,7 +133,10 @@ func TestPutItemsConcurrentWithCollectAndForget(t *testing.T) {
 	}
 	for _, kind := range []string{kb.KindDoc, kb.KindMeeting, kb.KindEvent} {
 		for _, it := range e.Store.Items(kind) {
-			if it.Source == "example" || e.itemSource(it) == "example" {
+			// Every item in this storm is ingested through Component.PutItems/CollectItems with the bound
+			// connector "example", which sets Item.Source on the way into the core; itemSource is an unexported
+			// kb helper and is not reachable from the knowledge package.
+			if it.Source == "example" {
 				t.Fatalf("item %s/%s survived the final Forget (source=%q)", kind, it.ID, it.Source)
 			}
 		}
