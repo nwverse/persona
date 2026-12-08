@@ -1,8 +1,10 @@
 package kb
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -150,6 +152,33 @@ func TestDueForDistillReusesUnchangedFiles(t *testing.T) {
 	}
 }
 
+// Syntax errors leave a zero mark. Type errors can leave enough decoded fields to skip an unchanged chat.
+func TestDueForDistillCachesDamagedMarks(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-24 * time.Hour)
+	for _, fixture := range []struct{ id, raw string }{
+		{"syntax-error", "{"},
+		{"type-error", fmt.Sprintf(`{"lines":"x","summary":%q,"at":%q}`,
+			summaryHash(distillTestSummary), old.Format(time.RFC3339))},
+	} {
+		seedDistillChat(t, s, &Chat{ID: fixture.id, Kind: "group"}, distillTestSummary, nil)
+		if err := writeFile(s.path(KindChat, fixture.id, topicMarkFile), []byte(fixture.raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := distillSource{KindChat, "syntax-error", 0}
+	requireDistillSources(t, e, now, want)
+	if got := s.topicMarks.reads; got != 2 {
+		t.Fatalf("cold scan read %d marks, want 2", got)
+	}
+	requireDistillSources(t, e, now, want)
+	if got := s.topicMarks.reads; got != 2 {
+		t.Fatalf("warm scan brought mark reads to %d, want 2", got)
+	}
+}
+
 func TestDueForDistillSeesExternalSummaryAndMarkChanges(t *testing.T) {
 	e := distillTestEngine(t)
 	s := e.Store
@@ -182,6 +211,205 @@ func TestDueForDistillSeesExternalSummaryAndMarkChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireDistillSources(t, e, now)
+}
+
+// A replacement of the same size, mtime and mode must be detected by its inode.
+func TestDistillSummaryCacheSeesInodeOnlyReplacement(t *testing.T) {
+	s := distillTestEngine(t).Store
+	const id = "chat"
+	path := s.path(KindChat, id, "summary.md")
+	if err := writeFile(path, []byte("First summary")); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode := fileInode(before)
+	if inode == 0 {
+		t.Skip("file stats do not report an inode on this platform")
+	}
+	if got := s.distillSummaryHash(id); got != summaryHash("First summary") {
+		t.Fatalf("initial hash = %q", got)
+	}
+	if err := writeFile(path, []byte("Other summary")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInode(after) == inode || after.Size() != before.Size() || after.Mode() != before.Mode() ||
+		!after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("replacement must change only the inode among the stamp fields")
+	}
+	if got, want := s.distillSummaryHash(id), summaryHash("Other summary"); got != want || s.distillHashes.reads != 2 {
+		t.Fatalf("hash after replacement = %q, want %q, reads = %d, want 2", got, want, s.distillHashes.reads)
+	}
+}
+
+// A file opened after a swap must be cached under the stamp of the file that was actually read.
+func TestDistillSummaryCacheStampsTheOpenedFile(t *testing.T) {
+	s := distillTestEngine(t).Store
+	const id = "chat"
+	path := s.path(KindChat, id, "summary.md")
+	at := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	if err := writeFile(path, []byte("First summary")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	s.distillHashes.beforeOpen = func(openPath string) {
+		if openPath != path || swapped {
+			return
+		}
+		swapped = true
+		if err := writeFile(path, []byte("Other summary")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, at.Add(time.Minute), at.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := summaryHash("Other summary")
+	if got := s.distillSummaryHash(id); !swapped || got != want {
+		t.Fatalf("hash after swap = %q, want %q, swapped = %t", got, want, swapped)
+	}
+	if got := s.distillSummaryHash(id); got != want || s.distillHashes.reads != 1 {
+		t.Fatalf("warm hash = %q, want %q, reads = %d, want 1", got, want, s.distillHashes.reads)
+	}
+}
+
+// chmod must invalidate the mark. The read can still succeed for a process that can bypass file permissions.
+func TestTopicMarkCacheSeesPermissionChanges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod on Windows does not change read permissions")
+	}
+	s := distillTestEngine(t).Store
+	const id = "chat"
+	path := s.path(KindChat, id, topicMarkFile)
+	mark := topicMark{Lines: 3}
+	if err := writeJSON(path, mark); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.topicMark(KindChat, id); got != mark || s.topicMarks.reads != 1 {
+		t.Fatalf("initial mark = %+v, reads = %d", got, s.topicMarks.reads)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stampOf(before) != stampOf(after) || before.Mode() == after.Mode() {
+		t.Fatal("chmod must change only the mode among the stamp fields")
+	}
+	want := mark
+	if _, err := os.ReadFile(path); errors.Is(err, os.ErrPermission) {
+		want = topicMark{}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.topicMark(KindChat, id); got != want || s.topicMarks.reads != 2 {
+		t.Fatalf("mark after chmod = %+v, want %+v, reads = %d, want 2", got, want, s.topicMarks.reads)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.topicMark(KindChat, id); got != mark || s.topicMarks.reads != 3 {
+		t.Fatalf("mark after restoring permissions = %+v, want %+v, reads = %d, want 3", got, mark, s.topicMarks.reads)
+	}
+}
+
+// A size mismatch alone neither makes a project due nor makes warm scans reopen its timeline.
+func TestDueForDistillCachesProjectTimelineLineCounts(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-time.Hour)
+	p := &Project{Slug: "project", Name: "Project"}
+	size := seedDistillProject(t, s, p, 1, old)
+	if err := writeJSON(s.path(KindProject, p.Slug, topicMarkFile), topicMark{Lines: 1, Size: size, At: old}); err != nil {
+		t.Fatal(err)
+	}
+	path := s.path(KindProject, p.Slug, "log.md")
+	log, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const extra = " 2025-01-02 10:00 · Notes · Follow-up"
+	writeAt(t, path, []byte(string(log)+"#"+extra), old)
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 1 {
+		t.Fatalf("cold scan read %d timelines, want 1", got)
+	}
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 1 {
+		t.Fatalf("warm scan brought timeline reads to %d, want 1", got)
+	}
+
+	// An edit of equal length changes the extra line into a timeline entry, even without a final newline.
+	writeAt(t, path, []byte(string(log)+"-"+extra), old.Add(time.Minute))
+	want := distillSource{KindProject, p.Slug, 0}
+	requireDistillSources(t, e, now, want)
+	requireDistillSources(t, e, now, want)
+	if got := s.distillLogCounts.reads; got != 2 {
+		t.Fatalf("scans after editing brought timeline reads to %d, want 2", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	requireDistillSources(t, e, now)
+	if len(s.distillLogCounts.entries) != 0 {
+		t.Fatal("the missing timeline still has a cached count")
+	}
+}
+
+// A zone change must retry timeline settlement even if the file itself has yet to change.
+func TestDueForDistillResettlesTimelineAfterZoneChange(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	if _, err := s.Rezone(time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	p := &Project{Slug: "project", Name: "Project"}
+	seedDistillProject(t, s, p, 1, now)
+	if err := writeJSON(s.path(KindProject, p.Slug, topicMarkFile), topicMark{Lines: 1, At: now}); err != nil {
+		t.Fatal(err)
+	}
+	requireDistillSources(t, e, now)
+	zone := time.FixedZone("UTC+01", 60*60)
+	// Rezone sets the new zone before moving files. Simulate a rezone that left this log in the old zone.
+	s.mu.Lock()
+	s.zone = zone
+	s.mu.Unlock()
+	requireDistillSources(t, e, now)
+	raw, err := os.ReadFile(s.path(KindProject, p.Slug, "log.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(raw), logHeader(zone)) {
+		t.Fatalf("timeline was not moved to the new zone: %q", raw)
+	}
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 2 {
+		t.Fatalf("timeline reads after settling into the new zone = %d, want 2", got)
+	}
 }
 
 func TestTopicMarkCacheWritesThroughOnlyOnSuccess(t *testing.T) {
@@ -226,17 +454,25 @@ func TestDueForDistillDropsDeletedSourceEntries(t *testing.T) {
 	chat := &Chat{ID: "chat", Name: "Chat", Kind: "group"}
 	mark := topicMark{At: now.Add(-24 * time.Hour), Summary: summaryHash(distillTestSummary)}
 	seedDistillChat(t, s, chat, distillTestSummary, &mark)
+	project := &Project{Slug: "project", Name: "Project"}
+	seedDistillProject(t, s, project, 1, now)
+	if err := writeJSON(s.path(KindProject, project.Slug, topicMarkFile), topicMark{Lines: 1, At: now}); err != nil {
+		t.Fatal(err)
+	}
 	requireDistillSources(t, e, now)
 	key := distillSourceKey{KindChat, chat.ID}
-	if len(s.topicMarks.entries) != 1 || len(s.distillHashes.entries) != 1 {
-		t.Fatal("the source did not populate both caches")
+	if len(s.topicMarks.entries) != 2 || len(s.distillHashes.entries) != 1 || len(s.distillLogCounts.entries) != 1 {
+		t.Fatal("the sources did not populate all three caches")
 	}
 	if err := os.RemoveAll(s.path(key.kind, key.id)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.RemoveAll(s.path(KindProject, project.Slug)); err != nil {
+		t.Fatal(err)
+	}
 	requireDistillSources(t, e, now)
-	if len(s.topicMarks.entries) != 0 || len(s.distillHashes.entries) != 0 {
-		t.Fatal("the deleted source still has cached values")
+	if len(s.topicMarks.entries) != 0 || len(s.distillHashes.entries) != 0 || len(s.distillLogCounts.entries) != 0 {
+		t.Fatal("the deleted sources still have cached values")
 	}
 	seedDistillChat(t, s, &Chat{ID: chat.ID, Name: chat.Name, Kind: chat.Kind}, distillTestSummary, nil)
 	requireDistillSources(t, e, now, distillSource{key.kind, key.id, 0})

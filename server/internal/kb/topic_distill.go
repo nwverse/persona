@@ -134,14 +134,20 @@ func (e *Engine) dueForDistill(now time.Time) []distillSource {
 			continue
 		}
 		mark := s.topicMark(KindProject, p.Slug)
-		info, err := os.Stat(s.path(KindProject, p.Slug, "log.md"))
-		if err != nil || (mark.Size > 0 && info.Size() == mark.Size) {
+		path := s.path(KindProject, p.Slug, "log.md")
+		info, err := os.Stat(path)
+		if err != nil {
+			s.distillLogCounts.discard(distillSourceKey{KindProject, p.Slug})
 			continue
 		}
-		fresh := len(s.timeline(p.Slug)) - mark.Lines
+		if mark.Size > 0 && info.Size() == mark.Size {
+			continue
+		}
+		fresh := s.distillLogLines(p.Slug, path, info) - mark.Lines
 		if fresh <= 0 {
 			continue
 		}
+		// Use the scan's original mtime even if counting the lines settled the timeline into a new zone.
 		quiet := now.Sub(info.ModTime()) >= distillQuiet
 		if fresh >= distillBatch || quiet || mark.At.IsZero() {
 			out = append(out, distillSource{KindProject, p.Slug, p.Relevance})
