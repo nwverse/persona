@@ -110,17 +110,20 @@ func TestInboxGroupFallbackTierOrdinaryAppendNoRiseBranches(t *testing.T) {
 	}
 }
 
-// With no explicit eventRuleTier, an ordinary append uses the same fallbackEventTier default as fallback-new. A
-// mention therefore defaults to action, while a bot conversation defaults to noise rather than a blanket action floor.
+// With no explicit eventRuleTier, an ordinary append uses the same fallbackEventTier default as fallback-new, which
+// falls through to ruleTier(it): a mention without an actual @me is only FYI like a bot conversation (neither raises
+// an existing FYI event), while a mention whose item does carry an @me still raises to action.
 func TestInboxGroupFallbackTierUsesFallbackEventDefault(t *testing.T) {
 	tests := []struct {
 		name             string
 		kind             string
+		atMe             bool
 		want             string
 		wantByRules      bool
 		wantTriagedCount int
 	}{
-		{name: "mention default", kind: KindMention, want: TierAction, wantByRules: true, wantTriagedCount: 1},
+		{name: "mention default without atMe", kind: KindMention, want: TierFYI},
+		{name: "mention default with atMe", kind: KindMention, atMe: true, want: TierAction, wantByRules: true, wantTriagedCount: 1},
 		{name: "bot default", kind: KindBot, want: TierFYI},
 	}
 	for _, tc := range tests {
@@ -135,6 +138,9 @@ func TestInboxGroupFallbackTierUsesFallbackEventDefault(t *testing.T) {
 				thing.Kind = tc.kind
 				thing.Tier = ""
 				thing.Extra.RuleTier = ""
+				// The item's Lark block is set from the thing's own extra (fillMigrated/setBlocks), not left over
+				// from before the append: an @me has to travel with the thing to reach ruleTier.
+				thing.Extra.Lark = rawJSON(InboxLark{AccountID: 1, FeedID: "F1", AtMe: tc.atMe})
 			})
 
 			wantReason := "Original reason"

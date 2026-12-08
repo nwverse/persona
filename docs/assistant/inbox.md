@@ -292,7 +292,9 @@ Handled by the Lark plugin (formerly hub `inbox_docs.go`). Mentions / comments t
 (Lark gateway `GET /documents/notifications`). Each document has one card with only its latest activity (`summary`, such as "A colleague mentioned you"), `atMe`, `url`, `type`
 (drive object types: 3 sheet, 8 base, 22 docx, 2 legacy document, 16 wiki). Read once per Lark collection.
 
-- Included: `atMe` or kind mention / comment / reply, within 7 days, not muted. Shares and likes do not count. `kind = "doc"`, fallback Needs you, included in the Mentions filter.
+- Included: `atMe` or kind mention / comment / reply, within 7 days, not muted. Shares and likes do not count. `kind = "doc"`,
+  fallback Needs you only when the notice is `mention` (comment / reply / share fall back to FYI: a comment thread or a
+  share may never be about the user), included in the Mentions filter.
 - Cards do not identify the row mentioning me, so hub reads the document to find it (wiki links first use `documents/header` to resolve the underlying sheet / base / docx):
   - **Sheets**: on each tab (at most 6), the first nonempty row is the header. A row containing "@<my name>" in any cell is a mentioning row.
     Columns with state-like headers (状态 / 进度 / 进展 / 阶段—status / progress / progress / stage—or status / stage, etc.) are **status columns**. Allowed values come from the cell's dropdown (data validation), or existing column values if no dropdown exists.
@@ -385,7 +387,7 @@ a summary up to 40 characters, and a short reason:
   usual (an FYI one the owner already read elsewhere is then filed as read, like any FYI item). A model error leaves the item as it
   was (no rule tier replaces the model's) and it is tried once a run; a model that is held, missing or too slow gives the try
   back for a later pass.
-- If the model cannot triage (unconfigured, no quota / concurrency full, error, timeout), use fallback rules (private chat / mention of me → action; everyone-only mention without me → fyi, an announcement; group → fyi; direct mail → fyi; others → noise), with reason "Rule-based."
+- If the model cannot triage (unconfigured, no quota / concurrency full, error, timeout), use fallback rules (private chat → action; a Lark group mention → action only with an actual @me, else fyi — including an everyone-only mention; a document notice → action only when it is a mention of the owner, else fyi — a reply, a comment or a share may not even be about them; group → fyi; direct mail → fyi; others → noise), with reason "Rule-based."
   **A rule tier given because the model failed (an error such as a 404 for a removed model, or a timeout) is provisional**
   (#8298): the item keeps `triaged_at` behind and records `rule_of` (its `last` then; kept, not listed), and later
   passes ask the model again until it answers, then take its tier as for any triage. The retries are capped: up to 8 a
