@@ -40,7 +40,6 @@ export function semanticCountInk(colorName: string): ResourceColor {
 export struct SummaryLine {
   @Require @Param view: PinnedProgressView;
   @Event onOpenSummary: () => void = (): void => {};
-  @Event onProgressAction: (spec: ProgressCardActionSpec) => void = (_spec: ProgressCardActionSpec): void => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private displayTitle(): string {
@@ -264,6 +263,7 @@ export struct PinnedProgressActionStrip {
           .constraintSize({ minWidth: Tokens.touch, minHeight: Tokens.touch })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(Colors.control)
+          .accessibilityText(tr('progress_sort_button'))
           .onClick(() => {
             Haptics.tap();
             this.onTriggerAction(this.sortActionSpec());
@@ -284,6 +284,7 @@ export struct PinnedProgressActionStrip {
           .constraintSize({ minWidth: Tokens.touch, minHeight: Tokens.touch })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(Colors.control)
+          .accessibilityText(action.title || tr('progress_undo_action'))
           .onClick(() => {
             Haptics.tap();
             this.onTriggerAction(action);

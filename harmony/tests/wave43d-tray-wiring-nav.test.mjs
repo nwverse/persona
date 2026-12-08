@@ -27,7 +27,7 @@ registerHooks({
       if (spec === '@kit.ArkTS') {
         return {
           format: 'module',
-          source: 'export const util = { generateRandomUUID: () => "00000000-0000-4000-8000-000000000000", TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder }; export default { util };',
+          source: 'class MockTextEncoder { static create() { return new MockTextEncoder(); } encodeInto(v) { return new globalThis.TextEncoder().encode(v); } } export const util = { generateRandomUUID: () => "00000000-0000-4000-8000-000000000000", TextEncoder: MockTextEncoder, TextDecoder: globalThis.TextDecoder }; export const url = { URL: { parseURL: (v) => new URL(v) } }; export default { util, url };',
           shortCircuit: true
         };
       }
@@ -142,19 +142,142 @@ test('Wave43D Area 1: Live ConversationTray wiring in AssistantFeed, AssistantCa
   assert.equal(feed.serverTraySnapshot.tray.epoch, 'e-43d-next');
   assert.equal(feed.serverTraySnapshot.tray.rev, 0);
 
+  // conversation_deleted clears feed tray snapshot immediately
+  feed.receiveEvent(JSON.stringify({
+    type: 'conversation_deleted',
+    conversation_id: 'main'
+  }), feed.generation);
+  assert.equal(feed.serverTraySnapshot, undefined);
+  assert.equal(feed.error, 'conversation_deleted');
+
+  // ExtensionViewTree across-pages lookup & AssistantViewModel performPageAction without double confirm
+  const extTree = await import('../entry/src/main/ets/core/ExtensionViewTree.ts');
+  const { AssistantViewModel } = await import('../entry/src/main/ets/models/AssistantView.ets');
+  const nestedView = {
+    title: 'Summary',
+    fallback: 'Summary fallback.',
+    sections: [{
+      key: 'summary',
+      items: [{ key: 'btn-sort', type: 'button', title: 'Sort', button: { title: 'Sort', action: { id: 'sort', reply: 'Sort', confirm: '' } } }]
+    }],
+    pages: {
+      record: {
+        title: 'Record',
+        sections: [{
+          key: 'undo-sec',
+          items: [{
+            key: 'row-1',
+            type: 'row',
+            title: 'Task 1',
+            actions: [{ title: 'Undo task', action: { id: 'undo:task-1', reply: 'Undo', confirm: 'Undo sort?' } }]
+          }]
+        }]
+      }
+    }
+  };
+  const allSlots = extTree.extensionUIActionSlotsAcrossPages(nestedView, '@root');
+  const undoSlot = allSlots.find((s) => s.action.id === 'undo:task-1');
+  assert.ok(undoSlot);
+  assert.equal(undoSlot.page, 'record');
+
+  const viewCalls = [];
+  const avOwner = {
+    connected: true,
+    unresolvedWrites: [],
+    scope: () => 'hub-1:work',
+    connectionGeneration: () => 1,
+    owns: (g, s) => g === 1 && s === 'hub-1:work',
+    target: () => 'conversation:main',
+    operationBlocked: () => false,
+    profile: { id: 'hub-1', manager: 'work' },
+    repo: () => ({
+      call: async (path, method, body) => {
+        viewCalls.push({ path, method, body: typeof body === 'string' ? JSON.parse(body) : body });
+        return { version: 2, acknowledged: true };
+      }
+    })
+  };
+  const avFeed = {
+    conversationId: 'main',
+    owner: 'work',
+    views: {
+      'v-1': { id: 'v-1', conversation: 'main', version: 1, view: nestedView }
+    },
+    viewActions: {},
+    viewBlocks: ['v-1'],
+    refresh: async () => {},
+    applyViewAction: () => {}
+  };
+  const av = AssistantViewModel.acquire(avOwner, avFeed, {
+    id: 'v-1', kind: 'view', ref: 'v-1', version: 1,
+    body: { view: nestedView }
+  }, 'v-1', true);
+  assert.ok(av);
+  await av.performPageAction(undoSlot.key, 'undo:task-1', undoSlot.page, true);
+  assert.equal(av.error, 'assistant_view_syncing');
+  assert.equal(av.selection, undefined, 'preconfirmed performPageAction must not suspend on second confirmation');
+  assert.equal(viewCalls.length, 1);
+  assert.equal(viewCalls[0].body.action, 'undo:task-1');
+  assert.equal(viewCalls[0].body.page, 'record');
+  assert.equal(viewCalls[0].body.confirmed, true);
+
+  // Also test AllChatActions optimistic archive + rollback on rejection
+  const { AllChatActions, ChatActionTarget } = await import('../entry/src/main/ets/models/AllChatActions.ets');
+  const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
+  const convRow = ResourceRow.from({ session_id: 'chat-a', machine_id: 'm1', title: 'Chat A' }, 'conversation');
+  convRow.group = 'hub-1';
+  convRow.manager = 'work';
+  const archiveMarks = [];
+  let rejectWrite = false;
+  const archiveClient = {
+    connected: true,
+    demo: false,
+    features: [],
+    profile: { id: 'hub-1', manager: 'work' },
+    mainId: 'main',
+    mainMachineId: 'm1',
+    sidebarConfig: '{}',
+    conversations: [convRow],
+    sessions: [],
+    todos: [],
+    scope: () => 'hub-1:work',
+    connectionGeneration: () => 1,
+    owns: (g, s) => g === 1 && s === 'hub-1:work',
+    operationBlocked: () => false,
+    setConversationArchived: (m, s, v) => {
+      archiveMarks.push([m, s, v]);
+    },
+    refresh: async () => {},
+    repo: () => ({
+      call: async () => {
+        if (rejectWrite) throw Object.assign(new Error('forbidden'), { code: 'forbidden', status: 403 });
+        return { ok: true };
+      }
+    })
+  };
+  const actionsModel = new AllChatActions();
+  actionsModel.bind(archiveClient);
+  rejectWrite = true;
+  await actionsModel.archive(new ChatActionTarget(archiveClient, convRow));
+  assert.deepEqual(archiveMarks, [['m1', 'chat-a', true], ['m1', 'chat-a', false]]);
+
   // Static verification of AssistantCards & ClientModel wiring
   const cardsSrc = readEts('components/AssistantCards.ets');
   assert.match(cardsSrc, /parseConversationTray\(/);
   assert.match(cardsSrc, /acceptConversationTray\(/);
+  assert.match(cardsSrc, /keptServerTray/);
   assert.match(cardsSrc, /projectTrayWithServerEntries\(/);
-  assert.match(cardsSrc, /assistantTrayRowsWithServer\(/);
+  assert.match(cardsSrc, /allActionSlots\(/);
+  assert.match(cardsSrc, /performPageAction\(/);
   assert.match(cardsSrc, /ForEach\(\['needs','progress','verify','parked','review','done'\]/);
   assert.match(cardsSrc, /trayCountBadgeShown\(/);
   assert.match(cardsSrc, /this\.trayProjection\.running\.fromServer/);
+  assert.match(cardsSrc, /this\.trayProjection\.verify\.fromServer\) return this\.trayProjection\.verify\.n/);
   assert.match(cardsSrc, /entry\.bucket === 'needs' \|\| entry\.bucket === 'verify'/);
   assert.match(cardsSrc, /tr\('chat_tray_empty_verify'\)/);
   assert.match(cardsSrc, /tr\('chat_tray_empty_parked'\)/);
   assert.match(cardsSrc, /tr\('chat_tray_empty_review'\)/);
+  assert.match(cardsSrc, /\.accessibilityText\(this\.trayCountBadgeShown\(bucket\)/);
   // Duplicate plan IDs resolved
   assert.equal((cardsSrc.match(/\.id\('assistant\.plan\.start'\)/g) || []).length, 1);
   assert.equal((cardsSrc.match(/\.id\('assistant\.plan\.edit'\)/g) || []).length, 1);
@@ -164,7 +287,9 @@ test('Wave43D Area 1: Live ConversationTray wiring in AssistantFeed, AssistantCa
   const clientSrc = readEts('models/ClientModel.ets');
   assert.match(clientSrc, /parseConversationTrayRecord\(/);
   assert.match(clientSrc, /acceptConversationTrayRecord\(/);
+  assert.match(clientSrc, /reconcileOptimisticArchiveSnapshot\(/);
   assert.match(clientSrc, /type === 'assistant_tray' \|\| type === 'conversation_tray'/);
+  assert.match(clientSrc, /!eventManager \|\| eventManager === this\.profile\.manager/);
   assert.match(clientSrc, /supportsAssistantTray\(\)/);
 });
 
@@ -230,6 +355,9 @@ test('Wave43D Area 2: Tab order #26012, Peer pan sign guard, Narrow fullscreen #
   assert.match(indexSrc, /spaces\.narrow_fullscreen/);
   assert.match(indexSrc, /filterSidebarConversationRows\(/);
   assert.match(indexSrc, /resolveSettingsRouteTarget\(/);
+  assert.match(indexSrc, /if \(this\.wide\(\) && this\.narrowFullscreen\)/);
+  assert.match(indexSrc, /type === 'conversation_deleted'/);
+  assert.match(indexSrc, /\.accessibilityText\(tr\(this\.narrowFullscreen \? 'sidebar_exit_fullscreen' : 'sidebar_enter_fullscreen'\)\)\.onClick\(\(\) => this\.toggleNarrowFullscreen\(scope\)\)\.id\('spaces\.narrow_fullscreen'\)/);
   assert.doesNotMatch(indexSrc, /this\.look\?\.phoneNavigation === 'tabs' \? 1 : -1/);
 
   // ClientModel viewKey per-device filter keys
@@ -237,7 +365,6 @@ test('Wave43D Area 2: Tab order #26012, Peer pan sign guard, Narrow fullscreen #
   assert.match(clientSrc, /'tasks\.filter'/);
   assert.match(clientSrc, /'personalTodos\.filter'/);
   assert.match(clientSrc, /'personal\.todos\.filter\.v1'/);
-  assert.match(clientSrc, /supportsWorkspaceNamingSection\(/);
   assert.equal(dueBuckets.CORE_TASKS_FILTER_STORAGE_KEY, 'tasks.filter');
   assert.equal(dueBuckets.PERSONAL_TODOS_FILTER_STORAGE_KEY, 'personalTodos.filter');
 });
@@ -259,8 +386,10 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   // closeBusy stays strict for blocked/needs_you (#26069)
   assert.equal(archiveMod.isSessionCloseBusy(unanswerable), true);
 
-  // Negative cases
+  // Negative cases (including starting & state === 'working' parity with proto/session_deleted.go:12)
   assert.equal(archiveMod.isUnanswerableClaudeBg({ ...unanswerable, capabilities: { terminal: true } }), false);
+  assert.equal(archiveMod.isUnanswerableClaudeBg({ ...unanswerable, starting: true }), false);
+  assert.equal(archiveMod.isUnanswerableClaudeBg({ ...unanswerable, state: 'working' }), false);
   assert.equal(archiveMod.canDeleteSessionRecord({ ...unanswerable, capabilities: { approve: true } }), false);
   assert.equal(archiveMod.canArchiveSessionRecord({ ...unanswerable, pending_interactions: 1 }), false);
   assert.equal(archiveMod.canArchiveSessionRecord({ ...unanswerable, source_kind: 'claude' }), false);
@@ -282,9 +411,23 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   const clientSrc = readEts('models/ClientModel.ets');
   assert.match(clientSrc, /setConversationArchived\(/);
   assert.match(clientSrc, /applyOptimisticArchiveState\(/);
-  assert.match(clientSrc, /canArchiveSessionRow\(/);
+  assert.match(clientSrc, /reconcileOptimisticArchiveSnapshot\(/);
   assert.match(clientSrc, /canDeleteSessionRow\(/);
   assert.match(clientSrc, /isUnanswerableClaudeBgRow\(/);
+
+  // Optimistic archive/unarchive across ArchivedConversationsSheet, AutoConversationsSheet, AllChatActions & AgentWorkspace
+  const archivedSheetSrc = readEts('components/ArchivedConversationsSheet.ets');
+  assert.match(archivedSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*id,\s*false\)/);
+  assert.match(archivedSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*id,\s*true\)/);
+  const autoSheetSrc = readEts('components/AutoConversationsSheet.ets');
+  assert.match(autoSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*sid,\s*true\)/);
+  assert.match(autoSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*sid,\s*false\)/);
+  const allActionsSrc = readEts('models/AllChatActions.ets');
+  assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,true\)/);
+  assert.match(allActionsSrc, /setConversationArchived\?\.\(target\.machine,target\.session,false\)/);
+  const agentWsSrc = readEts('models/AgentWorkspace.ets');
+  assert.match(agentWsSrc, /isUnanswerableClaudeBgRow\?\.\(row\)/);
+  assert.match(agentWsSrc, /this\.client\.canDeleteSessionRow\(row\)/);
 
   // PinnedProgressCard live wiring + TodoWorkspace projectPersonalDueSections + #25989 alignment
   const pinnedSrc = readEts('components/PinnedProgressCard.ets');
@@ -292,12 +435,16 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   assert.match(pinnedSrc, /hasProgressSortButton/);
   assert.match(pinnedSrc, /isProgressConfirmSorting/);
   assert.match(pinnedSrc, /export struct PinnedProgressActionStrip/);
+  assert.doesNotMatch(pinnedSrc, /onProgressAction/);
+  assert.match(pinnedSrc, /\.accessibilityText\(tr\('progress_sort_button'\)\)/);
+  assert.match(pinnedSrc, /\.accessibilityText\(action\.title \|\| tr\('progress_undo_action'\)\)/);
 
   const cardsSrc = readEts('components/AssistantCards.ets');
   assert.match(cardsSrc, /PinnedProgressActionStrip\(/);
 
   const todoWsSrc = readEts('models/TodoWorkspace.ets');
   assert.match(todoWsSrc, /projectPersonalDueSections\(/);
+  assert.match(todoWsSrc, /groups\.length > 0 && groups\.every/);
 
   const todoPageSrc = readEts('components/TodoWorkspacePage.ets');
   assert.match(todoPageSrc, /\.padding\(\{left:57,right:this\.phoneList && !this\.hubMode\(\) \? 20 : 14\}\)/);

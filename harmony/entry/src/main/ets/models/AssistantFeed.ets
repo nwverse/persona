@@ -576,11 +576,20 @@ export class AssistantFeedModel {
       this.refresh().catch(() => undefined);
       return;
     }
-    const eventConvId = Wire.text(frame, 'conversation') || Wire.text(frame, 'conversation_id');
+    const eventConvId = Wire.text(frame, 'conversation') || Wire.text(frame, 'conversation_id') ||
+      (type === 'conversation_deleted' ? Wire.text(frame, 'id') : '');
     if (eventConvId !== this.conversationId) return;
     if (type === 'assistant_tray' || type === 'conversation_tray') {
       const trayPayload = Wire.has(frame, 'tray') ? (frame['tray'] as Object | undefined) : (Wire.has(frame, 'entries') ? frame : undefined);
       this.acceptServerTray(trayPayload);
+    } else if (type === 'conversation_deleted') {
+      this.serverTraySnapshot = undefined;
+      this.serverTrayRevision++;
+      this.items = [];
+      this.views = {};
+      this.plans = {};
+      this.directoryTodos = [];
+      this.error = 'conversation_deleted';
     } else if (type === 'assistant_view') {
       const view = Wire.object(frame, 'view'), id = Wire.text(view, 'id'); if (id) this.mergeViews(Wire.payload([id], [view]));
     } else if (type === 'assistant_view_action') {

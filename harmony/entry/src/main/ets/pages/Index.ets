@@ -2606,6 +2606,7 @@ struct Index {
     if (oldWide && !this.wide()) {
       this.phoneHeaderHeight = 0;
     }
+    if (this.wide() && this.narrowFullscreen) { this.narrowFullscreen = false; this.environment.setComputerImmersive(false); }
     if (oldWide !== this.wide() && this.wide() && this.model.section === 1 && this.stack.size() === 0 && this.model.sessions.length)
       this.openRow(this.model.sessions.find((row: ResourceRow) => row.key() === this.model.selected.key()) || this.model.sessions[0]);
   }
@@ -2642,6 +2643,7 @@ struct Index {
     model.setCallEvents((type: string, data: Record<string, Object>): void => {
       if (type === 'urgent_call') urgentCallCenter.receiveUrgentCallEvent(model, data).catch(() => {});
       else if (type === 'live_calls') urgentCallCenter.receiveLiveCallsEvent(model, data).catch(() => {});
+      else if (type === 'conversation_deleted') { const id = Wire.text(data, 'conversation_id', Wire.text(data, 'id')); if (id) this.onConversationDeleted(id); }
     });
     if (model.connected || model.demo) {
       urgentCallCenter.refreshLiveCalls(model).catch(() => {});
@@ -4110,7 +4112,7 @@ struct Index {
           Stack() { Circle().width(this.assistantWell()).height(this.assistantWell()).fill($r('app.color.persona_switcher_ink')).opacity(0.15); SymbolGlyph(this.narrowFullscreen ? Symbols.collapse : Symbols.expand).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale)).fontWeight(600).fontColor([$r('app.color.persona_switcher_ink')]) }
           Text(tr(this.narrowFullscreen ? 'sidebar_exit_fullscreen' : 'sidebar_enter_fullscreen')).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor($r('app.color.persona_switcher_ink')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
         }.width('100%').padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.sidebarMetric(44,this.environment.fontScale)})
-      }.width('100%').padding(0).backgroundColor(Color.Transparent).onClick(() => this.toggleNarrowFullscreen(scope)).id('spaces.narrow_fullscreen')
+      }.width('100%').padding(0).backgroundColor(Color.Transparent).accessibilityText(tr(this.narrowFullscreen ? 'sidebar_exit_fullscreen' : 'sidebar_enter_fullscreen')).onClick(() => this.toggleNarrowFullscreen(scope)).id('spaces.narrow_fullscreen')
     }.width(this.assistantMenuWidth()).padding(8).backgroundColor($r('app.color.persona_switcher_surface')).id('spaces.assistant_panel')
   }
   private assistantMenuOptions(scope: string, epoch: number): CustomPopupOptions {

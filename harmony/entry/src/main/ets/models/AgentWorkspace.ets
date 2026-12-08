@@ -910,11 +910,13 @@ export class AgentWorkspace {
     if (!this.canMutateSession(row)) return false;
     const data = row.data(), source = Wire.text(data, 'source_kind'), capabilities = Wire.object(data, 'capabilities');
     if (Wire.has(capabilities, 'close')) return Wire.bool(capabilities, 'close');
+    if (this.client?.isUnanswerableClaudeBgRow?.(row)) return true;
     return !source || Wire.bool(capabilities, 'terminal');
   }
 
   canDelete(row: ResourceRow): boolean {
     if (!this.canMutateSession(row) || this.history) return false;
+    if (this.client?.canDeleteSessionRow) return this.client.canDeleteSessionRow(row);
     const data = row.data();
     return !Wire.bool(data, 'assistant') && !Wire.bool(data, 'starting') &&
       ['offline', 'done', 'idle', 'unknown', 'interrupted'].includes(Wire.text(data, 'status'));

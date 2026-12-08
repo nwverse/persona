@@ -42,6 +42,7 @@ export function isUnanswerableClaudeBg(rawOrRow: Object | undefined | null): boo
   if (Wire.number(data, 'pending_interactions') !== 0) return false;
   const capabilities = Wire.object(data, 'capabilities');
   if (Wire.bool(capabilities, 'terminal') || Wire.bool(capabilities, 'approve')) return false;
+  if (Wire.bool(data, 'starting') || Wire.text(data, 'state').trim() === 'working' || sessionActivityToken(data) === 'working') return false;
   if (Wire.bool(data, 'background_working') || Wire.bool(data, 'background_waiting')) return false;
   if (Wire.rows(data, 'background').length > 0 || Wire.number(data, 'background_count') > 0) return false;
   if (Wire.number(data, 'running_subagents') > 0 || Wire.rows(data, 'subagents').some((s: Record<string, Object>) => Wire.bool(s, 'running'))) return false;

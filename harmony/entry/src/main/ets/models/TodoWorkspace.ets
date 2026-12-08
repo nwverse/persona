@@ -2495,7 +2495,8 @@ export class TodoWorkspace {
     const placements = this.phonePlacements(now, directory);
     const drawn = new Set<string>();
     const sections: TodoWorkspaceSection[] = [];
-    const hasOnlyPersonalKeys = !!this.boardDue && (this.boardDue.groups || []).every((g: TodoBoardDueGroup) =>
+    const groups = this.boardDue ? (this.boardDue.groups || []) : [];
+    const hasOnlyPersonalKeys = groups.length > 0 && groups.every((g: TodoBoardDueGroup) =>
       PERSONAL_TODOS_DUE_KEYS.includes(String(g.key || '')));
     if (this.boardDue && hasOnlyPersonalKeys) {
       for (const personal of this.personalDueSections(visible)) {

@@ -106,7 +106,7 @@ import {
 } from '../core/PinnedProgressModel';
 import type { ProgressCardActionSpec } from '../core/PinnedProgressModel';
 import { PinnedProgressActionStrip, SummaryLine } from './PinnedProgressCard';
-import { extensionUIActionSlotsForView } from '../core/ExtensionViewTree';
+import type { ExtensionUIPageActionSlot } from '../core/ExtensionViewTree';
 import { AssistantViewModel } from '../models/AssistantView';
 import {
   AcceptVerificationItem,
@@ -122,11 +122,10 @@ import type { ConversationTray } from '../models/ConversationTrayWire';
 import {
   acceptConversationTray,
   assistantBoardRows,
-  assistantTrayRows,
-  assistantTrayRowsWithServer,
   parseConversationTray,
   projectTrayWithServerEntries,
   TaskTrayRow,
+  TrayEntryBucketResult,
   TrayRequest,
   TraySnapshotProjection,
   TraySyncDecision,
@@ -217,6 +216,8 @@ export struct AssistantCards {
   @Local private trayVerifyDrawerRow: Record<string, Object> | undefined = undefined;
   @Local private boardBucketFilter: string = '';
   @Local private waveTrayInputFocused: boolean = false;
+  @Local private keptServerTray: TraySyncSnapshot | undefined = undefined;
+  private keptServerTrayScope: string = '';
   @Local private decisionImagePixels: Record<string, image.PixelMap> = {};
   @Local private decisionImageFailed: Record<string, boolean> = {};
   @Local private decisionImageAttempt: Record<string, number> = {};
@@ -354,7 +355,25 @@ export struct AssistantCards {
       this.setWaveTrayInputFocus(false);
       this.hideFailure();
     }
+    if (!this.active || this.trayScope() !== this.keptServerTrayScope) {
+      this.keptServerTray = undefined;
+      this.keptServerTrayScope = this.active ? this.trayScope() : '';
+    }
     this.syncRequests();
+  }
+  @Monitor('feed.serverTrayRevision', 'feed.serverTraySnapshot', 'feed.conversationId', 'model.profile')
+  onServerTrayChanged(): void {
+    const scope = this.trayScope();
+    if (!this.active || scope !== this.keptServerTrayScope) {
+      this.keptServerTray = undefined;
+      this.keptServerTrayScope = this.active ? scope : '';
+    }
+    const raw = this.feed.serverTraySnapshot?.tray as Object | undefined;
+    const parsed = parseConversationTray(raw);
+    const decision: TraySyncDecision = acceptConversationTray(this.keptServerTray, parsed);
+    if (decision.accepted && decision.snapshot) {
+      this.keptServerTray = decision.snapshot;
+    }
   }
   private summaryProgressView(): PinnedProgressView | null {
     return selectPinnedTopView(this.feed.views, this.feed.conversationId, this.feed.viewBlocks);
@@ -398,12 +417,23 @@ export struct AssistantCards {
   }
   private resolvedServerTray(): ConversationTray | undefined {
     void this.feed.serverTrayRevision;
+    const baseSnapshot = this.keptServerTrayScope === this.trayScope() ? this.keptServerTray : undefined;
     const raw = this.feed.serverTraySnapshot?.tray as Object | undefined;
     const parsed = parseConversationTray(raw);
-    const decision: TraySyncDecision = acceptConversationTray(undefined, parsed);
-    return decision.accepted ? decision.snapshot?.tray : undefined;
+    const decision: TraySyncDecision = acceptConversationTray(baseSnapshot, parsed);
+    return decision.accepted ? decision.snapshot?.tray : baseSnapshot?.tray;
+  }
+  private trayProjectionActive(): boolean {
+    return this.dockOnly && this.active && this.feed.todosReady && this.feed.owner === this.model.profile.manager;
+  }
+  private emptyTrayBucket(): TrayEntryBucketResult {
+    return { n: 0, rows: [], shelved: [], more: 0, fromServer: false };
   }
   @Computed get trayProjection(): TraySnapshotProjection {
+    if (!this.trayProjectionActive()) {
+      const empty = this.emptyTrayBucket();
+      return { source: 'fallback', epoch: '', rev: -1, asOf: 0, needsRows: [], running: empty, verify: empty, parked: empty, review: empty, finished: empty, rows: [] };
+    }
     const serverTray: ConversationTray | undefined = this.resolvedServerTray();
     const manager = this.feed.owner, session = this.feed.conversationId;
     const main = !this.model.mainMachineId || this.model.mainMachineId === this.model.selected.machine ? this.model.mainId : '';
@@ -413,17 +443,14 @@ export struct AssistantCards {
       openFeed, this.feed.plans, requests, manager, this.model.profile.id, session, main, Date.now());
   }
   @Computed get trayRows(): TaskTrayRow[] {
-    if (!this.dockOnly || !this.active || !this.feed.todosReady || this.feed.owner!==this.model.profile.manager) return [];
-    const serverTray: ConversationTray | undefined = this.resolvedServerTray();
-    const manager=this.feed.owner, session=this.feed.conversationId;
-    const main=!this.model.mainMachineId || this.model.mainMachineId===this.model.selected.machine ? this.model.mainId : '';
-    const requests=this.trayRequests(manager);
-    const feed=this.feed.items.filter((i:Record<string,Object>) => Wire.text(i,'kind')!=='message' || this.feed.messageState(i)==='open');
-    const rows=assistantTrayRowsWithServer(serverTray,this.feed.directoryTodos,this.model.sessions,feed,this.feed.plans,requests,manager,this.model.profile.id,session,main,Date.now());
-    void assistantTrayRows;
+    if (!this.trayProjectionActive()) return [];
+    const manager = this.feed.owner, session = this.feed.conversationId;
+    const main = !this.model.mainMachineId || this.model.mainMachineId === this.model.selected.machine ? this.model.mainId : '';
+    const requests = this.trayRequests(manager);
+    const rows = this.trayProjection.rows.slice();
     for (const req of requests) {
-      if (req.machine!==this.model.selected.machine || req.session!==session || session===main && !req.direct) continue;
-      rows.unshift(new TaskTrayRow('question',req.id,'needs','needs_you',req.title,'',{}));
+      if (req.machine !== this.model.selected.machine || req.session !== session || session === main && !req.direct) continue;
+      rows.unshift(new TaskTrayRow('question', req.id, 'needs', 'needs_you', req.title, '', {}));
     }
     return rows;
   }
@@ -1110,7 +1137,7 @@ export struct AssistantCards {
   }
 
   private isTrayRowExpandableInPlace(entry: TaskTrayRow): boolean {
-    return (entry.bucket === 'needs' && entry.kind === 'todo' && entry.status !== 'failed') ||
+    return ((entry.bucket === 'needs' || entry.bucket === 'verify') && entry.kind === 'todo' && entry.status !== 'failed') ||
       (entry.bucket === 'progress' && entry.kind === 'todo' && Boolean(this.rowStepsFor(entry)?.opens)) ||
       entry.kind === 'message' ||
       entry.kind === 'plan';
@@ -3767,7 +3794,7 @@ export struct AssistantCards {
     return Colors.workingMark;
   }
   private trayCountBadgeShown(bucket: string): boolean {
-    if (bucket === 'progress') return this.trayProjection.running.fromServer;
+    if (bucket === 'progress') return this.trayProjection.running.fromServer || !this.model.supportsAssistantTray();
     return true;
   }
   private trayTitleHasCount(bucket: string): boolean {
@@ -3783,27 +3810,33 @@ export struct AssistantCards {
     const item = summaryEnvelopeItem(view);
     const presentation = AssistantViewModel.acquire(this.model, this.feed, item, view.id, this.active && this.trayOpen);
     if (!presentation) return;
-    const slots = extensionUIActionSlotsForView(presentation.view, '@root');
-    const found = slots.find((slot) => Wire.text(slot.action, 'id') === spec.id);
+    const slots: ExtensionUIPageActionSlot[] = presentation.allActionSlots();
+    const found: ExtensionUIPageActionSlot | undefined = slots.find((slot: ExtensionUIPageActionSlot) => Wire.text(slot.action, 'id') === spec.id);
     if (!found) return;
-    if (spec.confirm) {
+    const confirmText = spec.confirm || Wire.text(found.action, 'confirm');
+    if (confirmText) {
       this.getUIContext().showAlertDialog({
-        title: spec.confirm,
+        title: confirmText,
         message: spec.title || tr('progress_undo_action'),
         primaryButton: { value: tr('cancel'), action: () => {} },
         secondaryButton: {
           value: tr('confirm'),
           action: () => {
-            presentation.performAction(found.key, spec.id, 'press', {}, spec.title).catch(() => {});
+            presentation.performPageAction(found.key, spec.id, found.page, true).catch(() => {});
           }
         }
       });
       return;
     }
-    await presentation.performAction(found.key, spec.id, 'press', {}, spec.title).catch(() => {});
+    await presentation.performPageAction(found.key, spec.id, found.page, false).catch(() => {});
   }
   private trayCount(bucket: string): number {
+    if (bucket === 'progress' && this.trayProjection.running.fromServer) return this.trayProjection.running.n;
+    if (bucket === 'verify' && this.trayProjection.verify.fromServer) return this.trayProjection.verify.n;
+    if (bucket === 'parked' && this.trayProjection.parked.fromServer) return this.trayProjection.parked.n;
+    if (bucket === 'review' && this.trayProjection.review.fromServer) return this.trayProjection.review.n;
     if (bucket === 'done') {
+      if (this.trayProjection.finished.fromServer) return this.trayProjection.finished.n;
       return this.trayRows.filter((r: TaskTrayRow) =>
         r.bucket === 'done' && (r.kind !== 'todo' || isFreshFinishedTodo(r.data, r.at))
       ).length;
@@ -4002,7 +4035,7 @@ export struct AssistantCards {
                   }
                 })
                 .responseRegion({x:0,y:-6,width:'100%',height:44}).accessibilitySelected(this.trayOpen && this.trayBucket===bucket)
-                .accessibilityText(this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)))
+                .accessibilityText(this.trayCountBadgeShown(bucket) ? this.trayLabel(bucket)+'、'+String(this.trayCount(bucket)) : this.trayLabel(bucket))
                 .onClick(() => { Haptics.tap(); this.openTray(bucket); }).id('chat.tasks.'+bucket)
             },(bucket:string) => bucket)
             if (this.hasSummaryEntry()) this.summaryEntry()

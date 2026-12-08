@@ -261,11 +261,11 @@ export struct AutoConversationsSheet {
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     this.busyKeys = this.busyKeys.concat([busyKey]);
+    owner.setConversationArchived?.(row.machine, sid, true);
     let ok = false;
     try {
       await owner.repo().call(path, 'POST', {}, '', () => owner === this.model && owner.owns(generation, scope));
       if (owner !== this.model || !owner.owns(generation, scope)) return;
-      owner.setConversationArchived(row.machine, sid, true);
       owner.conversations = owner.conversations.filter((item: ResourceRow) =>
         !(this.rowSessionId(item) === sid && item.machine === row.machine)
       );
@@ -274,6 +274,7 @@ export struct AutoConversationsSheet {
       toastCenter.success(tr('phone_chat_archived'));
     } catch (err) {
       if (owner === this.model && owner.owns(generation, scope)) {
+        owner.setConversationArchived?.(row.machine, sid, false);
         Haptics.error();
         toastCenter.error(trError((err as Error).message || 'failed'));
       }
