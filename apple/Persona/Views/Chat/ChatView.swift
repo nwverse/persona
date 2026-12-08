@@ -2947,7 +2947,9 @@ struct ChatView: View {
                 // Where the foot of the conversation actually landed on the window, noted with the shell's events so
                 // a test can read the whole history after a push instead of racing it (#25538): the footer went below
                 // the screen for about a frame as a chat was pushed, which no query made in time could catch.
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { y in
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.frame(in: .global).maxY // perf-ok: DEBUG only, one scalar, no release cost
+                } action: { y in
                     ShellTrace.shared.note("footer \(Int(y.rounded()))")
                 }
                 #endif
