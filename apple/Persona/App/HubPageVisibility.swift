@@ -95,8 +95,17 @@ extension AppModel {
         controller.bind(hub: hub, hasFullAccess: !(hub?.isDemo ?? true))
         if refresh {
             _ = controller.refresh()
+            // The pins (#24479) a turn later: on a new link this runs before the hello's features are taken in, and it
+            // is those that say whether the hub keeps pins at all.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                controller.refreshTabs(hubKeepsTabs: self.hubKeepsTabs)
+            }
         }
     }
+
+    /// The hub keeps the pages pinned to the tab bar (`navigation_tabs`, #24479); without it they stay on the device.
+    var hubKeepsTabs: Bool { hubFeatures.contains("navigation_tabs") }
 
     func receiveNavigationEvent(_ data: Data, group: String) {
         guard let hub, hub.group == group, !hub.isDemo else { return }
