@@ -18,8 +18,6 @@
 }
 
 .share-studio-modal {
-  --studio-primary: #18181b;
-  --studio-primary-ink: #ffffff;
   --studio-ease: cubic-bezier(0.22, 1, 0.36, 1);
   width: 100%;
   max-width: 1090px;
@@ -36,8 +34,6 @@
   animation: shareStudioIn 170ms var(--studio-ease) both;
 }
 .dark .share-studio-modal {
-  --studio-primary: #f4f4f5;
-  --studio-primary-ink: #111113;
   box-shadow: 0 28px 72px -16px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.09);
 }
 
@@ -139,8 +135,8 @@
   background: var(--ink-3);
   flex-shrink: 0;
 }
-.share-stage-dot.warn { background: #d97706; }
-.share-stage-dot.ok { background: #16a34a; }
+.share-stage-dot.warn { background: var(--orange); }
+.share-stage-dot.ok { background: var(--green); }
 
 .share-tool-seg {
   display: inline-flex;
@@ -197,9 +193,6 @@
   --c-ink-2: #52525b;
   --c-ink-3: #858591;
   --c-line: rgba(24, 24, 27, 0.09);
-  --c-bubble: #efeff4;
-  --c-code-bg: #f6f7f9;
-  --c-code-head: #eceef2;
   --c-inline-code: rgba(24, 24, 27, 0.065);
   --c-redact-bg: rgba(24, 24, 27, 0.075);
   --c-redact-ink: #3f3f46;
@@ -258,9 +251,6 @@
   --c-ink-2: #a1a1aa;
   --c-ink-3: #71717a;
   --c-line: rgba(255, 255, 255, 0.09);
-  --c-bubble: #232329;
-  --c-code-bg: #101013;
-  --c-code-head: #1c1c21;
   --c-inline-code: rgba(255, 255, 255, 0.095);
   --c-redact-bg: rgba(255, 255, 255, 0.10);
   --c-redact-ink: #d4d4d8;
@@ -1044,8 +1034,8 @@
 .share-btn-secondary:hover:not(:disabled) { background: var(--hover); }
 .share-btn-primary {
   border: 1px solid transparent;
-  background: var(--studio-primary);
-  color: var(--studio-primary-ink);
+  background: var(--ink);
+  color: var(--surface);
 }
 .share-btn-primary:hover:not(:disabled) { opacity: 0.9; }
 .share-btn-ghost {
