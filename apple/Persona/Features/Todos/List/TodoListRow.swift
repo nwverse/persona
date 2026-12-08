@@ -56,7 +56,8 @@ struct TodoListRow: View {
                                 .lineLimit(2)
                         default:
                             if let said = c.said {
-                                lineTwo(said, mark: c.mark, unsaved: c.unsaved, markDone: c.offersMarkDone(row.search))
+                                lineTwo(said, mark: c.mark, unsaved: c.unsaved, markDone: c.offersMarkDone(row.search),
+                                        supersededTodoID: row.search == nil ? c.supersededTodoID : nil)
                             }
                         }
                     }
@@ -114,6 +115,9 @@ struct TodoListRow: View {
             default:
                 EmptyView()
             }
+        }
+        if let targetID = c.supersededTodoID, row.search == nil {
+            Button(String(localized: "View Task [To-dos Superseded]")) { model.openCoveringTodo(targetID) }
         }
         ForEach(TodoRowActionList.spoken(c), id: \.self) { action in
             Button(TodoRowActions.title(action)) { TodoRowActions.run(action, row.id, model) }
@@ -179,7 +183,8 @@ struct TodoListRow: View {
     /// Line 2: the mark and the line; this device's own word on the owner's write in the tertiary color ("Saving…" while a
     /// new to-do is not on the hub yet, "Not on your hub yet" for a change that could not reach it); "· Mark Done" at the
     /// end of a finished one the owner has seen (proposal 3.4, `finished_seen`).
-    private func lineTwo(_ said: TodoLineText.Said, mark: TodoMark?, unsaved: Bool, markDone: Bool) -> some View {
+    private func lineTwo(_ said: TodoLineText.Said, mark: TodoMark?, unsaved: Bool, markDone: Bool,
+                         supersededTodoID: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
             if let mark { TodoMarkView(mark: mark) }
             if unsaved {
@@ -196,6 +201,19 @@ struct TodoListRow: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("todos.markDone." + row.todoID)
+                }
+            } else if let targetID = supersededTodoID {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.flush) {
+                    Text(Self.attributed(said, then: TodoTimeWords.separator)).lineLimit(2)
+                    Button { model.openCoveringTodo(targetID) } label: {
+                        Text("View Task [To-dos Superseded]")
+                            .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .tapTargetOutset()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("todos.superseded.open." + targetID)
                 }
             } else {
                 Text(Self.attributed(said))
