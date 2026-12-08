@@ -1477,6 +1477,13 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   unrelated successful update can hide a matcher gap entirely. Match colloquial delayed checks after Markdown or a
   short prefix, while retaining attribution, question, conditional and negation tests.
 
+- Tool folding changes the name stored on the transcript's `tool_use`, not whether the action happened. A live
+  `persona_tool_call` wrapping `todo_create` therefore bypassed every direct-name suppression rule and produced a false
+  reminder after a real to-do was created. Unfold accepted `persona_tool_call` / `persona_call` envelopes with
+  `compat.FoldInnerCall`, parse the inner arguments, and keep the outer `ToolUseID` for result pairing. Cover create,
+  conditional reminder updates, review verdicts and task-bearing `agent_send` through the envelope, and replay the
+  observed outer call at Module level. A unit table using only bare tool names cannot catch this deployment path.
+
 ## Worker follow-up after owner verification
 
 Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.

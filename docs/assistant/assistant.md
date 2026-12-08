@@ -323,7 +323,9 @@ Chinese deferred promises also cover daytime, tomorrow-morning and later prefixe
 (send/tell you) or a concrete later arrangement. Quoted titles may describe the work; quoted user statements remain excluded.
 Promises to review at a stated time today, tomorrow or in casual later phrasing are also recognized, including after
 Markdown/list or short narration prefixes; open-ended result updates are not. A successful to-do create, task plan/dispatch,
-follow-up/routine schedule or question card in that same turn suppresses it. A `todo_update` counts only when it carries a
+follow-up/routine schedule or question card in that same turn suppresses it, including when the tool was invoked through
+the folded `persona_tool_call` / `persona_call` envelope: inspect the inner name and arguments with `compat.FoldInnerCall`,
+while keeping the outer call/result IDs for success pairing. A `todo_update` counts only when it carries a
 non-empty `remind`: changing only another to-do's due date, title, notes or priority does not record the new promise.
 A successful `task_review` with verdict `needs_user`, or `parked` with a non-empty `until`, also counts as a recorded
 decision/follow-up; undated or failed parking does not. Plain `agent_send` without a task does not count.

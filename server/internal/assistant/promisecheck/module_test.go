@@ -172,6 +172,27 @@ func TestPromiseCheckLive1406Regression(t *testing.T) {
 	}
 }
 
+func TestPromiseCheckLiveFoldedTodoCreateRegression(t *testing.T) {
+	// Observed in the real hub on 2026-12-08: the leader discovered todo_create and
+	// called it through persona_tool_call. The outer name hid the successful action.
+	reply := "等会儿我会再回来看一下 PROMISE-E2E-B 这个提醒有没有出来。"
+	envelope := `{"name":"todo_create","arguments":{"title":"PROMISE-E2E-B 同轮已记录待办","notes":"synthetic acceptance data"}}`
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Create the disposable to-do, then repeat the promise."},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__persona_tool_call", ToolUseID: "folded-create-1", ToolInput: json.RawMessage(envelope)},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "folded-create-1", Text: "Created: todo_synthetic"},
+		{Role: "assistant", Kind: proto.KindText, Text: reply},
+	}
+	if !promiseActionInTurn(items) {
+		t.Fatal("the successful inner todo_create did not suppress the promise")
+	}
+	m, _, host := testModule(t, reply, items, true)
+	m.Check(context.Background(), "box", "main")
+	if got := host.count(); got != 0 {
+		t.Fatalf("folded todo_create queued %d reminders, want 0", got)
+	}
+}
+
 func TestPromiseCheckDeduplicationAndQueueFailure(t *testing.T) {
 	m, base, host := testModule(t, "我会跟进第一份报告。", nil, true)
 	ctx := context.Background()

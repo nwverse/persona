@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -128,7 +129,12 @@ func promiseUnquoted(line string) string {
 func promiseActionInTurn(items []proto.Item) bool {
 	calls := map[string]bool{}
 	for _, it := range items {
-		name := it.ToolName
+		name, input := it.ToolName, it.ToolInput
+		// Folded calls keep the outer tool_use id and result, while the durable action
+		// is in the envelope. Inspect the inner name/arguments exactly as dispatch did.
+		if inner, args, ok := compat.FoldInnerCall(name, input); ok {
+			name, input = inner, args
+		}
 		if i := strings.LastIndex(name, "__"); i >= 0 {
 			name = name[i+2:]
 		}
@@ -143,7 +149,7 @@ func promiseActionInTurn(items []proto.Item) bool {
 			}
 			// Due/title/notes changes do not record this new promise. A non-empty remind is an explicit future
 			// follow-up; an empty string clears an existing reminder and therefore does not count.
-			if json.Unmarshal(it.ToolInput, &a) == nil && a.Remind != nil && strings.TrimSpace(*a.Remind) != "" && it.ToolUseID != "" {
+			if json.Unmarshal(input, &a) == nil && a.Remind != nil && strings.TrimSpace(*a.Remind) != "" && it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
 		case "task_review":
@@ -151,12 +157,12 @@ func promiseActionInTurn(items []proto.Item) bool {
 				Verdict string `json:"verdict"`
 				Until   string `json:"until"`
 			}
-			if json.Unmarshal(it.ToolInput, &a) == nil && it.ToolUseID != "" &&
+			if json.Unmarshal(input, &a) == nil && it.ToolUseID != "" &&
 				(a.Verdict == "needs_user" || a.Verdict == "parked" && strings.TrimSpace(a.Until) != "") {
 				calls[it.ToolUseID] = true
 			}
 		case "agent_send":
-			if agentSendHasTask(it.ToolInput) && it.ToolUseID != "" {
+			if agentSendHasTask(input) && it.ToolUseID != "" {
 				calls[it.ToolUseID] = true
 			}
 		}

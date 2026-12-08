@@ -2,6 +2,7 @@ package promisecheck
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -174,6 +175,46 @@ func TestPromiseCheckActions(t *testing.T) {
 	}
 	if promiseActionInTurn(promiseTestItems("agent_send", `{"text":"hello"}`, false)) {
 		t.Fatal("plain reply counted as task")
+	}
+}
+
+func TestPromiseCheckFoldedActions(t *testing.T) {
+	envelope := func(name, input string) string {
+		raw, err := json.Marshal(map[string]json.RawMessage{
+			"name":      json.RawMessage(strconv.Quote(name)),
+			"arguments": json.RawMessage(input),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	for _, tc := range []struct {
+		name, tool, inner, input string
+		failed, want             bool
+	}{
+		{"folded todo create", "mcp__persona__persona_tool_call", "todo_create", `{"title":"PROMISE-E2E-B"}`, false, true},
+		{"legacy folded todo create", "persona_call", "todo_create", `{"title":"PROMISE-E2E-B"}`, false, true},
+		{"failed folded todo create", "mcp__persona__persona_tool_call", "todo_create", `{"title":"PROMISE-E2E-B"}`, true, false},
+		{"folded task plan", "mcp__persona__persona_tool_call", "task_plan", `{}`, false, true},
+		{"folded reminder update", "mcp__persona__persona_tool_call", "todo_update", `{"id":"todo-1","remind":"2h"}`, false, true},
+		{"folded due-only update", "mcp__persona__persona_tool_call", "todo_update", `{"id":"todo-1","due":"2026-12-09"}`, false, false},
+		{"folded needs-user review", "mcp__persona__persona_tool_call", "task_review", `{"verdict":"needs_user"}`, false, true},
+		{"folded task agent send", "mcp__persona__persona_tool_call", "agent_send", `{"task":{"title":"Follow up"}}`, false, true},
+		{"folded plain agent send", "mcp__persona__persona_tool_call", "agent_send", `{"text":"read-only check"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := tc.input
+			if tc.inner != "" {
+				input = envelope(tc.inner, input)
+			}
+			if got := promiseActionInTurn(promiseTestItems(tc.tool, input, tc.failed)); got != tc.want {
+				t.Fatalf("action=%v want=%v input=%s", got, tc.want, input)
+			}
+		})
+	}
+	if got := promiseActionInTurn(promiseTestItems("mcp__persona__persona_tool_call", `{"name":"todo_create","arguments":"bad"}`, false)); got {
+		t.Fatal("malformed folded envelope counted as a recorded action")
 	}
 }
 
