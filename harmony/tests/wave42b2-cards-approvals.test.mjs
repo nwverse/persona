@@ -415,10 +415,86 @@ test('#25714, #25942, #25603: blocked round keeps choice, allows decline only, s
   assert.equal(resendOk, true);
   assert.equal(feed.decisionBlocker(key), undefined);
 
+  // 4b. Fixed-response 423 refusal stores non-empty choice + fixedResponse code; resend clears
+  repo.allowNext = false;
+  const fixedFail = await feed.answerTodoDecision('td-fixed', 'round-f', '', 'decide_yourself', 'Decide yourself');
+  assert.equal(fixedFail, false);
+  const fixedKey = feed.decisionRoundKey('td-fixed', 'round-f');
+  assert.equal(feed.decisionBlocker(fixedKey)?.recorded, true);
+  assert.equal(feed.decisionBlocker(fixedKey)?.choice, 'Decide yourself');
+  assert.equal(feed.decisionBlocker(fixedKey)?.fixedResponse, 'decide_yourself');
+
+  // 4c. Custom reply (sendTodoDecisionWords) 423 refusal stores blocker state + choice while keeping card_action_recorded_refused; resend clears
+  const origCall = repo.call.bind(repo);
+  repo.call = async (path, method, body) => {
+    if (path.includes('/asks/') && path.includes('/answer') && !repo.allowNextWords) {
+      const err = new Error('locked');
+      err.status = 423;
+      err.code = 'dialog_open';
+      err.recorded = true;
+      err.delivered = 'none';
+      err.rawBody = JSON.stringify({
+        status: 423,
+        code: 'dialog_open',
+        recorded: true,
+        delivered: 'none',
+        dialog: 'Busy prompt',
+        machine_id: 'm2',
+        session_id: 's2'
+      });
+      throw err;
+    }
+    return origCall(path, method, body);
+  };
+  repo.allowNextWords = false;
+  const wordsKey = feed.decisionRoundKey('td-words', 'round-w');
+  feed.setDecisionReplyDraft(wordsKey, 'Custom kept answer');
+  const wordsFail = await feed.sendTodoDecisionWords('td-words', 'round-w', 'ask-w', 'conv-1', 'Custom kept answer');
+  assert.equal(wordsFail, false);
+  assert.equal(feed.decisionReplyError(wordsKey), 'card_action_recorded_refused');
+  assert.equal(feed.decisionReplyDraft(wordsKey), 'Custom kept answer');
+  assert.equal(feed.decisionBlocker(wordsKey)?.recorded, true);
+  assert.equal(feed.decisionBlocker(wordsKey)?.choice, 'Custom kept answer');
+  assert.equal(feed.decisionBlocker(wordsKey)?.customReply, true);
+  assert.equal(feed.decisionBlocker(wordsKey)?.askId, 'ask-w');
+
+  repo.allowNextWords = true;
+  const wordsResend = await feed.sendTodoDecisionWords('td-words', 'round-w', 'ask-w', 'conv-1', 'Custom kept answer');
+  assert.equal(wordsResend, true);
+  assert.equal(feed.decisionBlocker(wordsKey), undefined);
+  repo.call = origCall;
+
   const declined = await feed.dismissTodoDecision('td-1', 'round-1', 'ask-1', true);
   assert.equal(declined, true);
   const declineCall = calls.find((c) => c.path.includes('/asks/ask-1/answer'));
   assert.deepEqual(declineCall?.body, { outcome: 'decline' });
+
+  // 4d. AssistantCards.blockedTerminalTarget falls back to ask.from or todo.agents when blocker mid/sid absent
+  const cardsSrc = readEts('components/AssistantCards.ets');
+  const termMatch = cardsSrc.match(/^  private blockedTerminalTarget\([^]*?^  \}/m);
+  assert.ok(termMatch, 'blockedTerminalTarget method present');
+  const { Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+  const TermHarness = new Function('Wire', 'return ' + stripTypeScriptTypes('class Term { ' + termMatch[0] + ' }'))(Wire);
+  const termObj = new TermHarness();
+  Object.assign(termObj, { feed });
+  assert.deepEqual(
+    termObj.blockedTerminalTarget({
+      id: 'td-fb',
+      ask: { asked_at: 'r1' },
+      agents: [
+        { machine_id: 'm-old', session_id: 's-old', released_at: '2026-12-01T00:00:00Z' },
+        { machine_id: 'm-live', session_id: 's-live' }
+      ]
+    }),
+    ['m-live', 's-live']
+  );
+  assert.deepEqual(
+    termObj.blockedTerminalTarget({
+      id: 'td-from',
+      ask: { asked_at: 'r1', from: { machine_id: 'm-from', session_id: 's-from' } }
+    }),
+    ['m-from', 's-from']
+  );
 });
 
 test('#24067, #24032, #22425: visual evidence, comment/image envelopes, readability, and tray room', async () => {
@@ -453,10 +529,27 @@ test('#24067, #24032, #22425: visual evidence, comment/image envelopes, readabil
   assert.deepEqual(parsed.imagePaths, ['/tmp/uploads/trace.webp', '~/Desktop/mockup.png']);
   assert.deepEqual(parsed.detachedPaths, ['/tmp/uploads/trace.webp']);
 
-  // 3. Direct readability threshold (>2000 chars only) & responsive tray height cap (~70%)
+  // 3. Direct readability threshold (>2000 chars only) & responsive trayHeight (~70% when expanded)
   assert.equal(cardText.shouldClampDecisionText('Short direct question', false), false);
   assert.equal(cardText.shouldClampDecisionText('x'.repeat(2001), false), true);
-  assert.equal(cardText.computeDecisionTrayCap(760, true, 'needs'), 532);
+  const cardsSrcForHeight = readEts('components/AssistantCards.ets');
+  const trayHeightMatch = cardsSrcForHeight.match(/^  (?:private )trayHeight\([^]*?^  \}/m);
+  assert.ok(trayHeightMatch, 'trayHeight method present');
+  const TrayHarness = new Function('return ' + stripTypeScriptTypes('class Tray { ' + trayHeightMatch[0] + ' }'))();
+  const trayObj = new TrayHarness();
+  Object.assign(trayObj, {
+    dockRoom: 760,
+    composerHeight: 56,
+    actionBarHeight: 40,
+    planActionsHeight: 0,
+    pinnedTrayPlan: undefined,
+    trayContentHeight: 700,
+    expandedEntry: 'todo:td-1',
+    trayBucket: 'needs'
+  });
+  assert.equal(trayObj.trayHeight(), 532);
+  trayObj.expandedEntry = '';
+  assert.equal(trayObj.trayHeight(), 418);
 
   // 4. AssistantFeedModel authenticated visual image fetch rejects unsafe/traversal routes
   const requestedRoutes = [];
@@ -498,6 +591,15 @@ test('#25863 & #25724: ApprovalExplanation command/explanation previews & CardTi
   assert.equal(multilineCmd?.previewText, 'l1\nl2\nl3\nl4');
   assert.equal(multilineCmd?.truncated, true);
   assert.equal(multilineCmd?.commandText, 'l1\nl2\nl3\nl4\nl5\n');
+  assert.equal(multilineCmd?.distinctFromSubject, false, 'exact subject match must not duplicate preview');
+
+  const gatedSameCmd = approvalExplain.approvalCommandPreview({
+    kind: 'permission',
+    tool_name: 'Bash',
+    tool_input: { command: 'rm -rf build' },
+    gated_command: { risk: 'high', references: [] }
+  }, 4, 'rm -rf build');
+  assert.equal(gatedSameCmd?.distinctFromSubject, false, 'gated same command must not mark distinctFromSubject');
 
   const gatedNoCmd = approvalExplain.approvalCommandPreview({
     kind: 'permission',
@@ -527,6 +629,10 @@ test('#25863 & #25724: ApprovalExplanation command/explanation previews & CardTi
     assert.equal(
       needsTime.formatCardTime('2027-01-15T18:00:00+08:00', { allDay: true, timeZone: '+08:00', systemLanguage: 'fr-FR' }),
       '2027年1月15日'
+    );
+    assert.match(
+      needsTime.formatCardClockTime('2027-01-15T18:05:00+08:00', { timeZone: '+08:00', systemLanguage: 'en-US' }),
+      /18:05/
     );
 
     clientLocale.setClientLanguage('default');
@@ -581,10 +687,34 @@ test('wave42b2_cards_approvals.json has 4-locale parity, zero collisions, and UI
   assert.match(cardsSrc, /w42b2_ask_blocked_resend/);
   assert.match(cardsSrc, /w42b2_plan_view_task/);
   assert.doesNotMatch(cardsSrc, /this\.todoDecisionOptions\(todo\)\.slice\(0,\s*2\)/);
+  assert.doesNotMatch(cardsSrc, /ImageFit\.Cover/);
+  assert.doesNotMatch(cardsSrc, /enlargedImagePixelMap/);
+  assert.match(cardsSrc, /enlargedImageKey/);
+  assert.match(cardsSrc, /decisionImagesUnmounted/);
+  assert.match(cardsSrc, /nextOrder\.length\s*>\s*24/);
+  assert.match(cardsSrc, /blockedTerminalTarget\(/);
+  assert.match(cardsSrc, /activity_closed/);
+  assert.match(cardsSrc, /activity_task_gone/);
+  assert.match(cardsSrc, /status === 'failed'[\s\S]{0,80}'carryover_handover_status_failed'/);
+
+  const formSrc = readEts('components/InteractionDecisionForm.ets');
+  assert.match(formSrc, /approvalCommandPreview\(/);
+  assert.match(formSrc, /approvalExplanationPreview\(this\.currentAiExplanationText\(\),\s*2\)/);
+  assert.match(formSrc, /shouldShowApprovalGatedReferences\(/);
+  assert.match(formSrc, /referencesText:\s*this\.detailsReferences/);
+  assert.ok(
+    formSrc.indexOf('interaction.permission.command_preview') < formSrc.indexOf('@Builder agentPermissionActions()'),
+    'command preview must render above Allow/Deny actions'
+  );
 
   const pendingSrc = readEts('components/AgentPendingCards.ets');
-  assert.match(pendingSrc, /approvalCommandPreview\(/);
-  assert.match(pendingSrc, /CardDetailsSheet\(/);
+  assert.match(pendingSrc, /agentCard:\s*true/);
+  assert.doesNotMatch(pendingSrc, /commandPreviewCard\(/);
+
+  const alarmsSrc = readEts('components/PhoneAlarmsSettings.ets');
+  assert.match(alarmsSrc, /formatCardTime\(/);
+  assert.match(alarmsSrc, /formatCardClockTime\(/);
+  assert.doesNotMatch(alarmsSrc, /toLocaleString|toLocaleTimeString/);
 
   const detailsSrc = readEts('components/CardDetailsSheet.ets');
   assert.match(detailsSrc, /referencesText:\s*string\s*=\s*''/);
@@ -595,6 +725,8 @@ test('wave42b2_cards_approvals.json has 4-locale parity, zero collisions, and UI
   for (const rel of [
     'components/AssistantCards.ets',
     'components/AgentPendingCards.ets',
+    'components/InteractionDecisionForm.ets',
+    'components/PhoneAlarmsSettings.ets',
     'components/CardDetailsSheet.ets',
     'components/AssistantBriefCard.ets',
     'models/AssistantFeed.ets'

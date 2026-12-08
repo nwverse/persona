@@ -65,6 +65,10 @@ export interface DecisionBlockerState {
   readonly recorded: boolean;
   readonly choice?: string;
   readonly round?: string;
+  readonly fixedResponse?: string;
+  readonly customReply?: boolean;
+  readonly askId?: string;
+  readonly origin?: string;
 }
 
 function makeMessageClientId(counter: number): string {
@@ -2449,7 +2453,8 @@ export class AssistantFeedModel {
     todoId: string,
     askedAt: string,
     option: string = '',
-    fixedResponse: string = ''
+    fixedResponse: string = '',
+    choiceLabel: string = ''
   ): Promise<boolean> {
     const run = this.generation;
     const id = (todoId || '').trim();
@@ -2495,14 +2500,16 @@ export class AssistantFeedModel {
       const recorded = Wire.bool(errInfo, 'recorded');
       const delivered = Wire.text(errInfo, 'delivered');
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
+        const keptChoice = (choiceLabel || '').trim() || (option || '').trim() || (fixedResponse || '').trim();
         this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
         this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
           dialog: Wire.text(errInfo, 'dialog'),
           mid: Wire.text(errInfo, 'machine_id'),
           sid: Wire.text(errInfo, 'session_id'),
           recorded: true,
-          choice: option,
-          round
+          choice: keptChoice,
+          round,
+          fixedResponse: (fixedResponse || '').trim() || undefined
         });
         return false;
       }
@@ -2571,6 +2578,7 @@ export class AssistantFeedModel {
           : 'done';
       this.replyStates = this.replaceStringMap(this.replyStates, key, nextState);
       this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, '');
+      this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, undefined);
       await this.refreshTodos(run);
       return true;
     } catch (error) {
@@ -2583,6 +2591,17 @@ export class AssistantFeedModel {
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
         this.replyStates = this.replaceStringMap(this.replyStates, key, 'failed');
         this.replyErrors = this.replaceStringMap(this.replyErrors, key, 'card_action_recorded_refused');
+        this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
+          dialog: Wire.text(errInfo, 'dialog'),
+          mid: Wire.text(errInfo, 'machine_id'),
+          sid: Wire.text(errInfo, 'session_id'),
+          recorded: true,
+          choice: trimmedText,
+          round,
+          customReply: true,
+          askId: effectiveAsk,
+          origin
+        });
         return false;
       }
       if (code === 'ask_stale') {

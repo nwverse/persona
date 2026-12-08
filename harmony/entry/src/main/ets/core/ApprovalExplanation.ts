@@ -740,12 +740,7 @@ export function approvalCommandPreview(
   const folded = foldCardText(effectiveText, { maxLines });
   const isArray = Array.isArray(rawCommand);
   const cleanShown = (shownSubject || '').trim();
-  const distinctFromSubject = effectiveText.length > 0 && (
-    !cleanShown ||
-    isArray ||
-    Boolean(gated) ||
-    cleanShown !== effectiveText.trim()
-  );
+  const distinctFromSubject = effectiveText.trim().length > 0 && cleanShown !== effectiveText.trim();
   return {
     commandText: effectiveText,
     previewText: folded.text,

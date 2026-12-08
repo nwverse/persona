@@ -3,7 +3,7 @@
  * matching `web/src/lib/needs-you-time.ts` and `spec/fixtures/needs-you/cases.json`.
  * Plus interface-locale `CardTime` formatting for event, alarm, and reminder approval cards (`#25724`).
  */
-import { clientLocale, supportedInterfaceLocale } from './ClientLocale.ts';
+import { interfaceIntlLocale, supportedInterfaceLocale } from './ClientLocale.ts';
 
 export type NeedsYouTimeTone = 'normal' | 'soon' | 'overdue';
 
@@ -490,7 +490,7 @@ export function formatCardTime(dateInput: Date | string | number, options: CardT
   if (!Number.isFinite(ms)) return '';
   const locale = options.locale
     ? supportedInterfaceLocale(options.locale)
-    : clientLocale(options.systemLanguage || 'en');
+    : interfaceIntlLocale(options.systemLanguage || 'en');
   const allDay = options.allDay === true;
 
   let offsetSeconds = options.offsetSeconds;
@@ -524,7 +524,7 @@ export function formatCardClockTime(dateInput: Date | string | number, options: 
   if (!Number.isFinite(ms)) return '';
   const locale = options.locale
     ? supportedInterfaceLocale(options.locale)
-    : clientLocale(options.systemLanguage || 'en');
+    : interfaceIntlLocale(options.systemLanguage || 'en');
   let offsetSeconds = options.offsetSeconds;
   let ianaZone: string | undefined = undefined;
   if (offsetSeconds === undefined && options.timeZone) {

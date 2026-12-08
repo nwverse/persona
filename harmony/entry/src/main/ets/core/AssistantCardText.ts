@@ -1218,12 +1218,3 @@ export function shouldClampDecisionText(text: string, dock: boolean = false): bo
   if (!text) return false;
   return dock ? text.length > 0 : text.length > 2000;
 }
-
-/** Computes responsive open tray height cap giving Needs You options & visual evidence room without clipping (`#24032`). */
-export function computeDecisionTrayCap(dockRoom: number, expanded: boolean, bucket: string): number {
-  const ratioCap = dockRoom > 0 ? Math.round(dockRoom * 0.7) : 520;
-  if (expanded || bucket === 'summary') {
-    return Math.max(380, Math.min(620, ratioCap));
-  }
-  return Math.max(280, Math.min(460, ratioCap));
-}

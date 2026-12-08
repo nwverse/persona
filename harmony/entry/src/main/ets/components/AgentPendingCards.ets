@@ -4,21 +4,11 @@ import { MotionTokens } from '../core/MotionTokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
-import { ApprovalCommandPreview, approvalCommandPreview } from '../core/ApprovalExplanation';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
-import { Haptics } from '../platform/Haptics';
 import { ClientModel } from '../models/ClientModel';
-import {
-  agentPendingCards,
-  interactionPermissionSubject,
-  interactionPermissionTool,
-  interactionRawData,
-  interactionToolInput
-} from '../models/InteractionDecision';
+import { agentPendingCards } from '../models/InteractionDecision';
 import { DecisionDrafts } from '../models/QuestionWorkspace';
-import { Decision, Wire } from '../models/Wire';
-import { CardDetailsSheet } from './CardDetailsSheet';
-import { Disclosure } from './Disclosure';
+import { Decision } from '../models/Wire';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 
 /**
@@ -37,12 +27,6 @@ export struct AgentPendingCards {
   @Event onViewTerminal: () => void = () => {};
   @Local contentHeight: number = 0;
   @Local private env: NativeEnvironment = nativeEnvironment;
-  @Local private previewDetailsOpen: boolean = false;
-  @Local private previewDetailsTitle: string = '';
-  @Local private previewDetailsBody: string = '';
-  @Local private previewDetailsReferences: string = '';
-  @Local private previewDetailsRaw: string = '';
-  @Local private previewDetailsKey: string = '';
   private list: Scroller = new Scroller();
   private drafts: DecisionDrafts = new DecisionDrafts();
   private previousIds: string[] = [];
@@ -81,96 +65,6 @@ export struct AgentPendingCards {
       owner.target() === target && (owner.pendingDecisions.includes(request) || !owner.pendingDecisions.length && owner.decision === request);
   }
 
-  private commandPreviewFor(request: Decision): ApprovalCommandPreview | undefined {
-    if (request.kind !== 'permission') return undefined;
-    const raw = interactionRawData(request);
-    const tool = Wire.text(raw, 'tool_name');
-    if (['secret_run', 'secret_handoff'].includes(tool) || Wire.bool(raw, 'secret')) return undefined;
-    const preview = approvalCommandPreview(raw, 4, interactionPermissionSubject(request));
-    if (!preview || (!preview.distinctFromSubject && !preview.showGatedReferences)) return undefined;
-    return preview;
-  }
-
-  private openCommandPreviewDetails(request: Decision, preview: ApprovalCommandPreview): void {
-    Haptics.selection();
-    this.previewDetailsTitle = interactionPermissionTool(request) || tr('disclosure_details');
-    this.previewDetailsBody = preview.commandText;
-    this.previewDetailsReferences = preview.showGatedReferences ? preview.gatedReferences.join(' · ') : '';
-    const input = interactionToolInput(request);
-    this.previewDetailsRaw = Object.keys(input).length > 0 ? JSON.stringify(input, null, 2) : request.raw;
-    this.previewDetailsKey = this.owner + '/' + request.id + '/' + request.raw;
-    this.previewDetailsOpen = true;
-  }
-
-  @Builder commandPreviewCard(request: Decision, preview: ApprovalCommandPreview) {
-    Column({ space: Tokens.spaceXs }) {
-      if (preview.distinctFromSubject && preview.previewText) {
-        Text(tr('w42b2_approval_command_preview'))
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary)
-          .width('100%')
-        Text(preview.previewText)
-          .fontFamily('monospace')
-          .fontSize(Tokens.typeSize('codeBlock', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('codeBlock'))
-          .maxFontScale(Tokens.typeMaxScale('codeBlock'))
-          .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.env.isCompactSlab))
-          .fontColor(Colors.ink)
-          .maxLines(4)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-          .padding(Tokens.spaceM)
-          .backgroundColor(Colors.subtle)
-          .borderRadius(Tokens.radiusControl)
-          .id('agent.pending.command_preview.' + request.id)
-      }
-      if (preview.showGatedReferences) {
-        Text(preview.gatedReferences.join(' · '))
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary)
-          .wordBreak(WordBreak.BREAK_WORD)
-          .width('100%')
-          .id('agent.pending.command_refs.' + request.id)
-      }
-      Disclosure({
-        open: false,
-        kind: 'details',
-        label: tr('disclosure_details'),
-        viewId: 'agent.pending.command_details.' + request.id,
-        onToggle: () => this.openCommandPreviewDetails(request, preview)
-      })
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .padding(Tokens.spaceM)
-    .backgroundColor(Colors.styleCard || Colors.surface)
-    .borderRadius(Tokens.radiusCard)
-    .border({
-      width: PhoneStyle.surfaceEdgeWidth(0.5),
-      color: PhoneStyle.cardBorder(this.env.dark),
-      radius: Tokens.radiusCard
-    })
-  }
-
-  @Builder previewDetailsSheetBuilder() {
-    CardDetailsSheet({
-      title: this.previewDetailsTitle || tr('disclosure_details'),
-      bodyText: this.previewDetailsBody,
-      bodyFormat: 'code',
-      referencesText: this.previewDetailsReferences,
-      rawLabel: tr('disclosure_original'),
-      rawText: this.previewDetailsRaw,
-      requestKey: this.previewDetailsKey,
-      onLink: (address: string) => this.onLink(address),
-      onClose: () => { this.previewDetailsOpen = false; }
-    })
-  }
-
   build() {
     Column({ space: 8 }) {
       if (this.showCount) {
@@ -202,13 +96,10 @@ export struct AgentPendingCards {
           Column() {
             Column({ space: 12 }) {
               ForEach(this.cards, (request: Decision) => {
-                Column({ space: Tokens.spaceXs }) {
+                Column() {
                   InteractionDecisionForm({ model: this.model, request: request, agentCard: true,
                     heightLimit: this.cards.length === 1 ? this.room : 0, draft: this.drafts.draft(request), draftSession: this.owner,
                     admission: this.ticket(request), onLink: this.onLink, onScopedLink: this.onScopedLink, onViewTerminal: this.onViewTerminal })
-                  if (this.commandPreviewFor(request)) {
-                    this.commandPreviewCard(request, this.commandPreviewFor(request)!)
-                  }
                 }.width('100%')
                   .transition(Motion.fadeScale(this.env.reduceMotion, 0.97))
                   .id('chat.pending.card.' + request.id)
@@ -228,10 +119,5 @@ export struct AgentPendingCards {
         }
       }.width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({bottom:this.keyboard ? 0 : 2})
-      .bindSheet($$this.previewDetailsOpen, this.previewDetailsSheetBuilder(), {
-        height: SheetSize.MEDIUM,
-        showClose: false,
-        dragBar: true
-      })
   }
 }
