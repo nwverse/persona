@@ -12,13 +12,15 @@ delivery not yet confirmed), =refused 423 input_draft with recorded true (record
 
 The list takes `q` (#24893): the tasks whose title or notes hold the words, the counts kept whole, and the hello and
 the roster say tasks_search_v1. MOCK_CORE_TASKS_SEARCH=off leaves the feature out, as a hub whose managers cannot
-search (the clients then search the rows they have loaded)."""
+search (the clients then search the rows they have loaded); =refuse keeps it in the roster but answers a read with q
+409 task_search_unavailable, as the hub does when a manager that cannot search connected after the roster was read."""
 import os
 from datetime import datetime, timedelta, timezone
 
 MODE = os.environ.get("MOCK_CORE_TASKS", "")
 ANSWER = os.environ.get("MOCK_CORE_TASKS_ANSWER", "")
 SEARCH = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") != "off"
+REFUSE = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") == "refuse"
 NOTES = "A made-up task for screenshots."
 ASK_TODO = "todo_demo_ask"
 
@@ -50,7 +52,7 @@ def _tasks():
 def register(d):
     d.help("MOCK_CORE_TASKS=1  Core Task reads with idle tasks that say why (#24266); =old: the same tasks, no idle; "
            "the waiting task's ask and decisions in the to-do ledger (#24893); MOCK_CORE_TASKS_ANSWER=pending|refused: how answering it ends; "
-           "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q (#24893)")
+           "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q; =refuse: listed, but q answers 409 (#24893)")
     if not MODE:
         return
 
@@ -79,6 +81,9 @@ def register(d):
                  or f == "needs_you" and t["phase"] == "needs_you"
                  or f == "closed" and t["phase"] in ("done", "cancelled")]
         words = (req.query.get("q") or [""])[0].strip().lower()
+        if REFUSE and words:
+            return h.send_json({"error": "This assistant can't search all its tasks yet, so only the tasks loaded so far are searched.",
+                                "code": "task_search_unavailable"}, 409)
         if SEARCH and words:
             shown = [t for t in shown if words in t["title"].lower() or words in NOTES.lower()]
         h.send_json({"tasks": shown, "counts": counts(rows)})

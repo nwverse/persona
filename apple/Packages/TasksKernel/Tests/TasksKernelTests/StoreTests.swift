@@ -134,6 +134,30 @@ func inconsistentContinuationPreservesVisibleDataAndRequiresFreshFirstPage(conti
     #expect(store.list.value?.rows.map(\.id.rawValue) == ["item-1"])
 }
 
+/// A search the hub refused (409 task_search_unavailable, a manager that cannot search): the list read whole again,
+/// the search marked refused until the words are cleared.
+@MainActor
+@Test func refusedSearchReadsTheListWholeAndWaitsForTheWordsToClear() async throws {
+    let hub = StubHub([
+        taskPage([coreRow("item-1")], cursor: nil),
+        StubResponse(status: 409, json: #"{"code":"task_search_unavailable","error":"…"}"#),
+        taskPage([coreRow("item-1"), coreRow("item-2")], cursor: nil),
+    ])
+    let store = CoreTasksStore(client: CoreTasksClient(transport: hub.transport), scope: .all, filter: .active)
+    await store.send(.refresh)
+    await store.send(.setSearch("release"))
+    #expect(store.searchRefused)
+    #expect(store.search.isEmpty)
+    #expect(store.list.value?.rows.map(\.id.rawValue) == ["item-1", "item-2"])
+    await store.send(.setSearch(""))
+    #expect(!store.searchRefused)
+    #expect(try await hub.requests.map(requestQuery) == [
+        ["filter": "active", "limit": "50"],
+        ["filter": "active", "limit": "50", "q": "release"],
+        ["filter": "active", "limit": "50"],
+    ])
+}
+
 @MainActor
 @Test func closingCoreDetailAndResettingPersonalListDiscardLateReplies() async throws {
     let coreHub = PausedHub()

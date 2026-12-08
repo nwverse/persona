@@ -31,11 +31,16 @@ struct CoreTasksListView: View {
                 .pageSearchable(text: $query, placement: TodoListView.searchPlacement,
                                 prompt: String(localized: "Search Tasks [Tasks Kernel]"))
         }
-        // The managers search the whole list once typing pauses; "" (and a page opened again) reads it whole.
+        // The managers search the whole list once typing pauses; "" (and a page opened again) reads it whole. A search
+        // the hub refused stays on the loaded rows until the words are cleared.
         .task(id: session.coreSearches ? TodoSearch.words(query) : "") {
             let words = session.coreSearches ? TodoSearch.words(query) : ""
-            guard words != store.search else { return }
-            if !words.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
+            if words.isEmpty {
+                if !store.search.isEmpty || store.searchRefused { await store.send(.setSearch("")) }
+                return
+            }
+            guard !store.searchRefused, words != store.search else { return }
+            try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             await store.send(.setSearch(words))
         }
@@ -108,7 +113,7 @@ struct CoreTasksListView: View {
     private func taskList(_ list: CoreTasksStore.List, error: (any Error)?, loadingMore: Bool) -> some View {
         // Searched on the managers, the rows are their answer; on an older hub, the titles of the rows loaded so far.
         let words = TodoSearch.words(query)
-        let localSearch = !session.coreSearches && !words.isEmpty
+        let localSearch = !(session.coreSearches && !store.searchRefused) && !words.isEmpty
         let rows = localSearch ? list.rows.filter { $0.title.rawValue.localizedStandardContains(words) } : list.rows
         return List {
             if list.requiresRefresh {

@@ -31,6 +31,9 @@ public final class CoreTasksStore {
     public private(set) var filter: CoreTaskFilter
     /// The words the list was read with, trimmed; "" is no search.
     public private(set) var search = ""
+    /// The hub refused the search (`TaskRequestError.isSearchUnavailable`): the list was read whole again, and the page
+    /// searches the rows it has loaded until the words are cleared.
+    public private(set) var searchRefused = false
     public private(set) var list: TaskLoadState<List> = .idle
     public private(set) var selectedTask: TaskAddress?
     public private(set) var detail: TaskLoadState<CoreTaskDetail> = .idle
@@ -59,6 +62,7 @@ public final class CoreTasksStore {
             await refresh()
         case .setSearch(let words):
             let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            if words.isEmpty { searchRefused = false }
             guard words != search else { return }
             search = words
             // Another search's first page and its validator are not this one's; the rows shown stay until it answers.
@@ -102,8 +106,20 @@ public final class CoreTasksStore {
             }
         } catch {
             guard listRequest == request else { return }
+            if await searchWasRefused(error) { return }
             list = Task.isCancelled || error is CancellationError ? restored(previous) : .failed(error, previous: previous)
         }
+    }
+
+    /// A search the hub refused: read the list whole again, once, for the page to search what it loads.
+    private func searchWasRefused(_ error: any Error) async -> Bool {
+        guard !search.isEmpty, (error as? TaskRequestError)?.isSearchUnavailable == true else { return false }
+        searchRefused = true
+        search = ""
+        firstPage = nil
+        firstETag = nil
+        await refresh()
+        return true
     }
 
     private func loadNextPage() async {
@@ -142,6 +158,7 @@ public final class CoreTasksStore {
             ))
         } catch {
             guard listRequest == request else { return }
+            if await searchWasRefused(error) { return }
             list = Task.isCancelled || error is CancellationError ? restored(previous) : .failed(error, previous: previous)
         }
     }
