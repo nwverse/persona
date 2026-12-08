@@ -184,6 +184,18 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 	return &out, false
 }
 
+func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
+	reply, theirs := m.d.hubConnected(ctx, m, at)
+	switch {
+	case theirs:
+		return m.configureNode(ctx, peer, nil, false) == nil
+	case initial || reply != nil:
+		return m.configureNode(ctx, peer, m.d.withOwn(ctx, m.cfg.ID, reply), true) == nil
+	default:
+		return false
+	}
+}
+
 // withOwn adds the manager's own part of a connection (Options.Own) to the hub's reply (nil: the hub is not there).
 func (d *Devices) withOwn(ctx context.Context, machine string, hub *devicewire.ConnectedReply) *devicewire.ConnectedReply {
 	if d.opts.Own == nil {
@@ -228,9 +240,7 @@ func (d *Devices) rehook(ctx context.Context) {
 					return
 				}
 			}
-			if reply, _ := d.hubConnected(ctx, m, at); reply != nil {
-				m.configureNode(ctx, peer, d.withOwn(ctx, m.cfg.ID, reply), true)
-			}
+			m.configureConnectedNode(ctx, peer, at, false)
 		}()
 	}
 }
@@ -333,6 +343,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("POST /api/v1/machines/{mid}/cleanup", d.postCleanup)
 	d.usageMapRoutes(route)
 	route("GET /api/v1/machines/{mid}/claude-dirs", d.getClaudeDirs)
+	route("GET /api/v1/machines/{mid}/codex-dirs", d.getCodexDirs)
 	route("GET /api/v1/machines/{mid}/agent-dirs/hidden", d.getHiddenAgentDirs)
 	route("PUT /api/v1/machines/{mid}/agent-dirs/hidden", d.putHiddenAgentDirs)
 	route("GET /api/v1/machines/{mid}/claude-live-replies", d.getLiveReplies)
@@ -355,6 +366,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.shareRoutes(mux)
 	d.personaSessionFilterRoutes(mux)
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)
+	route("PUT /api/v1/machines/{mid}/codex-dirs/blocked", d.putCodexDirsBlocked)
 	mux.Handle("/", next)
 	return mux
 }

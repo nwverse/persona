@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { t } from "../../i18n";
 import { api, ApiError, enc, errorText } from "../../lib/api";
 import { formatSpan, type KBDetail, type MinutesAction, type MinutesPoint } from "../../lib/kb";
-import { citedPhoto, minutesKeptUntil, recordingClock, transcriptTarget, type RecordingView } from "./recording-view";
+import { citedArtifact, citedPhoto, minutesKeptUntil, minutesReferences, recordingClock, transcriptTarget, type RecordingView } from "./recording-view";
 import { minutesOverview, type OverviewCite } from "./minutes-overview";
 import { decisionAnchor, minutesDebates } from "./minutes-debates";
 import { minutesWait } from "./minutes-wait";
@@ -11,6 +11,7 @@ import { Button, copyText, cx, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Card, SectionTitle, TonePill } from "../../views/knowledge/KBParts";
 import { MinutesDebatesSection, MinutesOverviewCard } from "./MinutesOverview";
+import { ArtifactCite, MinutesReferencesSection, type MeetingArtifacts } from "./RecordingArtifacts";
 import { PhotoCite, type MeetingPhotos } from "./RecordingPhotos";
 import { decodeSpeakers, type DetailSpeakers } from "./speakers";
 
@@ -27,16 +28,33 @@ type Props = {
   highlighted?: string;
   /** The meeting's photos (#3862 phase 3): an item citing one shows it in place of its transcript time. */
   photos?: MeetingPhotos;
+  /** Shared online-meeting artifacts (magic-share docs and chat images/files/links). */
+  artifacts?: MeetingArtifacts;
   /** Reconciled / optimistic speaker roster (#17675), falling back to `detail.speakers` when omitted. */
   speakers?: DetailSpeakers | null;
 };
+
+function minutesFailedText(reason: unknown): string {
+  switch (reason) {
+    case "truncated":
+      return t("recording.minutes_failed_truncated");
+    case "timeout":
+      return t("recording.minutes_failed_timeout");
+    case "refused":
+      return t("recording.minutes_failed_refused");
+    case "unusable":
+      return t("recording.minutes_failed_unusable");
+    default:
+      return t("recording.minutes_failed");
+  }
+}
 
 /** Minutes are retained during regeneration; suggested actions become to-dos only on explicit confirmation. A trimmed
  *  recording (its transcript expired, #3780) keeps its minutes and their to-dos, but they can't be made again. An item
  *  may cite a meeting photo instead of a transcript line (`"photo": n`): its thumbnail goes to it under **Photos**.
  *  Minutes with a usable overview (#6563) read as one summary card (MinutesOverview.tsx); the others as before.
  *  Minutes with disagreements (#16728) show them via MinutesDebatesSection in both layouts. */
-export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved, onJump, highlighted, photos, speakers: speakersProp }: Props) {
+export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved, onJump, highlighted, photos, artifacts, speakers: speakersProp }: Props) {
   const heading = useId();
   const minutes = detail.minutes;
   const state = detail.meta?.minutes_state;
@@ -52,6 +70,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
     () => minutesDebates(minutes?.debates, Array.isArray(minutes?.decisions) ? minutes.decisions.length : 0),
     [minutes?.debates, minutes?.decisions],
   );
+  const references = useMemo(() => minutesReferences(minutes?.references), [minutes?.references]);
   // While the hub checks the whole recording before writing them, the line says so, with how far it is (#13461).
   const wait = minutesWait(detail.meta?.transcription, state, !!minutes);
   const waitText = wait?.line === "checking"
@@ -62,13 +81,31 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
   const disabled = busy || needsRefresh;
   const canGenerate = !rec.trimmedAt && (!!minutes || state === "failed" || (!rec.partial && !state));
   const time = (at: number) => <TranscriptTime rec={rec} at={at} onJump={onJump} />;
-  // An item's source: the photo it cites, else its time in the transcript.
-  const cite = (item: { at: number; photo?: number }) => {
-    const n = citedPhoto(item);
-    return n ? <PhotoCite n={n} at={item.at} rec={rec} photos={photos} onJump={onJump} /> : time(item.at);
+  // An item's source: the photo it cites, else its time in the transcript, plus any cited shared artifact.
+  const cite = (item: { at: number; photo?: number; artifact?: number }) => {
+    const p = citedPhoto(item);
+    const a = citedArtifact(item);
+    const primary = p ? <PhotoCite n={p} at={item.at} rec={rec} photos={photos} onJump={onJump} /> : time(item.at);
+    if (!a) return primary;
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <ArtifactCite n={a} artifacts={artifacts} references={references} onJump={onJump} />
+        {primary}
+      </span>
+    );
   };
-  // A summary-card line's source the same way; one whose time did not read shows none.
-  const overviewCite = (item: OverviewCite) => item.photo ? <PhotoCite n={item.photo} at={item.at} rec={rec} photos={photos} onJump={onJump} /> : item.at === undefined ? null : time(item.at);
+  // A summary-card line's source the same way; one whose time did not read shows none unless it cites a photo/artifact.
+  const overviewCite = (item: OverviewCite) => {
+    const primary = item.photo ? <PhotoCite n={item.photo} at={item.at} rec={rec} photos={photos} onJump={onJump} /> : item.at === undefined ? null : time(item.at);
+    if (!item.artifact) return primary;
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <ArtifactCite n={item.artifact} artifacts={artifacts} references={references} onJump={onJump} />
+        {primary}
+      </span>
+    );
+  };
+  const referencesSection = references.length > 0 ? <MinutesReferencesSection references={references} artifacts={artifacts} onJump={onJump} /> : null;
   const actions = (level: 3 | 4) => <ActionItems key={`${detail.id}:${minutes?.version}`} level={level} title={t("recording.minutes_actions")} actions={minutes?.actions} disabled={disabled} time={(_at, action) => cite(action)} onAdd={(ids) => void run(ids)} />;
   const points = (title: string, items?: MinutesPoint[], itemId?: (index: number) => string) => items?.length ? (
     <div className="px-4 py-3.5">
@@ -91,7 +128,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
         {minutesDays === 0 ? t("recording.minutes_kept_forever") : keptUntil ? t("recording.minutes_kept_until", { date: keptUntil }) : t("recording.minutes_transcript_expired")}
       </p>}
       {!rec.trimmedAt && (state === "pending" || state === "failed") && <p role="status" className="mb-2 px-1 text-[12.5px] leading-relaxed text-ink-3">
-        {state === "failed" ? t("recording.minutes_failed") : minutes ? t("recording.minutes_updating") : waitText}
+        {state === "failed" ? minutesFailedText(detail.meta?.minutes_fail_reason) : minutes ? t("recording.minutes_updating") : waitText}
       </p>}
       {!minutes && !state && rec.partial && <p className="px-1 text-[12.5px] text-ink-3">{t("recording.minutes_waiting")}</p>}
       {needsRefresh && !busy && <div className="mb-2 px-1">
@@ -106,6 +143,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
         time={time}
         actions={actions(4)}
         open={minutes.open?.length ? <PointList items={minutes.open} time={time} cite={cite} /> : null}
+        references={referencesSection}
         highlighted={highlighted}
         onJump={onJump}
       />}
@@ -118,6 +156,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
             {!!minutes.attendees?.length && <p>{t("recording.minutes_attendees", { attendees: minutes.attendees.join(" · ") })}</p>}
           </div>
           {minutes.partial && <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">{t("recording.minutes_partial")}</p>}
+          {minutes.materials_truncated && <p className="mt-2 text-label leading-relaxed text-ink-3">{t("recording.minutes_materials_truncated")}</p>}
         </div>
         {points(t("recording.minutes_points"), minutes.points)}
         {points(t("recording.minutes_decisions"), minutes.decisions, decisionAnchor)}
@@ -131,6 +170,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
           className="px-4 py-3.5"
         />
         {points(t("recording.minutes_open"), minutes.open)}
+        {referencesSection}
       </Card>}
     </section>
   );

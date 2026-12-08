@@ -26,6 +26,7 @@ pub struct Batch {
     pub history: Option<String>,
     pub from_seq: Option<i64>,
     pub to_seq: Option<i64>,
+    pub committed_to_seq: Option<i64>,
     pub backlog: bool,
     pub has_more: Option<bool>,
     pub more_after: bool,
@@ -36,7 +37,12 @@ pub struct Reducer {
     items: Vec<Arc<Item>>,
     ids: HashSet<String>,
     history: Option<String>,
+    /// Target history token while a non-destructive lightweight tip-reset reload is in flight.
+    reloading_history: Option<String>,
     covered: i64,
+    /// Stable persisted watermark when a live synthetic projection inflated `covered` (`to_seq`) past durable history.
+    /// Always strictly less than `covered` when present; `None` means `covered` itself is committed.
+    committed_to_seq: Option<i64>,
     has_more: Option<bool>,
     loaded_once: bool,
     /// Work opened by the user, retained when a repeated page still carries its fold.
@@ -57,11 +63,26 @@ impl Reducer {
     pub fn covered(&self) -> i64 {
         self.covered
     }
+    pub fn committed_to_seq(&self) -> Option<i64> {
+        self.committed_to_seq
+    }
+    /// Cursor safe for incremental catch-up (`after_seq`) and reconnect (`since_seq`):
+    /// anchored at `committed_to_seq` while a live synthetic projection exceeds durable history.
+    pub fn stable_covered(&self) -> i64 {
+        self.committed_to_seq.map_or(self.covered, |c| c.min(self.covered))
+    }
     pub fn has_more(&self) -> Option<bool> {
         self.has_more
     }
     pub fn loaded_once(&self) -> bool {
         self.loaded_once
+    }
+    pub fn is_reloading_history(&self) -> bool {
+        self.reloading_history.is_some()
+    }
+    /// Clears an in-flight lightweight tip-reset reload marker when the reload fails or is cancelled.
+    pub fn clear_pending_reload(&mut self) {
+        self.reloading_history = None;
     }
     pub fn first_seq(&self) -> Option<i64> {
         self.items.first().map(|i| i.seq)
@@ -81,27 +102,77 @@ impl Reducer {
     ) {
         self.clear();
         self.opened.clear();
+        self.reloading_history = None;
         self.items = items.into_iter().map(Arc::new).collect();
         self.history = history;
         self.covered = covered.max(0);
+        self.committed_to_seq = None;
         self.has_more = has_more;
         self.loaded_once = loaded_once;
     }
 
+    fn update_committed(&mut self, committed_to_seq: Option<i64>, authoritative_tail: bool) {
+        match committed_to_seq {
+            Some(c) if c >= 0 && c < self.covered => self.committed_to_seq = Some(c),
+            Some(_) => self.committed_to_seq = None,
+            None if authoritative_tail => self.committed_to_seq = None,
+            None => {
+                if self.committed_to_seq.is_some_and(|c| c >= self.covered) {
+                    self.committed_to_seq = None;
+                }
+            }
+        }
+    }
+
+    /// Applies an authoritative HTTP latest page (`GET /items`): omitting `committed_to_seq` clears any prior synthetic watermark.
+    pub fn apply_latest(&mut self, batch: Batch) -> Gap {
+        self.apply_inner(batch, true)
+    }
+
     /// Applies a page or a push and says whether lines must be fetched.
     pub fn apply(&mut self, batch: Batch) -> Gap {
+        self.apply_inner(batch, false)
+    }
+
+    fn apply_inner(&mut self, batch: Batch, authoritative_tail: bool) -> Gap {
         let Batch {
             items,
             history,
             from_seq,
             to_seq,
+            committed_to_seq,
             backlog,
             has_more,
             more_after,
         } = batch;
+        if let Some(pending) = self.reloading_history.clone() {
+            if let Some(h) = &history
+                && h != &pending
+            {
+                self.reloading_history = None;
+            } else if history.as_deref() == Some(pending.as_str())
+                && from_seq.is_none()
+                && !more_after
+                && (has_more.is_some() || backlog)
+            {
+                self.reloading_history = None;
+                self.replace_with_committed(items, history, to_seq, committed_to_seq, has_more.unwrap_or(true));
+                if backlog {
+                    self.loaded_once = true;
+                }
+                return Gap::None;
+            } else {
+                // Keep the previous visible page intact while GET /items is in flight.
+                return Gap::None;
+            }
+        }
         if let (Some(new), Some(old)) = (&history, &self.history)
             && new != old
         {
+            if items.is_empty() && from_seq.is_some_and(|f| f > 0) {
+                self.reloading_history = Some(new.clone());
+                return Gap::Reload;
+            }
             self.restore(Vec::new(), Some(new.clone()), 0, None, false);
             if from_seq.is_some_and(|f| f > 0) {
                 return Gap::Reload;
@@ -113,9 +184,16 @@ impl Reducer {
         let Some(to_seq) = to_seq else {
             self.merge(items, backlog, has_more);
             self.covered = self.covered.max(self.last_seq().unwrap_or(0));
+            self.update_committed(committed_to_seq, authoritative_tail);
             return if more_after { Gap::Reload } else { Gap::None };
         };
         if let Some(from_seq) = from_seq {
+            // An incremental read anchored at or before an uncommitted synthetic watermark whose complete answer
+            // ends below the inflated `covered` means the live tail shrank on persistence: reload cleanly to drop
+            // obsolete synthetic steps and refresh `committed_to_seq`.
+            if self.committed_to_seq.is_some_and(|c| from_seq <= c) && !more_after && to_seq < self.covered {
+                return Gap::Reload;
+            }
             self.merge(items, backlog, has_more);
             if self.covered == 0 && from_seq > 0 {
                 return if self.loaded_once { Gap::Reload } else { Gap::None };
@@ -124,30 +202,69 @@ impl Reducer {
                 return Gap::Fill;
             }
             self.covered = self.covered.max(to_seq);
+            self.update_committed(committed_to_seq, authoritative_tail);
             return if more_after { Gap::Fill } else { Gap::None };
         }
         if self.covered > 0 && items.first().is_some_and(|first| first.seq > self.covered + 1) {
-            self.replace(items, history, Some(to_seq), has_more.unwrap_or(true));
+            self.replace_with_committed(items, history, Some(to_seq), committed_to_seq, has_more.unwrap_or(true));
             if backlog {
                 self.loaded_once = true;
             }
             return Gap::None;
         }
+        // If an authoritative latest page arrives after an uncommitted synthetic projection, drop the obsolete
+        // synthetic tail above the prior committed watermark before merging (or replace when the page no longer
+        // overlaps the committed prefix).
+        if authoritative_tail && let Some(prev_committed) = self.committed_to_seq {
+            let disjoint = to_seq < prev_committed || items.first().is_some_and(|first| first.seq > prev_committed + 1);
+            if disjoint {
+                self.replace_with_committed(items, history, Some(to_seq), committed_to_seq, has_more.unwrap_or(true));
+                if backlog {
+                    self.loaded_once = true;
+                }
+                return Gap::None;
+            }
+            let shrank = to_seq < self.covered;
+            if !items.is_empty() || to_seq <= prev_committed {
+                self.drop_uncommitted_tail(prev_committed, (!shrank).then_some(to_seq));
+            }
+            self.merge(items, backlog, has_more);
+            self.covered = if shrank { to_seq } else { self.covered.max(to_seq) };
+            self.update_committed(committed_to_seq, true);
+            return Gap::None;
+        }
         self.merge(items, backlog, has_more);
         self.covered = self.covered.max(to_seq);
+        self.update_committed(committed_to_seq, authoritative_tail);
         Gap::None
     }
 
     /// A reload's latest page keeps strictly newer pushes of the same history, without claiming coverage through them.
     pub fn replace(&mut self, items: Vec<Item>, history: Option<String>, to_seq: Option<i64>, has_more: bool) {
+        self.replace_with_committed(items, history, to_seq, None, has_more);
+    }
+
+    /// Same as [`Reducer::replace`], also recording the page's authoritative `committed_to_seq` watermark.
+    pub fn replace_with_committed(
+        &mut self,
+        items: Vec<Item>,
+        history: Option<String>,
+        to_seq: Option<i64>,
+        committed_to_seq: Option<i64>,
+        has_more: bool,
+    ) {
         let same_history = history.is_none() || history == self.history;
+        let synthetic_shrank = self.committed_to_seq.is_some() && to_seq.is_some_and(|to| to < self.covered);
         let keep: Vec<Arc<Item>> = match to_seq {
-            Some(to) if same_history => self.items.iter().filter(|i| i.seq > to).cloned().collect(),
+            Some(to) if same_history && !synthetic_shrank => {
+                self.items.iter().filter(|i| i.seq > to).cloned().collect()
+            }
             _ => Vec::new(),
         };
         self.items.clear();
         self.ids.clear();
         self.opened.clear();
+        self.reloading_history = None;
         self.has_more = Some(has_more);
         if history.is_some() {
             self.history = history;
@@ -155,6 +272,7 @@ impl Reducer {
         self.merge(items, false, None);
         self.merge_shared(keep);
         self.covered = to_seq.unwrap_or_else(|| self.last_seq().unwrap_or(0));
+        self.update_committed(committed_to_seq, true);
     }
 
     /// An older page sets pagination directly, without changing history, coverage or `loaded_once`.
@@ -183,6 +301,20 @@ impl Reducer {
     fn clear(&mut self) {
         self.items.clear();
         self.ids.clear();
+    }
+
+    fn drop_uncommitted_tail(&mut self, committed_floor: i64, upper_inclusive: Option<i64>) {
+        self.items.retain(|item| {
+            let remove = item.seq > committed_floor && upper_inclusive.is_none_or(|upper| item.seq <= upper);
+            if remove {
+                self.ids.remove(&item.id);
+            }
+            !remove
+        });
+        self.opened.retain(|_, fold| {
+            let fold_end = fold.fold.as_ref().map_or(fold.seq, |f| f.through_seq);
+            !(fold_end > committed_floor && upper_inclusive.is_none_or(|upper| fold.seq <= upper))
+        });
     }
 
     fn newest_copies(items: Vec<Arc<Item>>) -> Vec<Arc<Item>> {
@@ -443,5 +575,276 @@ mod tests {
         reducer.merge(incoming, false, None);
         assert_eq!(reducer.items().len(), 1);
         assert!(reducer.items()[0].supervision_user);
+    }
+
+    #[test]
+    fn lightweight_tip_reset_preserves_visible_items_and_has_more_while_reloading() {
+        let mut reducer = Reducer::new();
+        let initial = Item::list_from_json(
+            r#"[{"id":"4900#0","seq":4900,"role":"user","kind":"text","text":"Latest prompt"},{"id":"5000#0","seq":5000,"role":"assistant","kind":"text","text":"Latest reply"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply(Batch {
+                items: initial,
+                history: Some("v1".into()),
+                from_seq: None,
+                to_seq: Some(5000),
+                committed_to_seq: None,
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+
+        // Lightweight tip-reset (from_seq > 0, empty items, new history) must keep existing items and has_more intact.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v2".into()),
+                from_seq: Some(5000),
+                to_seq: Some(5000),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5000]);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert_eq!(reducer.covered(), 5000);
+        assert_eq!(reducer.history(), Some("v1"));
+        assert!(reducer.loaded_once());
+
+        // Duplicate in-flight tip-reset for the same pending history must not clear items or trigger another reload.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v2".into()),
+                from_seq: Some(5000),
+                to_seq: Some(5000),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5000]);
+
+        // Authoritative replacement page commits the new history cleanly while retaining loaded_once.
+        let reloaded = Item::list_from_json(
+            r#"[{"id":"4900#0","seq":4900,"role":"user","kind":"text","text":"Latest prompt"},{"id":"5001#0","seq":5001,"role":"assistant","kind":"text","text":"Updated reply"}]"#,
+        )
+        .unwrap();
+        reducer.replace(reloaded, Some("v2".into()), Some(5001), true);
+        assert_eq!(reducer.history(), Some("v2"));
+        assert_eq!(reducer.covered(), 5001);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert!(reducer.loaded_once());
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5001]);
+
+        // A third history arriving mid-reload re-targets without dropping visible items.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v3".into()),
+                from_seq: Some(5001),
+                to_seq: Some(5001),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v4".into()),
+                from_seq: Some(5002),
+                to_seq: Some(5002),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5001]);
+
+        // An authoritative latest page for the pending history resolves the reload in place.
+        let latest_v4 =
+            Item::list_from_json(r#"[{"id":"5002#0","seq":5002,"role":"assistant","kind":"text","text":"V4 reply"}]"#)
+                .unwrap();
+        assert_eq!(
+            reducer.apply(Batch {
+                items: latest_v4,
+                history: Some("v4".into()),
+                from_seq: None,
+                to_seq: Some(5002),
+                committed_to_seq: None,
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.history(), Some("v4"));
+        assert_eq!(reducer.covered(), 5002);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [5002]);
+    }
+
+    #[test]
+    fn committed_to_seq_tracks_stable_watermark_and_reloads_on_synthetic_shrink() {
+        let mut reducer = Reducer::new();
+        let initial = Item::list_from_json(
+            r#"[
+              {"id":"6#0","seq":6,"role":"user","kind":"text","text":"prompt"},
+              {"id":"7#0","seq":7,"role":"assistant","kind":"thinking","text":"step 1"},
+              {"id":"8#0","seq":8,"role":"assistant","kind":"tool_use","tool_use_id":"t1","tool_name":"Read"},
+              {"id":"9#0","seq":9,"role":"assistant","kind":"thinking","text":"step 2"},
+              {"id":"10#0","seq":10,"role":"assistant","kind":"thinking","text":"step 3"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply_latest(Batch {
+                items: initial,
+                history: Some("h1".into()),
+                from_seq: None,
+                to_seq: Some(10),
+                committed_to_seq: Some(6),
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.covered(), 10);
+        assert_eq!(reducer.committed_to_seq(), Some(6));
+        assert_eq!(reducer.stable_covered(), 6);
+
+        // WS replay omitting committed_to_seq must NOT clear the active synthetic watermark.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("h1".into()),
+                from_seq: Some(10),
+                to_seq: Some(10),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.committed_to_seq(), Some(6));
+        assert_eq!(reducer.stable_covered(), 6);
+
+        // Incremental read anchored at committed_to_seq whose persisted tail shrank from 10 -> 8 triggers Gap::Reload.
+        let shrunk = Item::list_from_json(
+            r#"[
+              {"id":"7#0","seq":7,"role":"assistant","kind":"thinking","text":"final plan"},
+              {"id":"8#0","seq":8,"role":"assistant","kind":"text","text":"final persisted answer"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply(Batch {
+                items: shrunk,
+                history: Some("h1".into()),
+                from_seq: Some(6),
+                to_seq: Some(8),
+                committed_to_seq: None,
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+
+        // Authoritative reload drops ghost synthetic items > 8 and clears committed_to_seq.
+        let reloaded = Item::list_from_json(
+            r#"[
+              {"id":"6#0","seq":6,"role":"user","kind":"text","text":"prompt"},
+              {"id":"7#0","seq":7,"role":"assistant","kind":"thinking","text":"final plan"},
+              {"id":"8#0","seq":8,"role":"assistant","kind":"text","text":"final persisted answer"}
+            ]"#,
+        )
+        .unwrap();
+        reducer.replace_with_committed(reloaded, Some("h1".into()), Some(8), None, true);
+        assert_eq!(reducer.covered(), 8);
+        assert_eq!(reducer.committed_to_seq(), None);
+        assert_eq!(reducer.stable_covered(), 8);
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [6, 7, 8]);
+    }
+
+    #[test]
+    fn authoritative_latest_clears_obsolete_synthetic_steps_while_preserving_older_history() {
+        let mut reducer = Reducer::new();
+        let older = Item::list_from_json(
+            r#"[
+              {"id":"1#0","seq":1,"role":"user","kind":"text","text":"old Q"},
+              {"id":"2#0","seq":2,"role":"assistant","kind":"text","text":"old A"}
+            ]"#,
+        )
+        .unwrap();
+        let initial = Item::list_from_json(
+            r#"[
+              {"id":"6#0","seq":6,"role":"user","kind":"text","text":"prompt"},
+              {"id":"7#synth","seq":7,"role":"assistant","kind":"thinking","text":"live step"},
+              {"id":"8#synth","seq":8,"role":"assistant","kind":"thinking","text":"vanishing step"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply_latest(Batch {
+                items: initial,
+                history: Some("h1".into()),
+                from_seq: None,
+                to_seq: Some(8),
+                committed_to_seq: Some(6),
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+        reducer.older(older, Some(false));
+        assert_eq!(reducer.has_more(), Some(false));
+
+        // Authoritative latest page after persistence keeps older committed history [1, 2, 6]
+        // and drops vanished synthetic steps [7#synth, 8#synth] cleanly.
+        let graduated = Item::list_from_json(
+            r#"[
+              {"id":"6#0","seq":6,"role":"user","kind":"text","text":"prompt"},
+              {"id":"7#real","seq":7,"role":"assistant","kind":"text","text":"real persisted reply"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply_latest(Batch {
+                items: graduated,
+                history: Some("h1".into()),
+                from_seq: None,
+                to_seq: Some(7),
+                committed_to_seq: None,
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.covered(), 7);
+        assert_eq!(reducer.committed_to_seq(), None);
+        assert_eq!(reducer.has_more(), Some(false));
+        assert_eq!(
+            reducer.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["1#0", "2#0", "6#0", "7#real"]
+        );
     }
 }

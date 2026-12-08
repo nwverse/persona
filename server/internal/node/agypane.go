@@ -73,14 +73,146 @@ func reportedAgyConversation(a host.Agent) string {
 	return ""
 }
 
+// agyIsClearedLocked reports whether conversation has been excluded on pane by session.clear.
+func (n *Node) agyIsClearedLocked(pane, conversation string) bool {
+	return conversation != "" && n.agyCleared[pane][conversation]
+}
+
+// addAgyClearedLocked records conversation as excluded on pane after session.clear.
+func (n *Node) addAgyClearedLocked(pane, conversation string) {
+	if pane == "" || conversation == "" {
+		return
+	}
+	if n.agyCleared == nil {
+		n.agyCleared = map[string]map[string]bool{}
+	}
+	set := n.agyCleared[pane]
+	if set == nil {
+		set = map[string]bool{}
+		n.agyCleared[pane] = set
+	}
+	set[conversation] = true
+}
+
+// removeAgyClearedLocked removes conversation from pane's excluded set.
+func (n *Node) removeAgyClearedLocked(pane, conversation string) {
+	set := n.agyCleared[pane]
+	if len(set) == 0 || conversation == "" {
+		return
+	}
+	delete(set, conversation)
+	if len(set) == 0 {
+		delete(n.agyCleared, pane)
+	}
+}
+
+// agyClearedCopyLocked returns a snapshot of pane's excluded conversations for lock-free disk probes.
+func (n *Node) agyClearedCopyLocked(pane string) map[string]bool {
+	set := n.agyCleared[pane]
+	if len(set) == 0 {
+		return nil
+	}
+	cp := make(map[string]bool, len(set))
+	for k := range set {
+		cp[k] = true
+	}
+	return cp
+}
+
+// agyIsSubagentOfCleared reports whether candidate is a subagent of any cleared parent conversation,
+// walking sender=<uuid> chains directly (even if the cleared parent's own transcript is missing or empty).
+// Callers must NOT hold n.mu (may probe transcripts on disk).
+func (n *Node) agyIsSubagentOfCleared(candidate string, cleared map[string]bool) bool {
+	if candidate == "" || len(cleared) == 0 {
+		return false
+	}
+	if cleared[candidate] {
+		return true
+	}
+	dir := n.agyRootFor(candidate)
+	kind, sender := probeAgyConversationWithSender(dir, candidate)
+	if kind == agyTranscriptSubagent {
+		seen := map[string]bool{strings.ToLower(candidate): true}
+		cur := candidate
+		curKind, curSender := kind, sender
+		for hop := range 4 {
+			if curKind != agyTranscriptSubagent || curSender == "" || seen[curSender] {
+				break
+			}
+			if cleared[curSender] {
+				return true
+			}
+			if hop == 3 {
+				break
+			}
+			seen[curSender] = true
+			cur = curSender
+			curKind, curSender = probeAgyConversationWithSender(n.agyRootFor(cur), cur)
+		}
+	}
+	if kind != agyTranscriptNormal {
+		lc := strings.ToLower(candidate)
+		for parent := range cleared {
+			if n.agyParentSubagents(n.agyRootFor(parent), parent).children[lc] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// agyHerdrReportedLocked returns the host-reported Antigravity conversation for a, suppressing any
+// previous conversation excluded by session.clear (n.agyCleared).
+func (n *Node) agyHerdrReportedLocked(a host.Agent) string {
+	conv := reportedAgyConversation(a)
+	if n.agyIsClearedLocked(a.PaneID, conv) {
+		return ""
+	}
+	return conv
+}
+
+// agyHookReportedLocked returns the hook-reported Antigravity conversation for pane, suppressing any
+// previous conversation excluded by session.clear (n.agyCleared).
+func (n *Node) agyHookReportedLocked(pane string) string {
+	conv := n.agyReports[pane].conversation
+	if n.agyIsClearedLocked(pane, conv) {
+		return ""
+	}
+	return conv
+}
+
+// agyPaneHasRawLocked reports whether any unfiltered host snapshot (including pre-enrichment host reports)
+// or hook report for pane still carries conversation.
+func (n *Node) agyPaneHasRawLocked(pane, conversation string) bool {
+	if conversation == "" {
+		return false
+	}
+	if n.agyReports[pane].conversation == conversation {
+		return true
+	}
+	for _, byPane := range n.hostAgyRaw {
+		if byPane[pane] == conversation {
+			return true
+		}
+	}
+	for _, agents := range n.hostAgents {
+		for _, raw := range agents {
+			if raw.PaneID == pane && reportedAgyConversation(raw) == conversation {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // agyReportedLocked is the conversation the pane's agy row has been reported in, by herdr's integration or by
 // Persona's own hook (agyhooks.go). The two must agree: when both speak and differ, nothing is known.
 func (n *Node) agyReportedLocked(a host.Agent) string {
 	if a.Agent != agyAgent {
 		return ""
 	}
-	herdr := reportedAgyConversation(a)
-	hook := n.agyReports[a.PaneID].conversation
+	herdr := n.agyHerdrReportedLocked(a)
+	hook := n.agyHookReportedLocked(a.PaneID)
 	if herdr != "" && hook != "" && herdr != hook {
 		return ""
 	}
@@ -135,10 +267,10 @@ func (n *Node) agyConversationClaimedElsewhereLocked(pane, conversation string) 
 }
 
 // A disagreement invalidates the reporting pane's own identity. Both reports still count against other panes so
-// neither conversation is exposed while ownership is contested.
+// neither conversation is exposed while ownership is contested. Cleared conversations for this pane are ignored.
 func (n *Node) agyPaneClaimsLocked(a host.Agent, conversation string) bool {
-	return a.Agent == agyAgent && (reportedAgyConversation(a) == conversation ||
-		n.agyReports[a.PaneID].conversation == conversation)
+	return a.Agent == agyAgent && (n.agyHerdrReportedLocked(a) == conversation ||
+		n.agyHookReportedLocked(a.PaneID) == conversation)
 }
 
 // isAgySubagentHead reports whether a conversation's opening step indicates a built-in
@@ -457,6 +589,7 @@ func (n *Node) agyConversation(id, pane string) string {
 			n.mu.Unlock()
 			return raw
 		}
+		cleared := n.agyClearedCopyLocked(pane)
 		n.mu.Unlock()
 
 		dir := n.agyRootFor(raw)
@@ -464,7 +597,13 @@ func (n *Node) agyConversation(id, pane string) string {
 		var result string
 		var keepBound bool
 
-		if bound.conversation == "" || bound.conversation == raw {
+		if len(cleared) > 0 && n.agyIsSubagentOfCleared(raw, cleared) {
+			if bound.conversation != "" {
+				keepBound = true
+				next = bound
+				result = bound.conversation
+			}
+		} else if bound.conversation == "" || bound.conversation == raw {
 			switch probeAgyConversation(dir, raw) {
 			case agyTranscriptSubagent:
 				if parent := resolveAgySubagentParent(dir, raw); parent != "" {
@@ -500,6 +639,24 @@ func (n *Node) agyConversation(id, pane string) string {
 		if n.rawAgyConversationLocked(id, pane) != raw {
 			n.mu.Unlock()
 			continue
+		}
+		if n.agyIsClearedLocked(pane, next.conversation) {
+			delete(n.agyBound, pane)
+			n.mu.Unlock()
+			return ""
+		}
+		if next.conversation != "" {
+			newCleared := false
+			for c := range n.agyCleared[pane] {
+				if !cleared[c] {
+					newCleared = true
+					break
+				}
+			}
+			if newCleared {
+				n.mu.Unlock()
+				continue
+			}
 		}
 		if (keepBound || (next.conversation != "" && next.conversation != raw)) &&
 			n.agyConversationClaimedElsewhereLocked(pane, next.conversation) {
@@ -655,6 +812,28 @@ func agyLightItems(items []proto.Item) []proto.Item {
 	return out
 }
 
+func (h agyHistory) withOutputFullSizes(root *os.Root, items []proto.Item) {
+	if root == nil || len(h.outputs) == 0 {
+		return
+	}
+	for i := range items {
+		it := &items[i]
+		if it.Kind != proto.KindToolResult {
+			continue
+		}
+		step, ok := h.outputs[it.ID]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(".system_generated", "steps", fmt.Sprint(step), "output.txt")
+		if info, err := root.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			if size := int(info.Size()); size > it.FullSize {
+				it.FullSize = size
+			}
+		}
+	}
+}
+
 func agyIndex(items []proto.Item, seq int) int {
 	return sort.Search(len(items), func(i int) bool { return items[i].Seq >= seq })
 }
@@ -700,6 +879,10 @@ func (h agyHistory) page(p agyPageParams) any {
 }
 
 func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) any {
+	return h.pageWithRoot(nil, p, id, tv)
+}
+
+func (h agyHistory) pageWithRoot(root *os.Root, p agyPageParams, id string, tv *toolViewTracker) any {
 	if p.UserInputs {
 		items := h.items
 		if p.BeforeSeq > 0 {
@@ -729,6 +912,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 			items = items[:end]
 		}
 		light := agyLightItems(items)
+		h.withOutputFullSizes(root, light)
 		tv.attachWithUses(id, light, false, uses)
 		spanFrom := max(0, p.FromSeq-1)
 		spanTo := min(h.seq, p.ThroughSeq)
@@ -745,6 +929,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 	}
 	if p.AfterSeq != nil {
 		page, span, more := h.after(*p.AfterSeq)
+		h.withOutputFullSizes(root, page)
 		tv.attachWithUses(id, page, true, uses)
 		return withSpan(map[string]any{"items": page, "has_more": false, "more_after": more}, span, true)
 	}
@@ -780,6 +965,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 		start = agyIndex(items, items[start].Seq)
 	}
 	items = agyLightItems(items[start:])
+	h.withOutputFullSizes(root, items)
 	tv.attachWithUses(id, items, p.BeforeSeq == 0, uses)
 	if p.FoldWork && p.BeforeSeq == 0 {
 		items = transcript.FoldWorkLatest(items)
@@ -849,6 +1035,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		return okResult(nil), nil, true
 	}
 
+	var brainRoot *os.Root
 	h := agyNotice(id)
 	conversation := n.agyConversation(id, pane)
 	if conversation != "" {
@@ -856,6 +1043,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
+			brainRoot = root
 			defer root.Close()
 			h, _, err = n.agyRead(root, filepath.Join(dir, conversation), conversation, nil)
 		}
@@ -864,6 +1052,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		}
 		if err == nil && n.agyConversation(id, pane) == conversation {
 			h.items = n.agyEchoItems(id, h.items)
+			markTextLang(h.items)
 		}
 		if method == "session.image" {
 			media, found := h.media[p.ItemID]
@@ -910,7 +1099,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 	if method == "session.items" && conversation != "" && p.BeforeSeq == 0 && p.AfterSeq == nil && p.ThroughSeq == 0 && !p.UserInputs && len(h.stepHashes) > 0 {
 		n.agyRecordWatchBaseline(id, h.token, agyCopyStepHashes(h.stepHashes, h.seq), false)
 	}
-	return h.pageWith(p, id, &n.toolViews), nil, true
+	return h.pageWithRoot(brainRoot, p, id, &n.toolViews), nil, true
 }
 
 func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
@@ -921,6 +1110,9 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 	}
 	if a, ok := n.agent(id); ok {
 		info["cwd"] = a.Cwd
+		if a.Title != "" {
+			info["title"] = a.Title
+		}
 	}
 	if st, ok := n.state.get(id); ok {
 		if st.Launcher != "" {
@@ -941,6 +1133,15 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 		if runtimeRow, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok {
 			if runtimeRow.Model != "" {
 				info["model"] = runtimeRow.Model
+			}
+			if _, hasTitle := info["title"]; !hasTitle && runtimeRow.Title != "" {
+				info["title"] = runtimeRow.Title
+			}
+			if runtimeRow.Status != "" {
+				info["status"] = runtimeRow.Status
+			}
+			if runtimeRow.State != "" {
+				info["state"] = runtimeRow.State
 			}
 			if _, hasMode := info["permission_mode"]; !hasMode && runtimeRow.PermissionMode != "" {
 				info["permission_mode"] = runtimeRow.PermissionMode
@@ -1024,11 +1225,13 @@ func (n *Node) pollAgyPane(w *watch) {
 	h := agyNotice(w.id)
 	conversation := n.agyConversation(w.id, a.pane)
 	var info *agyPaneFiles
+	var brainRoot *os.Root
 	if conversation != "" {
 		h = agyStepsHistory(conversation)
 		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
+			brainRoot = root
 			defer root.Close()
 			var previous *agyPaneFiles
 			if a.conversation == conversation {
@@ -1043,6 +1246,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			return
 		}
 		h.items = n.agyEchoItems(w.id, h.items)
+		markTextLang(h.items)
 	}
 	since := a.since
 	initial := a.history == ""
@@ -1068,6 +1272,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			// push its initial items once so echo-tagged first prompts land immediately.
 			if n.peer != nil {
 				items := agyLightItems(h.items)
+				h.withOutputFullSizes(brainRoot, items)
 				span := transcript.Span{History: h.token, From: 0, To: h.seq}
 				n.toolViews.attachWithUses(w.id, items, true, h.toolUses())
 				err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": nonNil(items)}, span, true))
@@ -1123,6 +1328,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			if n.peer != nil {
 				span := transcript.Span{History: h.token, From: since, To: since}
 				light := agyLightItems(updated)
+				h.withOutputFullSizes(brainRoot, light)
 				n.toolViews.attachWithUses(w.id, light, true, h.toolUses())
 				err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": light}, span, true))
 				if err != nil {
@@ -1133,6 +1339,7 @@ func (n *Node) pollAgyPane(w *watch) {
 	}
 	for since < h.seq {
 		items, span, more := h.after(since)
+		h.withOutputFullSizes(brainRoot, items)
 		if n.agyConversation(w.id, a.pane) != conversation {
 			return
 		}

@@ -274,6 +274,13 @@ type Session struct {
 	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
 	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
 	AutoDegraded bool `json:"auto_degraded,omitempty"`
+	// UnseenResult: a pending card takes precedence over an unread, completed reply from this session.
+	UnseenResult bool `json:"unseen_result,omitempty"`
+	// SpaceRole is the role of the space the session is in (SpaceID, SpaceName), as panes.list's workspaces[].role says
+	// it: home for a session in the computer's home space (My terminals, docs/integrations/terminal.md "Home space"),
+	// left out for every other space. Clients read it and never match SpaceName. One byte in the flags' padding, so
+	// Session keeps its size class (TestSessionFitsItsSizeClass).
+	SpaceRole SessionSpaceRole `json:"space_role,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -283,6 +290,11 @@ type Session struct {
 	// seconds in a uint32, in the padding before Ultracode: a Session stays in its allocation size class
 	// (TestSessionFitsItsSizeClass).
 	BackgroundStalledSince UnixTime32 `json:"background_stalled_since,omitempty"`
+	// ForegroundStalledSince is the start of a stretch without visible pane or transcript progress. The node only
+	// sets it once an eligible working pane has been quiet for its full grace period. Zero otherwise. This is
+	// supervision evidence for an alert, with no effect on session state or timeout policy.
+	// It fills the remaining four bytes before Ultracode, keeping the same Session allocation size.
+	ForegroundStalledSince UnixTime32 `json:"foreground_stalled_since,omitempty"`
 	// Ultracode is Claude Code's independent session-only workflow switch: nil means unknown.
 	// UltracodePending (beside AsksRead) means a requested change waits for an idle input box; LostAt asks the client
 	// to offer reopening after a resumed process reset an enabled switch. Reopening or dismissing the notice clears
@@ -577,6 +589,12 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorContextTooLong: the conversation's input (prompt, messages or tool history) exceeds the model or
+	// gateway's context-length ceiling, including gateway forms such as "prompt length <N> exceeds max length <M>"
+	// (#24951). Compacting the conversation or starting a new one is the recovery; the node also heals a trailing
+	// overflow turn from the Claude Code transcript before a compaction. Like images_too_large it is a user error
+	// with no automatic Continue or retry.
+	TurnErrorContextTooLong = "context_too_long"
 	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
 	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
 	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
@@ -610,6 +628,11 @@ const (
 	// CodeCodexInvalidConfigModel: a Codex config.toml specifies an invalid model value (e.g. a display name with spaces)
 	// that Codex CLI would reject; refused before launching until cleared or fixed to a valid slug.
 	CodeCodexInvalidConfigModel = "codex_invalid_config_model"
+	// CodeClaudeNotLoggedIn: a terminal Claude start's pre-start `claude auth status --json` probe authoritatively
+	// reported loggedIn:false for the resolved launcher/profile (node/claude_start_signin.go, #22966). No tab was
+	// opened, no launch command typed and no first message delivered; someone signs in with `claude auth login` or
+	// chooses a signed-in launcher. Unknown probe states fail open.
+	CodeClaudeNotLoggedIn = "claude_not_logged_in"
 	// CodeShellWaiting: the new tab's shell stopped on a question of its startup files (an update prompt, [Y/n]) before
 	// the start command was typed (#2570). Nothing ran; the tab is kept a while for someone to answer (node/shellsettle.go).
 	CodeShellWaiting = "shell_waiting"
@@ -632,6 +655,13 @@ const (
 	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
 	// Nothing ran.
 	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyStartTimeout: a dispatched agy start had already opened its terminal tab and typed the start command, but
+	// herdr never reported the pane's Antigravity agent as registered within the bounded work-agent wait (#24107). This
+	// is a post-dispatch failure, unlike CodeAgyCompanionOffline (the explicit host=agy refusal before anything opens,
+	// "Nothing ran"): the tab and command exist and the companion may even be connected while the pane's agent still
+	// fails to come up. Data may carry last_error, the agy bridge's latest deterministic reason. The start is recorded
+	// as failed for task_retry or a launcher switch, and the same idempotency key replays the definitive reply.
+	CodeAgyStartTimeout = "agy_start_timeout"
 	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
 	// Nothing ran.
 	CodeAgyIncompatible = "agy_incompatible"
@@ -650,7 +680,7 @@ const (
 	CodeModesOnComputer = "modes_on_computer"
 	// CodeModesNotRunning: no process or pane runs the session; a message resumes it.
 	CodeModesNotRunning = "modes_not_running"
-	// CodeModesUnsupported: an agent in a terminal whose mode, effort and model are its start's (cursor, agy).
+	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
 	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
@@ -709,6 +739,11 @@ const CodeTurnOverBackground = "turn_over_background"
 // CodeAgentStopped is what session.send refuses with for an Agent that has stopped and is read-only (node/stopped.go,
 // #4754): nothing was typed, and it takes no message until it is resumed (the user's Resume on its terminal page).
 const CodeAgentStopped = "agent_stopped"
+
+// CodeForkResumeFailed is what session.send refuses a branch's first message with when the branch could not be
+// started (node/fork.go, #22976): nothing was typed, and data.detail says why (Claude Code exited at once, no
+// conversation under that id in the profile it ran in…), so the branch's chat says so instead of a generic failure.
+const CodeForkResumeFailed = "fork_resume_failed"
 
 // CodeResumeUnknown is what session.start refuses a resume with when the computer has nothing of the conversation to
 // resume (no transcript, start or record of the id), and, for a resume carrying resume_outside_health, also when what
@@ -773,6 +808,15 @@ const (
 	// agent works, waits for the user, is starting or has background work a quit would end. Nothing was typed and the
 	// switch was dropped.
 	CodeSwitchBusy = "switch_busy"
+)
+
+// Refusals from session.clear.
+const (
+	CodeClearUnsupported   = "clear_unsupported"
+	CodeClearBusy          = "clear_busy"
+	CodeClearNotStopped    = "clear_not_stopped"
+	CodeClearFailed        = "clear_failed"
+	CodeClearFailedStopped = "clear_failed_stopped"
 )
 
 // TodoRef names a session's associated todo; Session.Todo is active, CompletedTodo() is display-only history.
@@ -845,6 +889,10 @@ type UndeliveredMessage struct {
 	NextAt     *time.Time `json:"next_at,omitempty"`     // when the next try is due while waiting
 	Error      string     `json:"error,omitempty"`       // why the last try did not go in, in the owner's language
 	DeleteOnly bool       `json:"delete_only,omitempty"` // a failure the owner can delete but cannot retry
+	// Queued is true when a waiting kept message is queued behind active conversation work (busy, compacting,
+	// engine switch, or earlier queued messages) rather than delayed by an offline computer or startup failure.
+	// Clients render it with a neutral queued style instead of an undelivered warning while keeping Delete available.
+	Queued bool `json:"queued,omitempty"`
 	// Computer is set on a message held for an Agent while its computer was away (#10661, internal/devices held.go):
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).
@@ -863,6 +911,33 @@ type UndeliveredMessage struct {
 	Behind int `json:"behind,omitempty"`
 	// BlockedBy is the client_msg_id of the input a queued one waits behind (the one awaiting its receipt).
 	BlockedBy wireids.ClientMsgID `json:"blocked_by,omitempty"`
+	// Blocker identifies a specific non-turn condition holding a queued kept message back (such as background_tasks).
+	// Kept separate from Reason, which is exclusively for logical conversation delivery queue entries.
+	Blocker UndeliveredBlocker `json:"blocker,omitempty"`
+	// BackgroundTasks lists the truncated descriptions and start times of running background tasks or monitors
+	// blocking this message while Blocker == UndeliveredBlockerBackgroundTasks.
+	BackgroundTasks []BlockingBackgroundTask `json:"background_tasks,omitempty"`
+	// BackgroundTasksCount is the total number of blocking background tasks/monitors when Blocker == UndeliveredBlockerBackgroundTasks.
+	BackgroundTasksCount int `json:"background_tasks_count,omitempty"`
+}
+
+// BlockingBackgroundTask describes one running background task or monitor holding a kept message back.
+type BlockingBackgroundTask struct {
+	Description string    `json:"description"`
+	StartedAt   time.Time `json:"started_at,omitzero"`
+}
+
+// UndeliveredBlocker names a specific non-turn condition holding a kept queued message back: a closed set.
+type UndeliveredBlocker string
+
+const (
+	// UndeliveredBlockerBackgroundTasks: the conversation's turn ended, and only running background tasks or monitors
+	// keep its process from restarting for this message (e.g. stricter PERSONA_CATEGORIES or a role change).
+	UndeliveredBlockerBackgroundTasks UndeliveredBlocker = "background_tasks"
+)
+
+func (b UndeliveredBlocker) Valid() bool {
+	return b == UndeliveredBlockerBackgroundTasks
 }
 
 // UndeliveredMessage states.

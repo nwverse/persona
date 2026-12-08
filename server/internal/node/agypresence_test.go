@@ -138,6 +138,10 @@ func TestProcLocksHasDevIno(t *testing.T) {
 			if got := procLocksHasDevIno([]byte(tc.table), tc.major, tc.minor, tc.ino); got != tc.want {
 				t.Fatalf("procLocksHasDevIno(%q, %d, %d, %d) = %v, want %v", tc.table, tc.major, tc.minor, tc.ino, got, tc.want)
 			}
+			// The sweep's one read of the table agrees (#21257).
+			if got := procLocksHeld([]byte(tc.table))[lockedFile{tc.major, tc.minor, tc.ino}]; got != tc.want {
+				t.Fatalf("procLocksHeld(%q) has %d:%d:%d = %v, want %v", tc.table, tc.major, tc.minor, tc.ino, got, tc.want)
+			}
 		})
 	}
 }
@@ -332,6 +336,10 @@ func TestAgyCompanionRowRefusedWhileATerminalHoldsIt(t *testing.T) {
 		}
 		if _, _, isHeld := n.agyOpenCall("session.items", acpRow); isHeld {
 			t.Error("a read was refused")
+		}
+		// Opening the chat marks it seen, which drives nothing (#22517).
+		if _, err := request(t, n, "session.seen", map[string]any{"session_id": acpRow}); err != nil {
+			t.Errorf("session.seen while a terminal holds the conversation: %v", err)
 		}
 		if _, _, isHeld := n.agyOpenCall("session.send", "agy-"+agyOtherTestID); isHeld {
 			t.Error("another conversation was refused")

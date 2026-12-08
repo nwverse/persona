@@ -42,7 +42,7 @@ type supervisionDecisionStore interface {
 func supervisionTriageEligible(g superviseSignal) bool {
 	switch g.Kind {
 	case sigIdle:
-		return !g.Handoff
+		return !g.Handoff && !g.supervisorFollowUp()
 	case sigStalled, sigNoProgress, sigEstimateDue, sigOverdue, sigOrphaned, sigUnjudged, sigDraftPR:
 		return true
 	case sigPREvent:
@@ -206,7 +206,7 @@ func (s *Service) supervisionVerdicts(ctx context.Context, recipient string, ent
 	}
 	lang := i18n.Resolve(s.hello(ctx).Locale)
 	modelCtx, cancel := context.WithTimeout(ctx, supervisionTriageTimeout)
-	decisions := triageSupervisionWith(modelCtx, s.purposeModelFor("inbox.triage", "supervision_triage"), lang, items)
+	decisions := triageSupervisionWith(modelCtx, s.models().PurposeModelFor("inbox.triage", "supervision_triage"), lang, items)
 	cancel()
 	at := time.Now().UTC()
 	for i, v := range decisions {

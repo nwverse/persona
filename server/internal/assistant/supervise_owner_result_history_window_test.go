@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -20,8 +22,7 @@ import (
 
 type countingOwnerResultStore struct {
 	*ownerResultDurableStore
-	itemCalls   atomic.Int32
-	searchCalls atomic.Int32
+	itemCalls atomic.Int32
 }
 
 func newCountingOwnerResultStore() *countingOwnerResultStore {
@@ -33,17 +34,12 @@ func (s *countingOwnerResultStore) ConversationItems(ctx context.Context, machin
 	return s.ownerResultDurableStore.ConversationItems(ctx, machine, sid, history, from, through, limit, newest)
 }
 
-func (s *countingOwnerResultStore) ConversationItemsContaining(ctx context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
-	s.searchCalls.Add(1)
-	return s.ownerResultDurableStore.ConversationItemsContaining(ctx, machine, sid, history, after, through, needle, limit)
-}
-
 func appendFillerTurns(items []proto.Item, startSeq int, startTS time.Time, count int, prefix string) ([]proto.Item, int) {
 	seq := startSeq
 	for i := range count {
 		ts := startTS.Add(time.Duration(i+1) * time.Second)
 		items = append(items,
-			proto.Item{ID: fmt.Sprintf("%s-u-%d", prefix, i), Seq: seq, TS: ts, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("turn %d", i)},
+			proto.Item{ID: fmt.Sprintf("%s-u-%d", prefix, i), Seq: seq, TS: ts, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("turn %d", i), Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: "conv1", TaskResultTurnID: proto.TaskResultTurnID(fmt.Sprintf("feed_turn_filler_%s_%d", prefix, i))}},
 			proto.Item{ID: fmt.Sprintf("%s-a-%d", prefix, i), Seq: seq + 1, TS: ts.Add(100 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("reply %d", i)},
 			proto.Item{ID: fmt.Sprintf("%s-d-%d", prefix, i), Seq: seq + 2, TS: ts.Add(200 * time.Millisecond), Role: "system", Kind: "turn_duration"},
 		)
@@ -100,7 +96,7 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		items, seq = appendFillerTurns(items, seq, after.Add(10*time.Second), 5, "mid1")
 		// An unrelated intermediate turn with truncated assistant text (outside both tail and target round).
 		items = append(items,
-			proto.Item{ID: "mid-trunc-u", Seq: seq, TS: after.Add(20 * time.Second), Role: "user", Kind: proto.KindText, Text: "other question"},
+			proto.Item{ID: "mid-trunc-u", Seq: seq, TS: after.Add(20 * time.Second), Role: "user", Kind: proto.KindText, Text: "other question", Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: "conv1", TaskResultTurnID: "feed_turn_filler_mid_trunc"}},
 			proto.Item{ID: "mid-trunc-a", Seq: seq + 1, TS: after.Add(21 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "clipped unrelated reply", FullSize: 90000},
 			proto.Item{ID: "mid-trunc-d", Seq: seq + 2, TS: after.Add(22 * time.Second), Role: "system", Kind: "turn_duration"},
 		)
@@ -109,19 +105,15 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		seedDurableConversationSession(t, f, st, "server", todo.Origin, "h1", 200, 0, seq-1, items)
 
 		st.itemCalls.Store(0)
-		st.searchCalls.Store(0)
 		if _, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
 			"verdict": reviewAccepted,
 		})); err != nil {
 			t.Fatalf("visible reply 45 turns earlier must be found and accepted: %v", err)
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
-		if st.searchCalls.Load() != 1 {
-			t.Fatalf("expected 1 targeted durable search call, got %d", st.searchCalls.Load())
-		}
 		// 4 tail pages + 1 targeted forward window read = 5 ConversationItems reads (not linear full-history scan).
-		if got := st.itemCalls.Load(); got > 6 {
-			t.Fatalf("expected bounded targeted durable reads (<=6), got %d", got)
+		if got := st.itemCalls.Load(); got <= conversationAttentionScan || got > 6 {
+			t.Fatalf("expected bounded targeted durable reads (%d<got<=6), got %d", conversationAttentionScan, got)
 		}
 	})
 
@@ -437,14 +429,10 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 		seedDurableConversationSession(t, f, st, "server", todo.Origin, "h1", 210, 0, seq-1, items)
 
 		st.itemCalls.Store(0)
-		st.searchCalls.Store(0)
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
 			"verdict": reviewAccepted,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
-		if st.searchCalls.Load() != 1 {
-			t.Fatalf("expected 1 targeted durable search call, got %d", st.searchCalls.Load())
-		}
 		// Only the 4 tail pages should be read via ConversationItems; durableComplete skips Phase 2B.
 		if got := st.itemCalls.Load(); got != conversationAttentionScan {
 			t.Fatalf("expected exactly %d tail ConversationItems reads on complete durable miss, got %d", conversationAttentionScan, got)

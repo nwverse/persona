@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,15 @@ func (c *codexConn) serve(m codexMessage) {
 	ctx, cancel := context.WithCancel(context.Background())
 	key := string(m.ID)
 	c.mu.Lock()
+	if c.refuseAsks {
+		// The process was atomically detached for a role-change restart: this ask
+		// arrived too late to be answered, so refuse it outright rather than
+		// registering a phone question that the stopping process would abandon.
+		c.mu.Unlock()
+		c.replyError(m.ID, -32000, "codex app-server is stopping")
+		cancel()
+		return
+	}
 	c.asks[key] = cancel
 	c.mu.Unlock()
 	go func() {
@@ -40,6 +50,30 @@ func (c *codexConn) serve(m codexMessage) {
 		}
 		c.reply(m.ID, result)
 	}()
+}
+
+// detachAssistantForRestart checks the process, its work and any required inventory revision at removal.
+func (n *Node) detachAssistantForRestart(p *assistantProc, tasksRevision *uint64, recovering bool) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n.procs[p.id] != p || p.compacting || p.manual || p.releaseCompaction || slices.ContainsFunc(p.written, p.holdsLocked) ||
+		tasksRevision != nil && (p.tasksRevision != *tasksRevision || !p.tasksEmptyLocked()) {
+		return false
+	}
+	c := p.cx
+	if c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.asks) > 0 || p.reading.Load() > 0 || !recovering && (c.turnID != "" || p.busy) {
+			return false
+		}
+		c.refuseAsks = true
+	}
+	p.invalidateUpdateTasksLocked()
+	n.takeAssistantLocked(p.id)
+	return true
 }
 
 // codexRequest is the union of the request params the node reads.
@@ -120,8 +154,14 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		c.mu.Lock()
 		paths := c.files[r.ItemID]
 		c.mu.Unlock()
-		// Writing its memory is unasked, like Claude's auto-memory (not in plan mode, which writes nothing).
-		if mode == proto.ModeBypass || mode == "acceptEdits" || (mode != "plan" && r.GrantRoot == "" && allUnder(paths, cwd, c.memDir)) {
+		if p.origin == originInbox || n.assistantOrigin(p.id) == originInbox {
+			if n.codexPathsTouchSharedMemory(paths, r.GrantRoot, cwd, p.cwd) {
+				c.tellModel(inboxMemoryWriteRefusal)
+				return map[string]any{"decision": "decline"}, nil
+			}
+		}
+		// Writing its memory is unasked, like Claude's auto-memory (not in read-only/plan mode, which writes nothing).
+		if mode == proto.ModeBypass || mode == "acceptEdits" || (!codexModeIsReadOnly(mode) && r.GrantRoot == "" && allUnder(paths, cwd, c.memDir)) {
 			return map[string]any{"decision": "accept"}, nil
 		}
 		ix.ToolName = "Edit"

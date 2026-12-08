@@ -42,11 +42,13 @@ import type { Interaction } from "../../../lib/types";
 import { toast } from "../../../ui/atoms";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { consumeBoardDirectionGroups, consumeBoardStatusGroups, isBoardOpen } from "../board-consumer";
+import { consumeBoardDue, useDueBoundary, type TodoDueSection } from "../due-groups";
 import { categoryLabel, groupTodoCategories, type TodoCategory, type TodoCategorySettings } from "../categories/todo-categories";
 import { loadOlderClosed } from "../closed-history";
 import { drawnFromView, openAsDrawn } from "../model/view-triage";
 import { pref, setPref, useTodoPreference } from "../preferences";
 import { consumeBoardProjectGroups, groupTodosByProject, type TodoProjectGroup } from "../project-groups";
+import { useTodoSearchNotes } from "../todo-reads";
 
 import type { useTodoProjection } from "../useTodoProjection";
 import { filterLabel, kindFilterLabel, sectionSize } from "./list-labels";
@@ -70,7 +72,7 @@ type CompletedDirectionBucket = {
 
 /** The grouping saved in this browser; status for none or an unknown one. */
 function todoGrouping(saved: string | null): TodoGrouping {
-  return saved === "folder" || saved === "direction" || saved === "request" || saved === "category" ? saved : "status";
+  return saved === "folder" || saved === "direction" || saved === "request" || saved === "category" || saved === "due" ? saved : "status";
 }
 
 export function useTodoList({
@@ -89,11 +91,12 @@ export function useTodoList({
   categorySettings?: TodoCategorySettings;
 }) {
   const {
-    tick, restored, restoreTodo, superseded, foldChildren, todosById, windowTodos, historyTodos,
+    tick, restored, restoreTodo, superseded, supersededTargets, foldChildren, todosById, windowTodos, historyTodos,
     sectionOf, serverBoard, projectedNeeds, needs, projectName, directionTree, leaderTitles,
     directionLabel, resolveDirection, fromView,
   } = projection;
   const [search, setSearch] = useState("");
+  const searchNotes = useTodoSearchNotes(todos, search.trim().length > 0);
   const [retrying, setRetrying] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const [doneDirectionFilter, setDoneDirectionFilter] = useTodoPreference(`persona.todos.doneDirection:${repositoryManager}`, (value) => value);
@@ -106,8 +109,8 @@ export function useTodoList({
   // the same row views below), so the rows and sections it did not touch skip their render.
   const views = useSteady(
     useMemo(
-      () => todoRowViews(todos, lookup, interactions, sectionOf, needs, todosV2 ? projectName : undefined, resolveDirection, !!serverBoard),
-      [todos, lookup, interactions, sectionOf, needs, todosV2, projectName, resolveDirection, serverBoard],
+      () => todoRowViews(todos, lookup, interactions, sectionOf, needs, todosV2 ? projectName : undefined, resolveDirection, !!serverBoard, supersededTargets),
+      [todos, lookup, interactions, sectionOf, needs, todosV2, projectName, resolveDirection, serverBoard, supersededTargets],
     ),
     steadyViews,
   );
@@ -195,7 +198,7 @@ export function useTodoList({
     if (!q) return true;
     if (
       td.title.toLowerCase().includes(q) ||
-      (td.notes ?? "").toLowerCase().includes(q) ||
+      searchNotes(td).toLowerCase().includes(q) ||
       (responsibleOf(td)?.name.toLowerCase().includes(q) ?? false)
     ) {
       return true;
@@ -271,7 +274,7 @@ export function useTodoList({
   // directly without re-running client triage, wait-group ordering, or goal-folding heuristics.
   const boardStatus = useMemo(
     () => (serverBoard ? consumeBoardStatusGroups(windowTodos, serverBoard, hasAnyFilter ? filterTodo : undefined, historyTodos, sectionOf) : undefined),
-    [serverBoard, windowTodos, historyTodos, sectionOf, hasAnyFilter, search, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, tick, staleContext, only],
+    [serverBoard, windowTodos, historyTodos, sectionOf, hasAnyFilter, search, searchNotes, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, tick, staleContext, only],
   );
   const triaged = useMemo(
     () => {
@@ -279,7 +282,7 @@ export function useTodoList({
       const r = orderWaitGroups(triageTodos(todos.filter(filterTodo), lookup, Date.now(), restored, { superseded }), Date.now());
       return fromView ? drawnFromView(r, Date.now(), restored) : r;
     },
-    [boardStatus, todos, lookup, restored, search, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, superseded, tick, fromView, staleContext, only],
+    [boardStatus, todos, lookup, restored, search, searchNotes, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, superseded, tick, fromView, staleContext, only],
   );
   // Under todos_v2 (#14661), fold non-urgent `part_of` child tasks under their top-level parent goal while surfacing
   // `needs_you` / active-ask child blockers in `waiting`; when server `board` is present, reuse its folding directly.
@@ -372,7 +375,12 @@ export function useTodoList({
   const byRequest = useMemo(() => hasRequestPieces(todos), [todos]);
   const requestGone = chosenGrouping === "request" && todosLoaded && !byRequest;
   const categoryGone = chosenGrouping === "category" && categories.length === 0;
-  const grouping: TodoGrouping = (chosenGrouping === "direction" && !byDirection && !directionPending) || requestGone || categoryGone ? "status" : chosenGrouping;
+  // "By due date" (#19376): the hub's Overdue / Today / Later buckets, offered while the board carries them (todos_v2);
+  // an older hub sends none, so the list goes by status and the choice is kept for a hub that does.
+  const boardDue = todosV2 ? serverBoard?.due : undefined;
+  const byDue = Boolean(boardDue);
+  const dueGone = chosenGrouping === "due" && !byDue;
+  const grouping: TodoGrouping = (chosenGrouping === "direction" && !byDirection && !directionPending) || requestGone || categoryGone || dueGone ? "status" : chosenGrouping;
   const byStatus = grouping === "status";
   const categoryGroups = useSteady(useMemo(() => grouping === "category"
     ? groupTodoCategories(sortTodosForList(filteredUncompleted, listSort), categories, placed.row)
@@ -385,6 +393,20 @@ export function useTodoList({
   );
   // "By request": the requests graph takes the page's width, and the detail opens beside it only once a piece is picked
   const requestMode = grouping === "request";
+  // By due date: the hub's buckets in its order with its counts; a search or a filter only hides rows (due-groups.ts).
+  // Empty buckets are not drawn. The list reads the board again when the hub says a to-do next changes bucket.
+  const dueSections = useMemo(
+    (): TodoDueSection[] => (grouping === "due" && boardDue
+      ? consumeBoardDue(boardDue, todosById, hasAnyFilter ? filterTodo : undefined).filter((sec) => sec.todos.length > 0)
+      : []),
+    [grouping, boardDue, todosById, hasAnyFilter, search, searchNotes, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, tick, staleContext, only],
+  );
+  const dueSectionViews = useSteady(
+    useMemo((): ReadonlyMap<string, TodoRowView[]> => new Map(dueSections.map((sec) => [sec.key, sec.todos.map((td) => views.get(td.id)!)])), [dueSections, views]),
+    steadyLists,
+  );
+  const readDueBoundary = useCallback(() => { void refreshTodos(); }, []);
+  useDueBoundary(grouping === "due" ? boardDue?.next_boundary : undefined, readDueBoundary);
 
   // The tree lists only open to-dos (server/internal/assistant/direction_tree.go, the same countsAsOpen rule), so a
   // direction holds the open ones it lists: one ticked here leaves at once, not when the tree's push comes.
@@ -417,7 +439,7 @@ export function useTodoList({
     }
     if (!todosV2 || listSort === "recent") return sections;
     return sections.map((sec) => ({ ...sec, todos: sortTodosForList(sec.todos, listSort) }));
-  }, [grouping, byDirection, serverBoard, windowTodos, hasAnyFilter, search, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, tick, staleContext, hasTreeDirections, directionTree, filteredUncompleted, placed, todosV2, leaderTitles, directionLabel, listSort, only]);
+  }, [grouping, byDirection, serverBoard, windowTodos, hasAnyFilter, search, searchNotes, listFilter, effectiveKindFilter, matchesCategory, activeBlocker, tick, staleContext, hasTreeDirections, directionTree, filteredUncompleted, placed, todosV2, leaderTitles, directionLabel, listSort, only]);
   // Group completed to-dos by effective direction under todos_v2 By-direction view (#17181).
   const completedDirectionBuckets = useMemo((): CompletedDirectionBucket[] => {
     if (!todosV2 || grouping !== "direction") return [];
@@ -532,6 +554,11 @@ export function useTodoList({
   // last day, accepted, deployed, inactive), which the tree never lists, in their status sections, as Android does
   // (`DirectionTree.todoRows`), so a to-do ticked here moves to Just finished rather than out of the list.
   const directionRest = useMemo(() => {
+    if (grouping === "due") {
+      // Someday is not open, so no bucket lists it: it stays below the buckets, folded, as under By direction
+      const shelved = sortTriageGroups(displayTriaged.sections.shelved, listSort);
+      return shelved.length > 0 ? [{ sec: "shelved" as const, groups: shelved }] : [];
+    }
     if (grouping !== "direction" || !byDirection) return [];
     if (serverBoard) {
       const shelved = sortTriageGroups(displayTriaged.sections.shelved, listSort);
@@ -560,7 +587,7 @@ export function useTodoList({
         ? searched.filter((td) => projectedNeeds.has(td.id) && !shown(td)).length
         : hiddenWaiting(searched, shown, lookup, Date.now(), restored, superseded);
     },
-    [todos, lookup, restored, search, listFilter, effectiveKindFilter, matchesCategory, superseded, tick, staleContext, projectedNeeds, activeBlocker, hasNonSearchFilter, only],
+    [todos, lookup, restored, search, searchNotes, listFilter, effectiveKindFilter, matchesCategory, superseded, tick, staleContext, projectedNeeds, activeBlocker, hasNonSearchFilter, only],
   );
   const activeFilterSummary = useMemo(
     () =>
@@ -615,7 +642,7 @@ export function useTodoList({
   }, [hasAnyFilter, clearSearchAndFilters, grouping]);
   const filterCounts = useMemo(
     () => listFilterCounts(todos.filter((td) => matchesSearch(td) && matchesKindFilter(td, effectiveKindFilter) && matchesCategory(td)), tick, undefined, staleContext),
-    [todos, search, effectiveKindFilter, matchesCategory, tick, staleContext],
+    [todos, search, searchNotes, effectiveKindFilter, matchesCategory, tick, staleContext],
   );
   const onRestore = useCallback(
     (id: string) => {
@@ -637,7 +664,7 @@ export function useTodoList({
 
   const calendarTodos = useMemo(
     () => (todosV2 ? todos.filter((td) => matchesKindFilter(td, effectiveKindFilter) && matchesSearch(td)) : todos),
-    [todosV2, todos, effectiveKindFilter, search, todosById, directionLabel, resolveDirection, projectName],
+    [todosV2, todos, effectiveKindFilter, search, searchNotes, todosById, directionLabel, resolveDirection, projectName],
   );
 
   // The wide list opens its first visible row if the URL and local selection specify none.
@@ -650,8 +677,9 @@ export function useTodoList({
     // by 常驻: the first row shown (a direction's, else an unfolded status section's below them), else history
     if (grouping === "direction") return directionSections[0]?.todos[0] ?? directionRest.find((s) => !FOLDED_SECTIONS.has(s.sec))?.groups[0].lead ?? filteredCompleted[0] ?? filteredCancelled[0];
     if (grouping === "category") return categoryGroups[0]?.todos[0] ?? filteredCompleted[0] ?? filteredCancelled[0];
+    if (grouping === "due") return dueSections[0]?.todos[0] ?? filteredCompleted[0] ?? filteredCancelled[0];
     return filteredUncompleted[0] ?? filteredCompleted[0] ?? filteredCancelled[0];
-  }, [byStatus, statusSectionOrder, todosV2, displayTriaged, tick, grouping, directionSections, directionRest, categoryGroups, filteredUncompleted, filteredCompleted, filteredCancelled]);
+  }, [byStatus, statusSectionOrder, todosV2, displayTriaged, tick, grouping, directionSections, directionRest, categoryGroups, dueSections, filteredUncompleted, filteredCompleted, filteredCancelled]);
 
   const clearBlockerFor = useCallback((id: string) => {
     if (activeBlocker && !activeBlocker.todo_ids.includes(id)) {
@@ -663,11 +691,11 @@ export function useTodoList({
   return {
     search, setSearch, listFilter, listSort, chooseFilter, chooseSort, filterCounts, effectiveKindFilter, setKindFilter,
     categories, categoryFilter, setCategoryFilter,
-    grouping, chosenGrouping, setGrouping, byStatus, byDirection, byRequest, directionPending, requestMode,
+    grouping, chosenGrouping, setGrouping, byStatus, byDirection, byRequest, byDue, directionPending, requestMode,
     hasSearch, hasAnyFilter, hasNonSearchFilter, sharedBlockers, visibleTodoIds, activeBlocker, setSelectedBlockerKey, clearBlockerFor,
     clearAllFilters, clearSearchAndFilters, hiddenWaitingCount, activeFilterSummary,
     triageAll, headerNeedsYouCount, globalNeedsYouTodos, jumpToNeedsYou, displayTriaged, statusSectionOrder, boardStatus, views, goalFold, onRestore,
-    filteredUncompleted, filteredCompleted, filteredCancelled, groupSections, sectionViews,
+    filteredUncompleted, filteredCompleted, filteredCancelled, groupSections, sectionViews, dueSections, dueSectionViews,
     directionSections, directionRest, directionUnlisted, completedCountByDirection, reviewDirectionCompleted,
     closedHistory, hasOlderClosed, hasCompleted, completedCount, cancelledCount, doneOpen, cancelledOpen,
     directionDoneFold, doneFoldRef, setDoneDirectionOpen, setShowDone, setShowCancelled,

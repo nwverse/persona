@@ -7,8 +7,10 @@ import type { Todo } from "../../lib/todos";
 import { normalizedPR } from "../../lib/todos";
 import { openPanel } from "../../lib/panel";
 import { mediaKindOf, replyPaths } from "../../lib/turns";
+import { cx } from "../../ui/atoms";
 import { ReplyFiles } from "../chat/FileCards";
 import { AcceptanceEvidence, evidenceURL } from "./AcceptanceEvidence";
+import { todoWithDetail, useTodoDetail } from "../../features/todos/todo-reads";
 
 function uniqueArtifacts(all: CriterionArtifact[]): CriterionArtifact[] {
   const products = new Map<string, CriterionArtifact>();
@@ -34,7 +36,9 @@ export function closingLinks(text: string): CriterionArtifact[] {
 }
 
 /** Render only task-bound products, never final prose as a verdict or a live PR observation. */
-export default function TaskDeliverables({ todo }: { todo: Todo }) {
+export default function TaskDeliverables({ todo: row, preview = false }: { todo: Todo; preview?: boolean }) {
+  const detail = useTodoDetail(row.id, row.manager);
+  const todo = todoWithDetail(row, detail);
   const registered = registeredTaskArtifacts(todo);
   const complete = registered.some((a) => a.kind === "file") && registered.some((a) => a.kind === "image");
   const [closing, setClosing] = useState<{ key: string; value: TodoDeliverables }>();
@@ -67,10 +71,10 @@ export default function TaskDeliverables({ todo }: { todo: Todo }) {
   const media = [...shown.filter((a) => a.kind === "file" || a.kind === "image"), ...images];
   const links = shown.filter((a) => a.kind !== "file" && a.kind !== "image");
   if (!shown.length && !files.length && !images.length) return null;
-  return <section data-task-deliverables className="mt-2 flex min-w-0 flex-col gap-1.5 text-meta">
+  return <section data-task-deliverables className={cx("flex min-w-0 flex-col gap-1.5 text-meta", !preview && "mt-2")}>
     <h4 className="font-medium text-ink-2">{t("todos.deliverables_title")}</h4>
     {files.map(({source,text}) => <ReplyFiles key={`${source.machine_id}/${source.session_id}`} text={text} mid={source.machine_id} cwd={source.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: source.machine_id, path: file.path, readOnly: true })} />)}
-    <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: media }} />
-    <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: links }} />
+    {(!preview || media.length > 0) && <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: media }} preview={preview ? "media" : undefined} />}
+    {(!preview || links.length > 0) && <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: links }} preview={preview ? "links" : undefined} />}
   </section>;
 }

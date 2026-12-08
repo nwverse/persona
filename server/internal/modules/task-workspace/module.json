@@ -6,8 +6,10 @@
   "default": "off",
   "title": "Task Workspace",
   "feature": "module.task-workspace",
+  "settings": ["assistant.progress_away_hours", "assistant.owner_words_triage_enabled"],
   "hub_routes": [
     "GET /api/v1/modules/task-workspace/board",
+    "GET /api/v1/modules/task-workspace/history",
     "GET /api/v1/modules/task-workspace/health",
     "GET /api/v1/modules/task-workspace/capabilities",
     "GET /api/v1/modules/task-workspace/directions",
@@ -16,14 +18,6 @@
     "PUT /api/v1/modules/task-workspace/directions/{id}/name",
     "PUT /api/v1/modules/task-workspace/directions/{id}/notes",
     "POST /api/v1/modules/task-workspace/directions/{id}/end",
-    "GET /api/v1/modules/task-workspace/repositories",
-    "GET /api/v1/modules/task-workspace/repositories/{id}",
-    "GET /api/v1/modules/task-workspace/repositories/providers",
-    "POST /api/v1/modules/task-workspace/repositories/preview",
-    "POST /api/v1/modules/task-workspace/repositories",
-    "PUT /api/v1/modules/task-workspace/repositories/{id}",
-    "DELETE /api/v1/modules/task-workspace/repositories/{id}",
-    "POST /api/v1/modules/task-workspace/repositories/{id}/restore",
     "GET /api/v1/modules/task-workspace/workspace-profiles",
     "PUT /api/v1/modules/task-workspace/workspace-profiles",
     "GET /api/v1/modules/task-workspace/attention-prefs",
@@ -39,11 +33,15 @@
     "POST /api/v1/modules/task-workspace/decisions/batch",
     "POST /api/v1/modules/task-workspace/reorganize",
     "POST /api/v1/modules/task-workspace/retitle",
-    "GET /api/v1/modules/task-workspace/tasks/{id}/trace"
+    "GET /api/v1/modules/task-workspace/tasks/{id}/trace",
+    "POST /api/v1/modules/task-workspace/progress",
+    "POST /api/v1/modules/task-workspace/triage/window",
+    "GET /api/v1/modules/task-workspace/triage/window",
+    "POST /api/v1/modules/task-workspace/triage/corrections"
   ],
+  "background_jobs": ["owner-words-triage", "owner-words-progress"],
   "mcp_tools": [
     "workspace_directions",
-    "workspace_repositories",
     "workspace_profiles",
     "workspace_attention_prefs",
     "workspace_hierarchy_get",
@@ -56,6 +54,10 @@
     "workspace_decisions_batch",
     "workspace_reorganize",
     "workspace_retitle",
-    "workspace_task_trace"
+    "workspace_task_trace",
+    "workspace_progress",
+    "workspace_progress_read",
+    "workspace_progress_write",
+    "workspace_progress_done"
   ]
 }

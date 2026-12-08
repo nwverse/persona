@@ -10,6 +10,7 @@ import {
 } from "../../lib/recovery";
 import { t } from "../../i18n";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../ui/atoms";
+import { Disclosure } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { Group, Pill, Row, RowFailed, SettingsHint } from "./SettingsParts";
 
@@ -65,7 +66,7 @@ export function RecoverySettings({ onBack }: { onBack: () => void }) {
   const limited = overview && (overview.discovery.state !== "supported" || overview.capabilities.create.state === "unsupported" || overview.capabilities.verify.state === "unsupported");
   return (
     <div data-recovery-page>
-      <div className="mb-4 flex items-center gap-2 px-1">
+      <div id="hub-recovery" className="mb-4 flex items-center gap-2 px-1">
         <IconButton icon="chevronLeft" label={t("settings-recovery.back")} onClick={onBack} />
         <h2 className="min-w-0 truncate text-card-title font-semibold text-ink">{t("settings-recovery.title")}</h2>
       </div>
@@ -185,14 +186,13 @@ function CheckResult({ check }: { check: RecoveryCheck }) {
         </div>
       </div>
       {check.report && (
-        <details className="mt-1.5 text-submeta text-ink-3">
-          <summary className="cursor-pointer text-accent-ink">{t("settings-recovery.inspection_details")}</summary>
-          <dl className="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        <Disclosure className="mt-1.5 text-submeta text-ink-3">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
             <dt>{t("settings-recovery.created")}</dt><dd>{ago(check.report.created_at)}</dd>
             <dt>{t("settings-recovery.archive")}</dt><dd>{bytes(check.report.archive_bytes)}</dd>
             <dt>{t("settings-recovery.knowledge")}</dt><dd>{knowledgeState(check.report.knowledge_base.state)}</dd>
           </dl>
-        </details>
+        </Disclosure>
       )}
     </div>
   );

@@ -6,7 +6,9 @@ import { machineWithHub } from "./mesh";
 import { isPinned, type AgentPins } from "./pins";
 import { plainMarkdown } from "./plain-markdown";
 import { requestHome, requestHomeMachine } from "./child-sessions";
+import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters } from "./agent-list-filters";
 import type { AgentState, Interaction, Machine, Session } from "./types";
+import { spaceLabel } from "./space-name";
 
 export type SearchScope = "all" | "title" | "conversation" | "user" | "assistant" | "errors";
 
@@ -34,16 +36,8 @@ export interface AgentDimensionFilters {
   customPlanCode?: string;
 }
 
-export const DEFAULT_DIMENSION_FILTERS: AgentDimensionFilters = {
-  query: "",
-  scope: "all",
-  harnesses: [],
-  projects: [],
-  models: [],
-  machines: [],
-  pinnedOnly: false,
-  searchAsCode: false,
-};
+// Where the first screen reads them (lib/agent-list-filters.ts), so it does not load these rules.
+export { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters };
 
 export interface FacetOption {
   id: string;
@@ -147,11 +141,12 @@ function matchesHarness(id: string, target: string, label = id): boolean {
   return target === "trae" || target === "traex" ? id === target : id.includes(target) || label.includes(target);
 }
 
-/** Normalized project name for a session (from repo_root, space_name, workspace_cwd, or cwd). */
+/** Normalized project name for a session (from repo_root, its space's name as drawn, workspace_cwd, or cwd). */
 export function sessionProjectName(s: Session): string {
   const repo = baseName(s.repo_root);
   if (repo) return repo;
-  if (s.space_name?.trim()) return s.space_name.trim();
+  const space = spaceLabel(s)?.trim();
+  if (space) return space;
   const ws = baseName(s.workspace_cwd);
   if (ws) return ws;
   return baseName(s.cwd) || "";
@@ -356,13 +351,13 @@ export function scopeHaystacks(s: Session, scope: SearchScope, ctx: EvalContext)
   const errText = [s.start_error, s.turn_error, failureReason(s), s.attention_reason, s.work?.phase === "blocked" ? s.work.line : ""]
     .filter(Boolean)
     .join(" · ");
-  const meta = [s.cwd, s.repo_root, s.branch, s.space_name, s.slot_name, searchableHarnessLabel(s), sessionModelId(s), s.activity]
+  const meta = [s.cwd, s.repo_root, s.branch, spaceLabel(s), s.slot_name, searchableHarnessLabel(s), sessionModelId(s), s.activity]
     .filter(Boolean)
     .join(" · ");
 
   switch (scope) {
     case "title":
-      return [{ role: "title", text: [title, s.space_name, s.slot_name].filter(Boolean).join(" · ") }];
+      return [{ role: "title", text: [title, spaceLabel(s), s.slot_name].filter(Boolean).join(" · ") }];
     case "conversation":
       return [
         { role: "title", text: title },
@@ -659,22 +654,6 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
   if (/\bs\.isPinned\b/.test(code) && !record.isPinned) return false;
   if (/\bs\.hasErrors\b/.test(code) && !record.hasErrors) return false;
   return true;
-}
-
-/** Whether any dimension filter, search query, scope, or Search-as-Code mode is currently active. */
-export function hasActiveDimensionFilters(f: AgentDimensionFilters): boolean {
-  return Boolean(
-    f.query.trim() ||
-      f.scope !== "all" ||
-      f.harnesses.length > 0 ||
-      f.projects.length > 0 ||
-      f.models.length > 0 ||
-      f.machines.length > 0 ||
-      f.pinnedOnly ||
-      f.since ||
-      f.searchAsCode ||
-      f.customPlanCode?.trim(),
-  );
 }
 
 /** Apply all orthogonal dimension filters, search scope, inline operators, and Search-as-Code predicates to `sessions`. */

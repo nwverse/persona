@@ -3,7 +3,7 @@
 // state name again or brings back one of the old variants (Waiting for you / In progress / To review / Mark all as read…).
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import { markAllSeenLabel, STATE_LABEL, stateCount, stateName, waitName, waitSummary, type StateName, type WaitReason, type LegacyWaitReason } from "./state-labels";
 
@@ -11,16 +11,20 @@ const ZH = join(__dirname, "../i18n/locales/zh-Hans");
 
 /** The names only an agent's or a task's state has (lib-state-labels.json). Done, Unknown, Interrupted… also name other
  *  things (a tool call, a project, a CI check), so they are not checked. */
-const NAMES = ["需要你", "工作中", "完成未看", "已看", "未运行", "待唤醒", "待你回复", "刚做完待看", "待跟进", "全部标为已看",
-  // what a waiting task waits on (#11090): 等你 is in OLD, as a page's own word for Needs you
+const NAMES = ["需要你", "完成未看", "已看", "未运行", "待唤醒", "待你回复", "刚做完待看", "待跟进", "全部标为已看",
   "等前置任务", "等合入 / 部署", "等外部", "等后台任务", "等自动重试", "暂停中（不需要你）"];
 
 /** Names a page used before #3415 for one of those states. */
-const OLD = ["等你", "在做", "待查看", "做完", "做完了", "做完了，还没看", "停着", "等你处理", "需要你处理", "正在工作", "待回答", "全部标为已读"];
+const OLD = ["等你", "在等你", "在做", "工作中", "待查看", "做完", "做完了", "做完了，还没看", "停着", "等你处理", "需要你处理", "正在工作", "待回答", "全部标为已读"];
 
 /** The same word meaning something else: an inbox item's tier, or a task waiting for its owner (#5732).
  *  (A file marked viewed in a code review says 已查看, #6072.) */
-const OTHER_MEANING = new Set(["lib-inbox.tier_action", "todos.section_waiting"]);
+const OTHER_MEANING = new Set([
+  "lib-inbox.tier_action", "todos.section_waiting", "chat-navrail.mark_needs_you",
+  "chat-navrail.filter_needs_you", "chat-sessionoverview.status_needs_you", "conversation-topics.todo_needs_you",
+  "sidebar.subagents_need_you", "spatial.agents_state_needs_you", "tasks-core.filter_needs_you", "tasks-core.phase_needs_you",
+  "tasks-core.section_ask",
+]);
 
 function others(): [string, string][] {
   const out: [string, string][] = [];
@@ -35,14 +39,14 @@ describe("state names", () => {
   beforeAll(() => initI18n("zh-Hans"));
 
   it("are the docs/protocol/i18n.md glossary's", () => {
-    expect(STATE_LABEL).toEqual({ error: "出错", done: "已完成", needs_you: "需要你", working: "工作中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知" });
+    expect(STATE_LABEL).toEqual({ error: "出错", done: "已完成", needs_you: "需要你", working: "进行中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知" });
     const names: Record<StateName, string> = {
-      error: "出错", needs_you: "需要你", working: "工作中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知",
-      waiting: "待唤醒", bg_waiting: "后台等待中", awaits_reply: "待你回复", just_finished: "刚做完待看", done: "已完成", interrupted: "已中断", follow_up: "待跟进", not_started: "未开始", failed: "启动失败",
+      error: "出错", needs_you: "需要你", working: "进行中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知",
+      waiting: "待唤醒", bg_waiting: "后台等待中", awaits_reply: "待你回复", just_finished: "刚做完待看", done: "已完成", interrupted: "已中断", follow_up: "待跟进", not_started: "未开始", queued: "排队中", failed: "启动失败",
     };
     for (const [s, name] of Object.entries(names)) expect(stateName(s as StateName)).toBe(name);
     const waits: Record<LegacyWaitReason, string> = {
-      owner: "等你", prerequisite: "等前置任务", delivery: "等合入 / 部署", external: "等外部", background: "等后台任务", retry: "等自动重试", unknown: "暂停中（不需要你）",
+      owner: "需要你", prerequisite: "等前置任务", delivery: "等合入 / 部署", external: "等外部", background: "等后台任务", retry: "等自动重试", unknown: "暂停中（不需要你）",
     };
     for (const [r, name] of Object.entries(waits)) expect(waitName(r as WaitReason)).toBe(name);
     expect(stateCount("needs_you", 2)).toBe("2 个需要你");
@@ -68,6 +72,17 @@ describe("state names", () => {
 
 describe("waitSummary natural copy across locales", () => {
   const NOW = new Date("2026-11-17T12:00:00Z").getTime();
+
+  // Dates format in the system's locale when it is in the interface language (formatLocale), and in the node
+  // environment Node's navigator reports the process locale: an en-AU or en-GB machine wrote "8 Dec", not "Dec 8".
+  // Pin a US English system so the expected words don't depend on the machine running the test. The local wall-clock
+  // inputs ("2026-12-08 00:06") print the same in every time zone.
+  beforeEach(() => {
+    vi.stubGlobal("navigator", { language: "en-US", languages: ["en-US"] });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it("renders natural, non-mechanical summaries across zh-Hans, en, and ja", async () => {
     try {

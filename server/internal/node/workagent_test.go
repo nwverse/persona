@@ -11,12 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A work agent (pi, the Cursor CLI, the Antigravity CLI) starts in a herdr pane with the model the start names, and
 // herdr is told which agent it is. The first message is not an argument of the command. pi also gets --approve: nobody is
 // at the pane to answer its project Trust prompt (#9462).
 func TestWorkAgentStartTypesTheModel(t *testing.T) {
+	testkit.Slow(t, "waits out the 1 s abandoned-start wait in each case")
 	for _, tc := range []struct{ kind, program, model, mode, want string }{
 		{piAgent, "pi", "ag-chat/cursor/grok-4.7", "", "HERDR_AGENT=pi pi --model ag-chat/cursor/grok-4.7 --approve"},
 		{cursorAgent, "cursor-agent", "cursor/grok-4.7", "", "HERDR_AGENT=cursor cursor-agent --model cursor/grok-4.7"},
@@ -491,7 +493,7 @@ func TestSessionStartPiUsesTheWorkAgent(t *testing.T) {
 }
 
 // The hub decides what to do with a permission mode or effort by proto.WorkAgentTypes and proto.NoModeAgentTypes
-// (assistant/launcher_modes.go, #7559): it drops them for the agents a start goes through without (work agents) and
+// (assistant/models/launcher_modes.go, #7559): it drops them for the agents a start goes through without (work agents) and
 // refuses unsupported choices. TRAE CLI keeps an effort even though it takes no Persona permission mode.
 func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 	kinds := []string{piAgent, cursorAgent, agyAgent, traexAgent, ompAgent}

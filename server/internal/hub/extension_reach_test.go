@@ -124,6 +124,7 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"A's card choice", "POST", "/api/v1/interactions/ix_a/choose", `{"option":0,"rev":"old"}`, nil},
 		{"A's conversation's feed", "GET", "/api/v1/assistant/conversations/conv-a/feed", "", nil},
 		{"A's conversation's stop", "POST", "/api/v1/assistant/conversations/conv-a/stop", "", nil},
+		{"A's conversation's quiet-messages", "POST", "/api/v1/assistant/conversations/conv-a/quiet-messages", `{"text":"note"}`, nil},
 		{"an agent on A's machine (body)", "POST", "/api/v1/sessions", `{"machine_id":"ma","cwd":"/tmp","prompt":"B's prompt"}`, nil},
 		{"A's session resumed (body)", "POST", "/api/v1/sessions", `{"machine_id":"ma","resume_session_id":"s3","cwd":"/tmp"}`, nil},
 		{"the sessions of ma (query)", "GET", "/api/v1/sessions?machine_id=ma", "", nil},
@@ -424,6 +425,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/inbox/{id}/task-link/recheck": "manager", "POST /api/v1/inbox/{id}/retry": "manager", // relayed like done (inboxRoutesRelayed)
 		"PUT /api/v1/inbox/{id}/parent": "manager", "GET /api/v1/inbox/tree/{kind}/{id...}": "manager",
 		"PUT /api/v1/inbox/{id}/folder": "manager", "GET /api/v1/inbox/folders": "manager", "PUT /api/v1/inbox/folders": "manager",
+		"GET /api/v1/inbox/groups": "manager",
 		"POST /api/v1/inbox/mutes": "manager", "DELETE /api/v1/inbox/mutes/{id}": "manager", "POST /api/v1/inbox/policies": "manager",
 		"PATCH /api/v1/inbox/policies/{id}": "manager", "DELETE /api/v1/inbox/policies/{id}": "manager", "POST /api/v1/inbox/refresh": "manager",
 		"GET /api/v1/sessions/archived":                              "own+body",
@@ -480,14 +482,15 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant/entries":      "manager", // TestAssistantEntriesStayOnTokenManager
 		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every
 		// assistant route; no selector reaches another manager's.
-		"GET /api/v1/assistant/health/archive/changes":      "manager",
-		"GET /api/v1/assistant/health/archive/samples":      "manager",
-		"GET /api/v1/assistant/health/archive/status":       "manager",
-		"GET /api/v1/assistant/health/archive/settings":     "manager",
-		"GET /api/v1/assistant/health/archive/batches/{id}": "manager",
-		"POST /api/v1/assistant/conversations":              "manager",
-		"GET /api/v1/assistant/conversations/{id}/feed":     "path",
-		"POST /api/v1/assistant/conversations/{id}/stop":    "path",
+		"GET /api/v1/assistant/health/archive/changes":             "manager",
+		"GET /api/v1/assistant/health/archive/samples":             "manager",
+		"GET /api/v1/assistant/health/archive/status":              "manager",
+		"GET /api/v1/assistant/health/archive/settings":            "manager",
+		"GET /api/v1/assistant/health/archive/batches/{id}":        "manager",
+		"POST /api/v1/assistant/conversations":                     "manager",
+		"GET /api/v1/assistant/conversations/{id}/feed":            "path",
+		"POST /api/v1/assistant/conversations/{id}/stop":           "path",
+		"POST /api/v1/assistant/conversations/{id}/quiet-messages": "path",
 		// The token manager owns the Spaces routes; category routes additionally follow the conversation in their path.
 		"GET /api/v1/assistant/tracks": "manager", "POST /api/v1/assistant/tracks": "manager",
 		"PUT /api/v1/assistant/tracks/{slug}": "manager", "GET /api/v1/assistant/track-kinds": "manager",
@@ -502,6 +505,8 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/assistant/leaders":                                    "manager",
 		"POST /api/v1/assistant/directions":                                "manager", // create validates an optional body Agent against this manager
 		"POST /api/v1/assistant/directions/{id}/progress":                  "manager", // current-direction membership is manager-owned
+		"GET /api/v1/assistant/directions/{id}":                            "manager", // single-direction read stays on the extension's manager
+		"PUT /api/v1/assistant/sessions/{mid}/{sid}/direction":             "path",    // filing names mid in the path (extensionReach) and stays on the extension's manager
 		"GET /api/v1/assistant/dispatch-policy":                            "manager",
 		"PUT /api/v1/assistant/dispatch-policy":                            "manager",
 		"GET /api/v1/assistant/dispatch-guard":                             "manager",

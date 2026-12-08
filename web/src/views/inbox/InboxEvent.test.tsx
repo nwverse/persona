@@ -31,6 +31,7 @@ vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   api: (path: string, init?: { method?: string; json?: unknown; headers?: unknown }) => {
     calls.list.push({ path, method: init?.method, json: init?.json, headers: init?.headers });
+    if (path === "/managers" && currentRoster()) return Promise.resolve(currentRoster());
     if (path.startsWith("/inbox?")) return Promise.resolve({ items: calls.items });
     if (/^\/inbox\/[^/]+$/.test(path)) return Promise.resolve(calls.detail);
     if (path === "/mail/accounts") return Promise.resolve({ accounts: [] });
@@ -54,7 +55,8 @@ vi.mock("../../lib/extension-slots", () => ({ useInboxItemPlace: () => undefined
 vi.mock("../../lib/translate", () => ({ useTranslatePrefs: () => ({ enabled: false }), hubTranslation: () => undefined, translatesChat: () => false, translatesMail: () => false, languageName: () => "" }));
 
 import type { InboxItem } from "../../lib/inbox";
-import { getInbox, itemKey, replaceItem, resetInboxForTests, shortTime, useInbox } from "../../lib/inbox";
+import { getInbox, itemKey, replaceItem, resetInboxForTests, useInbox } from "../../lib/inbox";
+import { when, whenExact } from "../../lib/format";
 import { inboxReturnTo } from "../../lib/inbox-nav";
 import { sourceLine } from "../../lib/inbox-page";
 import { rowMeta } from "../../lib/inbox-now";
@@ -71,8 +73,10 @@ import { SidePanel } from "../SidePanel";
 import { InboxDetail } from "./InboxDetail";
 import { chainIconMeaning, EventBody, EventMark, SuggestionCard } from "./InboxEvent";
 import { InboxList } from "./InboxList";
-import { resetRoster, setRoster } from "../../lib/managers";
+import { currentRoster, resetRoster, setRoster } from "../../lib/managers";
 import { settleRosterDefault } from "../../lib/manager-choice";
+import { taskID } from "../../lib/task-core-wire";
+import { publishInboxWorkRoster } from "../../test/inbox-work-fixture";
 
 // the roster's default is known, as once the app has read it: an item's page draws at once
 settleRosterDefault();
@@ -156,6 +160,37 @@ afterEach(() => {
     act(() => panel!.root.unmount());
     panel.host.remove();
     panel = undefined;
+  }
+});
+
+it("opens timeline task and personal to-do links on their own pages, and removes the disabled module link", async () => {
+  publishInboxWorkRoster();
+  const event: InboxItem = {
+    ...plain(reply), manager: "assistant", suggestion: undefined, related: [],
+    linked_tasks: [{ id: taskID("task"), title: "Task", phase: "done", via: "link" }],
+    linked_personal_todos: [{ id: "todo", title: "To-do", done: true }],
+    chain: [
+      { id: "task-entry", kind: "done", text: "Filed with task", link: { type: "todo", id: "task" } },
+      { id: "todo-entry", kind: "done", text: "Added to to-dos", by: "todo", link: { type: "todo", id: "todo" } },
+    ],
+  };
+  const button = (id: string) => host.querySelector<HTMLButtonElement>(`[data-chain-id="${id}"] button`)!;
+  try {
+    await act(async () => root.render(<EventBody item={event} onSource={() => {}} />));
+    act(() => button("task-entry").click());
+    expect(location.pathname + location.search).toBe("/tasks/task?manager=assistant");
+    act(() => button("todo-entry").click());
+    expect(location.pathname + location.search).toBe("/personal-todos/items/todo?manager=assistant");
+    await act(async () => root.render(<EventBody item={{ ...event, manager: "work" }} onSource={() => {}} />));
+    expect(button("todo-entry").disabled).toBe(true);
+    expect(button("todo-entry").textContent).toContain("Added to to-dos");
+    await act(async () => root.render(<EventBody item={{ ...event, manager: "legacy" }} onSource={() => {}} />));
+    act(() => button("todo-entry").click());
+    expect(location.pathname + location.search).toBe("/todos?id=todo");
+  } finally {
+    act(() => setRoster(null));
+    settleRosterDefault();
+    history.replaceState(null, "", "/");
   }
 });
 
@@ -288,6 +323,8 @@ describe("a reply suggestion whose conversation received new messages", () => {
       const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
       expect(area.value).toBe(edit);
       expect(area.readOnly).toBe(true);
+      expect(area.classList).not.toContain("bg-field");
+      expect(area.classList).not.toContain("resize-y");
     } else {
       expect(host.querySelector("[data-suggestion-text]")?.textContent).toBe(item.suggestion.text);
     }
@@ -592,7 +629,7 @@ describe("收件箱事件：详情", () => {
     act(() => root.render(<InboxDetail item={withWhere} loaded />));
     const current = host.querySelector("[data-detail-meta]")!;
     expect(current.querySelector("span")?.textContent).toBe(rowMeta(withWhere));
-    expect(current.textContent).not.toContain(shortTime(withWhere.updated_at));
+    expect(current.querySelector("time")).toBeNull();
     expect(current.querySelector("button")?.textContent).toBe("看原文");
     expect([...host.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "看原文")).toHaveLength(1);
 
@@ -600,8 +637,9 @@ describe("收件箱事件：详情", () => {
     act(() => root.render(<InboxDetail item={old} loaded />));
     const legacy = host.querySelector("[data-detail-meta]")!;
     expect(legacy.querySelector("span")?.textContent).toBe(sourceLine(old));
-    const time = shortTime(old.updated_at);
-    expect(legacy.textContent).toBe(`${sourceLine(old)}${sourceLine(old) && time ? ` · ${time}` : time}看原文`);
+    // the time by the one time rule (#23234), its exact form for screen readers after it
+    const time = when(old.updated_at);
+    expect(legacy.textContent).toBe(`${sourceLine(old)}${sourceLine(old) && time ? ` · ${time}` : time}${whenExact(old.updated_at)}看原文`);
     expect(legacy.querySelector("button")?.textContent).toBe("看原文");
   });
   it("renders showcase sc-1 folded and expanded, with reported apart and the Agent's live state", async () => {
@@ -682,6 +720,25 @@ describe("收件箱事件：详情", () => {
     // another source's entry that goes somewhere keeps its messages, opened beside it
     act(() => root.render(<EventBody item={{ ...assistant, source: "github" }} onSource={() => {}} />));
     expect(host.querySelectorAll('[data-chain-id="c1"] button')).toHaveLength(2);
+  });
+  it("opens assistant report links on the source machine from the Inbox item", async () => {
+    const item: InboxItem = {
+      ...plain(reply), id: "assistant:report", source: "assistant", kind: "assistant_post",
+      summary: "Daily report", body: "[Daily report](/tmp/daily.html)", suggestion: undefined,
+      handling: undefined, agent: undefined, chain: undefined, connector: { thread: "m1/report-session" },
+    };
+    const reportHref = async (post: InboxItem) => {
+      await act(async () => root.render(<EventBody item={post} onSource={() => {}} />));
+      return host.querySelector("[data-event-text] a")?.getAttribute("href");
+    };
+    expect(await reportHref(item)).toBe("/machines/m1/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, handling: { owner: "manager", state: "looking", machine_id: "m2", session_id: "s2" } }))
+      .toBe("/machines/m2/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, agent: { machine_id: "m3", session_id: "s3", state: "idle" } }))
+      .toBe("/machines/m3/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, connector: undefined, chain: [
+      { id: "link", kind: "session", text: "Conversation", link: { type: "session", machine_id: "m4", session_id: "s4" } },
+    ] })).toBe("/machines/m4/html?path=%2Ftmp%2Fdaily.html");
   });
   it("labels each kind's buttons", () => {
     act(() => root.render(<EventBody item={agentSuggestion} onSource={() => {}} />));
@@ -772,6 +829,9 @@ describe("收件箱事件：详情", () => {
     await press("修改");
     const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
     expect(area.value).toBe(reply.suggestion!.text);
+    expect(area.classList).toContain("resize-y");
+    expect(area.classList).toContain("max-h-[45vh]");
+    expect(area.rows).toBe(2);
     const say = host.querySelector<HTMLInputElement>("[data-suggestion-say]")!;
     const sayButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "补充说明")!;
     expect(sayButton().disabled).toBe(true);
@@ -789,6 +849,23 @@ describe("收件箱事件：详情", () => {
     expect(sent?.json).toMatchObject({ version: 2, action: "instruct", text: "别这么回，先问时间" });
     // it did not go through (offline here): the editor stays with the words
     expect(host.querySelector("[data-suggestion-editor]")).not.toBeNull();
+  });
+
+  it("fits the editor to wrapped text on open", async () => {
+    const longReply = {
+      ...reply,
+      suggestion: { ...reply.suggestion!, text: "我把确认过的时间和交付安排都写在这里，方便会前对照。".repeat(7) },
+    };
+    act(() => root.render(<EventBody item={longReply} onSource={() => {}} />));
+    const height = vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockReturnValue(204);
+    try {
+      await press("修改");
+      const area = host.querySelector<HTMLTextAreaElement>("[data-suggestion-editor]")!;
+      expect(area.value).toBe(longReply.suggestion.text);
+      expect(area.style.getPropertyValue("--reply-draft-height")).toBe("204px");
+    } finally {
+      height.mockRestore();
+    }
   });
   it("a chain entry goes to its source at its position, or opens its messages in place", async () => {
     const onSource = vi.fn();

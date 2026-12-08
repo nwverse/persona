@@ -19,7 +19,8 @@ import {
   type GitShow,
   type GitStatus,
 } from "../../lib/files";
-import { ago, shortPath } from "../../lib/format";
+import { shortPath } from "../../lib/format";
+import { When } from "../../ui/When";
 import { useStore } from "../../lib/store";
 import { openPanel, type GitSpot } from "../../lib/panel";
 import { REVIEW_FEATURE } from "../../lib/session-review";
@@ -34,7 +35,7 @@ import { formatDate, t } from "../../i18n";
 import { BranchesView, CommitBox, PullButton, PushButton, StageAll, StageBox, StashesView, useGitWrite, type GitWriter } from "./GitWrite";
 import { PRCard, PRCreateView, PRView, useGitPR } from "./GitPR";
 
-// `at`: a line to show and mark when the view opens (a comment card's click, lib/comments.ts openSpot)
+// `at`: a line to show and mark when the view opens (a comment card's click, lib/open-comment-spot.ts)
 type View =
   | { kind: "diff"; file: GitFile; staged: boolean; at?: GitSpot }
   | { kind: "commit"; commit: GitCommit; at?: GitSpot }
@@ -372,7 +373,7 @@ function CommitRow({ c, onOpen }: { c: GitCommit; onOpen: () => void }) {
       <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-3">
         <span className="font-mono text-accent-ink">{c.short}</span>
         <span className="truncate">{c.author}</span>
-        {c.date && <span title={new Date(c.date).toLocaleString("zh-CN")}>· {ago(c.date)}</span>}
+        {c.date && <span>· <When at={c.date} /></span>}
       </span>
       {refs.length > 0 && (
         <span className="flex flex-wrap gap-1">

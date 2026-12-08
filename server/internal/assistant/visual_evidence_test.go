@@ -1,8 +1,11 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html"
@@ -10,6 +13,7 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,14 +150,75 @@ func inspectVisualDecisionCard(t *testing.T, raw string) (
 	return
 }
 
-// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises a full UI/data deliverable decision
-// card across en, zh-Hans, and ja with:
-//   - a pre-uploaded Feishu img_key,
-//   - a local artifact uploaded from s.visualEvidenceRoot (and persisted to avoid re-upload),
-//   - an agent-machine screenshot strictly inside the bound agent Cwd (/code/app/...) fetched via node file.chunk RPC,
-//   - a screenshot whose upload fails with a Feishu permission error (gracefully degrades to preview_url without blocking card delivery),
-//   - compact before/after metric comparison rows rendered via Card JSON 2.0 legal column_set (no nested table!), and
-//   - preview/recording direct links (with duplicate URL deduplication).
+func TestDecisionScratchScreenshotHTTP(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		name := "real-path"
+		if alias {
+			name = "symlink-path"
+		}
+		t.Run(name, func(t *testing.T) { testDecisionScratchScreenshotHTTP(t, alias) })
+	}
+}
+
+func testDecisionScratchScreenshotHTTP(t *testing.T, alias bool) {
+	t.Helper()
+	s, f, todo, _, _ := conclusionService(t, true)
+	s.decisionScratchRoot = t.TempDir()
+	file := filepath.Join(s.decisionScratchRoot, "review.png")
+	png, err := base64.StdEncoding.DecodeString(pngData(t, 2, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if alias {
+		link := filepath.Join(t.TempDir(), "scratch-alias")
+		if err := os.Symlink(s.decisionScratchRoot, link); err != nil {
+			t.Fatal(err)
+		}
+		file = filepath.Join(link, filepath.Base(file))
+	}
+	const key = "img_v3_scratch_review"
+	f.answerApp(AppFeishu, FeishuUploadImage, func(raw json.RawMessage) (any, error) {
+		var upload struct{ Data []byte }
+		if err := json.Unmarshal(raw, &upload); err != nil {
+			return nil, err
+		}
+		if string(upload.Data) != string(png) {
+			return nil, errors.New("upload did not receive the original PNG")
+		}
+		return map[string]string{"image_key": key}, nil
+	})
+	machine := s.settings(context.Background()).MachineID
+	if machine == "" {
+		t.Fatal("fixture requires a host machine")
+	}
+	waitsForReview(t, s, f, todo.ID, "Ready for review.")
+	reviewTask(t, s, todo.ID, map[string]any{
+		"verdict": "needs_user", "reason": "Choose the release.", "why_owner": whyIrreversible,
+		"recommend": "Approve", "cost_of_waiting": "None.",
+		"options":         []map[string]any{{"label": "Approve", "leads_to": "Ships."}, {"label": "Hold", "leads_to": "Waits."}},
+		"visual_evidence": map[string]any{"screenshots": []map[string]any{{"label": "Review", "path": file, "machine_id": machine}}},
+	})
+	evidence := listedAsk(t, s, todo.ID)["visual_evidence"].(map[string]any)
+	shot := evidence["screenshots"].([]any)[0].(map[string]any)
+	if shot["img_key"] != key {
+		t.Errorf("task_review did not prepare the scratch screenshot: img_key = %v", shot["img_key"])
+	}
+	imageURL, _ := shot["image_url"].(string)
+	if imageURL == "" {
+		t.Fatal("decision has no image URL")
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, imageURL, nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" || string(rec.Body.Bytes()) != string(png) {
+		t.Fatalf("scratch screenshot: HTTP %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises localized decision cards
+// with uploaded images, private image reads, upload fallback, metrics, and preview links.
 func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -397,6 +462,16 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 				t.Fatalf("listedAsk missing visual_evidence: %+v", listed)
 			}
 			veRaw, _ := json.Marshal(veObj)
+			shots := veObj["screenshots"].([]any)
+			imageURL, _ := shots[2].(map[string]any)["image_url"].(string)
+			if imageURL == "" {
+				t.Fatal("path-backed remote screenshot lacks its private image URL")
+			}
+			image := httptest.NewRecorder()
+			s.ServeHTTP(image, httptest.NewRequest(http.MethodGet, imageURL, nil))
+			if image.Code != http.StatusOK || image.Header().Get("Content-Type") != "image/png" || string(image.Body.Bytes()) != string(pngBytes) {
+				t.Fatalf("remote screenshot: HTTP %d, %d bytes", image.Code, image.Body.Len())
+			}
 			for _, forbidden := range []string{"dashboard-after.png", "latency-chart.png", "machine_id", "upload_error"} {
 				if strings.Contains(string(veRaw), forbidden) {
 					t.Errorf("todoAsk.visual_evidence leaked %q: %s", forbidden, string(veRaw))
@@ -409,8 +484,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			}
 			q, _ := listed["question"].(string)
 			for _, want := range []string{"LCP (p95)", "https://preview.example.com/staging", "Overview (pre-uploaded)"} {
-				if !strings.Contains(q, want) {
-					t.Errorf("todoAsk.question missing visual plain summary %q:\n%s", want, q)
+				if head, _ := listed["headline"].(string); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || listed["detail"] != nil {
+					t.Errorf("todoAsk question %q, headline %q, detail %v: want visual plain summary %q in the question alone (#23229)", q, head, listed["detail"], want)
 				}
 			}
 		})
@@ -706,13 +781,15 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
 
-	s, f, todo, _, _ := conclusionService(t, true)
-	gh := &uploadGateHub{
-		fakeHub: f,
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	setHub(s, gh)
+	var gh *uploadGateHub
+	s, _, todo, _, _ := conclusionServiceWithHub(t, nil, true, func(f *fakeHub) Hub {
+		gh = &uploadGateHub{
+			fakeHub: f,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		return gh
+	})
 
 	root := t.TempDir()
 	s.visualEvidenceRoot = root
@@ -1062,10 +1139,12 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			visualEvidenceTotalTimeout = prevTotal
 		})
 
-		s, f, todo, posts, _ := conclusionService(t, false)
+		var th *uploadTimeoutHub
+		s, f, todo, posts, _ := conclusionServiceWithHub(t, nil, false, func(f *fakeHub) Hub {
+			th = &uploadTimeoutHub{fakeHub: f}
+			return th
+		})
 		f.setLocale(string(i18n.En))
-		th := &uploadTimeoutHub{fakeHub: f}
-		setHub(s, th)
 
 		root := t.TempDir()
 		s.visualEvidenceRoot = root

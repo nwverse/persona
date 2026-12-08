@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -6,17 +8,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func tierCatalogService(t *testing.T, models map[string][]proto.AgentModel) (*Service, *fakeHub) {
+func tierCatalogService(t *testing.T, modelList map[string][]proto.AgentModel) (*Service, *fakeHub) {
 	t.Helper()
-	s, f := pickerService(t, map[string]ModelTier{
-		"dev": {Launcher: "fast", Model: "m0", Candidates: []TierCandidate{
+	s, f := pickerService(t, map[string]models.ModelTier{
+		"dev": {Launcher: "fast", Model: "m0", Candidates: []models.TierCandidate{
 			{Launcher: "fast", Model: "m0"}, {Launcher: "claude", Model: "m1"},
 		}},
 	})
-	f.agentModels = models
+	f.agentModels = modelList
 	return s, f
 }
 
@@ -26,7 +30,7 @@ func TestTierCandidatesUseNonEmptyModelCatalogs(t *testing.T) {
 			"fast":   {{ID: "m0-removed"}},
 			"claude": {{ID: "m1"}},
 		})
-		pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server"})
+		pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,13 +41,13 @@ func TestTierCandidatesUseNonEmptyModelCatalogs(t *testing.T) {
 	})
 
 	t.Run("an alias is accepted under the launcher's resolved spelling", func(t *testing.T) {
-		s, f := pickerService(t, map[string]ModelTier{
-			"dev": {Launcher: "fast", Model: "m0[1m]", Candidates: []TierCandidate{
+		s, f := pickerService(t, map[string]models.ModelTier{
+			"dev": {Launcher: "fast", Model: "m0[1m]", Candidates: []models.TierCandidate{
 				{Launcher: "fast", Model: "m0[1m]"}, {Launcher: "claude", Model: "m1"},
 			}},
 		})
 		f.agentModels = map[string][]proto.AgentModel{"fast": {{ID: "m0"}}, "claude": {{ID: "m1"}}}
-		pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server"})
+		pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,7 +58,7 @@ func TestTierCandidatesUseNonEmptyModelCatalogs(t *testing.T) {
 
 	t.Run("an empty catalog stays unknown", func(t *testing.T) {
 		s, _ := tierCatalogService(t, nil)
-		pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server"})
+		pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +72,7 @@ func TestTierCandidatesUseNonEmptyModelCatalogs(t *testing.T) {
 			"fast":   {{ID: "other"}},
 			"claude": {{ID: "another"}},
 		})
-		_, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server"})
+		_, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server"})
 		if err == nil || !strings.Contains(err.Error(), "dev") || !strings.Contains(err.Error(), "fast/m0") ||
 			!strings.Contains(err.Error(), "claude/m1") {
 			t.Fatalf("diagnostic: %v", err)
@@ -80,7 +84,7 @@ func TestTierCandidatesUseNonEmptyModelCatalogs(t *testing.T) {
 			"fast": {{ID: "other"}},
 		})
 		f.launcherList = []proto.Launcher{{Name: "fast"}} // claude is absent: its refusal is health, not a catalog
-		pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server"})
+		pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,30 +99,28 @@ func TestTierExplicitOverridesBeforeModelValidation(t *testing.T) {
 		"fast": {{ID: "canonical"}},
 	})
 
-	ctx, slot := withTierStart(context.Background(), "server")
-	params := map[string]any{"tier": "dev", "model": "canonical"}
-	if err := s.applyStartTier(ctx, params); err != nil {
+	r, pick, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Model: "canonical"}, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if params["model"] != "canonical" || slot.pick == nil || slot.pick.Candidate != 0 {
-		t.Fatalf("explicit model was not applied through the catalog check: %v %+v", params, slot.pick)
+	if r.Model != "canonical" || pick == nil || pick.Candidate != 0 {
+		t.Fatalf("explicit model was not applied through the catalog check: %+v %+v", r, pick)
 	}
 
-	ctx, slot = withTierStart(context.Background(), "server")
-	params = map[string]any{"tier": "dev", "launcher": "other", "model": "not-catalogued"}
-	if err := s.applyStartTier(ctx, params); err != nil {
+	r, pick, err = s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Launcher: "other", Model: "not-catalogued"}, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if slot.pick != nil || params["launcher"] != "other" || params["model"] != "not-catalogued" {
-		t.Fatalf("an explicit launcher did not bypass the tier: %v %+v", params, slot.pick)
+	if pick != nil || r.LegacyLauncher != "other" || r.Model != "not-catalogued" {
+		t.Fatalf("an explicit launcher did not bypass the tier: %+v %+v", r, pick)
 	}
 }
 
 func TestExplicitLauncherBypassesTierCatalogInAgentStarts(t *testing.T) {
 	newService := func(t *testing.T) (*Service, *fakeHub) {
 		t.Helper()
-		s, f := pickerService(t, map[string]ModelTier{
-			"dev": {Launcher: "fast", Model: "gone-0", Candidates: []TierCandidate{
+		s, f := pickerService(t, map[string]models.ModelTier{
+			"dev": {Launcher: "fast", Model: "gone-0", Candidates: []models.TierCandidate{
 				{Launcher: "fast", Model: "gone-0"}, {Launcher: "claude", Model: "gone-1"},
 			}},
 		})
@@ -141,35 +143,31 @@ func TestExplicitLauncherBypassesTierCatalogInAgentStarts(t *testing.T) {
 		}
 	})
 
-	t.Run("agentStartTier", func(t *testing.T) {
+	t.Run("a2a_send_resolve", func(t *testing.T) {
 		s, _ := newService(t)
-		dev, ok := s.machineByName(context.Background(), "server")
-		if !ok {
-			t.Fatal("no server")
-		}
-		run, err := s.agentStartTier(context.Background(), dev, "dev", "own")
+		r, pick, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Launcher: "own"}, false)
 		if err != nil {
 			t.Fatalf("an explicit launcher was held to the tier's model catalog: %v", err)
 		}
-		if run != (a2aRun{}) {
-			t.Fatalf("a launcher of the caller's own took from the tier: %+v", run)
+		if pick != nil || r.LegacyLauncher != "own" {
+			t.Fatalf("a launcher of the caller's own took from the tier: %+v %+v", r, pick)
 		}
 	})
 }
 
 func TestTierGivesNothingLeavesTheCallersModelAlone(t *testing.T) {
-	s, _ := pickerService(t, map[string]ModelTier{
-		"dev": {Launcher: "fast", Model: "m0", Candidates: []TierCandidate{
+	s, _ := pickerService(t, map[string]models.ModelTier{
+		"dev": {Launcher: "fast", Model: "m0", Candidates: []models.TierCandidate{
 			{Launcher: "fast", Model: "m0"}, {Launcher: "claude", Model: "m1"},
 		}},
 	})
-	s.tierRank = func(context.Context, tierRankInput) (int, string, bool) { return 1, "score", true }
-	params := map[string]any{"tier": "dev", "launcher": "fast", "model": "m0[1m]"}
-	if err := s.applyStartTier(context.Background(), params); err != nil {
+	s.models().SetTierRank(func(context.Context, models.TierRankInput) (int, string, bool) { return 1, "score", true })
+	r, _, err := s.testResolve(context.Background(), assistantwire.LaunchDraftInput{Machine: "server", Preset: "dev", Launcher: "fast", Model: "m0[1m]"}, true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if params["launcher"] != "fast" || params["model"] != "m0[1m]" || params["effort"] != "" || params["speed"] != "" {
-		t.Fatalf("a tier that gives nothing changed the caller's fields: %v", params)
+	if r.LegacyLauncher != "fast" || r.Model != "m0[1m]" || r.Effort != "" || r.Speed != "standard" {
+		t.Fatalf("a tier that gives nothing changed the caller's fields: %+v", r)
 	}
 }
 
@@ -178,30 +176,30 @@ func TestTierContinuationKeepsItsCandidateWhenAlternativesAreRejected(t *testing
 		"fast":   {{ID: "m0"}},
 		"claude": {{ID: "other"}},
 	})
-	keep := &tierKeep{Prev: TaskDispatch{Tier: "dev", Candidate: 0, Of: 2, Launcher: "fast", Model: "m0", Reason: dispatchFirst}, Rework: 2}
-	pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server", Keep: keep})
+	keep := &models.TierKeep{Prev: models.TaskDispatch{Tier: "dev", Candidate: 0, Of: 2, Launcher: "fast", Model: "m0", Reason: models.DispatchFirst}, Rework: 2}
+	pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server", Keep: keep})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pick.Candidate != 0 || pick.Reason != dispatchKept || pick.Tier.Model != "m0" ||
+	if pick.Candidate != 0 || pick.Reason != models.DispatchKept || pick.Tier.Model != "m0" ||
 		pick.Args["no_alternative"] != true {
 		t.Fatalf("continuation did not keep its usable candidate: %+v", pick)
 	}
 }
 
 func TestTierContinuationMatchesAResolvedModelSpelling(t *testing.T) {
-	s, f := pickerService(t, map[string]ModelTier{
-		"dev": {Launcher: "fast", Model: "m0[1m]", Candidates: []TierCandidate{
+	s, f := pickerService(t, map[string]models.ModelTier{
+		"dev": {Launcher: "fast", Model: "m0[1m]", Candidates: []models.TierCandidate{
 			{Launcher: "fast", Model: "m0[1m]"}, {Launcher: "claude", Model: "m1"},
 		}},
 	})
 	f.agentModels = map[string][]proto.AgentModel{"fast": {{ID: "m0"}}, "claude": {{ID: "m1"}}}
-	keep := &tierKeep{Prev: TaskDispatch{Tier: "dev", Candidate: 0, Of: 2, Launcher: "fast", Model: "m0", Reason: dispatchFirst}}
-	pick, err := s.pickTierCandidate(context.Background(), "dev", tierFacts{Machine: "server", Keep: keep})
+	keep := &models.TierKeep{Prev: models.TaskDispatch{Tier: "dev", Candidate: 0, Of: 2, Launcher: "fast", Model: "m0", Reason: models.DispatchFirst}}
+	pick, err := s.models().PickTierCandidate(context.Background(), "dev", models.TierFacts{Machine: "server", Keep: keep})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pick.Candidate != 0 || pick.Reason != dispatchKept || pick.Tier.Model != "m0" {
+	if pick.Candidate != 0 || pick.Reason != models.DispatchKept || pick.Tier.Model != "m0" {
 		t.Fatalf("a resolved spelling stopped the continuation from keeping its candidate: %+v", pick)
 	}
 }

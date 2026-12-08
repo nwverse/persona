@@ -240,6 +240,14 @@ export interface OwnerAsk {
   run?: TodoRunRef;
   /** The label of the option the hub recommends; absent when none is. */
   recommend?: string;
+  /**
+   * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+   * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+   * recorded answer (#25490). Absent otherwise.
+   */
+  delivery?: string;
+  /** With delivery blocked: the answer recorded for this round (an option's label, or the owner's words). */
+  chosen?: string;
   /** A decision's options, the recommended one first; absent when the ask has none. */
   options?: OwnerAskOption[];
   /** It can wait for the briefing: listed under Can wait, not counted. Written only when true. */
@@ -676,9 +684,16 @@ export interface TodoAskAnswered {
   outcome: TodoAskOutcome;
   /**
    * none: no Agent could receive the answer, which is recorded and handed to the to-do's supervisor to pass on.
+   * pending: the answer is recorded but Agent delivery is not confirmed and may be retried after echo reconciliation.
    * Absent when it reached the Agent or nothing had to be sent.
    */
   delivered?: string;
+  /**
+   * With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts of
+   * the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery, #25289).
+   * Apps need not read it.
+   */
+  delivery_ref?: string;
   /** With outcome declined: the receipt outcome undo takes. */
   receipt?: string;
   /**

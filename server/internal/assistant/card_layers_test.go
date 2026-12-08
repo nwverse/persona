@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -95,7 +97,7 @@ func TestCardCategoriesOfTheSixKinds(t *testing.T) {
 		cardDecisionOutward:   cardCatOutward, cardDecisionIrreversible: cardCatIrreversible,
 		cardAskEscalatedDirection: cardCatDirection, cardAskEscalatedOwnerKnows: cardCatOwnerKnows,
 		cardAskEscalatedOutward: cardCatOutward, cardAskEscalatedIrreversible: cardCatIrreversible,
-		cardTodoRemind: cardCatSubscribed, cardHealthWater: cardCatSubscribed, cardPageAlert: cardCatSubscribed, cardMinutesReady: cardCatSubscribed,
+		cardTodoRemind: cardCatSubscribed, cardHealthWater: cardCatSubscribed, cardPageAlert: cardCatSubscribed, cardExternalWatch: cardCatSubscribed, cardMinutesReady: cardCatSubscribed,
 		cardDayRecap: cardCatSubscribed, cardBriefFallback: cardCatSubscribed, cardAgentDone: cardCatSubscribed, cardAgentCardsToOwner: cardCatSubscribed,
 		cardConfirmOutbound: cardCatNone, cardSettingsChange: cardCatNone, cardAgentPermission: cardCatNone,
 		cardAgentPlan: cardCatNone, cardAgentQuestion: cardCatNone, cardPlanWaiting: cardCatNone, cardAskUser: cardCatNone,
@@ -106,19 +108,6 @@ func TestCardCategoriesOfTheSixKinds(t *testing.T) {
 			t.Errorf("%s: kind %d, want %d", src, got, want)
 		}
 	}
-}
-
-// cardsToday is the counts of the day it is now in s's zone, by source.
-func cardsToday(t *testing.T, s *Service) map[string]cardCount {
-	t.Helper()
-	ctx := context.Background()
-	got := map[string]cardCount{}
-	for _, r := range s.cardsOn(ctx, time.Now().In(s.location(ctx)).Format(time.DateOnly)) {
-		c := got[r.Source]
-		c.Source, c.Category, c.N, c.Held = r.Source, r.Category, c.N+r.N, c.Held+r.Held
-		got[r.Source] = c
-	}
-	return got
 }
 
 // A source is counted with its kind, a push no source was named for as untagged (none of the six); the pushes

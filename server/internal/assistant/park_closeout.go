@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -196,9 +197,13 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 	if st != "" && st != reviewRework {
 		return t, false
 	}
-	timedRuntimeWait := t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil &&
-		(t.WaitState.WaitingOn == assistantwire.WaitDate ||
-			t.WaitState.WaitingOn == assistantwire.WaitExternal && !waitsForSupervisor(t, t.WaitState) && runtimeWaitSource(t, t.WaitState) == "")
+	waiting := t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil
+	externalWithoutURL := waiting && t.WaitState.WaitingOn == assistantwire.WaitExternal &&
+		!waitsForSupervisor(t, t.WaitState) && runtimeWaitSource(t, t.WaitState) == ""
+	if externalWithoutURL && taskReportedDoneProgress(t) && runtimeDeploymentWait(t.WaitState) == nil {
+		return t, false
+	}
+	timedRuntimeWait := externalWithoutURL || waiting && t.WaitState.WaitingOn == assistantwire.WaitDate
 	agents := s.taskAgentsIn(ctx, t, lists)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && lists[a.MachineID].err != nil {
@@ -375,6 +380,9 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 			}
 		}
 		if e.URL == "" && e.Deploy == nil {
+			if taskReportedDoneProgress(t) {
+				return Parked{}, false
+			}
 			// The runtime report names the wait. A timer can bring it back without claiming a provider subscription.
 			deadline := w.Until
 			if deadline.IsZero() {
@@ -506,7 +514,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		}
 		v.State, v.Waits = reviewParked, nil
 		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, By: "closeout",
-			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a})
+			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a, WaitReading: v.captureParkReading(p, nil)})
 		if len(v.Reviews) > 20 {
 			v.Reviews = v.Reviews[len(v.Reviews)-20:]
 		}
@@ -649,7 +657,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	phase := assistantwire.TaskPhaseWorking
 	if d := reportedTaskDeploymentWait(t, declaration, now); d != nil && co.Unblock != unblockUser && !strings.HasSuffix(co.Waiting, "…") {
 		deploymentNote := " [wait until local_hub nwverse/persona contains commit " + d.Commit + "]"
-		reason := clipBytes(oneLine(co.Waiting), 600-len(deploymentNote)) + deploymentNote
+		reason := knowledge.ClipBytes(oneLine(co.Waiting), 600-len(deploymentNote)) + deploymentNote
 		candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: d.Commit, Summary: clip(oneLine(co.Waiting), 200)}, Reason: reason, Until: primary.UpdatedAt.Add(reportedBlockRecheck)}
 		if runtimeDeploymentWait(candidate) == nil {
 			candidate.Reason = deploymentNote
@@ -663,7 +671,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 		if p, ok := closeoutPark(reply, nil, primary.UpdatedAt, s.location(ctx)); ok && p.WaitingOn == parkDate {
 			wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: p.Until.Format(time.RFC3339)},
-				Reason: clipBytes(oneLine(co.Waiting), 600), Until: p.Until}
+				Reason: knowledge.ClipBytes(oneLine(co.Waiting), 600), Until: p.Until}
 			phase = assistantwire.TaskPhaseWaiting
 		}
 	}

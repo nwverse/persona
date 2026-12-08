@@ -16,6 +16,7 @@ describe("AgentMark", () => {
     expect(new Set(sources).size).toBe(MARKED_AGENTS.length);
     expect(draw("")).toBe(draw("claude")); // Claude Code reports nothing
     expect(draw("gemini-cli")).toBe(draw("gemini"));
+    expect(draw("antigravity-desktop")).toContain('data-agent-mark="agy"');
   });
 
   it("draws monochrome marks in the text color, trae in brand green, and multi-color brands as original color artwork", () => {

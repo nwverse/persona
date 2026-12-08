@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -10,46 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// The machine of these tests lists plain claude, a ~/.zshrc Codex alias, a Paseo provider, a runtime that runs the
-// assistant, TRAE CLI, and the managed launchers: one Claude, one Codex.
-func mainChatFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.launcherList = []proto.Launcher{
-		{Name: "claude"},
-		{Name: "cx", Agent: "codex"},
-		{Name: "cc-relay", Source: "paseo"},
-		{Name: "agy-rt", Source: "agy", Agent: "agy", Assistant: true},
-		{Name: "traex", Agent: "traex", BaseURL: "(traex)"},
-	}
-	s := newTestService(t, f)
-	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}})
-	return s, f
-}
-
-func pickerNames(t *testing.T, s *Service, purpose string) []string {
-	t.Helper()
-	r := request(s, "GET", "/api/v1/machines/server/launchers?purpose="+purpose, "")
-	if r.Code != 200 {
-		t.Fatalf("%s: %d %s", purpose, r.Code, r.Body.String())
-	}
-	var out struct {
-		Launchers []ConfiguredLauncher `json:"launchers"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, l := range out.Launchers {
-		names = append(names, l.Name)
-	}
-	return names
-}
 
 // The main chat's menu offers only what a message can run on; New Agent's keeps every launcher the machine starts.
 func TestMainChatPickerListsOnlyWhatRunsTheAssistant(t *testing.T) {
@@ -120,9 +86,9 @@ func (h failingLauncherRefreshHub) DeviceCall(ctx context.Context, p DeviceCall)
 }
 
 func TestMainChatPickerRetryUsesNodeSnapshot(t *testing.T) {
-	old := launcherSyncTimeout
-	launcherSyncTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { launcherSyncTimeout = old })
+	old := models.LauncherSyncTimeout
+	models.LauncherSyncTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { models.LauncherSyncTimeout = old })
 	for _, tc := range []struct {
 		name    string
 		err     error
@@ -158,10 +124,11 @@ func TestMainChatPickerRetryUsesNodeSnapshot(t *testing.T) {
 
 func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	s, f := mainChatFixture(t)
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: "skip"}})
-	old := launcherSyncTimeout
-	launcherSyncTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { launcherSyncTimeout = old })
+	advance := launcherListTestClock(s)
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: "skip"}})
+	old := models.LauncherSyncTimeout
+	models.LauncherSyncTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { models.LauncherSyncTimeout = old })
 	f.mu.Lock()
 	f.slowLaunchers = map[string]bool{"server": true}
 	callStart := len(f.calls)
@@ -188,7 +155,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 		if call.Method == DeviceLaunchersList {
 			shellReads++
 		}
-		if call.Method == DeviceLaunchersOwnService {
+		if call.Method == models.DeviceLaunchersOwnService {
 			ownServiceReads++
 		}
 	}
@@ -198,11 +165,17 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	if ownServiceReads != 1 {
 		t.Fatalf("cold picker made %d own-service reads, want 1 even on an older node", ownServiceReads)
 	}
+	// The timed-out read is remembered for launcherlist.FailureTTL (#22271, #22409): a picker inside that window answers at
+	// once with what it knows, though the shell answers again, and the first picker past it asks the shell again.
+	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"gw"}) {
+		t.Fatalf("picker inside the failure window = %v", got)
+	}
+	advance(launcherlist.FailureTTL)
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"cached-alias", "connected-runtime", "gw"}) {
 		t.Fatalf("picker with live runtime = %v", got)
 	}
-	_ = s.zshrcLaunchers(t.Context(), true)
-	s.invalidateLauncherListCache("server")
+	_ = s.models().ZshrcLaunchers(t.Context(), true)
+	s.models().InvalidateLauncherListCache("server")
 	f.mu.Lock()
 	f.slowLaunchers = map[string]bool{"server": true}
 	f.mu.Unlock()
@@ -214,6 +187,7 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 	f.slowLaunchers = nil
 	f.zshrc["server"] = []proto.Launcher{{Name: "live-alias", Source: "zshrc"}}
 	f.mu.Unlock()
+	advance(launcherlist.FailureTTL) // past the timed-out read's failure window
 	if got := pickerNames(t, s, "assistant"); !slices.Equal(got, []string{"live-alias", "gw"}) {
 		t.Fatalf("picker after shell recovery = %v", got)
 	}
@@ -221,14 +195,14 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 
 func TestMainChatPickerChecksOwnServiceAfterShellTimeout(t *testing.T) {
 	s, f := mainChatFixture(t)
-	gw := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: proto.OwnServiceSkip}}
+	gw := models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: proto.OwnServiceSkip}}
 	putLaunchers(t, s,
 		gw,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "fallback", Model: "m1", OwnService: proto.OwnServiceUse}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "fallback", Model: "m1", OwnService: proto.OwnServiceUse}},
 	)
-	old := launcherSyncTimeout
-	launcherSyncTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { launcherSyncTimeout = old })
+	old := models.LauncherSyncTimeout
+	models.LauncherSyncTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { models.LauncherSyncTimeout = old })
 	f.mu.Lock()
 	f.slowLaunchers = map[string]bool{"server": true}
 	f.ownServices = map[string]proto.OwnServiceState{
@@ -254,7 +228,7 @@ func TestMainChatPickerChecksOwnServiceAfterShellTimeout(t *testing.T) {
 
 func TestMainChatPickerDefaultUsesFreshAlias(t *testing.T) {
 	s, f := mainChatFixture(t)
-	if err := s.saveModelRecord(t.Context(), "assistant", 0, ModelBinding{Provider: "launcher.live-alias"}); err != nil {
+	if err := s.models().SaveModelRecord(t.Context(), "assistant", 0, ModelBinding{Provider: "launcher.live-alias"}); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
@@ -275,7 +249,7 @@ func TestMainChatPickerDefaultUsesFreshAlias(t *testing.T) {
 
 func TestMainChatPickerDefaultRequiresLauncherBinding(t *testing.T) {
 	s, _ := mainChatFixture(t)
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
 		Name: "messages", Kind: "api", API: "messages", Model: "configured-model",
 	}})
 	ctx := t.Context()
@@ -288,13 +262,13 @@ func TestMainChatPickerDefaultRequiresLauncherBinding(t *testing.T) {
 		}
 		return out.Default
 	}
-	if err := s.saveModelRecord(ctx, "assistant", 0, ModelBinding{Provider: "legacy.ai"}); err != nil {
+	if err := s.models().SaveModelRecord(ctx, "assistant", 0, ModelBinding{Provider: "legacy.ai"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(); got != nil {
 		t.Fatalf("API binding without a launcher supplied a picker default: %v", got)
 	}
-	if err := s.saveModelRecord(ctx, "assistant", 1, ModelBinding{Provider: "launcher.messages"}); err != nil {
+	if err := s.models().SaveModelRecord(ctx, "assistant", 1, ModelBinding{Provider: "launcher.messages"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(); got["provider"] != "messages" || got["model"] != "configured-model" || got["model_source"] != "launcher" {
@@ -306,9 +280,9 @@ func TestMainChatPickerShellTimeoutWithoutChoicesStaysRetryable(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.slowLaunchers = map[string]bool{"server": true}
 	s := newTestService(t, f)
-	old := launcherSyncTimeout
-	launcherSyncTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { launcherSyncTimeout = old })
+	old := models.LauncherSyncTimeout
+	models.LauncherSyncTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { models.LauncherSyncTimeout = old })
 
 	for _, refresh := range []string{"", "&refresh=1"} {
 		r := request(s, "GET", "/api/v1/machines/server/launchers?purpose=assistant"+refresh, "")
@@ -353,13 +327,13 @@ func TestMainChatPickerReplaysSharedLauncherFixture(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newTestService(t, f)
-			var managed []storedLauncher
+			var managed []models.StoredLauncher
 			for _, c := range tc.Candidates {
 				switch c.Kind {
 				case "runtime":
 					f.launcherList = append(f.launcherList, proto.Launcher{Name: c.Name, Source: c.Source, Agent: c.Agent, Model: c.Model, Assistant: c.Assistant})
 				case "api", "launcher":
-					managed = append(managed, storedLauncher{ManagedLauncher: proto.ManagedLauncher{
+					managed = append(managed, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
 						Kind: c.Kind, API: c.API, Name: c.Name, Agent: c.Agent, BaseURL: c.BaseURL, Model: c.Model,
 					}})
 				default:
@@ -412,7 +386,7 @@ func TestSendRefusesOrReplacesALauncherThatCannotRunTheAssistant(t *testing.T) {
 		t.Fatalf("a runtime that runs the assistant: %v %v", p, err)
 	}
 	f.launcherList = nil // the list can't be read: nothing is refused on a guess
-	s.invalidateLauncherListCache("server")
+	s.models().InvalidateLauncherListCache("server")
 	if p, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "ok", Params: map[string]any{"text": "hi", "launcher": "cc-relay"}}); err != nil || p["launcher"] != "cc-relay" {
 		t.Fatalf("unknown list: %v %v", p, err)
 	}
@@ -465,8 +439,8 @@ func TestMainChatPickerUsesCurrentLauncherFacts(t *testing.T) {
 	ctx := context.Background()
 	t.Run("shell added after the global discovery cache", func(t *testing.T) {
 		s, f := mainChatFixture(t)
-		_ = s.modelProviders(ctx) // Prime the global discovery snapshot before the node's current list changes.
-		s.invalidateLauncherListCache("server")
+		_ = s.models().ModelProviders(ctx) // Prime the global discovery snapshot before the node's current list changes.
+		s.models().InvalidateLauncherListCache("server")
 		f.launcherList = append(f.launcherList, proto.Launcher{Name: "fresh-shell", Source: "zshrc", Agent: "claude"})
 		if names := pickerNames(t, s, "assistant"); !slices.Contains(names, "fresh-shell") {
 			t.Fatalf("current shell launcher missing from assistant picker: %v", names)
@@ -514,8 +488,8 @@ func TestMainChatPointsAnAgentLauncherAtTheAssistantDeclaredForIt(t *testing.T) 
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
 	var out struct {
-		Launchers   []ConfiguredLauncher  `json:"launchers"`
-		Unavailable []unavailableLauncher `json:"unavailable"`
+		Launchers   []ConfiguredLauncher         `json:"launchers"`
+		Unavailable []models.UnavailableLauncher `json:"unavailable"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -523,16 +497,16 @@ func TestMainChatPointsAnAgentLauncherAtTheAssistantDeclaredForIt(t *testing.T) 
 	if !slices.ContainsFunc(out.Launchers, func(l ConfiguredLauncher) bool { return l.Name == "grok-chat" && l.DisplayName == "Grok" }) {
 		t.Fatalf("the assistant runtime is not offered by its name: %s", r.Body.String())
 	}
-	reasons := map[string]unavailableLauncher{}
+	reasons := map[string]models.UnavailableLauncher{}
 	for _, u := range out.Unavailable {
 		reasons[u.Name] = u
 	}
-	if u := reasons["grok"]; u.Code != unavailableNotMainChat || u.Instead != "grok-chat" || u.DisplayName != "Grok · Official" ||
+	if u := reasons["grok"]; u.Code != models.UnavailableNotMainChat || u.Instead != "grok-chat" || u.DisplayName != "Grok · Official" ||
 		!strings.Contains(u.Reason, "助手对话请选「Grok」") {
 		t.Fatalf("grok: %+v", u)
 	}
 	for _, name := range []string{"grok-other", "cc-relay"} {
-		if u := reasons[name]; u.Code != unavailableNotMainChat || u.Instead != "" || strings.Contains(u.Reason, "请选") {
+		if u := reasons[name]; u.Code != models.UnavailableNotMainChat || u.Instead != "" || strings.Contains(u.Reason, "请选") {
 			t.Fatalf("%s pointed at an assistant nobody declared for it: %+v", name, u)
 		}
 	}
@@ -568,7 +542,7 @@ func TestPlainAgyAndOmpRequireConnectedAssistantRuntime(t *testing.T) {
 		{Name: "omp", Source: "zshrc", Agent: "omp"},
 	}
 	s := newTestService(t, f)
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "agy-gw", Agent: "agy", BaseURL: "https://gw.example", Model: "m1"}})
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "agy-gw", Agent: "agy", BaseURL: "https://gw.example", Model: "m1"}})
 	if got := strings.Join(pickerNames(t, s, "assistant"), ","); got != "claude" {
 		t.Fatalf("assistant without runtime: %s", got)
 	}
@@ -581,7 +555,7 @@ func TestPlainAgyAndOmpRequireConnectedAssistantRuntime(t *testing.T) {
 		{Name: "agy", Source: "agy", Agent: "agy", Assistant: true},
 		{Name: "omp", Source: "zshrc", Agent: "omp"},
 	}
-	s.invalidateLauncherListCache("server")
+	s.models().InvalidateLauncherListCache("server")
 	if got := strings.Join(pickerNames(t, s, "assistant"), ","); got != "claude,agy,agy-gw" {
 		t.Fatalf("assistant with agy runtime: %s", got)
 	}
@@ -598,18 +572,18 @@ func TestMainChatOnARuntimeIsNotIncompatible(t *testing.T) {
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "dsh-rt", Source: "dsh", Agent: "dsh", Assistant: true}, {Name: "cc", Source: "zshrc"}}}
 	f.hello.Models.Launchers = map[string][]ConfiguredLauncher{"server": {{Launcher: proto.Launcher{Name: "cc-wrapper"}, AgentType: "claude"}}}
 	f.mu.Unlock()
-	names, providers := pickerNames(t, s, "assistant"), s.modelProviders(ctx)
+	names, providers := pickerNames(t, s, "assistant"), s.models().ModelProviders(ctx)
 	for _, name := range []string{"dsh-rt", "cc-wrapper"} {
 		if !slices.Contains(names, name) {
 			t.Fatalf("the main chat can't run on %s, so this proves nothing: %v", name, names)
 		}
-		if slices.ContainsFunc(providers, func(v ModelProvider) bool { return v.ID == "launcher."+name }) {
+		if slices.ContainsFunc(providers, func(v models.ModelProvider) bool { return v.ID == "launcher."+name }) {
 			t.Fatalf("the provider list names %s, so this proves nothing", name)
 		}
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher." + name})
-		for _, id := range []string{"assistant", "schedule", purposeSupervise} {
-			if p := purposeOf(t, s, id); p.Effective.Provider != "launcher."+name || p.Status != modelUnverified {
-				t.Fatalf("%s on %s: %+v; want status %q", id, name, p, modelUnverified)
+		for _, id := range []string{"assistant", "schedule", models.PurposeSupervise} {
+			if p := purposeOf(t, s, id); p.Effective.Provider != "launcher."+name || p.Status != models.ModelUnverified {
+				t.Fatalf("%s on %s: %+v; want status %q", id, name, p, models.ModelUnverified)
 			}
 		}
 	}
@@ -628,7 +602,7 @@ func TestMainChatOnAMissingRuntimeIsIncompatible(t *testing.T) {
 			t.Fatalf("the picker offers a runtime without the capability, so this proves nothing: %v", names)
 		}
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.dsh-rt"})
-		if p, want := purposeOf(t, s, "assistant"), mc(s.requestCtxLang(ctx), "status_provider_incompatible"); p.Status != want {
+		if p, want := purposeOf(t, s, "assistant"), models.Mc(s.models().RequestCtxLang(ctx), "status_provider_incompatible"); p.Status != want {
 			t.Fatalf("a runtime that can't run the main chat: %+v; want status %q", p, want)
 		}
 	})
@@ -638,14 +612,14 @@ func TestMainChatOnAMissingRuntimeIsIncompatible(t *testing.T) {
 		f.zshrc = map[string][]proto.Launcher{"server": {{Name: "dsh-rt", Source: "dsh", Agent: "dsh", Assistant: true}, {Name: "cc", Source: "zshrc"}}}
 		f.mu.Unlock()
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.dsh-rt"})
-		if p := purposeOf(t, s, "assistant"); p.Status != modelUnverified {
-			t.Fatalf("on the runtime while it is there: %+v; want status %q", p, modelUnverified)
+		if p := purposeOf(t, s, "assistant"); p.Status != models.ModelUnverified {
+			t.Fatalf("on the runtime while it is there: %+v; want status %q", p, models.ModelUnverified)
 		}
 		f.mu.Lock()
 		f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cc", Source: "zshrc"}}}
 		f.mu.Unlock()
-		s.zshrcLaunchers(ctx, true) // the computer's list as it is now: the runtime has gone
-		if p, want := purposeOf(t, s, "assistant"), mc(s.requestCtxLang(ctx), "status_provider_incompatible"); p.Effective.Provider != "launcher.dsh-rt" || p.Status != want {
+		s.models().ZshrcLaunchers(ctx, true) // the computer's list as it is now: the runtime has gone
+		if p, want := purposeOf(t, s, "assistant"), models.Mc(s.models().RequestCtxLang(ctx), "status_provider_incompatible"); p.Effective.Provider != "launcher.dsh-rt" || p.Status != want {
 			t.Fatalf("on a runtime gone from the computer: %+v; want status %q", p, want)
 		}
 	})
@@ -661,18 +635,18 @@ func TestMainChatOnAManagedCodexProviderOverItsOwnLauncher(t *testing.T) {
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cx", Source: "zshrc"}, {Name: "cc", Source: "zshrc"}}}
 	f.mu.Unlock()
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.cx"})
-	if p := purposeOf(t, s, "assistant"); p.Status != modelUnverified {
-		t.Fatalf("on the computer's own Claude alias: %+v; want status %q, or this proves nothing", p, modelUnverified)
+	if p := purposeOf(t, s, "assistant"); p.Status != models.ModelUnverified {
+		t.Fatalf("on the computer's own Claude alias: %+v; want status %q, or this proves nothing", p, models.ModelUnverified)
 	}
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}})
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}})
 	if names := pickerNames(t, s, "assistant"); !slices.Contains(names, "cx") {
 		t.Fatalf("the main chat's picker omitted the managed Codex provider: %v", names)
 	}
-	if fit, _ := s.mainChatFit(ctx, "server", "cx"); fit != mainChatFits {
+	if fit, _ := s.models().MainChatFit(ctx, "server", "cx"); fit != models.MainChatFits {
 		t.Fatalf("mainChatFit on the managed Codex provider: %v; want fits", fit)
 	}
-	want := modelUnverified
-	for _, id := range []string{"assistant", "schedule", purposeSupervise} {
+	want := models.ModelUnverified
+	for _, id := range []string{"assistant", "schedule", models.PurposeSupervise} {
 		if p := purposeOf(t, s, id); p.Effective.Provider != "launcher.cx" || p.Status != want {
 			t.Fatalf("%s on the managed Codex provider cx: %+v; want status %q", id, p, want)
 		}
@@ -690,21 +664,21 @@ func TestMainChatStatusAsksNoNodeAboutItsOwnService(t *testing.T) {
 			f.zshrc = map[string][]proto.Launcher{"server": {{Name: "dsh-rt", Source: "dsh", Agent: "dsh", Assistant: true}, {Name: "cc", Source: "zshrc"}}}
 			f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}}
 			f.mu.Unlock()
-			putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1", OwnService: proto.OwnServiceSkip}})
+			putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1", OwnService: proto.OwnServiceSkip}})
 			setModel(t, s, "assistant", ModelBinding{Provider: "launcher.dsh-rt"})
 			if stale {
-				s.models.ownMu.Lock()
-				s.models.own = map[string]ownSeen{"server/claude": {st: proto.OwnServiceState{Agent: "claude", Known: true, Own: true}, at: time.Now().Add(-2 * ownServiceFresh)}}
-				s.models.ownMu.Unlock()
+				s.models().ModelsConfigState().OwnMu.Lock()
+				s.models().ModelsConfigState().Own = map[string]models.OwnSeen{"server/claude": {St: proto.OwnServiceState{Agent: "claude", Known: true, Own: true}, At: time.Now().Add(-2 * models.OwnServiceFresh)}}
+				s.models().ModelsConfigState().OwnMu.Unlock()
 			}
 			asked := func() int {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				return len(slices.DeleteFunc(slices.Clone(f.calls), func(c DeviceCall) bool { return c.Method != DeviceLaunchersOwnService }))
+				return len(slices.DeleteFunc(slices.Clone(f.calls), func(c DeviceCall) bool { return c.Method != models.DeviceLaunchersOwnService }))
 			}
-			for _, id := range []string{"assistant", "schedule", purposeSupervise} {
-				if p := purposeOf(t, s, id); p.Effective.Provider != "launcher.dsh-rt" || p.Status != modelUnverified {
-					t.Fatalf("%s on the runtime: %+v; want status %q", id, p, modelUnverified)
+			for _, id := range []string{"assistant", "schedule", models.PurposeSupervise} {
+				if p := purposeOf(t, s, id); p.Effective.Provider != "launcher.dsh-rt" || p.Status != models.ModelUnverified {
+					t.Fatalf("%s on the runtime: %+v; want status %q", id, p, models.ModelUnverified)
 				}
 			}
 			if r := modelRequest(s, "GET", "", ""); r.Code != 200 {

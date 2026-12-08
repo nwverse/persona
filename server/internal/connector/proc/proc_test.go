@@ -46,6 +46,10 @@ func TestMain(m *testing.M) {
 			serveRawAutoConfirm()
 			os.Exit(0)
 		}
+		if os.Getenv("PERSONA_PROC_KIND") == "raw-hang-items" { // raw extension that never answers items.put (linked_call_timeout_test.go)
+			serveRawHangItems()
+			os.Exit(0)
+		}
 		err := serve.Main(context.Background(), os.Stdin, os.Stdout, func(cfg json.RawMessage, s connector.Secrets) (connector.Connector, error) {
 			switch os.Getenv("PERSONA_PROC_KIND") {
 			case "recall-go", "recall-go-undeclared":
@@ -289,7 +293,9 @@ func program(t *testing.T, s connector.Secrets, env ...string) Config {
 
 func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	// A readiness poll returns as soon as the condition holds, so the cap is generous: a loaded machine can take
+	// longer than 10s just to start the program's process.
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if ok() {
 			return
 		}

@@ -115,6 +115,13 @@ export interface Program {
   shortcuts?: Record<string, (req: ShortcutRequest) => wire.ShortcutResult | void | Promise<wire.ShortcutResult | void>>;
   /** Collect plain text for the owner's local date, keyed by manifest contribution ID. */
   routineFacts?: Record<string, (req: wire.RoutineFactsParams) => wire.RoutineFactsResult | Promise<wire.RoutineFactsResult>>;
+  /** Run one scheduled job occurrence by manifest contribution ID (schedule.run, #13402); the request carries the hub for calls back. */
+  schedules?: Record<string, (req: wire.ScheduleRunParams & { hub: Hub }) => wire.ScheduleRunResult | Promise<wire.ScheduleRunResult>>;
+  /** Inbox scopes by manifest contribution ID: the scopes offered now, and the connector channels one covers. */
+  inboxScopes?: Record<string, {
+    list(req: wire.InboxScopeListParams): wire.InboxScopeListResult | Promise<wire.InboxScopeListResult>;
+    channels(req: wire.InboxScopeChannelsParams): wire.InboxScopeChannelsResult | Promise<wire.InboxScopeChannelsResult>;
+  }>;
   /** If set, served on the hub's socket (runtime.http in the manifest) by main(). */
   fetch?(req: Request): Response | Promise<Response>;
 }
@@ -489,6 +496,19 @@ export function connect(prog: Program, write: Write) {
       const collect = own(prog.routineFacts, id);
       if (!collect) throw noContribution(String(id ?? ""));
       return collect(params);
+    }
+    if (ns === "schedule" && prog.schedules) {
+      if (rest !== "run") throw unknownMethod(method);
+      const p = params ?? {};
+      const run = own(prog.schedules, p.contribution);
+      if (!run) throw noContribution(String(p.contribution ?? ""));
+      return (await run({ ...p, hub })) ?? {};
+    }
+    if (ns === "inbox_scope" && prog.inboxScopes) {
+      if (rest !== "list" && rest !== "channels") throw unknownMethod(method);
+      const id = params?.contribution;
+      if (typeof id !== "string" || !Object.hasOwn(prog.inboxScopes, id)) throw noContribution(id);
+      return prog.inboxScopes[id][rest](params);
     }
     throw unknownMethod(method);
   }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -108,7 +110,10 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 			s, f, task := newSupervisedService(t)
 			holdDigest(s)
 			in := newFakeInbox()
-			f.inbox, in.svc = in, s
+			in.svc = s
+			f.mu.Lock()
+			f.inbox = in
+			f.mu.Unlock()
 			if err := s.inboxReady(t.Context()); err != nil {
 				t.Fatal(err)
 			}

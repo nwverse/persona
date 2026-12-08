@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -9,12 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// These fixtures exercise the owner's standing authorization and revocation.
-func alwaysIx(id, session string, keys ...string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash",
-		ExpiresAt: time.Now().Add(time.Hour), Resumable: true, AlwaysKeys: keys}
-}
 
 // ask is a node's interaction.create, answered with r once its card shows; got is what the node hears.
 func ask(t *testing.T, s *Service, ix proto.Interaction, r *proto.Resolution) (got proto.Resolution) {
@@ -307,7 +303,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Force unloaded origins + read error for originsKey (simulates transient DB failure on manager restart).
-		ft.st.failKey(originsKey, errors.New("origins db down"))
+		ft.st.FailKey(originsKey, errors.New("origins db down"))
 		s.origins.mu.Lock()
 		s.origins.loaded = false
 		s.origins.mu.Unlock()

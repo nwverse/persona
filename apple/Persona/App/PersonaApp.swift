@@ -61,6 +61,7 @@ struct PersonaApp: App {
                     }
                     #if os(iOS)
                     if ShortcutCallbacks.shared.handle(url) { return } // a shortcut Persona ran came back (#2283)
+                    if let action = HomeQuickAction(url: url) { model.openHomeQuickAction(action); return }
                     #endif
                     if Modules.registry.handle(url) { return } // a module's own URL, as the Meta AI app's callback (docs/apple/ios.md, "Modules")
                     #if os(iOS)
@@ -246,6 +247,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         // `-openOwnerCall YES`: calls Persona (#9290) once the hub is there, as the main conversation's Call does (on the
         // Simulator through `SimulatedCallSystem`); `-openOwnerCallSeconds <n>` hangs up n seconds after it connected.
+        // On a hub without a voice service that offers one (#23926), the hub's steps open (`-openSpeechSetup system-key`:
+        // at the key field).
         if d.bool(forKey: "openOwnerCall") {
             let seconds = d.integer(forKey: "openOwnerCallSeconds")
             Task { @MainActor in
@@ -350,6 +353,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case "messages", "feishu": AppModel.shared.selectedTab = MessagesPreference.shared.shows ? .messages : .assistant
         default: break
         }
+        #if os(iOS)
+        // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
+        if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
+        // `-openPublishedPages YES`: Published Pages in front (with `-showPublishedPagesDeleteConfirm YES`, its delete confirmation).
+        if d.bool(forKey: "openPublishedPages") { AppModel.shared.showShellPage(.publishedPages) }
+        #endif
         // "machine/session", or "group|machine/session" for another group.
         if let open = d.string(forKey: "openSession") {
             // `-openFromDoneNotice YES`: as a tap on its "Done" notification (lands on the latest answer).
@@ -435,6 +444,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
         #if DEBUG
         RecordingSamples.showMeetingIfAsked() // `-showMeetingSample recording|paused|interrupted|minutes|pending|overview`
+        #if os(iOS)
+        RecordingSamples.installArtifactSampleIfAsked() // `-showArtifactSample full|legacy|after|readonly|readonly-overview`
+        #endif
         #if os(iOS)
         MeetingReminders.showIfAsked() // `-showMeetingReminder start|open`, after the made-up meetings are cleared
         #endif
@@ -654,6 +666,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let decision = NotificationActions.decision(action: action, info: info) // Take Recommendation on a decision's push
         #if os(iOS)
         let pushedRecording = MeetingTalk.recordingID(info) // a meeting's minutes (#3862 phase 6)
+        // End on a meeting's reminder (#22604): the meeting it is about ends (here, or through the hub).
+        let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
+                                                     action: action, info: info)
+        let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
         #endif
         let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
@@ -696,6 +712,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     done()
                     return
                 }
+                #if os(iOS)
+                if let endMeeting {
+                    let group = AppModel.shared.pushGroup(endMeetingRouting)
+                    AppDelegate.inBackground("meeting-reminder-end", done: done) { await MeetingGuardPush.end(endMeeting, group: group) }
+                    return
+                }
+                #endif
                 // The group the push came from (docs/protocol/multi-hub.md「Push and notifications」): its hub settles the button, its session opens.
                 let key = ref.flatMap(Self.sessionKey)
                 if let key, let reply = NotificationActions.replyText(action: action, text: text) {
@@ -709,7 +732,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 if let ixID, let resolution = NotificationActions.resolution(action: action, text: text),
-                   NotificationActions.answerable(ixID, occurrence: ixCreatedAt, among: AppModel.shared.pendingInteractions) {
+                   NotificationActions.answerable(ixID, occurrence: ixCreatedAt, action: action, among: AppModel.shared.pendingInteractions) {
                     // A button on the notification: settle it in the background, the app stays where it is. A card its
                     // task's supervisor holds is not settled from here: the tap opens its session below, as a plain tap does.
                     AppDelegate.resolveFromNotification(ixID, group: key?.group ?? ref?.group, resolution, occurrence: ixCreatedAt, action: action, done: done)

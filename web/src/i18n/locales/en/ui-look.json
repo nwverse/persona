@@ -23,6 +23,7 @@
   "lark_sub": "Lark",
   "extension_over": "The extension theme \"{name}\" lays its colors over the theme color; set the extension theme to Default to see it.",
   "text_size": "Text size",
+  "tray_height": "Task panel maximum height",
   "text_size_hint": "All text on the page gets larger or smaller; the browser's zoom still applies on top",
   "recent_chats": "Recent chats in the sidebar",
   "recent_chats_hint": "How many of your latest Persona chats the sidebar's Recent lists. Show more adds as many again. Saved in this browser only.",
@@ -117,5 +118,9 @@
   "turn_loading_preview_assistant_action": "Coordinating Web appearance Agent",
   "turn_loading_preview_agent_action": "Editing WorkGroup.tsx",
   "conversation_topics_bar": "Top conversation topics bar",
-  "conversation_topics_bar_hint": "Show the collapsible conversation topics bar at the top of chats. Saved in this browser only."
+  "conversation_topics_bar_hint": "Show the collapsible conversation topics bar at the top of chats. Off by default. Saved in this browser only.",
+  "nav_rail_side": "Message navigation bar",
+  "nav_rail_side_hint": "Choose which side of a chat shows the quick-jump marks for your messages. Right sits beside your messages by default; Left moves the marks to the opposite side. Saved in this browser only.",
+  "nav_rail_side_right": "Right",
+  "nav_rail_side_left": "Left"
 }

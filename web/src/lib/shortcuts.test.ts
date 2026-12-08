@@ -26,6 +26,7 @@ import {
   focusKind,
   formatChord,
   holdShortcuts,
+  isShortcutsHeld,
   jumpHint,
   LOCAL_SHORTCUTS,
   matchShortcut,
@@ -476,12 +477,18 @@ describe("dispatching a key", () => {
   it("stands aside while a chord is being recorded", () => {
     const run = vi.fn();
     on("jump", run);
+    expect(isShortcutsHeld()).toBe(false);
     const release = holdShortcuts();
+    expect(isShortcutsHeld()).toBe(true);
+    const releaseNested = holdShortcuts();
     const e = event(ctrl("k"), page);
     expect(dispatchKey(e, { platform: "other" })).toBe(false);
     expect(passesToApp(ctrl("k"), undefined, "other")).toBe(false);
     release();
     release();
+    expect(isShortcutsHeld()).toBe(true);
+    releaseNested();
+    expect(isShortcutsHeld()).toBe(false);
     expect(dispatchKey(event(ctrl("k"), page), { platform: "other" })).toBe(true);
   });
 });
@@ -729,5 +736,34 @@ describe("opening Persona (#5581)", () => {
     expect(ariaKeyshortcuts("Mod+Shift+Up", "other")).toBe("Control+Shift+ArrowUp");
     expect(ariaKeyshortcuts("Mod+1-9", "other")).toBe("");
     expect(ariaKeyshortcuts("", "other")).toBe("");
+  });
+});
+
+describe("opening the Terminal page", () => {
+  afterEach(() => resetAllBindings());
+  it("is a global command on Mod+Alt+`, free of the reserved chords and the other commands on both platforms", () => {
+    const def = CATALOG_SHORTCUTS.find((s) => s.id === "open-terminal")!;
+    expect(def).toMatchObject({ chord: "Mod+Alt+`", scope: "global", label: "打开终端" });
+    expect(canonChord(def.chord)).toBe(def.chord);
+    expect(def.overlay).toBeFalsy();
+    for (const p of ["mac", "other"] as const) expect(reservedWhy(def.chord, p)).toBeNull();
+    expect(conflictOf("open-terminal", def.chord, bindingsOf({}))).toBeUndefined();
+    expect(formatChord(def.chord, "mac")).toBe("⌥⌘`");
+    expect(formatChord(def.chord, "other")).toBe("Ctrl+Alt+`");
+  });
+  it("⌥⌘` / Ctrl+Alt+` runs it, also when ⌥ makes the key a dead key on a Mac; ⌘` alone stays the system's", () => {
+    const run = vi.fn();
+    on("open-terminal", run);
+    expect(dispatchKey(event(ctrl("`", { altKey: true }, { code: "Backquote" }), page), { platform: "other" })).toBe(true);
+    expect(dispatchKey(event(cmd("Dead", { altKey: true }, { code: "Backquote" }), page), { platform: "mac" })).toBe(true);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(dispatchKey(event(cmd("`", {}, { code: "Backquote" }), page), { platform: "mac" })).toBe(false);
+    // Ctrl is never Mod on a Mac
+    expect(dispatchKey(event(ctrl("`", { altKey: true }, { code: "Backquote" }), page), { platform: "mac" })).toBe(false);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+  it("does not take the chords of the system's own terminal and window keys as defaults", () => {
+    const chords = new Set(SHORTCUTS.map((s) => s.chord));
+    for (const taken of ["Mod+`", "Mod+Alt+T"]) expect(chords.has(taken)).toBe(false);
   });
 });

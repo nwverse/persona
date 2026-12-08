@@ -112,7 +112,9 @@ func TestTodoRuleCreatedIndexesQueryPlans(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	// The fixture tables are small; rule out sequential scans so the available index is visible in every plan.
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+	// Ask whether each index can serve its query, not which plan the costs favour for the rows other tests left in the
+	// shared test database: with these off, a sequential scan or a sort still appears when no index avoids it.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off`); err != nil {
 		t.Fatal(err)
 	}
 	since := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)

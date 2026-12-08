@@ -385,7 +385,7 @@ func couldInvokeConnector(toolName string) bool {
 
 func isShellTool(toolName string) bool {
 	switch strings.ToLower(toolName) {
-	case "bash", "shell", "shell_command", "exec_command", "run_command":
+	case "bash", "powershell", "shell", "shell_command", "exec_command", "run_command":
 		return true
 	}
 	return false
@@ -394,6 +394,15 @@ func isShellTool(toolName string) bool {
 func pendingMatchesUse(p pendingToolView, use proto.Item) bool {
 	if p.tool == "" {
 		return false
+	}
+	// ST3b (#23568): a folded meta-call's transcript use is named
+	// mcp__persona__persona_tool_call with the {name, arguments} envelope, while
+	// the ToolViews result is recorded under the unpacked original mcp.call name.
+	// Resolve the envelope first so connector/tool views correlate to the real use.
+	if inner, _, ok := compat.FoldInnerCall(use.ToolName, use.ToolInput); ok {
+		if p.tool == inner || strings.HasSuffix(p.tool, "__"+inner) || strings.HasSuffix(p.tool, "."+inner) {
+			return true
+		}
 	}
 	name := compat.CanonicalMCPToolName(use.ToolName)
 	if strings.HasPrefix(name, "mcp__") {

@@ -12,6 +12,7 @@ import {
   ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
   SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
   type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
+  TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
@@ -26,6 +27,7 @@ import {
   type AgentIconBackdrop,
 } from "../../lib/agent-avatar-style";
 import { PHONE_NAV_MODES, setPhoneNavMode, usePhoneNavMode, type PhoneNavMode } from "../../lib/phone-nav";
+import { NAV_RAIL_SIDES, setNavRailSide, useNavRailSide, type NavRailSide } from "../../lib/nav-rail-side";
 import {
   setTurnLoadingIcon,
   setTurnLoadingSurface,
@@ -119,6 +121,16 @@ export function TextSizeRow() {
   return (
     <Row label={t("ui-look.text_size")} hint={t("ui-look.text_size_hint")} wrapHint anchor="text-size">
       <Segmented<TextSize> label={t("ui-look.text_size")} value={size} options={TEXT_SIZES.map((v) => ({ v, label: t(`ui-look.${v}`) }))} onChange={setTextSize} />
+    </Row>
+  );
+}
+
+export function TrayHeightRow() {
+  const label = t("ui-look.tray_height");
+  const height = useTrayHeight();
+  return (
+    <Row label={label} stackOnNarrow anchor="tray-height">
+      <Segmented<TrayHeight> label={label} value={height} options={TRAY_HEIGHTS.map((v) => ({ v, label: `${v}%` }))} onChange={setTrayHeight} />
     </Row>
   );
 }
@@ -619,7 +631,7 @@ export function TurnLoadingStyleRows() {
   );
 }
 
-/** "Top conversation topics bar": browser-local switch (default on) controlling the top ConversationTopicsBar in chats. */
+/** "Top conversation topics bar": browser-local switch (default off) controlling the top ConversationTopicsBar in chats. */
 export function ConversationTopicsBarRow() {
   const shown = useConversationTopicsBarShown();
   return (
@@ -630,6 +642,21 @@ export function ConversationTopicsBarRow() {
       anchor="conversation-topics-bar"
     >
       <Switch on={shown} onChange={setConversationTopicsBarShown} label={t("ui-look.conversation_topics_bar")} />
+    </Row>
+  );
+}
+
+/** "Message navigation bar" (lib/nav-rail-side.ts): right edge by default, or mirrored to the left edge. */
+export function NavRailSideRow() {
+  const side = useNavRailSide();
+  return (
+    <Row label={t("ui-look.nav_rail_side")} hint={t("ui-look.nav_rail_side_hint")} wrapHint stackOnNarrow anchor="nav-rail-side">
+      <Segmented<NavRailSide>
+        label={t("ui-look.nav_rail_side")}
+        value={side}
+        options={NAV_RAIL_SIDES.map((v) => ({ v, label: t(`ui-look.nav_rail_side_${v}`) }))}
+        onChange={setNavRailSide}
+      />
     </Row>
   );
 }

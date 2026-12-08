@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/factbooks"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -21,6 +22,33 @@ import (
 // it checked the extension's live grant (assistantwire.EntriesReader / EntriesWriter). The assistant holds the rest:
 // only type rule entries of a rulebook the owner set up (no other memory), the writer (the owner on the extension's
 // app screen, or a conversation of the rulebook's writer roles) and the atomic ledger write.
+
+// entriesWriteRawEntry carries an entry's wire bytes untouched until the
+// write boundary decodes them through AssistantEntry.UnmarshalJSONStrict.
+// It is a named opaque type instead of a json.RawMessage struct field, which
+// the wire-type ratchet counts as a raw-json weak type.
+type entriesWriteRawEntry json.RawMessage
+
+// UnmarshalJSON keeps the entry's bytes verbatim for the separate strict pass.
+func (e *entriesWriteRawEntry) UnmarshalJSON(data []byte) error {
+	*e = entriesWriteRawEntry(append([]byte(nil), data...))
+	return nil
+}
+
+// entriesWriteRawParams is the strict-decoding shape of the entries.write
+// envelope: Entry stays raw so AssistantEntry.UnmarshalJSONStrict can vet it on
+// its own, because the outer decoder's DisallowUnknownFields cannot cross the
+// custom UnmarshalJSON.
+//
+// keep in sync with assistantwire.EntriesWriteParams
+type entriesWriteRawParams struct {
+	Entry          entriesWriteRawEntry          `json:"entry"`
+	OwnerUIToken   string                        `json:"owner_ui_token,omitempty"`
+	CallerSession  string                        `json:"caller_session,omitempty"`
+	ReplaceIDs     []assistantwire.LedgerEntryID `json:"replace_ids,omitempty"`
+	ExpectedHeadID assistantwire.LedgerEntryID   `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                        `json:"idempotency_key,omitempty"`
+}
 
 // rulebooksRequest answers the managed rulebook calls; false for any other method.
 func (s *Service) rulebooksRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
@@ -35,11 +63,27 @@ func (s *Service) rulebooksRequest(ctx context.Context, method string, params js
 				return nil, true, rulebookDenied(method, extwire.ScopeAssistantEntriesRead)
 			}
 		}
-		return assistantwire.RulebooksListResult{Rulebooks: s.LoadRulebooks(ctx)}, true, nil
+		return assistantwire.RulebooksListResult{Rulebooks: s.LoadRulebooks(ctx), Factbooks: s.LoadFactbooks(ctx)}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
-		var p assistantwire.EntriesWriteParams
-		if err := strictParams(method, params, &p); err != nil {
+		// The entry bytes are decoded apart from the envelope: the outer
+		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
+		// UnmarshalJSON, so the entry gets its own strict decode and an unknown
+		// field inside it fails the write instead of being silently dropped.
+		var raw entriesWriteRawParams
+		if err := strictParams(method, params, &raw); err != nil {
 			return nil, true, err
+		}
+		p := assistantwire.EntriesWriteParams{
+			OwnerUIToken:   raw.OwnerUIToken,
+			CallerSession:  raw.CallerSession,
+			ReplaceIDs:     raw.ReplaceIDs,
+			ExpectedHeadID: raw.ExpectedHeadID,
+			IdempotencyKey: raw.IdempotencyKey,
+		}
+		if len(raw.Entry) > 0 {
+			if err := p.Entry.UnmarshalJSONStrict([]byte(raw.Entry)); err != nil {
+				return nil, true, conversationsInvalid(method, err.Error())
+			}
 		}
 		out, err := s.writeRulebookEntry(ctx, p, time.Now())
 		return out, true, err
@@ -54,13 +98,13 @@ func (s *Service) rulebooksRequest(ctx context.Context, method string, params js
 	return nil, false, nil
 }
 
-type ruleEntriesStore interface {
+type managedEntriesStore interface {
 	AssistantEntry(context.Context, string) (proto.AssistantEntry, error)
-	WriteAssistantRuleEntry(context.Context, db.RuleEntryWrite) (db.RuleEntryWritten, error)
+	WriteAssistantManagedEntry(context.Context, db.ManagedEntryWrite) (db.ManagedEntryWritten, error)
 }
 
-func (s *Service) ruleEntriesDB() ruleEntriesStore {
-	st, _ := s.store().(ruleEntriesStore)
+func (s *Service) managedEntriesDB() managedEntriesStore {
+	st, _ := s.store().(managedEntriesStore)
 	return st
 }
 
@@ -152,13 +196,18 @@ func (s *Service) managedRule(ctx context.Context, method string, e proto.Assist
 
 func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.EntriesWriteParams, now time.Time) (assistantwire.EntriesWriteResult, error) {
 	const method = assistantwire.MethodAssistantEntriesWrite
-	st := s.ruleEntriesDB()
+	st := s.managedEntriesDB()
 	if st == nil {
 		return assistantwire.EntriesWriteResult{}, errors.New("entries require the manager database")
 	}
 	e := p.Entry
-	e.Type = strings.TrimSpace(e.Type)
+	e.Type = proto.AssistantEntryType(strings.TrimSpace(string(e.Type)))
 	e.Text = strings.TrimSpace(e.Text)
+	// A typed fact part is the managed factbook path (factbooks_rpc.go); the rule path below keeps the rulebook
+	// writer-role and owner-screen authorization unchanged.
+	if e.Fact != nil {
+		return s.writeFactbookEntry(ctx, p, now)
+	}
 	if e.Rule != nil {
 		rule := *e.Rule
 		rule.Rulebook, rule.Key, rule.Group = strings.TrimSpace(rule.Rulebook), strings.TrimSpace(rule.Key), strings.TrimSpace(rule.Group)
@@ -181,7 +230,7 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 	if e.Decision != nil {
 		return assistantwire.EntriesWriteResult{}, conversationsInvalid(method, "a rule has no decision fields")
 	}
-	if e.ExpiresAt != nil && !e.ExpiresAt.After(now) {
+	if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
 		return assistantwire.EntriesWriteResult{}, conversationsInvalid(method, "expires_at is in the past")
 	}
 	personal := false
@@ -202,25 +251,25 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 		}
 		personal = personal || id == e.Supersedes && old.Scope.Personal // a personal rule's successor stays personal
 	}
-	e.ID = rulebookRecordID("write", w.extension, p.IdempotencyKey)
+	e.ID = proto.AssistantEntryID(rulebookRecordID("write", w.extension, p.IdempotencyKey))
 	e.At = time.Time{}
 	e.Scope = rulebookScope(cfg, e.Scope)
 	e.Scope.Personal = e.Scope.Personal || personal
 	s.stampRulebookWriter(&e, w, e.Text)
-	if err := validRuleEntry(e); err != nil {
+	if err := validManagedEntry(e); err != nil {
 		return assistantwire.EntriesWriteResult{}, conversationsInvalid(method, err.Error())
 	}
-	out, err := st.WriteAssistantRuleEntry(ctx, db.RuleEntryWrite{Entry: e, ReplaceIDs: replace, ExpectedHeadID: strings.TrimSpace(string(p.ExpectedHeadID))})
+	out, err := st.WriteAssistantManagedEntry(ctx, db.ManagedEntryWrite{Entry: e, ReplaceIDs: replace, ExpectedHeadID: strings.TrimSpace(string(p.ExpectedHeadID))})
 	if err != nil {
-		return assistantwire.EntriesWriteResult{}, rulebookWriteErr(method, err)
+		return assistantwire.EntriesWriteResult{}, managedEntryWriteErr(method, err)
 	}
 	if out.Deduplicated && (out.Entry.Rule == nil || out.Entry.Rule.Rulebook != cfg.Slug) {
 		return assistantwire.EntriesWriteResult{}, &rpc.Error{Code: assistantwire.CodeConflict, Message: method + ": idempotency_key was used for another rulebook"}
 	}
 	if !out.Deduplicated {
-		s.rulebookChanged(out.Entry.ID, out.Entry.ID, "active", cfg.Slug, out.Entry.Scope.Personal)
+		s.rulebookChanged(string(out.Entry.ID), string(out.Entry.ID), "active", cfg.Slug, out.Entry.Scope.Personal)
 		for _, id := range out.ReplacedIDs {
-			s.rulebookChanged(id, db.RetirementID(out.Entry.ID, id), "superseded", cfg.Slug, out.Entry.Scope.Personal)
+			s.rulebookChanged(id, db.RetirementID(string(out.Entry.ID), id), "superseded", cfg.Slug, out.Entry.Scope.Personal)
 		}
 	}
 	id := assistantwire.LedgerEntryID(out.Entry.ID)
@@ -229,7 +278,7 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 
 func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.EntriesWithdrawParams) (assistantwire.EntriesWithdrawResult, error) {
 	const method = assistantwire.MethodAssistantEntriesWithdraw
-	st := s.ruleEntriesDB()
+	st := s.managedEntriesDB()
 	if st == nil {
 		return assistantwire.EntriesWithdrawResult{}, errors.New("entries require the manager database")
 	}
@@ -245,6 +294,11 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 	if err != nil {
 		return assistantwire.EntriesWithdrawResult{}, err
 	}
+	// A managed factbook entry follows the fact withdrawal policy (factbooks_rpc.go); legacy type=fact entries
+	// without a Fact part fall through to managedRule and are refused as before.
+	if target.Fact != nil {
+		return s.withdrawFactbookEntry(ctx, p, target)
+	}
 	cfg, err := s.managedRule(ctx, method, target)
 	if err != nil {
 		return assistantwire.EntriesWithdrawResult{}, err
@@ -257,25 +311,25 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 	rule.SupersedeNote = p.Reason
 	rec := target
 	rec.Rule = &rule
-	rec.ID = rulebookRecordID("withdraw", w.extension, p.IdempotencyKey)
-	rec.Supersedes = target.ID
-	rec.Status = string(p.Status)
+	rec.ID = proto.AssistantEntryID(rulebookRecordID("withdraw", w.extension, p.IdempotencyKey))
+	rec.Supersedes = string(target.ID)
+	rec.Status = proto.AssistantEntryStatus(p.Status)
 	rec.At = time.Time{}
-	rec.ExpiresAt = nil
+	rec.ExpiresAt = time.Time{}
 	rec.ExtID = ""
 	s.stampRulebookWriter(&rec, w, p.Reason)
-	if err := validRuleEntry(rec); err != nil {
+	if err := validManagedEntry(rec); err != nil {
 		return assistantwire.EntriesWithdrawResult{}, conversationsInvalid(method, err.Error())
 	}
-	out, err := st.WriteAssistantRuleEntry(ctx, db.RuleEntryWrite{Entry: rec, ExpectedHeadID: strings.TrimSpace(string(p.ExpectedHeadID))})
+	out, err := st.WriteAssistantManagedEntry(ctx, db.ManagedEntryWrite{Entry: rec, ExpectedHeadID: strings.TrimSpace(string(p.ExpectedHeadID))})
 	if err != nil {
-		return assistantwire.EntriesWithdrawResult{}, rulebookWriteErr(method, err)
+		return assistantwire.EntriesWithdrawResult{}, managedEntryWriteErr(method, err)
 	}
-	if out.Deduplicated && out.Entry.Supersedes != target.ID {
+	if out.Deduplicated && out.Entry.Supersedes != string(target.ID) {
 		return assistantwire.EntriesWithdrawResult{}, &rpc.Error{Code: assistantwire.CodeConflict, Message: method + ": idempotency_key was used for another entry"}
 	}
 	if !out.Deduplicated {
-		s.rulebookChanged(target.ID, out.Entry.ID, string(p.Status), cfg.Slug, out.Entry.Scope.Personal)
+		s.rulebookChanged(string(target.ID), string(out.Entry.ID), string(p.Status), cfg.Slug, out.Entry.Scope.Personal)
 	}
 	rid := assistantwire.LedgerEntryID(out.Entry.ID)
 	return assistantwire.EntriesWithdrawResult{Entry: out.Entry, ID: rid, HeadID: rid}, nil
@@ -318,11 +372,18 @@ func rulebookScope(cfg assistantwire.RulebookConfig, in proto.AssistantEntryScop
 	return out
 }
 
-// rulebookRecordID is a new entry's id: derived from the writing extension and its idempotency key, so a repeat finds
-// the first write; random without a key.
+// rulebookRecordID is a new rulebook entry's id: derived from the writing extension and its idempotency key, so a
+// repeat finds the first write; random without a key.
 func rulebookRecordID(kind, extension, key string) string {
+	return managedRecordID("rulebook", kind, extension, key)
+}
+
+// managedRecordID is a new managed-book entry's id: derived from the book family (rulebook or factbook), the
+// operation kind, the writing extension and its idempotency key, so a repeat finds the first write; random without a
+// key. Distinct family/kind prefixes keep rule and fact idempotency namespaces apart.
+func managedRecordID(family, kind, extension, key string) string {
 	if key = strings.TrimSpace(key); key != "" {
-		return entrySourceID("rulebook", kind, extension, key)
+		return entrySourceID(family, kind, extension, key)
 	}
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -346,9 +407,9 @@ func rulebookDenied(method, scope string) error {
 	return &rpc.Error{Code: "permission_denied", Message: method + " is limited to rules of a managed rulebook (" + scope + ")", Data: data}
 }
 
-// rulebookWriteErr codes a ledger failure for the extension: conflict with the current head, not_found, or
+// managedEntryWriteErr codes a ledger failure for the extension: conflict with the current head, not_found, or
 // invalid_params for an entry the ledger refuses.
-func rulebookWriteErr(method string, err error) error {
+func managedEntryWriteErr(method string, err error) error {
 	var c *db.EntryConflictError
 	switch {
 	case errors.As(err, &c):
@@ -362,8 +423,8 @@ func rulebookWriteErr(method string, err error) error {
 	return err
 }
 
-// validRuleEntry is the ledger's own check of e, made before the write so a refusal is the caller's invalid_params.
-func validRuleEntry(e proto.AssistantEntry) error {
+// validManagedEntry is the ledger's own check of e, made before the write so a refusal is the caller's invalid_params.
+func validManagedEntry(e proto.AssistantEntry) error {
 	db.NormalizeAssistantEntry(&e)
 	return db.ValidateAssistantEntry(e)
 }
@@ -382,4 +443,82 @@ func wireLedgerIDs(in []string) []assistantwire.LedgerEntryID {
 		out = append(out, assistantwire.LedgerEntryID(id))
 	}
 	return out
+}
+
+// --- Managed factbook thin wiring (component package internal/assistant/factbooks) ---
+//
+// The factbooks component owns the authorization matrix and write/withdraw orchestration. The root package keeps
+// only these dispatch methods and the Host adapter that bridges the Service's settings, the db ledger store and the
+// change-event bus to the component's seams.
+
+// factbookHost adapts *Service to factbooks.Host.
+type factbookHost struct{ s *Service }
+
+func (h factbookHost) Configs(ctx context.Context) []assistantwire.FactbookConfig {
+	return h.s.LoadFactbooks(ctx)
+}
+
+func (h factbookHost) Store() factbooks.Store {
+	return factbookStoreAdapter{st: h.s.managedEntriesDB()}
+}
+
+func (h factbookHost) EmitChange(_ context.Context, ev assistantwire.AssistantEntriesChanged) {
+	publisher, ok := h.s.hub.(entriesEventPublisher)
+	if !ok {
+		return
+	}
+	if err := publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, ev); err != nil {
+		h.s.logf("entries: change notification could not be delivered")
+	}
+}
+
+// factbookStoreAdapter maps the root managed-store interface and db error types to the component's seam.
+type factbookStoreAdapter struct{ st managedEntriesStore }
+
+func (a factbookStoreAdapter) Entry(ctx context.Context, id string) (proto.AssistantEntry, error) {
+	e, err := a.st.AssistantEntry(ctx, id)
+	if errors.Is(err, db.ErrEntryNotFound) {
+		return e, factbooks.ErrNotFound
+	}
+	return e, err
+}
+
+func (a factbookStoreAdapter) WriteManaged(ctx context.Context, w assistantwire.FactbookStoreWrite) (assistantwire.FactbookStoreWritten, error) {
+	out, err := a.st.WriteAssistantManagedEntry(ctx, db.ManagedEntryWrite{
+		Entry:          w.Entry,
+		ReplaceIDs:     ledgerIDs(w.ReplaceIDs),
+		ExpectedHeadID: strings.TrimSpace(string(w.ExpectedHeadID)),
+	})
+	if err != nil {
+		var c *db.EntryConflictError
+		if errors.As(err, &c) {
+			return assistantwire.FactbookStoreWritten{}, &assistantwire.FactbookConflict{
+				CurrentHeadID: assistantwire.LedgerEntryID(c.CurrentHeadID),
+				ExistingID:    assistantwire.LedgerEntryID(c.ExistingID),
+				Reason:        c.Reason,
+			}
+		}
+		if errors.Is(err, db.ErrEntryNotFound) {
+			return assistantwire.FactbookStoreWritten{}, factbooks.ErrNotFound
+		}
+		return assistantwire.FactbookStoreWritten{}, err
+	}
+	return assistantwire.FactbookStoreWritten{Entry: out.Entry, ReplacedIDs: wireLedgerIDs(out.ReplacedIDs), Deduplicated: out.Deduplicated}, nil
+}
+
+// writeFactbookEntry is the root dispatch entry for assistant.entries.write fact entries; the orchestration lives in
+// the factbooks component.
+func (s *Service) writeFactbookEntry(ctx context.Context, p assistantwire.EntriesWriteParams, now time.Time) (assistantwire.EntriesWriteResult, error) {
+	if s.managedEntriesDB() == nil {
+		return assistantwire.EntriesWriteResult{}, errors.New("entries require the manager database")
+	}
+	return factbooks.WriteEntry(ctx, factbookHost{s: s}, p, now)
+}
+
+// withdrawFactbookEntry is the root dispatch entry for assistant.entries.withdraw fact entries.
+func (s *Service) withdrawFactbookEntry(ctx context.Context, p assistantwire.EntriesWithdrawParams, target proto.AssistantEntry) (assistantwire.EntriesWithdrawResult, error) {
+	if s.managedEntriesDB() == nil {
+		return assistantwire.EntriesWithdrawResult{}, errors.New("entries require the manager database")
+	}
+	return factbooks.WithdrawEntry(ctx, factbookHost{s: s}, p, target)
 }

@@ -61,11 +61,13 @@ func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request
 	return r.WithContext(out)
 }
 
-// captureOwnerAnswer reuses full-device admission, then carries only the answer provenance across the bus.
+// captureOwnerAnswer reuses full-device admission, without carrying a human
+// message submission. Owner-only operations also check the enrolled device binding.
 func (h *Hub) captureOwnerAnswer(r *http.Request) *http.Request {
 	admitted := h.captureHumanSubmission(r, "")
 	if _, ok := admitted.Context().Value(trustedSubmissionKey{}).(devicewire.Submission); ok {
-		return r.WithContext(devicewire.WithOwnerAnswer(r.Context()))
+		ctx := devicewire.WithCaller(r.Context(), devicewire.CallerOf(admitted.Context()))
+		return r.WithContext(devicewire.WithOwnerAnswer(ctx))
 	}
 	return r
 }
@@ -73,6 +75,17 @@ func (h *Hub) captureOwnerAnswer(r *http.Request) *http.Request {
 // attachNodeCaller excludes manager-originated device.call, regardless of any
 // principal retained on a tool's transport. Reserved fields live in the envelope.
 func attachNodeCaller(ctx context.Context, p *devicewire.NodeCall) {
+	p.LegacyTodoStart = isLegacyTodoStart(ctx)
+	p.AllowTodoCreationID = isAllowTodoCreationID(ctx)
+	if v, ok := verifiedDelegatedShareOf(ctx); ok && devicewire.IsSessionStart(p.Method) {
+		caller := v.Caller
+		authority := v.Authority
+		p.Caller = &caller
+		p.Authority = &authority
+		p.ShareMode = v.Mode
+		p.Submission = nil
+		return
+	}
 	caller := devicewire.Caller{Kind: devicewire.CallerKindSystem}
 	if _, manager := callerOf(ctx); !manager {
 		if c := devicewire.CallerOf(ctx); c.Kind == devicewire.CallerKindDevice {

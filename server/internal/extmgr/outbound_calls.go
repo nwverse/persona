@@ -293,6 +293,44 @@ func resolveCanonicalTarget(results []preparedOutboundConnector) (string, bool) 
 	return canonical, false
 }
 
+// outboundMessageChat performs a bounded, strictly fail-closed read-only lookup
+// of the owning chat for a replied-to message through a built-in connector
+// implementing MessageChatReader.
+func (h *Manager) outboundMessageChat(ctx context.Context, p assistantwire.InboxMessageChatParams) (assistantwire.InboxMessageChatResult, error) {
+	source := sanitizeOutboundNoSpaceToken(p.Source, maxOutboundChannelBytes)
+	if source == "" || !p.Identity.Valid() {
+		return assistantwire.InboxMessageChatResult{}, errors.New("outbound message chat lookup requires a valid source and identity")
+	}
+	replyTo := sanitizeOutboundReplyTo(p.ReplyTo)
+	if replyTo == "" {
+		return assistantwire.InboxMessageChatResult{}, errors.New("outbound message chat lookup received invalid reply_to")
+	}
+	if h.connectors == nil || !h.connectors.Enabled(source) {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	reader, ok := connector.MessageChatReaderOf(h.connectorOf(source))
+	if !ok {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, outboundPrepareTimeout)
+	defer cancel()
+	chatTarget, found, err := reader.MessageChat(lookupCtx, string(p.Identity), replyTo)
+	if err != nil {
+		return assistantwire.InboxMessageChatResult{}, err
+	}
+	if !found {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	cleanTarget := sanitizeOutboundCanonicalTarget(chatTarget)
+	if cleanTarget == "" {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	return assistantwire.InboxMessageChatResult{
+		Target: cleanTarget,
+		Found:  true,
+	}, nil
+}
+
 // outboundSend dispatches one owner-approved message strictly to the single
 // chosen (connector, option_key). It never falls back to another connector or
 // identity on failure.

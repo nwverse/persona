@@ -6,7 +6,8 @@ import { contrast, pageToken } from "./extension-theme";
 import {
   ACCENT_PRESETS, accentChoice, accentCSS, accentTokens, applyLook, DEFAULT_GLASS_TRANSLUCENCY, glassTranslucency, personaAccent,
   PRESET_COLORS, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
-  setSurfaceStyle, setTextSize, surfaceStyle, textSize,
+  setSurfaceStyle, setTextSize, setUiPreset, surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
+  setTrayHeight, trayHeight, TRAY_HEIGHT_KEY,
 } from "./look";
 
 const BACKGROUNDS = ["page", "canvas", "surface", "inset", "hover", "hover-2", "field"];
@@ -14,6 +15,23 @@ const BACKGROUNDS = ["page", "canvas", "surface", "inset", "hover", "hover-2", "
 beforeEach(() => {
   localStorage.clear();
   applyLook();
+});
+
+it("defaults the task tray to 70% and restores a saved height", () => {
+  const ratio = () => document.documentElement.style.getPropertyValue("--assistant-dock-ratio");
+  expect(trayHeight()).toBe("70");
+  expect(ratio()).toBe("0.7");
+  setTrayHeight("50");
+  expect(localStorage.getItem(TRAY_HEIGHT_KEY)).toBe("50");
+  expect(ratio()).toBe("0.5");
+  document.documentElement.style.removeProperty("--assistant-dock-ratio");
+  applyLook();
+  expect(ratio()).toBe("0.5");
+  localStorage.setItem(TRAY_HEIGHT_KEY, "55");
+  expect(trayHeight()).toBe("70");
+  setTrayHeight("70");
+  expect(localStorage.getItem(TRAY_HEIGHT_KEY)).toBeNull();
+  expect(ratio()).toBe("0.7");
 });
 
 describe("主题色", () => {
@@ -212,5 +230,49 @@ describe("窗口外观风格", () => {
       delete document.documentElement.dataset.desktopGlass;
       document.documentElement.style.removeProperty("--glass-t");
     }
+  });
+});
+
+describe("UI preset cold-start restoration (#23352)", () => {
+  it("restores saved persona.uiPreset on applyLook() and bypasses it under ?safe_ui=1", () => {
+    expect(uiPreset()).toBe("default");
+    expect(document.documentElement.getAttribute("data-ui-preset")).toBeNull();
+    expect(document.documentElement.style.getPropertyValue("--radius-card")).toBe("");
+
+    setUiPreset("compact");
+    expect(localStorage.getItem(UI_PRESET_KEY)).toBe("compact");
+    expect(document.documentElement.getAttribute("data-ui-preset")).toBe("compact");
+    expect(document.documentElement.style.getPropertyValue("--radius-card")).toBe("8px");
+    expect(document.documentElement.style.getPropertyValue("--radius-control")).toBe("6px");
+
+    // Simulate a cold reload where <html> starts clean while localStorage holds the saved preset.
+    document.documentElement.removeAttribute("data-ui-preset");
+    document.documentElement.style.removeProperty("--radius-card");
+    document.documentElement.style.removeProperty("--radius-control");
+    applyLook();
+    expect(document.documentElement.getAttribute("data-ui-preset")).toBe("compact");
+    expect(document.documentElement.style.getPropertyValue("--radius-card")).toBe("8px");
+    expect(document.documentElement.style.getPropertyValue("--radius-control")).toBe("6px");
+
+    // Safe UI (?safe_ui=1) bypasses preset tokens without deleting the saved preference.
+    history.replaceState(null, "", "/?safe_ui=1");
+    try {
+      applyLook();
+      expect(document.documentElement.getAttribute("data-ui-preset")).toBeNull();
+      expect(document.documentElement.style.getPropertyValue("--radius-card")).toBe("");
+      expect(document.documentElement.style.getPropertyValue("--radius-control")).toBe("");
+      expect(localStorage.getItem(UI_PRESET_KEY)).toBe("compact");
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+
+    // Returning to normal URL restores the preset; resetting to default clears storage and DOM.
+    applyLook();
+    expect(document.documentElement.getAttribute("data-ui-preset")).toBe("compact");
+    setUiPreset("default");
+    expect(localStorage.getItem(UI_PRESET_KEY)).toBeNull();
+    expect(document.documentElement.getAttribute("data-ui-preset")).toBeNull();
+    expect(document.documentElement.style.getPropertyValue("--radius-card")).toBe("");
+    expect(document.documentElement.style.getPropertyValue("--radius-control")).toBe("");
   });
 });

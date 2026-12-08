@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/githubport"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -36,6 +37,26 @@ import (
 // to the connector first. A connector may share a prefix with the hub's tools ("lark") as long as it does not offer
 // them; the hub's own then move to it (docs/plans/plan-connectors.md M4).
 func (h *Manager) addConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	return h.connectors.Add(c)
+}
+
+// replaceConnector registers c by atomically replacing the connector already holding its id. It is the hand-off
+// path for a reserved id whose previous provider is the compiled-in module (the imessage module Remote -> the
+// official package's proc.Conn, #16271 T16271-5 follow-up): the hub-tool shadow check and the registry swap both
+// complete before the incumbent is dropped, so a refused replacement leaves the previous connector serving.
+func (h *Manager) replaceConnector(c connector.Connector) error {
+	if err := h.checkConnectorTools(c); err != nil {
+		return err
+	}
+	_, err := h.connectors.Replace(c)
+	return err
+}
+
+// checkConnectorTools refuses a connector that offers a tool the hub has itself ("kb_search", "phone_…").
+func (h *Manager) checkConnectorTools(c connector.Connector) error {
 	for _, t := range connector.ToolNames(c) {
 		for _, b := range h.builtinTools() {
 			if t == b || strings.HasSuffix(b, "_") && strings.HasPrefix(t, b) {
@@ -43,7 +64,7 @@ func (h *Manager) addConnector(c connector.Connector) error {
 			}
 		}
 	}
-	return h.connectors.Add(c)
+	return nil
 }
 
 // builtinTools are the names of every tool the hub offers besides connectors', whether or not it is set up to offer
@@ -57,18 +78,18 @@ func (h *Manager) builtinTools() []string {
 	return names
 }
 
-// connectorChanged is a connector's realtime event: collect the inbox or archive soon, and run the subscriptions that
+// connectorChanged is a connector's realtime event: collect its inbox or archive soon, and run the subscriptions that
 // read it (#6247), in the background: the event's caller never waits on their store.
 func (h *Manager) connectorChanged(id string, scope connector.Scope) {
 	switch scope {
 	case connector.ScopeInbox:
-		h.kickInbox()
+		h.kickInboxForConnector(id)
 	case connector.ScopeChats, connector.ScopeItems:
 		h.kbKick(id, scope)
 	}
 	if subs := h.subsLive.Load(); subs != nil {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), subscriptionKickWait)
+			ctx, cancel := context.WithTimeout(db.Background(context.Background()), subscriptionKickWait)
 			defer cancel()
 			subs.ConnectorChanged(ctx, id)
 		}()
@@ -96,6 +117,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			ctx = connector.WithCallContext(ctx, connector.CallContext{ConversationID: by.session})
 		}
 	}
+	// Snapshot the authenticated call context before any card waits: Apply may run later under the owner-resolution
+	// or durable-replay context, which carries neither (connector_call_origin.go).
+	origin := snapshotConnectorCallOrigin(ctx)
 	if inSpace(h.askerCwd(by)) { // a space conversation's writes: on the phone each time (hubglue.go inSpace)
 		ctx = connector.ConfirmEach(ctx)
 	}
@@ -132,7 +156,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	now := time.Now().UTC()
 	ix := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session,
-		Kind: proto.IxPermission, ToolName: name, Summary: summary, ToolInput: prep.Input(),
+		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: h.askerCwd(by),
 		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview,
 		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
@@ -150,14 +174,22 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ix.AlwaysHonored = &yes
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
+	moveSummary := ""
+	if moveCall != nil {
+		moveSummary = moveCall.summary
+	}
+	deniedText := "The user declined " + name + "."
+	unansweredText := prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"})
+	durable := buildConnectorDurable(by, name, prep, origin, class, confirmEach, privacyReview, canFollow, summary, moveSummary, ix, deniedText, unansweredText)
 	var (
 		applyMu     sync.Mutex
 		applyResult *proto.ToolResult
 		appliedOK   bool
 	)
 	op := approval.Operation{
-		Denied:     "The user declined " + name + ".",
-		Unanswered: prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}),
+		Denied:     deniedText,
+		Unanswered: unansweredText,
+		Durable:    durable,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
 		},
@@ -165,7 +197,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
-			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) {
+			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
 			if privacyReview && r.Remembered {
@@ -174,6 +206,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			// Restore call context values needed by connector execution and sent-ledger recording.
 			// After a 75s detach, applyCtx comes from the owner resolution request rather than the original caller.
 			applyCtx = i18n.With(applyCtx, h.userLang())
+			// actions.do and the follow-up rule check run as the original call: its CallContext (origin device,
+			// conversation, track, categories) and owner mark, never the resolution request's.
+			applyCtx = origin.restore(applyCtx)
 			if confirmEach {
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}
@@ -587,6 +622,9 @@ func (h *Manager) restoreConnectorSwitches(ctx context.Context) {
 		}
 		ch := h.connectorChange(c.ID())
 		ch.mu.Lock()
+		// Startup runs applyIMessage (which publishes the Messages bridge and reconciles the switch) before this
+		// restore (startConnectors order); the single imessage derivation then applies the regime equation with
+		// readiness as an input.
 		h.restoreConnectorPreferences(c, cs, err, ch)
 		ch.mu.Unlock()
 	}
@@ -616,6 +654,10 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 	return on
 }
 
+// restoreSwitchesOf applies one registered connector's saved options and feeds, then its effective main switch.
+// For id imessage the switch is the single regime derivation imessageSwitchLocked (package equation with readiness
+// as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
+// same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
 func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
@@ -633,7 +675,11 @@ func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings)
 			}
 		}
 	}
-	if on := h.connectorOn(cs, c.ID()); h.connectors.Enabled(c.ID()) != on {
+	on := h.connectorOn(cs, c.ID())
+	if c.ID() == imessagewire.ID {
+		on = h.imessageSwitchLocked(c, on, false)
+	}
+	if h.connectors.Enabled(c.ID()) != on {
 		_ = h.connectors.SetEnabled(c.ID(), on)
 	}
 }
@@ -728,7 +774,7 @@ func (h *Manager) startConnectors(ctx context.Context) {
 	h.applyIMessage()       // Messages on the Mac picked there, else manager.json's
 	h.restoreConnectorSwitches(ctx)
 	h.restoreGitHubSource(ctx)
-	h.connectors.Start(ctx, h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
+	h.connectors.Start(db.Background(ctx), h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
 }
 
 // registerConnectors registers the connectors hub.json sets up.

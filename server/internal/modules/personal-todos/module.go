@@ -45,6 +45,8 @@ func (Module) Register(h modapi.Host) error {
 		{"DELETE " + items + "/{id}/someday", s.clearSomeday},
 		{"PUT " + items + "/{id}/restored", s.restore},
 		{"POST " + items + "/{id}/delegate", s.delegate},
+		{"GET " + items + "/{id}/handoff", s.handoffOffers},
+		{"POST " + items + "/{id}/handoff", s.handoff},
 		{"GET " + modapi.PersonalTodosPath + "/calendar", s.calendar},
 		{"POST " + modapi.PersonalTodosPath + "/import/reminders", s.importReminders},
 	}
@@ -57,6 +59,9 @@ func (Module) Register(h modapi.Host) error {
 		if err := h.AddMCPTool(tool); err != nil {
 			return err
 		}
+	}
+	if s.port == nil {
+		return nil
 	}
 	return h.AddBackgroundJob(modapi.TodoRemindersJob, func(ctx context.Context) error {
 		return s.port.RunReminders(ctx)

@@ -11,9 +11,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view on the wire (#10226, docs/assistant/todo-status-sop.md "The hub's view"): every row of
@@ -58,26 +63,42 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	s.todos.mu.RLock()
-	var list []listedTodo
+	b := &s.todos
+	b.mu.RLock()
+	list := b.copyTodoReadRowsLocked(ids)
+	b.mu.RUnlock()
+	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, ids, loc)
+}
+
+// copyTodoReadRowsLocked snapshots the selected rows while the to-do book lock is held.
+func (b *todoBook) copyTodoReadRowsLocked(ids map[string]bool) []listedTodo {
+	copyRow := func(t *Todo) listedTodo {
+		return listedTodo{Todo: formatOwnedTodo(copyTodoLocked(t)), hasChildren: len(b.childrenByTodo[t.ID]) > 0}
+	}
 	if ids == nil {
-		list = make([]listedTodo, 0, len(s.todos.todos))
-		for _, t := range s.todos.todos {
-			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
+		list := make([]listedTodo, 0, len(b.todos))
+		for _, t := range b.todos {
+			list = append(list, copyRow(t))
 		}
-	} else {
-		list = make([]listedTodo, 0, len(ids))
-		for id := range ids {
-			if t := s.todos.todos[id]; t != nil {
-				list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
-			}
+		return list
+	}
+	list := make([]listedTodo, 0, len(ids))
+	for id := range ids {
+		if t := b.todos[id]; t != nil {
+			list = append(list, copyRow(t))
 		}
 	}
-	s.todos.mu.RUnlock()
+	return list
+}
+
+func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
 	asks := s.todoAsksInZone(ctx, loc, ids) // once the todos are let go: it reads them itself
+	observeTodoListInput(ctx, asks, func(ctx context.Context) map[string]todoAsk {
+		return s.todoAsksInZone(ctx, loc, ids)
+	})
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -89,10 +110,17 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	if err != nil {
 		return nil, err
 	}
+	_, cacheBuild := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	var reportIDs []string
+	var reports []*taskResultReport
 	for i := range list {
 		piece := &list[i]
 		if resultReports {
 			piece.ResultReport = s.taskResultReport(ctx, piece.Todo)
+			if cacheBuild && piece.DoneAt == nil && piece.Supervision != nil && piece.Origin != "" {
+				reportIDs = append(reportIDs, piece.ID)
+				reports = append(reports, piece.ResultReport)
+			}
 		}
 		if piece.PartOf != "" {
 			if root, ok := s.todoNow(piece.PartOf); ok && root.RequireAcceptedAfter {
@@ -119,11 +147,22 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 			list[i].Todo = s.withBriefFrom(list[i].Todo, links)
 		}
 		if a, ok := asks[list[i].ID]; ok {
-			list[i].Ask = &a
+			list[i].Ask = &a // with its card (#24104), worked out from the row as the list projects it
+			a.Card = projection.DecisionCard(projectionFacts(list[i], nil, loc), len(a.Questions) > 0)
 		}
 		if o, ok := s.orphanOf(list[i].ID); ok && list[i].DoneAt == nil {
 			list[i].Orphaned = &o
 		}
+	}
+	if len(reportIDs) != 0 {
+		observeTodoListInput(ctx, reports, func(ctx context.Context) []*taskResultReport {
+			current := make([]*taskResultReport, 0, len(reportIDs))
+			for _, id := range reportIDs {
+				row, _ := s.todoNow(id)
+				current = append(current, s.taskResultReport(ctx, row))
+			}
+			return current
+		})
 	}
 	// Newest first; equal times by id, so unchanged state is the same bytes whatever order the map gave (the ETag).
 	slices.SortFunc(list, func(a, b listedTodo) int {
@@ -231,6 +270,10 @@ type todoListSnapshot struct {
 func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
 	gen := s.todoViewGen() // before the to-dos are read: a push from then on makes these views old
 	cfg, _ := s.settingsLastGood(ctx)
+	observeTodoListInput(ctx, cfg, func(ctx context.Context) Settings {
+		current, _ := s.settingsLastGood(ctx)
+		return current
+	})
 	list, err := s.collectTodoRows(ctx, briefs, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return todoListSnapshot{}, err
@@ -250,7 +293,7 @@ func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapsh
 // (todo_timeline.go, #10465), plus the latest auditable context handoff when present (#12980).
 type todoItem struct {
 	Todo json.RawMessage `json:"todo"`
-	assistantwire.TodoItemDetail
+	assistantwire.TodoReconcileDetail
 	Handoff *TodoContextHandoff `json:"handoff,omitempty"`
 }
 
@@ -280,7 +323,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 	if i == -1 {
 		return listedTodo{}, nil, false, nil
 	}
-	p := s.projectTodoReads(ctx, list, s.todoViewNow(), s.todoSupersededFor(list), cfg, true, legacy)
+	p := s.projectTodoReads(ctx, list, s.todoViewNow(), s.todoSupersededFor(list, s.todoViewNow()), cfg, true, legacy)
 	if p.err != nil {
 		return listedTodo{}, nil, false, p.err
 	}
@@ -319,13 +362,7 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 	if t == nil {
 		return nil, nil
 	}
-	ids := map[string]bool{id: true}
-	for child := range b.childrenByTodo[id] {
-		ids[child] = true
-	}
-	if t.PartOf != "" && t.PartOf != id && b.todos[t.PartOf] != nil {
-		ids[t.PartOf] = true
-	}
+	ids := b.todoNeighborIDsLocked(t)
 	if !directions {
 		return ids, nil
 	}
@@ -345,6 +382,8 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 
 func (s *Service) todoViewRoutes() {
 	s.todoDeliverableRoutes()
+	s.todoJourneyRoutes()
+	s.todoReconcileRoutes()
 	// GET /api/v1/todos/{id}: one to-do as GET /api/v1/todos lists it, its view included, and what the paper shows of
 	// its history (todoItemDetail; an extension's token as todoTimelineOf reads it) → {"todo": row, "rounds",
 	// "rounds_total", "recap"?, "results"?}; an unknown id 404 todo_not_found, as is one an extension is not shown
@@ -382,12 +421,25 @@ func (s *Service) todoViewRoutes() {
 				return
 			}
 			// Its runs' sessions as its view read them: the timeline asks no computer again.
-			item := todoItem{Todo: raw, TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}
+			item := todoItem{Todo: raw, TodoReconcileDetail: assistantwire.TodoReconcileDetail{TodoItemDetail: s.todoItemDetail(r.Context(), t.Todo, raw, sessions, ext)}}
 			if ext && !s.extensionTodoAllowed(r.Context(), w, id, &t.Todo, sessionsReadMap(sessions)) {
 				return
 			}
 			if !ext {
 				item.Handoff = s.latestTodoContextHandoff(r.Context(), t.ID)
+			}
+			if fullRole(r) {
+				store, _ := s.store().(reconcile.Store)
+				proposals, proposalErr := reconcile.ListProposals(r.Context(), store, t.ID)
+				if proposalErr != nil {
+					s.logf("todo %s: reconcile proposals: %v", t.ID, proposalErr)
+				} else {
+					item.ReconcileProposals = proposals
+					web := s.webBase(r.Context())
+					for i := range item.ReconcileProposals {
+						item.ReconcileProposals[i].DeepLink = todoLink(web, string(proposals[i].TodoID))
+					}
+				}
 			}
 			apierr.WriteJSON(w, item)
 		}
@@ -401,4 +453,100 @@ func (s *Service) todoViewRoutes() {
 		}
 		apierr.WriteJSON(w, s.todoPlaces(r.Context(), p))
 	})
+}
+
+func (s *Service) todoReconcileRoutes() {
+	store, _ := s.store().(reconcile.Store)
+	record := func(ctx context.Context, decision db.TodoDecisionRow) error {
+		todoStore, _ := s.store().(todoStore)
+		if todoStore == nil {
+			return errNoDecisionStore
+		}
+		_, err := s.saveTodoDecision(ctx, todoStore, decision)
+		return err
+	}
+	s.handle(assistantwire.RouteTodoReconcileConfirm, reconcile.ConfirmHandler(store, fullRole, record, s.ownerDoneTodo))
+	s.handle(assistantwire.RouteTodoReconcileDismiss, reconcile.DismissHandler(store, fullRole))
+}
+
+// overviewDigestRoutes registers the Overview's manager-owned read pair. Scoring/clustering and
+// attention aggregation stay in their application packages; this root seam supplies the digest's
+// hydrated input and the shared store/clock accessors. overviewdigest.Register owns both wire-route
+// registrations, so the hub standard-relays them and the assistant root does not grow.
+func (s *Service) overviewDigestRoutes() {
+	overviewdigest.Register(s, s.handle, func() any { return s.store() }, s.todoViewNow)
+}
+
+// OverviewDigestInput implements overviewdigest.Source over the same hydrated read as GET /api/v1/todos.
+func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.OverviewDigestInput, error) {
+	snap, err := s.readTodoList(ctx, false)
+	if err != nil {
+		return assistantwire.OverviewDigestInput{}, err
+	}
+	rows := snap.rows
+	s.decorateTodoCategories(ctx, rows)
+	categoryNames := map[string]string{}
+	if cats, err := s.readTodoCategorySettings(ctx); err == nil {
+		for _, c := range cats.Categories {
+			categoryNames[string(c.ID)] = c.Name
+		}
+	}
+	life := map[string]overviewdigest.LifecycleSignals{}
+	if reader, ok := s.store().(overviewdigest.LifecycleReader); ok {
+		life = overviewdigest.LifecycleRows(ctx, reader)
+	}
+	in := assistantwire.OverviewDigestInput{
+		Now:            s.todoViewNow().UTC(),
+		CategoryNames:  categoryNames,
+		DirectionNames: s.todoDirectionLabels(ctx, snap.settings),
+		Items:          make([]assistantwire.OverviewDigestItem, 0, len(rows)),
+	}
+	for i := range rows {
+		t := &rows[i]
+		section, _ := classifyBoardSection(*t)
+		item := assistantwire.OverviewDigestItem{
+			ID:             assistantwire.OverviewDigestID(t.ID),
+			Kind:           overviewdigest.KindForID(t.ID, t.Ask != nil),
+			Title:          t.Title,
+			Open:           t.DoneAt == nil,
+			BoardBucket:    string(section),
+			CategoryID:     t.TodoCategoryAssignment.CategoryID,
+			DirectionID:    wireids.ConversationID(t.EffectiveDirectionID),
+			Project:        strings.TrimSpace(t.Project),
+			CreatedAt:      t.CreatedAt,
+			Priority:       t.Priority,
+			DueAt:          overviewdigest.TimeValue(t.DueAt),
+			RemindAt:       overviewdigest.TimeValue(t.RemindAt),
+			PartOf:         strings.TrimSpace(t.PartOf),
+			After:          slices.Clone(t.After),
+			ConversationID: wireids.ConversationID(t.ConversationID),
+			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
+		}
+		if lr, ok := life[t.ID]; ok {
+			item.LifecycleState = assistantwire.OverviewLifecycleState(lr.State())
+			item.ExpiresAt = overviewdigest.TimeValue(lr.ExpiresAt())
+			item.ReviewAt = overviewdigest.TimeValue(lr.ReviewAt())
+		}
+		if t.Ask != nil {
+			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
+		} else if strings.HasPrefix(t.ID, "todo_od_") && s.outsideBackingPending(t.ID) {
+			// An outside decision's backing to-do may not carry the hydrated ask in this read; the accept book
+			// is the durable pending truth.
+			item.AskWaiting = true
+			item.WaitingKind = assistantwire.OverviewDigestWaitDecision
+			item.Kind = assistantwire.OverviewDigestKindDecision
+		}
+		in.Items = append(in.Items, item)
+	}
+	for _, task := range s.schedule().TasksView(ctx, nil) {
+		in.Tasks = append(in.Tasks, assistantwire.OverviewDigestTask{
+			ID:                  assistantwire.OverviewDigestID(task.ID),
+			Title:               task.Title,
+			Enabled:             task.Enabled,
+			DeterministicFails:  task.DeterministicFails,
+			FailureBackoffUntil: task.FailureBackoffUntil,
+			NextRun:             task.NextRun,
+		})
+	}
+	return in, nil
 }

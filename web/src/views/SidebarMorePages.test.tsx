@@ -87,12 +87,33 @@ describe("更多 in the sidebar", () => {
     expect(pageLinks()).not.toContain("待办");
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(moreRows()).toEqual(["收件箱", "待办", "定时任务", "知识库", "机器", "设置"]);
+    expect(moreRows()).toEqual(["收件箱", "待办", "定时任务", "知识库", "资源", "设置"]);
     expect(localStorage.getItem("fold:pages:more")).toBe("0");
     // the head's assistant menu lists no pages, only its own Settings row
     const head = await headMenuRows();
     expect(head).toContain("设置");
     expect(head).not.toContain("定时任务");
+  });
+
+  it("folds and unfolds as every sidebar group does: its rows glide, its chevron turns on the same timing", async () => {
+    setPageShown("inbox", false);
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    const more = moreButton()!;
+    // Collapse sidebarFold: a grid whose one row runs 0fr ↔ 1fr, the chevron spread with the same sidebarFoldMotion
+    const fold = more.closest<HTMLElement>("[data-page-group]")!.querySelector<HTMLElement>(":scope > .grid")!;
+    const chevron = more.querySelector<SVGElement>("svg")!;
+    expect(fold.style.gridTemplateRows).toBe("0fr");
+    act(() => more.click());
+    await vi.waitFor(() => expect(fold.style.gridTemplateRows).toBe("1fr"));
+    expect(fold.getAttribute("style")).toContain("var(--sidebar-fold-open)");
+    expect(chevron.getAttribute("style")).toContain("var(--sidebar-fold-open)");
+    act(() => more.click());
+    expect(fold.style.gridTemplateRows).toBe("0fr");
+    expect(fold.getAttribute("style")).toContain("var(--sidebar-fold-close)");
+    expect(chevron.getAttribute("style")).toContain("var(--sidebar-fold-close)");
+    // its rows stay while it shuts, so it folds over them instead of snapping to an empty box
+    expect(moreRows()).toContain("收件箱");
   });
 
   it("is open while one of its pages is open, that page's row current, without keeping the fold open", async () => {
@@ -167,7 +188,7 @@ describe("设置 › 通用 › 侧栏", () => {
     expect(topPageLinks()).toEqual(["总览", "收件箱", "待办"]);
 
     // pages tucked under More by default appear switched off in Settings, including Settings itself (never locked)
-    for (const [label, key] of [["定时任务", "routines"], ["知识库", "kb"], ["机器", "machines"], ["设置", "settings"]] as const) {
+    for (const [label, key] of [["定时任务", "routines"], ["知识库", "kb"], ["资源", "machines"], ["设置", "settings"]] as const) {
       expect(sw(label).getAttribute("aria-checked"), label).toBe("false");
       expect(sw(label).disabled, label).toBe(false);
       expect(rowText(key), label).toContain("位于「更多」中");

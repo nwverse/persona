@@ -75,6 +75,8 @@ nonisolated struct ExtensionCatalogItem: Codable, Hashable, Sendable, Identifiab
     var name: String
     var version: String
     var description: String?
+    /// Declared client platforms this extension's UI supports; omitted means all platforms.
+    var clients: [String]? = nil
     var publisher: String?
     var homepage: String?
     var tags: [String]?
@@ -106,7 +108,7 @@ nonisolated struct ExtensionCatalogItem: Codable, Hashable, Sendable, Identifiab
     }
 
     enum CodingKeys: String, CodingKey {
-        case market, name, version, description, publisher, homepage, tags, contributes, permissions, problem, installed, upgradable, replaces, downloads
+        case market, name, version, description, clients, publisher, homepage, tags, contributes, permissions, problem, installed, upgradable, replaces, downloads
         case pluginID = "id", marketName = "market_name", installedSource = "installed_source", fromThisMarket = "from_this_market"
         case renameFrom = "rename_from", iconURL = "icon_url", downloadsUpdatedAt = "downloads_updated_at"
     }
@@ -161,12 +163,14 @@ nonisolated struct ExtensionPreview: Decodable, Hashable, Sendable, Identifiable
         var name: String?
         var version: String?
         var description: String?
+        /// Declared client platforms this extension's UI supports; omitted means all platforms.
+        var clients: [String]? = nil
         var extensionPack: [ExtensionPackMember]?
         /// The command-line programs it installs (#4507): the Install command-line programs line lists them.
         var tools: [ExtensionToolSpec]?
 
         enum CodingKeys: String, CodingKey {
-            case id, name, version, description, tools
+            case id, name, version, description, clients, tools
             case extensionPack = "extension_pack"
         }
     }
@@ -320,7 +324,7 @@ enum ExtensionMarketText {
     static func marketSummary(_ m: ExtensionMarket) -> String {
         var parts = [String(localized: "\(m.plugins ?? 0) extensions")]
         if m.hasToken { parts.append(String(localized: "Has token")) }
-        if let t = m.fetchedAt { let when = Fmt.relative(t); parts.append(String(localized: "Read \(when)", comment: "When a market's index was read; the time is relative, e.g. 5 minutes ago")) }
+        if let t = m.fetchedAt { let when = WhenText.text(of: t); parts.append(String(localized: "Read \(when)", comment: "When a market's index was read; the time is relative, e.g. 5 minutes ago")) }
         return parts.joined(separator: " · ")
     }
 }

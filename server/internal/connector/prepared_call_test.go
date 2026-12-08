@@ -105,3 +105,61 @@ func TestPrepareCallBatchDetachReleasesWaitersAndLateApplyGrantsBatch(t *testing
 		t.Fatalf("runs = %d, want 2 (first + third)", c.runs())
 	}
 }
+
+func TestRegistryApplyApprovedRechecksPolicyAndStatus(t *testing.T) {
+	ctx := context.Background()
+	c := newPolicyFake()
+	r, sent := registryWith(t, c, nil)
+
+	args := json.RawMessage(`{"list":"inbox","text":"hello"}`)
+	res, err := r.ApplyApproved(ctx, "example", exNote, args, LetThrough{Kind: ThroughCard, Summary: "Add hello"})
+	if err != nil || res.IsError {
+		t.Fatalf("ApplyApproved = (%+v, %v), want success", res, err)
+	}
+	if c.runs() != 1 || len(*sent) != 1 || (*sent)[0].Through.Kind != ThroughCard {
+		t.Fatalf("runs=%d sent=%+v, want 1 run and 1 card ledger entry", c.runs(), *sent)
+	}
+
+	// Deny rule added before confirmation must fail precheck and never write.
+	r.mu.Lock()
+	r.rules = []Rule{{Connector: "example", Action: exNote, Decision: Deny}}
+	r.mu.Unlock()
+	if _, err := r.ApplyApproved(ctx, "example", exNote, args, LetThrough{Kind: ThroughCard}); !errors.Is(err, ErrPrecheckFailed) {
+		t.Fatalf("ApplyApproved under Deny rule err = %v, want ErrPrecheckFailed", err)
+	}
+	if c.runs() != 1 {
+		t.Fatalf("runs after Deny rule = %d, want 1", c.runs())
+	}
+
+	// Disabled connector must fail precheck and never write.
+	r.mu.Lock()
+	r.rules = nil
+	r.mu.Unlock()
+	if err := r.SetEnabled("example", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ApplyApproved(ctx, "example", exNote, args, LetThrough{Kind: ThroughCard}); !errors.Is(err, ErrPrecheckFailed) {
+		t.Fatalf("ApplyApproved while disabled err = %v, want ErrPrecheckFailed", err)
+	}
+	if c.runs() != 1 {
+		t.Fatalf("runs while disabled = %d, want 1", c.runs())
+	}
+}
+
+// A connector's card says how to draw its text (#24196): Markdown when its Describe says so, literal otherwise, an
+// unknown value included, so a client never meets a format the contract does not name.
+func TestPrepareCallCarriesTheCardFormat(t *testing.T) {
+	for _, tc := range []struct{ format, want string }{{"", ""}, {"markdown", "markdown"}, {"html", ""}} {
+		c := newPolicyFake()
+		c.format = tc.format
+		r, _ := registryWith(t, c, nil)
+		prep, immediate := r.PrepareCall(context.Background(), exNote, json.RawMessage(`{"list":"inbox","text":"**hello**"}`))
+		if immediate != nil || prep == nil {
+			t.Fatalf("format %q: PrepareCall = %+v, %+v", tc.format, prep, immediate)
+		}
+		if got := prep.Format(); got != tc.want {
+			t.Errorf("format %q: card format %q, want %q", tc.format, got, tc.want)
+		}
+		prep.Discard()
+	}
+}

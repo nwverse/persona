@@ -17,7 +17,11 @@ import (
 )
 
 // pushErrorSummaryMax bounds the sanitized error summary stored in hub_push_sent.last_error and forwarded to managers.
-const pushErrorSummaryMax = 160
+const (
+	pushErrorSummaryMax = 160
+	pushTitleSummaryMax = 160
+	pushBodySummaryMax  = 400
+)
 
 var (
 	pushErrorURLPattern    = lazyre.New(`https?://\S+`)
@@ -32,6 +36,9 @@ type pushTrackMeta struct {
 	notificationID string
 	manager        string
 	relatedKey     string
+	level          string
+	title          string
+	body           string
 	// waitLive is true when the caller will invoke setLiveDelivered after notifyWSFrom finishes, so the
 	// zero-acceptance manager event does not fire before live WebSocket / Web Push reach is known.
 	waitLive       bool
@@ -173,6 +180,9 @@ func (t *pushDeliveryTracker) emitZeroAccepted(out db.PushSentOutcome) {
 		PushID:         assistantwire.PushID(t.meta.pushID),
 		NotificationID: assistantwire.NotificationID(t.meta.notificationID),
 		RelatedKey:     t.meta.relatedKey,
+		Level:          t.meta.level,
+		Title:          t.meta.title,
+		Body:           t.meta.body,
 		Outcome:        assistantwire.PushDeliveryOutcome(out.Outcome),
 		Reason:         out.LastErrorSummary,
 		RefusedCount:   out.RefusedCount,
@@ -260,10 +270,15 @@ func scrubPushErrorText(s string) string {
 }
 
 func clipPushError(s string) string {
-	if len(s) <= pushErrorSummaryMax {
+	return clipPushText(s, pushErrorSummaryMax)
+}
+
+func clipPushText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
 		return s
 	}
-	cut := pushErrorSummaryMax
+	cut := maxBytes
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

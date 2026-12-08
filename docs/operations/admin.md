@@ -38,6 +38,9 @@ The desktop app opens it in its own window beside the Assistant window, so follo
 
 - **Out of scope, it does not exist**: page paths fall through to the normal web app (like any nonexistent path), and API paths fall through to the app's API (401 without a token, 404 with one),
   so the responses are identical to a hub that never had an admin console; a scanner cannot tell that one exists.
+  A client that links into the admin console first asks the open `GET /api/v1/admin/state` from the same origin (the web's
+  `useAdminReachable`, #21792): only when it answers with the admin state does it show the link; otherwise it says to open the
+  admin console on the hub machine or from a network the scope allows, instead of leading to the web client's "page not found".
 - **Same subnet**: private addresses (RFC 1918, ULA, link-local) within the address prefixes of each of the hub's network interfaces; IPv6 global addresses only count with a prefix of /64 or longer and not on a VPN interface
   (same as [network.md](network.md) ("Source classification"): a phone at home on global IPv6 counts as home too). The interface list refreshes every 30 seconds.
   Another private subnet (another floor or VLAN of the company network) does not count; to let it in, add it to `security.trusted_cidrs` or use `cidrs`.
@@ -56,10 +59,8 @@ The desktop app opens it in its own window beside the Assistant window, so follo
   or manage it from the command line on the hub machine with `docker compose exec hub personad hub admin …`. The entrypoint script prints a one-line hint about this when it detects something like Docker Desktop / OrbStack
   (`host.docker.internal` resolves inside the container).
   The hub's existing `sourceOf` (which decides about the master token and whether plain HTTP is allowed) has the same problem; a separate issue will fix it by reusing `containerGateway`.
-- **Forwarding headers only tighten**: the hub never lets anyone in based on `X-Forwarded-For` (same as [network.md](network.md)); but when a request carries `X-Forwarded-For`, `X-Real-IP` or `Forwarded`,
-  every address in it must also be in scope (unparseable ones count as out of scope). A request with only `Via`, `X-Forwarded-Proto` / `-Host` / `-Port` / `-Server` and no source address
-  is also out of scope (it is a proxy, but we don't know whom it forwards for). So when the hub sits behind a reverse proxy that forwards public requests in, the admin console does not open to the internet just because the proxy's address
-  is local. **A proxy that adds no headers cannot be caught** (nginx's default `proxy_pass` is one): a public-facing reverse proxy must either add `X-Forwarded-For`
+- **HTTP-forwarded admin requests return 404**: `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `Via`, and `X-Forwarded-*` transport metadata prevent access to both admin pages and APIs, even with a local claimed address, an admin cookie, or `access: any`.
+  Open admin directly on the hub machine instead. **A proxy that adds no headers cannot be caught** (nginx's default `proxy_pass` is one): a public-facing reverse proxy must either add `X-Forwarded-For`
   or block `/admin` and `/api/v1/admin/` outright. TCP forwarding and TLS passthrough (nginx `stream`) cannot add headers; enable `security.proxy_protocol`
   so the hub gets the real source ([network.md](network.md#proxy-protocol)).
 - **Public sources always need TLS**: when `cidrs` lists public subnets, those sources may also only use the TLS port (plain HTTP gets 403 `tls_required`), so the password never travels in cleartext over the internet.
@@ -86,8 +87,7 @@ The desktop app opens it in its own window beside the Assistant window, so follo
   `#setup=` is a fragment, so it is never sent to the server or logged; the setup page reads it, pre-fills it, and then removes it from the address bar. Old hub.json files lack this field, so behavior is unchanged.
 - **Password**: at least 8 characters, at most 256 bytes; stored as an argon2id hash (m=19 MiB, t=2, p=1, PHC format) in Postgres's `admin_credentials`;
   the plaintext never touches disk or logs. At most 2 hashes are computed at once, the rest queue (so login requests cannot exhaust memory).
-- **Session cookie**: `persona_admin`, a 32-byte random value of which only the SHA-256 is stored; `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/admin/`,
-  plus `Secure` over TLS. Lifetime is `admin.session_hours` (default 12 hours, counted from sign-in, not extended). Every request checks the database,
+- **Session cookie**: a 32-byte random value of which only the SHA-256 is stored; `HttpOnly`, `SameSite=Strict`, host-only (no `Domain`). Over TLS it uses `__Host-persona_admin` with `Secure` and `Path=/` (required by the `__Host-` prefix) so a sibling subdomain under the same registrable domain cannot shadow or displace the session with a parent-domain cookie ([architecture.md](../server/architecture.md) ("Browser cookie isolation")); over plain HTTP (LAN / loopback) it uses `persona_admin` with `Path=/api/v1/admin/`. Sign-in writes only the canonical cookie name; when the canonical name is absent, pre-upgrade legacy names (`persona_admin_tls` / pre-cutover aliases) are still read so signed-in admins are not logged out on upgrade, and sign-out clears both the canonical and legacy names. If a request carries more than one cookie with the active name (in any order), it fails closed as not signed in. Lifetime is `admin.session_hours` (default 12 hours, counted from sign-in, not extended). Every request checks the database,
   so signing out, changing the password and `reset-password` invalidate other sessions immediately.
 - **CSRF**: each session has a CSRF token, given to the web page by `GET /api/v1/admin/state`; every write (POST / PUT / DELETE) must carry
   an `X-Persona-CSRF` header matching the session's. In addition, writes must be `Content-Type: application/json`; when the browser sends `Sec-Fetch-Site` it must be
@@ -181,7 +181,7 @@ not signed in or session expired is 401 `login_required`, a wrong CSRF token is 
 | `POST extensions/upload?name=<file name>&upgrade=<id>` | The request body is the `.tar.gz` / `.tgz` / `.zip` itself (`Content-Type: application/octet-stream`, the only non-JSON write, still needs the CSRF header), at most 200 MB, returns the preview; 413 `too_large`, others as above |
 | `POST extensions/install` `{"preview_id", "permissions_digest"}` | Install the previewed package, returns the detail; without a digest 400 `confirm_required`; digest mismatch or expired preview 400 `install_failed` |
 | `POST extensions/{id}/upgrade` `{"preview_id", "permissions_digest"?}` | Upgrade; when permissions grow the new digest is required; 400 `upgrade_failed` |
-| `POST extensions/{id}/rollback` | Go back to the previous version; 400 `rollback_failed` |
+| `POST extensions/{id}/rollback` | Go back to the previous package version, or to the compiled-in built-in predecessor on the anchored/anchor-less hand-off paths; 400 `rollback_failed` when no rollback is accepted. Each detail carries `rollback: {available, version?, target?}` with the same decision, and the page shows Roll back from it (#21926) |
 | `PUT extensions/{id}/enabled` `{"enabled"}` | Toggle; ones configured in the manager's manager.json 409 `read_only` |
 | `DELETE extensions/{id}` `{"keep_data"}` | Uninstall; built-in ones and ones configured in the manager's manager.json 409 `uninstall_failed` |
 | `GET extensions/-/markets`, `POST extensions/-/markets` `{"spec", "token"?, "keys"?}`, `DELETE extensions/-/markets/{id}`, `POST extensions/-/markets/{id}/refresh`, `PUT extensions/-/markets/{id}/token` `{"token"}`, `GET|POST extensions/-/markets/{id}/keys`, `DELETE extensions/-/markets/{id}/keys/{key id}` | Extension markets, the same set as the app's `/api/v1/extensions/-/markets…` ([extensions.md](../extensions/extensions.md) ("Extension market")); the index is read once before registering, and if it cannot be read 400 `market_failed` (`error` is a human-readable reason); the token is write-only, never echoed |

@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
@@ -45,7 +47,7 @@ var acceptanceReportLabels = strings.NewReplacer("\n- 还缺：", "\n- Missing: 
 
 // acceptedGapError guards concrete unfinished-work signals even when model-led review
 // accepts a short note. Dispositions are recorded in the review, not inferred from optimism.
-func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewCheck, note, reason, scope, followUpID string) error {
+func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assistantwire.ReviewCheck, note, reason, scope, followUpID string) error {
 	var gaps []string
 	for _, check := range checks {
 		if !check.Met {
@@ -121,7 +123,7 @@ func reviewDeclinesGap(text, gap string) bool {
 
 // Deferred or explicitly declined checks remain unmet in the persisted review. Only
 // their acceptance-proof requirement is settled; unrelated criteria still need proof.
-func completeGapReviewCriteriaError(doneWhen []string, checks []ReviewCheck, note, reason, scope, followUpID string) error {
+func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.ReviewCheck, note, reason, scope, followUpID string) error {
 	proof := slices.Clone(checks)
 	for i, check := range proof {
 		gap := check.Criterion
@@ -136,5 +138,5 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []ReviewCheck, not
 			proof[i].Evidence = "Explicit gap disposition recorded in the review"
 		}
 	}
-	return completeReviewCriteriaError(doneWhen, proof)
+	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }

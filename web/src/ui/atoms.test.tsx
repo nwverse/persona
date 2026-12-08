@@ -3,7 +3,7 @@ import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { stateColor } from "../lib/format";
 import type { AgentState } from "../lib/types";
-import { Button, Collapse, copyText, Dialog, IconButton, Loading, Menu, StatePill, useMenu } from "./atoms";
+import { Button, Collapse, copyText, Dialog, IconButton, Loading, Menu, StatePill, useMenu, type MenuItem } from "./atoms";
 import { markOf } from "./StatusMark";
 import { STATE_LABEL } from "../lib/state-labels";
 
@@ -40,8 +40,29 @@ describe("state pill semantic fills", () => {
     expect(pending).toContain("bg-field text-green");
     expect(pending).not.toContain("bg-green-tint");
     const needs = renderToStaticMarkup(<StatePill state="needs_you" />);
-    expect(needs).toContain("bg-field text-attention");
+    expect(needs).toContain("bg-field text-status-needs-ink");
     expect(needs).not.toMatch(/bg-(red|orange|green)-tint/);
+  });
+});
+
+describe("menu count badges", () => {
+  const badgeClass = (item: MenuItem) => {
+    vi.stubGlobal("document", { body: {} });
+    const html = renderToStaticMarkup(<Menu anchor={null} onClose={() => {}} items={[item]} />);
+    return html.match(/<span data-menu-badge[^>]*class="([^"]*)"/)?.[1] ?? "";
+  };
+
+  it("draws waiting counts in the Needs-you blue, not the follow-up amber", () => {
+    const cls = badgeClass({ key: "home", label: "Overview", badge: 3, badgeLabel: "3 need you", onSelect: () => {} });
+    expect(cls).toContain("text-status-needs-ink");
+    expect(cls).not.toContain("text-attention");
+  });
+
+  it("keeps a plain count neutral instead of borrowing the Needs-you color", () => {
+    const cls = badgeClass({ key: "starred", label: "Starred", badge: 5, badgeTone: "neutral", badgeLabel: "5 starred", onSelect: () => {} });
+    expect(cls).toContain("text-ink-2");
+    expect(cls).not.toContain("text-status-needs-ink");
+    expect(cls).not.toContain("text-attention");
   });
 });
 
@@ -254,9 +275,11 @@ describe("Collapse", () => {
     }
   });
 
-  it("an open unclipped one drops its clip, a closed one keeps it", () => {
-    expect(renderToStaticMarkup(<Collapse open unclipped><div>x</div></Collapse>)).not.toContain("overflow-hidden");
-    expect(renderToStaticMarkup(<Collapse open={false}><div>x</div></Collapse>)).toContain("overflow-hidden");
+  it("an open unclipped one drops its clip, a closed one keeps it (#25169 clip is overflow-clip)", () => {
+    expect(renderToStaticMarkup(<Collapse open unclipped><div>x</div></Collapse>)).not.toContain("overflow-clip");
+    const closed = renderToStaticMarkup(<Collapse open={false}><div>x</div></Collapse>);
+    expect(closed).toContain("overflow-clip [contain:layout_paint]");
+    expect(closed).not.toContain("overflow-hidden");
   });
 });
 

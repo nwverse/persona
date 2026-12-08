@@ -7,6 +7,8 @@ import { sessionNeedsYouTime } from '../entry/src/main/ets/core/NeedsYouTime.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (context.parentURL?.includes('/entry/src/main/ets/core/') && specifier.startsWith('./') && !/\.[a-z]+$/i.test(specifier))
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.includes('/entry/src/main/ets/models/') && specifier.startsWith('./') && !/\.[a-z]+$/i.test(specifier))
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
@@ -147,6 +149,26 @@ test('identity changes refresh selection without decoding an unchanged payload',
   assert.equal(page.isRowSelected(binding), false);
   assert.equal(context.parseCount, 2, 'changing only the fallback id does not decode again');
 });
+test('row binding resolves each displayed group once and derives place labels from the rows on screen', () => {
+  const { page } = fixture();
+  const first = row({}, { id: 'one', machine: 'first' });
+  const peer = row({}, { id: 'two', machine: 'second' });
+  const group = { id: 'state/working', rows: [] };
+  let shown = [first, peer], calls = 0;
+  page.workspace = { ...family, groups: [group], groupingMode: 'state', isMuted: () => false,
+    displayRows: () => { calls++; return shown; } };
+  Object.assign(page, { groupBindings: [], groupBindingSequence: 0 });
+  Object.assign(page.model, { profile: { id: 'hub', manager: 'work' }, scope: () => 'hub/work' });
+  page.syncRowBindings();
+  assert.deepEqual([calls, page.mixedMachines, page.mixedHubs], [1, true, false]);
+  shown = [first, row({}, { id: 'three', group: 'another', machine: 'first' })];
+  page.syncRowBindings();
+  assert.deepEqual([calls, page.mixedMachines, page.mixedHubs], [2, true, true]);
+  shown = [];
+  page.syncRowBindings();
+  assert.deepEqual([calls, page.mixedMachines, page.mixedHubs], [3, false, false]);
+});
+
 test('same-key session changes move the native highlight through iOS group reconciliation',()=>{
  for(const groupingMode of ['state','machine','space']){
   const context=fixture(),{page}=context;
@@ -307,8 +329,9 @@ test('phase section headers replace repeated status words, while machine and spa
 
 test('phone search starts folded, reveals only from a downward top pull, and a saved query survives leaving',()=>{
  const TouchType={Down:0,Move:1,Up:2};
- const Search=new Function('TouchType','return '+stripTypeScriptTypes('class Search {'+
-   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType);
+ const Motion={layout:()=>undefined,run:(_ui,_p,fn)=>fn()};
+ const Search=new Function('TouchType','Motion','return '+stripTypeScriptTypes('class Search {'+
+   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType,Motion);
  const page=new Search(); page.refreshGroupingSupport=()=>{};page.reloadDecisions=()=>{};page.refreshPersonalAgents=()=>Promise.resolve();
  let top=0,refreshes=0;
  page.workspace={search:'',setReadingDetail(){},refresh(){refreshes++;return Promise.resolve();},isBoundTo(){return true;}};
@@ -544,8 +567,9 @@ test('Interrupt, Mark all as read and Collapse / Expand all sit where iOS puts t
   assert.ok(sheet.includes('this.environment.fontScale >= 1.5'), 'stacked with large text');
   assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold, this.taskSections))'));
   const haptics = readFileSync(new URL('../entry/src/main/ets/platform/Haptics.ets', import.meta.url), 'utf8');
-  assert.ok(haptics.includes("EFFECT_SOFT, 'touch'"), 'the phone touch-vibration setting governs it');
-  assert.ok(haptics.includes('EFFECT_NOTICE_SUCCESS'));
+  const tiers = readFileSync(new URL('../entry/src/main/ets/core/HapticTiers.ts', import.meta.url), 'utf8');
+  assert.ok(haptics.includes('HapticTiers') && tiers.includes("haptic.effect.soft") && tiers.includes("usage: 'touch'"), 'the phone touch-vibration setting governs it');
+  assert.ok(tiers.includes('haptic.notice.success'));
   const module = readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
   assert.ok(module.includes('"ohos.permission.VIBRATE"'));
 });
@@ -579,7 +603,9 @@ test('choosing an Agents filter fades its fill and reveals the actual chip by th
 
   const render = block(source.indexOf('  @Builder filters('), 'filters');
   const chips = render.slice(render.indexOf('ForEach(this.shownQuickFilters'), render.indexOf(".id('agents.quick')"));
-  assert.doesNotMatch(chips, /Motion\.run|animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.doesNotMatch(chips, /animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.match(chips, /Motion\.geometryId\('agents\.quick', 'active'/);
+  assert.match(chips, /Motion\.run\(/);
   assert.equal((chips.match(/\.animation\(/g) || []).length, 1, 'only the selection fill animates');
   assert.match(chips, /\.backgroundColor\(this\.workspace\.quickFilter === key \? Colors\.selection : this\.compactRoot \? Colors\.surface : Colors\.control\)/);
   assert.match(chips, /\.animation\(this\.workspace\.quickFilter === key \? Motion\.press\(this\.environment\.reduceMotion\) : undefined\)/);

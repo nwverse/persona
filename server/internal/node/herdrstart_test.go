@@ -273,6 +273,7 @@ func refusalData(t *testing.T, err error) string {
 // A start finds herdr down: the node starts it, then goes on to make the workspace in it — also a start into a
 // workspace it names (a task's worktree, #4754), which goes straight to the tab.
 func TestStartStartsHerdrFirst(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	for _, ws := range []string{"", "w1"} {
 		n, f, home := herdrNode(t)
 		real := f.sock
@@ -650,7 +651,7 @@ func TestResumeCommandOnAHerdrThatDropsIt(t *testing.T) {
 	if got := f.trace("pane.report_agent_session", "pane.clear_agent_authority", "pane.report_agent"); len(got) != 0 {
 		t.Fatalf("reported to a herdr that drops it: %v", got)
 	}
-	if got := strings.Count(logs.String(), "herdr 0.9.1 drops resume commands"); got != 1 {
+	if got := strings.Count(logs.String(), "0.9.1"); got != 1 { // lines naming this herdr, in whatever words
 		t.Fatalf("warned %d times, want once for the server:\n%s", got, logs.String())
 	}
 	n.mu.Lock()

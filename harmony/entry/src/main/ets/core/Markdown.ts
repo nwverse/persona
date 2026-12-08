@@ -1,6 +1,46 @@
 /** A small, dependency-free Markdown tree for chat and resource text. */
-export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image';
+const SLOT_OPEN_MARK: string = '\uE010';
+const MATH_URI_PREFIX: string = 'persona-math:';
+
+function decodePersonaMathUri(uri: string): string | undefined {
+  if (!uri || !uri.startsWith(MATH_URI_PREFIX)) return undefined;
+  try { return decodeURIComponent(uri.slice(MATH_URI_PREFIX.length)); } catch (_) { return undefined; }
+}
+const SLOT_CLOSE_MARK: string = '\uE011';
+
+function extractSlotMarker(value: string): { clean: string; slotId: string } {
+  if (!value) return { clean: value, slotId: '' };
+  const closeAt = value.lastIndexOf(SLOT_CLOSE_MARK);
+  if (closeAt < 0) return { clean: value, slotId: '' };
+  const openAt = value.lastIndexOf(SLOT_OPEN_MARK, closeAt);
+  if (openAt < 0) return { clean: value, slotId: '' };
+  const id = value.slice(openAt + 1, closeAt).trim();
+  if (!id || id.length > 64) return { clean: value, slotId: '' };
+  const before = value.slice(0, openAt);
+  const after = value.slice(closeAt + 1);
+  if (after.trim().length > 0) return { clean: value, slotId: '' };
+  const cleanBefore = before.endsWith(' ') ? before.slice(0, -1) : before;
+  return { clean: cleanBefore + after, slotId: id };
+}
+export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'strikethrough' | 'code' | 'link' | 'file' | 'image' | 'math';
 export type MarkdownBlockKind = 'paragraph' | 'heading' | 'code' | 'rule' | 'quote' | 'list' | 'list-item' | 'table' | 'raw';
+
+export interface MarkdownCoreHooks {
+  projectMarkdown?: (input: string) => string;
+}
+
+let markdownCoreHooks: MarkdownCoreHooks = {};
+
+/** Binds optional native Rust Markdown parser hook (`libpersona_core_ohos.so`). */
+export function bindMarkdownCoreHooks(hooks: MarkdownCoreHooks): void {
+  const next: MarkdownCoreHooks = {};
+  if (hooks.projectMarkdown) next.projectMarkdown = hooks.projectMarkdown;
+  markdownCoreHooks = next;
+}
+
+export function hasMarkdownCoreHooks(): boolean {
+  return markdownCoreHooks.projectMarkdown !== undefined;
+}
 
 // System body, the rounded MarkdownUI 17-point ScaledMetric, and the CJK fallback's measured advance.
 // CoreText switches from PingFang UI Text to its optically narrower Display face at 20 points.
@@ -47,7 +87,7 @@ export function markdownProseRuns(text: string): MarkdownProseRun[] {
 
 export function hasHanProse(nodes: MarkdownInline[]): boolean {
   return nodes.some((node: MarkdownInline) => node.kind === 'text' && /[\u3400-\u9fff]/.test(node.text) ||
-    (node.kind === 'bold' || node.kind === 'italic') && hasHanProse(node.children));
+    (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough') && hasHanProse(node.children));
 }
 
 export class MarkdownInline {
@@ -71,12 +111,14 @@ export class MarkdownInline {
 
 export class MarkdownTableRow {
   cells: MarkdownInline[][] = [];
+  cellSlotIds: string[] = [];
   header: boolean = false;
 }
 
 export class MarkdownBlock {
   kind: MarkdownBlockKind = 'paragraph';
   source: string = '';
+  slotId: string = '';
   text: string = '';
   language: string = '';
   marker: string = '';
@@ -284,7 +326,8 @@ export function markdownProseText(text: string): string {
 
 /** Convert native UTF-16 offsets to source text, omitting only marks inserted by the renderer. */
 export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: number, end: number, transcriptMarks: boolean = false,
-  workspaceRoot: string = '', hasMediaOwner: boolean = false): string | undefined {
+  workspaceRoot: string = '', hasMediaOwner: boolean = false,
+  shortFileLabels?: ReadonlyMap<string, string>, streaming: boolean = false): string | undefined {
   let cursor = 0, selected = '', decoration = false;
   function append(value: string): void {
     selected += value.slice(Math.max(0, start - cursor), Math.max(0, end - cursor));
@@ -309,11 +352,14 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
     for (const node of parts) {
       if (node.kind === 'code') code(node, node.text);
       else if (node.kind === 'text') prose(node.text);
-      else if (node.kind === 'image') prose(markdownInlineText(node.children));
+      else if (node.kind === 'math') prose(node.text);
+      else if (node.kind === 'image') prose(safeHttpUrl(node.url) ? node.source : markdownInlineText(node.children));
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
         if (hasMediaOwner && chatImagePath(node.url, workspaceRoot)) { pad(); pad(); append(label); }
-        else if (chatFilePath(node.url, workspaceRoot)) append(label);
+        else if (chatFilePath(node.url, workspaceRoot)) {
+          append(shortFileLabels ? shortenedFileLinkLabel(node, shortFileLabels, workspaceRoot, streaming) : label);
+        }
         else code(node, label);
       } else {
         if (transcriptMarks && node.kind === 'link' && markdownLinkProvider(node.url)) pad();
@@ -379,7 +425,7 @@ export function structuredBubble(text: string): boolean {
   return text.includes('\n') || /^ {0,3}(?:>|#{1,6}\s|[-+*]\s|\d+[.)]\s|~~~|```)/.test(text);
 }
 
-function safeHttpUrl(value: string): boolean {
+export function safeHttpUrl(value: string): boolean {
   if (!/^https?:\/\//i.test(value)) return false;
   if (/[\u0000-\u0020\u007f<>"'\\]/.test(value)) return false;
   const authority = value.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
@@ -547,7 +593,7 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   const leaves: MarkdownInline[] = [];
   const walk = (parts: MarkdownInline[]): void => {
     for (const node of parts) {
-      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') walk(node.children);
+      if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'strikethrough' || node.kind === 'link') walk(node.children);
       else leaves.push(node);
     }
   };
@@ -563,8 +609,116 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
   return nodes;
 }
 
+function hydrateInlineKind(raw: Object | undefined): MarkdownInlineKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'bold' || kind === 'italic' || kind === 'strikethrough' || kind === 'code' ||
+    kind === 'link' || kind === 'file' || kind === 'image' || kind === 'math') {
+    return kind;
+  }
+  return 'text';
+}
+
+function hydrateBlockKind(raw: Object | undefined): MarkdownBlockKind {
+  const kind = typeof raw === 'string' ? raw : '';
+  if (kind === 'heading' || kind === 'code' || kind === 'rule' || kind === 'quote' ||
+    kind === 'list' || kind === 'list-item' || kind === 'table' || kind === 'raw') {
+    return kind;
+  }
+  return 'paragraph';
+}
+
+function hydrateInlines(raw: Object | undefined): MarkdownInline[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownInline[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const node = new MarkdownInline(
+      hydrateInlineKind(obj['kind']),
+      typeof obj['text'] === 'string' ? obj['text'] as string : '',
+      typeof obj['url'] === 'string' ? obj['url'] as string : '',
+      hydrateInlines(obj['children']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    node.gapBefore = obj['gapBefore'] === true;
+    node.gapAfter = obj['gapAfter'] === true;
+    out.push(node);
+  }
+  return out;
+}
+
+function hydrateTableRow(entry: Object | undefined): MarkdownTableRow {
+  const row = new MarkdownTableRow();
+  if (!entry || typeof entry !== 'object') return row;
+  const obj = entry as Record<string, Object>;
+  row.header = obj['header'] === true;
+  if (Array.isArray(obj['cells'])) {
+    const rawCells = obj['cells'] as Object[];
+    for (let i = 0; i < rawCells.length; i++) {
+      row.cells.push(hydrateInlines(rawCells[i]));
+    }
+  }
+  if (Array.isArray(obj['cellSlotIds'])) {
+    const rawSlots = obj['cellSlotIds'] as Object[];
+    for (let i = 0; i < rawSlots.length; i++) {
+      row.cellSlotIds.push(typeof rawSlots[i] === 'string' ? rawSlots[i] as string : '');
+    }
+  }
+  return row;
+}
+
+function hydrateBlocks(raw: Object | undefined): MarkdownBlock[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw as Object[];
+  const out: MarkdownBlock[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, Object>;
+    const block = new MarkdownBlock(
+      hydrateBlockKind(obj['kind']),
+      typeof obj['source'] === 'string' ? obj['source'] as string : ''
+    );
+    if (typeof obj['slotId'] === 'string') block.slotId = obj['slotId'] as string;
+    if (typeof obj['text'] === 'string') block.text = obj['text'] as string;
+    if (typeof obj['language'] === 'string') block.language = obj['language'] as string;
+    if (typeof obj['marker'] === 'string') block.marker = obj['marker'] as string;
+    block.ordered = obj['ordered'] === true;
+    if (typeof obj['level'] === 'number') block.level = obj['level'] as number;
+    if (Array.isArray(obj['alignments'])) {
+      const rawAlign = obj['alignments'] as Object[];
+      for (let j = 0; j < rawAlign.length; j++) {
+        block.alignments.push(typeof rawAlign[j] === 'string' ? rawAlign[j] as string : 'start');
+      }
+    }
+    block.children = hydrateBlocks(obj['children']);
+    block.items = hydrateBlocks(obj['items']);
+    if (Array.isArray(obj['rows'])) {
+      const rawRows = obj['rows'] as Object[];
+      for (let j = 0; j < rawRows.length; j++) {
+        block.rows.push(hydrateTableRow(rawRows[j]));
+      }
+    }
+    block.inlines = hydrateInlines(obj['inlines']);
+    out.push(block);
+  }
+  return out;
+}
+
 /** A block's inline nodes, with the room inline code keeps beside CJK letters marked. */
-function parseInlines(value: string): MarkdownInline[] {
+export function parseInlines(value: string): MarkdownInline[] {
+  if (!value) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: value, inline_only: true }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateInlines(parsed['inlines']);
+      }
+    } catch (_) {}
+  }
   return markCodeGaps(parseInlineMarkdown(value));
 }
 
@@ -597,7 +751,10 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
       if (candidate) {
         const source = imagePrefix ? value.slice(index, candidate.end) : candidate.source;
         flush();
-        if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        const mathTex = imagePrefix ? decodePersonaMathUri(candidate.url) : undefined;
+        if (mathTex !== undefined) nodes.push(new MarkdownInline('math', mathTex, candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && (markdownFilePath(candidate.url) || localImageDestination(candidate.url))) nodes.push(new MarkdownInline('file', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else appendPlain(nodes, source);
@@ -664,8 +821,12 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
 class MarkdownParser {
   private lines: string[] = [];
   private index: number = 0;
+  private readonly extractSlots: boolean;
 
-  constructor(source: string) { this.lines = source.split('\n'); }
+  constructor(source: string, extractSlots: boolean = false) {
+    this.lines = source.split('\n');
+    this.extractSlots = extractSlots;
+  }
 
   parse(depth: number = 0): MarkdownBlock[] {
     if (depth > 24) {
@@ -682,7 +843,10 @@ class MarkdownParser {
       if (heading) {
         const block = new MarkdownBlock('heading', line);
         block.level = heading[2].length;
-        block.inlines = parseInlines(headingBody(heading[3]));
+        const rawHeading = headingBody(heading[3]);
+        const slotted = this.extractSlots ? extractSlotMarker(rawHeading) : { clean: rawHeading, slotId: '' };
+        block.slotId = slotted.slotId;
+        block.inlines = parseInlines(slotted.clean);
         blocks.push(block); this.index++; continue;
       }
       if (isRule(line)) { blocks.push(new MarkdownBlock('rule', line)); this.index++; continue; }
@@ -723,7 +887,7 @@ class MarkdownParser {
       this.index++;
     }
     const block = new MarkdownBlock('quote', this.lines.slice(start, this.index).join('\n'));
-    block.children = new MarkdownParser(quoted.join('\n')).parse(depth + 1);
+    block.children = new MarkdownParser(quoted.join('\n'), this.extractSlots).parse(depth + 1);
     return block;
   }
 
@@ -759,7 +923,7 @@ class MarkdownParser {
         this.index++;
       }
       item.source = this.lines.slice(itemStart, this.index).join('\n');
-      item.children = new MarkdownParser(itemLines.join('\n')).parse(depth + 1);
+      item.children = new MarkdownParser(itemLines.join('\n'), this.extractSlots).parse(depth + 1);
       block.items.push(item);
     }
     block.source = this.lines.slice(start, this.index).join('\n');
@@ -776,13 +940,23 @@ class MarkdownParser {
     block.alignments = alignments;
     const header = new MarkdownTableRow();
     header.header = true;
-    header.cells = headerCells.map((cell: string) => parseInlines(cell));
+    for (let i = 0; i < headerCells.length; i++) {
+      const rawCell = headerCells[i];
+      const slotted = this.extractSlots ? extractSlotMarker(rawCell) : { clean: rawCell, slotId: '' };
+      header.cellSlotIds.push(slotted.slotId);
+      header.cells.push(parseInlines(slotted.clean));
+    }
     block.rows.push(header);
     this.index += 2;
     while (this.index < this.lines.length && this.lines[this.index].trim() && hasTableSeparator(this.lines[this.index])) {
       const cells = splitTableCells(this.lines[this.index]);
       const row = new MarkdownTableRow();
-      row.cells = headerCells.map((_label: string, index: number) => parseInlines(cells[index] || ''));
+      for (let i = 0; i < headerCells.length; i++) {
+        const rawCell = cells[i] || '';
+        const slotted = this.extractSlots ? extractSlotMarker(rawCell) : { clean: rawCell, slotId: '' };
+        row.cellSlotIds.push(slotted.slotId);
+        row.cells.push(parseInlines(slotted.clean));
+      }
       block.rows.push(row);
       this.index++;
     }
@@ -796,7 +970,9 @@ class MarkdownParser {
     while (this.index < this.lines.length && this.lines[this.index].trim() && !this.isBlockStart(this.index)) this.index++;
     const source = this.lines.slice(start, this.index).join('\n');
     const block = new MarkdownBlock('paragraph', source);
-    block.inlines = parseInlines(source);
+    const slotted = this.extractSlots ? extractSlotMarker(source) : { clean: source, slotId: '' };
+    block.slotId = slotted.slotId;
+    block.inlines = parseInlines(slotted.clean);
     return block;
   }
 
@@ -812,14 +988,25 @@ function leadingSpaces(value: string): number {
   return match ? match[0].length : 0;
 }
 
-export function parseMarkdown(source: string): MarkdownBlock[] {
-  return new MarkdownParser(source.replace(/\r\n?/g, '\n')).parse();
+export function parseMarkdown(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+  if (!source) return [];
+  const hook = markdownCoreHooks.projectMarkdown;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ text: source, extract_slots: extractSlots }))) as Record<string, Object>;
+      if (parsed && typeof parsed === 'object') {
+        return hydrateBlocks(parsed['blocks']);
+      }
+    } catch (_) {}
+  }
+  return new MarkdownParser(source.replace(/\r\n?/g, '\n'), extractSlots).parse();
 }
 
 export function markdownInlineText(nodes: MarkdownInline[]): string {
   let result = '';
   for (const node of nodes) {
-    if (node.kind === 'text' || node.kind === 'code') result += node.text;
+    if (node.kind === 'text' || node.kind === 'code' || node.kind === 'math') result += node.text;
+    else if (node.kind === 'image' && safeHttpUrl(node.url)) result += node.source;
     else result += markdownInlineText(node.children);
   }
   return result;
@@ -861,19 +1048,20 @@ export function markdownVisibleText(blocks: MarkdownBlock[]): string {
 export class ConversationMarkdownCache {
   private documents = new Map<string, MarkdownBlock[]>();
   private characters = 0;
-  parse(source: string): MarkdownBlock[] {
-    const hit = this.documents.get(source);
+  parse(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+    const cacheKey = extractSlots ? '\x01' + source : source;
+    const hit = this.documents.get(cacheKey);
     if (hit) {
-      this.documents.delete(source); this.documents.set(source, hit);
+      this.documents.delete(cacheKey); this.documents.set(cacheKey, hit);
       return hit;
     }
-    const blocks = parseMarkdown(source);
+    const blocks = parseMarkdown(source, extractSlots);
     if (!source || source.length > 128 * 1024) return blocks;
-    while (this.documents.size >= 32 || this.characters + source.length > 128 * 1024) {
+    while (this.documents.size >= 32 || this.characters + cacheKey.length > 128 * 1024) {
       const first = this.documents.keys().next().value as string;
       this.documents.delete(first); this.characters -= first.length;
     }
-    this.documents.set(source, blocks); this.characters += source.length;
+    this.documents.set(cacheKey, blocks); this.characters += cacheKey.length;
     return blocks;
   }
 }
@@ -889,4 +1077,209 @@ export function liftedMessageWords(source: string, plain: boolean): string {
     return markdownVisibleText([block]);
   }
   return parseMarkdown(source).map(words).filter((text: string) => text.length > 0).join('\n\n');
+}
+
+const FILE_LINE_SUFFIX_RE = /(?::[1-9]\d*(?::[1-9]\d*)?(?:-[1-9]\d*(?::[1-9]\d*)?)?|#L[1-9]\d*(?:-L?[1-9]\d*)?)$/;
+
+export interface SplitFilePathSuffix {
+  readonly path: string;
+  readonly suffix: string;
+}
+
+/** Separates a file path from a trailing `:line`, `:line:col`, `:line-line`, or `#L12-L20` fragment. */
+export function splitFilePathSuffix(raw: string): SplitFilePathSuffix {
+  const trimmed = (raw || '').trim();
+  const match = FILE_LINE_SUFFIX_RE.exec(trimmed);
+  if (!match) return { path: trimmed, suffix: '' };
+  return {
+    path: trimmed.slice(0, match.index),
+    suffix: match[0]
+  };
+}
+
+/**
+ * Minimal parent-folder disambiguation across distinct paths (`3b460126e5`, `PathLinks.tsx` `pathNames`).
+ * Keeps filename by default and walks upward across `/` or `\` directory boundaries only on collisions.
+ */
+export function shortenFilePathLabels(paths: readonly string[]): Map<string, string> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i];
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    unique.push(p);
+  }
+  const normalizedPairs: [string, string][] = unique.map((p: string): [string, string] => [p, p.replace(/\\/g, '/')]);
+  const result = new Map<string, string>();
+  for (let i = 0; i < normalizedPairs.length; i++) {
+    const path = normalizedPairs[i][0];
+    const normalized = normalizedPairs[i][1];
+    let at = normalized.lastIndexOf('/') + 1;
+    while (at > 0) {
+      const candidateSuffix = normalized.slice(at);
+      const collides = normalizedPairs.some((pair: [string, string]): boolean => {
+        const other = pair[0];
+        const otherNorm = pair[1];
+        return other !== path && ('/' + otherNorm).endsWith('/' + candidateSuffix);
+      });
+      if (!collides) break;
+      at = at > 1 ? normalized.lastIndexOf('/', at - 2) + 1 : 0;
+    }
+    result.set(path, path.slice(at));
+  }
+  return result;
+}
+
+/**
+ * Returns true when a Markdown link's visible label is path-shaped for `destination` (autolinked path,
+ * path with `:line` / `#L` suffix, etc.), preserving authored prose labels verbatim.
+ */
+export function isPathShapedLinkLabel(label: string, destination: string): boolean {
+  const trimmedLabel = (label || '').trim();
+  const destPath = markdownFilePath((destination || '').trim());
+  if (!trimmedLabel || !destPath) return false;
+  const splitLabel = splitFilePathSuffix(trimmedLabel);
+  const labelPath = markdownFilePath(splitLabel.path);
+  if (!labelPath) return false;
+  const labelNorm = labelPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const destNorm = destPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (labelNorm === destNorm) return true;
+  const labelBase = labelNorm.slice(labelNorm.lastIndexOf('/') + 1);
+  const destBase = destNorm.slice(destNorm.lastIndexOf('/') + 1);
+  if (!labelBase || labelBase !== destBase) return false;
+  return destNorm.endsWith('/' + labelNorm) || labelNorm.endsWith('/' + destNorm);
+}
+
+/** Collects resolved workspace paths of all verified inline file links across parsed blocks. */
+export function collectMessageShortFileLabels(
+  blocks: readonly MarkdownBlock[],
+  workspaceRoot: string,
+  streaming: boolean = false
+): Map<string, string> {
+  if (streaming || !workspaceRoot) return new Map<string, string>();
+  const resolvedPaths: string[] = [];
+
+  const scanInlines = (nodes: readonly MarkdownInline[]): void => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.kind === 'file') {
+        const resolved = chatFilePath(node.url, workspaceRoot);
+        if (resolved && isPathShapedLinkLabel(markdownInlineText(node.children), node.url)) {
+          resolvedPaths.push(resolved);
+        }
+      } else if (node.children && node.children.length > 0) {
+        scanInlines(node.children);
+      }
+    }
+  };
+
+  const scanBlock = (block: MarkdownBlock): void => {
+    if (block.inlines && block.inlines.length > 0) scanInlines(block.inlines);
+    if (block.children && block.children.length > 0) {
+      for (let i = 0; i < block.children.length; i++) scanBlock(block.children[i]);
+    }
+    if (block.items && block.items.length > 0) {
+      for (let i = 0; i < block.items.length; i++) scanBlock(block.items[i]);
+    }
+    if (block.rows && block.rows.length > 0) {
+      for (let i = 0; i < block.rows.length; i++) {
+        const cells = block.rows[i].cells;
+        for (let c = 0; c < cells.length; c++) scanInlines(cells[c]);
+      }
+    }
+  };
+
+  for (let i = 0; i < blocks.length; i++) scanBlock(blocks[i]);
+  return shortenFilePathLabels(resolvedPaths);
+}
+
+/**
+ * Computes the display text for a verified inline `'file'` node (`3b460126e5`).
+ * Streaming replies, unverified destinations, and custom authored labels keep their original text.
+ */
+export function shortenedFileLinkLabel(
+  node: MarkdownInline,
+  shortMap: ReadonlyMap<string, string>,
+  workspaceRoot: string,
+  streaming: boolean = false
+): string {
+  const rawLabel = markdownInlineText(node.children);
+  if (streaming || !workspaceRoot) return rawLabel;
+  const resolved = chatFilePath(node.url, workspaceRoot);
+  if (!resolved) return rawLabel;
+  const trimmed = rawLabel.trim();
+  if (!isPathShapedLinkLabel(trimmed, node.url)) return rawLabel;
+  const shortened = shortMap.get(resolved);
+  if (!shortened) return rawLabel;
+  const suffix = splitFilePathSuffix(trimmed).suffix || splitFilePathSuffix(node.url).suffix;
+  return shortened + suffix;
+}
+
+/** Host (plus non-default port) for http/https links, else raw destination (#24195). */
+export function outwardPlace(href: string | undefined): string {
+  if (!href) return '';
+  const raw = href.trim();
+  if (!raw) return '';
+  const match = /^(https?):\/\/([^/?#]+)/i.exec(raw);
+  if (!match) return raw;
+  const authority = match[2];
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+/** Returns ` (host)` suffix for outward Markdown links unless visible label already names it. */
+export function outwardLinkHostSuffix(label: string, href: string | undefined): string {
+  if (!href) return '';
+  const place = outwardPlace(href);
+  if (!place) return '';
+  const cleanLabel = (label || '').trim();
+  if (cleanLabel === href.trim() || cleanLabel === place) return '';
+  return ` (${place})`;
+}
+
+/** Label for an outward Markdown image that must never be fetched automatically (#24195). */
+export function outwardImageLabel(baseText: string, alt: string, href: string | undefined): string {
+  const host = outwardPlace(href);
+  const head = baseText.replace('{host}', host);
+  const cleanAlt = (alt || '').trim();
+  return cleanAlt ? `${head} · ${cleanAlt}` : head;
+}
+
+const ASSISTANT_FILE_TAG_RE = /<persona-file\b([^>]*?)\/?>(?:\s*<\/persona-file>)?/gi;
+const ASSISTANT_FILE_PATH_ATTR_RE = /\bpath\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ASSISTANT_REPLY_PATH_RE = new RegExp(
+  '(?:^|[\\s`\'\"(（「:：])((?:~/|/(?!/))[^\\s`\'"()（）<>「」，。；！？]*\\.(?:mp4|m4v|mov|webm|mkv|mp3|m4a|aac|wav|flac|ogg|opus|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|csv|ipynb|html|zip|key|pages|numbers))(?=$|[\\s`\'\")）」，。；！？.,:;!?])',
+  'gim'
+);
+
+/**
+ * Extracts `<persona-file path="...">` tags and media/document paths named in assistant replies (#25585),
+ * preserving order and deduplicating up to 8 paths so replies with `>= 2` files fold via Disclosure.
+ */
+export function extractAssistantReplyFiles(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const add = (candidate: string): void => {
+    const clean = candidate.trim();
+    if (!clean || clean.startsWith('//') || clean.split('/').includes('..')) return;
+    if (!out.includes(clean) && out.length < 8) out.push(clean);
+  };
+  if (text.includes('<persona-file')) {
+    ASSISTANT_FILE_TAG_RE.lastIndex = 0;
+    let m: RegExpExecArray | null = ASSISTANT_FILE_TAG_RE.exec(text);
+    while (m !== null) {
+      const pa = ASSISTANT_FILE_PATH_ATTR_RE.exec(m[1] || '');
+      if (pa) add(pa[1] !== undefined ? pa[1] : (pa[2] || ''));
+      m = ASSISTANT_FILE_TAG_RE.exec(text);
+    }
+  }
+  ASSISTANT_REPLY_PATH_RE.lastIndex = 0;
+  let pm: RegExpExecArray | null = ASSISTANT_REPLY_PATH_RE.exec(text);
+  while (pm !== null) {
+    add(pm[1] || '');
+    if (out.length >= 8) break;
+    pm = ASSISTANT_REPLY_PATH_RE.exec(text);
+  }
+  return out;
 }

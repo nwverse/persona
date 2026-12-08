@@ -20,9 +20,140 @@ import (
 // ItemSource is defined in the contract package kbwire; the old name stays.
 type ItemSource = kbwire.ItemSource
 
+// ingestItemsResult is what one shared item ingestion batch did. It stays unexported: the exported Engine.IngestItems
+// returns it to the assistant knowledge component, which maps the counts onto its own bus result; the package's
+// shrink-only app-exported-record baseline counts exported record types.
+type ingestItemsResult struct {
+	Written int // new items stored
+	Updated int // existing items changed and rewritten
+	Skipped int // items not written: idempotent unchanged, a selection/ownership gate, a stale revision or an expired document
+}
+
+// IngestItems is the single ingestion core for every connector item. The items.list pull (CollectItems) fetches the
+// batch through the connector's ItemSource and the connector.items.put push hands the batch straight in; both call
+// this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
+// atomic writes have one implementation and cannot diverge between push and pull.
+func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	if e.Store.ReadOnly() {
+		return ingestItemsResult{}, ErrReadOnly
+	}
+	var res ingestItemsResult
+	now := time.Now().UTC()
+	sel, ret := e.selection(), e.Retention()
+	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
+	for _, w := range items {
+		it := ItemFromWire(w)
+		it.Source = source
+		old, ok := e.Store.Item(it.Kind, it.ID)
+		if it.CanonicalKey != "" {
+			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
+			// under the ID and owner it was first stored with (items_canonical.go).
+			if !ok {
+				old, ok = aligned.find(e.Store, &it)
+			}
+			if it.Kind == KindDoc && sel != nil {
+				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
+					res.Skipped++
+					continue
+				}
+				checkSource, checkID, checkSignals := source, it.ID, it.Signals
+				if ok {
+					checkSource, checkID = e.itemSource(old), old.ID
+					checkSignals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
+				}
+				if !sel.DocSelected(ret, DocFacts{Source: checkSource, ID: checkID, Signals: checkSignals}) {
+					res.Skipped++
+					continue
+				}
+			}
+			if ok {
+				merged, err := e.mergeCanonical(old, &it, source)
+				if err != nil {
+					return res, err
+				}
+				if merged != old { // mergeCanonical wrote the merged item when something changed
+					res.Updated++
+				} else {
+					res.Skipped++
+				}
+				aligned.add(merged) // the names it gained find it for the items after it
+				continue
+			}
+			it.Seen = now
+			if it.Kind == KindDoc && sel != nil {
+				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
+					res.Skipped++
+					continue
+				}
+			}
+			if err := e.Store.PutItem(&it); err != nil {
+				return res, err
+			}
+			res.Written++
+			aligned.add(&it)
+			continue
+		}
+		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
+			res.Skipped++
+			continue
+		}
+		if ok {
+			// An ID alone cannot identify an owner: legacy or colliding items stay
+			// with their original source unless a stored chat proves ownership.
+			owner := e.itemSource(old)
+			if owner != source {
+				res.Skipped++
+				continue
+			}
+			if old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
+				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
+					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
+					old.Signals = it.Signals
+					if err := e.Store.PutItem(old); err != nil {
+						return res, err
+					}
+					res.Updated++
+				} else {
+					res.Skipped++
+				}
+				continue
+			}
+			if it.Revision < old.Revision {
+				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
+				// every item, so this never holds for it).
+				res.Skipped++
+				continue
+			}
+			carryOver(&it, old)
+			keepCanonical(&it, old)
+		} else {
+			it.Seen = now
+			if it.Kind == KindDoc && sel != nil {
+				// Past its days already (an old document a source still lists): not written, as Prune would delete it.
+				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
+					res.Skipped++
+					continue
+				}
+			}
+		}
+		if err := e.Store.PutItem(&it); err != nil {
+			return res, err
+		}
+		if ok {
+			res.Updated++
+		} else {
+			res.Written++
+		}
+	}
+	return res, nil
+}
+
 // CollectItems stores new meetings and events and fills in titles of documents seen in chats. With a selection
 // (Engine.Selection), a document is stored only when it selects it (Selection.DocSelected): one it does not select is
 // not written, and one already stored is left as it is (the selection stops writes; only Prune deletes, by days).
+//
+// The source-specific step is only the fetch; the write loop is IngestItems, the same core connector.items.put
+// pushes through, and the title completion is FillCollectDocTitles over the shared FillDocTitles helper.
 func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...string) error {
 	if e.Store.ReadOnly() {
 		return ErrReadOnly
@@ -35,86 +166,32 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	sel, ret := e.selection(), e.Retention()
-	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
-	for _, w := range items {
-		it := ItemFromWire(w)
-		it.Source = source
-		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
-			continue
-		}
-		old, ok := e.Store.Item(it.Kind, it.ID)
-		if it.CanonicalKey != "" {
-			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
-			// under the ID and owner it was first stored with (items_canonical.go).
-			if !ok {
-				old, ok = aligned.find(e.Store, &it)
-			}
-			if ok {
-				merged, err := e.mergeCanonical(old, &it, source)
-				if err != nil {
-					return err
-				}
-				aligned.add(merged) // the names it gained find it for the items after it
-				continue
-			}
-			it.Seen = now
-			if it.Kind == KindDoc && sel != nil {
-				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
-					continue
-				}
-			}
-			if err := e.Store.PutItem(&it); err != nil {
-				return err
-			}
-			aligned.add(&it)
-			continue
-		}
-		if ok {
-			// An ID alone cannot identify an owner: legacy or colliding items stay
-			// with their original source unless a stored chat proves ownership.
-			owner := e.itemSource(old)
-			if owner != source {
-				continue
-			}
-			if old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
-				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
-					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
-					old.Signals = it.Signals
-					if err := e.Store.PutItem(old); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			if it.Revision < old.Revision {
-				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
-				// every item, so this never holds for it).
-				continue
-			}
-			carryOver(&it, old)
-			keepCanonical(&it, old)
-		} else {
-			it.Seen = now
-			if it.Kind == KindDoc && sel != nil {
-				// Past its days already (an old document a source still lists): not written, as Prune would delete it.
-				if days, ok := sel.DocDays(DocFacts{Source: source, ID: it.ID, Signals: it.Signals}); ok && docExpired(&it, now, days) {
-					continue
-				}
-			}
-		}
-		if err := e.Store.PutItem(&it); err != nil {
-			return err
-		}
+	if _, err := e.IngestItems(ctx, source, items); err != nil {
+		return err
 	}
+	e.FillCollectDocTitles(ctx, src, source)
+	return nil
+}
+
+// FillCollectDocTitles is the connector-pull lane's title-completion phase: up to ten untitled documents owned by
+// source get a title from the connector's items.doc_title call per round; a title the source cannot tell falls
+// back to the URL. It also attributes a legacy document that only recovers its owner through a source chat (for
+// example a doc with an empty Source and Where=<chat id>) to the pulling source, matching the ownership contract
+// pinned by TestCollectItemsConnectorOwnership. The generic FillDocTitles helper in lark.go serves the Lark
+// import path with its own title function and does not perform this source attribution, so the pull lane keeps
+// its own loop here. Callers that drive fetch and ingestion separately for lock granularity (the assistant
+// knowledge lane) call this after the ingestion phase.
+func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, source string) {
+	sel := e.selection()
 	n := 0
 	for _, it := range e.Store.Items(KindDoc) {
 		if it.Title != "" || n >= 10 || ctx.Err() != nil || e.itemSource(it) != source {
 			continue
 		}
-		if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
-			continue
+		if sel != nil {
+			if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
+				continue
+			}
 		}
 		it.Source = source
 		n++
@@ -125,7 +202,60 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 		}
 		_ = e.Store.PutItem(it)
 	}
-	return nil
+}
+
+// BodylessItems returns stored items of kinds that carry a URL but have no body content yet (Content and BodyHash are
+// both empty), excluding items owned by excludeSource (when non-empty) and items marked read=false by the selection.
+// Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
+// (At, falling back to Seen) and capped at limit.
+func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
+	if limit <= 0 {
+		return nil
+	}
+	sel := e.selection()
+	var out []*Item
+	for _, k := range kinds {
+		switch k {
+		case KindDoc, KindMeeting, KindEvent:
+		default:
+			continue
+		}
+		for _, it := range e.Store.Items(k) {
+			if strings.TrimSpace(it.URL) == "" || strings.TrimSpace(it.Content) != "" || it.BodyHash != "" {
+				continue
+			}
+			owner := e.itemSource(it)
+			if excludeSource != "" && owner == excludeSource {
+				continue
+			}
+			if sel != nil {
+				if x := sel.Item(owner, ItemDoc, it.ID); x != nil && !x.Read {
+					continue
+				}
+			}
+			out = append(out, it)
+		}
+	}
+	itemOrderTime := func(it *Item) time.Time {
+		if !it.At.IsZero() {
+			return it.At
+		}
+		return it.Seen
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := itemOrderTime(out[i]), itemOrderTime(out[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // itemSource recovers legacy attribution only from an existing source chat.
@@ -206,7 +336,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		}
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		err := e.modelFor("kb.items").JSONMax(cctx, prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
+		err := jsonMaxNoThinking(cctx, e.modelFor("kb.items"), prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
 		cancel()
 		if err != nil {
 			if deferred(ctx, err) {
@@ -285,6 +415,9 @@ func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath
 		if s.full() {
 			break
 		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
+		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil
@@ -328,6 +461,9 @@ func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, sk
 	for _, dir := range e.ExtraDirs {
 		if s.full() {
 			break
+		}
+		if readable, _ := e.extraDirAnswers(dir); !readable {
+			continue
 		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil {

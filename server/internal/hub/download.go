@@ -158,10 +158,30 @@ func safeThumbMime(raw string) (string, bool) {
 		return "", false
 	}
 	switch mt {
-	case "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif":
+	case "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/bmp", "image/tiff":
 		return mt, true
 	default:
 		return "", false
+	}
+}
+
+// safeSessionImageMime returns a canonical lowercase allowlisted image MIME type (without parameters),
+// or "application/octet-stream" for empty, malformed, unknown, or non-image values so sessionImage
+// never emits active HTML/XML document MIME types (other than sandboxed attachment image/svg+xml)
+// or bogus subtypes.
+func safeSessionImageMime(raw string) string {
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "application/octet-stream"
+	}
+	switch mt {
+	case "image/jpg":
+		return "image/jpeg"
+	case "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/bmp", "image/tiff",
+		"image/x-icon", "image/vnd.microsoft.icon", "image/heic", "image/heif", "image/jxl", "image/svg+xml":
+		return mt
+	default:
+		return "application/octet-stream"
 	}
 }
 

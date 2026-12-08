@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -116,9 +117,12 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
 		return nil, errOwnerResultNeedsReview
 	}
+	if space, inSpace := s.selfSpace(ctx, self); reviewgate.CanCloseSpaceReadonlyResult(space, inSpace, self == t.Origin, p.Tasks[i].Readonly, in.Reason, in.Note) {
+		return nil, nil
+	}
 	delivery := s.ownerResultDelivery(ctx, self, t, in)
 	if delivery == nil {
-		return nil, fmt.Errorf("%w. A read-only result can also close after a visible reply to this task's latest result wake in the original conversation, or with the result in reason or note during supervision there", errOwnerResultNeedsReview)
+		return nil, fmt.Errorf("%w. A read-only result can also close after a visible reply following the latest result in the original conversation, or with the result in reason or note in an open owner or supervision turn there", errOwnerResultNeedsReview)
 	}
 	return delivery, nil
 }

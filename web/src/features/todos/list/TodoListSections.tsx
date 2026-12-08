@@ -13,6 +13,7 @@ import type { useTodoProjection } from "../useTodoProjection";
 import { sectionSize } from "./list-labels";
 import type { TodoRowMenuOpener } from "./list-types";
 import { DONE_UNCATEGORIZED_ID } from "./list-types";
+import { TodoDueSection } from "./TodoDueSection";
 import { TodoDirectionSection, TodoProjectSection } from "./TodoGroupSections";
 import { TodoListHistory } from "./TodoListHistory";
 import { HiddenWaitingLine } from "./TodoListToolbar";
@@ -38,7 +39,7 @@ export function TodoListSections({
     globalNeedsYouTodos, jumpToNeedsYou,
     statusSectionOrder, displayTriaged, hasOlderClosed, boardStatus, views, goalFold, onRestore, closedHistory,
     listSort, directionSections, directionRest, directionUnlisted, completedCountByDirection, reviewDirectionCompleted,
-    groupSections, sectionViews,
+    groupSections, sectionViews, dueSections, dueSectionViews,
   } = model;
   const { serverBoard, fromView, tick, todosById, mergeTrainByTodo, sectionOf, foldChildren, directionLabel } = projection;
   const forceOpen = hasSearch || listFilter === "stale";
@@ -90,8 +91,8 @@ export function TodoListSections({
           className="mb-1 flex flex-col gap-1 rounded-card bg-field px-2 py-2 shadow-hairline"
         >
           <div className="flex items-center gap-1.5 px-1">
-            <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />
-            <span className="min-w-0 flex-1 truncate text-submeta font-semibold text-attention">
+            <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-submeta font-semibold text-status-needs-ink">
               {stateName("needs_you")}
             </span>
             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{globalNeedsYouTodos.length}</span>
@@ -144,7 +145,48 @@ export function TodoListSections({
           </div>
         </section>
       )}
-      {grouping === "direction" ? (
+      {grouping === "due" ? (
+        <>
+          {dueSections.map((sec) => (
+            <TodoDueSection
+              key={sec.key}
+              section={sec}
+              views={dueSectionViews.get(sec.key)!}
+              allTodosById={todosV2 ? todosById : undefined}
+              reorganize={reorganizeProps}
+              slim={todosV2}
+              forceOpen={forceOpen}
+              mergeTrainByTodo={todosV2 ? mergeTrainByTodo : undefined}
+              selectedId={activeId}
+              onSelect={openFromList}
+              onToggleDone={toggleDone}
+              onSeen={onSeen}
+              onMenu={openRowMenu}
+            />
+          ))}
+          {directionRest.map(({ sec, groups }) => (
+            <TodoTriageSection
+              key={sec}
+              section={sec}
+              folded={sectionStartsFoldedV2(sec)}
+              forceOpen={forceOpen}
+              groups={groups}
+              count={groups.reduce((n, g) => n + g.members.length, 0)}
+              views={views}
+              todosById={todosById}
+              reorganize={reorganizeProps}
+              slim
+              mergeTrainByTodo={mergeTrainByTodo}
+              selectedId={activeId}
+              onSelect={openFromList}
+              onToggleDone={toggleDone}
+              onRestore={onRestore}
+              onSeen={onSeen}
+              onMenu={openRowMenu}
+            />
+          ))}
+        </>
+      ) : grouping === "direction" ? (
         <>
           {directionSections.map((g) => {
             const dirKey = g.d.secretary ? DONE_UNCATEGORIZED_ID : g.d.id;

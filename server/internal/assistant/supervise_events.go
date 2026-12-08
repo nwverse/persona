@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -141,6 +143,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		if p := current.Supervision.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
 			return // A reply is not an observation of the watched condition.
 		}
+		t = current
 	}
 	if s.closedSince(t.ID, work) {
 		s.logf("task %s: closed since the work judged began: judged %s, dropped", t.ID, cmp.Or(c.Verdict, "with an error"))
@@ -148,35 +151,82 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	}
 	st := t.Supervision.state(t)
 	if st == reviewUserCheck {
-		return // the supervisor finished its review; only the owner's Pass or feedback settles this check
+		// Fresh work still belongs to the supervisor; keep the owner's previous verification open.
+		reviewedAt := t.Supervision.UpdatedAt
+		for _, r := range t.Supervision.Reviews {
+			if r.UserCheck {
+				reviewedAt = r.At
+			}
+		}
+		if reviewedAt.IsZero() || !work.After(reviewedAt) {
+			return
+		}
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: "supervisor-follow-up:" + work.UTC().Format(time.RFC3339Nano), Detail: c.Reason})
+		return
 	}
 	key := work.UTC().Format(time.RFC3339Nano)
+	// #18675: a deterministic whole-reply "No response requested." sentinel owns its own bounded recovery episode.
+	// Intercept before any generic stop signal (sigUnjudged/sigIdle); the watch planner sends the resume nudges and
+	// the one-time interrupted escalation. The persisted check already records not_done/interrupted.
+	if err == nil && c.sentinelTurn && s.noteSentinelTurn(ctx, t, work) {
+		return
+	}
 	if err == nil && c.Verdict == verdictDone {
-		if s.autoReviewBegin(ctx, t, work, c.Reason) {
-			return // the independent review first; it ends in rework or the wait for review (supervise_autoreview.go)
-		}
 		detail := c.Reason
+		guard := db.TodoSupervisionGuard{Run: c.run}
+		var unavailReason string
+		if t.Supervision != nil {
+			target := s.autoReviewConfigTarget(ctx)
+			shouldRun, unavailable, reason := codereview.EvaluatePolicy(s.todoDirectionPolicy(ctx, t), target.Configured)
+			if shouldRun {
+				skip := whyReviewParked
+				if st != reviewParked {
+					var started bool
+					started, skip = s.autoReviewBegin(ctx, t, work, c.Reason, guard)
+					if started {
+						return // the independent review owns this judgment until it ends
+					}
+				}
+				if skip != "" {
+					detail = strings.TrimSpace(detail + "\n" + whyReviewSkip + skip)
+				}
+			} else if unavailable {
+				unavailReason = reason
+				detail = strings.TrimSpace(detail + "\n" + unavailReason)
+			}
+		}
 		closed := false
-		watchHeld := false
+		reviewHeld := false
 		v, _, uerr := s.updateSupervisionGuarded(ctx, t.ID, nil, func(v *Supervision) bool {
 			if p := v.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
-				watchHeld = true
+				reviewHeld = true
 				return false
 			}
 			if closed = s.closedSince(t.ID, work) || reviewClosedSince(v, work); closed {
 				return false // accepted or cancelled meanwhile: with the ledger's lock, so no review is undone
 			}
-			if v.state(t) == reviewPending && v.Waits == nil {
+			if v.State == reviewUserCheck {
+				reviewHeld = true
+				return false // An owner check may have started while evaluating review eligibility.
+			}
+			if unavailReason != "" {
+				now := time.Now().UTC()
+				v.AutoReview = &AutoReview{
+					ID: "rv_" + randomHex(6), State: autoFailed, Work: key, Round: v.Round,
+					Judged: clip(oneLine(c.Reason), 300), StartedAt: now, EndedAt: &now,
+					Outcome: assistantwire.AutoReviewOutcomeUnavailable, Error: unavailReason,
+				}
+			} else if v.state(t) == reviewPending && v.Waits == nil {
 				return false
 			}
 			v.State, v.Waits = reviewPending, nil
 			return true
-		}, db.TodoSupervisionGuard{Run: c.run})
+		}, guard)
 		if uerr != nil {
 			s.logf("task %s: pending review: %v", t.ID, uerr)
 			return
 		}
-		if watchHeld {
+		if reviewHeld {
 			return
 		}
 		if closed {
@@ -206,6 +256,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	if c.Verdict == verdictNeedsUser {
 		// An explicit owner action is deterministic evidence, even when the model call carrying the rest of the
 		// judgment failed (#5732). It is not an unjudged stop and must still reach the owner.
+		s.logf("task %s: judged %s (%s)", t.ID, cmp.Or(c.Verdict, "unknown"), clip(oneLine(c.Reason), 200))
 		s.noteOwnerWait(ctx, t, work, c.Reason, c.run)
 		return
 	}
@@ -213,6 +264,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		// The judge failed (the model service, a reply that was no verdict): no word on whether it is finished, not
 		// "stopped short" (#3111). The supervisor reads the agent's reply and decides. No model set up for the judge is
 		// said as such, not as a model error that a retry might mend.
+		s.logf("task %s: judged %s (%s)", t.ID, "error", clip(oneLine(err.Error()), 200))
 		detail := "判定模型出错" // i18n-ignore: the supervision message is the assistant's prompt
 		if errors.Is(err, errTaskDoneJudgeExhausted) {
 			detail = fmt.Sprintf("判定服务出错（自动重判 %d 次仍失败）", taskDoneDeferredRetries) // i18n-ignore: supervisor prompt
@@ -224,6 +276,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		s.signalOutageAware(ctx, t, g, err, s.isOutageCausedUnjudged(ctx, t, c, err))
 		return
 	}
+	s.logf("task %s: judged %s (%s)", t.ID, cmp.Or(c.Verdict, "unknown"), clip(oneLine(c.Reason), 200))
 	detail := verdictWords[c.Verdict]
 	if c.Reason != "" {
 		detail += "：" + c.Reason

@@ -6,20 +6,26 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item, Session } from "../../lib/types";
+import type { AssistantInfo, Item, Session } from "../../lib/types";
 import { initI18n, t } from "../../i18n";
+import { ComposerSurfaceContext } from "../../lib/composer-collapse";
+import { restoreFiles, takeReadyFiles } from "../../lib/composer-files";
+import { resetMessageFeedback } from "../../lib/message-send";
+import { NARROW, SHORT } from "../../lib/viewport";
 
 await initI18n("zh-Hans");
 
+const media = vi.hoisted(() => new Set<string>());
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
-  g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  g.matchMedia = (query: string) => ({ get matches() { return media.has(query); }, addEventListener() {}, removeEventListener() {} });
   g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
 
 const captured = vi.hoisted(() => ({
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session,
+  assistant: undefined as AssistantInfo | undefined,
   conn: "online" as "online" | "connecting" | "offline",
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
@@ -30,7 +36,7 @@ vi.mock("../../lib/store", async (importOriginal) => {
     ...store,
     getSession: () => captured.session,
     useStore: <T,>(select: (s: ReturnType<typeof store.getState>) => T) =>
-      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] } }),
+      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] }, ...(captured.assistant && { assistant: captured.assistant }) }),
   };
 });
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
@@ -54,6 +60,7 @@ const sendFeedback = () => host.querySelector("[data-message-feedback]");
 const inStreamIndicator = () => liveWorkLine() ?? sendFeedback() ?? host.querySelector('[data-answer="streaming"]');
 
 beforeEach(async () => {
+  media.clear();
   localStorage.clear();
   const { setOutbox } = await import("../../lib/store");
   for (const key of Object.keys((await import("../../lib/store")).getState().outbox)) setOutbox(key, []);
@@ -69,11 +76,315 @@ beforeEach(async () => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  captured.assistant = undefined;
   host.remove();
   vi.unstubAllGlobals();
 });
 
+describe("queued messages around a collapsible composer", () => {
+  const working: Session = {
+    machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", agent: "claude",
+    status: "working", state: "working", capabilities: { send: true, queue_edit: true },
+  };
+  const panel = () => host.querySelector<HTMLElement>("[data-queue-panel]");
+  const collapsed = () => host.querySelector<HTMLButtonElement>("[data-composer-collapsed-bar]");
+  const collapse = () => host.querySelector<HTMLButtonElement>("[data-composer-collapse-btn]");
+  const input = () => host.querySelector<HTMLTextAreaElement>("[data-composer-input]")!;
+  const visible = (el: Element | null) => el !== null && !el.closest('[hidden], [aria-hidden="true"]');
+  const draw = async (surface: "normal" | "split" | "side-panel" = "normal") => {
+    await act(async () => root.render(
+      <ComposerSurfaceContext.Provider value={surface}>
+        <ChatView mid="hub" sid="c1" assistant={captured.session.assistant} />
+      </ComposerSurfaceContext.Provider>,
+    ));
+    await flush();
+  };
+  const viewport = (narrow: boolean, short = false) => {
+    media.clear();
+    if (narrow) media.add(NARROW);
+    if (short) media.add(SHORT);
+  };
+  afterEach(() => {
+    act(() => {
+      takeReadyFiles("hub/c1");
+      resetMessageFeedback();
+    });
+  });
+
+  it.each(["normal", "split", "side-panel"] as const)("keeps one mounted queue while the %s editor folds and unfolds", async (surface) => {
+    viewport(surface === "normal");
+    captured.session = { ...working, queued: ["Queued follow-up"] };
+    await draw(surface);
+    const queue = panel();
+    const editor = input();
+    expect(collapsed()).not.toBeNull();
+    expect(visible(queue)).toBe(true);
+    expect(visible(editor)).toBe(false);
+    expect(queue?.textContent).toContain("Queued follow-up");
+
+    act(() => collapsed()!.click());
+    expect(visible(editor)).toBe(true);
+    expect(panel()).toBe(queue);
+    act(() => collapse()!.click());
+    expect(visible(editor)).toBe(false);
+    expect(visible(queue)).toBe(true);
+    expect(panel()).toBe(queue);
+    expect(input()).toBe(editor);
+    expect(host.querySelectorAll("[data-queue-panel]")).toHaveLength(1);
+  });
+
+  it("shows relayed messages in the folded Assistant chat", async () => {
+    viewport(true);
+    captured.session = { ...working, assistant: true, queued: ["Relayed follow-up"], queued_relayed: 1 };
+    await draw();
+    expect(collapsed()).not.toBeNull();
+    const summary = panel()?.querySelector<HTMLButtonElement>("[data-queue-relayed-summary]") ?? null;
+    expect(visible(summary)).toBe(true);
+    act(() => summary!.click());
+    expect(panel()?.querySelector("[data-queue-relayed]")?.textContent).toContain("Relayed follow-up");
+    expect(collapsed()).not.toBeNull();
+  });
+
+  it("keeps a local follow-up visible when folded before the hub confirms the queue", async () => {
+    viewport(true);
+    let acknowledge!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/messages")
+      ? new Promise<Response>((resolve) => { acknowledge = resolve; })
+      : Promise.resolve(new Response("{}"))));
+    captured.session = { ...working, assistant: true };
+    await draw();
+    act(() => collapsed()!.click());
+    const editor = input();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setValue.call(editor, "Still sending");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
+    await flush();
+    try {
+      expect(acknowledge).toBeTypeOf("function");
+      act(() => collapse()!.click());
+      expect(visible(panel())).toBe(true);
+      expect(panel()?.querySelector("[data-queue-row]")?.textContent).toContain("Still sending");
+      expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+    } finally {
+      acknowledge?.(new Response(JSON.stringify({ ok: true, queued: true })));
+      await flush();
+    }
+  });
+
+  it("opens and focuses a folded editor when pulling back a file-only message, keeping its existing draft and files", async () => {
+    viewport(true);
+    const queued = '<persona-file kind="file" path="/demo/queued.txt" name="queued.txt" />';
+    const fetchMock = vi.fn(async (url: string) => new Response(JSON.stringify(url.endsWith("/queue") ? { queue: [queued] } : {})));
+    vi.stubGlobal("fetch", fetchMock);
+    captured.session = { ...working, queued: [queued] };
+    await draw();
+    act(() => collapsed()!.click());
+    const editor = input();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setValue.call(editor, "Keep these words");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      restoreFiles("hub/c1", [{ kind: "file", path: "/demo/draft.txt", name: "draft.txt" }]);
+    });
+    act(() => collapse()!.click());
+    const edit = panel()?.querySelector<HTMLButtonElement>("[data-queue-edit]") ?? null;
+    expect(visible(edit)).toBe(true);
+    await act(async () => edit!.click());
+    await flush();
+    await act(async () => { await new Promise<void>((done) => requestAnimationFrame(() => done())); });
+
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/queue$/), expect.objectContaining({ body: JSON.stringify({ keep: [] }) }));
+    expect(collapsed()).toBeNull();
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe("Keep these words");
+    expect(host.querySelector("[data-composer-attachments]")?.textContent).toContain("draft.txt");
+    expect(host.querySelector("[data-composer-attachments]")?.textContent).toContain("queued.txt");
+  });
+
+  it("uses just the status-row queue in a short viewport", async () => {
+    viewport(true, true);
+    captured.session = { ...working, queued: ["Queued follow-up"] };
+    await draw();
+    expect(collapsed()).not.toBeNull();
+    expect(visible(panel())).toBe(true);
+    expect(panel()?.matches("[data-queue-strip]")).toBe(true);
+    expect(panel()?.closest("[data-chat-dock-above]")).not.toBeNull();
+    act(() => collapsed()!.click());
+    expect(host.querySelectorAll("[data-queue-panel]")).toHaveLength(1);
+    expect(host.querySelector("[data-composer-top]")).toBeNull();
+  });
+
+  it("leaves the empty folded bar without a queue surface", async () => {
+    viewport(true);
+    captured.session = { ...working };
+    await draw();
+    expect(collapsed()).not.toBeNull();
+    expect(host.querySelector("[data-composer-top]")).toBeNull();
+  });
+
+  it("keeps the wide chat queue above the editor without collapse controls", async () => {
+    captured.session = { ...working, queued: ["Queued follow-up"] };
+    await draw();
+    expect(visible(input())).toBe(true);
+    expect(visible(panel())).toBe(true);
+    expect(panel()?.closest("[data-composer-top]")).not.toBeNull();
+    expect(collapsed()).toBeNull();
+    expect(collapse()).toBeNull();
+  });
+});
+
+describe("follow-up delivery while a reply is running", () => {
+  const working: Session = {
+    machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+    agent: "agy", assistant: true, source_kind: "runtime", launcher: "agy", model: "model-a", effort: "medium",
+    status: "working", state: "working", capabilities: { send: true, queue_send_now: true },
+  };
+  const draw = async () => {
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={captured.session.assistant} />));
+    await flush();
+  };
+  const expectDelivery = (placeholder: string, label: string, title: string) => {
+    expect(host.querySelector("textarea")?.placeholder).toBe(placeholder);
+    const button = host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]');
+    expect(button?.getAttribute("aria-label")).toBe(label);
+    expect(button?.title).toBe(title);
+  };
+  const expectQueue = (placeholder = t("chat-chatview.queue_placeholder")) =>
+    expectDelivery(placeholder, t("chat-composer.queue"), t("chat-composer.queue_hint"));
+  const expectImmediate = () => expectDelivery("补充消息，立即发送", "立即发送", "立即发送（Enter）");
+  const setPreference = (on: boolean) => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: on };
+  };
+
+  it("switches the Assistant composer between queue and immediate delivery in the open chat", async () => {
+    captured.session = working;
+    setPreference(false);
+    await draw();
+    expectQueue();
+    setPreference(true);
+    await draw();
+    expectImmediate();
+    setPreference(false);
+    await draw();
+    expectQueue();
+  });
+
+  it.each<[string, Partial<Session>]>([
+    ["compaction", { compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" } }],
+    ["an approval wait", { status: "blocked", state: "needs_you" }],
+    ["an approval before the phase changes", { pending_interactions: 1 }],
+    ["a native queued follow-up", { queued: ["Earlier follow-up", "Assistant update"], queued_relayed: 1 }],
+    ["a new model", { model_pick: { launcher: "agy", model: "model-b" } }],
+    ["a new effort", { model_pick: { launcher: "agy", model: "model-a", effort: "high" } }],
+    ["a launcher switch", { pending_switch: { launcher: "other" } }],
+    ["a pending permission change", { bypass_pending: true }],
+    ["a runtime without interjection support", { agent: "other", source_kind: "runtime" }],
+  ])("keeps queue delivery during %s with immediate delivery enabled", async (_reason, patch) => {
+    captured.session = { ...working, ...patch };
+    setPreference(true);
+    await draw();
+    expectQueue();
+  });
+
+  it("keeps the background wait prompt when Antigravity holds its queue", async () => {
+    captured.session = { ...working, background_waiting: true };
+    setPreference(true);
+    await draw();
+    expectQueue(t("chat-chatview.queue_placeholder_background"));
+  });
+
+  it("sends immediately on native Claude and queues when it is on the Agent SDK", async () => {
+    captured.session = { ...working, agent: "claude", source_kind: undefined, launcher: "claude" };
+    setPreference(true);
+    await draw();
+    expectImmediate();
+    captured.session = { ...captured.session, runtime: "agentsdk" };
+    await draw();
+    expectQueue();
+  });
+
+  it("keeps a different Assistant manager's preference out of this conversation", async () => {
+    captured.session = { ...working, manager: "work" };
+    captured.assistant = { manager: "assistant", machine_id: "hub", conversations: [], interject_background: true };
+    await draw();
+    expectQueue();
+  });
+
+  it("sends immediately on direct Codex peers and queues on Codex peers with a queue", async () => {
+    setPreference(false);
+    captured.session = { ...working, assistant: false, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } };
+    await draw();
+    expectImmediate();
+    captured.session = { ...captured.session, capabilities: { send: true, queue_send_now: true } };
+    await draw();
+    expectQueue();
+  });
+});
+
 describe("the Persona conversation says its foreground turn exactly once (#6230)", () => {
+  it.each([true, false])("shows one compaction status with queued input and relays (Assistant route: %s)", async (assistant) => {
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      state: "working", status: "working", assistant: true,
+      capabilities: { send: true, interrupt: false },
+      compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" },
+      // i18n-ignore: match the hub's relay prefix.
+      queued: ["Owner's next request", "来自「Example chat」：Background update"],
+      queued_relayed: 1,
+      undelivered: [{
+        id: "waiting", text: "Waiting for delivery", at: "2026-11-13T01:00:02Z",
+        state: "waiting", reason: "queued", error: "Will send after the current reply",
+      }],
+    };
+    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
+    render();
+    await flush();
+
+    const compaction = [...host.querySelectorAll('[role="status"]')].filter(el => el.textContent === t("assistant-assistantchat.compacting"));
+    expect(compaction).toHaveLength(1);
+    expect(compaction[0].classList.contains("shadow-card")).toBe(false);
+    expect(inStreamIndicator()).toBeNull();
+    expect(host.textContent).not.toContain(t("chat-empty-response.no_response"));
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-queue-header], [data-delivery-banner]")).toBeNull();
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain("Owner's next request");
+    const relay = host.querySelector<HTMLButtonElement>("[data-queue-relayed-summary]")!;
+    expect(relay.getAttribute("aria-expanded")).toBe("false");
+    expect(relay.querySelector("[data-queue-relayed-when]")).toBeNull();
+    act(() => relay.click());
+    expect(host.querySelector("[data-queue-relayed-list]")?.textContent).toContain("Background update");
+
+    const footnote = host.querySelector('[data-undelivered="waiting"] [role="status"] span');
+    expect(footnote?.classList.contains("text-ink-2")).toBe(true);
+    expect(footnote?.textContent).toBe(t("chat-undeliveredbubbles.queued_default"));
+    expect(host.querySelector("textarea")?.placeholder).toBe("补充消息，排队发送");
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')?.title).toBe("排队发送（Enter）");
+
+    transcript.streaming = "An actual streamed reply";
+    render();
+    await flush();
+    expect(host.querySelector('[data-answer="streaming"]')?.textContent).toContain(transcript.streaming);
+  });
+
+  it("closes the task tray before Escape can interrupt a foreground turn", async () => {
+    captured.session = { ...captured.session, status: "working", state: "working", capabilities: { send: true, interrupt: true } };
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
+    const composer = host.querySelector<HTMLElement>("[data-composer-input]")!;
+    const escape = (target: EventTarget, repeat = false) => target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, repeat }));
+    act(() => entry.click());
+    await flush();
+    act(() => { composer.focus(); escape(composer); });
+    expect(entry.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(entry);
+    act(() => { escape(entry, true); });
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/interrupt"))).toBe(false);
+  });
+
   it("hides the dock bar across the whole working turn, keeping one in-stream indicator", async () => {
     captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -254,10 +565,10 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     await flush();
     expect(dockBar()).not.toBeNull();
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockClocks()).toHaveLength(1);
-    expect(liveWorkLine()?.textContent).toContain("正在工作…");
+    expect(dockClocks()).toHaveLength(0);
+    expect(liveWorkLine()?.textContent).toContain("进行中");
     expect(liveWorkLine()?.querySelector<HTMLButtonElement>(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("keeps the live work line above batched streamed text in an Agent chat with only one elapsed timer", async () => {
@@ -267,9 +578,9 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(dockBar()).not.toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()).not.toBeNull();
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("still shows the in-stream elapsed timer in Persona chats where the dock bar is hidden", async () => {
@@ -589,7 +900,7 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
-  it("Agent chats surface active action in stream while dock bar omits duplicate foreground verb and owns timer (Route 2)", async () => {
+  it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
     captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: false } as Session;
@@ -603,14 +914,15 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     await flush();
 
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(1);
+    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(0);
     const live = liveWorkLine();
-    expect(live?.textContent).toContain("正在运行 npm test");
+    expect(live?.textContent).toContain("正在跑测试");
     expect(live?.querySelector(".chat-shimmer")).not.toBeNull();
     expect(live?.textContent).not.toContain("读取 1 个文件");
     expect(live?.textContent).not.toContain("运行 1 条命令");
-    expect(live?.textContent).not.toContain("正在工作…");
-    expect(live?.querySelector("[data-work-elapsed]")).toBeNull();
+    expect(live?.textContent).not.toContain("进行中");
+    expect(live?.querySelector("[data-work-elapsed]")).not.toBeNull();
+    expect(live?.querySelector("[data-work-steps]")?.textContent).toBe("已完成 1 步");
   });
 });
 
@@ -642,7 +954,7 @@ describe("previous reply translation while another turn starts (#19309)", () => 
       await act(async () => { await vi.dynamicImportSettled(); });
     };
     const previous = () => host.querySelector('[data-items="a1#0"]')?.closest("[data-segment]");
-    const toggle = () => previous()?.querySelector<HTMLButtonElement>('[data-reply-bar] button[aria-pressed]');
+    const toggle = () => previous()?.querySelector<HTMLButtonElement>('[data-reply-bar] [data-testid="reply-translate"]');
     await draw();
     expect(toggle()).toBeTruthy();
     await act(async () => { toggle()!.click(); await vi.dynamicImportSettled(); });

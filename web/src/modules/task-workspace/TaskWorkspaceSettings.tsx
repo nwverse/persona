@@ -1,9 +1,8 @@
 // Lazy Settings page for the Task Workspace module (#19908 P4-8).
-// Hosts the 3+1 workspace configuration items for the active (or deep-linked) Manager:
+// Hosts the workspace configuration for the active (or deep-linked) Manager:
 //   1. Workspace preference & Workspace naming rules (/api/v1/modules/task-workspace/workspace-profiles)
 //   2. Directions & direction notes (/api/v1/modules/task-workspace/directions*)
-//   3. Saved repositories catalog (/api/v1/modules/task-workspace/repositories*, #repositories anchor)
-//   4. Task attention preferences (/api/v1/modules/task-workspace/attention-prefs + /assistant)
+//   3. Task attention preferences (/api/v1/modules/task-workspace/attention-prefs + /assistant)
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ModuleSettingsProps } from "../../core/module-host";
 import { t } from "../../i18n";
@@ -33,12 +32,10 @@ import { Icon } from "../../ui/icons";
 import { WorkspaceNamingPreview, WorkspaceRulesEditor } from "../../ui/WorkspaceNaming";
 import { ConfigurationManager } from "../../views/settings/ConfigurationManager";
 import { DirectionNotes } from "../../views/settings/DirectionNotes";
-import { Repositories } from "../../views/settings/Repositories";
-import { Group, Row, SettingsHint, settingsInputClass } from "../../views/settings/SettingsParts";
+import { Group, Row, SettingsHint, settingsFieldClass, settingsInputClass, Switch } from "../../views/settings/SettingsParts";
 import { SettingsChapter } from "../../views/settings/SettingsToc";
 import { TodosV2AttentionPrefs } from "../../views/settings/TodosV2AttentionPrefs";
 import {
-  createWorkspaceRepositoriesTransport,
   fetchWorkspaceAttentionPrefs,
   fetchWorkspaceProfile,
   isAbortLikeError,
@@ -54,6 +51,7 @@ import {
 interface AssistantConfigSnapshot extends TodosV2AttentionPrefsPatch {
   manager?: string;
   machine_id?: string;
+  owner_words_triage_enabled?: boolean;
 }
 
 export function TaskWorkspaceSettings({ manager }: ModuleSettingsProps) {
@@ -83,19 +81,25 @@ function TaskWorkspaceSettingsForManager({
 }) {
   const [profile, setProfile] = useState<WorkspaceProfile | null>(null);
   const [assistantMachineId, setAssistantMachineId] = useState("");
+  const [ownerWordsTriage, setOwnerWordsTriage] = useState(false);
   const [attentionPrefs, setAttentionPrefs] = useState<ResolvedTodosV2AttentionPrefs | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [stateError, setStateError] = useState<"unavailable" | "offline" | "error" | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
   const [prefBusy, setPrefBusy] = useState(false);
+  const [ownerWordsTriageBusy, setOwnerWordsTriageBusy] = useState(false);
+  const ownerWordsTriageBusyRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  const initialRepositoriesExpanded = useRef(
-    typeof location !== "undefined" && location.hash === "#repositories",
-  ).current;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const directionDeps = useMemo(() => workspaceDirectionNotesDeps(manager, owner), [manager, owner]);
-  const repoTransport = useMemo(() => createWorkspaceRepositoriesTransport(), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -135,6 +139,7 @@ function TaskWorkspaceSettingsForManager({
         ? assistantRes.value
         : null;
       setAssistantMachineId(assistantInfo?.machine_id ?? "");
+      setOwnerWordsTriage(assistantInfo?.owner_words_triage_enabled === true);
 
       const mergedRaw: TodosV2AttentionPrefsPatch = {
         ...(assistantInfo ?? {}),
@@ -173,6 +178,39 @@ function TaskWorkspaceSettingsForManager({
     }
   };
 
+  const setOwnerWordsTriageEnabled = async (next: boolean) => {
+    if (!profile || profile.manager !== manager || ownerWordsTriageBusyRef.current) return;
+    const prev = ownerWordsTriage;
+    ownerWordsTriageBusyRef.current = true;
+    setOwnerWordsTriageBusy(true);
+    setOwnerWordsTriage(next);
+    try {
+      const updated = await api<AssistantConfigSnapshot>("/assistant", {
+        method: "PATCH",
+        headers: { [MANAGER_HEADER]: manager },
+        body: JSON.stringify({ owner_words_triage_enabled: next }),
+      });
+      if (!mountedRef.current) return;
+      const confirmed = typeof updated?.owner_words_triage_enabled === "boolean"
+        ? updated.owner_words_triage_enabled
+        : next;
+      setOwnerWordsTriage(confirmed);
+      if (sameManager(manager, shownManager())) {
+        void refreshAssistant().catch(() => {});
+      }
+      toast(t("task-workspace.settings_owner_words_triage_saved"), "ok");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOwnerWordsTriage(prev);
+      toast(t("task-workspace.settings_owner_words_triage_failed", { error: errorText(err) }), "error");
+    } finally {
+      ownerWordsTriageBusyRef.current = false;
+      if (mountedRef.current) {
+        setOwnerWordsTriageBusy(false);
+      }
+    }
+  };
+
   const saveDigestWindow = async (minutes: TodosV2DigestWindowMinutes) => {
     const res = await saveWorkspaceAttentionPrefs(minutes, { manager, owner });
     const confirmed = res.digest_window_minutes;
@@ -200,7 +238,7 @@ function TaskWorkspaceSettingsForManager({
   if (stateError === "unavailable") {
     return (
       <div data-task-workspace-settings="" data-manager={manager} data-state="unavailable">
-        <Group title={t("task-workspace.title")}>
+        <Group title={t("task-workspace.settings_workspace_group")}>
           <div className="space-y-3 px-4 py-4">
             <p className="text-meta font-medium text-ink">{t("task-workspace.settings_unavailable_title")}</p>
             <p className="text-label leading-relaxed text-ink-2">{t("task-workspace.settings_unavailable_body")}</p>
@@ -218,7 +256,7 @@ function TaskWorkspaceSettingsForManager({
   if (stateError === "offline" || stateError === "error") {
     return (
       <div data-task-workspace-settings="" data-manager={manager} data-state={stateError}>
-        <Group title={t("task-workspace.title")}>
+        <Group title={t("task-workspace.settings_workspace_group")}>
           <div className="space-y-3 px-4 py-4">
             <p className="text-meta font-medium text-ink">
               {t(stateError === "offline" ? "task-workspace.settings_offline_title" : "task-workspace.load_error_title")}
@@ -258,12 +296,25 @@ function TaskWorkspaceSettingsForManager({
               aria-label={t("settings-assistantsettings.workspace_preference")}
               value={profile?.task_workspace_preference ?? "prefer-existing"}
               disabled={!profile || profile.manager !== manager || prefBusy}
-              className={`${settingsInputClass} w-full sm:w-auto pointer-coarse:min-h-11`}
+              className={`${settingsFieldClass} w-auto max-sm:w-full`}
               onChange={(e) => void setPreference(e.target.value as WorkspaceTaskPreference)}
             >
               <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
             </select>
+          </Row>
+          <Row
+            anchor="owner-words-triage"
+            label={t("task-workspace.settings_owner_words_triage_label")}
+            hint={t("task-workspace.settings_owner_words_triage_hint")}
+            wrapHint
+          >
+            <Switch
+              on={ownerWordsTriage}
+              onChange={(on) => void setOwnerWordsTriageEnabled(on)}
+              disabled={!profile || profile.manager !== manager || ownerWordsTriageBusy}
+              label={t("task-workspace.settings_owner_words_triage_label")}
+            />
           </Row>
           {profile?.workspace_naming_version === WORKSPACE_NAMING_VERSION && (
             <WorkspaceProfileNamingSection
@@ -283,15 +334,6 @@ function TaskWorkspaceSettingsForManager({
           onOpenPermissions={() => {
             navigate(`${settingsHref("persona", null, false, explicitManager)}#default-permissions`);
           }}
-        />
-      </SettingsChapter>
-
-      <SettingsChapter id="repositories" title={t("task-workspace.settings_chapter_repositories")}>
-        <Repositories
-          manager={manager}
-          owner={owner}
-          transport={repoTransport}
-          defaultExpanded={initialRepositoriesExpanded}
         />
       </SettingsChapter>
 

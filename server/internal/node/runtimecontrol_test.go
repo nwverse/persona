@@ -196,7 +196,7 @@ func TestRuntimeModes(t *testing.T) {
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-m2"]; return ok })
 	_, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": "session-m2", "effort": "high"})
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "unsupported" || len(dsh.got("session.modes")) != 0 {
+	if !errors.As(err, &re) || re.Code != proto.CodeModesUnsupported || len(dsh.got("session.modes")) != 0 {
 		t.Fatalf("a runtime without modes: %v", err)
 	}
 }

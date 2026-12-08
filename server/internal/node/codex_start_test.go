@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Starting a Codex from the phone (codex_start.go) against a fake herdr: the launcher runs through codex-start with the
@@ -28,7 +29,19 @@ var specialPrompt = "fix \"the\" 'build' $HOME `whoami` \\n;\n第二行：中文
 
 const startThread = "01a19a00-0000-7000-8000-00000000c0de"
 
-var startFileRE = regexp.MustCompile(` codex-start '?([^' ]+?)'?$`)
+var posixCodexStartPathRE = regexp.MustCompile(` codex-start '?([^' ]+?)'?$`)
+var powerShellCodexStartPathRE = regexp.MustCompile(`(?:^|\n|; )& ` + powerShellLiteralPattern + ` codex-start (` + powerShellLiteralPattern + `)$`)
+
+// codexStartFilePath finds the JSON argument in a command captured by a fake terminal.
+func codexStartFilePath(cmd string) string {
+	if match := powerShellCodexStartPathRE.FindStringSubmatch(cmd); match != nil {
+		return unquotePowerShellLiteral(match[1])
+	}
+	if match := posixCodexStartPathRE.FindStringSubmatch(cmd); match != nil {
+		return match[1]
+	}
+	return ""
+}
 
 // startRolloutVersion is the Codex version codexStartHerdr's rollouts name.
 var startRolloutVersion = "0.169.0"
@@ -60,12 +73,12 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 		mu.Lock()
 		cmds = append(cmds, cmd)
 		mu.Unlock()
-		m := startFileRE.FindStringSubmatch(cmd)
-		if m == nil {
+		path := codexStartFilePath(cmd)
+		if path == "" {
 			return
 		}
 		var file codexStartFile
-		if b, err := os.ReadFile(m[1]); err != nil || json.Unmarshal(b, &file) != nil {
+		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &file) != nil {
 			return
 		}
 		mu.Lock()
@@ -82,6 +95,9 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 			user, _ := json.Marshal(map[string]any{"timestamp": now, "type": "event_msg", "payload": map[string]any{"type": "item_completed",
 				"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": prompt}}}}})
 			_ = os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), []byte(string(meta)+"\n"+string(user)+"\n"), 0o600)
+			// The start's first look at the home, before this file, is cached for rolloutScanInterval (5 s): as
+			// writeWaitRollout does, let its next look see the rollout instead of waiting the cache out.
+			clearRolloutCache(filepath.Join(home, ".codex"))
 		}()
 	})
 	return n, f, cwd, &cmds
@@ -118,12 +134,17 @@ func TestCodexStartAnswersWithTheThread(t *testing.T) {
 	if len(*cmds) != 1 {
 		t.Fatalf("commands %q", *cmds)
 	}
-	// On the screen (and in the shell's history) only codex-start and its file: not the message, not the launcher's
-	// words (an alias can carry a key).
+	// The start command invokes codex-start with only the file, which holds the message and launcher words.
 	cmd := (*cmds)[0]
-	if m := startFileRE.FindStringSubmatch(cmd); m == nil || cmd != inAgentEnv(n.dir, shellQuote(n.bin)+" codex-start "+shellQuote(m[1]), shellQuote) {
+	path := codexStartFilePath(cmd)
+	invoke := localInvocation(n.bin, shellQuote) + " codex-start " + localShellQuote(path)
+	want := inAgentEnv(n.dir, invoke, shellQuote)
+	if runtime.GOOS == "windows" {
+		want = n.agentStartCommand(invoke, shellQuote, windowsPowerShellPane)
+	}
+	if path == "" || cmd != want {
 		t.Errorf("command %q", cmd)
-	} else if _, err := os.Stat(filepath.Dir(m[1])); !os.IsNotExist(err) {
+	} else if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Error("the file's directory outlived the start")
 	}
 	if want := []string{"OPENAI_BASE_URL=http://127.0.0.1:9", "codex", "-m", "gpt-6", "-c", "model_reasoning_effort=low"}; strings.Join(ran, "\x00") != strings.Join(want, "\x00") {
@@ -284,8 +305,8 @@ func TestCodexStartPermissionModes(t *testing.T) {
 		{"managed bypass", "bypassPermissions", nil, []string{"--dangerously-bypass-approvals-and-sandbox"}, true},
 		{"managed existing bypass", "bypassPermissions", []string{"--dangerously-bypass-approvals-and-sandbox"}, nil, true},
 		{"managed existing yolo", "bypassPermissions", []string{"--yolo"}, nil, true},
-		{"plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, false},
-		{"managed plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, true},
+		{"plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), false},
+		{"managed plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), true},
 		{"default", "default", []string{"--model", "sample-model"}, []string{"--model", "sample-model"}, false},
 		{"unspecified", "", nil, nil, false},
 		{"other mode", "acceptEdits", []string{"--full-auto"}, []string{"--full-auto"}, false},
@@ -318,10 +339,38 @@ func TestCodexStartPermissionModes(t *testing.T) {
 }
 
 // Execute the captured start through codex-start and, for managed launchers, the real launch socket path.
+// The rule both paths apply, the node to a start's argv and personad launch to a managed launcher's deferred one: the flag
+// goes before the first "--" unless the options there already bypass, and a value flag's value is not an option. These
+// are the shapes TestCodexStartBypassLauncherArguments starts for real.
+func TestCodexBypassArgsShapes(t *testing.T) {
+	const bypass = "--dangerously-bypass-approvals-and-sandbox"
+	for _, c := range []struct{ args, want []string }{
+		{[]string{"codex"}, []string{"codex", bypass}},
+		{[]string{"codex", "--yolo"}, []string{"codex", "--yolo"}},
+		{[]string{"codex", bypass}, []string{"codex", bypass}},
+		{[]string{"codex", "--"}, []string{"codex", bypass, "--"}},
+		{[]string{"codex", "--", "--yolo"}, []string{"codex", bypass, "--", "--yolo"}},
+		{[]string{"codex", "--", bypass}, []string{"codex", bypass, "--", bypass}},
+		{[]string{"codex", "--yolo", "--", "--yolo"}, []string{"codex", "--yolo", "--", "--yolo"}},
+		{[]string{"codex", "--model", "sample-model", "--", "--", "--yolo"}, []string{"codex", "--model", "sample-model", bypass, "--", "--", "--yolo"}},
+		{[]string{"codex", "--model", "--yolo"}, []string{"codex", "--model", "--yolo", bypass}},
+	} {
+		args := slices.Clone(c.args)
+		if got := codexBypassArgs(args); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
+			t.Errorf("codexBypassArgs(%q) = %q (argv now %q), want %q", c.args, got, args, c.want)
+		}
+	}
+}
+
 func TestCodexStartBypassLauncherArguments(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("requires a POSIX shell")
 	}
+	// Each case runs its start for real: the start file in a fresh process, and for a managed launcher personad launch
+	// in another, both this test binary started again. One case per path the flag takes runs every time (an alias over a
+	// managed launcher, a managed launcher's -- that defers the flag to launch, the default mode); the rest per release.
+	// TestCodexBypassArgsShapes checks the insertion rule on every shape here in-process, every time.
+	everyday := map[string]bool{"alias shadows managed yolo": true, "managed prompt yolo": true, "managed default separator": true}
 	for _, tc := range []struct {
 		name, mode string
 		alias      bool
@@ -345,6 +394,9 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 		{"managed default separator", "default", false, nil, []string{"--", "--yolo"}, []string{"--", "--yolo"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if !everyday[tc.name] {
+				testkit.Slow(t, "starts this test binary once or twice per case; three cases run every time")
+			}
 			withCodexLaunchers(t, map[string][]string{})
 			n, _, _, _ := codexStartHerdr(t, 0)
 			launchKeyHome(t)

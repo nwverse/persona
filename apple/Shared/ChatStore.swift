@@ -474,6 +474,94 @@ final class ChatStore {
     }
     /// The latest history read answered 404/not_found: its error replaces the first-page loading placeholder.
     var historyNotFound = false
+    /// Window metadata published atomically alongside `blocks`, so `ChatView` evaluates feed gating and cutoffs
+    /// against the exact transcript generation currently rendered rather than live `items` / `hasMore` mutated ahead
+    /// of an asynchronous rebuild.
+    nonisolated struct BlocksWindowSnapshot: Equatable, Sendable {
+        var hasItems: Bool = false
+        var earliestTimestamp: Date? = nil
+        var hasMore: Bool = false
+        var loadedOnce: Bool = false
+        var anchored: Bool = false
+        var partial: Bool = false
+    }
+
+    /// True only after an authoritative non-fallback newest tail page or backlog has committed.
+    /// Never set by disk cache, degraded fallback snapshots, or single incremental WebSocket pushes.
+    private(set) var anchored = false
+    /// Snapshot of transcript window flags matching the currently published `blocks`.
+    private(set) var blocksWindow = BlocksWindowSnapshot()
+    /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
+    private(set) var partial = false
+    /// Optional detail line for the pinned `/items` error banner when distinct from the classified headline.
+    private(set) var pageError: String?
+    /// Classified `/items` load failure shown in the pinned banner while empty or unanchored.
+    private(set) var pageErrorKind: ItemsLoadErrorKind?
+    /// True while an explicit user-triggered `/items` retry is in flight.
+    private(set) var retryingItems = false
+    /// True while a bounded automatic `/items` retry timer is pending.
+    private(set) var autoRetryPending = false
+
+    /// Whether the pinned `/items` error banner should stay visible above the chat transcript.
+    var shouldShowItemsLoadError: Bool {
+        pageErrorKind != nil && !historyNotFound && (items.isEmpty || !anchored)
+    }
+
+    /// True when an unanchored initial read has settled into an offline/failure or degraded-fallback state with no
+    /// automatic retry pending, so available feed cards can render against the fallback or cached window instead of
+    /// staying hidden indefinitely.
+    var unanchoredFeedSettled: Bool {
+        guard !blocksWindow.anchored, !autoRetryPending else { return false }
+        return pageErrorKind != nil || historyNotFound || blocksWindow.partial
+    }
+
+    private static func makeBlocksWindow(
+        items: [Item],
+        hasMore: Bool,
+        loadedOnce: Bool,
+        anchored: Bool,
+        partial: Bool
+    ) -> BlocksWindowSnapshot {
+        BlocksWindowSnapshot(
+            hasItems: !items.isEmpty,
+            earliestTimestamp: items.lazy.compactMap(\.ts).first(where: \.isMeaningful),
+            hasMore: hasMore,
+            loadedOnce: loadedOnce,
+            anchored: anchored,
+            partial: partial
+        )
+    }
+
+    func recordItemsLoadError(_ failure: ItemsLoadFailure, historyNotFound: Bool = false) {
+        error = failure.summary
+        self.historyNotFound = historyNotFound
+        retryingItems = false
+        if historyNotFound {
+            pageError = nil
+            pageErrorKind = nil
+            autoRetryPending = false
+        } else {
+            pageError = failure.detail
+            pageErrorKind = failure.kind
+        }
+    }
+
+    func clearItemsLoadError() {
+        pageError = nil
+        pageErrorKind = nil
+        error = nil
+        historyNotFound = false
+        retryingItems = false
+        autoRetryPending = false
+    }
+
+    func setRetryingItems(_ retrying: Bool) {
+        if retryingItems != retrying { retryingItems = retrying }
+    }
+
+    func setAutoRetryPending(_ pending: Bool) {
+        if autoRetryPending != pending { autoRetryPending = pending }
+    }
     var isLoadingOlder = false
     /// This client's latest send survives replacement of its pending bubble by transcript echo.
     var sendFeedback: ChatSendFeedback?
@@ -507,6 +595,15 @@ final class ChatStore {
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
+    /// Pending messages removed because their transcript copy arrived (for outbox receipt reconciliation, and the app's
+    /// record of its own sends, which a withdrawn message is put back from: `AppModel.ownSends`).
+    @ObservationIgnored var onArrivedMessages: (([PendingMessage]) -> Void)?
+    /// Client message IDs observed on newly added transcript items (even on a successor session after engine switch).
+    @ObservationIgnored var onEchoClientMsgIDs: (([String]) -> Void)?
+    /// Client message IDs of messages Claude Code took back unanswered (`Item.withdrawn`, #24231), from items that came
+    /// in withdrawn or turned withdrawn in this batch. A page read again brings them again: the receiver keeps what it
+    /// already handled.
+    @ObservationIgnored var onWithdrawn: (([String]) -> Void)?
     /// A queued message taken back out of the agent (Take Back to Edit, Delete) never reaches the transcript. Its sent bubble, hidden
     /// while the queue strip showed it, came back at the end of the chat as if it had gone out again, and stayed while
     /// the agent worked. Drops that bubble: the oldest sent one with those words. Returns whether one went.
@@ -615,6 +712,7 @@ final class ChatStore {
             covered = cached.covered ?? (cached.items.last?.seq ?? 0)
             rows = ChatStore.buildRows(items)
             blocks = ChatBlock.build(rows)
+            blocksWindow = Self.makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
             tasks = TaskIndex.build(items)
             syncPromptMarkers()
             version += 1
@@ -638,9 +736,9 @@ final class ChatStore {
     /// kept meanwhile. A page counted back from the end that does not reach what is here replaces it (an old disk
     /// cache, several exchanges behind). Without a span (an older hub) batches are trusted, as before.
     @discardableResult
-    func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false) -> Gap {
+    func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> Gap {
         apply(.batch(backlog && span.from == nil ? .latest : .pushed, items: new, span: span,
-                     backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)) ?? .none
+                     backlog: backlog, hasMore: hasMore, moreAfter: moreAfter, fallback: fallback)) ?? .none
     }
 
     /// Clears an in-flight history-switch reload marker when the replacement HTTP read could not complete.
@@ -651,10 +749,12 @@ final class ChatStore {
     }
 
     private func syncPromptMarkers() {
-        let promptID = items.last { $0.role == "user" && $0.kind == .text }?.id
+        // A withdrawn message is not drawn (`buildRows`): neither marker stands on it.
+        let promptID = items.last { $0.role == "user" && $0.kind == .text && !$0.isWithdrawn }?.id
         if lastPromptID != promptID { lastPromptID = promptID }
         let indexedID = items.last { item in
             item.isUserInput &&
+            !item.isWithdrawn &&
             Injected.of(item) == nil &&
             item.from == nil &&
             MessageSource.of(item) == nil &&
@@ -670,6 +770,12 @@ final class ChatStore {
         if backlog || hasMore == true || moreAfter { return true }
         if self.hasMore, (items.first?.seq ?? 0) > 1 { return true }
         return !self.hasMore && (items.count > 20 || new.count > 20)
+    }
+
+    /// True when a history-change `from_seq > 0` push is a lightweight tip-reset (`items: []`, as emitted by
+    /// `#18351`, `#20864`, and `logicalRebind`) rather than a destructive continuation carrying new-history items.
+    private func isLightweightTipReset(new: [Item], span: ItemSpan) -> Bool {
+        new.isEmpty && (span.from ?? 0) > 0
     }
 
     func acceptsClearReceipt(epoch: Int) -> Bool {
@@ -710,6 +816,7 @@ final class ChatStore {
         // Old rows and streaming text must leave in this pass, ahead of the asynchronous rebuild.
         rows = []
         blocks = []
+        blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
         settled = nil
@@ -752,7 +859,7 @@ final class ChatStore {
     }
 
     /// The native implementation behind the shared adapter. Its result is the only production result.
-    func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false) -> Gap {
+    func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
@@ -761,7 +868,7 @@ final class ChatStore {
         arrivedAt = .now
         let before = (history, covered, self.hasMore, awaitsCacheBaseline)
         defer {
-            if before != (history, covered, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
+            if !fallback, before != (history, covered, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
         if let pending = reloadingHistory {
@@ -771,8 +878,8 @@ final class ChatStore {
             } else if span.history == pending, span.from == nil, !moreAfter, hasMore != nil || backlog {
                 let nextFrom = reloadingPrefixNextFrom
                 clearPendingReload()
-                replaceNative(with: new, hasMore: hasMore ?? true, span: span)
-                if backlog { loadedOnce = true }
+                replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
+                if backlog && !fallback { loadedOnce = true }
                 if self.hasMore, let nextFrom, nextFrom < covered {
                     prefixReplay = (through: covered, nextFrom: nextFrom)
                 }
@@ -789,11 +896,12 @@ final class ChatStore {
             }
         }
         if let h = span.history, let mine = history, h != mine {
-            if span.from == 0, shouldReloadHistoryFromZero(new: new, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter) {
+            let reloadFromZero = span.from == 0 && shouldReloadHistoryFromZero(new: new, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)
+            if reloadFromZero || isLightweightTipReset(new: new, span: span) {
                 flushCache()
                 awaitsCacheBaseline = true
                 reloadingHistory = h
-                reloadingPrefixNextFrom = span.to
+                reloadingPrefixNextFrom = reloadFromZero ? span.to : nil
                 if !isReloadingHistory { isReloadingHistory = true }
                 return .reload
             }
@@ -806,14 +914,22 @@ final class ChatStore {
         }
         if let floor = span.clearFloorSeq, !loadedOnce, !backlog,
            span.from == floor, span.to == floor, new.isEmpty {
-            loadedOnce = true
+            if !fallback {
+                anchored = true
+                partial = false
+                clearItemsLoadError()
+                loadedOnce = true
+            }
             scheduleRebuild()
         }
-        if span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
+        if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
         if let h = span.history { history = h }
         guard let to = span.to else {
-            mergeNative(new, backlog: backlog, hasMore: hasMore)
-            covered = max(covered, lastSeq)
+            mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog)
+            // Never jump covered from 0 on an unanchored incremental push or degraded fallback page.
+            if !fallback && (anchored || backlog || covered > 0) {
+                covered = max(covered, lastSeq)
+            }
             return moreAfter ? .reload : .none
         }
         if let from = span.from, !(backlog && hasMore != nil && span.clearFloorSeq != nil) {
@@ -838,8 +954,8 @@ final class ChatStore {
                     if tail.isEmpty, to <= covered {
                         return moreAfter && to >= covered ? .fill : .none
                     }
-                    mergeNative(tail, backlog: backlog, hasMore: hasMore)
-                    covered = max(covered, to)
+                    mergeNative(tail, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog && !moreAfter)
+                    if !fallback { covered = max(covered, to) }
                     return moreAfter ? .fill : .none
                 } else if self.hasMore {
                     let frameEnd = rawMax ?? to
@@ -860,31 +976,34 @@ final class ChatStore {
                         if tail.isEmpty, to <= covered {
                             return moreAfter && to >= covered ? .fill : .none
                         }
-                        mergeNative(tail, backlog: backlog, hasMore: hasMore)
-                        covered = max(covered, to)
+                        mergeNative(tail, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog && !moreAfter)
+                        if !fallback { covered = max(covered, to) }
                         return moreAfter ? .fill : .none
                     }
                 }
             }
-            mergeNative(new, backlog: backlog, hasMore: hasMore)
+            // A continuation from line 0 with !moreAfter covers the entire transcript; any mid-stream push (`from > 0`)
+            // while unanchored is strictly incremental and must neither clear `pageError` nor jump `covered`.
+            let authoritativeSpan = !fallback && ((backlog && !moreAfter && (from == 0 || covered > 0)) || (from == 0 && !moreAfter && covered == 0))
+            mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: authoritativeSpan)
             // No baseline yet: the backlog from the end sets one. A batch from line 0 (a new session watched from its
             // first line) is its own baseline: without it, holes after it went unnoticed. If the backlog already came
             // and set none (the transcript did not exist yet) and the first lines' push was lost, only the latest
             // page tells where we are.
             if covered == 0 && from > 0 { return loadedOnce ? .reload : .none }
             guard from <= covered else { return .fill }
-            covered = max(covered, to)
+            if !fallback { covered = max(covered, to) }
             return moreAfter ? .fill : .none
         }
         // A page from the end.
         if let first = new.first { newestFrom = (first.seq, first.part) }
         if covered > 0, let first = new.first?.seq, first > covered + 1 {
-            replaceNative(with: new, hasMore: hasMore ?? true, span: span)
-            if backlog { loadedOnce = true }
+            replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
+            if backlog && !fallback { loadedOnce = true }
             return .none
         }
-        merge(new, backlog: backlog, hasMore: hasMore)
-        covered = max(covered, to)
+        merge(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: true)
+        if !fallback { covered = max(covered, to) }
         return .none
     }
 
@@ -903,26 +1022,38 @@ final class ChatStore {
         hasMore = false
         loadedOnce = false
         backlogBuilt = false
+        anchored = false
+        blocksWindow = BlocksWindowSnapshot()
+        partial = false
         historyNotFound = false
         syncPromptMarkers()
         scheduleRebuild()
     }
 
-    func merge(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil) {
+    func merge(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false, authoritative: Bool? = nil) {
         // Legacy merges keep the native reducer and the shadow's previous snapshot in lockstep. Production adapter
         // inputs arrive through applyNative; this path only prevents direct native callers from creating a stale base.
         #if DEBUG
         updateContinuitySnapshotForNativeMutation()
         #endif
-        mergeNative(new, backlog: backlog, hasMore: hasMore)
+        mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: authoritative)
         #if DEBUG
         updateContinuitySnapshotForNativeMutation()
         #endif
     }
 
-    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil) {
+    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false, authoritative: Bool? = nil, publishUnchangedWindow: Bool = true) {
         let new = new.publicRefusals()
-        if backlog || !new.isEmpty { // data arrived: a stale "machine is offline" no longer applies
+        let commitsAuthoritative = !fallback && (authoritative ?? backlog)
+        if commitsAuthoritative {
+            anchored = true
+            partial = false
+            clearItemsLoadError()
+        } else if fallback {
+            partial = true
+        } else if anchored, !new.isEmpty {
+            // An incremental push on an already-anchored session clears any transient inline error; while unanchored,
+            // a single incremental push must never clear `pageError` or mark the session anchored.
             error = nil
             historyNotFound = false
         }
@@ -972,6 +1103,7 @@ final class ChatStore {
         let indices = fresh.contains { ids.contains($0.id) } ? Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) }) : [:]
         var inOrder = !deduplicated // Keeping the last cached copies can move an older line behind a newer one.
         var added: [Item] = []
+        var withdrawn: [String] = [] // client ids of messages withdrawn in this batch (#24231)
         for it in Self.withImageRefs(fresh, key) {
             if let group = it.branchGroup, branchGroupsByItemID[it.id] != group {
                 branchGroupsByItemID[it.id] = group
@@ -980,6 +1112,7 @@ final class ChatStore {
             if let i = indices[it.id] {
                 if items[i] != it {
                     if (items[i].seq, items[i].part) != (it.seq, it.part) { inOrder = false }
+                    if it.isWithdrawn, !items[i].isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
                     items[i] = it
                     settled = nil
                     changed = true
@@ -991,44 +1124,87 @@ final class ChatStore {
             ids.insert(it.id)
             items.append(it)
             added.append(it)
+            if it.isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
             changed = true
+        }
+        // One message's words and pictures carry the same id: once each.
+        if withdrawn.count > 1 {
+            var seen = Set<String>()
+            withdrawn = withdrawn.filter { seen.insert($0.uppercased()).inserted }
         }
         // "Nothing older" only counts from a page that reaches our oldest item: a catch-up batch (newer items only)
         // saying so had the list stop at its oldest loaded message with no way further up.
         let reachesStart = new.map(\.seq).min().map { $0 <= (items.first?.seq ?? .max) } ?? false
-        if let hasMore, backlog, !loadedOnce || items.count <= new.count, hasMore || reachesStart { self.hasMore = hasMore }
-        if backlog { loadedOnce = true }
+        if let hasMore, backlog, !loadedOnce || items.count <= new.count, hasMore || reachesStart {
+            if fallback {
+                // Never lock upward paging on a degraded fallback snapshot.
+                self.hasMore = self.hasMore || hasMore
+            } else {
+                self.hasMore = hasMore
+            }
+        }
+        if backlog && !fallback { loadedOnce = true }
         guard changed else {
-            if backlog, !rebuildScheduled, !backlogBuilt { backlogBuilt = true } // nothing new: the built lines have it all
+            if backlog, !fallback, !rebuildScheduled, !backlogBuilt { backlogBuilt = true } // nothing new: the built lines have it all
+            if publishUnchangedWindow, !rebuildScheduled {
+                blocksWindow = Self.makeBlocksWindow(
+                    items: self.items,
+                    hasMore: self.hasMore,
+                    loadedOnce: self.loadedOnce,
+                    anchored: self.anchored,
+                    partial: self.partial
+                )
+            }
             return
         }
         if !pending.isEmpty { // the real message arrived: drop the local copy, one per message
             let before = pending.count
+            var arrived: [PendingMessage] = []
             for it in added {
                 if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
                     let p = pending.remove(at: i)
+                    arrived.append(p)
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
                         writtenAt[p.id.uuidString] = at
                     }
-                    arriving.append(p)
+                    // A copy that came in withdrawn never gets a row: drawn while the rows are built, it flashed.
+                    if !it.isWithdrawn { arriving.append(p) }
                 }
             }
-            if pending.count != before { onArrived?() }
+            // A withdrawn message is settled too, whichever way its copy came (#24231): never left Sending or turned
+            // into a failed bubble.
+            if !withdrawn.isEmpty {
+                for p in pending where withdrawn.contains(where: { $0.caseInsensitiveCompare(p.id.uuidString) == .orderedSame }) {
+                    arrived.append(p)
+                }
+                pending.removeAll { p in arrived.contains { $0.id == p.id } }
+            }
+            if pending.count != before {
+                onArrived?()
+                onArrivedMessages?(arrived)
+            }
         }
+        let echoedClientIDs = added.compactMap(\.clientMsgID)
+        if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
         if var feedback = sendFeedback, feedback.phase != .finished {
             for item in added {
                 feedback.echo(item)
                 if feedback.answered(by: item) { feedback.finish(feedback.id) }
             }
+            // Claude took this send back before answering it: nothing is processing it any more.
+            if withdrawn.contains(where: { $0.caseInsensitiveCompare(feedback.id.uuidString) == .orderedSame }) {
+                feedback.finish(feedback.id)
+            }
             if feedback != sendFeedback { sendFeedback = feedback }
         }
+        if !withdrawn.isEmpty { onWithdrawn?(withdrawn) }
         // Streamed items arrive in order: only older pages / reconnect backlogs need the sort.
         if !inOrder { items = Self.ordered(items) }
         syncPromptMarkers()
         scheduleRebuild()
-        scheduleSave()
+        if !fallback { scheduleSave() }
     }
 
     /// A fold stands for the work in its range: what is here of that work (steps, or the same fold over a shorter
@@ -1298,7 +1474,8 @@ final class ChatStore {
                 let revision = self.rebuildRevision
                 let items = self.items, settled = self.settled
                 let (built, images, tasks) = await Task.detached(priority: .userInitiated) {
-                    (ChatStore.rebuild(items, settled: settled), items.compactMap(\.image), TaskIndex.build(items))
+                    // The viewer pages through the pictures drawn: not those of a withdrawn message (#24231).
+                    (ChatStore.rebuild(items, settled: settled), items.compactMap { $0.isWithdrawn ? nil : $0.image }, TaskIndex.build(items))
                 }.value
                 guard revision == self.rebuildRevision else { continue }
                 self.rows = built.rows
@@ -1319,6 +1496,7 @@ final class ChatStore {
                 }
                 // No item changed since the snapshot (same revision): these blocks hold everything loaded so far.
                 if self.backlogBuilt != self.loadedOnce { self.backlogBuilt = self.loadedOnce }
+                self.blocksWindow = Self.makeBlocksWindow(items: items, hasMore: self.hasMore, loadedOnce: self.loadedOnce, anchored: self.anchored, partial: self.partial)
                 self.settled = built.settled
                 if images.map(\.identity) != self.images.map(\.identity) { self.images = images }
                 if tasks != self.tasks { self.tasks = tasks }
@@ -1371,11 +1549,11 @@ final class ChatStore {
     }
 
     /// Starts over from the latest page: what came in between was too much to fetch, and a hole would never fill.
-    func replace(with latest: [Item], hasMore: Bool, span: ItemSpan = ItemSpan()) {
-        apply(.batch(.reloaded, items: latest, span: span, hasMore: hasMore))
+    func replace(with latest: [Item], hasMore: Bool, span: ItemSpan = ItemSpan(), fallback: Bool = false) {
+        apply(.batch(.reloaded, items: latest, span: span, hasMore: hasMore, fallback: fallback))
     }
 
-    func replaceNative(with latest: [Item], hasMore: Bool, span: ItemSpan = ItemSpan()) {
+    func replaceNative(with latest: [Item], hasMore: Bool, span: ItemSpan = ItemSpan(), fallback: Bool = false) {
         guard acceptsClearBoundary(span) else { return }
         adoptClearBoundary(span)
         let latest = latest.publicRefusals()
@@ -1383,9 +1561,10 @@ final class ChatStore {
         defer { newestArrived() }
         let pendingHistory = reloadingHistory
         let pendingReplayNext = reloadingPrefixNextFrom
+        let previousHasMore = self.hasMore
         clearPendingReload()
         prefixReplay = nil
-        awaitsCacheBaseline = false
+        if !fallback { awaitsCacheBaseline = false }
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
         // between, if any). Not after another history: those seqs belong to the old file.
         let keep = span.history == nil || span.history == history ? items.filter {
@@ -1397,19 +1576,29 @@ final class ChatStore {
         opened = [:]
         branchGroupsByItemID = [:]
         newestFrom = latest.first.map { ($0.seq, $0.part) }
-        self.hasMore = hasMore
-        historyNotFound = false
+        if fallback {
+            // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
+            partial = true
+            self.hasMore = previousHasMore || hasMore
+        } else {
+            partial = false
+            anchored = true
+            self.hasMore = hasMore
+            clearItemsLoadError()
+        }
         if let h = span.history { history = h }
-        mergeNative(latest, backlog: span.clearFloorSeq != nil)
-        mergeNative(keep)
-        covered = span.to ?? lastSeq
-        if hasMore, let nextFrom = pendingReplayNext,
+        mergeNative(latest, backlog: !fallback && span.clearFloorSeq != nil, fallback: fallback, authoritative: !fallback, publishUnchangedWindow: false)
+        mergeNative(keep, fallback: fallback, authoritative: false, publishUnchangedWindow: false)
+        if !fallback {
+            covered = span.to ?? lastSeq
+        }
+        if self.hasMore, let nextFrom = pendingReplayNext,
            pendingHistory == nil || span.history == nil || pendingHistory == span.history,
            nextFrom < covered {
             prefixReplay = (through: covered, nextFrom: nextFrom)
         }
         syncPromptMarkers()
-        scheduleSave() // also when a replacement page is empty
+        if !fallback { scheduleSave() } // also when a replacement page is empty
         scheduleRebuild()
     }
 
@@ -1528,7 +1717,10 @@ final class ChatStore {
     }
 
     nonisolated static func buildRows(_ items: [Item]) -> [ChatRow] {
-        let items = compactions(picturesAfterTheirText(items))
+        // A message Claude Code took back unanswered (#24231) stays in `items` for history and search, but is no row:
+        // not a sent bubble, and so never the start of a turn (`ChatBlock.build`), its work line, or a reply awaited
+        // (`ChatAwaitingTurn`, which reads the newest block). Every row and block of a chat is built here.
+        let items = compactions(picturesAfterTheirText(items.contains(where: \.isWithdrawn) ? items.filter { !$0.isWithdrawn } : items))
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         for it in items {
@@ -2122,10 +2314,17 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var reuseImagesFromItemID: String? = nil
     /// Draft text to clear in a terminal Claude input box on Phase-2 send or retry (`clear_draft`, #18238).
     var editClearDraft: String? = nil
+    /// Serialized `PersonaAgentSwitch.SwitchSendIntent` captured at send time (`planSend`); optional for older outbox entries.
+    var switchIntent: Data? = nil
+    /// Waiting locally while a pending engine switch write or complete-row reconciliation settles (`.waitForSwitch`).
+    var waitsForSwitch: Bool? = nil
+    /// Persisted once the handoff send has been dispatched to the Hub so reconnect/relaunch checks receipts before retry.
+    var switchDispatched: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
+        case switchIntent, waitsForSwitch, switchDispatched
     }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's

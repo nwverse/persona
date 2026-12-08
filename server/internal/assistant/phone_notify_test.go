@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -76,8 +77,8 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 	})
 	before := time.Now().UTC().Add(-time.Second)
 
-	// 1. Assistant conversation calling phone_notify succeeds -> recorded in both north-star and notification log.
-	res := s.mcpCall(ctx, "server", "dot-chat", "phone_notify", json.RawMessage(`{"title":"Build green","body":"All checks passed","delay_seconds":30}`), true)
+	// 1. Assistant conversation calling phone_notify with an allowed trigger (P0) succeeds -> recorded in both north-star and notification log.
+	res := s.mcpCall(ctx, "server", "dot-chat", "phone_notify", json.RawMessage(`{"title":"Build green","body":"All checks passed","delay_seconds":30,"push_level":"P0"}`), true)
 	if res.IsError {
 		t.Fatalf("assistant phone_notify failed: %+v", res)
 	}
@@ -111,8 +112,8 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 		t.Fatalf("unexpected assistant notification record: %+v", items[0])
 	}
 
-	// 2. Ordinary coding Agent (assistant == false) calling phone_notify succeeds -> also recorded in both.
-	res = s.mcpCall(ctx, "server", "agent-1", "phone_notify", json.RawMessage(`{"title":"Tests done","body":"Suite finished"}`), false)
+	// 2. Ordinary coding Agent (assistant == false) calling phone_notify with an allowed trigger (P0) succeeds -> also recorded in both.
+	res = s.mcpCall(ctx, "server", "agent-1", "phone_notify", json.RawMessage(`{"title":"Tests done","body":"Suite finished","push_level":"P0"}`), false)
 	if res.IsError {
 		t.Fatalf("agent phone_notify failed: %+v", res)
 	}
@@ -146,7 +147,7 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 	}
 
 	// 3. Redacted health conversation records the redacted notice text and space, never raw health text.
-	res = s.mcpCall(ctx, "server", "sleep-chat", "phone_notify", json.RawMessage(`{"title":"Blood pressure","body":"150/95 today"}`), true)
+	res = s.mcpCall(ctx, "server", "sleep-chat", "phone_notify", json.RawMessage(`{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`), true)
 	if res.IsError {
 		t.Fatalf("health phone_notify failed: %+v", res)
 	}
@@ -227,7 +228,7 @@ func TestPhoneNotifyDoesNotRecordFailures(t *testing.T) {
 			s := newServiceOn(t, f, st)
 			setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 
-			res := s.mcpCall(ctx, "server", "chat-1", "phone_notify", json.RawMessage(`{"title":"Alert","body":"Something happened"}`), tc.assistant)
+			res := s.mcpCall(ctx, "server", "chat-1", "phone_notify", json.RawMessage(`{"title":"Alert","body":"Something happened","push_level":"P0"}`), tc.assistant)
 			if !res.IsError {
 				t.Fatalf("expected error result, got %+v", res)
 			}
@@ -274,15 +275,15 @@ func TestPhoneNotifyRefusedInPageRoutineConversation(t *testing.T) {
 	s := newServiceOn(t, f, st)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		t.Fatalf("lockedSchedule: %v", err)
 	}
-	sc.tasks = []Task{
+	sc.Tasks = []schedule.Task{
 		{ID: "rt_page", PageID: "page-1", Title: "Health Poll", RunMachineID: "server", RunSessionID: "rt-page-1"},
 		{ID: "rt_plain", Title: "Plain Poll", RunMachineID: "server", RunSessionID: "rt-plain-1"},
 	}
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 
 	// Tool listing hides phone_notify alongside notify_user for a page-bound routine conversation.
 	listed := s.sessionMCPTools(ctx, "server", "rt-page-1", true, false)

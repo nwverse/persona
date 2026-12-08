@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -118,36 +120,6 @@ func TestEveryExternalAdapterRefusalWaits(t *testing.T) {
 	}
 }
 
-// refuseSendsTo has the fake node refuse every assistant.send into conversation id with err, and take the others.
-func refuseSendsTo(f *fakeHub, id string, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		f.failAssistant = nil
-		if p["session_id"] == id {
-			f.failAssistant = err
-		}
-	}
-}
-
-// sentTexts are the texts of the sends that went into conversation id.
-func (f *fakeHub) sentTexts(id string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
-}
-
 func (f *fakeHub) pushList() []Notification {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -178,9 +150,7 @@ func relayRefusalEnv(t *testing.T, refusal error) (*Service, *fakeHub, *[]string
 	return s, f, relayTries(f, "side1")
 }
 
-// A conversation that cannot take a message now, by a code (it is at work, compacting, away; its setup missing or too
-// old), keeps it queued: it is tried again on a later drain, never sooner than relayRetryGap after it failed, and goes
-// in once the conversation takes it.
+// Not-now refusals stay queued and retry after relayRetryGap; setup refusals notify the owner once.
 func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 	for _, code := range append(slices.Clone(relayBusyCodes), relaySetupCodes...) {
 		t.Run(code, func(t *testing.T) {
@@ -213,8 +183,9 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 			if got := tries(); got[1].Sub(got[0]) < relayRetryGap {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
-			if s.queuedFor("conv1") != 1 || len(f.pushList()) != 0 || f.sentTo("conv2") != 0 {
-				t.Fatal("a refusal that only means not now left the queue or was reported")
+			wantPush := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)]
+			if s.queuedFor("conv1") != 1 || len(f.pushList()) != wantPush || f.sentTo("conv2") != 0 {
+				t.Fatalf("unexpected refusal state: queued=%d pushes=%d wantPush=%d sender=%d", s.queuedFor("conv1"), len(f.pushList()), wantPush, f.sentTo("conv2"))
 			}
 			f.mu.Lock()
 			f.failAssistant = nil

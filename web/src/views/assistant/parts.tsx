@@ -19,20 +19,24 @@ export function Switch({ checked, onChange, label, disabled }: { checked: boolea
   );
 }
 
-/** A row of mutually exclusive choices ("Once" / "Every day" / "Interval"). `compact`: tighter segments for a crowded bar; `dot` on an option: something there wants a look. */
-export function Segmented<T extends string>({ value, options, onChange, label, compact, wrap }: { value: T; options: { v: T; label: string; dot?: boolean; swatch?: string }[]; onChange: (v: T) => void; label: string; compact?: boolean; wrap?: boolean }) {
+/** A row of mutually exclusive choices ("Once" / "Every day" / "Interval"). `compact`: tighter segments for a crowded bar; `dot` on an option: something there wants a look.
+ *  `testId` (the row's) and an option's `testId`: `data-testid` hooks for tests and screenshot scripts. */
+export function Segmented<T extends string>({ value, options, onChange, label, compact, wrap, disabled, testId }: { value: T; options: { v: T; label: string; dot?: boolean; swatch?: string; testId?: string }[]; onChange: (v: T) => void; label: string; compact?: boolean; wrap?: boolean; disabled?: boolean; testId?: string }) {
   return (
-    <SegmentedTrack role="radiogroup" label={label} className={cx("flex gap-0.5 rounded-control p-0.5", wrap && "flex-wrap")} thumbClassName="rounded-[6px]">
+    <SegmentedTrack role="radiogroup" label={label} data-testid={testId} className={cx("flex gap-0.5 rounded-control p-0.5", wrap && "flex-wrap", disabled && "opacity-60")} thumbClassName="rounded-[6px]">
       {options.map((o, i) => (
         <button
           key={o.v}
           type="button"
           role="radio"
+          disabled={disabled}
           tabIndex={value === o.v ? 0 : -1}
           aria-checked={value === o.v}
           data-selected={value === o.v}
-          onClick={() => onChange(o.v)}
+          data-testid={o.testId}
+          onClick={() => { if (!disabled) onChange(o.v); }}
           onKeyDown={(e) => {
+            if (disabled) return;
             const n = options.length;
             const k = e.key;
             const next = k === "ArrowRight" || k === "ArrowDown" ? (i + 1) % n : k === "ArrowLeft" || k === "ArrowUp" ? (i - 1 + n) % n : k === "Home" ? 0 : k === "End" ? n - 1 : -1;
@@ -42,7 +46,7 @@ export function Segmented<T extends string>({ value, options, onChange, label, c
             e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
           }}
           className={cx(
-            "relative z-[1] whitespace-nowrap rounded-[6px] text-[12.5px] transition-colors duration-150",
+            "relative z-[1] whitespace-nowrap rounded-[6px] text-[12.5px] transition-colors duration-150 disabled:cursor-default",
             o.swatch ? "inline-flex min-h-11 min-w-11 flex-auto items-center justify-center gap-1.5" : "h-7 flex-1",
             compact ? "px-2.5" : "px-3",
             value === o.v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2",
@@ -50,7 +54,7 @@ export function Segmented<T extends string>({ value, options, onChange, label, c
         >
           {o.swatch && <span aria-hidden className="size-2 shrink-0 rounded-full ring-1 ring-ink-3/60" style={{ background: o.swatch }} />}
           {o.label}
-          {o.dot && <span aria-hidden className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-attention" />}
+          {o.dot && <span aria-hidden className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </button>
       ))}
     </SegmentedTrack>
@@ -110,15 +114,15 @@ export function Empty({ icon, title, children, action }: { icon: IconName; title
   );
 }
 
-/** A tag in one of the tones (a memory's kind). */
-export function Tag({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "accent" | "attention" | "orange" | "green" | "red" | "neutral" }) {
+/** A tag in one of the tones (a memory's kind). `className`: placement and width only (a cap for a long label), the look is the tone's. */
+export function Tag({ children, tone = "neutral", className }: { children: React.ReactNode; tone?: "accent" | "attention" | "orange" | "green" | "red" | "neutral"; className?: string }) {
   const tones = {
     accent: "bg-accent-tint text-accent-ink",
-    attention: "bg-field text-attention",
+    attention: "bg-field text-status-needs-ink",
     orange: "bg-orange-tint text-orange",
     green: "bg-green-tint text-green",
     red: "bg-red-tint text-red",
     neutral: "bg-field text-ink-2",
   };
-  return <span className={cx("inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 text-[11px] font-medium", tones[tone])}>{children}</span>;
+  return <span className={cx("inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-2 text-[11px] font-medium", tones[tone], className)}>{children}</span>;
 }

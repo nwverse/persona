@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -13,20 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-// runToolOn is runTool for conversation self on machine: the copies' marks and the mirrors are keyed by both.
-func runToolOn(s *Service, machine, self, name string, args any) (string, error) {
-	raw, _ := json.Marshal(args)
-	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: machine, SessionID: self})
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-	}
-	if r.IsError {
-		return "", errors.New(b.String())
-	}
-	return b.String(), nil
-}
 
 // notifyCopyService is a scheduled task's conversation s1 with the Feishu bot's pushes on and two extension channels
 // with pushes on, and a hub that answers notify.request with res.
@@ -220,10 +207,10 @@ func TestNotifyUserAnswerWithCopies(t *testing.T) {
 		{"en", NotifyResult{OK: true, Devices: devices(0), Reason: "no_device"}, []pushCopy{feishu(copySent)},
 			"No phone, computer or browser took the push (0 devices). Copied to Feishu: delivered."},
 		{"en", NotifyResult{OK: true, Devices: devices(2)}, []pushCopy{feishu(copySent), {channel: "examplechat", name: "Example Chat", state: copyFailed}},
-			"Notification sent to 2 devices. Copied to Feishu: delivered. The copy to Example Chat failed to send."},
+			"Notification dispatched to 2 devices (delivery not yet confirmed). Copied to Feishu: delivered. The copy to Example Chat failed to send."},
 		{"en", NotifyResult{OK: true, Devices: devices(0), Reason: "filtered"}, []pushCopy{feishu(copyFailed)},
 			"No device took the push (0 devices): every device that could has these notifications turned off. The copy to Feishu failed to send. The user was not alerted. Do not say the user was notified."},
-		{"en", NotifyResult{OK: true}, []pushCopy{feishu(copySent)}, "Notification sent. Copied to Feishu: delivered."},
+		{"en", NotifyResult{OK: true}, []pushCopy{feishu(copySent)}, "Notification dispatched (delivery not yet confirmed). Copied to Feishu: delivered."},
 		{"en", NotifyResult{OK: true, Queued: true}, []pushCopy{feishu(copySent)},
 			"The hub is unreachable now: the push to the devices is kept and goes out once it is back. Copied to Feishu: delivered."},
 		{"zh-Hans", NotifyResult{OK: true, Devices: devices(0), Reason: "no_device"}, []pushCopy{feishu(copyPending)},

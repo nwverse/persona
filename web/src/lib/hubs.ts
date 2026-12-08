@@ -33,7 +33,7 @@ export const MAX_HUBS = 20;
 export const MAX_REMOVED = 50;
 
 // The first segments of the page's own routes (lib/router.ts) and the hub's own paths.
-const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "starred", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
+const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "starred", "published", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
 
 /** This page's hub: its origin and the sub-path it is served under. */
 export const here = () => (typeof location === "undefined" ? "" : location.origin + BASE);
@@ -138,8 +138,12 @@ export function loadRemoved(): RemovedHub[] {
 
 function saveRemoved(list: RemovedHub[]) {
   const kept = newestRemoved(list);
-  if (kept.length) localStorage.setItem(REMOVED_KEY, JSON.stringify(kept));
-  else localStorage.removeItem(REMOVED_KEY);
+  try {
+    if (kept.length) localStorage.setItem(REMOVED_KEY, JSON.stringify(kept));
+    else localStorage.removeItem(REMOVED_KEY);
+  } catch {
+    // storage blocked or full
+  }
 }
 
 /** A hub added again since: an add newer than the marker wins over it. */
@@ -154,7 +158,11 @@ const listeners = new Set<() => void>();
 
 function saveHubs(list: SavedHub[]): SavedHub[] {
   const kept = clean(list);
-  localStorage.setItem(KEY, JSON.stringify(kept));
+  try {
+    localStorage.setItem(KEY, JSON.stringify(kept));
+  } catch {
+    // storage blocked or full
+  }
   listeners.forEach((fn) => fn());
   return kept;
 }

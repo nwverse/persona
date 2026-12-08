@@ -23,15 +23,22 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 	var out any
 	var err error
 	switch p.AppID + " " + p.Method {
-	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := []assistantwire.Setting{}
-		for _, s := range h.selfSettings() {
-			list = append(list, assistantwire.Setting{Key: s.key, Title: s.title, About: s.about, Value: s.value, Actions: s.actions()})
+	case assistantwire.AppSettings + " " + assistantwire.AppSettingsCopyTarget:
+		var req assistantwire.SettingsCopyRelay
+		if err := json.Unmarshal(p.Params, &req); err != nil {
+			return nil, true, err
 		}
+		out = h.forwardSettingsCopyTarget(ctx, from, req)
+	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
+		// The hub's own settings as they are, whatever the filter: the manager matches and trims them with its own
+		// (settingscatalog). That is the manager's logic; the hub links none of it (#23437).
+		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
+		list := h.selfCatalog()
 		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
-		out = map[string]any{"settings": list}
+		out = assistantwire.SettingsCatalog{Settings: list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
 		out = map[string]bool{"quiet": h.push.quietNow()}
 	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
@@ -54,6 +61,10 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 			return nil, true, fmt.Errorf("Agents display settings returned HTTP %d", res.Status)
 		}
 		return res.Body, true, nil
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePrefTargets:
+		out = h.devicePrefTargets()
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePref:
+		out, err = h.relayDevicePref(ctx, p.Params)
 	default:
 		return nil, false, nil
 	}

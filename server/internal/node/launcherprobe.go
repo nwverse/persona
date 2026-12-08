@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,9 @@ var errProbeUnseen = errors.New("看不出这个启动器的网关和模型：�
 // Windows, so it is written for both: printf rather than zsh's print, the environment read line by line rather than
 // with ${(f)…}, and a `;` before the `}` of every one-line function, which bash requires (#1386).
 func probeScript(name string, args ...string) string {
+	if runtime.GOOS == "windows" {
+		return powerShellProbeScript(name, args)
+	}
 	command := name
 	for _, arg := range args {
 		command += " " + shellQuote(arg)
@@ -101,6 +105,8 @@ type Probe struct {
 	Shell map[string]string
 	// Unset are the variables of Shell the agent did not get (`env -u NAME`, `unset NAME` in the launcher), sorted.
 	Unset []string
+	// envUnknown is set by the static wrapper probe when it cannot reconstruct the effective environment.
+	envUnknown bool
 }
 
 func parseProbe(out string) (Probe, bool) {
@@ -158,7 +164,11 @@ func parseProbe(out string) (Probe, bool) {
 func shellEnvProbe(ctx context.Context) (Probe, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := loginShell(ctx, probeEnv+"\n"+probeShellEnv)
+	script := probeEnv + "\n" + probeShellEnv
+	if runtime.GOOS == "windows" {
+		script = powerShellProbeEnvironment
+	}
+	cmd := loginShell(ctx, script)
 	killGroupOnCancel(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -215,6 +225,9 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 	}
 	if !shellcmd.NameRe.MatchString(name) {
 		return Probe{}, fmt.Errorf("invalid launcher %q", name)
+	}
+	if n.isAgyRemoteCLI(name, true) { // reads the list first on a cold node: a probe's answer is kept for minutes
+		name = agyAgent // the built-in remote row is agy itself, no command a probe could find (agyPaneLauncherQ)
 	}
 	if path := n.scriptLauncher(ctx, name); path != "" {
 		// A wrapper script on PATH is read, not run: the stubs below would not reach into it (pathlaunchers.go).
@@ -443,4 +456,7 @@ func killGroupOnCancel(cmd *exec.Cmd) {
 		return osproc.StopGroup(cmd.Process.Pid, true)
 	}
 	cmd.WaitDelay = 2 * time.Second
+	if runtime.GOOS == "windows" {
+		prepareDesktopChild(cmd)
+	}
 }

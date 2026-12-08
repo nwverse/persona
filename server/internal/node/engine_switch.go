@@ -245,6 +245,12 @@ func (n *Node) planEngineSwitch(ctx context.Context, id string, ps proto.Pending
 		case "codex":
 			p.parkedCwd, why = n.codexParked(ctx, parked, ps.Launcher)
 		case agyAgent:
+			if n.launcherRemoteAgent(ps.Launcher) {
+				// A parked conversation is this computer's; agy on remote agents has its own. The new one gets the
+				// whole conversation handed over instead (docs/integrations/launchers.md, agy-remote-cli).
+				why = "the launcher runs Antigravity on remote agents"
+				break
+			}
 			p.parkedCwd, why = n.agyParked(ctx, parked, p.cwd)
 		}
 		if why != "" {
@@ -284,7 +290,8 @@ func (n *Node) agyParked(ctx context.Context, id, fallbackCwd string) (cwd, why 
 	if !ok || !uuidRe.MatchString(conv) {
 		return "", "not an Antigravity conversation"
 	}
-	root, err := agyBrain(n.agyDataRoot(), conv)
+	dir := n.agyRootFor(conv)
+	root, err := agyBrain(dir, conv)
 	if err != nil {
 		return "", "its Antigravity conversation is gone"
 	}
@@ -292,7 +299,7 @@ func (n *Node) agyParked(ctx context.Context, id, fallbackCwd string) (cwd, why 
 	n.mu.Lock()
 	claimed := n.agyConversationClaimedElsewhereLocked("", conv)
 	n.mu.Unlock()
-	if claimed || agyPresenceHeld(n.agyDataRoot(), conv) {
+	if claimed || agyPresenceHeld(dir, conv) {
 		return "", "an Antigravity process has it open"
 	}
 	cwd = fallbackCwd

@@ -185,7 +185,8 @@ object SessionModes {
     /** Brief/Board mode sheet visibility: modes, effort, listed modes, live speed, or node-switched models. */
     fun hasModeSheet(session: Session?, hasWorktrees: Boolean): Boolean = session != null && (
         session.canChangeModes || session.canChangeEffortOnly || session.canSwitchListedModes ||
-            SessionSpeed.canSwitch(session) || (hasWorktrees && listsModels(session))
+            SessionSpeed.canSwitch(session) || SessionSpeed.canSwitchAssistant(session) ||
+            (hasWorktrees && listsModels(session))
     )
 
     /** Allow Everything shown but not offered, saying why, where the agent cannot take it while it runs (iOS `bypassUnavailable`). */
@@ -265,10 +266,13 @@ object SessionModes {
     fun showsInComposer(session: Session): Boolean = session.canChangeModes || showsInHeader(session)
 
     /**
-     * Whether `/permissions` is offered (#6513): only where the composer draws the picker it opens, Glass's mode button
-     * ([showsInComposer]) or Brief and Board's "Mode" sheet ([modeSheet]), and the mode can be changed. Elsewhere the words
-     * stay an ordinary message: never a cleared draft with nothing to open (#7996 review).
+     * Whether `/permissions` is offered (#6513): every style hosts [HeaderModeButton] in the composer ([showsInComposer])
+     * whenever the session can change permission modes.
      */
+    fun offersPermissions(session: Session?): Boolean =
+        session != null && session.canChangeModes && showsInComposer(session)
+
+    /** Legacy style-parameterized overload kept for tests verifying historical modeSheet gating. */
     fun offersPermissions(session: Session?, glass: Boolean, modeSheet: Boolean): Boolean =
         session != null && session.canChangeModes && if (glass) showsInComposer(session) else modeSheet
 
@@ -426,7 +430,7 @@ internal fun ChatModeBar(
     creation: (() -> AgentCreationService?)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
-    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOpenHandled() } }
+    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOverlay(true); onOpenHandled() } }
     val resources = LocalResources.current
     LaunchedEffect(open) { onOverlay(open) }
     DisposableEffect(Unit) { onDispose { onOverlay(false) } }
@@ -434,7 +438,7 @@ internal fun ChatModeBar(
     val listsModels = session != null && creation != null && SessionModes.listsModels(session)
     // The two modes a provider lists (#8261): a switch of their own, beside its efforts and models.
     val listedModes = session?.canSwitchListedModes == true
-    val canSpeed = SessionSpeed.canSwitch(session)
+    val canSpeed = SessionSpeed.canSwitch(session) || SessionSpeed.canSwitchAssistant(session)
     val editable = session != null && state.available && online && (session.canChangeModes || effortOnly || listsModels || listedModes || canSpeed)
     // The launcher's own models, read again each time the sheet opens, as Glass's pill reads them for its panel.
     val scope = rememberCoroutineScope()
@@ -673,7 +677,7 @@ internal fun HeaderModeButton(
 ) {
     val resources = LocalResources.current
     var open by remember { mutableStateOf(false) }
-    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOpenHandled() } }
+    LaunchedEffect(openRequested) { if (openRequested) { open = true; onOverlay(true); onOpenHandled() } }
     var asked by remember(session.key) { mutableStateOf<Pair<SessionModes.Confirmation, String>?>(null) }
     var changing by remember(session.key) { mutableStateOf(false) }
     LaunchedEffect(open, asked) { onOverlay(open || asked != null) }

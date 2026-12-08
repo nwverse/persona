@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -13,10 +14,11 @@ import (
 // (A2A launch, cross-machine dispatch, or task_spawn) so decoration and cross-machine
 // folding survive manager restarts without age or row-count truncation.
 type subagentLink struct {
-	ParentMachine string
-	ParentSession string
-	A2ATaskID     string
-	Origin        string
+	ParentMachine  string
+	ParentSession  string
+	A2ATaskID      string
+	Origin         string
+	ResolvedLaunch *assistantwire.ResolvedLaunchWire
 }
 
 func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
@@ -228,7 +230,8 @@ func (s *Service) putSubagentLinkLocked(machine, session string, link subagentLi
 }
 
 // recordA2ASubagent records a newly created or resolved A2A/dispatch launch in the in-memory
-// subagent index so decoration immediately tags the target session without waiting for a reload.
+// subagent index so decoration immediately tags the target session without waiting for a reload, and its custody
+// record beside it (custody_ledger.go). A launch not started yet has no target session and records nothing.
 func (s *Service) recordA2ASubagent(t *a2aTask) {
 	if t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetMachine == "" || t.TargetSession == "" {
 		return
@@ -245,6 +248,8 @@ func (s *Service) recordA2ASubagent(t *a2aTask) {
 		Origin:        origin,
 	})
 	s.fleet.subagentsMu.Unlock()
+	s.noteCustody(s.runCtx(), db.CustodyRow{ChildMachine: t.TargetMachine, ChildSession: t.TargetSession,
+		ParentMachine: t.SourceMachine, ParentSession: t.SourceSession, Origin: origin, A2ATaskID: t.ID})
 }
 
 // forgetA2ASubagent removes a reserved launch entry if the launch failed before starting.
@@ -262,7 +267,8 @@ func (s *Service) forgetA2ASubagent(taskID string) {
 	s.fleet.subagentsMu.Unlock()
 }
 
-// recordSubagentLink records a non-A2A subagent link (e.g. legacy storeless dispatch or task_spawn).
+// recordSubagentLink records a non-A2A subagent link (e.g. legacy storeless dispatch or task_spawn), and its custody
+// record beside it (custody_ledger.go).
 func (s *Service) recordSubagentLink(machine, session, parentMachine, parentSession, origin string) {
 	if machine == "" || session == "" || parentSession == "" {
 		return
@@ -274,6 +280,12 @@ func (s *Service) recordSubagentLink(machine, session, parentMachine, parentSess
 		Origin:        origin,
 	})
 	s.fleet.subagentsMu.Unlock()
+	kind := "" // told by noteCustody
+	if origin == proto.SubagentOriginSpawned {
+		kind = db.CustodyParentAgent // task_spawn: an agent started a part of its own task
+	}
+	s.noteCustody(s.runCtx(), db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind,
+		ParentMachine: parentMachine, ParentSession: parentSession, Origin: origin})
 }
 
 func (s *Service) lookupSubagentLink(ctx context.Context, machine, session string) (subagentLink, bool) {

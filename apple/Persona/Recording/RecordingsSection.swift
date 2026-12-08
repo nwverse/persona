@@ -52,6 +52,8 @@ struct RecordingsSection: View {
         // The hub's recording module (#15214): off, nothing here starts or renames a recording; what is listed stays.
         let recording = RecordingModule.allowance
         #if os(iOS)
+        // Meetings other devices record now, each with End (#22604), above everything that starts one here.
+        if recording.offersWrites { MeetingElsewhereSection() }
         // Today's calendar meetings, each a tap from starting (#8731 v2), above the quick start.
         if capture.state == .idle, recording.offersWrites { MeetingUpcomingSection(form: form ?? ownForm) }
         #endif
@@ -83,6 +85,8 @@ struct RecordingsSection: View {
             }
         }
         #if os(iOS)
+        // The meetings other devices record now, read while the page shows (#22604): on this section, which is always there.
+        .modifier(MeetingElsewhereReads(enabled: recording.offersWrites))
         // Whether the hub's voice extension takes meeting calls, for the line under Record (#3862 phase 4).
         .task(id: MeetingAttendees.conversation(model)) {
             guard MeetingAttendees.conversation(model), let hub = model.hub else { return }
@@ -90,8 +94,10 @@ struct RecordingsSection: View {
         }
         // Hub transcription (#3862 phase 5): whether the hub can transcribe now (the start offers On the Hub only then),
         // read again as the page opens, and the speech service the line under Record names when it isn't the built-in one.
-        .task(id: MeetingAttendees.transcription(model)) {
+        .task(id: "\(MeetingAttendees.transcription(model))-\(MeetingSpeechSetup.shared.setups)") {
             guard MeetingAttendees.transcription(model), let api = model.api else { return }
+            // What the hub recommends while it can't transcribe (#23457), read with its settings.
+            await MeetingSpeechSetup.shared.refresh(api: api)
             await model.refreshAssistant()
             let ref = model.assistantConfig?.meetingTranscriptionExtension ?? ""
             var name: String?
@@ -376,6 +382,8 @@ struct RecordingCaptureControls: View {
     var recording = RecordingAllowance.on
     @State private var ownForm = RecordingStartForm()
     private var form: RecordingStartForm { sharedForm ?? ownForm }
+    @State private var speechSetup = MeetingSpeechSetup.shared
+    @State private var speechSetupOpen = false
     #endif
     @State private var capture = RecordingCapture.shared
     @State private var library = RecordingLibrary.shared
@@ -538,10 +546,35 @@ struct RecordingCaptureControls: View {
         let mode = meeting ? MeetingAttendees.startTranscription(model, picked: offers ? form.pickedTranscription : nil) : nil
         let settings = MeetingAttendees.transcriptionSettings(model)
         let hubDown = meeting && MeetingAttendees.transcription(model) && settings.mode == .hub && !settings.ready
-        return MeetingTranscriptionLine(mode: mode, hubDown: hubDown, service: MeetingTranscription.shared.service, offersHub: offers) {
+        // The hub's speech setup offer (#23457), only where hub transcription could be picked and can't be now.
+        let setup = meeting && MeetingAttendees.transcription(model) && !offers ? speechSetup.offer : nil
+        return MeetingTranscriptionLine(mode: mode, hubDown: hubDown, service: MeetingTranscription.shared.service, offersHub: offers,
+                                        setup: setup, openSetup: { speechSetupOpen = true }) {
             form.pickedTranscription = $0
         }
+        .sheet(isPresented: $speechSetupOpen) {
+            if let setup {
+                SpeechSetupSheet(offer: setup, setUp: { key in
+                    guard let api = model.api else { return }
+                    try await MeetingSpeechSetup.shared.setUp(api: api, key: key)
+                }) { Task { await model.refreshAssistant() } }
+            }
+        }
+        #if DEBUG
+        // `-openSpeechSetup YES|key` (with `-openMeetingsPage YES`): the offer's steps open once it is there (`key`: at
+        // the key field), for screenshots.
+        .task(id: setup != nil) {
+            if setup != nil, UserDefaults.standard.string(forKey: "openSpeechSetup") != nil, !Self.speechSetupShown {
+                Self.speechSetupShown = true
+                speechSetupOpen = true
+            }
+        }
+        #endif
     }
+
+    #if DEBUG
+    private static var speechSetupShown = false
+    #endif
 
     /// Persona invited into the next meeting: picked here, else the hub's default role answers.
     private var invited: Bool { form.invited ?? MeetingAttendees.defaultRole(model).answers }
@@ -890,6 +923,14 @@ struct RecordingsPage: View {
                     debugPage = .recording(RecordingSamples.untitledMeeting)
                 }
                 #if os(iOS)
+                if let artifactMode = defaults.string(forKey: "showArtifactSample"), !artifactMode.isEmpty, !artifactMode.hasPrefix("readonly") {
+                    Self.sampleOpened = true
+                    debugPage = artifactMode == "after"
+                        ? .after(RecordingSamples.artifactFullMeeting)
+                        : .recording(RecordingSamples.artifactFullMeeting)
+                }
+                #endif
+                #if os(iOS)
                 // `-openDayRecap YES` with `-showDaySample …`: the made-up past day's page, once it is in place.
                 if defaults.bool(forKey: "openDayRecap") {
                     Self.sampleOpened = true
@@ -1007,6 +1048,13 @@ struct RecordingDetailView: View {
     @State private var summary: RecordingMinutesCards.Summary?
     /// A time tapped in the Summary: shown, lit, once the transcript has taken the Summary's place.
     @State private var pendingJump: Double?
+    /// Safe `http`/`https` shared material link opened in `SFSafariViewController`.
+    @State private var safariTarget: ArtifactSafariTarget?
+    /// Shared material image or meeting photo open in the full-screen image viewer.
+    @State private var viewingArtifact: RecordingArtifact?
+    @State private var viewingPhoto: MeetingPhotoItem?
+    /// Shared material row highlighted briefly after jumping from an inline minutes citation.
+    @State private var litArtifact: Int?
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1031,6 +1079,14 @@ struct RecordingDetailView: View {
         }
         #if os(iOS)
         .onTabVisibility(appear: { watchMeeting() }, disappear: { unwatchMeeting() })
+        .tabActiveTask(id: id) {
+            async let artifacts = MeetingArtifacts.shared.refresh(id)
+            async let photos = MeetingPhotos.shared.refresh(id)
+            _ = await (artifacts, photos)
+        }
+        .sheet(item: $safariTarget) { target in ArtifactSafariSheet(url: target.url) }
+        .fullScreenCover(item: $viewingArtifact) { artifact in MeetingArtifactViewer(recording: id, artifact: artifact) }
+        .fullScreenCover(item: $viewingPhoto) { item in MeetingPhotoViewer(recording: id, item: item) }
         .onChange(of: library.entry(id)?.revision, initial: true) {
             let next = library.entry(id).map(MeetingTalk.hasText) ?? false
             if hasText != next { hasText = next }
@@ -1058,11 +1114,12 @@ struct RecordingDetailView: View {
             Section {
                 Text(entry.displayTitle).font(Theme.Font.heading)
                 if let meeting = entry.meeting { RecordingMeetingFacts(meeting: meeting) }
+                let sourceLabel = minutes.device == "lark" ? RecordingDeviceLabel.title(for: "lark") : entry.sourceTitle
                 HStack(spacing: Theme.Space.xs) {
                     if entry.isRolling {
-                        Text("\(entry.sourceTitle) · keeps \(Int(RecordingRolling.keepHours))h · \(retainedMinutes(entry)) min now ·")
+                        Text("\(sourceLabel) · keeps \(Int(RecordingRolling.keepHours))h · \(retainedMinutes(entry)) min now ·")
                     } else {
-                        Text("\(entry.sourceTitle) · \(RecordingFormat.clock(entry.duration)) ·")
+                        Text("\(sourceLabel) · \(RecordingFormat.clock(entry.duration)) ·")
                     }
                     RecordingStatusText(entry: entry)
                 }
@@ -1095,15 +1152,24 @@ struct RecordingDetailView: View {
                     minutesSwitch(entry, ready, pane)
                     if pane == .summary {
                         if let summary {
-                            RecordingMinutesSummary(entry: entry, model: minutes, synced: synced, summary: summary) { showInTranscript($0) }
+                            RecordingMinutesSummary(entry: entry, model: minutes, synced: synced, summary: summary,
+                                                    show: { showInTranscript($0) },
+                                                    onJumpArtifact: { jumpToArtifact($0, proxy: proxy) },
+                                                    onOpenArtifactURL: openArtifactURL)
                         }
                     } else {
                         transcriptSection(entry)
                     }
                 } else {
-                    RecordingMinutesSections(entry: entry, model: minutes, synced: synced) { jump(to: $0, in: entry, proxy: proxy) }
+                    RecordingMinutesSections(entry: entry, model: minutes, synced: synced,
+                                             jump: { jump(to: $0, in: entry, proxy: proxy) },
+                                             onJumpArtifact: { jumpToArtifact($0, proxy: proxy) },
+                                             onOpenArtifactURL: openArtifactURL)
                     transcriptSection(entry)
                 }
+                RecordingPhotosListSection(recording: id) { viewingPhoto = $0 }
+                RecordingArtifactsListSection(recording: id, highlightedArtifact: litArtifact, trimmed: minutes.trimmed,
+                                              onOpenURL: openArtifactURL) { viewingArtifact = $0 }
                 #else
                 RecordingMinutesSections(entry: entry, model: minutes, synced: synced) { jump(to: $0, in: entry, proxy: proxy) }
                 transcriptSection(entry)
@@ -1229,6 +1295,21 @@ struct RecordingDetailView: View {
     private func showInTranscript(_ seconds: Double) {
         pendingJump = seconds
         picked = .transcript
+    }
+
+    private func openArtifactURL(_ url: URL) {
+        if let target = ArtifactSafariTarget(url: url) { safariTarget = target }
+    }
+
+    private func jumpToArtifact(_ n: Int, proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : Theme.Motion.layout) {
+            proxy.scrollTo(RecordingArtifactAnchor.id(n), anchor: .center)
+        }
+        litArtifact = n
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if litArtifact == n { withAnimation(Theme.Motion.standard) { litArtifact = nil } }
+        }
     }
 
     /// The Summary's cards from the minutes and the transcript as they are now; read in an action, not in `body`.

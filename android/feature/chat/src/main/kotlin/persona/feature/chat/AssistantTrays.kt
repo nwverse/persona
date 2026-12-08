@@ -62,7 +62,8 @@ import persona.core.domain.tasks.hold
 import persona.core.domain.tasks.TriageStatus
 import persona.core.domain.tasks.NeedsYouEntry
 import persona.core.domain.tasks.NeedsYouGroup
-import persona.core.domain.tasks.needsYouGroups
+import persona.core.domain.tasks.TrayDraft
+import persona.core.domain.tasks.trayNeedsYou
 import persona.core.domain.tasks.RunningEntry
 import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.Interruption
@@ -124,9 +125,9 @@ private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, n
     }
 }
 
-/** Only policy-valid one-shot approvals are eligible; drafts and field-bearing permissions never are. */
+/** Only policy-valid one-shot approvals are eligible; drafts, field-bearing, and sender-choice permissions never are. */
 internal fun trayApproval(request: Interaction, session: Session?): Resolution? {
-    if (session?.canApprove != true || request.needsFieldValues) return null
+    if (session?.canApprove != true || request.blocksQuickAllow) return null
     val action = when (request.kind) {
         "permission" -> AnswerAction.Allow
         "plan" -> AnswerAction.ApproveEdits
@@ -242,26 +243,6 @@ internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: Assist
         .distinctBy { it.id }.sortedBy { it.done || it.cancelled }
 }
 
-internal sealed interface TrayDraft {
-    val id: String
-    val title: String
-    val text: String
-    data class Inbox(val draft: AssistantInboxDraft) : TrayDraft {
-        override val id get() = draft.itemId
-        override val title get() = draft.title
-        override val text get() = draft.suggestion.text
-    }
-    data class Feed(val item: FeedItem) : TrayDraft {
-        override val id get() = item.field("item_id") ?: item.ref ?: item.id
-        override val title get() = item.field("chat") ?: item.field("title").orEmpty()
-        override val text get() = item.field("draft").orEmpty()
-    }
-}
-
-internal fun trayDrafts(inbox: List<AssistantInboxDraft>, feed: List<FeedItem>): List<TrayDraft> =
-    (inbox.map { TrayDraft.Inbox(it) } + feed.filter { it.kind == "message" && it.canSend && it.field("draft")?.isNotBlank() == true }
-        .map { TrayDraft.Feed(it) }).distinctBy { it.id }
-
 /**
  * Maximum scrollable list height for an expanded [AssistantTrays] panel: bounded by [AssistantTrayTokens.maximumHeight],
  * [AssistantTrayTokens.maximumHeightFraction] of [page], and the vertical room left after [header], [bottomInset],
@@ -336,7 +317,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val heldLoading by host.tasks.heldPushesLoading.collectAsStateWithLifecycle()
     val heldFailed by host.tasks.heldPushesFailed.collectAsStateWithLifecycle()
     val feed = feeds[host.conversation].orEmpty()
-    val showHeldEntry = main != null && main == host.conversation && lnModeEnabled
+    val showHeldEntry = main != null && main == host.conversation && lnModeEnabled == true
     var p2Open by remember { mutableStateOf(false) }
     val runningOverviewState = rememberRunningOverviewUiState()
     val parkedTrayState = remember { ParkedTrayUiState() }
@@ -381,22 +362,17 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
         assistantEntries(host.conversation, main, todos, host.sessions, requests, plans.values, visibleFeed, clock, restoredMap, hierarchy)
     }
     // "Later" is only a local, card-scoped choice; it never hides a newer draft for the same source item.
-    // the conversation's own cards (Persona asking) are always the user's; they come first after the asking rows
-    val own = remember(requests, host.conversation) { requests.filter { it.sessionId == host.conversation && !it.isDisplayMirror && !it.isSupervisorHeld } }
-    val asking = remember(entries.needsYou) {
-        entries.needsYou.filter { (it as? NeedsYouEntry.Task)?.asks?.isNotEmpty() == true || (it as? NeedsYouEntry.Agent)?.asks?.isNotEmpty() == true }
+    // The rows, their order and their count come from the shared projection the home-screen widget reads too (#23995).
+    val needs = remember(entries, requests, inbox, host.conversation, groupByOrigin) {
+        trayNeedsYou(host.conversation, entries, requests, inbox, groupByOrigin)
     }
-    val plansWaiting = remember(entries.needsYou) { entries.needsYou.filterIsInstance<NeedsYouEntry.Plan>() }
-    val deciding = remember(entries.needsYou, asking) {
-        entries.needsYou.filter { it is NeedsYouEntry.Task && it !in asking }.map { it as NeedsYouEntry.Task }
-    }
-    val drafts = remember(inbox, entries.needsYou) {
-        trayDrafts(inbox, entries.needsYou.filterIsInstance<NeedsYouEntry.Message>().map { it.item })
-    }
-    val needsCount = asking.size + own.size + plansWaiting.size + deciding.size + drafts.size
-    val needsGroups = remember(entries.needsYou, host.conversation, groupByOrigin) {
-        needsYouGroups(entries.needsYou, host.conversation, groupByOrigin)
-    }
+    val own = needs.own
+    val asking = needs.asking
+    val plansWaiting = needs.plans
+    val deciding = needs.deciding
+    val drafts = needs.drafts
+    val needsCount = needs.count
+    val needsGroups = needs.groups
     val shownRequests = remember(own, asking) {
         own + asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as NeedsYouEntry.Agent).asks }
     }
@@ -406,8 +382,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val standalone = remember(host.conversation, main, host.sessions, todos, hierarchy) {
         persona.core.domain.tasks.dockAgents(host.conversation, main, host.sessions, todos, hierarchy)
     }
-    // Glass folds the shelved tasks into one line under In progress, as iOS (#4339 C18); Brief and Board keep the tray as it was.
-    val shelvedLine = PersonaTheme.style == AppStyle.Glass
+    // Every style folds tasks idle for 48h into one quiet shortcut line under In progress (iOS `shelvedLine`, #4339 C18).
+    val shelvedLine = true
     NeedsYouAutoOpenEffect(everyTodo, state, needsCount)
     // the tray closes once its last thing is handled; tapped while empty it still opens "All caught up"
     LaunchedEffect(needsCount) { if (needsCount == 0 && state.expanded == AssistantTray.NeedsYou) state.expanded = null }
@@ -452,7 +428,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                         val count = when (tray) {
                             AssistantTray.NeedsYou -> needsCount
                             AssistantTray.Running -> entries.runningCount
-                            AssistantTray.Parked -> entries.parked.size
+                            AssistantTray.Parked -> entries.parkedCount
                             AssistantTray.Finished -> entries.finished.size
                             AssistantTray.HeldPushes -> heldGroups.total
                         }
@@ -595,11 +571,15 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                 }
                             }
                             if (heldGroups.p2.isNotEmpty()) {
-                                item {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        JSectionHeader(stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size), modifier = Modifier.weight(1f))
-                                        JDisclosureButton(p2Open, { p2Open = !p2Open }, stringResource(R.string.chat_tray_held_p2_toggle))
-                                    }
+                                item(key = "held:p2-header") {
+                                    JCollapsibleSectionHeader(
+                                        title = stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size),
+                                        open = p2Open,
+                                        onToggle = { p2Open = !p2Open },
+                                        modifier = Modifier.testTag("assistant-held-p2-header"),
+                                        toggleTestTag = "assistant-held-p2-toggle",
+                                        iconTestTag = "assistant-held-p2-icon",
+                                    )
                                 }
                                 if (p2Open) items(heldGroups.p2, key = { it.id }) { item ->
                                     HeldPushRow(item, host, todos)
@@ -634,7 +614,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
             showHeldEntry = showHeldEntry,
             needsCount = needsCount,
             runningCount = entries.runningCount,
-            parkedCount = entries.parked.size,
+            parkedCount = entries.parkedCount,
             finishedCount = entries.finished.size,
             heldCount = heldGroups.total,
             leading = leading,
@@ -674,6 +654,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.runningTrayItems(
             now = maxOf(nowMs, System.currentTimeMillis()),
             pendingCards = indexPendingCards(requests),
             plans = plans,
+            parked = entries.parked,
         )
         runningOverviewItems(overview, runningOverviewState, host)
     } else {
@@ -773,7 +754,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.runningTrayItems(
             leadingIcon = PhIcons.Clock,
         )
     }
-    if (entries.runningCount == 0 && !hasBackgroundEntry &&
+    if (entries.running.isEmpty() && !hasBackgroundEntry &&
         !(shelvedLine && entries.shelved.isNotEmpty())) item(key = "running:empty") {
         JEmptyState(stringResource(R.string.chat_tray_no_progress), "", icon = PhIcons.ListChecks)
     }

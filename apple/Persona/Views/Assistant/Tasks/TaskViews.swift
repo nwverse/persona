@@ -143,6 +143,8 @@ enum TaskPlace {
     /// Let the scheduled task whose run planned this start this kind by itself from now on (#8045).
     var scheduleGrant = false
     var editing = false
+    /// Whether the inline advisory Second Opinion panel is expanded on the open plan card.
+    var showSecondOpinion = false
     /// Each task's ultracode as set on the card (#12), by index; the assistant's where it is not.
     var ultra: [Int: Bool] = [:]
 }
@@ -212,6 +214,7 @@ struct PlanCard: View {
                 }
                 .accessibilityIdentifier("plan.overlap")
             }
+            planSecondOpinion
             if !actionsPinned { PlanActions(plan: plan, choices: picked) }
         }
         .card(padding: Theme.Space.l)
@@ -221,6 +224,34 @@ struct PlanCard: View {
                 let blocked = Ultracode.blockedMachines(edits)
                 let sent = Ultracode.editsToSend(plan, edits: edits, blocked: { blocked.contains($0) })
                 Task { await store.start(plan, edits: sent, remember: plan.rememberStart(picked.remember), scheduleGrant: picked.grantsSchedule(plan)) }
+            }
+        }
+    }
+
+    @ViewBuilder private var planSecondOpinion: some View {
+        let group = AppModel.shared.hub?.group ?? ""
+        if AppModel.shared.features(group).contains(CrossModelReviewWire.secondOpinionFeature) {
+            if picked.showSecondOpinion {
+                SecondOpinionPanel(
+                    target: .plan(plan: plan, draftTasks: nil),
+                    group: group,
+                    manager: AppModel.shared.feedManager(of: plan.conversation, group: group),
+                    autoRun: true
+                ) {
+                    withAnimation(Theme.Motion.standard) { picked.showSecondOpinion = false }
+                }
+            } else {
+                Button {
+                    Haptics.tap()
+                    withAnimation(Theme.Motion.standard) { picked.showSecondOpinion = true }
+                } label: {
+                    Label("Second opinion", systemImage: Theme.Icon.reviewChanges)
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.busyPlans.contains(plan.id))
+                .accessibilityIdentifier("plan.second-opinion.trigger")
             }
         }
     }
@@ -429,6 +460,7 @@ struct PlanEditSheet: View {
     @State private var tasks: [PlanTask] = []
     /// What the sheet opened with: anything else is unsaved.
     @State private var opened: [PlanTask] = []
+    @State private var showSecondOpinion = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -462,6 +494,7 @@ struct PlanEditSheet: View {
                         TextField(String(localized: "First Message"), text: $tasks[i].prompt, axis: .vertical).lineLimit(3...8)
                     }
                 }
+                editSecondOpinionSection
             }
             .navigationTitle("Edit [Task Views 928324]")
             .navigationBarTitleDisplayMode(.inline)
@@ -474,6 +507,32 @@ struct PlanEditSheet: View {
             guard tasks.isEmpty else { return }
             tasks = Ultracode.editsOf(plan, choices: ultracode)
             opened = tasks
+        }
+    }
+
+    @ViewBuilder private var editSecondOpinionSection: some View {
+        let group = AppModel.shared.hub?.group ?? ""
+        if AppModel.shared.features(group).contains(CrossModelReviewWire.secondOpinionFeature), !tasks.isEmpty {
+            Section {
+                if showSecondOpinion {
+                    SecondOpinionPanel(
+                        target: .plan(plan: plan, draftTasks: tasks),
+                        group: group,
+                        manager: AppModel.shared.feedManager(of: plan.conversation, group: group),
+                        autoRun: true
+                    ) {
+                        withAnimation(Theme.Motion.standard) { showSecondOpinion = false }
+                    }
+                } else {
+                    Button {
+                        Haptics.tap()
+                        withAnimation(Theme.Motion.standard) { showSecondOpinion = true }
+                    } label: {
+                        Label("Second opinion", systemImage: Theme.Icon.reviewChanges)
+                    }
+                    .accessibilityIdentifier("plan.edit.second-opinion.trigger")
+                }
+            }
         }
     }
 }
@@ -525,14 +584,20 @@ struct FeedLine: View {
                 routed
             }
         case .view:
-            // Until the shared interactive renderer is connected, show the current card's plain-text fallback.
+            // A live card, drawn where it was first shown, at its current version. The progress summary the hub pins to
+            // the top is one line here, opening the Summary entry's tray (#25535); the cards it replaced, no longer
+            // pinned, keep their own drawing.
             if let id = item.ref,
                let view = AssistantViewsStore.shared.view(id, conversation: item.conversation, group: group) ?? item.assistantView,
                view.id == id, view.conversation == item.conversation {
-                let location = AssistantCardLocation(key: id, scope: AssistantViewScope(group: group, conversation: item.conversation))
-                InteractiveAssistantViewCard(view: view.view, version: view.version,
-                    registered: AppModel.shared.features(group).contains("assistant_views"),
-                    location: location, deps: .live(location))
+                if view.pin == .top {
+                    SummaryLine(card: view, conversation: item.conversation)
+                } else {
+                    let location = AssistantCardLocation(key: id, scope: AssistantViewScope(group: group, conversation: item.conversation))
+                    InteractiveAssistantViewCard(view: view.view, version: view.version,
+                        registered: AppModel.shared.features(group).contains("assistant_views"),
+                        location: location, deps: .live(location))
+                }
             }
         case .notice:
             // A line the hub wrote (a routine running again once the computer and model are ready, #4305).
@@ -687,6 +752,7 @@ struct MessageCard: View {
     var itemID: String
     @State private var editing = false
     @State private var text = ""
+    @State private var senderState = OutboundSenderSelectionState()
     @Environment(\.chatPin) private var pin
     private var store: TasksStore { .shared }
     /// Edit turns the draft into a field in place: in the chat the card's top stays where it is (#3757).
@@ -696,6 +762,9 @@ struct MessageCard: View {
         let card = store.messageCard(item)
         let state = store.messageState(card, itemID: itemID)
         let filed = state == .filed || state == .dismissed
+        let inboxItem = store.inboxItem(for: itemID, conversation: card.conversation)
+        let eligibleSenders = state == .open && (inboxItem.map(OutboundSenderRules.isEligibleInboxItem) ?? OutboundSenderRules.isEligibleSenderSource(item.source))
+        let senderTaskKey = "\(card.id)|\(itemID)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)"
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(item.source == "mail" ? Theme.Icon.mail : Theme.Icon.groupChat)
@@ -754,15 +823,21 @@ struct MessageCard: View {
                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("messageCard.filed")
             }
+            if eligibleSenders {
+                OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: store.busyMessages.contains(card.id)) {
+                    senderState.select($0)
+                }
+            }
             if state == .open {
-                VStack(spacing: Theme.Space.s) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: Theme.Space.s) { sendButton(card); editButton(card) }
-                        VStack(spacing: Theme.Space.s) { sendButton(card); editButton(card) }
+                // Send, Edit and the ⋯ with Later and Don't handle (#24224, as the web's), on one row while they fit.
+                let aside = CardActions.replyDraft(card.pendingCard)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.s) {
+                        sendButton(card, eligibleSenders: eligibleSenders); editButton(card); more(card, aside)
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: Theme.Space.s) { laterButton(card); dismissButton(card) }
-                        VStack(spacing: Theme.Space.s) { laterButton(card); dismissButton(card) }
+                    VStack(spacing: Theme.Space.s) {
+                        sendButton(card, eligibleSenders: eligibleSenders)
+                        HStack(spacing: Theme.Space.s) { editButton(card); more(card, aside) }
                     }
                 }
                 .disabled(store.busyMessages.contains(card.id))
@@ -772,18 +847,41 @@ struct MessageCard: View {
         .accessibilityElement(children: .contain)
         .animation(Theme.Motion.state, value: state)
         .chatPinned(pinKey)
+        .task(id: senderTaskKey) {
+            await loadSenders(card: card, enabled: eligibleSenders)
+        }
     }
 
-    private func sendButton(_ card: FeedItem) -> some View {
+    private func loadSenders(card: FeedItem, enabled: Bool) async {
+        let scope = "\(card.id)#\(itemID)"
+        guard enabled else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = store.feedAPI(for: card.conversation)
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: itemID) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: itemID)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
+    }
+
+    private func sendButton(_ card: FeedItem, eligibleSenders: Bool) -> some View {
         Button {
+            let selected = eligibleSenders ? senderState.effectiveSelected : nil
             Task {
-                await store.sendMessage(card, itemID: itemID, text: text.isEmpty ? (card.draft ?? "") : text)
+                await store.sendMessage(card, itemID: itemID, text: text.isEmpty ? (card.draft ?? "") : text, selectedSender: selected)
                 editing = false
             }
         } label: {
             Text("Send").lineLimit(1).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity)
         }
         .draftDecisionButton(prominent: true)
+        .disabled(eligibleSenders && !senderState.canSend)
         .accessibilityIdentifier("messageCard.send")
     }
 
@@ -799,20 +897,22 @@ struct MessageCard: View {
         .accessibilityIdentifier("messageCard.edit")
     }
 
-    private func laterButton(_ card: FeedItem) -> some View {
-        Button { withAnimation(Theme.Motion.state) { store.later(card.id) } } label: {
-            Text("Later [Task Views 9d2ca2]").lineLimit(1).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity)
+    /// Later and Don't handle, as the hub declares them (`CardActions.replyDraft`), in the card's ⋯ under **Put It
+    /// Aside**, as a task decision's are (#24536).
+    @ViewBuilder private func more(_ card: FeedItem, _ aside: CardActions.ReplyDraft) -> some View {
+        if aside.later != nil || aside.dismiss != nil {
+            CardMoreMenu(id: "messageCard.more") {
+                Section(String(localized: "Put It Aside")) {
+                    if aside.later != nil {
+                        Button { withAnimation(Theme.Motion.state) { store.later(card.id) } } label: { Text("Later [Task Views 9d2ca2]") }
+                    }
+                    if let dismiss = aside.dismiss {
+                        Button { Task { await store.dismissMessage(card) } } label: { Text("Do not handle [Task Draft]") }
+                            .disabled(dismiss.disabled)
+                    }
+                }
+            }
         }
-        .draftDecisionButton()
-        .accessibilityIdentifier("messageCard.later")
-    }
-
-    private func dismissButton(_ card: FeedItem) -> some View {
-        Button { Task { await store.dismissMessage(card) } } label: {
-            Text("Do not handle [Task Draft]").lineLimit(1).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity)
-        }
-        .draftDecisionButton()
-        .accessibilityIdentifier("messageCard.dismiss")
     }
 
     private func heading(_ state: TasksStore.MessageState) -> String {
@@ -987,5 +1087,28 @@ struct TaskMentionList: View {
         guard !rest.contains(where: \.isWhitespace) else { return nil }
         if at > draft.startIndex, !draft[draft.index(before: at)].isWhitespace { return nil } // an address, not a mention
         return at..<draft.endIndex
+    }
+}
+
+/// A card's ⋯ beside its buttons (#24224): what it offers besides its answer (a reply draft's and a write-back's Later
+/// and Don't handle, under **Put It Aside**, #24536), at the draft buttons' own height.
+struct CardMoreMenu<Items: View>: View {
+    var id: String
+    @ViewBuilder var items: Items
+
+    var body: some View {
+        Menu {
+            items
+        } label: {
+            // An icon-only themed button takes its glyph's size (docs/lessons/ios.md): a line of text gives it the other
+            // buttons' height, and the icon token its width.
+            Text(verbatim: " ").lineLimit(1)
+                .scaledFrame(width: Theme.Size.icon)
+                .overlay { ThemedIcon(Theme.Icon.more) }
+        }
+        .draftDecisionButton()
+        .fixedSize()
+        .accessibilityLabel(Text("More"))
+        .accessibilityIdentifier(id)
     }
 }

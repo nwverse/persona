@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 import (
@@ -14,14 +16,14 @@ func TestLeaderToolWatchDoesNotCacheStateReadFailure(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
 	ctx := context.Background()
-	cursor, _ := s.mcpChanges.snapshot()
-	s.mcpChanges.notify()
-	ft.st.setFailSetting(errors.New("database down"))
+	cursor, _ := s.mcpChanges.Snapshot()
+	s.mcpChanges.Notify()
+	ft.st.FailSettings(errors.New("database down"))
 	failed := s.sessionMCPToolsSince(ctx, "mac", "leader", false, false, cursor)
 	if failed["error"] == nil || failed["revision"] != nil || failed["tools"] != nil {
 		t.Fatalf("failed state read became a cacheable empty list: %+v", failed)
 	}
-	ft.st.setFailSetting(nil)
+	ft.st.FailSettings(nil)
 	// No further task-link change: retrying the unconsumed cursor must recover.
 	recovered := s.sessionMCPToolsSince(ctx, "mac", "leader", false, false, cursor)
 	if recovered["error"] != nil || recovered["revision"] == nil || recovered["unchanged"] == true {
@@ -31,7 +33,7 @@ func TestLeaderToolWatchDoesNotCacheStateReadFailure(t *testing.T) {
 
 func TestLeaderToolWatchCancellationAndRestart(t *testing.T) {
 	s, _ := newQuietService(t)
-	cursor, changed := s.mcpChanges.snapshot()
+	cursor, changed := s.mcpChanges.Snapshot()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	got := s.sessionMCPToolsSince(ctx, "box", "unknown", false, false, cursor)
@@ -131,7 +133,7 @@ func TestLeaderWatchRegisteredBeforeLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, _ := s.mcpChanges.snapshot()
+	cursor, _ := s.mcpChanges.Snapshot()
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan map[string]any, 1)

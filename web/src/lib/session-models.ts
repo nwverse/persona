@@ -98,8 +98,11 @@ const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = c
   JSON.stringify([...launcherKeyParts(mid, launcher, scope), purpose ?? "", host]);
 const machineKey = (mid: string, scope = catalogScope()) => JSON.stringify([scope.owner, scope.manager ?? "", mid]);
 
-/** Changes when the assistant's catalog must be loaded again, including when the default manager becomes known. */
-export const assistantCatalogScope = (): string => JSON.stringify(catalogScope("assistant"));
+/** The assistant's catalog scope, once a manager is picked or the roster has settled (including the old-hub fallback). */
+export function assistantCatalogScope(): string | undefined {
+  const scope = catalogScope("assistant");
+  return scope.manager ? JSON.stringify(scope) : undefined;
+}
 export const agentCatalogScope = (): string => JSON.stringify(catalogScope());
 onManagerChoice(changed);
 onDefaultManager(changed);
@@ -136,6 +139,7 @@ export const assistantLaunchers = (mid: string): { info?: AssistantLaunchers; lo
 
 const mainDefaults = new Map<string, LauncherDefault | null>();
 const mainReads = new Map<string, Promise<void>>();
+const mergedMain = new Set<string>();
 const superviseDefaults = new Map<string, LauncherDefault | null>();
 const superviseReads = new Map<string, Promise<void>>();
 
@@ -151,7 +155,14 @@ export function readSuperviseDefault(mid: string, o: { again?: boolean } = {}): 
 /** Main-only settings are separate from the new-conversation catalog's default. */
 export const mainDefault = (mid: string): LauncherDefault | null | undefined => mainDefaults.get(machineKey(mid, catalogScope("assistant"))) ?? undefined;
 export function readMainDefault(mid: string, o: { again?: boolean } = {}): Promise<void> {
-  return readPurposeDefault(mid, "assistant.main", mainDefaults, mainReads, o);
+  const key = machineKey(mid, catalogScope("assistant"));
+  const fallback = () => readPurposeDefault(mid, "assistant.main", mainDefaults, mainReads, o);
+  const reading = assistantReads.get(key) ?? (mergedMain.has(key) && o.again ? readAssistantLaunchers(mid, { again: true }) : undefined);
+  if (!reading) return mergedMain.has(key) ? Promise.resolve() : fallback();
+  return reading.catch(() => undefined).then(() => {
+    if (mergedMain.has(key) || key !== machineKey(mid, catalogScope("assistant"))) return;
+    return fallback();
+  });
 }
 
 function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, LauncherDefault | null>, pending: Map<string, Promise<void>>, o: { again?: boolean }): Promise<void> {
@@ -182,7 +193,15 @@ export function readAssistantLaunchers(mid: string, o: { again?: boolean } = {})
   assistantMachines.set(key, { info: had?.info, loading: true });
   changed();
   const read = machineLaunchers(mid, { purpose: "assistant", manager: scope.manager }).then(
-    (r) => void assistantMachines.set(key, { info: { launchers: (r.launchers ?? []).filter(runsAssistant), def: r.default, unavailable: r.unavailable ?? [] } }),
+    (r) => {
+      if ("main_default" in r) {
+        mainDefaults.set(key, r.main_default ?? null);
+        mergedMain.add(key);
+      } else {
+        mergedMain.delete(key);
+      }
+      assistantMachines.set(key, { info: { launchers: (r.launchers ?? []).filter(runsAssistant), def: r.default, unavailable: r.unavailable ?? [] } });
+    },
     // the ones shown stay; with none, say why
     (e) => void assistantMachines.set(key, had?.info ? { info: had.info } : { error: errorText(e) }),
   ).finally(() => {
@@ -385,9 +404,9 @@ export async function forgetModel(mid: string, launcher: string, id: string, pur
 
 // ── the session's model, from what was read ──────────────────────────────────
 
-/** The catalog host for a session owned by the AGY companion. Its session has no terminal host. */
+/** The catalog host for a session owned by an AGY companion runtime. Its session has no terminal host. */
 export function sessionModelHost(s: Session): "agy" | undefined {
-  return s.source_kind === "runtime" && s.source_instance_id === "agy" ? "agy" : undefined;
+  return s.source_kind === "runtime" && !s.host && (s.source_instance_id === "agy" || s.agent === "agy") ? "agy" : undefined;
 }
 
 /** The engine a session runs (AgentMark ids: claude, codex, agy…; one of Paseo's providers is that provider, grok…). */

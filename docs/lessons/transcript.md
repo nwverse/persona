@@ -129,6 +129,12 @@ Use synthetic conversations for screenshots, not the user's real main conversati
 
 Dropping a quiet wrapper alone leaves two leaks: `task`, `routed` and `answered` feed cards merge back by timestamp, and a done session still reads unread. Split the main timeline from Background activity before work or supervision expansion, retain only those three feed kinds inside the round's half-open interval, and leave plans, messages, notices and decisions visible. Keep full transcript and feed APIs unchanged and use the full renderer for inspection. Unread needs its own rule: compare `seen_at` with the latest non-silent round's end, preserve earlier visible unread, and fail open when the history scan cannot prove it. Opening Background activity never calls `markSeen`.
 
+A queued send is intent to start an exchange. The running supervision delivery retains its exact relay identity
+after releasing the conversation-wide push hold. Once a competing input exists, check the latest live transcript
+before accepting a silent finish or suppressing a completion. A working session can run consecutive turns without
+a stopped row between them. A user item already absorbed mid-turn belongs to the user. Retrying the same relay ID
+keeps its push release and user-facing promotion through the next delivery attempt.
+
 ## Refusal fallback is session state, not a model setting (#2203)
 
 A `system/model_refusal_fallback` row with session scope can explain a model-route 404 several turns later. Preserve
@@ -183,6 +189,7 @@ That retained preview belongs to the last visible words, not necessarily the lat
   `transcript/branch.go` (two messages from the user under the same parent, with an assistant reply to the earlier one → the earlier message's entire subtree produces no items) and `docs/protocol/protocol.md` ("Rewinding to a message");
   **pressing Esc to cancel a message before any reply, then sending again, also writes the same pair of siblings** (#3036; observed: two identical messages under the same "[Request interrupted by user]" line, with no reply to the first).
   This is not a rewind. Older versions treated any "two siblings" as a rewind, added `.r1` to `history`, made all clients discard and refetch local content, and removed the interrupted turn from the chat too.
+  Since #24231 the first one is marked withdrawn (`transcript/withdrawn.go`): Claude took it back and the model never had it. Its items stay; the token moves once, naming it (`.w<hash>`), never `.r`.
   To detect a rewind, check whether the earlier message received a reply. Persona's own rewind does not rely on this inference (`File.Rewound` is marked by the node).
   Do not walk backward from the end along parentUuid (parallel tool results are normal branches, and `compact_boundary` has a null parent). Abandoning a branch changes only the `history` token (`.r<n>`),
   not the item structure, so there is no need to bump the App's `ChatCache` directory version. Clients already discard and refetch local content when the token changes. Validate against a real corpus:
@@ -330,6 +337,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
   `lib/complete-sessions.ts`) and read complete pages again only on first use, an expired revision (`409
   revision_expired`: every hub restart), a changed hub or pull to refresh.
 - A hint carries the hub's revision; one the copy already holds (the hint on every connect, a burst's repeat) needs no read.
+- On iOS, hydrate the list on the first hello that advertises `sessions_list`. Pairing and a direct foreground launch
+  may have no scene transition to trigger a refresh. The Assistant response can arrive before hello or the first page,
+  so let it populate the sidebar while no authoritative session list is held (#24081).
 - A loop that follows `next_cursor` stops on a cursor it has already seen: a web test fake that answered every page
   with the same cursor kept the new baseline reading pages until the test runner ran out of memory.
 - A one-shot recovery budget must be refilled after a successful read: iOS allowed one `409` recovery per query for
@@ -443,3 +453,24 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
 - Terminal Codex paginated history needs the database originator and CLI source to include its running turn. Keep the
   old-schema sidebar fallback, decode compressed rollout metadata as a stream, and bump the projection cache version
   when adding item types so existing history rebuilds instead of retaining dropped items (#17768).
+
+## Antigravity can defer task completions until the next turn (#25468)
+
+A CLI exit can leave a finished reply and running task entries in the export. A restart or completion notice may
+arrive only after a user resumes the conversation. Check the live owner before counting those entries as work.
+Use the completed transcript for history and keep task outcomes tied to the native records.
+
+## Fold range reads carry the source history generation (#22899)
+
+- Logical conversations read folded steps from the runtime when durable history is stale. Return `history`, `from_seq`,
+  and `to_seq` on fold range reads, including reads served from a cached tail. When there is another page, keep all items
+  from the same source record together and report the covered sequence so the next page can resume without skipping steps.
+
+## Archived Antigravity replies can outlive the compact export (#23011)
+
+A conversation can leave the recent-session list before Antigravity writes its full transcript.
+Its durable history then has no listed revision to compare and no periodic sweep. On a read from a
+reachable machine, an empty page before sequence one identifies the source generation. If it changed,
+serve the requested item or page from the runtime and refill durable history from sequence zero.
+Check the generation on each source page before recording coverage. Frozen segments keep their
+pinned history. Text that quotes a truncation marker is valid message content.

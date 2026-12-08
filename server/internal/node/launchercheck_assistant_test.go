@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -91,7 +92,7 @@ func TestLauncherCheckAssistantTurnShape(t *testing.T) {
 		argAfter(args, "--output-format") != "json" || argAfter(args, "--model") != "opus" || argAfter(args, "--effort") != "high" {
 		t.Fatalf("arguments: %q", args)
 	}
-	if argAfter(args, "--tools") != assistantBuiltinTools || !strings.HasPrefix(argAfter(args, "--allowedTools"), assistantAllowedTools) ||
+	if argAfter(args, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || !strings.HasPrefix(argAfter(args, "--allowedTools"), assistantAllowedTools) ||
 		!slices.Contains(args, "--strict-mcp-config") {
 		t.Fatalf("tool flags: %q", args)
 	}
@@ -110,7 +111,7 @@ func TestLauncherCheckAssistantTurnShape(t *testing.T) {
 		t.Fatalf("MCP servers: %+v", mcp.Servers)
 	}
 	settings, err := os.ReadFile(filepath.Join(home, "check-settings"))
-	if err != nil || !strings.Contains(string(settings), `"disableAllHooks":true`) {
+	if err != nil || !strings.Contains(string(settings), `"disableAllHooks":true`) || !strings.Contains(string(settings), `"verbose":false`) {
 		t.Fatalf("settings: %s %v", settings, err)
 	}
 	// A conversation with no profile recorded runs in the one asked for, else Persona's for the launcher.

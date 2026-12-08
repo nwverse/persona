@@ -18,6 +18,8 @@
   "remind_overdue": "已过截止 {when}",
   "remind_late": "本该 {when} 提醒",
   "delete_card": "删除待办「{title}」",
+  "delete_batch_card": "永久删除 {count} 条待办？\n{preview}",
+  "delete_batch_more": "另有 {count} 条",
   "complete_card": "把任务「{title}」标为完成（它的 Agent 停下后会被关闭）",
   "reopen_card": "重新打开任务「{title}」",
   "supervision_needs_deployment": "已合并，仍需部署并在真实环境验证",
@@ -33,5 +35,6 @@
   "reorganize_requires_v2": "请先在实验室中开启「新版待办与任务」，再重新整理待办。",
   "topology_changed": "待办有更新。请刷新待办列表后重试。",
   "workspace_parent_required": "请选择父任务。",
-  "split_children_changed": "这次拆分生成的部分待办已移动或删除。请刷新待办列表，再尝试拆分。"
+  "split_children_changed": "这次拆分生成的部分待办已移动或删除。请刷新待办列表，再尝试拆分。",
+  "outside_decision_pending": "请先处理这条待定事项，再完成或删除。"
 }

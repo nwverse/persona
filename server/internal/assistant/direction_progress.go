@@ -250,7 +250,10 @@ func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, title
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, ok := s.conversationTitles()
+	if !ok {
+		rejectTodoListCache(ctx)
+	}
 	return s.directionNames(ctx, cfg, titles, true)
 }
 
@@ -259,6 +262,9 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded && !includeEnded {
 		b.mu.Unlock()
 		return nil
@@ -284,14 +290,14 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b.mu.Unlock()
 
 	// A list validator needs only projects that supply a direction's fallback name.
-	opened := s.kb.cur.Load()
-	available := opened != nil && s.kbOn(ctx)
+	opened := s.knowledge.Current()
+	available := opened != nil && s.knowledge.On(ctx)
 	projects := map[string]string{}
 	names := make(map[string]string, len(records))
 	for id, d := range records {
 		if _, known := projects[d.Project]; available && d.Name == "" && d.Project != "" && !known {
 			projects[d.Project] = ""
-			if project, ok := opened.eng.Store.Project(d.Project); ok {
+			if project, ok := opened.Store.Project(d.Project); ok {
 				projects[d.Project] = project.Name
 			}
 		}
@@ -304,11 +310,18 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 // leader with no name at all is called by its id.
 func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]string {
 	titles, _ := s.conversationTitles()
-	pn, ok := s.projectNames(ctx)
+	ds := make(map[string]*direction, len(ids))
+	slugs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if d := s.directionOf(id); d != nil {
+			ds[id], slugs = d, append(slugs, d.Project)
+		}
+	}
+	pn, ok := s.projectNames(ctx, slugs...)
 	out := make(map[string]string, len(ids))
 	for _, id := range ids {
 		var name string
-		if d := s.directionOf(id); d != nil {
+		if d := ds[id]; d != nil {
 			name = nameOf(d, titles[id].title, pn, ok)
 		} else {
 			name = directionName(nil, titles[id].title, "")

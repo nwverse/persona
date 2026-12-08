@@ -25,6 +25,13 @@ nonisolated extension Interaction {
     var isSecretRun: Bool { kind == .permission && toolName == SecretRun.tool }
     /// The hand-off card (`SecretHandoff`): approved on the card only, never from a quick path.
     var isSecretHandoff: Bool { kind == .permission && toolName == SecretHandoff.tool }
+    /// Web publishing confirmation card (`web_publish`, docs/server/web-publishing.md).
+    var isWebPublish: Bool { kind == .question && toolName == WebPublishing.toolName }
+    /// Parsed draft confirmation metadata from `toolInput`, when this interaction is a valid `web_publish` card.
+    var webPublishPayload: WebPublishing.ConfirmCardPayload? {
+        guard isWebPublish else { return nil }
+        return WebPublishing.ConfirmCardPayload(toolInput: toolInput)
+    }
 }
 
 /// The hand-off card (`secret_handoff`, docs/extensions/secret-providers.md "Who may approve a hand-off"): secret values
@@ -213,6 +220,13 @@ nonisolated extension Interaction {
     /// A manager's work card on an Agent (`persona_triage`). Its put-off choices and its dismiss send nothing to the Agent,
     /// so they stay open once the Agent has stopped and the rest of the card can't be answered (#6839, web #6753).
     var isManagerWork: Bool { kind == .question && toolName == "persona_triage" }
+
+    /// A prose-only Assistant fallback card ("Waiting for your reply in the conversation"):
+    /// manager-generated `persona_triage` question with no tool call, no subagent/side fold marker,
+    /// and no invented choices.
+    var isConversationReplyFallback: Bool {
+        isManagerWork && (toolUseID ?? "").isEmpty && foldedAs == nil && foldedSide == nil && (questions?.first?.options.isEmpty == true)
+    }
 
     /// A choice that only clears the card on the hub: a manager work card's single-choice option marked `defer`.
     func isLocalChoice(_ option: QuestionOption, in question: Question) -> Bool {

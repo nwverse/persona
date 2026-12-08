@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -21,11 +23,6 @@ func needsPoolsModule(t testing.TB) {
 	if !execpoolhost.InBuild(moduleswitch.Set{}) {
 		t.Skip("the execution-pools module is not in this build")
 	}
-}
-
-// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
-func withOptIn(disabled ...string) []string {
-	return append(slices.Clone(disabled), modapi.OptInModules()...)
 }
 
 // The execution pools module is opt-in: a new hub runs without it, the enabled list turns it on, and a disabled
@@ -98,7 +95,7 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 
 	// A pools row that cannot be read may hold pools: the module stays on for this start, and nothing is written.
 	unread := &memStore{}
-	unread.failKey(execpoolhost.PoolsSettingKey, errors.New("database hiccup"))
+	unread.FailKey(execpoolhost.PoolsSettingKey, errors.New("database hiccup"))
 	if got := ReadModuleSwitch(ctx, unread, t.Logf); !slices.Equal(got, otherOptIn) {
 		t.Fatalf("unreadable pools row switched off %v, want %v", got, otherOptIn)
 	}

@@ -104,7 +104,7 @@ type todoViewBook struct {
 
 type todoListedClass struct {
 	view             todoClass
-	task             [32]byte
+	task             [32]byte // zero when the row has no Core list fingerprint
 	taskNextChangeAt time.Time
 }
 
@@ -215,7 +215,7 @@ func (s *Service) todoViewsSeen(gen uint64, p todoProjection, ids map[string]boo
 		}
 		b.told[p.facts[i].ID] = c
 		listed := todoListedClass{view: c}
-		if p.tasks != nil {
+		if p.taskListErr == nil && p.tasks != nil && p.tasks[i].listed {
 			listed.task = taskFingerprint(p.tasks[i].summary)
 			listed.taskNextChangeAt = p.tasks[i].nextChangeAt
 		}
@@ -402,9 +402,9 @@ func (s *Service) todoViewsOf(ctx context.Context, ids map[string]bool, now time
 	if err != nil {
 		return todoProjection{}, err
 	}
-	var superseded map[string]bool
+	var superseded map[string][2]string
 	if slices.ContainsFunc(list, func(row listedTodo) bool { return row.StartError != "" }) {
-		superseded = s.todoSupersededFor(list)
+		superseded = s.todoSupersededFor(list, now)
 	}
 	p := s.projectTodoRows(ctx, list, now, superseded, cfg, true)
 	return p, p.err

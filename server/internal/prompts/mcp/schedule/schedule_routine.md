@@ -1,6 +1,6 @@
-Create a recurring routine, or pass `id` from list_followups to edit supplied fields. `enabled: false` pauses it. Use `time` (with optional `weekdays`) or 5-field `cron` in the user's zone (at least 5m apart; aliases, 0/7=Sun, Vixie day OR; no seconds/@every/TZ=; check reply's next runs).
+Create a routine, or pass `id` from list_followups to edit. Use `time` (+ optional `weekdays`) or 5-field `cron` in the user's zone (>=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).
 
-Runs use Main chat's launcher/model/effort unless set (or `tier`). Permission mode is the user's. `fresh_each_run: true` starts a new chat per run with its state note. For a supervised to-do, pass `todo_id` (omit keeps; "" clears; Persona checks real progress from run 2 and asks on stalls). For a dashboard page you write, pass `page_id` (one routine/page, immutable, >=60m apart, never pushes or posts to Inbox, no report/todo_id; held on draft until Keep, data-only grant on kept page). Get owner consent before creating or changing recurring work.{{template "shared/mcp_language" .}}
+Inherits Main launcher/model/effort unless set (or `tier`); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with a state note. `todo_id` links a supervised to-do (omit keeps; "" clears; progress from run 2, stalls ask). `page_id` refreshes a dashboard page (1/page, immutable, >=60m; no push/inbox/report/todo_id; draft-held until Keep, data-only once kept). Create/edit runs directly only on an explicit owner request this turn (`user_requested: true`, server-verified); inferred/unattended/cross-turn calls show a phone card (75s, pending); pure pause (`enabled: false` alone) and `delete_routine` need no card.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -8,28 +8,29 @@ Runs use Main chat's launcher/model/effort unless set (or `tier`). Permission mo
   "properties": {
     "todo_id": {
       "type": "string",
-      "description": "supervised to-do this routine advances"
+      "description": "supervised to-do"
     },
     "page_id": {
       "type": "string",
-      "description": "pg_ dashboard page to refresh (immutable, <=1/hour, no push/inbox/report/todo_id)"
+      "description": "pg_ page (immutable, <=1/h; no push/inbox/report/todo_id)"
     },
     "fresh_each_run": { "type": "boolean" },
+    "user_requested": {
+      "type": "boolean",
+      "description": "server-verified; owner asked this turn"
+    },
     "id": {
-      "type": "string",
-      "description": "existing id to edit"
+      "type": "string"
     },
     "title": {
-      "type": "string",
-      "description": "short app title, e.g. 早报"
+      "type": "string"
     },
     "prompt": {
-      "type": "string",
-      "description": "self-contained run instructions"
+      "type": "string"
     },
     "time": {
       "type": "string",
-      "description": "HH:MM, 24-hour"
+      "description": "HH:MM (24h)"
     },
     "weekdays": {
       "type": "array",
@@ -38,32 +39,42 @@ Runs use Main chat's launcher/model/effort unless set (or `tier`). Permission mo
         "minimum": 1,
         "maximum": 7
       },
-      "description": "1=Mon-7=Sun; omit=every day"
+      "description": "1=Mon-7=Sun; omit=daily"
     },
     "cron": {
       "type": "string",
-      "description": "replaces time/weekdays: 5 fields or @hourly/@daily/@weekly/@monthly/@yearly (e.g. */30 9-18 * * 1-5)"
+      "description": "5-field cron or @hourly/@daily/@weekly/@monthly/@yearly"
     },
     "enabled": {
       "type": "boolean"
     },
     "report": {
       "type": "boolean",
-      "description": "daily report: prepends north-star lines. Omit keeps"
+      "description": "daily north-star lines"
     },
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "asked (default): only notify_user (own chat), for watches/patrols; every: push every answer (pass explicitly for daily briefings/weekly reports). Omit keeps"
+      "description": "asked = watches only (default); every = push each run (briefings/reports pass explicitly)"
     },
     "inbox": {
       "type": "string",
       "enum": ["off", "worthy", "every"],
-      "description": "Inbox rows (only if asked): off (default), worthy (inbox_post), every. Omit keeps"
+      "description": "off (default)/worthy/every"
+    },
+    "delivery": {
+      "type": ["object", "null"],
+      "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
+      "required": ["channel", "chat_id", "thread_id"],
+      "properties": {
+        "channel": { "type": "string", "enum": ["feishu"] },
+        "chat_id": { "type": "string", "description": "oc_ chat id" },
+        "thread_id": { "type": "string", "description": "omt_ thread or root om_ message" }
+      }
     },
     "run_if": {
       "type": ["object", "null"],
-      "description": "owner-approved pre-run shell check (exit 0 runs, 1 skips; null removes; omit keeps)",
+      "description": "owner-approved pre-run shell check (0 runs/1 skips; null removes)",
       "properties": {
         "command": {"type": "string", "maxLength": 4096},
         "timeout_s": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30},
@@ -74,24 +85,23 @@ Runs use Main chat's launcher/model/effort unless set (or `tier`). Permission mo
     },
     "until": {
       "type": ["string", "null"],
-      "description": "end time (RFC 3339 or 30m/2h/1d); null clears, omit keeps"
+      "description": "RFC3339 or 30m/2h/1d; null clears"
     },
     "launcher": {
       "type": "string",
-      "description": "own launcher; empty resets to Main chat"
+      "description": "own launcher; empty=Main"
     },
     "model": {
       "type": "string",
-      "description": "model id; empty = launcher default"
+      "description": "model id; empty=default"
     },
     "effort": {
       "type": "string",
-      "enum": ["low", "medium", "high", "xhigh", "max"],
-      "description": "thinking effort"
+      "enum": ["low", "medium", "high", "xhigh", "max"]
     },
     "tier": {
       "type": "string",
-      "description": "Agent preset from 模型档位, resolved per run; replaces launcher/model/effort"
+      "description": "preset from 模型档位; replaces launcher/model/effort"
     }
   }
 }

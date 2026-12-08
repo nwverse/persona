@@ -89,6 +89,9 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 // todo's decisions. A recurring check's answer goes to the supervisor. Other replies go to the task's Agent.
 // When the reply also carried pictures or files, only the words go on and the note says so (#5107).
 func (s *Service) acceptReply(ctx context.Context, messageID, text string, media bool, ids ...string) bool {
+	// This is an explicit owner reply to a card, including OK/pass words and option text. Mark every branch once;
+	// automatic deadline/default paths never call acceptReply (#24559).
+	ctx = withOwnerDecisionAnswer(ctx)
 	id, earlier := s.acceptFor(ids...)
 	if id == "" {
 		return false
@@ -248,7 +251,11 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			s.decisionsChanged(ctx, id, at)
 		}
 	}
-	if _, err := s.relayToTask(ctx, t.Origin, id, msg, text, nil); err != nil {
+	sendCtx := ctx
+	if decideAsk(&ask) {
+		sendCtx = withTaskDecisionSend(withOwnerDecisionAnswer(ctx), ask.AskedAt)
+	}
+	if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, text, nil); err != nil {
 		s.logf("task %s: acceptance to agent: %v", id, err)
 		why := clip(oneLine(err.Error()), 120)
 		if !decideAsk(&ask) {
@@ -313,6 +320,7 @@ type acceptResult struct {
 	taken             bool
 	undelivered       error
 	supervisorHandled bool
+	delivery          string // "pending" when the answer is durable but Agent delivery is not confirmed
 }
 
 func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
@@ -320,14 +328,18 @@ func acceptSucceeded() acceptResult { return acceptResult{taken: true} }
 // decisionNotDelivered finishes a recorded decision whose Agent could not take it. The supervisor gets one handoff per
 // ask round; the hub does not resend it. The caller owns the decision row and the ask's answered marker.
 func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt time.Time, choice string, cause error) (acceptResult, error) {
-	l := s.botLang(ctx)
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
 	}
-	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: i18n.T(l, "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200),
-			"error": decisionNotDeliveredReason(cause, l)})})
+	s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx)))
 	return acceptResult{taken: true, undelivered: cause}, nil
+}
+
+// handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
+// did not reach the Agent (reason: why).
+func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) {
+	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})})
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
@@ -361,6 +373,13 @@ func ownerPassPending(a *acceptAsk, t Todo) bool {
 
 // acceptTryAsDismissalLocked holds only this task's action lock across its send, not the book mutex.
 func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
+	if !byDefault && !askedAt.IsZero() {
+		if asked := askedAt.Format(timeKeyLayout); asked != "" {
+			if result, found, err := s.replayDecisionAnswer(ctx, id, asked, ""); found {
+				return result, err
+			}
+		}
+	}
 	t, todoOK := s.todoNow(id)
 	if todoOK && byDefault { // Hidden is not answered: no default is taken for a dismissed round
 		if dismissed, err := s.decisionDismissed(ctx, t); err != nil || dismissed {
@@ -395,6 +414,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
 		b.mu.Unlock()
+		if !byDefault {
+			s.notifySupervisorInvestigationReviewBlocked(ctx, t, findingErr)
+		}
 		return acceptResult{}, findingErr
 	}
 	completeDismissal := func() {}
@@ -445,54 +467,40 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 			return acceptResult{}, err
 		}
 	}
-	previousDueAt, previousAcceptedAt := a.DueAt, a.AcceptedAt
-	if a.AcceptedAt.IsZero() {
-		a.AcceptedAt = time.Now().UTC()
-	}
-	if byDefault {
-		a.ByDefault, a.DueAt = true, a.AcceptedAt
-	}
-	if !resumeOwnerPass {
-		if err := s.saveAcceptErrLocked(ctx); err != nil {
-			// Kept only in memory, it would wait again after a restart: not accepted, and nothing that follows one runs.
-			a.AcceptedAt, a.ByDefault, a.DueAt = previousAcceptedAt, false, previousDueAt
-			b.mu.Unlock()
-			s.logf("task %s: acceptance: save: %v", id, err)
-			return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+	if !decideAsk(a) {
+		previousDueAt, previousAcceptedAt := a.DueAt, a.AcceptedAt
+		if a.AcceptedAt.IsZero() {
+			a.AcceptedAt = time.Now().UTC()
 		}
-	}
-	cp := *a
-	b.mu.Unlock()
-	s.askChanged(ctx) // it no longer waits
-	if !decideAsk(&cp) && !cp.Conclusion {
-		if ownerCheck {
-			closed := false
-			if t.DoneAt == nil {
-				var delivery *reviewDelivery
-				if review := triageLatestReview(t.Supervision); review != nil {
-					delivery = review.VerifiedDelivery
-				}
-				close := &taskReviewClose{reason: acceptedNote(s.botLang(ctx), &cp), accepted: true,
-					expected: delivery.guard(db.TodoReviewGuard{OwnerPassAt: &cp.AskedAt})}
-				row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
-				closed = row != nil
-				if err != nil {
-					s.logf("task %s: owner verification: commit reviewed todo: %v", id, err)
-					b.mu.Lock()
-					if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
-						a.AcceptedAt = previousAcceptedAt
-						s.saveAcceptLocked(ctx)
+		if byDefault {
+			a.ByDefault, a.DueAt = true, a.AcceptedAt
+		}
+		if !resumeOwnerPass {
+			if err := s.saveAcceptErrLocked(ctx); err != nil {
+				// Kept only in memory, it would wait again after a restart: not accepted, and nothing that follows one runs.
+				a.AcceptedAt, a.ByDefault, a.DueAt = previousAcceptedAt, false, previousDueAt
+				b.mu.Unlock()
+				s.logf("task %s: acceptance: save: %v", id, err)
+				return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+			}
+		}
+		cp := *a
+		b.mu.Unlock()
+		s.askChanged(ctx) // it no longer waits
+		if !cp.Conclusion {
+			if ownerCheck {
+				closed := false
+				if t.DoneAt == nil {
+					var delivery *reviewDelivery
+					if review := triageLatestReview(t.Supervision); review != nil {
+						delivery = review.VerifiedDelivery
 					}
-					b.mu.Unlock()
-					s.askChanged(ctx)
-					if isInvestigationGuardError(err) {
-						return acceptResult{}, err
-					}
-					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
-				}
-			} else if cur, ok := s.todoNow(id); ok {
-				if err := s.investigationCloseError(ctx, cur); err != nil {
-					if !resumeOwnerPass {
+					close := &taskReviewClose{reason: acceptedNote(s.botLang(ctx), &cp), accepted: true,
+						expected: delivery.guard(db.TodoReviewGuard{OwnerPassAt: &cp.AskedAt})}
+					row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
+					closed = row != nil
+					if err != nil {
+						s.logf("task %s: owner verification: commit reviewed todo: %v", id, err)
 						b.mu.Lock()
 						if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 							a.AcceptedAt = previousAcceptedAt
@@ -500,67 +508,113 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 						}
 						b.mu.Unlock()
 						s.askChanged(ctx)
+						if isInvestigationGuardError(err) {
+							if !byDefault {
+								if cur, ok := s.todoNow(id); ok {
+									s.notifySupervisorInvestigationReviewBlocked(ctx, cur, err)
+								}
+							}
+							return acceptResult{}, err
+						}
+						return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
 					}
-					return acceptResult{}, err
+				} else if cur, ok := s.todoNow(id); ok {
+					if err := s.investigationCloseError(ctx, cur); err != nil {
+						if !resumeOwnerPass {
+							b.mu.Lock()
+							if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
+								a.AcceptedAt = previousAcceptedAt
+								s.saveAcceptLocked(ctx)
+							}
+							b.mu.Unlock()
+							s.askChanged(ctx)
+						}
+						return acceptResult{}, err
+					}
+				}
+				v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+					if v.State != reviewUserCheck {
+						return false
+					}
+					v.State = reviewAccepted
+					return true
+				})
+				if err != nil {
+					s.logf("task %s: owner verification: %v", id, err)
+					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+				}
+				if closed || changed {
+					s.taskReviewed(ctx, v.Supervisor, id, reviewAccepted, v)
+					// The owner's Pass is the acceptance task_review(user_check) deferred: the terminal cleanup the owner
+					// opted into at Start follows it, under the same checks as a direct acceptance (#16948).
+					s.goFinishTaskTerminal(ctx, t)
 				}
 			}
-			v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-				if v.State != reviewUserCheck {
-					return false
-				}
-				v.State = reviewAccepted
-				return true
-			})
-			if err != nil {
-				s.logf("task %s: owner verification: %v", id, err)
-				return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+			completeDismissal()
+			if !ownerCheck || !t.stageVerified {
+				s.taskVerified(ctx, id, cp)
 			}
-			if closed || changed {
-				s.taskReviewed(ctx, v.Supervisor, id, reviewAccepted, v)
-				// The owner's Pass is the acceptance task_review(user_check) deferred: the terminal cleanup the owner
-				// opted into at Start follows it, under the same checks as a direct acceptance (#16948).
-				s.goFinishTaskTerminal(ctx, t)
-			}
+			return acceptSucceeded(), nil
 		}
+		// Seen: the review already closed the task and told where it came from; "verified" is for deployed work.
 		completeDismissal()
-		if !ownerCheck || !t.stageVerified {
-			s.taskVerified(ctx, id, cp)
-		}
+		s.updateAskCards(ctx, id, cp)
 		return acceptSucceeded(), nil
 	}
-	result := acceptSucceeded()
-	switch {
-	case decideAsk(&cp):
-		var err error
-		result, err = s.takeRecommendation(ctx, id, cp)
-		if err != nil {
-			// Not taken after all: the owner can take it again, and is told why it did not go.
-			b.mu.Lock()
-			if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
-				// A default that did not go is not tried again (it may have reached the agent after all): its deadline stays
-				// handled (DueAt) and the sweep reminds the owner instead. So is the owner's own press whose recommendation
-				// may be with the agent: no default at its deadline sends it a second time.
-				a.AcceptedAt, a.ByDefault = time.Time{}, false
-				if !byDefault && !a.Deadline.IsZero() && a.DueAt.IsZero() && writeDelivered(err) != "none" {
-					a.DueAt = time.Now().UTC()
-				}
+
+	// Keep the open decision ask visible while takeRecommendation is in flight so clients never fall back to legacy
+	// missing-options copy during slow or ambiguous delivery; verify store writability and persist byDefault DueAt first.
+	previousDueAt := a.DueAt
+	if byDefault {
+		a.DueAt = time.Now().UTC()
+	}
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		// Kept only in memory, it would wait again after a restart: nothing is sent before the store write succeeds.
+		a.DueAt = previousDueAt
+		b.mu.Unlock()
+		s.logf("task %s: acceptance: save: %v", id, err)
+		return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)
+	}
+	cp := *a
+	if byDefault {
+		cp.ByDefault = true
+	}
+	b.mu.Unlock()
+	result, err := s.takeRecommendation(ctx, id, cp)
+	if err != nil {
+		// Not taken after all: keep the ask open so the owner can retry, and persist DueAt if the recommendation may be with the agent.
+		b.mu.Lock()
+		changed := byDefault
+		if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+			if !byDefault && !cur.Deadline.IsZero() && cur.DueAt.IsZero() && writeDelivered(err) != "none" {
+				cur.DueAt = time.Now().UTC()
 				s.saveAcceptLocked(ctx)
+				changed = true
 			}
-			b.mu.Unlock()
+		}
+		b.mu.Unlock()
+		if changed {
 			s.askChanged(ctx)
-			return acceptResult{}, err
 		}
-	case cp.Conclusion:
-		// Seen: the review already closed the task and told where it came from; "verified" is for deployed work.
+		return acceptResult{}, err
 	}
-	if result.supervisorHandled {
-		if cur, ok := s.askCopy(id); ok {
-			cp = cur
+	b.mu.Lock()
+	if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+		if cur.AcceptedAt.IsZero() {
+			cur.AcceptedAt = time.Now().UTC()
 		}
+		if byDefault {
+			cur.ByDefault = true
+			if cur.DueAt.IsZero() {
+				cur.DueAt = cur.AcceptedAt
+			}
+		}
+		s.saveAcceptLocked(ctx)
+		cp = *cur
 	}
-	if decideAsk(&cp) {
-		s.todoPushOver(id) // taken: its next push may ring
-	}
+	b.mu.Unlock()
+	s.askChanged(ctx)
+	s.todoPushOver(id) // taken: its next push may ring
 	completeDismissal()
 	s.updateAskCards(ctx, id, cp)
 	return result, nil
@@ -570,8 +624,8 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 // verified, its todo's chat thread and where the request came from hear it, and its cards say so.
 func (s *Service) taskVerified(ctx context.Context, id string, a acceptAsk) {
 	s.setTaskStageKind(ctx, id, "verify", "", "", true)
-	s.chat().ThreadPost(id, larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
-	s.sourceReportSoon(id, sourceReportWait)                                         // and where the request came from (todo_source.go)
+	s.postThreadEvent(ctx, id, "", "", larkhost.ThreadEvent{Kind: larkhost.ThreadTodoAccepted}) // and the todo's chat thread
+	s.sourceReportSoon(id, sourceReportWait)                                                    // and where the request came from (todo_source.go)
 	s.updateAskCards(ctx, id, a)
 }
 

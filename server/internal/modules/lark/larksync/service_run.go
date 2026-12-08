@@ -482,6 +482,16 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			}
 		}
 	}
+	if mode == larksyncwire.ModeFull {
+		if updated := s.prepareExternalLinksBackfill(runCtx, store, binding, runCursors); updated != "" {
+			remediatedQueue = updated
+			runCursors = maps.Clone(runCursors)
+			if runCursors == nil {
+				runCursors = map[string]string{}
+			}
+			runCursors[larksyncwire.PendingLinksCursor] = updated
+		}
+	}
 	rawToken, handed := s.tokenFunc(key)
 	token := func(tctx context.Context) (string, error) {
 		if rt.isRevoked(runGen) {
@@ -545,6 +555,8 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		}
 		if commitErr == nil {
 			s.logUnreadable(key, res)
+			s.logSkippedChats(key, res.Errors)
+			s.logSearchOutcome(key, moved, res.Errors)
 			committedLinksBackfillVer = linksBackfillVer
 			if rt.isRevoked(runGen) {
 				return errNoBinding
@@ -1255,6 +1267,141 @@ func (s *Service) logUnreadable(key string, res larksyncwire.Result) {
 	}
 }
 
+// logSkippedChats writes to the hub's log each chat the run passed over because the platform never hands out its
+// messages: the binding's status lists them, the log says when.
+func (s *Service) logSkippedChats(key string, errs []larksyncwire.ResourceError) {
+	for _, e := range errs {
+		if e.Kind == larksyncwire.ErrKindUnreadable {
+			s.host.Logf("lark sync: %s: %s skipped (%s): %s", key, e.Resource, e.Kind, e.Detail)
+		}
+	}
+}
+
+// logSearchOutcome makes zero-hit and failed docs_search / minutes_search passes visible in the hub's log alongside
+// their cursor telemetry and ResourceError health updates.
+func (s *Service) logSearchOutcome(key string, moved map[string]string, errs []larksyncwire.ResourceError) {
+	for _, e := range errs {
+		if e.Resource == larksyncwire.ResDocSearch || e.Resource == larksyncwire.ResMinuteSearch {
+			s.host.Logf("lark sync: %s: %s failed (%s): %s", key, e.Resource, e.Kind, e.Detail)
+		}
+	}
+	if raw := strings.TrimSpace(moved[larksyncwire.ResDocSearch]); raw != "" {
+		var prog docSearchProgress
+		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
+			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResDocSearch, prog.WindowsChecked, prog.ZeroRuns)
+		}
+	}
+	if raw := strings.TrimSpace(moved[larksyncwire.ResMinuteSearch]); raw != "" {
+		var prog minuteSearchProgress
+		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
+			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResMinuteSearch, prog.WindowsChecked, prog.ZeroRuns)
+		}
+	}
+}
+
+// externalKBLinkLimit caps how many bodyless KB items one run inspects for external Feishu/Lark link backfill.
+const externalKBLinkLimit = 1000
+
+// prepareExternalLinksBackfill reads link-only Feishu/Lark document, wiki, and minutes stubs recorded in the knowledge
+// base by other connectors (when Host supports BodylessKBItems) and merges any missing ones into PendingLinksCursor so
+// docs_standard bindings (which do not read IM) and full_with_im bindings alike backfill their bodies cleanly.
+func (s *Service) prepareExternalLinksBackfill(
+	ctx context.Context,
+	store larksyncwire.Store,
+	binding larksyncwire.Binding,
+	cursors map[string]string,
+) string {
+	reader, ok := s.host.(interface {
+		BodylessKBItems(ctx context.Context, excludeSource string, limit int) ([]kbwire.Item, error)
+	})
+	if !ok {
+		return ""
+	}
+	kbItems, err := reader.BodylessKBItems(ctx, larksyncwire.ConnectorID, externalKBLinkLimit)
+	if err != nil {
+		s.host.Logf("lark sync: %s: external KB link scan: %v", binding.Key, err)
+		return ""
+	}
+	if len(kbItems) == 0 {
+		return ""
+	}
+	var keys []string
+	keySeen := map[string]bool{}
+	hasWiki := false
+	for _, it := range kbItems {
+		objType, tok, ok := docLinkFromURL(it.URL)
+		if !ok || tok == "" {
+			continue
+		}
+		if objType == "wiki" {
+			hasWiki = true
+		}
+		k := larksyncwire.KeyDoc + tok
+		if objType == "minutes" {
+			k = larksyncwire.KeyMinute + tok
+		}
+		if !keySeen[k] {
+			keySeen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	haveBody := map[string]bool{}
+	for start := 0; start < len(keys); start += 100 {
+		end := min(start+100, len(keys))
+		got, err := store.LarkSyncIndex(ctx, keys[start:end])
+		if err != nil {
+			s.host.Logf("lark sync: %s: external KB link index: %v", binding.Key, err)
+			return ""
+		}
+		for k, rec := range got {
+			if rec.BodyHash != "" {
+				haveBody[k] = true
+			}
+		}
+	}
+	aliasHasBody := map[string]bool{}
+	if hasWiki {
+		var docAfter int64
+		for {
+			rows, err := store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, docAfter, 100)
+			if err != nil {
+				s.host.Logf("lark sync: %s: external KB link doc outbox: %v", binding.Key, err)
+				return ""
+			}
+			for _, row := range rows {
+				docAfter = row.Seq
+				var it kbwire.Item
+				if err := json.Unmarshal(row.Payload, &it); err != nil {
+					continue
+				}
+				if it.BodyHash == "" && strings.TrimSpace(it.Content) == "" {
+					continue
+				}
+				for _, al := range it.Aliases {
+					if al != "" {
+						aliasHasBody[al] = true
+					}
+				}
+			}
+			if len(rows) < 100 {
+				break
+			}
+		}
+	}
+	existing := ""
+	if cursors != nil {
+		existing = cursors[larksyncwire.PendingLinksCursor]
+	}
+	updated, added := mergeExternalKBLinks(existing, kbItems, haveBody, aliasHasBody, s.clock())
+	if added == 0 {
+		return ""
+	}
+	return updated
+}
+
 // movedCursors are the cursors of res to save: none of a resource that failed (the reader should not have
 // moved them; this holds it to that).
 func movedCursors(res larksyncwire.Result) map[string]string {
@@ -1317,8 +1464,12 @@ func outboxRows(b larksyncwire.Binding, res larksyncwire.Result, now time.Time) 
 		if len(sources) == 0 {
 			sources = []kbwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, SeenAt: now}}
 		}
+		var signals []string
+		if kind == "docs" {
+			signals = kbwire.CanonicalSignals(d.Signals)
+		}
 		it := kbwire.Item{Kind: kind, Source: larksyncwire.ConnectorID, ID: safeID(token), Title: d.Title, URL: d.URL, At: d.At,
-			Note: d.Note, Seen: now, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
+			Note: d.Note, Seen: now, Signals: signals, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
 			Sources: sources}
 		raw, err := json.Marshal(it)
 		if err != nil {
@@ -1376,6 +1527,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			}
 		}
 		errs, skipped := splitScopeGaps(st.effectiveTier(*b), b.GrantedScopes, res.Errors)
+		errs, unreadable := splitUnreadable(errs)
 		health, detail := larksyncwire.HealthOK, ""
 		failed := false
 		switch {
@@ -1417,6 +1569,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		}
 		if runErr == nil && commitErr == nil {
 			b.SkippedScopes = skipped
+			b.UnreadableChats = mergeUnreadableChats(b.UnreadableChats, unreadable, res.Cursors)
 			if !imOnly {
 				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
 			} else if len(res.Messages) > 0 || len(res.Docs) > 0 {
@@ -1500,6 +1653,59 @@ func splitScopeGaps(tier string, granted []string, all []larksyncwire.ResourceEr
 		}
 	}
 	return errs, skipped
+}
+
+// unreadableChatsMost caps a binding's UnreadableChats.
+const unreadableChatsMost = 50
+
+// unreadableChat is a chat the sync passes over because the platform never hands out its messages.
+type unreadableChat struct {
+	ChatID string `json:"chat_id"`
+	Name   string `json:"name,omitempty"`
+}
+
+// splitUnreadable separates a run's unreadable resources (ErrKindUnreadable: content the platform never hands out,
+// such as a group chat in restricted mode) from its errors: they are skipped, not failed, so they never reach the
+// binding's health.
+func splitUnreadable(all []larksyncwire.ResourceError) (errs, unreadable []larksyncwire.ResourceError) {
+	for _, e := range all {
+		if e.Kind == larksyncwire.ErrKindUnreadable {
+			unreadable = append(unreadable, e)
+			continue
+		}
+		errs = append(errs, e)
+	}
+	return errs, unreadable
+}
+
+// mergeUnreadableChats is a binding's UnreadableChats after a run: the chats it found unreadable join (or refresh their
+// name), and a chat the run read (its cursor moved) leaves. Chats a run did not reach (budget, IM rotation) stay. The
+// list keeps the latest unreadableChatsMost.
+func mergeUnreadableChats(prev []unreadableChat, found []larksyncwire.ResourceError, cursors map[string]string) []unreadableChat {
+	var out []unreadableChat
+	for _, c := range prev {
+		if _, read := cursors[chatResourceStem+c.ChatID]; !read {
+			out = append(out, c)
+		}
+	}
+	for _, e := range found {
+		id, ok := strings.CutPrefix(e.Resource, chatResourceStem)
+		if !ok || id == "" {
+			continue
+		}
+		c := unreadableChat{ChatID: id, Name: e.Name}
+		if i := slices.IndexFunc(out, func(o unreadableChat) bool { return o.ChatID == id }); i >= 0 {
+			if c.Name == "" {
+				c.Name = out[i].Name
+			}
+			out = slices.Delete(out, i, i+1)
+		}
+		out = append(out, c)
+	}
+	if len(out) > unreadableChatsMost {
+		out = out[len(out)-unreadableChatsMost:]
+	}
+	return out
 }
 
 // healthOf is the health an error kind leaves a binding in.

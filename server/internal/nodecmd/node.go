@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodesign"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/sysmon"
 	"github.com/nwverse/persona/server/internal/tunnel"
 )
@@ -146,6 +147,11 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	stop := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	home, _ := os.UserHomeDir()
+	dataDir := identity.DataDir(home)
+	if err := prepareResidentSocketDirs(dataDir); err != nil {
+		return err
+	}
 	if node.SocketHandoverSupported {
 		node.RetainSockets() // node.sock and runtime.sock stay listening between owners and through an exec (sockkeep.go)
 	}
@@ -163,7 +169,12 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	updater = nodeupdate.New(b.Version, func(id string) {
 		reload.SetUpdateDraining(id, updater.PendingTarget(id))
 		updates <- id
-	}, nodeupdate.Options{Supervised: supervised, RequireResidentHandover: node.ResidentHandoverSupported, Signer: residentSigner(b.Program)})
+	}, nodeupdate.Options{
+		Supervised:              supervised,
+		RequireResidentHandover: node.ResidentHandoverSupported,
+		RequireRuntimePackages:  len(runtimepkg.Embedded()) > 0,
+		Signer:                  residentSigner(b.Program),
+	})
 	defer updater.Close()
 	askTailcatRestart := func() {
 		select {
@@ -184,18 +195,20 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return err
 		}
 		if files == nil {
-			markRestart(log.Default())
-			return nodeupdate.Restart(updater.Executable())
+			return spawnResidentReplacement(updater.Executable(), dataDir, transport, nil, log.Default())
 		}
 		defer files.Close()
 		return files.Exec(updater.Executable(), os.Args, os.Environ())
 	}
 	node.SetResident(b.Program, b.Version)
 	logger := log.New(logOut, "", log.LstdFlags)
+	stopIdleSleepHold := node.StartIdleSleepHold(ctx, logger)
+	defer stopIdleSleepHold()
 	// Before anything is served: runners an earlier node process handed over are kept for the first connection to take
-	// over (with PERSONA_NODE_RUNNER_HOST=1), and whatever else a crashed, killed or rolled-back node left is reclaimed,
-	// or it would hold its conversation (node/runner_handover.go AdoptOrReclaimRunners).
+	// over, and whatever else a crashed, killed or rolled-back node left is reclaimed, or it would hold its
+	// conversation (node/runner_handover.go AdoptOrReclaimRunners).
 	node.AdoptOrReclaimRunners(ctx, b.Version, logger.Printf)
+	handoverPipe := adoptWindowsHandoverStartup(dataDir, logger)
 	node.StartClaudePlugin(ctx, logger) // keeps the Persona plugin for Claude Code installed (node/claudeplugin.go)
 	tctx, tstop := context.WithCancel(context.Background())
 	defer tstop()
@@ -242,14 +255,15 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 				continue
 			}
 			handover <- residentHandover{files: files, updateID: updateID}
-			// The exit hands runner-hosted conversations to the next image instead of stopping them (with
-			// PERSONA_NODE_RUNNER_HOST=1 only; node/runner_handover.go).
+			// The exit hands runner-hosted conversations to the next image instead of stopping them
+			// (node/runner_handover.go; a no-op when the exit handover gate is closed).
 			node.ArmRunnerHandover(updateID)
 			cancel() // only now: idle work is reaped and the listener/backlog and run lock have retained duplicates
 			return
 		}
 	}()
 	runtimeHost := node.NewRuntimeHost(b.Version, "")
+	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {
 		n, err := node.New(b.Version)
@@ -265,6 +279,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	<-workerDone
 	tstop()
 	<-stopped
+	stopIdleSleepHold()
 	select {
 	case ho := <-handover:
 		defer ho.files.Close()
@@ -283,8 +298,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 		}
 		if ho.files == nil {
 			logger.Printf("restarting on %s", updater.Executable())
-			markRestart(logger)
-			restartErr := nodeupdate.Restart(updater.Executable())
+			restartErr := spawnResidentReplacement(updater.Executable(), dataDir, transport, runtimeHost, logger)
 			if restartErr != nil && ho.updateID != "" {
 				_ = updater.RollbackKeepCurrent(ho.updateID)
 			}
@@ -380,6 +394,8 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 		abortKeepCurrent(err)
 		return nil, false, false, nil
 	}
+	// The exit's snapshot lists herdr panes only for a replacement that takes them over (node/sessionhost_herdr.go).
+	node.SetHandoverTargetPTY(check != nil && check.PTYHandover)
 	p.logger.Printf("restart asked for (%s): draining idle work while attach remains available", reason)
 	prepareFn := p.prepare
 	if prepareFn == nil {
@@ -534,11 +550,17 @@ func runSysmon(ctx context.Context, n int) {
 	defer c.Close()
 	cpu0 := osproc.CPUTime()
 	began := time.Now()
-	var took time.Duration
+	var took, health time.Duration
+	home, _ := os.UserHomeDir()
+	paths := node.HealthPaths(home, identity.DataDir(home), nil)
 	taken := sysmonSamples(ctx, n, 10*time.Second, func() {
 		t := time.Now()
 		s := c.Sample(t)
 		took += time.Since(t)
+		// the machine problems (docs/server/machines.md "Health problems"): a node reads them every third sample
+		t = time.Now()
+		s.Problems = sysmon.Health(paths)
+		health += time.Since(t)
 		_ = enc.Encode(s)
 	})
 	if taken == 0 {
@@ -550,6 +572,7 @@ func runSysmon(ctx context.Context, n int) {
 	fmt.Printf("%d samples: %v each; %s CPU %v over %v (%.3f%%), not counting iostat / vm_stat on macOS\n",
 		taken, (took / time.Duration(taken)).Round(time.Microsecond), CommandName(), cpu.Round(time.Millisecond), wall.Round(time.Second),
 		100*cpu.Seconds()/wall.Seconds())
+	fmt.Printf("machine problems: %v each read\n", (health / time.Duration(taken)).Round(time.Microsecond))
 }
 
 // resetMachineUID makes a new ~/.persona/machine-uid; the node picks it up when it starts again.

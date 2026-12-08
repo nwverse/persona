@@ -1240,7 +1240,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		toolCall := func(args string) proto.ToolResult {
 			return s.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "c1", Arguments: json.RawMessage(args)})
 		}
-		listed := toolCall(`{"action":"list"}`)
+		listed := toolCall(`{"action":"list","query":"assistant.max_rework_rounds"}`)
 		if listed.IsError || !strings.Contains(listed.Content[0].Text, maxReworkRoundsKey) {
 			t.Fatalf("persona_settings list missing %s: %+v", maxReworkRoundsKey, listed)
 		}
@@ -1377,7 +1377,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 	})
 
 	t.Run("autoreview_respects_configured_max_rework_rounds", func(t *testing.T) {
-		s, f, todo := newSupervisedService(t)
+		s, f, todo, n := autoReviewTask(t, nil)
 		four := 4
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &four })
 		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
@@ -1386,11 +1386,8 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		reviewConfigured(f)
-		n := &reviewNode{change: reviewChangeOf()}
-		withReviewNode(f, n)
-		agentTurn(s, f, proto.StatusWorking, "", 0)
-		agentTurn(s, f, proto.StatusDone, "Updated patch", 0)
+		reviewWorkerTurn(s, f, proto.StatusWorking, "")
+		reviewWorkerTurn(s, f, proto.StatusDone, "Updated patch")
 		waitFor(t, "reviewer started", func() bool { return autoReviewOf(s, todo.ID).SessionID != "" })
 		a := autoReviewOf(s, todo.ID)
 		n.answer(f, a.SessionID, "P0 app/handler.go:19 nil deref\n<review-findings count=\"1\" blocking=\"1\"/>")

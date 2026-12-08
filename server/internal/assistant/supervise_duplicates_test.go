@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -31,7 +33,7 @@ func TestDuplicateHintsTodoPRURL(t *testing.T) {
 			}
 			hints := duplicateHints(task, []Todo{todo}, []proto.Session{{
 				MachineID: "box", SessionID: "idle-agent", State: proto.StateIdle,
-			}})
+			}}, nil)
 			if !tc.want {
 				if len(hints) != 0 {
 					t.Fatalf("unexpected duplicate hints: %v", hints)

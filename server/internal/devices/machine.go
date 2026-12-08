@@ -53,6 +53,9 @@ type MachineConfig struct {
 	// RemoteBin is the personad path on the remote machine (default ~/.persona/bin/personad).
 	RemoteBin        string   `json:"remote_bin,omitempty"`
 	ClaudeConfigDirs []string `json:"claude_config_dirs,omitempty"`
+	// CodexHomes are the Codex home directories hub.json names for the machine (hub/config.go); the Codex directory
+	// list shows them (codexdirs.go).
+	CodexHomes       []string `json:"codex_homes,omitempty"`
 	Botmux           *bool    `json:"botmux,omitempty"`
 	HerdrAutostart   *bool    `json:"herdr_autostart,omitempty"`
 	HerdrAutoinstall bool     `json:"herdr_autoinstall,omitempty"`
@@ -87,7 +90,8 @@ type Machine struct {
 	ctx   context.Context
 	stop  context.CancelFunc
 
-	spooled spoolSeen // spool_ids of what a resident node replayed (spooldedupe.go)
+	spooled   spoolSeen        // spool_ids of what a resident node replayed (spooldedupe.go)
+	readSched readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 
 	mu   sync.Mutex
 	peer *rpc.Peer
@@ -109,13 +113,17 @@ type Machine struct {
 	warmed    chan struct{}
 	err       string
 	// dialErrAt: when err last said why connecting failed (markOffline, noPath), not why a connection ended.
-	dialErrAt       time.Time
-	lastSeen        time.Time
-	sessions        []proto.Session
-	sessionsListed  bool                     // the current connection has really supplied a snapshot, successful empty ones included
-	sessionsReady   chan struct{}            // closed once the current connection's first sessions.list has been handled
-	lists           proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
-	sessionRevision uint64                   // advanced by sessions.changed, independent of node transcript revisions
+	dialErrAt           time.Time
+	lastSeen            time.Time
+	sessions            []proto.Session
+	sessionsListed      bool                     // the current connection has really supplied a snapshot, successful empty ones included
+	sessionsReady       chan struct{}            // closed once the current connection's first sessions.list has been handled
+	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
+	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
+	sessionRevision     uint64                   // advanced by sessions.changed, independent of node transcript revisions
+	sessionListSeq      uint64                   // allocated in sessions.list request order
+	appliedListSeq      uint64                   // greatest request sequence accepted into sessions
+	sessionsUnforwarded bool                     // an accepted sessions.list response still needs a forwarding pass
 	// sessionsEventMu serializes sessions.list response and sessions.changed cache application and forwarding.
 	sessionsEventMu sync.Mutex
 	watched         map[string]bool // sessions the hub watches (session.watch): watched again on a new connection
@@ -134,8 +142,16 @@ type Machine struct {
 	deploySource         string
 	deployVersion        string
 	deployRun            *deployRun
+	deployIdleHeld       bool // an automatic update found the node busy and waits: the fleet update goes on to the others
 	deployWatch          *nodeDeployWatch
-	updateHandoff        bool // grace expired while waiting for idle: no new headless turns until the update settles
+	switching            switchingQueue // bounded session.send queue during switching handover window (deploy_rpc.go)
+	updateHandoff        bool           // grace expired while waiting for idle: no new headless turns until the update settles
+	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
+	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
+	deployIdleSkip chan struct{}
+	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
+	// own lock: deciding reads and writes the Store.
+	deployNotice deployNoticeState
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -349,7 +365,8 @@ func (m *Machine) snapshot() proto.Machine {
 		HerdrVersion: m.info.HerdrVersion, ClaudeVersion: m.info.ClaudeVersion, LastSeen: m.lastSeen,
 		NodeVersion: m.info.Version, NodeMismatch: m.online && nodeMismatch(version, m.info),
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
-		Deploying: m.deploying, DeployError: deployErr,
+		SessionClear: proto.SessionClearSupportOf(m.online && m.peer != nil && incompatible == "" && nodeHas(m.info, nodeproto.SessionClear)),
+		Deploying:    m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
 		UpdateManagedBy: updateManagedBy,
 		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
@@ -420,9 +437,12 @@ func (m *Machine) command(ctx context.Context) *exec.Cmd {
 	}
 	// Compression: the RPC is JSON (transcript pages, screens) and shrinks about 4x. Over a slow link (a machine
 	// abroad at ~15 KB/s, 2026-10-31) an 87 KB page took 5.6 s and a 500-item page passed the hub's 30 s deadline;
-	// on a LAN it costs next to nothing.
-	return exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "Compression=yes",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "--", host, bin+" node --stdio")
+	// on a LAN it costs next to nothing. Disable SSH ControlMaster multiplexing and port forwardings so a user's
+	// ~/.ssh/config cannot share or exhaust MaxSessions on the Hub's persistent node connection.
+	return exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes",
+		"-o", "Compression=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+		"--", host, bin+" node --stdio")
 }
 
 // localNode is the program the node of the hub's computer runs as (docs/server/server.md "Programs"): persona-node
@@ -617,16 +637,16 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		launchersReady = m.launchersReady
 		m.mu.Unlock()
 	}
+	if p != nil && devicewire.IsSessionStart(method) && !nodeHas(info, nodeproto.StartIdempotency) && proto.KeyOfStart(params) != "" {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "assistant-tasks.start_replay_requires_update")}
+	}
 	if info.Version != "" && info.EngineHosts == nil && devicewire.IsSessionStart(method) && proto.StartHost(params) != "" {
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "hub-machine.node_no_engine_hosts")}
 	}
-	if c := compatOf(info); c.Incompatible != "" && !usableWhileIncompatible(method) {
-		key := "hub-machine.node_protocol_old"
-		if c.Incompatible == incompatibleNodeNew {
-			key = "hub-machine.node_protocol_new"
-		}
-		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), key)}
+	incompatible := compatOf(info).Incompatible
+	if method != nodeproto.MethodSessionClear && incompatible != "" && !usableWhileIncompatible(method) {
+		return nodeProtocolError(ctx, incompatible)
 	}
 	if method == "sessions.history" && p != nil && ready != nil {
 		// A warm snapshot is already visible while the node is still receiving its policy.
@@ -861,12 +881,24 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	default:
 	}
+	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "sharing.node_outdated")}
+	}
+	if method == nodeproto.MethodSessionClear {
+		if incompatible == incompatibleNodeNew {
+			return nodeProtocolError(ctx, incompatible)
+		}
+		if incompatible == incompatibleNodeOld || !nodeHas(info, nodeproto.SessionClear) {
+			data, _ := json.Marshal(map[string]string{"reason": nodeproto.SessionClear, "machine_name": m.name()})
+			return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "rpc-errors.node_outdated"), Data: data}
+		}
+	}
 	if method == "node.configure" {
 		params = m.withClaudeDirs(ctx, params)
 	}
 	if snapshot != nil {
 		m.mu.Lock()
-		snapshot.peer, snapshot.revision = p, m.sessionRevision
+		*snapshot = *m.beginSessionSnapshotLocked(p)
 		m.mu.Unlock()
 	}
 	if method == proto.MethodSessionEchoStatus && !nodeHas(info, nodeproto.SessionEchoStatus) {
@@ -909,30 +941,52 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 // The scheduler alone can attest that a task uses inherited, ordinary execution. The last result reports actual omission.
 func taskExecutionParams(params any, supported bool) (any, bool, bool) {
 	raw, _ := json.Marshal(params)
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	var probe any
+	if json.Unmarshal(raw, &probe) != nil {
 		return params, true, false
 	}
-	legacy, hinted := fields[devicewire.LegacyTaskExecution]
+	if _, isObj := probe.(map[string]any); !isObj {
+		return params, true, false
+	}
+	fields, err := decodeUniqueFoldedObject(raw)
+	if err != nil {
+		return nil, false, false
+	}
+	legacy, hinted := jsonFieldFold(fields, devicewire.LegacyTaskExecution)
 	fallback := false
-	if !supported && string(fields["task_execution"]) == "true" {
+	taskExecRaw, _ := jsonFieldFold(fields, "task_execution")
+	if !supported && strings.TrimSpace(string(taskExecRaw)) == "true" {
 		var id, origin string
-		_ = json.Unmarshal(fields["session_id"], &id)
-		_ = json.Unmarshal(fields["origin"], &origin)
-		resume := id != "" && string(fields["resume_only"]) == "true"
-		if string(legacy) != "true" || (origin != "task" && !(origin == "" && resume)) || string(fields["origin_known"]) != "true" ||
-			string(fields["is_main"]) == "true" || string(fields["public"]) == "true" ||
-			fields["guest"] != nil || fields["external"] != nil || fields["new_session_id"] != nil {
+		if rawID, ok := jsonFieldFold(fields, "session_id"); ok {
+			_ = json.Unmarshal(rawID, &id)
+		}
+		if rawOrigin, ok := jsonFieldFold(fields, "origin"); ok {
+			_ = json.Unmarshal(rawOrigin, &origin)
+		}
+		resumeOnlyRaw, _ := jsonFieldFold(fields, "resume_only")
+		originKnownRaw, _ := jsonFieldFold(fields, "origin_known")
+		isMainRaw, _ := jsonFieldFold(fields, "is_main")
+		publicRaw, _ := jsonFieldFold(fields, "public")
+		guestRaw, hasGuest := jsonFieldFold(fields, "guest")
+		externalRaw, hasExternal := jsonFieldFold(fields, "external")
+		newSIDRaw, hasNewSID := jsonFieldFold(fields, "new_session_id")
+		resume := id != "" && strings.TrimSpace(string(resumeOnlyRaw)) == "true"
+		if strings.TrimSpace(string(legacy)) != "true" || (origin != "task" && !(origin == "" && resume)) ||
+			strings.TrimSpace(string(originKnownRaw)) != "true" ||
+			strings.TrimSpace(string(isMainRaw)) == "true" || strings.TrimSpace(string(publicRaw)) == "true" ||
+			(hasGuest && strings.TrimSpace(string(guestRaw)) != "null") ||
+			(hasExternal && strings.TrimSpace(string(externalRaw)) != "null") ||
+			(hasNewSID && strings.TrimSpace(string(newSIDRaw)) != "null") {
 			return nil, false, false
 		}
-		delete(fields, "task_execution")
+		deleteFieldFold(fields, "task_execution")
 		if resume {
-			delete(fields, "cwd") // the traditional resume leaves the existing process's directory alone
+			deleteFieldFold(fields, "cwd") // the traditional resume leaves the existing process's directory alone
 		}
 		fallback = true
 	}
 	if hinted {
-		delete(fields, devicewire.LegacyTaskExecution)
+		deleteFieldFold(fields, devicewire.LegacyTaskExecution)
 		return fields, true, fallback
 	}
 	return params, true, fallback
@@ -944,6 +998,19 @@ var firstWait = 20 * time.Second
 
 // firstTried: the first try to connect ended, one way or the other.
 func (m *Machine) firstTried() { m.firstOnce.Do(func() { close(m.first) }) }
+
+// firstDone reports whether the machine has finished its first connection try (or has no initial wait channel).
+func (m *Machine) firstDone() bool {
+	if m.first == nil {
+		return true
+	}
+	select {
+	case <-m.first:
+		return true
+	default:
+		return false
+	}
+}
 
 // waitFirst waits, for a call made before the machine's first try to connect ended, until it did (true: there is a
 // connection now), at most firstWait.
@@ -1027,6 +1094,7 @@ func (m *Machine) setSessions(list []proto.Session) bool {
 	m.sessions = list
 	m.sessionsListed = true
 	m.sessionRevision++
+	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
 	m.lanes.observeSessions(list)
@@ -1085,17 +1153,17 @@ func (m *Machine) session(id string) (proto.Session, bool) {
 // decodeSessions decodes a node's sessions.changed as json.Unmarshal does, false when it does not decode: only the
 // sessions whose bytes changed since its last list (proto.SessionListDecoder), unless the event is one
 // proto.ScanSessionList leaves to json.Unmarshal. The event's other members are not decoded: none of them is the
-// list, so json.Unmarshal would skip them.
-func (m *Machine) decodeSessions(params json.RawMessage) ([]proto.Session, bool) {
+// list, so json.Unmarshal would skip them. raws are the rows' bytes, nil for a list json.Unmarshal decoded.
+func (m *Machine) decodeSessions(params json.RawMessage) (list []proto.Session, raws []string, ok bool) {
 	if _, rows, scanned := proto.ScanSessionList(params); scanned && proto.DecodeChangedSessions {
-		list, _, err := m.lists.Decode(rows)
-		return list, err == nil
+		list, raws, err := m.lists.Decode(rows)
+		return list, raws, err == nil
 	}
 	var p struct {
 		Sessions []proto.Session `json:"sessions"`
 	}
 	err := json.Unmarshal(params, &p)
-	return p.Sessions, err == nil
+	return p.Sessions, nil, err == nil
 }
 
 // onEvent takes what is the manager's of a node's event, and passes every event on to the hub as it came.
@@ -1105,6 +1173,18 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	}
 	if event == "hook.event" && m.spooled.repeat(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
+	}
+	patched := false
+	if event == nodeproto.EventSessionsPatch { // the rows that changed: taken as the whole list they make (session_list_patch.go)
+		full, ask := m.listBase.apply(params)
+		if full == nil {
+			if ask {
+				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
+				m.queueNote(nodeproto.EventSessionsResync, json.RawMessage(`{}`))
+			}
+			return
+		}
+		event, params, patched = "sessions.changed", full, true
 	}
 	m.noteClosed(event, params)
 	switch event {
@@ -1126,7 +1206,10 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	case "sessions.changed":
 		m.sessionsEventMu.Lock()
 		defer m.sessionsEventMu.Unlock() // held through OnEvent and forward below
-		if list, ok := m.decodeSessions(params); ok {
+		if list, raws, ok := m.decodeSessions(params); !ok {
+			m.listBase.forget()
+		} else {
+			m.listBase.take(list, raws, patched)
 			if m.setSessions(list) {
 				if raw, err := json.Marshal(map[string]any{"sessions": list}); err == nil {
 					params = raw
@@ -1178,11 +1261,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			devicewire.ShareCreationLog(m.d.logf, "", "manager_persist", "invalid_state")
 			return
 		}
-		received := "received_without_receipt"
-		if p.State.CreationID != "" && p.State.Incarnation != "" {
-			received = "received_with_receipt"
+		if hasCreationReceiptField(p.State) {
+			received := "received_without_receipt"
+			if p.State.CreationID != "" && p.State.Incarnation != "" {
+				received = "received_with_receipt"
+			}
+			devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
 		}
-		devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
 		m.persistNodeState(p.SessionID, p.State)
 		return // the manager's alone
 	case proto.EventModeSet:
@@ -1342,12 +1427,16 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 	return m.passOn(ctx, method, params)
 }
 
-// passOn answers a node's request through the manager's own answers (Options.Answer), else the hub's.
+// passOn answers a node's request through the manager's own answers (Options.Answer), else the hub's. A request only a
+// manager may read (managerOnly) that the manager did not answer is refused, never passed on.
 func (m *Machine) passOn(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	if a := m.d.opts.Answer; a != nil {
 		if out, ok, err := a(ctx, m.cfg.ID, method, params); ok {
 			return out, err
 		}
+	}
+	if managerOnly(method) {
+		return nil, &rpc.Error{Code: "unavailable", Message: method + ": this manager does not take it"}
 	}
 	if len(params) > maxForward {
 		return nil, errTooLarge
@@ -1363,6 +1452,13 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 		return nil, err
 	}
 	return out, nil
+}
+
+// managerOnly: a node's request that carries what only its manager may read, never the hub: the lines the owner and
+// others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
+// manager that asked for it; should one come all the same, it stops here.
+func managerOnly(method string) bool {
+	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.

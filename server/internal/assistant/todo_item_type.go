@@ -47,6 +47,11 @@ func todoHasTaskWork(t Todo, hasRepoLinks bool) bool {
 		(t.Brief != nil && len(t.Brief.DoneWhen) > 0)
 }
 
+// workspaceHasTaskWork also recognizes execution on rows marked personal by an older client.
+func workspaceHasTaskWork(t Todo, hasRepoLinks bool) bool {
+	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todoHasTaskWork(t, hasRepoLinks)
+}
+
 // populateTodoItemTypes fills listedTodo.ItemType for every row in list using the preloaded repository map.
 // Callers must invoke this only when todos_v2 is enabled so todos_v2=false omits item_type on the wire.
 func populateTodoItemTypes(list []listedTodo, reposByTodo map[string][]repository.TaskRepository) {
@@ -60,10 +65,7 @@ func todoSessionActive(c proto.Session) bool {
 	if c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted || c.State == proto.StateOffline {
 		return false
 	}
-	if c.ReadOnlyReason == "stopped" || stoppedAgent(c) {
-		return false
-	}
-	return true
+	return c.ReadOnlyReason != "stopped" && !stoppedAgent(c)
 }
 
 // todoHasActiveAgents reports whether completing t would stop or close any still-running linked Agent (#15758).

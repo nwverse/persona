@@ -101,7 +101,7 @@ func (p *Pusher) sendCardTracked(manager string, policy pushPolicy, build locali
 		// An immersive block, owner base config, or extension grading layer may inspect the session in focus, which it knows by the source.
 		policy = pushPolicyWithSource(policy, build(i18n.Default))
 	}
-	allow, reason, pushID := p.applyPushGradingID(policy)
+	allow, reason, pushID, effectiveLevel := p.applyPushGradingMeta(policy)
 	if !allow {
 		return 0, 0, reason, nil
 	}
@@ -111,6 +111,9 @@ func (p *Pusher) sendCardTracked(manager string, policy pushPolicy, build locali
 		notificationID: policy.notificationID,
 		manager:        manager,
 		relatedKey:     strings.TrimSpace(policy.relatedKey),
+		level:          effectiveLevel,
+		title:          clipPushText(policy.title, pushTitleSummaryMax),
+		body:           clipPushText(policy.body, pushBodySummaryMax),
 		waitLive:       waitLive,
 		onZeroAccepted: onZero,
 	}

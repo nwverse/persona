@@ -41,6 +41,8 @@ struct MachineDetailView: View {
     /// The rename alert is open, and what it holds.
     @State private var renaming = false
     @State private var newName = ""
+    /// The limit sheet the card's Too many processes / Too many open files chip opened (#20496).
+    @State private var limitSheet: MachineLimitItem?
 
     private static var initialFilesOpen: Bool {
         #if DEBUG
@@ -85,7 +87,8 @@ struct MachineDetailView: View {
                 VStack(alignment: .leading, spacing: Theme.Space.section) {
                     if let machine {
                         VStack(spacing: Theme.Space.m) {
-                            MachineCard(machine: machine, metrics: data, showsMetrics: false, showsName: false)
+                            MachineCard(machine: machine, metrics: data, showsMetrics: false, showsName: false,
+                                        onLimit: { limitSheet = MachineLimitItem(ref: ref, name: machine.name, alert: $0) })
                             // The card says a known error_code in words; the hub's own words stay here.
                             if !machine.linkSwitchRunning, AddComputerText.machineProblem(machine.errorCode) != nil, let raw = machine.error, !raw.isEmpty {
                                 problemDetails(raw)
@@ -147,6 +150,7 @@ struct MachineDetailView: View {
                                 .font(Theme.Font.label).foregroundStyle(.secondary)
                                 .padding(.horizontal, Theme.Space.xs)
                         }
+                        MachineRemoveSection(ref: ref, machine: machine)
                     } else if model.machines.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xxl)
                     } else {
@@ -201,6 +205,9 @@ struct MachineDetailView: View {
         }
         .navigationDestination(isPresented: $browserLoginsOpen) { // a leaf: nothing is pushed from the list
             BrowserLoginsListView(logins: browserLogins, online: online)
+        }
+        .sheet(item: $limitSheet) { item in
+            MachineLimitSheet(machineName: item.name, alert: item.live(data, cores: system?.cores))
         }
         .extensionPushes(Array(plugins.models.values))
         .detailTitle(machine?.name ?? machineID)
@@ -303,8 +310,31 @@ struct MachineDetailView: View {
                 .card(padding: 0)
             }
             engineRow(machine)
+            if machine.online && model.supportsHomeTerminal(group: ref.group) { homeTerminalRow }
             if machine.online { terminalsRow }
         }
+    }
+
+    /// One-step entry into this computer's home space (My terminals, #24425) when its hub supports `pane_home_space`.
+    private var homeTerminalRow: some View {
+        NavigationLink(value: HomeTerminalRoute(machine: ref)) {
+            HStack(spacing: Theme.Space.s) {
+                ThemedIcon(Theme.Icon.terminal).font(Theme.Font.body).foregroundStyle(Theme.accent).scaledFrame(width: Theme.Size.icon)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text("Terminal").font(Theme.Font.body).lineLimit(1)
+                    Text(String(localized: "My terminals", comment: "Name of the computer's space for personal shell terminals"))
+                        .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, Theme.Space.m)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("machine.homeTerminal")
+        .card(padding: 0)
     }
 
     /// This computer's terminals, plain ones too (#4754), pushed by value as the Agents menu pushes them: a view push in

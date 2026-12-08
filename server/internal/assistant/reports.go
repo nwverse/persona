@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -21,6 +22,14 @@ import (
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// The report's link roles live in linkroles (#25289); the root keeps its names for them.
+var (
+	referenceReportLinks              = linkroles.ReferenceReportLinks
+	legacyReportPR                    = linkroles.LegacyReportPR
+	reportBindingsBlockLegacy         = linkroles.ReportBindingsBlockLegacy
+	reportBindingsBlockAcceptedLegacy = linkroles.ReportBindingsBlockAcceptedLegacy
 )
 
 // Task reports in Feishu (#2768, docs/extensions/bots.md "Task progress"): the user reads the bot's chat, not the app, so how the
@@ -542,7 +551,7 @@ func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage to
 				continue
 			}
 			in := repository.LinkInput{URL: link.CanonicalURL, Title: link.Title, Role: link.Role}
-			if repository.IsExtensionProvider(row.SourceSnapshot.Identity.Provider) {
+			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				in.Resolved = &repository.ResolvedLink{Source: row.SourceSnapshot, Link: link}
 			}
 			kept = append(kept, in)

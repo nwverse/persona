@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -15,7 +16,8 @@ import (
 )
 
 func (s *Service) admitExternalPlan(ctx context.Context, store externalInboxStore, now time.Time, ev externalInboxReady) error {
-	if ev.plan.Owner != nil {
+	ev.plan.Admitted = true
+	if ev.plan.Owner != nil && ev.work.ManualTask == "" {
 		if err := s.coalesceExternalOwner(ctx, store, &ev); err != nil {
 			return errors.Join(err, store.SaveExternalInboxProgress(ctx, ev.work.Key, now.Add(externalInboxRetry), nil, false))
 		}
@@ -38,22 +40,20 @@ func (s *Service) coalesceExternalOwner(ctx context.Context, store externalInbox
 		if !s.externalOwnerActive(ctx, prior) {
 			continue
 		}
-		i := slices.IndexFunc(ev.selection.candidates, func(candidate externalCandidate) bool {
-			return candidate.externalTarget == prior.Scope && candidate.owner
+		cands := ev.selection.Candidates()
+		i := slices.IndexFunc(cands, func(candidate externalCandidate) bool {
+			return candidate.Target() == prior.Scope && candidate.Owner()
 		})
 		if i < 0 {
 			ev.plan.Ask = true
 			ev.plan.Owner = nil
 			return nil
 		}
-		coalesced := ev.selection.candidates[i].recipient()
+		coalesced := cands[i].Recipient()
 		coalesced.Target = prior.Target
 		if prior.AutoTodo && !prior.Delivered {
 			_, exists := s.todoNow(string(prior.Target.ID))
 			coalesced.AutoTodo = !exists
-		}
-		if prior.Method == "session" && s.externalSessionStillOwns(ctx, prior) {
-			coalesced.Method, coalesced.Machine, coalesced.Session = prior.Method, prior.Machine, prior.Session
 		}
 		ev.plan.FYI = slices.DeleteFunc(ev.plan.FYI, func(fyi externalDelivery) bool {
 			return fyi.Target == coalesced.Target || fyi.Target == coalesced.Scope
@@ -88,11 +88,6 @@ func (s *Service) externalOwnerActive(ctx context.Context, prior externalDeliver
 	return ok && (prior.Method == "" || prior.Method == "relay" || d.Outside != nil)
 }
 
-func (s *Service) externalSessionStillOwns(ctx context.Context, prior externalDelivery) bool {
-	c, ok := s.session(ctx, prior.Machine, prior.Session)
-	return ok && c.Status != proto.StatusOffline && c.ReadOnlyReason != "stopped"
-}
-
 func (s *Service) externalDirection(ctx context.Context, target externalTarget) (direction, bool) {
 	b := &s.directions
 	b.mu.Lock()
@@ -118,14 +113,14 @@ func (s *Service) deliverExternalPlan(ctx context.Context, store externalInboxSt
 		return errors.Join(err, store.SaveExternalInboxProgress(ctx, ev.work.Key, now.Add(externalInboxRetry), plan, false))
 	}
 	if owner := plan.Owner; owner != nil && !owner.Delivered {
-		at, allowed := ev.selection.deliveryTime(*owner, true)
+		at, allowed := ev.selection.DeliveryTime(*owner, true)
 		switch {
 		case !allowed:
 			plan.Owner = nil
 		case at.After(now):
 			waitFor(at)
 		default:
-			if err := s.deliverExternalOwner(ctx, ev.work, owner, save); err != nil {
+			if err := s.deliverExternalOwner(ctx, ev.work, owner, ev.selection.DeliveryRoute(*owner), save); err != nil {
 				return retry(err)
 			}
 			owner.Delivered = true
@@ -139,7 +134,7 @@ func (s *Service) deliverExternalPlan(ctx context.Context, store externalInboxSt
 		if fyi.Delivered {
 			continue
 		}
-		at, allowed := ev.selection.deliveryTime(*fyi, false)
+		at, allowed := ev.selection.DeliveryTime(*fyi, false)
 		if !allowed {
 			continue
 		}
@@ -152,8 +147,8 @@ func (s *Service) deliverExternalPlan(ctx context.Context, store externalInboxSt
 		}
 		fyi.Delivered = true
 	}
-	if plan.Ask && !ev.selection.readyAt.IsZero() {
-		at := ev.selection.readyAt
+	if plan.Ask && !ev.selection.ReadyAt().IsZero() {
+		at := ev.selection.ReadyAt()
 		if at.After(now) {
 			waitFor(at)
 		} else if err := s.offerExternalTodo(ctx, ev.work); err != nil {
@@ -165,35 +160,14 @@ func (s *Service) deliverExternalPlan(ctx context.Context, store externalInboxSt
 	return store.SaveExternalInboxProgress(ctx, ev.work.Key, when, plan, when.IsZero())
 }
 
-func (selection externalSelection) deliveryTime(d externalDelivery, owner bool) (time.Time, bool) {
-	for _, c := range selection.candidates {
-		if c.externalTarget != d.Scope || owner && !c.owner {
-			continue
-		}
-		if d.AutoTodo && *c.policy.NewItemPolicy != "auto_todo" {
-			break
-		}
-		return c.at, true
-	}
-	return time.Time{}, false
-}
-
-func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, save func() error) error {
+func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, route w.ExternalDeliveryRoute, save func() error) error {
 	if dest.AutoTodo {
 		if err := s.makeExternalTodo(ctx, work, *dest); err != nil {
 			return err
 		}
 		return s.recordExternalDelivery(ctx, work, *dest, true, false)
 	}
-	if dest.Method == "" {
-		s.resolveExternalRecipient(ctx, dest)
-		if err := save(); err != nil {
-			return err
-		}
-	}
-	if dest.Method == "feed" {
-		return s.recordExternalDelivery(ctx, work, *dest, true, false)
-	}
+
 	if dest.Tried {
 		// After an ambiguous result or a restart, only reconcile this recipient.
 		// The durable reservation must not become a write to a different Agent.
@@ -206,7 +180,20 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		})
 		return s.recordExternalDelivery(ctx, work, *dest, true, !seen)
 	}
-	text := s.renderExternalUpdate(ctx, work.ExternalInboxEvent)
+	s.resolveExternalRecipient(ctx, work.Ref, dest, route)
+	if dest.Method == "feed" {
+		return s.recordExternalDelivery(ctx, work, *dest, true, false)
+	}
+	body, err := s.budgetExternalInboxEvent(ctx, dest.Machine, dest.Session, work.Key, "forwarded", work.ExternalInboxEvent)
+	if err != nil {
+		return err
+	}
+	if body == firstNonEmpty(work.Payload, work.Summary) {
+		delivery := work.ExternalInboxEvent
+		delivery.Summary = body
+		body = externalUpdateText(delivery)
+	}
+	text := s.renderExternalUpdateBody(ctx, work.ExternalInboxEvent, body)
 	dest.Tried = true
 	if err := save(); err != nil {
 		dest.Tried = false
@@ -219,8 +206,7 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		if err != nil && writeDelivered(err) == "none" {
 			// A definite refusal permits a fallback within the same owning task.
 			dest.Tried = false
-			s.resolveExternalSupervisor(ctx, dest)
-			return s.deliverExternalOwner(ctx, work, dest, save)
+			return s.deliverExternalOwner(ctx, work, dest, w.ExternalDeliverySupervisorFirst, save)
 		}
 		return s.recordExternalDelivery(ctx, work, *dest, true, err != nil && writeDelivered(err) != "yes")
 	}
@@ -234,25 +220,21 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		return err
 	}
 	s.publish(ctx)
-	if c, ok := s.session(ctx, dest.Machine, dest.Session); ok {
+	if c, ok := s.session(ctx, dest.Machine, dest.Session); ok && c.ReadOnlyReason != "stopped" {
 		s.drainRelays(dest.Machine, []proto.Session{c})
 	}
 	return s.recordExternalDelivery(ctx, work, *dest, true, false)
 }
 
-func (s *Service) resolveExternalRecipient(ctx context.Context, dest *externalDelivery) {
+func (s *Service) resolveExternalRecipient(ctx context.Context, ref w.ExternalRef, dest *externalDelivery, route w.ExternalDeliveryRoute) {
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		if t, ok := s.todoNow(string(dest.Target.ID)); ok && taskOpen(t) {
-			if r := s.resolveLatestBoundAgent(ctx, t); r.found && r.session.Status != proto.StatusOffline && r.session.ReadOnlyReason != "stopped" {
+		t, ok := s.todoNow(string(dest.Target.ID))
+		parked := t.Supervision != nil && t.Supervision.State == reviewParked
+		if ok && taskOpen(t) && taskapp.DirectExternalAgent(ref, route, parked) {
+			if r := s.resolveLatestBoundAgent(ctx, t, taskapp.LiveExternalAgent); r.found {
 				dest.Method, dest.Machine, dest.Session = "session", r.session.MachineID, r.session.SessionID
 				return
 			}
-		}
-	} else if d, ok := s.externalDirection(ctx, dest.Target); ok && d.Outside != nil && d.Outside.SessionID != "" {
-		if c, found := s.session(ctx, d.Outside.MachineID, d.Outside.SessionID); found &&
-			c.Status != proto.StatusOffline && c.ReadOnlyReason != "stopped" {
-			dest.Method, dest.Machine, dest.Session = "session", d.Outside.MachineID, d.Outside.SessionID
-			return
 		}
 	}
 	s.resolveExternalSupervisor(ctx, dest)
@@ -260,18 +242,35 @@ func (s *Service) resolveExternalRecipient(ctx context.Context, dest *externalDe
 
 func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalDelivery) {
 	dest.Method, dest.Machine, dest.Session = "feed", "", ""
-	if dest.Target.Kind == w.ExternalTargetTodo {
-		if t, ok := s.todoNow(string(dest.Target.ID)); ok && taskOpen(t) {
-			dest.Machine, dest.Session = s.resolveFallbackSupervisorConversation(ctx, t)
+	here := s.settings(ctx)
+	supervisor := here.Main
+	target := dest.Target
+	if target.Kind == w.ExternalTargetTodo {
+		t, ok := s.todoNow(string(target.ID))
+		if !ok || !taskOpen(t) {
+			return
 		}
-	} else if d, ok := s.externalDirection(ctx, dest.Target); ok && d.Outside == nil {
-		dest.Machine, dest.Session = d.MachineID, string(dest.Target.ID)
-		if dest.Machine == "" {
-			dest.Machine = s.settings(ctx).MachineID
+		if t.Supervision != nil && t.Supervision.Supervisor != "" {
+			id := t.Supervision.Supervisor
+			if c, ok := s.session(ctx, s.directionMachine(ctx, here, id), id); ok && c.Assistant {
+				supervisor = id
+			}
+		}
+		target.ID = w.ExternalTargetID(t.DirectionID)
+		if id, _, found := s.directionForTodo(ctx, t); found {
+			target.ID = w.ExternalTargetID(id)
 		}
 	}
-	if dest.Machine != "" && dest.Session != "" {
-		dest.Method = "relay"
+	if target.ID != "" {
+		if d, ok := s.externalDirection(ctx, target); ok && d.Outside == nil {
+			supervisor = string(target.ID)
+		}
+	}
+	if supervisor != "" {
+		dest.Machine, dest.Session = s.directionMachine(ctx, here, supervisor), supervisor
+		if dest.Machine != "" {
+			dest.Method = "relay"
+		}
 	}
 }
 
@@ -370,17 +369,18 @@ func (s *Service) offerExternalTodo(ctx context.Context, work w.ExternalInboxWor
 	return nil
 }
 
-func (s *Service) foldExternalChatter(ctx context.Context, work w.ExternalInboxWork) error {
+func (s *Service) classifyExternalInbox(ctx context.Context, work w.ExternalInboxWork, tier string) error {
 	b := &s.inbox
 	b.mu.Lock()
 	it := b.items[string(work.InboxID)]
-	if it == nil || !it.open() || it.ExternalRouteOf != work.Cursor || it.Last != work.Cursor ||
+	if work.SharedCursor || it == nil || !it.open() || it.ExternalRouteOf != work.Cursor || it.Last != work.Cursor ||
 		it.handled() || currentSuggestion(it) != nil {
 		b.mu.Unlock()
 		return nil
 	}
 	w := beginWrite(it)
-	it.Tier = TierNoise
+	it.Tier, it.TriagedAt, it.TriagedBy, it.TriageRev, it.Reason = tier, it.Last, "model", inboxTriageRev, ""
+	it.Urgent = it.Urgent && tier == TierAction
 	b.noteTriaged(it)
 	b.settle(w)
 	b.mu.Unlock()
@@ -391,6 +391,21 @@ func (s *Service) foldExternalChatter(ctx context.Context, work w.ExternalInboxW
 }
 
 func (s *Service) renderExternalUpdate(ctx context.Context, work w.ExternalInboxEvent) string {
+	return s.renderExternalUpdateBody(ctx, work, externalUpdateText(work))
+}
+
+func (s *Service) renderExternalUpdateBody(ctx context.Context, work w.ExternalInboxEvent, body string) string {
 	return prompts.RenderExternalInboxUpdate(prompts.ExternalInboxUpdate{Language: answerLanguage(s.hello(ctx).Locale),
-		Event: work.Key, Summary: externalUpdateText(work), URL: work.URL})
+		Event: work.Key, Summary: body, URL: work.URL})
+}
+
+func (s *Service) budgetExternalInboxEvent(ctx context.Context, machine, session, key, status string, work w.ExternalInboxEvent) (string, error) {
+	return s.budgetSystemEvent(ctx, machine, session, externalInboxSystemEvent(key, status, work))
+}
+
+func externalInboxSystemEvent(key, status string, work w.ExternalInboxEvent) systemEvent {
+	return systemEvent{
+		budget: eventExternalBytes, key: key, title: work.Title, source: string(work.Ref.Provider), status: status,
+		link: work.URL, payload: firstNonEmpty(work.Payload, work.Summary),
+	}
 }

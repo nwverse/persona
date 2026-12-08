@@ -18,6 +18,8 @@
   "remind_overdue": "Was due {when}",
   "remind_late": "Meant for {when}",
   "delete_card": "Delete the to-do “{title}”",
+  "delete_batch_card": "Permanently delete {count} to-dos?\n{preview}",
+  "delete_batch_more": "and {count} more",
   "complete_card": "Mark the task “{title}” done (its agents are closed once they are idle)",
   "reopen_card": "Reopen the task “{title}”",
   "supervision_needs_deployment": "Merged; deployment and live verification still required",
@@ -33,5 +35,6 @@
   "reorganize_requires_v2": "Turn on New To-dos & Tasks in Labs to reorganize to-dos.",
   "topology_changed": "The to-do changed. Refresh your to-dos and try again.",
   "workspace_parent_required": "Choose a parent task.",
-  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again."
+  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again.",
+  "outside_decision_pending": "Answer this decision before closing or deleting it."
 }

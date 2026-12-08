@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func TestWorkGuideFreshChatSettings(t *testing.T) {
@@ -59,8 +61,7 @@ func TestWorkGuideFreshChatSettings(t *testing.T) {
 		if present != enabled {
 			t.Fatalf("unexpected native guide selection %t", present)
 		}
-		views, ok := p["views_guide_md"].(string)
-		if !ok || !strings.Contains(full, `"title":"选择方案"`) || strings.Contains(views, `"title":"选择方案"`) ||
+		if views, ok := p["views_guide_md"].(string); !ok || len(wire.AssistantViewBlocks(full)) != 1 || len(wire.AssistantViewBlocks(views)) != 0 ||
 			strings.Contains(views, "persona-work") != enabled || strings.Contains(views, "concern_report") == enabled {
 			t.Fatal("the views guide or its legacy fallback did not match the available skills")
 		}
@@ -70,7 +71,7 @@ func TestWorkGuideFreshChatSettings(t *testing.T) {
 					t.Errorf("procedure %s", migrated)
 				}
 			}
-			if !strings.Contains(short, `"title":"选择方案"`) || !strings.Contains(short, "persona-work") {
+			if len(wire.AssistantViewBlocks(short)) != 1 || !strings.Contains(short, "persona-work") {
 				t.Error("work and views fallbacks are not independently selectable")
 			}
 			if len(short) >= len(full) {
@@ -91,8 +92,8 @@ func TestWorkGuidePrepareTracksToolAvailability(t *testing.T) {
 			f, st := newFakeHub().withMachine(), &memStore{}
 			s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off}))
 			ctx := t.Context()
-			for _, state := range []uint8{tasksKernelDisabled, tasksKernelEnabled, tasksKernelDisabled} {
-				setSettings(t, s, func(v *Settings) { v.TasksKernel = tasksKernelSetting{state: state} })
+			for _, state := range []uint8{labsOff, labsOn, labsOff} {
+				setSettings(t, s, func(v *Settings) { v.TasksKernel = labsPreference{state: state} })
 				if _, wrote, err := s.prepareSpaceIf(ctx, "server", "", true); err != nil || !wrote {
 					t.Fatalf("prepare after tool availability changed: wrote %t, %v", wrote, err)
 				}

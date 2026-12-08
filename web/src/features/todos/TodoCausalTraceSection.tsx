@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { safeWebURL } from "../../lib/format";
-import { fetchTodoCausalTrace, type TodoCausalTraceEvent } from "../../lib/todos";
+import type { TodoCausalTraceEvent } from "../../lib/todos";
+import { fetchTodoCausalTrace } from "./detail/todo-history";
 import { Button, cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
@@ -23,6 +24,7 @@ function categoryLabel(category: string): string {
     case "recovery":
       return t("todos.causal_trace_cat_recovery");
     case "review":
+    case "supervision":
       return t("todos.causal_trace_cat_review");
     case "pr":
       return t("todos.causal_trace_cat_pr");
@@ -107,7 +109,7 @@ export function TodoCausalTraceSection({
   return (
     <section
       data-testid="todo-causal-trace"
-      aria-label={t("todos.causal_trace_title")}
+      aria-label={t("todo-journey.raw_audit_title")}
       className={cx(compact ? "" : "mt-6", "rounded-control border border-line bg-canvas")}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">
@@ -124,7 +126,7 @@ export function TodoCausalTraceSection({
             stroke={2.2}
             className={cx("shrink-0 text-ink-3 transition-transform", expanded ? "" : "-rotate-90")}
           />
-          <span className="truncate">{t("todos.causal_trace_title")}</span>
+          <span className="truncate">{t("todo-journey.raw_audit_title")}</span>
           {events !== null && (
             <span
               data-testid="todo-causal-trace-count"

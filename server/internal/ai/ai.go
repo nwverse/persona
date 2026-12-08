@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -35,12 +36,13 @@ var errNotConfigured = errors.New("还没有能直接调用的模型：在 设�
 func IsNotConfigured(err error) bool { return errors.Is(err, errNotConfigured) }
 
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	resolve  func(context.Context) (*Client, error)
-	run      func(context.Context, Request) (Reply, error)
-	onResult func(Reply, error)
-	onPanic  func()
+	cfg          Config
+	http         *http.Client
+	resolve      func(context.Context) (*Client, error)
+	run          func(context.Context, Request) (Reply, error)
+	onResult     func(Reply, error)
+	onCallResult func(Reply, error, bool)
+	onPanic      func()
 }
 
 // NewResolved resolves the execution configuration at the start of every request.
@@ -55,6 +57,14 @@ func (c *Client) Config() Config { return c.cfg }
 func (c *Client) WithResult(report func(Reply, error)) *Client {
 	copied := *c
 	copied.onResult = report
+	return &copied
+}
+
+// WithCallResult returns a client that reports each completed Chat call along with
+// whether ctx entered Chat with a short timeout budget (ShortTimeoutBudget).
+func (c *Client) WithCallResult(report func(reply Reply, err error, shortBudget bool)) *Client {
+	copied := *c
+	copied.onCallResult = report
 	return &copied
 }
 
@@ -102,6 +112,7 @@ func checkRedirectHeaders(req *http.Request, via []*http.Request, headers map[st
 		req.Header.Del("Authorization")
 		req.Header.Del("Proxy-Authorization")
 		req.Header.Del("X-Api-Key")
+		req.Header.Del("X-Goog-Api-Key")
 		req.Header.Del("Cookie")
 		req.Header.Del("Cookie2")
 		req.Header.Set("User-Agent", modelhttp.UserAgent())
@@ -188,6 +199,44 @@ const (
 	RoleAssistant = "assistant"
 )
 
+// Supported inline image MIME types for ContentPart.
+const (
+	ImageMIMEJPEG = "image/jpeg"
+	ImageMIMEPNG  = "image/png"
+	ImageMIMEWebP = "image/webp"
+	ImageMIMEGIF  = "image/gif"
+)
+
+// ContentPart is an immutable structured text or inline base64 image block attached to a turn in Request.MessageParts.
+type ContentPart struct {
+	isImage     bool
+	text        string
+	mime        string
+	imageBase64 string
+}
+
+// TextPart creates a plain-text ContentPart.
+func TextPart(text string) ContentPart {
+	return ContentPart{text: text}
+}
+
+// ImagePart creates an inline base64 image ContentPart (mime such as "image/jpeg").
+func ImagePart(mime, imageBase64 string) ContentPart {
+	return ContentPart{isImage: true, mime: mime, imageBase64: imageBase64}
+}
+
+// IsImage reports whether p carries an inline image block.
+func (p ContentPart) IsImage() bool { return p.isImage }
+
+// Text returns the text payload of a text ContentPart.
+func (p ContentPart) Text() string { return p.text }
+
+// MimeType returns the MIME type of an image ContentPart.
+func (p ContentPart) MimeType() string { return p.mime }
+
+// ImageBase64 returns the base64 payload of an image ContentPart.
+func (p ContentPart) ImageBase64() string { return p.imageBase64 }
+
 // Message is one turn of a conversation: the user's, or the model's own earlier answer.
 type Message struct {
 	Role    string `json:"role"`
@@ -196,9 +245,13 @@ type Message struct {
 
 // Request is a conversation to continue: a system prompt and turns that start and end with the user's.
 type Request struct {
-	System    string
-	Messages  []Message
-	MaxTokens int // output limit for Messages and Chat Completions
+	System   string
+	Messages []Message
+	// MessageParts optionally supplies structured multimodal content blocks for Messages[i]. When MessageParts[i]
+	// contains any image block, adapters serialize turn i as multimodal blocks instead of a plain string; text-only
+	// turns keep their exact string wire format.
+	MessageParts [][]ContentPart
+	MaxTokens    int // output limit for Messages and Chat Completions
 	// SessionID optionally scopes session-routed gateways (such as OpenCode Go) across turns; empty falls back to ctx
 	// (WithSessionID) or the client's stable session identifier.
 	SessionID string
@@ -218,6 +271,44 @@ type Request struct {
 	// caller reads Reply.Text. A stream that fails after some text has told that text, so a caller that shows it
 	// must be ready to take it back. It runs on the reading goroutine; a slow callback slows the read.
 	OnText func(text string)
+}
+
+// HasImages reports whether any turn in r carries an inline image block.
+func (r Request) HasImages() bool {
+	for _, parts := range r.MessageParts {
+		if partsHaveImages(parts) {
+			return true
+		}
+	}
+	return false
+}
+
+func partsHaveImages(parts []ContentPart) bool {
+	for _, part := range parts {
+		if part.isImage && part.imageBase64 != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// turnParts returns the structured parts for turn i, or nil when turn i has none.
+func (r Request) turnParts(i int) []ContentPart {
+	if i < 0 || i >= len(r.MessageParts) {
+		return nil
+	}
+	return r.MessageParts[i]
+}
+
+// effectiveTurnParts expands turn i into ordered text/image blocks.
+func effectiveTurnParts(m Message, parts []ContentPart) []ContentPart {
+	if len(parts) == 0 {
+		if m.Content == "" {
+			return nil
+		}
+		return []ContentPart{TextPart(m.Content)}
+	}
+	return parts
 }
 
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
@@ -252,10 +343,14 @@ func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
 			}
 		}()
 	}
+	shortBudget := ShortTimeoutBudget(ctx)
 	reply, err := c.chat(ctx, r)
 	completed = true
 	if c.onResult != nil {
 		c.onResult(reply, err)
+	}
+	if c.onCallResult != nil {
+		c.onCallResult(reply, err, shortBudget)
 	}
 	return reply, err
 }
@@ -313,19 +408,25 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 		}
 	}()
 	var reply Reply
+	var breakdown outputBreakdown
 	var answered bool
 	switch c.cfg.API {
 	case "responses":
 		reply, answered, err = c.respond(ctx, hc, key, r)
 	case "chat":
-		reply, answered, err = c.chatCompletions(ctx, hc, key, r)
+		reply, breakdown, answered, err = c.chatCompletionsWithBreakdown(ctx, hc, key, r)
+	case "gemini":
+		reply, breakdown, answered, err = c.geminiGenerateContentWithBreakdown(ctx, hc, key, r)
 	default:
-		reply, answered, err = c.messages(ctx, hc, key, r)
+		reply, breakdown, answered, err = c.messagesWithBreakdown(ctx, hc, key, r)
 	}
 	err = c.redactError(err, key)
 	returned = true
 	if reply.Model == "" {
 		reply.Model = c.cfg.Model
+	}
+	if err == nil && reply.Truncated {
+		logTruncatedReply(c.cfg.API, reply.Model, r.MaxTokens, r.DisableThinking, reply, breakdown)
 	}
 	return reply, g.done(t, finding(), answered, err)
 }
@@ -413,9 +514,14 @@ func (c *Client) setUserAgent(req *http.Request) {
 // It streams (#4245): a gateway's cap on a non-streamed request's total time (often 120 s) otherwise fails every
 // answer a slow model needs longer for. A server that ignores "stream" and answers one JSON message is read as before.
 func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Request) (reply Reply, answered bool, err error) {
+	reply, _, answered, err = c.messagesWithBreakdown(ctx, hc, key, r)
+	return reply, answered, err
+}
+
+func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key string, r Request) (reply Reply, breakdown outputBreakdown, answered bool, err error) {
 	turns := make([]any, 0, len(r.Messages))
-	for _, m := range r.Messages {
-		turns = append(turns, map[string]any{"role": m.Role, "content": m.Content})
+	for i, m := range r.Messages {
+		turns = append(turns, map[string]any{"role": m.Role, "content": encodeMessagesContent(m, r.turnParts(i))})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
 	effort := messagesEffortForRequest(c.cfg, r)
@@ -427,7 +533,7 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 		body, _ := json.Marshal(bodyMap)
 		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
 		if err != nil {
-			return reply, false, err
+			return reply, breakdown, false, err
 		}
 		c.setCustomHeaders(req)
 		req.Header.Set("content-type", "application/json")
@@ -441,17 +547,17 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 		c.setGatewayHeaders(ctx, req, r)
 		resp, err := hc.Do(req)
 		if err != nil {
-			return reply, false, fmt.Errorf("ai: %w", err)
+			return reply, breakdown, false, fmt.Errorf("ai: %w", err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 			resp.Body.Close()
 			_, hasThinking := bodyMap["thinking"]
 			_, hasOutputConfig := bodyMap["output_config"]
 			// Compatible gateways translating Messages to other backends can reject thinking or output_config with 400.
 			// Strip the rejected fields and retry once, remembering the rejection for later calls. Recognized machine
 			// codes, policy ceilings, and unrelated 400s (such as prompt-too-long) are never retried.
-			if !droppedEffort && (hasThinking || hasOutputConfig) && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw) {
+			if readErr == nil && !droppedEffort && (hasThinking || hasOutputConfig) && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw) {
 				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
 					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
 					droppedEffort = true
@@ -461,15 +567,71 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 					continue
 				}
 			}
-			return reply, false, c.newHTTPError(resp, raw, key)
+			return reply, breakdown, false, c.newHTTPError(resp, raw, key)
 		}
 		defer resp.Body.Close()
 		in := bufio.NewReader(resp.Body)
 		if wholeMessage(in) {
-			return readMessage(in)
+			return readMessageWithBreakdown(in)
 		}
-		return readMessageStreamTo(in, r.OnText)
+		return readMessageStreamWithBreakdown(in, r.OnText)
 	}
+}
+
+// encodeMessagesContent encodes one turn for the Anthropic Messages API: plain string when text-only (preserving
+// exact legacy wire format), or an array of text and base64 image blocks when inline images are present.
+func encodeMessagesContent(m Message, parts []ContentPart) any {
+	if !partsHaveImages(parts) {
+		return m.Content
+	}
+	blocks := make([]any, 0, len(parts))
+	for _, part := range parts {
+		if part.isImage {
+			if part.imageBase64 == "" {
+				continue
+			}
+			blocks = append(blocks, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": part.mime,
+					"data":       part.imageBase64,
+				},
+			})
+			continue
+		}
+		if part.text == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{"type": "text", "text": part.text})
+	}
+	return blocks
+}
+
+// encodeResponsesContent encodes one turn for the OpenAI Responses API: plain string when text-only, or an array of
+// input_text and input_image blocks with data URIs when inline images are present.
+func encodeResponsesContent(m Message, parts []ContentPart) any {
+	if !partsHaveImages(parts) {
+		return m.Content
+	}
+	blocks := make([]any, 0, len(parts))
+	for _, part := range parts {
+		if part.isImage {
+			if part.imageBase64 == "" {
+				continue
+			}
+			blocks = append(blocks, map[string]any{
+				"type":      "input_image",
+				"image_url": "data:" + part.mime + ";base64," + part.imageBase64,
+			})
+			continue
+		}
+		if part.text == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{"type": "input_text", "text": part.text})
+	}
+	return blocks
 }
 
 // wholeMessage says the answer is one JSON message rather than an event stream: its first byte past any white space
@@ -496,6 +658,27 @@ type messageUsage struct {
 	OutputTokens             *int `json:"output_tokens"`
 	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+	ReasoningTokens          *int `json:"reasoning_tokens"`
+	ThinkingTokens           *int `json:"thinking_tokens"`
+	OutputTokensDetails      *struct {
+		ReasoningTokens *int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func (u *messageUsage) reasoningTokens() int {
+	if u == nil {
+		return 0
+	}
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens > 0 {
+		return *u.OutputTokensDetails.ReasoningTokens
+	}
+	if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
+		return *u.ReasoningTokens
+	}
+	if u.ThinkingTokens != nil && *u.ThinkingTokens > 0 {
+		return *u.ThinkingTokens
+	}
+	return 0
 }
 
 // into sets the fields u has on to: message_delta's usage carries the totals so far, of only some fields. A zero
@@ -523,6 +706,9 @@ type responsesUsage struct {
 	InputTokensDetails struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+	OutputTokensDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 func (u *responsesUsage) usage() Usage {
@@ -585,9 +771,14 @@ func streamCut(gotText bool, what string) error {
 
 // readMessage reads a whole Messages API answer (a server that didn't stream).
 func readMessage(body io.Reader) (Reply, bool, error) {
+	reply, _, answered, err := readMessageWithBreakdown(body)
+	return reply, answered, err
+}
+
+func readMessageWithBreakdown(body io.Reader) (Reply, outputBreakdown, bool, error) {
 	raw, err := io.ReadAll(io.LimitReader(body, 4<<20))
 	if err != nil {
-		return Reply{}, true, fmt.Errorf("ai: read response: %w", err)
+		return Reply{}, outputBreakdown{}, true, fmt.Errorf("ai: read response: %w", err)
 	}
 	var out struct {
 		Type    json.RawMessage `json:"type"`
@@ -595,29 +786,41 @@ func readMessage(body io.Reader) (Reply, bool, error) {
 		Message json.RawMessage `json:"message"`
 		Model   string          `json:"model"`
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
 		} `json:"content"`
 		StopReason string          `json:"stop_reason"`
-		Usage      Usage           `json:"usage"`
+		Usage      messageUsage    `json:"usage"`
 		Error      json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Reply{}, true, fmt.Errorf("ai: decode: %w", err)
+		return Reply{}, outputBreakdown{}, true, fmt.Errorf("ai: decode: %w", err)
 	}
 	// An error body sent with 200 (a gateway that ignored "stream" and failed) is the failure it reports.
 	typ := decodeErrorString(out.Type)
 	if kind, code, msg, ok := errorOf(out.Error); typ == "error" || (typ == "" && ok && len(out.Content) == 0) {
 		answered, err := messageFailure(kind, cmp.Or(code, decodeErrorCode(out.Code)), cmp.Or(msg, decodeErrorString(out.Message)))
-		return Reply{}, answered, err
+		return Reply{}, outputBreakdown{}, answered, err
 	}
 	var b strings.Builder
+	var bd outputBreakdown
 	for _, part := range out.Content {
-		if part.Type == "text" {
+		switch part.Type {
+		case "text":
 			b.WriteString(part.Text)
+			bd.answerRunes += utf8.RuneCountInString(part.Text)
+		case "thinking":
+			bd.thinkingRunes += utf8.RuneCountInString(part.Thinking) + utf8.RuneCountInString(part.Text)
 		}
 	}
-	return messageReply(b.String(), out.StopReason, out.Model, out.Usage)
+	var usage Usage
+	out.Usage.into(&usage)
+	if rt := out.Usage.reasoningTokens(); rt > 0 {
+		bd.reportedThinking = rt
+	}
+	reply, answered, err := messageReply(b.String(), out.StopReason, out.Model, usage)
+	return reply, bd, answered, err
 }
 
 // messageReply is the reply of a finished message, or the refusal it was.
@@ -637,6 +840,11 @@ func readMessageStream(body io.Reader) (Reply, bool, error) { return readMessage
 
 // readMessageStreamTo is readMessageStream that tells onText (Request.OnText) each piece of text as it is read.
 func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, error) {
+	reply, _, answered, err := readMessageStreamWithBreakdown(body, onText)
+	return reply, answered, err
+}
+
+func readMessageStreamWithBreakdown(body io.Reader, onText func(string)) (Reply, outputBreakdown, bool, error) {
 	tell := func(text string) {
 		if onText != nil && text != "" {
 			onText(text)
@@ -644,6 +852,7 @@ func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, erro
 	}
 	var (
 		b              strings.Builder
+		bd             outputBreakdown
 		model          string
 		stop           string
 		usage          Usage
@@ -658,12 +867,14 @@ func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, erro
 			// Message is message_start's message, or an error's text where a relay puts it at the top.
 			Message      json.RawMessage `json:"message"`
 			ContentBlock struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
 			} `json:"content_block"`
 			Delta struct {
 				Type       string `json:"type"`
 				Text       string `json:"text"`
+				Thinking   string `json:"thinking"`
 				StopReason string `json:"stop_reason"`
 			} `json:"delta"`
 			Usage *messageUsage   `json:"usage"`
@@ -687,20 +898,34 @@ func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, erro
 			if json.Unmarshal(ev.Message, &m) == nil {
 				model = m.Model
 				m.Usage.into(&usage)
+				if rt := m.Usage.reasoningTokens(); rt > 0 {
+					bd.reportedThinking = rt
+				}
 			}
 		case "content_block_start":
-			if ev.ContentBlock.Type == "text" {
+			switch ev.ContentBlock.Type {
+			case "text":
 				b.WriteString(ev.ContentBlock.Text)
+				bd.answerRunes += utf8.RuneCountInString(ev.ContentBlock.Text)
 				tell(ev.ContentBlock.Text)
+			case "thinking":
+				bd.thinkingRunes += utf8.RuneCountInString(ev.ContentBlock.Thinking) + utf8.RuneCountInString(ev.ContentBlock.Text)
 			}
 		case "content_block_delta":
-			if ev.Delta.Type == "text_delta" {
+			switch ev.Delta.Type {
+			case "text_delta":
 				b.WriteString(ev.Delta.Text)
+				bd.answerRunes += utf8.RuneCountInString(ev.Delta.Text)
 				tell(ev.Delta.Text)
+			case "thinking_delta":
+				bd.thinkingRunes += utf8.RuneCountInString(ev.Delta.Thinking) + utf8.RuneCountInString(ev.Delta.Text)
 			}
 		case "message_delta":
 			stop = cmp.Or(ev.Delta.StopReason, stop)
 			ev.Usage.into(&usage)
+			if rt := ev.Usage.reasoningTokens(); rt > 0 {
+				bd.reportedThinking = rt
+			}
 		case "message_stop":
 			stopped = true
 			return true
@@ -716,15 +941,16 @@ func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, erro
 	if err != nil {
 		// The stream was cut while reading (deadline, reset, EOF): keep the usage message_start/message_delta already
 		// reported, so a long reply cut off here is not metered as zero tokens. No answer text is returned with the error.
-		return Reply{Model: model, Usage: usage}, true, fmt.Errorf("ai: read stream: %w", err)
+		return Reply{Model: model, Usage: usage}, bd, true, fmt.Errorf("ai: read stream: %w", err)
 	}
 	if failed != nil {
-		return Reply{}, failedAnswered, failed
+		return Reply{}, bd, failedAnswered, failed
 	}
 	if !stopped && stop == "" {
-		return Reply{}, true, streamCut(b.Len() > 0, "message")
+		return Reply{}, bd, true, streamCut(b.Len() > 0, "message")
 	}
-	return messageReply(b.String(), stop, model, usage)
+	reply, answered, err := messageReply(b.String(), stop, model, usage)
+	return reply, bd, answered, err
 }
 
 // messagesThinkingDisabledUnsupported reports models whose Messages API rejects thinking.disabled. Match the ID
@@ -746,21 +972,22 @@ func DisabledThinking() map[string]any { return map[string]any{"type": "disabled
 // ApplyReasoningEffort keeps connection probes and runtime calls on the same wire format.
 // False means this protocol cannot express the requested effort; Chat and Responses validate model-specific levels upstream.
 func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
-	if effort == "" {
+	trimmed := strings.TrimSpace(effort)
+	if trimmed == "" {
 		return true
 	}
-	normalized := strings.ToLower(strings.TrimSpace(effort))
+	normalized := strings.ToLower(trimmed)
 	switch api {
 	case "chat":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning_effort"] = effort
+		body["reasoning_effort"] = trimmed
 	case "responses":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning"] = map[string]any{"effort": effort}
+		body["reasoning"] = map[string]any{"effort": trimmed}
 	default:
 		switch normalized {
 		case "off", "none", "disabled":
@@ -770,15 +997,11 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 				body["output_config"] = map[string]any{"effort": "low"}
 			case messagesThinkingDisabledUnsupported(model):
 				body["output_config"] = map[string]any{"effort": "low"}
-			case MessagesClaudeModel(model):
-				body["thinking"] = DisabledThinking()
 			default:
-				// Non-Claude models behind an Anthropic-compatible gateway often reject thinking.disabled
-				// (e.g. translating it to reasoning_effort="none" on models that only allow low..max).
-				// Omit thinking/output_config unless the caller resolved a model-supported lowest level.
+				body["thinking"] = DisabledThinking()
 			}
 		case "low", "medium", "high", "xhigh", "max":
-			body["output_config"] = map[string]any{"effort": effort}
+			body["output_config"] = map[string]any{"effort": normalized}
 		default:
 			return false
 		}
@@ -793,36 +1016,49 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 // wrapping io.ErrUnexpectedEOF, not a short reply.
 func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Request) (reply Reply, answered bool, err error) {
 	input := []any{map[string]any{"role": "developer", "content": r.System}}
-	for _, m := range r.Messages {
-		input = append(input, map[string]any{"role": m.Role, "content": m.Content})
+	for i, m := range r.Messages {
+		input = append(input, map[string]any{"role": m.Role, "content": encodeResponsesContent(m, r.turnParts(i))})
 	}
 	req := map[string]any{"model": c.cfg.Model, "store": false, "stream": true, "input": input}
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
+	effort := ""
 	if !c.cfg.ModelNoEffort {
-		ApplyReasoningEffort(req, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+		ApplyReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
-	body, _ := json.Marshal(req)
-	hreq, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
-	}
-	c.setCustomHeaders(hreq)
-	hreq.Header.Set("content-type", "application/json")
-	hreq.Header.Set("accept", "text/event-stream")
-	hreq.Header.Set("authorization", "Bearer "+key)
-	c.setGatewayHeaders(ctx, hreq, r)
-	resp, err := hc.Do(hreq)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	var resp *http.Response
+	for {
+		body, _ := json.Marshal(req)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(hreq)
+		hreq.Header.Set("content-type", "application/json")
+		hreq.Header.Set("accept", "text/event-stream")
+		hreq.Header.Set("authorization", "Bearer "+key)
+		c.setGatewayHeaders(ctx, hreq, r)
+		resp, err = hc.Do(hreq)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && ResponsesRejectsOff(raw, effort) {
+			delete(req, "reasoning")
+			effort = "" // a second rejection is final
+			continue
+		}
 		return reply, false, c.newHTTPError(resp, raw, key)
 	}
+	defer resp.Body.Close()
 	var b strings.Builder
+	var bd outputBreakdown
 	refused := false // a refusal content part came: the model declined, whatever else the stream says
 	// partial keeps the model/usage any event has already reported, for the read-error return below.
 	var partial Reply
@@ -862,6 +1098,9 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		}
 		if ev.Response.Usage != nil {
 			partial.Usage = ev.Response.Usage.usage()
+			if rt := ev.Response.Usage.OutputTokensDetails.ReasoningTokens; rt > 0 {
+				bd.reportedThinking = rt
+			}
 		}
 		finished := func() Reply {
 			return Reply{Text: b.String(), Model: ev.Response.Model, Usage: ev.Response.Usage.usage()}
@@ -880,9 +1119,12 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		switch eventType {
 		case "response.output_text.delta":
 			b.WriteString(ev.Delta)
+			bd.answerRunes += utf8.RuneCountInString(ev.Delta)
 			if r.OnText != nil && ev.Delta != "" {
 				r.OnText(ev.Delta)
 			}
+		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.reasoning.delta":
+			bd.thinkingRunes += utf8.RuneCountInString(ev.Delta)
 		case "response.refusal.delta", "response.refusal.done":
 			refused = true
 		case "response.content_part.added", "response.content_part.done":
@@ -906,6 +1148,10 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 				}
 				reply = finished()
 				return Reply{Model: reply.Model, Usage: reply.Usage}, true, &RefusalError{StopReason: reason}
+			}
+			if reason == "max_output_tokens" {
+				fin := finished()
+				logTruncatedReply("responses", cmp.Or(fin.Model, c.cfg.Model), r.MaxTokens, r.DisableThinking, fin, bd)
 			}
 			code, msg := failureDetails()
 			return reply, true, streamFailureError(eventType, code, msg)
@@ -944,6 +1190,17 @@ func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int
 		System:    system,
 		Messages:  []Message{{Role: RoleUser, Content: user}},
 		MaxTokens: maxTokens,
+	}, out)
+}
+
+// JSONMaxNoThinking is JSONMax with extended thinking disabled so structured writers spend their full MaxTokens budget
+// on the JSON answer instead of reasoning blocks.
+func (c *Client) JSONMaxNoThinking(ctx context.Context, system, user string, maxTokens int, out any) error {
+	return c.JSONRequest(ctx, Request{
+		System:          system,
+		Messages:        []Message{{Role: RoleUser, Content: user}},
+		MaxTokens:       maxTokens,
+		DisableThinking: true,
 	}, out)
 }
 

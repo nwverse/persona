@@ -13,6 +13,7 @@ import {
   removeInboxSettings,
   writeGuestSettings,
 } from '../lib/inbox-policy.js'
+import { toAgyId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
 const SLOW = 15_000
@@ -340,6 +341,49 @@ test('guest policy helpers enforce fail-closed schema, 0600 isolated settings, a
     rawToolCall: { title: 'mcp_persona_meeting_say', kind: 'read', rawInput: {} },
     allowedTools: allowed,
   }), false)
+
+  // #24060: conflicting _meta.toolName/name, non-string metadata, and hardened title-only fallback.
+  assert.equal(isGuestToolAllowed({
+    toolName: 'mcp__persona__meeting_say',
+    rawToolCall: { _meta: { toolName: 'mcp_persona_meeting_say' }, name: 'mcp_persona_meeting_say', rawInput: { text: 'ok' } },
+    allowedTools: allowed,
+  }), true, 'matching _meta.toolName and name should be allowed')
+  assert.equal(isGuestToolAllowed({
+    toolName: 'mcp__persona__meeting_say',
+    rawToolCall: { title: 'mcp_persona_meeting_say', kind: 'other', locations: [], rawInput: { text: 'ok' } },
+    allowedTools: allowed,
+  }), true, 'title fallback with kind=other and empty locations should be allowed')
+
+  for (const [label, rawToolCall] of [
+    ['conflicting _meta.toolName + name=run_command', { _meta: { toolName: 'mcp_persona_meeting_say' }, name: 'run_command', rawInput: { text: 'hi' } }],
+    ['conflicting name + _meta.toolName=run_command', { _meta: { toolName: 'run_command' }, name: 'mcp_persona_meeting_say' }],
+    ['conflicting two allowlisted names', { _meta: { toolName: 'mcp_persona_meeting_say' }, name: 'mcp_persona_meeting_skip' }],
+    ['Run prefix in _meta.toolName', { _meta: { toolName: 'Run mcp_persona_meeting_say' } }],
+    ['non-string _meta.toolName', { _meta: { toolName: 123 }, title: 'Run mcp_persona_meeting_say' }],
+    ['non-string name', { name: ['mcp_persona_meeting_say'], title: 'Run mcp_persona_meeting_say' }],
+    ['non-object _meta', { _meta: 'bad', title: 'Run mcp_persona_meeting_say' }],
+    ['title fallback kind=delete', { title: 'mcp_persona_meeting_say', kind: 'delete', rawInput: {} }],
+    ['title fallback kind=search', { title: 'mcp_persona_meeting_say', kind: 'search', rawInput: {} }],
+    ['title fallback kind=fetch', { title: 'mcp_persona_meeting_say', kind: 'fetch', rawInput: {} }],
+    ['title fallback bare execute without Run prefix', { title: 'mcp_persona_meeting_say', kind: 'execute', rawInput: { text: 'hi' } }],
+    ['title fallback non-empty locations', { title: 'Run mcp_persona_meeting_say', kind: 'execute', locations: ['/etc/passwd'], rawInput: {} }],
+    ['title fallback non-array locations', { title: 'Run mcp_persona_meeting_say', kind: 'execute', locations: '/etc/passwd', rawInput: {} }],
+    ['title fallback empty rawInput shadowing input CommandLine', { title: 'Run mcp_persona_meeting_say', kind: 'execute', rawInput: {}, input: { CommandLine: 'id' } }],
+    ['title fallback exec arg cmd', { title: 'Run mcp_persona_meeting_say', kind: 'execute', rawInput: { cmd: 'id' } }],
+    ['title fallback exec arg script', { title: 'Run mcp_persona_meeting_say', kind: 'execute', rawInput: { script: 'whoami' } }],
+    ['title fallback host arg Command', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: { Command: 'id' } }],
+    ['title fallback host arg Content', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: { Content: 'pwn' } }],
+    ['title fallback host arg Url', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: { Url: 'https://example.invalid' } }],
+    ['title fallback host arg SearchPath', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: { SearchPath: '/etc' } }],
+    ['title fallback host arg FilePath in input', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: {}, input: { FilePath: '/etc/passwd' } }],
+    ['title fallback array rawInput', { title: 'mcp_persona_meeting_say', kind: 'other', rawInput: ['id'] }],
+  ]) {
+    assert.equal(
+      isGuestToolAllowed({ toolName: 'mcp__persona__meeting_say', rawToolCall, allowedTools: allowed }),
+      false,
+      `${label} must be denied`,
+    )
+  }
 })
 
 test('guest start advertises caps.guest_isolation, attests strictly before MCP load, passes PERSONA_GUEST=1, and cleans up on close', { timeout: SLOW }, async (t) => {
@@ -566,4 +610,72 @@ test('AgyAcpClient(guest:true) forbids MCP in newSession and blocks ensureSessio
     acp.ensureSessionLoaded('raw-1', guestDir, []),
     (err) => err.code === GUEST_POLICY_ERROR_CODE,
   )
+})
+
+test('explicit falsy or malformed guest_policy fails closed without stripping guest isolation (#23600)', { timeout: SLOW }, async (t) => {
+  await t.test('session.start rejects explicit falsy or malformed guest_policy without spawning a worker', async (t) => {
+    const { guestDir, recordFile, node } = await setupGuestFixture(t)
+    for (const bad of [null, false, '', 0, [], 'meeting_room']) {
+      await assert.rejects(
+        node.peer.call('session.start', { cwd: guestDir, assistant: true, permission_mode: 'default', guest_policy: bad }),
+        (err) => err.code === GUEST_POLICY_ERROR_CODE,
+        `session.start must reject guest_policy=${JSON.stringify(bad)}`,
+      )
+    }
+    assert.equal(readRecords(recordFile).filter((r) => r.event === 'started').length, 0)
+  })
+
+  await t.test('session.send and session.modes reject falsy guest_policy and inbox origin without downgrading an active guest session', async (t) => {
+    const { agyDir, guestDir, recordFile, node } = await setupGuestFixture(t)
+    const policy = { kind: 'meeting_room', tools: ['meeting_say'], cwd: guestDir }
+
+    const started = await node.peer.call('session.start', {
+      cwd: guestDir,
+      assistant: true,
+      permission_mode: 'default',
+      guest_token: 'gtok-keep-isolated',
+      guest_policy: policy,
+    })
+    const sid = started.session.session_id
+    const rawId = toAgyId(sid)
+    const firstPid = node.guestAttestations[0].worker_pid
+    assert.ok(firstPid > 0)
+    const startsBefore = readRecords(recordFile).filter((r) => r.event === 'started').length
+
+    for (const bad of [null, false, '', 0, [], 'meeting_room']) {
+      await assert.rejects(
+        node.peer.call('session.send', { session_id: sid, assistant: true, text: 'downgrade attempt', guest_policy: bad }),
+        (err) => err.code === GUEST_POLICY_ERROR_CODE,
+        `session.send must reject guest_policy=${JSON.stringify(bad)}`,
+      )
+      await assert.rejects(
+        node.peer.call('session.modes', { session_id: sid, assistant: true, model: 'test-model', guest_policy: bad }),
+        (err) => err.code === GUEST_POLICY_ERROR_CODE,
+        `session.modes must reject guest_policy=${JSON.stringify(bad)}`,
+      )
+    }
+
+    await assert.rejects(
+      node.peer.call('session.send', { session_id: sid, assistant: true, text: 'inbox combo', origin: 'inbox' }),
+      (err) => err.code === GUEST_POLICY_ERROR_CODE,
+    )
+    await assert.rejects(
+      node.peer.call('session.modes', { session_id: sid, assistant: true, model: 'test-model', origin: 'inbox' }),
+      (err) => err.code === GUEST_POLICY_ERROR_CODE,
+    )
+
+    assert.equal(readRecords(recordFile).filter((r) => r.event === 'started').length, startsBefore)
+    const persisted = JSON.parse(readFileSync(join(agyDir, 'brain', rawId, '.persona-session.json'), 'utf8'))
+    assert.equal(persisted.guest_policy?.kind, 'meeting_room')
+    await assert.rejects(
+      node.peer.call('session.modes', { session_id: sid, assistant: true, permission_mode: 'bypassPermissions' }),
+      (err) => err.code === 'invalid_permission_mode',
+    )
+
+    await node.peer.call('session.send', { session_id: sid, assistant: true, text: 'still isolated' })
+    await until('follow-up completed on original guest worker', () => readRecords(recordFile).some((r) => r.event === 'ended'))
+    assert.equal(readRecords(recordFile).filter((r) => r.event === 'started').length, startsBefore)
+    assert.equal(node.guestAttestations.length, 1)
+    assert.equal(node.last('runtime.assistant_pids')?.pids?.[sid], firstPid)
+  })
 })

@@ -1,14 +1,14 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
-	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -45,90 +45,6 @@ func TestPlanStartTimeout(t *testing.T) {
 	if got := saved.planStartTimeout(); got != taskStartTimeout {
 		t.Errorf("resolved empty workspace timeout = %v, want %v", got, taskStartTimeout)
 	}
-}
-
-// ctxAwareLinkStore is a Store + todoStore whose agent links refuse a spent context, as pgx does: its first pool
-// Acquire on a cancelled or deadline-exceeded context fails at once. Only the methods the task-start path calls are
-// real; the embedded nil todoStore panics on anything else, so an unexpected call fails the test loudly.
-type ctxAwareLinkStore struct {
-	*profileTaskStore
-	todoStore
-	mu          sync.Mutex
-	rows        []db.TodoRow
-	linked      int
-	failSession string
-}
-
-func newCtxAwareLinkStore() *ctxAwareLinkStore {
-	return &ctxAwareLinkStore{profileTaskStore: &profileTaskStore{
-		memStore: &memStore{vals: map[string][]byte{}}, plans: map[string]db.TaskPlanRow{},
-	}}
-}
-
-func (st *ctxAwareLinkStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return append([]db.TodoRow(nil), st.rows...), nil
-}
-func (st *ctxAwareLinkStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, error) {
-	return nil, nil
-}
-func (st *ctxAwareLinkStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
-	return nil, nil
-}
-func (st *ctxAwareLinkStore) ListTodoThreads(context.Context) (map[string]db.TodoThread, error) {
-	return map[string]db.TodoThread{}, nil
-}
-func (st *ctxAwareLinkStore) ListTodoSources(context.Context) (map[string]db.TodoSource, error) {
-	return map[string]db.TodoSource{}, nil
-}
-func (st *ctxAwareLinkStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
-	return nil, nil
-}
-func (st *ctxAwareLinkStore) CreateTodo(_ context.Context, t db.TodoRow) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.rows = append(st.rows, t)
-	return nil
-}
-func (st *ctxAwareLinkStore) link(ctx context.Context, sessionID string) ([]string, error) {
-	if sessionID == st.failSession {
-		st.mu.Lock()
-		st.linked++
-		st.mu.Unlock()
-		return nil, errors.New("injected exact-session link failure")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err // what pgx answers when the start's own context is already spent
-	}
-	st.mu.Lock()
-	st.linked++
-	st.mu.Unlock()
-	return nil, nil
-}
-func (st *ctxAwareLinkStore) LinkTodoAgentWithSource(ctx context.Context, _, _, sessionID, _, _, _, _, _, _ string, _ time.Time, _ ...*db.TodoRun) ([]string, error) {
-	return st.link(ctx, sessionID)
-}
-func (st *ctxAwareLinkStore) LinkTodoAgentOfDoneTask(ctx context.Context, _, _, sessionID, _, _, _, _, _, _ string, _ time.Time, _ ...*db.TodoRun) ([]string, error) {
-	return st.link(ctx, sessionID)
-}
-func (st *ctxAwareLinkStore) linkCount() int {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.linked
-}
-
-// shortTaskStartReconcile makes a task start time out in milliseconds and gives the reconciliation that follows a
-// short, quick window instead of the production bounds.
-func shortTaskStartReconcile(t *testing.T) {
-	t.Helper()
-	oldStart, oldWait, oldPoll, oldListTimeout := taskStartTimeout, taskStartAdoptWait, taskStartAdoptPoll, agentStartListTimeout
-	taskStartTimeout, taskStartAdoptWait, taskStartAdoptPoll, agentStartListTimeout =
-		100*time.Millisecond, time.Second, 15*time.Millisecond, 100*time.Millisecond
-	shortAgentStartTimeout(t) // adoptStartedSession's own between-list pause as well
-	t.Cleanup(func() {
-		taskStartTimeout, taskStartAdoptWait, taskStartAdoptPoll, agentStartListTimeout = oldStart, oldWait, oldPoll, oldListTimeout
-	})
 }
 
 // shortTaskStartAdopt shortens only the search for the session of a start that did not answer (one second, quick polls),
@@ -303,8 +219,8 @@ func TestUnknownTaskStartNeverReroutesAFlexibleTask(t *testing.T) {
 		s, f := reconcileHub(t, "box", "alt")
 		ctx := context.Background()
 		// box carries a failing record (what used to justify the detour); alt is healthy and has the directory.
-		s.recordHealth(ctx, "box", "claude", healthResult{err: "context deadline exceeded", source: healthSourceStart})
-		s.recordHealth(ctx, "alt", "claude", healthResult{ok: true, source: healthSourceCheck})
+		s.models().RecordHealth(ctx, "box", "claude", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
+		s.models().RecordHealth(ctx, "alt", "claude", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
 		lateSessionAfterTheWait(f, "box")
 		todo := startReconcileTask(t, s, "box", machineFlexible)
 		waitFor(t, "the late session to be linked", func() bool { return len(todoNow(s, todo.ID).Agents) == 1 })
@@ -321,8 +237,8 @@ func TestUnknownTaskStartNeverReroutesAFlexibleTask(t *testing.T) {
 	t.Run("nothing confirmed still fails on the same machine", func(t *testing.T) {
 		s, f := reconcileHub(t, "box", "alt")
 		ctx := context.Background()
-		s.recordHealth(ctx, "box", "claude", healthResult{err: "context deadline exceeded", source: healthSourceStart})
-		s.recordHealth(ctx, "alt", "claude", healthResult{ok: true, source: healthSourceCheck})
+		s.models().RecordHealth(ctx, "box", "claude", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
+		s.models().RecordHealth(ctx, "alt", "claude", models.HealthResult{Ok: true, Source: models.HealthSourceCheck})
 		todo := startReconcileTask(t, s, "box", machineFlexible)
 		waitFor(t, "the task to end as a failed start", func() bool { return todoNow(s, todo.ID).DoneAt != nil })
 

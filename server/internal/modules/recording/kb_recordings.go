@@ -28,6 +28,28 @@ const maxTitleBody = 4 << 10
 // maxPhoneDays is the longest days GET /api/v1/recordings says: phones take 1–365 there (#16412).
 const maxPhoneDays = 365
 
+// backgroundFromRequest runs fn after a request returns. Request cancellation does not interrupt it, but module shutdown
+// does, and Recordings.Wait does not return until it ends. A second tracked goroutine propagates module cancellation and
+// also ends when fn completes, so neither the worker nor its cancellation watcher can escape the shutdown barrier.
+func (s *Recordings) backgroundFromRequest(request context.Context, fn func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(request))
+	runCtx := s.runCtx()
+	s.hubTr.wg.Add(2)
+	go func() {
+		defer s.hubTr.wg.Done()
+		defer cancel()
+		fn(ctx)
+	}()
+	go func() {
+		defer s.hubTr.wg.Done()
+		select {
+		case <-runCtx.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+}
+
 func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
 	s.handle("PUT /api/v1/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var u recordingwire.RecordingUpload
@@ -47,14 +69,7 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 		if e == nil {
 			return
 		}
-		meeting := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(recordingwire.RecordingMeeting))
-		if meeting {
-			// Whether hub transcription is ready is read under the knowledge base's locks (the first upload naming the
-			// hub), as it stands: probed here first, and waited for while no answer stands (the choice just changed),
-			// so a probe in flight never makes a ready hub look unavailable.
-			s.transcriptionReadyAwait()
-		}
-		put, err := writersOf(e).PutRecording(r.PathValue("id"), u, time.Now())
+		put, err := s.putKBRecording(e, r.PathValue("id"), u)
 		status := put.Status
 		var full recordingwire.DayFullError
 		switch {
@@ -75,11 +90,8 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 			return
 		}
 		id, _ := recordingwire.RecordingID(r.PathValue("id"))
+		meeting := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(recordingwire.RecordingMeeting))
 		day := dayUpload(u)
-		if status == recordingwire.RecordingStored && (u.Complete || day || put.TitleDue) {
-			// its summary and minutes now, not at the next round; a day's recap repaired or final; its live title (#8873)
-			s.kbWake()
-		}
 		// The role in effect, always (an older manager leaves it out, so the phone stops attending), and what was
 		// wrong with the upload's attendance fields, which never fail it.
 		out := map[string]any{"id": id, "revision": u.Revision, "status": status, "attendance": put.Attendance}
@@ -92,6 +104,9 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 		if put.AttendanceProblem != "" {
 			out["attendance_problem"] = put.AttendanceProblem
 		}
+		if put.Stopped { // the hub ended this meeting (meeting_stop.go): the recorder stops now
+			out["stop"] = true
+		}
 		// The transcription mode in effect (meeting_transcribe.go): on every meeting upload, and on another kind that
 		// asked for the hub (not_meeting); only an older manager leaves it out, and the phone then stays on the device.
 		if meeting || put.TranscriptionProblem != "" {
@@ -99,9 +114,6 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 			if put.TranscriptionProblem != "" {
 				out["transcription_problem"] = put.TranscriptionProblem
 			}
-		}
-		if status == recordingwire.RecordingStored && put.Transcription == recordingwire.TranscriptionHub {
-			s.hubUploaded(e, id, put.Segments, u.Complete) // the timeline, the phone's text (as stored), the fallback
 		}
 		if put.Room { // a room meeting (meeting_room.go): its room's state, at least none; only an older manager leaves it out
 			room := &recordingwire.RoomView{State: recordingwire.RoomNone}
@@ -132,7 +144,7 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 			return
 		}
 		if deleted { // its room goes with it (meeting_room.go); the retention pass asks again if the node is away
-			go s.meetingRoomsSweep(context.WithoutCancel(r.Context()), e)
+			s.backgroundFromRequest(r.Context(), func(ctx context.Context) { s.meetingRoomsSweep(ctx, e) })
 			s.hubStop(r.PathValue("id"), codeRecordingDeleted) // its audio socket and job (meeting_transcribe.go)
 		}
 		apierr.WriteJSON(w, map[string]any{"deleted": deleted})

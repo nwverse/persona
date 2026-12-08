@@ -56,8 +56,8 @@ const (
 	// as before the choice existed (#15312); a larger choice raises the cap to itself.
 	memoryExtensionStandingMost = 8192
 	// memoryExtensionStandingCeiling is the largest standing budget there is: the largest of
-	// memoryExtensionStandingOptions.
-	memoryExtensionStandingCeiling = 16384
+	// memoryExtensionStandingOptions (the fourth tier, 32768; H5), capping the owner's choice and stated budget.
+	memoryExtensionStandingCeiling = 32768
 	memoryExtensionHandOffMax      = 1536
 	// memoryAssemblePages bounds how many pages of the ledger an assembly reads, newest first: past them only older
 	// entries are left, which no budget would take before the newer ones.
@@ -94,7 +94,7 @@ type assembled struct {
 func (a assembled) IDs() []string {
 	out := make([]string, 0, len(a.Entries))
 	for _, e := range a.Entries {
-		out = append(out, e.ID)
+		out = append(out, string(e.ID))
 	}
 	return out
 }
@@ -113,7 +113,7 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 			continue
 		}
 		size := len(e.Text)
-		ext := strings.HasPrefix(e.ID, memoryExtensionIDPrefix)
+		ext := strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix)
 		var left *int
 		switch {
 		case f.Role == assembleStanding && ext:
@@ -135,7 +135,7 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 		}
 		out.Entries = append(out.Entries, e)
 		if u.sensitive() {
-			out.Sensitive = append(out.Sensitive, e.ID)
+			out.Sensitive = append(out.Sensitive, string(e.ID))
 		}
 	}
 	slices.Reverse(out.Entries)

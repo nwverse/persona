@@ -142,9 +142,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Advanced options are a fold whose fields mount when it opens: these tests reach into it, so open() opens it. */
+async function openAdvanced() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="new-agent-advanced"] > button[aria-expanded]');
+  if (header?.getAttribute("aria-expanded") === "false") await act(async () => header.click());
+}
+
 async function open() {
   await act(async () => root.render(<NewAgent open onClose={() => {}} />));
   await flush();
+  await openAdvanced();
 }
 
 async function openPanel() {
@@ -185,7 +192,7 @@ describe("New agent's model panel (#5104)", () => {
     wideScreen = wide;
     await open();
     await openPanel();
-    if (wide) act(() => q<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!.click());
+    if (wide) act(() => q<HTMLButtonElement>('[data-panel-launchers] [data-panel-side="agy"]')!.click());
     const providerName = "Antigravity CLI";
     const group = q(`[data-panel-section="provider"][aria-label="${providerName}"]`)!;
     expect(group).not.toBeNull();
@@ -624,7 +631,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     wideScreen = true;
     await open();
     await openPanel();
-    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="codex"]')!.click());
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-launchers] [data-panel-side="codex"]')!.click());
     await flush();
     act(() => row("model:codex\ngpt-5.5").click());
     await flush();
@@ -683,7 +690,7 @@ describe("Codex start speed", () => {
         await customize("model:codex\ngpt-5.5");
       } else {
         await openPanel();
-        act(() => q<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="codex"]')!.click());
+        act(() => q<HTMLButtonElement>('[data-panel-launchers] [data-panel-side="codex"]')!.click());
         await flush();
         act(() => row("model:codex\ngpt-5.5").click());
       }

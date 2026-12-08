@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,48 +9,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// countingRelayStore wraps memStore to count PutSetting calls on relayKey and inspect its serialized size.
-type countingRelayStore struct {
-	*memStore
-	cntMu      sync.Mutex
-	relayWrite int
-}
-
-func newCountingRelayStore() *countingRelayStore {
-	return &countingRelayStore{memStore: &memStore{}}
-}
-
-func (c *countingRelayStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey {
-		c.cntMu.Lock()
-		c.relayWrite++
-		c.cntMu.Unlock()
-	}
-	return c.memStore.PutSetting(ctx, key, v)
-}
-
-func (c *countingRelayStore) relayWrites() int {
-	c.cntMu.Lock()
-	defer c.cntMu.Unlock()
-	return c.relayWrite
-}
-
-func (c *countingRelayStore) relayRaw() []byte {
-	c.memStore.mu.Lock()
-	defer c.memStore.mu.Unlock()
-	return slices.Clone(c.memStore.vals[relayKey])
-}
 
 func laterSendsCount(s *Service) int {
 	b := &s.relays
@@ -64,37 +33,6 @@ func storedRelayState(t *testing.T, st Store) relayState {
 		t.Fatalf("read stored relay state: %v", err)
 	}
 	return rs
-}
-
-func requestSendParams(t *testing.T, s *Service, machine, id string, params map[string]any) (map[string]any, error) {
-	t.Helper()
-	b := &BusHub{svc: s, helloed: make(chan struct{})}
-	close(b.helloed)
-	raw, err := json.Marshal(assistantwire.SendParams{
-		MachineID: machine,
-		SessionID: id,
-		Params:    params,
-		Human:     true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := b.request(context.Background(), assistantwire.MethodSendParams, raw)
-	if err != nil {
-		return nil, err
-	}
-	m, _ := out.(map[string]any)
-	got, _ := m["params"].(map[string]any)
-	return got, nil
-}
-
-func snapshotQueuedFor(snap Snapshot, id string) []string {
-	for _, sv := range snap.Sessions {
-		if sv.SessionID == id {
-			return sv.Queued
-		}
-	}
-	return nil
 }
 
 // Sending a user message to a managed assistant conversation carries queued wake:false relays in front as a
@@ -673,7 +611,7 @@ func TestOwnerSendReusedClientMsgIDNonCarryingDoesNotDropQuietRelay(t *testing.T
 		seed.ConversationSent(ctx, ConversationSent{MachineID: "server", SessionID: "conv1", ClientMsgID: "degrade-reuse-1", Outcome: assistantwire.ConversationFailed})
 
 		// Manager restarts during a transient relay read outage; attempt 2 degrades and sends without quiet relays.
-		st.failKey(relayKey, errors.New("transient read failure"))
+		st.FailKey(relayKey, errors.New("transient read failure"))
 		s, f := newQuietServiceOn(t, st)
 		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 		degraded, err := requestSendParams(t, s, "server", "conv1", map[string]any{"text": "Try 2", "client_msg_id": "degrade-reuse-1"})
@@ -682,7 +620,7 @@ func TestOwnerSendReusedClientMsgIDNonCarryingDoesNotDropQuietRelay(t *testing.T
 		}
 
 		// Storage recovers before ConversationDelivered arrives: must NOT drop Q1 (which Try 2 never carried).
-		st.failKey(relayKey, nil)
+		st.FailKey(relayKey, nil)
 		s.ConversationSent(ctx, ConversationSent{MachineID: "server", SessionID: "conv1", ClientMsgID: "degrade-reuse-1", Outcome: assistantwire.ConversationDelivered})
 		if left := laterFor(s, "conv1"); len(left) != 1 || left[0].Text != "Must survive degraded retry." {
 			t.Fatalf("degraded delivery dropped uncarried quiet relay: %+v", left)
@@ -813,9 +751,9 @@ func TestOwnerSendUndeliveredRetryAndLandedDrainQuietRelay(t *testing.T) {
 func TestOwnerRelayLaterExpiresSoonerThanManagerOnceID(t *testing.T) {
 	s, _ := newQuietService(t)
 	now := time.Now().UTC()
-	ownerFresh := relayLaterKey("conv1", relayLaterOwnerOnce("fresh-owner"))
-	ownerStale := relayLaterKey("conv1", relayLaterOwnerOnce("stale-owner"))
-	managerOnce := relayLaterKey("conv1", "manager-once-1")
+	ownerFresh := keptwatch.CarryKey("conv1", keptwatch.OwnerOnce("fresh-owner"))
+	ownerStale := keptwatch.CarryKey("conv1", keptwatch.OwnerOnce("stale-owner"))
+	managerOnce := keptwatch.CarryKey("conv1", "manager-once-1")
 
 	b := &s.relays
 	b.mu.Lock()
@@ -857,7 +795,7 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		st := newCountingRelayStore()
 		s, f := newQuietServiceOn(t, st)
 		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-		st.setFailPut(errors.New("database read-only"))
+		st.FailPuts(errors.New("database read-only"))
 
 		sent, err := requestSendParams(t, s, "server", "conv1", map[string]any{
 			"text":          "Still works when relay store is read-only",
@@ -882,7 +820,7 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		}
 
 		// Fresh service started while relay state is unreadable: owner message goes through without quiet context.
-		st.failKey(relayKey, errors.New("corrupt relay setting"))
+		st.FailKey(relayKey, errors.New("corrupt relay setting"))
 		s, f := newQuietServiceOn(t, st)
 		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 		s.relays.mu.Lock()
@@ -907,7 +845,7 @@ func TestOwnerSendStorageResilienceVsCarryFailClosed(t *testing.T) {
 		})
 
 		// Once relay storage recovers, the queued message is still intact and carried by the next owner send.
-		st.failKey(relayKey, nil)
+		st.FailKey(relayKey, nil)
 		next, err := requestSendParams(t, s, "server", "conv1", map[string]any{
 			"text":          "After recovery",
 			"client_msg_id": "recovered-1",
@@ -936,11 +874,11 @@ func TestOwnerSendCarrySaveFailureRefusesBeforeNodeWrite(t *testing.T) {
 	if _, ok := s.keepRelayLater("conv1", relayMsg{From: "conv2", FromTitle: "Lead", Text: "Must reserve first.", At: time.Now().UTC()}); !ok {
 		t.Fatal("keep")
 	}
-	st.setFailPut(errors.New("database unavailable"))
+	st.FailPuts(errors.New("database unavailable"))
 	if _, err := requestSendParams(t, s, "server", "conv1", map[string]any{"text": "Go", "client_msg_id": "fail-save-1"}); err == nil {
 		t.Fatal("expected error when carry reservation could not be saved")
 	}
-	st.setFailPut(nil)
+	st.FailPuts(nil)
 	if len(laterFor(s, "conv1")) != 1 {
 		t.Fatal("failed reservation save lost quiet relay")
 	}
