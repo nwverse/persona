@@ -81,8 +81,12 @@ and old failed starts fold under **Closed N**. The main conversation watches eve
 conversations count only the tasks they handed out. What needs the user sorts first (`todoRank`), and each row leads
 with its status mark (`TaskMark`). In progress folds subtasks under their highest visible ancestor (#25122), with
 each descendant's status, progress and task link available when the row opens. A task whose ancestors are all outside
-the tray keeps its own row. The capsule and header count each group containing open work once. Untouched personal
-to-dos under Not started and inactive tasks under Shelved do not contribute to the count. Rows that are no to-do
+the tray keeps its own row. The capsule and header show the number the manager sends with the conversation's tray
+(`tray.entries.running.n`, #25810, `lib/conversation-tray.ts`), which counts each group containing open work once;
+untouched personal to-dos under Not started and inactive tasks under Shelved do not contribute to it. The rows, their
+order and their groups are the tray's too; the web counts no In progress itself, and against a hub without trays
+draws its own rows and no number, and the entry still opens (#25810 D5). A restore from Shelved is sent to the hub
+(`PUT /api/v1/todos/{id}/restored`) as well as kept in the browser, so the tray reads it. Rows that are no to-do
 (a hand-opened Agent, a plan waiting for Start, a draft card, the chat's own ask card) remain one item each as before.
 Plan tasks waiting for Start are no to-dos yet: neither Progress nor the To-dos page lists or counts them. While a plan waits
 a fourth entry, **To start N**, sits after Pending: its tray is the plan cards themselves (Start, Edit, Don't start), so a
@@ -1844,9 +1848,13 @@ block's Copy and a diagram's tools left out); pictures laid out as a reply's (`R
 several. Pages break between messages and cut one taller than a page, at most 16,000 px and 64 MB to decode each
 (`pagePlan`, `pageHeight`, as iOS `ExportPages`). The dialog is a chunk of its own, loaded on the first press of Export
 image, and the library that draws the page into a PNG, `html-to-image` (MIT), is imported only by it, so it loads only
-when Export image is pressed and is never on the first screen. Every web picture in it comes through the hub's
-remote-image route (`remoteImageURL`, `GET /api/v1/remote-image`); a hub without the route gets a tile naming the
-site, and a picture inside a line of text keeps the tap-to-load gate: nothing is read from another site.
+when Export image is pressed and is never on the first screen. Every entry opens the dialog through
+`web/src/views/chat/share-image.ts` (`openShareImage`, `openShareMessage`, `openShareSelection`, #26208); the sources it
+draws are typed in `web/src/lib/share-image.ts`, which may not load the view itself
+(`web/src/core/no-panel-imports.lint.test.ts`).
+Every web picture in it comes through the hub's remote-image route (`remoteImageURL`, `GET /api/v1/remote-image`); a
+hub without the route gets a tile naming the site, and a picture inside a line of text keeps the tap-to-load gate:
+nothing is read from another site.
 
 `src/lib/forward.test.ts` writes and reads every case of `spec/fixtures/forward` byte for byte, and
 `src/lib/forward-several.test.ts` those of `several.json` (the budget, the blocks and note, the cards they make);
