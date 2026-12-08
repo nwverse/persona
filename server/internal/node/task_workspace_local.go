@@ -161,6 +161,7 @@ func (e *workspaceExecutor) localSource(ctx context.Context, r *taskworkspace.In
 	}
 	if r.ResolvedCommit == "" {
 		e.journal.LocalGitIdentity = id
+		r.SeedKind, r.SeedSource = repository.WorkspaceSeedLocal, r.CommonDir
 		r.ResolvedRef, r.ResolvedCommit, r.State = r.Input.RequestedRef.Value, local.Commit, "source_ready"
 		if r.Input.RequestedRef.Kind == "branch" {
 			r.ResolvedRef = "refs/heads/" + strings.TrimPrefix(r.ResolvedRef, "refs/heads/")
@@ -174,7 +175,18 @@ func (e *workspaceExecutor) localSource(ctx context.Context, r *taskworkspace.In
 
 func (e *workspaceExecutor) sameGitDir(r *taskworkspace.Instance) bool {
 	if r.Input.Local == nil {
-		return e.owned(r.CommonDir)
+		switch r.WorkspaceOrigin() {
+		case repository.WorkspaceOriginLegacyPrivate:
+			return r.CommonDir == e.privateCommonDir(r.RepoID) && e.owned(r.CommonDir)
+		case repository.WorkspaceOriginSharedStore:
+			if r.CommonDir != e.sharedCommonDir(r.RepoID) || managedworkspace.NoLinks(r.CommonDir) != nil {
+				return false
+			}
+			id, err := workspaceFileID(r.CommonDir)
+			return err == nil && id == e.journal.SharedGitIdentities[r.RepoID]
+		default:
+			return false
+		}
 	}
 	if r.CommonDir != r.Input.Local.CommonDir || e.journal.LocalGitIdentity == "" || !e.n.workspaceLocalCommonAllowed(r.CommonDir) {
 		return false

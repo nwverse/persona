@@ -412,10 +412,11 @@ func TestBackendWorkspaceRejectsCredentialsBeforeReceipt(t *testing.T) {
 	}
 }
 
-func TestBackendWorkspaceResumesBranchCreatedBeforeCheckout(t *testing.T) {
+func TestBackendWorkspaceLegacyResumesBranchCreatedBeforeCheckout(t *testing.T) {
 	home := workspaceTemp(t)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
 	req := taskworkspace.Request{WorkspaceID: "ws_checkout", OperationID: "op_checkout", Plan: workspacePlan(t, home, repository.LayoutRoot, workspaceRemote(t, "trunk"))}
+	seedLegacyWorkspace(t, n, req, nil)
 	r := workspaceCall(t, n, "prepare", req)
 	if r.State != "ready" {
 		t.Fatal(r)

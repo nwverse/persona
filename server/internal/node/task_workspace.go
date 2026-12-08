@@ -18,16 +18,19 @@ import (
 	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
 type workspaceJournal struct {
 	taskworkspace.Record
-	Identities           map[string]string `json:"identities"`
-	Tombstones           []string          `json:"tombstones"`
-	InFlight             bool              `json:"in_flight"`
-	LocalGitIdentity     string            `json:"local_git_identity,omitempty"`
+	Identities       map[string]string `json:"identities"`
+	Tombstones       []string          `json:"tombstones"`
+	InFlight         bool              `json:"in_flight"`
+	LocalGitIdentity string            `json:"local_git_identity,omitempty"`
+	// Shared stores are attested separately from paths owned by this workspace.
+	SharedGitIdentities  map[string]string `json:"shared_git_identities,omitempty"`
 	LastGitStderrSummary string            `json:"last_git_stderr_summary,omitempty"`
 }
 type workspaceExecutor struct {
@@ -657,7 +660,12 @@ func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request
 		// A checkout nobody has touched (a failed preparation, or a plan corrected
 		// before any work) is this to-do's own leftover: replace it rather than
 		// asking for a manual cleanup. Work in it always keeps it.
-		if !found && (len(j.Uses) > 0 || e.n.agentRunsIn(old.Path) || !e.discardUnusedWorktree(ctx, old)) {
+		if !found && e.withStoreLock(ctx, old, func() string {
+			if len(j.Uses) > 0 || e.n.agentRunsIn(old.Path) || !e.discardUnusedWorktree(ctx, old) {
+				return "cleanup_retained"
+			}
+			return ""
+		}) != "" {
 			return errors.New("successful instance requires explicit cleanup")
 		}
 	}
@@ -713,10 +721,8 @@ func (e *workspaceExecutor) prepare(ctx context.Context) taskworkspace.Record {
 	j := &e.journal
 	j.State = "preparing"
 	j.LastGitStderrSummary = ""
-	for _, input := range j.Plan.Source.Repositories.Repositories {
-		if input.Local == nil {
-			e.reapPrivateGitTemps(input.RepoID)
-		}
+	for i := range j.Repositories {
+		e.reapPrivateGitTemps(&j.Repositories[i])
 	}
 	if !e.owned(j.Plan.RootPath) {
 		if len(j.Plan.Repositories) == 0 && j.Identities[j.Plan.RootPath] != "" {
@@ -730,11 +736,17 @@ func (e *workspaceExecutor) prepare(ctx context.Context) taskworkspace.Record {
 		i := slices.IndexFunc(j.Repositories, func(r taskworkspace.Instance) bool { return r.RepoID == p.RepoID })
 		if i < 0 {
 			input := j.Plan.Source.Repositories.Repositories[index]
-			common := e.privateCommonDir(p.RepoID)
+			origin := repository.WorkspaceOriginSharedStore
+			var common string
 			if input.Local != nil {
-				common = input.Local.CommonDir
+				origin, common = repository.WorkspaceOriginManaged, input.Local.CommonDir
+			} else {
+				common = e.sharedCommonDir(p.RepoID)
+				if common == "" {
+					return e.fail("source_invalid", "reserve", p.RepoID, p.AbsolutePath)
+				}
 			}
-			j.Repositories = append(j.Repositories, taskworkspace.Instance{RepoID: p.RepoID, Input: input, RelativePath: p.RelativePath, Path: p.AbsolutePath, CommonDir: common, TaskBranch: p.TaskBranch, State: "pending"})
+			j.Repositories = append(j.Repositories, taskworkspace.Instance{RepoID: p.RepoID, Input: input, Origin: origin, RelativePath: p.RelativePath, Path: p.AbsolutePath, CommonDir: common, TaskBranch: p.TaskBranch, State: "pending"})
 			i = len(j.Repositories) - 1
 			if err := e.save(); err != nil {
 				return e.fail("persistence_failed", "reserve", p.RepoID, p.AbsolutePath)
@@ -751,11 +763,8 @@ func (e *workspaceExecutor) prepare(ctx context.Context) taskworkspace.Record {
 			}
 			continue
 		}
-		if code := e.source(ctx, r); code != "" {
-			return e.fail(code, "source", r.RepoID, r.Path)
-		}
-		if code := e.materialize(ctx, r); code != "" {
-			return e.fail(code, "worktree", r.RepoID, r.Path)
+		if stage, code := e.prepareRepository(ctx, r); code != "" {
+			return e.fail(code, stage, r.RepoID, r.Path)
 		}
 	}
 	j.State = "ready"

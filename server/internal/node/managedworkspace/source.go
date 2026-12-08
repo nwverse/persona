@@ -1,6 +1,8 @@
 package managedworkspace
 
 import (
+	"context"
+	"errors"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -45,8 +47,8 @@ func SourceAllowed(identity repository.Identity, cloneURL string, localAllowed f
 	return err == nil
 }
 
-// RequestedRemoteRef turns a normalized request into the ref to query upstream.
-func RequestedRemoteRef(ref repository.RequestedRef) string {
+// requestedRemoteRef turns a normalized request into the ref to query upstream.
+func requestedRemoteRef(ref repository.RequestedRef) string {
 	switch ref.Kind {
 	case "default", "commit":
 		return "HEAD"
@@ -72,4 +74,64 @@ func ParseAdvertisement(listing, requested string) (ref, oid string) {
 		}
 	}
 	return ref, oid
+}
+
+// ResolveUpstream resolves the normalized ref against what the upstream advertises.
+func ResolveUpstream(ref repository.RequestedRef, list func(option, ref string) (string, error)) (resolved, advertised, code string) {
+	requested := requestedRemoteRef(ref)
+	listing, err := list("--symref", requested)
+	if err != nil {
+		return "", "", FetchErrorCode(err, "source_unavailable")
+	}
+	resolved, advertised = ParseAdvertisement(listing, requested)
+	if ref.Kind == "default" && resolved == "HEAD" {
+		if listing == "" {
+			heads, err := list("--heads", "")
+			if err != nil {
+				return "", "", FetchErrorCode(err, "source_unavailable")
+			}
+			if heads == "" {
+				return "", "", "no_commits"
+			}
+		}
+		return "", "", "default_branch_unresolved"
+	}
+	if ref.Kind == "commit" {
+		if advertised != "" && len(advertised) != len(ref.Value) {
+			return "", "", "ref_not_found"
+		}
+		return ref.Value, ref.Value, ""
+	}
+	if advertised == "" {
+		return "", "", "ref_not_found"
+	}
+	return resolved, advertised, ""
+}
+
+// ResolveMirrorRef reads the requested ref from the locked mirror.
+func ResolveMirrorRef(ctx context.Context, path, defaultRef string, ref repository.RequestedRef) (resolved, commit string) {
+	resolved = requestedRemoteRef(ref)
+	switch ref.Kind {
+	case "default":
+		resolved = defaultRef
+		if resolved == "" {
+			return "", ""
+		}
+	case "commit":
+		resolved = ref.Value
+	}
+	commit, err := ReadGit(ctx, path, "rev-parse", "--verify", resolved+"^{commit}")
+	if err != nil || ref.Kind == "commit" && commit != resolved {
+		return resolved, ""
+	}
+	return resolved, commit
+}
+
+// FetchErrorCode preserves timeout errors across Git transports.
+func FetchErrorCode(err error, fallback string) string {
+	var timeout interface{ Timeout() bool }
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return "source_fetch_timeout"
+	}
+	return fallback
 }

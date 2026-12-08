@@ -569,12 +569,9 @@ func (n *Node) inspectSingleRepoMirror(ctx context.Context, repoID string) (repo
 		return repository.MirrorInfo{RepoID: repository.RepositoryID(repoID), Exists: false}, nil
 	}
 	meta, hasMeta := readRepoMirrorMeta(metaPath)
-	defaultRef, headCommit := inspectRepoMirrorHead(ctx, mirrorDir)
-	if defaultRef == "" && hasMeta {
-		defaultRef = meta.DefaultRef
-	}
-	if headCommit == "" && hasMeta {
-		headCommit = meta.HeadCommit
+	defaultRef, headCommit := meta.DefaultRef, meta.HeadCommit
+	if !hasMeta {
+		defaultRef, headCommit = inspectRepoMirrorHead(ctx, mirrorDir)
 	}
 	info := repository.MirrorInfo{
 		RepoID:     repository.RepositoryID(repoID),

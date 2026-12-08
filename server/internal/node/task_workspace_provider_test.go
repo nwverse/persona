@@ -91,3 +91,37 @@ func TestBackendWorkspaceProviderIdentityIsRechecked(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendWorkspaceNodeAdapterSeedsFromMirror(t *testing.T) {
+	home, upstream := workspaceTemp(t), workspaceRemote(t, "trunk")
+	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+	req := sharedStoreRequest(t, home, upstream, "adapter", "")
+	provider := repository.NodeAdapterProvider("example-source")
+	parsed, err := repository.CheckParseAnswer(repository.ProviderInfo{
+		ID: provider, Hosts: []string{"code.example.test"},
+	}, repository.ParseAnswer{
+		InstanceURL: "https://code.example.test", Path: "team/web",
+		CanonicalURL: "https://code.example.test/team/web", CloneURL: "https://code.example.test/team/web.git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Plan.Source.Repositories.Repositories[0].SourceSnapshot.Identity = parsed.Identity
+	req.Plan = *workspacenaming.Resolve(req.Plan.Source, req.Plan.Node).Plan
+	req.MirrorRepos = []string{"web"}
+	info := repoMirrorCall[repository.MirrorInfo](t, n, repository.MethodRepoMirrorEnsure, repository.MirrorEnsureRequest{
+		RepoID: "web", Identity: parsed.Identity, CloneURL: upstream,
+	})
+	if !info.Exists || !info.Fetched || info.DefaultRef != "refs/heads/trunk" {
+		t.Fatalf("node adapter mirror did not refresh: %+v", info)
+	}
+	ready := workspaceCall(t, n, "prepare", req)
+	if ready.State != "ready" || ready.Error != nil || len(ready.Repositories) != 1 {
+		t.Fatalf("node adapter preparation failed: %+v", ready)
+	}
+	r := ready.Repositories[0]
+	if r.WorkspaceOrigin() != repository.WorkspaceOriginSharedStore ||
+		r.SeedKind != repository.WorkspaceSeedMirror || r.SeedSource != info.Path || r.ResolvedCommit != info.HeadCommit {
+		t.Fatalf("node adapter did not seed the worktree from its mirror: %+v", r)
+	}
+}

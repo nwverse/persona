@@ -152,18 +152,22 @@ func TestRepoMirrorEnsureTTLPruneStatusAndRemove(t *testing.T) {
 	}
 
 	// Change the default branch while leaving the old default's ref intact.
-	workspaceGit(t, remote, "branch", "main-next", secondHead)
-	workspaceGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main-next")
+	workspaceGit(t, remote, "checkout", "-b", "main-next")
+	workspaceGit(t, remote, "commit", "--allow-empty", "-m", "Advance new default")
+	newHead := strings.TrimSpace(workspaceGit(t, remote, "rev-parse", "HEAD"))
 	// 3. A warm refresh follows the new default and prunes temp-branch.
 	mu.Lock()
 	now = now.Add(4 * time.Minute)
 	mu.Unlock()
 	refreshed := repoMirrorCall[repository.MirrorInfo](t, n, repository.MethodRepoMirrorEnsure, req)
-	if !refreshed.Fetched || refreshed.DefaultRef != "refs/heads/main-next" || refreshed.HeadCommit != secondHead || refreshed.SkippedReason != "" {
+	if !refreshed.Fetched || refreshed.DefaultRef != "refs/heads/main-next" || refreshed.HeadCommit != newHead || refreshed.SkippedReason != "" {
 		t.Fatalf("expected refreshed mirror, got %+v", refreshed)
 	}
 	if fetchCalls.Load() != 2 {
 		t.Fatalf("expected 2 fetch calls after TTL expiry, got %d", fetchCalls.Load())
+	}
+	if old := strings.TrimSpace(workspaceGit(t, wantPath, "rev-parse", "refs/heads/main")); old != secondHead {
+		t.Fatalf("old default %s should still be cached at %s", old, secondHead)
 	}
 	if _, err := managedworkspace.ReadGit(t.Context(), wantPath, "rev-parse", "--verify", "refs/heads/temp-branch"); err == nil {
 		t.Fatal("expected git fetch --prune to delete temp-branch in mirror")
@@ -179,7 +183,7 @@ func TestRepoMirrorEnsureTTLPruneStatusAndRemove(t *testing.T) {
 
 	// 5. Status reports single mirror and aggregate disk usage.
 	single := repoMirrorCall[repository.MirrorStatusResponse](t, n, repository.MethodRepoMirrorStatus, repository.MirrorStatusRequest{RepoID: "repo_web"})
-	if single.Mirror == nil || !single.Mirror.Exists || single.Mirror.DefaultRef != "refs/heads/main-next" || single.Mirror.HeadCommit != secondHead || single.TotalDiskBytes <= 0 {
+	if single.Mirror == nil || !single.Mirror.Exists || single.Mirror.DefaultRef != "refs/heads/main-next" || single.Mirror.HeadCommit != newHead || single.TotalDiskBytes <= 0 {
 		t.Fatalf("unexpected single status: %+v", single)
 	}
 	all := repoMirrorCall[repository.MirrorStatusResponse](t, n, repository.MethodRepoMirrorStatus, repository.MirrorStatusRequest{})
@@ -527,6 +531,7 @@ func TestBackendWorkspacePreparationLeveragesManagedMirror(t *testing.T) {
 		OperationID: "op_mirror",
 		Plan:        plan,
 		MirrorRepos: []string{"web"},
+		UseID:       "use_active",
 	}
 	result := workspaceCall(t, n, "prepare", req)
 	if result.State != "ready" || len(result.Repositories) != 1 {
@@ -536,7 +541,8 @@ func TestBackendWorkspacePreparationLeveragesManagedMirror(t *testing.T) {
 		t.Fatalf("expected TTL-fresh mirror reuse without extra remote fetch, got %d fetches", fetchCalls.Load())
 	}
 	repo := result.Repositories[0]
-	if repo.ResolvedCommit != head || repo.ResolvedRef != "refs/heads/trunk" {
+	if repo.ResolvedCommit != head || repo.ResolvedRef != "refs/heads/trunk" ||
+		repo.SeedKind != repository.WorkspaceSeedMirror || repo.SeedSource != info.Path {
 		t.Fatalf("unexpected resolved repo: %+v", repo)
 	}
 	// Verify remote.origin.url points to the real remote, not ~/.persona/repos/.
@@ -548,11 +554,28 @@ func TestBackendWorkspacePreparationLeveragesManagedMirror(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo.CommonDir, "objects", "info", "alternates")); !os.IsNotExist(err) {
 		t.Fatalf("expected no alternates file, err=%v", err)
 	}
-	// Removing the managed mirror must not break inspect or worktree commits.
-	_ = repoMirrorCall[repository.MirrorRemoveResponse](t, n, repository.MethodRepoMirrorRemove, repository.MirrorRemoveRequest{RepoID: "web"})
+	if acquired := workspaceCall(t, n, "acquire", req); acquired.Error != nil || len(acquired.Uses) != 1 {
+		t.Fatalf("acquire failed: %+v", acquired)
+	}
+	removed := repoMirrorCall[repository.MirrorRemoveResponse](t, n, repository.MethodRepoMirrorRemove, repository.MirrorRemoveRequest{RepoID: "web"})
+	if !removed.Removed {
+		t.Fatalf("mirror removal failed: %+v", removed)
+	}
+	if _, err := os.Stat(info.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mirror still exists: %v", err)
+	}
 	inspected := workspaceCall(t, n, "inspect", req)
 	if inspected.Error != nil || inspected.Repositories[0].CurrentHead != head {
 		t.Fatalf("inspect after mirror removal failed: %+v", inspected)
+	}
+	workspaceGit(t, repo.Path, "-c", "user.name=Example", "-c", "user.email=me@example.com", "commit", "--allow-empty", "-m", "Work after mirror removal")
+	committed := strings.TrimSpace(workspaceGit(t, repo.Path, "rev-parse", "HEAD"))
+	workspaceGit(t, repo.Path, "push", "-u", "origin", repo.TaskBranch)
+	if pushed := strings.TrimSpace(workspaceGit(t, remote, "rev-parse", "refs/heads/"+repo.TaskBranch)); pushed != committed || committed == head {
+		t.Fatalf("upstream branch = %s, want new commit %s", pushed, committed)
+	}
+	if got := workspaceCall(t, n, "inspect", req); got.Error != nil || got.Repositories[0].CurrentHead != committed {
+		t.Fatalf("inspection did not observe committed work: %+v", got)
 	}
 }
 

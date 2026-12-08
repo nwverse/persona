@@ -8,15 +8,19 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/managedworkspace"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // The caller holds both operation locks. A worktree user can run Git outside
 // those locks, so leave its temporary pack files alone until the workspace is idle.
-func (e *workspaceExecutor) reapPrivateGitTemps(repoID string) {
-	common := e.privateCommonDir(repoID)
+func (e *workspaceExecutor) reapPrivateGitTemps(r *taskworkspace.Instance) {
+	common := e.privateCommonDir(r.RepoID)
+	if r.Input.Local != nil || r.WorkspaceOrigin() != repository.WorkspaceOriginLegacyPrivate || r.CommonDir != common {
+		return
+	}
 	id := e.journal.Identities[common]
-	if id == "" || len(e.locks) != 2 || e.journal.InFlight || len(e.journal.Uses) != 0 {
+	if id == "" || len(e.locks) < 2 || e.journal.InFlight || len(e.journal.Uses) != 0 {
 		return
 	}
 	control, err := e.n.workspaceControlDir("task-workspaces")
