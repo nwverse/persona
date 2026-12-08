@@ -1,7 +1,7 @@
 // Share as image (#9469, #26108; iOS ChatExportSheet / ChatExportRenderer): renders picked messages into crisp 2×/3×
 // PNGs with optional card framing, 390px compact or 640px wide width, follow/light/dark theme, and a restrained Persona
 // brand footer (app icon + Persona + github.com/nwverse/persona). Decoupled from Picking/MessagePick via ShareImageSource
-// (lib/share-image.ts) and loaded lazily on first user intent with html-to-image (FIRST_SCREEN_BUDGET).
+// (lib/share-image.ts) and loaded lazily on first user intent with html-to-image (views/chat/share-image.ts, FIRST_SCREEN_BUDGET).
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -406,7 +406,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
 
 export default ExportImage;
 
-// ── Singleton lazy mount host (used by lib/share-image.ts openShareImage) ──
+// ── Singleton lazy mount host (used by views/chat/share-image.ts openShareImage) ──
 
 interface MountedHost {
   host: HTMLDivElement;
@@ -575,7 +575,7 @@ function ExportFoot({ name, dark, page }: { name: string; dark: boolean; page?: 
           alt=""
           width={20}
           height={20}
-          className="size-5 shrink-0 rounded-[5px] object-cover"
+          className="size-5 shrink-0 rounded-chip object-cover"
           data-export-brand-icon={dark ? "dark" : "light"}
         />
         <span className="truncate font-semibold text-ink-2">Persona</span>

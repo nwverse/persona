@@ -4,9 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import type { ForwardChat, ForwardPick } from "../../lib/forward";
-import { openShareImage, openShareMessage, type ShareImageSource } from "../../lib/share-image";
+import type { ShareImageSource } from "../../lib/share-image";
 import type { Item, Session } from "../../lib/types";
 import { ExportImage, keep, WIDTH_PRESETS } from "./ExportImage";
+import { openShareImage, openShareMessage } from "./share-image";
 
 const toBlobMock = vi.hoisted(() => vi.fn());
 const getFontEmbedCSSMock = vi.hoisted(() => vi.fn());
@@ -219,7 +220,7 @@ describe("ExportImage upgraded share-image dialog (#26108)", () => {
   });
 });
 
-describe("unified lazy share-image entry (lib/share-image.ts)", () => {
+describe("unified lazy share-image entry (views/chat/share-image.ts)", () => {
   it("mounts a single reusable host across repeated openShareImage / openShareMessage calls", async () => {
     await act(async () => {
       await openShareMessage(chat, replyPick);
