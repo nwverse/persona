@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 const (
@@ -363,22 +365,36 @@ func (s *Store) ProjectSummary(slug string, limit int) string {
 
 // AcceptedProjectMemoryDecision is one extracted decision recorded on supervisor acceptance.
 type AcceptedProjectMemoryDecision struct {
-	Question string
-	Choice   string
-	Reason   string
+	question string
+	choice   string
+	reason   string
+}
+
+func NewAcceptedProjectMemoryDecision(question, choice, reason string) AcceptedProjectMemoryDecision {
+	return AcceptedProjectMemoryDecision{question: question, choice: choice, reason: reason}
 }
 
 // AcceptedProjectMemoryInput carries a supervisor-accepted task's outcome for append-only settlement into a project's
 // memory.jsonl.
 type AcceptedProjectMemoryInput struct {
-	TodoID     string
-	Agent      string
-	DoneAt     time.Time
-	Outcome    string
-	Links      []string
-	Decisions  []AcceptedProjectMemoryDecision
-	Pitfalls   []string
-	RecordedAt time.Time
+	todoID     string
+	agent      string
+	doneAt     time.Time
+	outcome    string
+	links      []string
+	decisions  []AcceptedProjectMemoryDecision
+	pitfalls   []string
+	recordedAt time.Time
+}
+
+func NewAcceptedProjectMemoryInput(todoID, agent string, doneAt time.Time, outcome string) AcceptedProjectMemoryInput {
+	return AcceptedProjectMemoryInput{todoID: todoID, agent: agent, doneAt: doneAt, outcome: outcome}
+}
+
+// WithEvidence attaches the optional supporting details for this settlement.
+func (in AcceptedProjectMemoryInput) WithEvidence(links, pitfalls []string, decisions []AcceptedProjectMemoryDecision) AcceptedProjectMemoryInput {
+	in.links, in.pitfalls, in.decisions = slices.Clone(links), slices.Clone(pitfalls), slices.Clone(decisions)
+	return in
 }
 
 // SettleAcceptedProjectMemory appends supervisor-accepted settlement records to a project's memory.jsonl, keyed
@@ -386,15 +402,15 @@ type AcceptedProjectMemoryInput struct {
 // records for the same todo are promoted via supersedes_id with verification="accepted"; when no worker records exist
 // for a kind, the accepted outcome/decisions/pitfalls from in are written directly. Existing lines are never rewritten.
 func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemoryInput) error {
-	if in.TodoID == "" || in.DoneAt.IsZero() {
+	if in.todoID == "" || in.doneAt.IsZero() {
 		return nil
 	}
 	s := e.Store
 	if s.readOnly {
 		return ErrReadOnly
 	}
-	baseID := "accepted:" + in.TodoID + ":" + in.DoneAt.UTC().Format(time.RFC3339Nano)
-	recorded := in.RecordedAt
+	baseID := "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+	recorded := in.recordedAt
 	if recorded.IsZero() {
 		recorded = time.Now().UTC()
 	}
@@ -427,7 +443,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	var promoteOutcomes, promoteDecisions, promotePitfalls []ProjectMemoryRecord
 	var hasDecisionForTodo, hasPitfallForTodo bool
 	for _, r := range all {
-		if r.TodoID != in.TodoID || superseded[r.ID] {
+		if r.TodoID != in.todoID || superseded[r.ID] {
 			continue
 		}
 		switch r.Type {
@@ -463,9 +479,9 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 		}
 	}
 
-	outcomeText := strings.TrimSpace(in.Outcome)
+	outcomeText := strings.TrimSpace(in.outcome)
 	if len(promoteOutcomes) == 0 && len(promoteDecisions) == 0 && len(promotePitfalls) == 0 &&
-		outcomeText == "" && len(in.Decisions) == 0 && len(in.Pitfalls) == 0 {
+		outcomeText == "" && len(in.decisions) == 0 && len(in.pitfalls) == 0 {
 		return nil
 	}
 
@@ -473,8 +489,8 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	for i, orig := range promoteDecisions {
 		batch = append(batch, ProjectMemoryRecord{
 			ID:           fmt.Sprintf("%s/promote/decision/%d", baseID, i+1),
-			TodoID:       in.TodoID,
-			Agent:        cmp.Or(orig.Agent, in.Agent),
+			TodoID:       in.todoID,
+			Agent:        cmp.Or(orig.Agent, in.agent),
 			Turn:         orig.Turn,
 			ItemIndex:    orig.ItemIndex,
 			Type:         ProjectMemoryDecision,
@@ -487,18 +503,18 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 		})
 	}
 	if !hasDecisionForTodo {
-		for i, d := range in.Decisions {
-			if strings.TrimSpace(d.Question) == "" && strings.TrimSpace(d.Choice) == "" {
+		for i, d := range in.decisions {
+			if strings.TrimSpace(d.question) == "" && strings.TrimSpace(d.choice) == "" {
 				continue
 			}
 			batch = append(batch, ProjectMemoryRecord{
 				ID:           fmt.Sprintf("%s/decision/%d", baseID, i+1),
-				TodoID:       in.TodoID,
-				Agent:        in.Agent,
+				TodoID:       in.todoID,
+				Agent:        in.agent,
 				Type:         ProjectMemoryDecision,
-				Question:     strings.TrimSpace(d.Question),
-				Decision:     strings.TrimSpace(d.Choice),
-				Reason:       strings.TrimSpace(d.Reason),
+				Question:     strings.TrimSpace(d.question),
+				Decision:     strings.TrimSpace(d.choice),
+				Reason:       strings.TrimSpace(d.reason),
 				Verification: ProjectMemoryAccepted,
 				RecordedAt:   recordedAt,
 			})
@@ -507,8 +523,8 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	for i, orig := range promotePitfalls {
 		batch = append(batch, ProjectMemoryRecord{
 			ID:           fmt.Sprintf("%s/promote/pitfall/%d", baseID, i+1),
-			TodoID:       in.TodoID,
-			Agent:        cmp.Or(orig.Agent, in.Agent),
+			TodoID:       in.todoID,
+			Agent:        cmp.Or(orig.Agent, in.agent),
 			Turn:         orig.Turn,
 			ItemIndex:    orig.ItemIndex,
 			Type:         ProjectMemoryPitfall,
@@ -519,15 +535,15 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 		})
 	}
 	if !hasPitfallForTodo {
-		for i, p := range in.Pitfalls {
+		for i, p := range in.pitfalls {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
 			batch = append(batch, ProjectMemoryRecord{
 				ID:           fmt.Sprintf("%s/pitfall/%d", baseID, i+1),
-				TodoID:       in.TodoID,
-				Agent:        in.Agent,
+				TodoID:       in.todoID,
+				Agent:        in.agent,
 				Type:         ProjectMemoryPitfall,
 				Conclusion:   p,
 				Verification: ProjectMemoryAccepted,
@@ -539,11 +555,11 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	// Seal the batch with baseID as the final outcome record so retries and restarts are idempotent.
 	seal := ProjectMemoryRecord{
 		ID:           baseID,
-		TodoID:       in.TodoID,
-		Agent:        in.Agent,
+		TodoID:       in.todoID,
+		Agent:        in.agent,
 		Type:         ProjectMemoryOutcome,
 		Conclusion:   outcomeText,
-		Links:        mergeUniqueMemoryLinks(in.Links, nil),
+		Links:        mergeUniqueMemoryLinks(in.links, nil),
 		Verification: ProjectMemoryAccepted,
 		RecordedAt:   recordedAt,
 	}
@@ -552,8 +568,8 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			orig := promoteOutcomes[i]
 			batch = append(batch, ProjectMemoryRecord{
 				ID:           fmt.Sprintf("%s/promote/outcome/%d", baseID, i+1),
-				TodoID:       in.TodoID,
-				Agent:        cmp.Or(orig.Agent, in.Agent),
+				TodoID:       in.todoID,
+				Agent:        cmp.Or(orig.Agent, in.agent),
 				Turn:         orig.Turn,
 				ItemIndex:    orig.ItemIndex,
 				Type:         ProjectMemoryOutcome,
@@ -565,11 +581,11 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			})
 		}
 		last := promoteOutcomes[n-1]
-		seal.Agent = cmp.Or(in.Agent, last.Agent)
+		seal.Agent = cmp.Or(in.agent, last.Agent)
 		seal.Turn = last.Turn
 		seal.ItemIndex = last.ItemIndex
 		seal.Conclusion = cmp.Or(outcomeText, last.Conclusion)
-		seal.Links = mergeUniqueMemoryLinks(in.Links, last.Links)
+		seal.Links = mergeUniqueMemoryLinks(in.links, last.Links)
 		seal.SupersedesID = last.ID
 	}
 	batch = append(batch, seal)
@@ -641,23 +657,16 @@ func mergeUniqueMemoryLinks(primary, fallback []string) []string {
 	return out
 }
 
-// LeaderKBMemoryEntry is one deterministic, single-line memory.jsonl decision, pitfall, or lesson entry formatted for
-// a direction leader's snapshot and compaction recovery.
-type LeaderKBMemoryEntry struct {
-	Source string
-	Text   string
-}
-
 // FormatLeaderKBMemory formats a project's bounded memory.jsonl effective decisions, pitfalls, and optional fresh
 // lessons into deterministic single-line entries capped at maxBytes UTF-8 bytes. Output never embeds wall-clock time so
 // unchanged project memory produces byte-identical leader snapshot sections.
-func FormatLeaderKBMemory(slug string, mem ProjectMemoryDispatch, lessons []ProjectMemoryRecord, maxBytes int) []LeaderKBMemoryEntry {
+func FormatLeaderKBMemory(slug string, mem ProjectMemoryDispatch, lessons []ProjectMemoryRecord, maxBytes int) []prompts.RecoveryEntry {
 	if maxBytes <= 0 {
 		return nil
 	}
 	left := maxBytes
 	seen := map[string]bool{}
-	var out []LeaderKBMemoryEntry
+	var out []prompts.RecoveryEntry
 	add := func(id, raw string) bool {
 		line := collapseMemoryLine(raw)
 		if line == "" || left <= 0 {
@@ -678,7 +687,7 @@ func FormatLeaderKBMemory(slug string, mem ProjectMemoryDispatch, lessons []Proj
 		}
 		seen[norm] = true
 		left -= len(line)
-		out = append(out, LeaderKBMemoryEntry{
+		out = append(out, prompts.RecoveryEntry{
 			Source: "project/" + slug + "/memory.jsonl#" + id,
 			Text:   line,
 		})
