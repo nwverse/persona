@@ -100,7 +100,7 @@ func extractPREvents(t Todo, cur todoStage, held *TaskReview, status TodoPRStatu
 		return nil
 	}
 	parked := parkedPREvent(held, status)
-	if parked && (status.State == "merged" || status.State == "closed") {
+	if parked && (status.State == "merged" || status.State == "closed") && held.Automatic == nil { // after an Agent's own closeout park its supervisor accepts (the owner, 2026-12-08)
 		kind := prEventKindClosed
 		if status.State == "merged" {
 			kind = prEventKindMerged
