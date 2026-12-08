@@ -400,6 +400,8 @@ var Routes = []string{
 	"POST /api/v1/sessions/{mid}/{sid}/autoname",
 	"POST /api/v1/assistant/conversations/{id}/archive",
 	"PUT /api/v1/assistant/conversations/{id}/tags",
+	RouteConversationGroup,
+	RouteConversationGroupRename,
 	"DELETE /api/v1/assistant/conversations/{id}",
 	"GET /api/v1/assistant/conversations/{id}/always",
 	"GET /api/v1/assistant/standing-authorizations",
