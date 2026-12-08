@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -212,12 +213,83 @@ func matchTaskOf(t Todo) taskapp.MatchTask {
 	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return taskOfRepo(t, repo) })
 }
 
-func matchItemOf(it *InboxItem) taskapp.MatchItem {
-	rawURL, own, repo := connectorURL(it), inboxItemNumber(it), ""
+type inboxTaskLinkInputs struct {
+	title, preview, context, url string
+	source, thread               string
+}
+
+func inboxTaskLinkInputsOf(it *InboxItem) inboxTaskLinkInputs {
+	in := inboxTaskLinkInputs{title: it.Title, preview: it.Preview, context: it.Context, source: it.Source}
+	if c := it.Connector; c != nil {
+		in.url, in.thread = c.URL, c.Thread
+	}
+	return in
+}
+
+func (in inboxTaskLinkInputs) matchItem(repo string, own uint64) taskapp.MatchItem {
+	return taskapp.NewMatchItem(in.title+" "+in.preview+" "+in.context+" "+in.url, repo, own, in.url)
+}
+
+func inboxTaskLinkScope(it *InboxItem) (repo string, own uint64) {
+	own = inboxItemNumber(it)
 	if own != 0 {
 		repo = inboxScopeOf(it).repo
 	}
-	return taskapp.NewMatchItem(it.Title+" "+it.Preview+" "+it.Context+" "+rawURL, repo, own, rawURL)
+	return repo, own
+}
+
+type inboxTaskLinkEntry struct {
+	inputs      inboxTaskLinkInputs
+	tags        []connector.Tag
+	repo        string
+	number      uint64
+	match       taskapp.MatchItem
+	matchReady  bool
+	closes      []string
+	closesReady bool
+}
+
+func (b *inboxBook) taskLinkEntryLocked(it *InboxItem) *inboxTaskLinkEntry {
+	inputs := inboxTaskLinkInputsOf(it)
+	var tags []connector.Tag
+	if it.Source == "github" && it.Connector != nil {
+		tags = it.Connector.Tags
+	}
+	// Compare the inputs to repo and number resolution before parsing the thread.
+	if entry := b.taskLinkCache[it.ID]; entry != nil && entry.inputs == inputs && slices.Equal(entry.tags, tags) {
+		return entry
+	}
+	repo, number := inboxTaskLinkScope(it)
+	entry := &inboxTaskLinkEntry{inputs: inputs, tags: slices.Clone(tags), repo: repo, number: number}
+	if b.taskLinkCache == nil {
+		b.taskLinkCache = make(map[string]*inboxTaskLinkEntry)
+	}
+	b.taskLinkCache[it.ID] = entry
+	return entry
+}
+
+func (b *inboxBook) pruneTaskLinkCacheLocked() {
+	for id := range b.taskLinkCache {
+		if b.items[id] == nil {
+			delete(b.taskLinkCache, id)
+		}
+	}
+}
+
+func (e *inboxTaskLinkEntry) matchItem() taskapp.MatchItem {
+	if !e.matchReady {
+		e.match = e.inputs.matchItem(e.repo, e.number)
+		e.matchReady = true
+	}
+	return e.match
+}
+
+func (e *inboxTaskLinkEntry) closingIssues() []string {
+	if !e.closesReady {
+		e.closes = taskapp.ExtractClosingIssues(e.repo, e.number, e.inputs.title+"\n"+e.inputs.preview+"\n"+e.inputs.context)
+		e.closesReady = true
+	}
+	return e.closes
 }
 
 func inboxItemPR(it *InboxItem) string { return taskapp.InboxItemPR(connectorURL(it)) }
@@ -234,14 +306,18 @@ func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool 
 	})
 }
 
-func inboxClosesIndex(items map[string]*InboxItem, excluded func(*InboxItem) bool) map[string][]uint64 {
+func (b *inboxBook) inboxClosesIndexLocked(excluded func(*InboxItem) bool) map[string][]uint64 {
 	out := map[string][]uint64{}
-	for _, it := range items {
-		pr := inboxItemNumber(it)
-		if pr == 0 || excluded != nil && excluded(it) || !strings.Contains(connectorURL(it), "/pull/") {
+	for _, it := range b.items {
+		if !strings.Contains(connectorURL(it), "/pull/") {
 			continue
 		}
-		for _, ref := range taskapp.ExtractClosingIssues(inboxScopeOf(it).repo, pr, it.Title+"\n"+it.Preview+"\n"+it.Context) {
+		entry := b.taskLinkEntryLocked(it)
+		pr := entry.number
+		if pr == 0 || excluded != nil && excluded(it) {
+			continue
+		}
+		for _, ref := range entry.closingIssues() {
 			if !slices.Contains(out[ref], pr) {
 				out[ref] = append(out[ref], pr)
 			}
@@ -349,6 +425,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	var candidates []taskapp.URLCandidate
 	candItems := map[string]*InboxItem{}
 	b.mu.Lock()
+	b.pruneTaskLinkCacheLocked()
 	for _, it := range b.items {
 		if itemVisibilityExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) {
 			continue
@@ -373,12 +450,13 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 		if it.Agent == nil || it.Agent.TodoID == "" {
 			if closes == nil {
-				closes = inboxClosesIndex(b.items, itemVisibilityExcludedLocked)
+				closes = b.inboxClosesIndexLocked(itemVisibilityExcludedLocked)
 			}
-			id := idx.Match(matchItemOf(it), closes)
+			entry := b.taskLinkEntryLocked(it)
+			id := idx.Match(entry.matchItem(), closes)
 			if id == "" {
 				if u := inboxOpenPR(it); u != "" {
-					repo, n := inboxScopeOf(it).repo, inboxItemNumber(it)
+					repo, n := entry.repo, entry.number
 					if n != 0 && !idx.HasPRTarget(githubRef(repo, n)) {
 						id = acceptedPRs[u].ID
 					}
@@ -940,7 +1018,8 @@ func (s *Service) matchInboxTaskURL(ctx context.Context, target *InboxItem) stri
 		idx.Add(matchTaskOf(t), repos[t.ID])
 	}
 	s.inbox.mu.Lock()
-	closes := inboxClosesIndex(s.inbox.items, func(it *InboxItem) bool { return it.VisibilityExcluded })
+	closes := s.inbox.inboxClosesIndexLocked(func(it *InboxItem) bool { return it.VisibilityExcluded })
 	s.inbox.mu.Unlock()
-	return idx.Match(matchItemOf(target), closes)
+	repo, own := inboxTaskLinkScope(target)
+	return idx.Match(inboxTaskLinkInputsOf(target).matchItem(repo, own), closes)
 }
