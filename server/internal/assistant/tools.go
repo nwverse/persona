@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -109,6 +110,14 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	if err := s.conversationAvailable(ctx, call.MachineID, call.SessionID); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+
+	if parent, aside, err := s.asideAuthority(ctx, call.MachineID, call.SessionID, ""); err != nil {
+		return proto.TextResult(err.Error(), true)
+	} else if aside {
+		ctx = asideSourceContext(ctx, call.SessionID, parent, call.Name, call.Arguments)
+		call.SessionID = parent
+		return s.Tool(ctx, call)
+	}
 	call.Name = compat.MCPToolIdentity(call.Name)
 	if err := s.toolVisibilityRefusal(ctx, call.MachineID, call.SessionID, call.Name, true); err != nil {
 		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
@@ -118,9 +127,6 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	}
 	if res, refused := s.inboxModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
-	}
-	if res, refused := s.asideModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name, true); refused {
-		return res // a side chat reads only (aside_policy.go)
 	}
 	args := call.Arguments
 	if len(args) == 0 {
@@ -524,7 +530,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		_ = json.Unmarshal(args, &a)
 		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns, a.transcriptReadOptions)
 	case "agent_send":
-		wait, waitErr := agentWaitDuration(args)
+		wait, waitErr := agentwait.WaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
@@ -935,7 +941,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "agent_autoname_receipt":
 		return s.toolAgentAutonameReceipt(ctx, machine, self, args) // agent_naming_receipt.go
 	case "agent_start":
-		wait, waitErr := agentWaitDuration(args)
+		wait, waitErr := agentwait.WaitDuration(args)
 		if waitErr != nil {
 			return "", waitErr
 		}
