@@ -302,7 +302,9 @@ func TestDistBudget(t *testing.T) {
 	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
 	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
 	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
-	const budget = 436_988
+	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
+	// `antigravity/lib/runtime.js` (#25962) adds 217 B (436,988 B -> 437,205 B).
+	const budget = 437_205
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
