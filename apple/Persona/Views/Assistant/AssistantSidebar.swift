@@ -2132,16 +2132,14 @@ extension AssistantSidebar {
     @ViewBuilder private func recentHeading(_ recent: [Session]) -> some View {
         let holdsCurrent = current.map { key in recent.contains { $0.key == key } } ?? false
         let open = !recentFolded || holdsCurrent
-        // Only the heading goes beside All; the rows below are the list's own (wrapping the whole thing laid the
-        // chats out sideways in one row, 12-07).
-        let fold = Button {
+        Button {
             withAnimation(Theme.Motion.state) { recentFolded.toggle() }
             Haptics.tap()
         } label: {
             HStack {
                 Text("Recent").font(Theme.Font.caption).foregroundStyle(Color.secondary).lineLimit(1)
-                // All stands at the trailing end in the Tab Bar layout's drawer, so the fold's own chevron keeps to
-                // the name instead of crossing the row to meet it.
+                // The Tab Bar layout's drawer keeps the fold's chevron by the name, as the web's Recent does (#24480);
+                // the heading still folds from anywhere across the row.
                 if !tabDrawer { Spacer(minLength: 0) }
                 ThemedIcon(Theme.Icon.disclosure)
                     .font(Theme.Font.captionStrong)
@@ -2149,6 +2147,7 @@ extension AssistantSidebar {
                     .rotationEffect(.degrees(open ? 90 : 0))
                     .animation(Theme.Motion.state, value: open)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
             .padding(.top, Theme.Space.l)
             .padding(.bottom, Theme.Space.xs)
@@ -2162,16 +2161,6 @@ extension AssistantSidebar {
             withAnimation(Theme.Motion.state) { recentFolded.toggle() }
         }
         .accessibilityIdentifier("sidebar-recent-fold")
-        if tabDrawer {
-            // Siblings, not one inside the other: a Button in a Button's label leaves both untappable (#24865).
-            HStack(spacing: Theme.Space.flush) {
-                fold
-                Spacer(minLength: Theme.Space.s)
-                allChatsOnHeading
-            }
-        } else {
-            fold
-        }
         if open {
             let shown = recent.map(\.sessionID)
             ForEach(recent) { row($0, among: shown) }
