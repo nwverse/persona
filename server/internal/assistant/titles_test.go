@@ -113,14 +113,6 @@ func TestMakeTitle(t *testing.T) {
 	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest("", "", "")); got != "1102 | 探索 | 新对话" {
 		t.Fatalf("no model, no message: %q", got)
 	}
-
-	// G16: the owner's leading bracket tag survives the title with the profile-zone date
-	// (17:30 UTC → 1209 Shanghai); tag extraction/placement is unit-tested in titletag.
-	tagStarted := time.Date(2026, 12, 8, 17, 30, 0, 0, time.UTC)
-	s, _ = model("探索 | 全元素页面渲染测试")
-	if got, _, _ := s.makeTitle(ctx, tagStarted, titleInputForTest("[体验测试] 渲染测试：Markdown 全元素页面渲染", "渲染结果正常", "")); got != "1209 | 探索 | [体验测试] 全元素页面渲染测试" {
-		t.Fatalf("bracket tag title = %q", got)
-	}
 }
 
 // shortTitleCalls gives each title call d and the whole naming room for a few of them, for this test.
