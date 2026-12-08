@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -24,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -289,7 +291,7 @@ type PlanTask struct {
 	planID    string
 	planIndex int
 	// The preview is metadata-only until admission saves its naming operation.
-	dispatchedWorkspace *dispatchedWorkspacePlan
+	dispatchedWorkspace *managedworkspace.DispatchDraft
 	// cwdStatus: what worktree.status said of cwdStatusOf (machine NUL cleaned cwd) in this resolve, kept so that
 	// resolveTaskRepo does not ask the machine twice for that folder (or its resolved terminal path). Never serialized.
 	cwdStatus         *proto.WorktreeStatus
@@ -505,6 +507,8 @@ type tasksState struct {
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
 	outcomes map[string]time.Time
+	// outcomeAsk: tests replace the model pullOutcome asks (nil: the kb.project model).
+	outcomeAsk func(context.Context, prompts.TodoOutcomeInput) (taskOutcome, error)
 	// reusing holds taken-over todos and newly created Inbox tasks until their first Agent is linked or failed.
 	// Another plan cannot take a task while its source binding or first start is still being admitted.
 	reusing map[string]bool
@@ -1697,11 +1701,12 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		var it FeedItem
+		var answered assistantwire.TodoAskAnswered // a decision's answer recorded, not yet with its Agent: pending (#25289)
 		var err error
 		if in.Verification {
 			it, err = s.routeVerificationFeedback(withOwnerDecisionAnswer(r.Context()), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
 		} else if in.AskedAt != "" {
-			it, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
+			it, answered, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
 		} else {
 			it, err = s.routeToTask(r.Context(), r.PathValue("id"), in.TodoID, in.Text)
 		}
@@ -1711,6 +1716,9 @@ func (s *Service) taskRoutes() {
 				keys = answerInDoubtKeys
 			}
 			writeRouteError(w, err, keys)
+			return
+		} else if answered.Delivered == "pending" {
+			apierr.WriteJSON(w, map[string]any{"item": it, "delivered": "pending", "delivery_ref": answered.DeliveryRef})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"item": it})

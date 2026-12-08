@@ -40,13 +40,14 @@ func TestMCPDiscoverySettingsInvalidation(t *testing.T) {
 		changes bool
 	}{
 		{"unrelated preferences", `{"cache_keepalive_minutes":19,"visual_answers_density":"compact","todos_v2_quiet_hours":"22:00-07:00"}`, false},
-		{"explicit defaults", `{"work_guide":true,"dashboards":false,"settings_v2":true,"tasks_kernel":false,"todos_v2":true}`, false},
+		{"explicit defaults", `{"work_guide":true,"dashboards":false,"settings_v2":true,"tasks_kernel":true,"todos_v2":true}`, false},
 		{"work guide", `{"work_guide":false}`, true},
 		{"dashboards", `{"dashboards":true}`, true},
 		{"same dashboards value", `{"dashboards":true}`, false},
 		{"disable settings v2", `{"settings_v2":false}`, true},
 		{"reenable settings v2", `{"settings_v2":true}`, true},
-		{"tasks kernel", `{"tasks_kernel":true}`, true},
+		{"disable tasks kernel", `{"tasks_kernel":false}`, true},
+		{"reset tasks kernel", `{"tasks_kernel":null}`, true},
 		{"todos v2", `{"todos_v2":false}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,10 +63,14 @@ func TestMCPDiscoverySettingsInvalidation(t *testing.T) {
 			}
 		})
 	}
-	if s.ToolFoldingOn(t.Context()) {
-		t.Fatal("folding must default to off")
+	// ST4 (#23568) defaults MCP tool folding on: an unset tool_folding reads as on via
+	// toolfold.ToolFoldingEnabled; explicit false is the byte-identical rollback path.
+	if !s.ToolFoldingOn(t.Context()) {
+		t.Fatal("folding must default to on")
 	}
-	for _, tc := range []struct{ on, changes bool }{{false, false}, {true, true}, {true, false}, {false, true}} {
+	// Stateful sequence on the same service: with the unset default now on, saving explicit false first changes
+	// the advertised catalog and advances the revision; the remaining transitions are off->on, same value, on->off.
+	for _, tc := range []struct{ on, changes bool }{{false, true}, {true, true}, {true, false}, {false, true}} {
 		before := list(t)
 		if err := s.SaveToolFolding(t.Context(), tc.on); err != nil {
 			t.Fatal(err)

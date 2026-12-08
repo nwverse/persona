@@ -115,12 +115,13 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	var moved bool
 	if t.tierChoice != nil && t.tierChoice.QuotaBlocked {
 		alt, moved = s.models().HealthyMachine(ctx, launcher, m.ID, func(alt Device) bool {
-			ok, _, _ := s.models().AvailabilityOn(alt.ID).Check(ctx, launcher)
-			return ok && suitable(alt)
+			return s.models().TaskQuotaCheck(ctx, alt.ID, launcher, t.Model).Available && suitable(alt)
 		})
 		if moved {
 			note = s.models().QuotaMachineDetourNote(ctx, m, alt, t.tierChoice)
-			t.Dispatch.QuotaNote = note
+			if t.Dispatch != nil {
+				t.Dispatch.QuotaNote = note
+			}
 		}
 	} else {
 		alt, note, moved = s.models().HealthDetour(ctx, m, launcher, suitable)
@@ -173,15 +174,10 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	}
 	var agent models.StartAgent
 	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: m.ID, Pool: t.Pool, Workdir: cmp.Or(t.Cwd, str("cwd")), Host: cmp.Or(t.Host, str("host")),
-			Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher,
-			Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability,
-			LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID,
-		},
-		DraftFn: launchadapt.DraftFromTaskPlan, Target: &m, OutAgent: &agent, SpaceDefaults: defs,
+		Draft:   assistantwire.LaunchDraftInput{Machine: m.ID, Pool: t.Pool, Workdir: cmp.Or(t.Cwd, str("cwd")), Host: cmp.Or(t.Host, str("host")), Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher, Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability, LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		DraftFn: launchadapt.DraftFromTaskPlan, Target: &m, OutAgent: &agent, SpaceDefaults: defs, TaskDispatch: true,
 		SkipModelDefaults: defs != nil || t.LauncherDefaultModel, RequireLauncher: t.Pool != "" || params["require_launcher"] == true,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		return models.StartAgent{}, err
@@ -435,7 +431,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	own := models.PickOf(params)
-	origMachine := t.Machine
 	var m Device
 	var resolved assistantwire.ResolvedLaunchWire
 	var tierPickRes *models.TierPick
@@ -460,7 +455,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	s.models().ApplyResolvedToParams(ctx, resolved, params)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
-	if tierPickRes != nil {
+	if tierPickRes != nil && !tierPickRes.Bypass {
 		if t.startFilled.Preset {
 			if tierPickRes.Args == nil {
 				tierPickRes.Args = map[string]any{}
@@ -505,9 +500,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return "", "", db.ErrTodoCompleted
 		}
 	}
+	rerouted := m.ID != string(resolved.Machine)
 	if tierPickRes != nil {
-		if m.ID != origMachine {
-			if t.Dispatch.QuotaNote == tierPickRes.QuotaNote {
+		if rerouted {
+			if t.Dispatch != nil && t.Dispatch.QuotaNote == tierPickRes.QuotaNote {
 				t.Dispatch.QuotaNote = "" // the estimate belongs to the original computer
 			}
 		} else if tierPickRes.QuotaBlocked {
@@ -518,7 +514,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["host"] = proto.EngineOrca
 	}
 	// If placement rerouted to a different computer, re-resolve on m.ID and verify explicit choices did not drift.
-	if m.ID != string(resolved.Machine) {
+	if rerouted {
 		if t.Host == "" && resolved.Host == "companion" {
 			delete(params, "host") // the new computer must advertise support for this launcher independently
 		}
@@ -528,6 +524,18 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		if t.Resolved != nil {
 			resolved = *t.Resolved
+		}
+	}
+	// Explicit launchers can bypass a tier, and placement may have changed the
+	// machine or the effective model after the tier was judged.
+	checkFinalQuota := rerouted
+	if tierPickRes != nil {
+		checkedModel := cmp.Or(tierPickRes.ResolvedModel, tierPickRes.Tier.Model)
+		checkFinalQuota = rerouted || tierPickRes.Tier.Launcher != t.Launcher || checkedModel != t.Model
+	}
+	if checkFinalQuota && t.Launcher != "" {
+		if block := s.models().TaskQuotaBlock(ctx, m.ID, t.Launcher, t.Model); block != nil {
+			return "", "", errors.New(block.QuotaNote)
 		}
 	}
 	if err := checkHostLauncher(params, fit); err != nil {
@@ -556,6 +564,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
 	}
+	t.preservePermission = t.preservePermission || (t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != "" && !t.Readonly) // X3/G20: explicit writable caller mode survives allow-all absorption; readonly keeps the ceiling settlement below
 	t.Model = resolved.EffectiveModel()
 	configuredMode := resolved.ConfiguredLegacyMode()
 	delete(params, "permission_mode")
@@ -1367,20 +1376,19 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	}
 	var agent models.StartAgent
 	resolved, pick, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel,
-			Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability,
-			LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID,
-		},
-		DraftFn: draftFn, Space: space, Keep: keep, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
+		Draft:   assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		DraftFn: draftFn, Space: space, Keep: keep, TaskDispatch: true, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
 		RequireLauncher: t.Pool != "", OutAgent: &agent,
-		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err
 	}
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
+	}
+	if resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime); pick == nil && resolvedLauncher != "" {
+		pick = s.models().TaskQuotaBlock(ctx, string(resolved.Machine), resolvedLauncher, resolved.EffectiveModel())
 	}
 	cp, params := resolved, map[string]any{}
 	t.Resolved = &cp

@@ -253,19 +253,19 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			resp = map[string]any{}
 		}
 	case "ask": // personad ask (scriptcli.go)
-		if err := n.awaitStateLoaded(ctx); err != nil || n.asideCaller(c) || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) { // a side chat, guest, or closed worker asks nobody (assistant_aside.go, assistant_guest.go)
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant_guest.go)
 			resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
 			break
 		}
 		resp = n.handleAsk(ctx, req)
 	case "notify": // personad notify (scriptcli.go)
-		if err := n.awaitStateLoaded(ctx); err != nil || n.asideCaller(c) || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 			resp = nodeclient.NotifyReply{Error: asideScriptRefusal}
 			break
 		}
 		resp = n.handleNotify(ctx, req)
 	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
-		if err := n.awaitStateLoaded(ctx); err != nil || n.asideCaller(c) || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
 		}
@@ -278,26 +278,39 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			resp = out
 		}
 	case nodeclient.DirectionFileKind: // personad file-session
-		if err := n.awaitStateLoaded(ctx); err != nil || n.asideCaller(c) || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
 		}
 		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
-		if err := n.awaitStateLoaded(ctx); err != nil || (req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c)) || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
 			break
 		}
 		resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
 	case nodeclient.KBPutDocKind: // personad kb put-doc (kb_cli.go): owner write forwarded to the manager's knowledge module
-		if n.asideCaller(c) {
+		if err := n.awaitStateLoaded(ctx); err != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 			resp = kbPutDocSockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
 			break
 		}
 		resp = n.handleKBPutDocCLI(ctx, req)
 	case "launcher.env": // personad launch <name>
 		if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-			resp = map[string]any{"error": asideScriptRefusal}
+			p, ok := n.localGuestLauncherBootstrap(ctx, c, req.Name)
+			if !ok {
+				resp = map[string]any{"error": asideScriptRefusal}
+				break
+			}
+			if refused := n.launchKeyRefusal(req); refused != nil {
+				resp = refused
+				break
+			}
+			if !p.guestLaunchDone.CompareAndSwap(false, true) {
+				resp = map[string]any{"error": asideScriptRefusal}
+				break
+			}
+			resp = n.launcherEnv(req.Name)
 			break
 		}
 		resp = n.launcherEnvFor(req)
@@ -348,6 +361,11 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 				session = n.taskCodexCaller(req.CodexThreadID)
 			} else {
 				session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+			}
+			if session == "" {
+				if pid, err := peerPID(c); err == nil {
+					session = n.a2aAgentCallerCtx(ctx, pid, parentPID, req, "")
+				}
 			}
 		}
 		// A guest's (its MCP server says so, or this node knows it is one): the hub gives it only its own tools.
@@ -430,7 +448,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
 			sid = n.taskCodexCaller(req.CodexThreadID)
 		}
-		verifiedScope := assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name)
+		verifiedScope := assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || (!assistant && req.Name == assistantwire.ArtifactToolName)
 		// A runtime's assistant conversation names its own session: a process of another conversation's worker does
 		// not get to act as this one (todo_create filed under the wrong chat). Check req.SessionID as well because
 		// mcpAssistantOf locks known runtime workers to their own attested session_id.
@@ -450,7 +468,18 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			if claimed == "" && !assistant && req.CodexThreadID != "" {
 				claimed = sid
 			}
-			sid, assistant = n.a2aCaller(ctx, c, req, claimed)
+			verifiedSID, verifiedAsst := n.a2aCaller(ctx, c, req, claimed)
+			if req.Name == assistantwire.ArtifactToolName {
+				// Never escalate an assistant=false call (such as an origin:inbox worker) to assistant=true;
+				// keep assistant=false and lock sid to the verified canonical session.
+				if verifiedAsst {
+					sid = n.canonicalAssistantSession(verifiedSID)
+				} else {
+					sid = verifiedSID
+				}
+			} else {
+				sid, assistant = verifiedSID, verifiedAsst
+			}
 			if sid == "" {
 				resp = proto.TextResult(verifiedSessionRequiredMsg(req.Name), true)
 				break
@@ -520,7 +549,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		n.toolViews.stripResult(viewSession, req.Name, &res)
 		resp = res
 	default:
-		if strings.HasPrefix(req.Kind, "bundle_update.") && (n.guestOrUnloadedAssistantSockCaller(ctx, c) || n.asideCaller(c)) {
+		if strings.HasPrefix(req.Kind, "bundle_update.") && (n.guestOrUnloadedAssistantSockCaller(ctx, c)) {
 			resp = map[string]any{"ok": false, "error": asideScriptRefusal}
 			break
 		}
@@ -762,6 +791,9 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		return nil, nil
 
+	case in.HookEventName == "PreToolUse" && in.ToolName == "PowerShell":
+		return map[string]any{"continue": true}, nil
+
 	case in.HookEventName == "PreToolUse" && in.ToolName == "Bash":
 		var c struct {
 			Command string `json:"command"`
@@ -830,9 +862,13 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		stopWatch()
 		if !*res.Approve {
-			msg := "用户在手机上打回了这个计划。"
-			if strings.TrimSpace(res.Feedback) != "" {
-				msg += "修改意见：" + res.Feedback
+			msg := res.ReceiptMessage
+			if msg == "" {
+				// Older manager: keep the legacy composition; current managers send the unified actor-attributed receipt.
+				msg = "用户在手机上打回了这个计划。"
+				if strings.TrimSpace(res.Feedback) != "" {
+					msg += "修改意见：" + res.Feedback
+				}
 			}
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
@@ -972,9 +1008,12 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			return nil, err
 		}
 		if !*res.Allow {
-			msg := res.Message
+			msg := res.ReceiptMessage
 			if msg == "" {
-				msg = "用户在手机上拒绝了这次调用。"
+				msg = res.Message
+				if msg == "" {
+					msg = "用户在手机上拒绝了这次调用。"
+				}
 			}
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
@@ -1458,7 +1497,7 @@ func isOnePasswordReadTool(name string) bool {
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel",
 	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
-	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool,
+	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.ArtifactToolName,
 })
 
 // mcpCaller is the session an MCP call of tool name goes to the hub with: the one it names, else, for an agent's

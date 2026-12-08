@@ -402,6 +402,7 @@ enum SettingsPage: Hashable {
     case alarms
     /// Settings v2 (#24134): focused native list for a multi-entry v2 category.
     case v2Category(SettingsV2Registry.Category)
+    case repositories
     #endif
     case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, messages, notifications, storage, translation, modelConfiguration
     /// Settings › Connectors › This iPhone › iPhone Control: the guided setup (#8199).
@@ -589,6 +590,7 @@ private struct SettingsDestinations: ViewModifier {
         case .meetings: MeetingSettingsView()
         case .alarms: AlarmsPage()
         case .v2Category(let category): SettingsV2CategoryView(category: category)
+        case .repositories: RepositoriesCatalogPage()
         #endif
         case .module(let id): Modules.registry.settingsEntry(id: id)?.page()
         case .messages: MessagesSettingsView()
@@ -617,7 +619,12 @@ private struct SettingsDestinations: ViewModifier {
         case .sent: SentView()
         case .hub: HubSettingsPage()
         case .publishedPages: PublishedPagesView()
-        case .skills: SkillsPage()
+        case .skills:
+            #if os(iOS)
+            SkillsSettingsView()
+            #else
+            SkillsPage()
+            #endif
         case .plugins: ExtensionsView()
         case .plugin(let id, let manager): ExtensionDetailView(id: id, manager: manager)
         case .pluginPage(let plugin, let ui, let title, let manager): ExtensionPageView(plugin: plugin, ui: ui, title: title, manager: manager ?? model.assistantManagerID)
@@ -999,6 +1006,22 @@ struct WelcomeView: View {
                     .themedButton(prominent: true)
                     .controlSize(.large)
                     .accessibilityIdentifier("welcome.pair")
+                    // Reviewer-facing full-feature path (#25136, Guideline 2.1(a)): the bundled Demo Mode runs the
+                    // whole app on sample data with no hub, so an Apple reviewer on an iPad can verify every surface.
+                    // Kept as a full-width button with the stable `welcome.demo` identifier used by the UI suites.
+                    Button { model.enterDemo() } label: {
+                        Label(String(localized: "Explore demo"), systemImage: Theme.Icon.playMedia)
+                            .font(Theme.Font.heading).lineLimit(1).minimumScaleFactor(0.8)
+                            .scaledFrame(maxWidth: .infinity, minHeight: Theme.Size.well)
+                    }
+                    .themedButton(prominent: false)
+                    .controlSize(.large)
+                    .accessibilityIdentifier("welcome.demo")
+                    Text("No hub needed — explore every feature with sample data")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.xl) { actions }
                         VStack(spacing: Theme.Space.s) { actions }
@@ -1034,7 +1057,7 @@ struct WelcomeView: View {
     @ViewBuilder private var actions: some View {
         shortcut("Other ways", icon: Theme.Icon.keyboard, id: "welcome.other") { pair = .other }
         shortcut("Help", icon: Theme.Icon.help, id: "welcome.help") { showHelp = true }
-        shortcut("Demo", icon: Theme.Icon.playMedia, id: "welcome.demo") { model.enterDemo() }
+        // The full-width "Explore demo" button above owns the `welcome.demo` entry (#25136).
     }
 
     private func shortcut(_ title: LocalizedStringKey, icon: String, id: String, action: @escaping () -> Void) -> some View {

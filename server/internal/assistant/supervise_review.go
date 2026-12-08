@@ -337,6 +337,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("task %s is done already (%s): hand out a new task for what is left", t.ID, cmp.Or(t.DoneReason, "closed"))
 	}
 	deferredScopeAdvisory := ""
+	if a.Verdict == reviewAccepted {
+		deferredScopeAdvisory = prompts.RenderProposalAcceptance(string(s.botLang(ctx)))
+	}
 	if a.DeferredScope != "" && a.FollowUpTodoID == "" {
 		if ask, ok := s.askCopy(t.ID); !a.UserCheck && ok && t.Supervision.state(t) == reviewNeedsUser && decisionOpen(&ask, t) {
 			// Closing this to-do would retire its decide card. Keep the original decision answerable.
@@ -345,7 +348,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if !modelLed {
 			return "", deferredScopeError("")
 		}
-		deferredScopeAdvisory = " Note: deferred_scope was recorded without a linked follow_up_todo_id."
+		deferredScopeAdvisory += " Note: deferred_scope was recorded without a linked follow_up_todo_id."
 	}
 	if t.DoneAt != nil && t.DoneBy == db.DoneByReview && a.Verdict == reviewAccepted && !a.UserCheck {
 		plan, _, _ := s.taskTerminalPlan(ctx, t)
@@ -372,7 +375,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	var returnedCriteria []db.TodoCriterion
 	if returned {
-		returnedCriteria = t.Supervision.Criteria
+		returnedCriteria = make([]db.TodoCriterion, len(t.Supervision.Criteria))
+		for i, prior := range t.Supervision.Criteria {
+			returnedCriteria[i] = criterionView(t, prior)
+		}
 	}
 	checks, hasDeployArtifact, err := taskapp.PrepareReviewChecks(a.Checks, returnedCriteria, func(artifacts []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
 		return cleanCriterionArtifacts(t, artifacts)
@@ -426,6 +432,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
 	var delivery *reviewDelivery
+	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
+		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID); err != nil {
+			return "", err
+		}
+	}
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Waits != nil && !withdraw {
@@ -436,6 +447,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			var err error
 			if modelLed {
 				err = taskapp.ModelLedReviewCriteriaError(t.Supervision.DoneWhen, note, a.Checks)
+			} else if !a.UserCheck {
+				err = completeGapReviewCriteriaError(t.Supervision.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 			} else {
 				err = taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, a.Checks)
 			}
@@ -691,6 +704,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
 				if modelLed {
 					criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
+				} else if !a.UserCheck {
+					criteriaErr = completeGapReviewCriteriaError(v.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 				} else {
 					criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
 				}
@@ -920,7 +935,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			return fmt.Sprintf("Task %s is accepted by you and remains open awaiting the owner's verification (user_check). "+
 				"Its Agent stays available. The owner's \"Pass\" completes it; change feedback returns it to ongoing work. "+
-				"They can find the verification under Needs you in Persona. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deliveryNote + deferredScopeAdvisory, nil
+				"They can find it in the main conversation's Pending acceptance filter (also labeled To verify). Do not direct them to Needs you, the Inbox or Overview for this acceptance. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deliveryNote + deferredScopeAdvisory, nil
 		}
 		reason, closed := closing.reason, closing.closed
 		carded := false

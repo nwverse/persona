@@ -31,8 +31,11 @@ the startup and shutdown concurrently under the race detector.
 - A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
   the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
   `io.ReadAll(r.Body)` first.
-- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
-  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+- `assistantwire.DeviceIDHeader` previously used the non-canonical spelling `X-Persona-Device-ID` while `bus_forward`
+  wrote raw map keys and manager `serveHTTP` cast `HTTPRequest.Header` directly to `http.Header`, making `r.Header.Get`
+  miss the value. `DeviceIDHeader` is now canonical (`X-Persona-Device-Id`) and both hub and manager canonicalize bus
+  HTTP headers via `assistantwire.CanonicalizeHeader`, so routes read `r.Header.Get(assistantwire.DeviceIDHeader)`
+  directly without per-route workarounds.
 
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
@@ -3593,3 +3596,21 @@ the resident node would not have helped: it can start hours later. And a Redeplo
 That record of a success then kept automatic updates away from the machine: `updateOnConnect` skipped any record
 for the hub's build, a succeeded one too, so the machine waited for a person. A record says what an update did,
 not what the machine runs now; since #24544 a succeeded build the machine no longer answers on is sent once more.
+
+## A block checked after authentication must reach every failed credential (#25632)
+
+#25557 moved the source's failure block from before authentication into the auth middleware's failure branches, so a
+valid credential works from a blocked source. A pairing code already traded is still a valid credential for its
+two-minute grace, so it passes the middleware; trading it again fails only in `POST /api/v1/auth/tokens`, which counted
+the failure but never checked the block. A blocked source then got 401 forever, never 429, and ran a redemption
+transaction per attempt. Every failed credential now goes through one function (`authFailure`, `server/internal/hub/http.go`):
+the block once the credential has failed, then the source's count and the proxy's total. A code the lookup saw as
+traded fails without the transaction. When a limiter check moves, search for every caller of the limiter
+(`failures.fail(`), not only the middleware, and test a credential the middleware accepts but the handler refuses.
+
+## Resume multi-repository workspace cleanup from the Node receipt (2026-12-08, #25963)
+
+Scheduled cleanup and cross-machine dispatch both need a fresh identity and occupancy check. Dispatch needs a
+complete checkout. A cleanup retry can use the same operation after the Node records `Removed` for one member and
+a later removal fails. Check the remaining worktrees and send the original operation back to the Node. A test that
+calls Node cleanup directly misses the Manager gate that can prevent the retry from reaching the Node.

@@ -339,6 +339,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if m.agentIntroduced {
 			s.SetAgentIntroduced(true)
 		}
+		n.orcaHeads.note(id, m.first, c.path) // a worker Orca dispatched (orcaworkers.go)
 		n.decorateClaudeDesktop(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true
@@ -414,7 +415,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		s.ModelFallback = m.modelFallback
 		s.PermissionMode, s.Effort = n.currentModes(c.id, m)
 		untitled(&s, m)
-		n.decorate(&s)
+		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
 	return out

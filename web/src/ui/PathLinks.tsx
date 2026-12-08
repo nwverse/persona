@@ -1,28 +1,65 @@
-// Paths in messages as links (docs/web/web.md "File paths in messages"): images open full screen, and other paths open in
-// the file panel at their line. Plain text (a user's message) through PathText; Markdown (an answer) through
+// Paths in messages as links (docs/web/web.md "File paths in messages"): images open full screen, HTML reports in a tab,
+// and other paths in the file panel at their line. Plain text (a user's message) through PathText; Markdown (an answer) through
 // rehypePathLinks, which also links a code span that is a whole path (`src/a.ts:12`).
-import { memo, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import { Children, cloneElement, isValidElement, memo, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { fileDownloadURL } from "../lib/api";
 import { isImagePath, isMachineRef, resolveRef } from "../lib/files";
+import { htmlFileViewPath, isHtmlFilePath } from "../lib/machine-route";
 import { openPanel, useReadOnlyFile, type Panel } from "../lib/panel";
+import { useReviewSourceContext } from "./review-source-context";
 import { codePathRef, findPathRefs, splitAtRefs, uniquePaths, type PathRef } from "../lib/path-refs";
 import { pathStat, usePathLinks } from "../lib/path-presence";
 import { FileImagePreview } from "../views/chat/FileImagePreview";
+import { FileGlyph } from "../views/session/files/file-glyph";
 
 type FilePanel = Extract<Panel, { kind: "file" }>;
 
-/** Activates the app's preview; ⌘ / Ctrl / middle click is the browser's (the raw file). */
-export function openPathRef(e: React.MouseEvent, mid: string, cwd: string | undefined, path: string, line?: number, readOnly?: boolean, open: (file: FilePanel) => void = openPanel) {
-  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-  e.preventDefault();
-  open({ kind: "file", mid, path: resolveRef(cwd ?? "", path) || path, cwd, line, ...(readOnly ? { readOnly: true } : {}) });
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
+
+/** Keep the glyph with the first letter across line breaks, including in formatted Markdown labels. */
+export function prefixGlyph(children: ReactNode, glyph: ReactNode): ReactNode {
+  let placed = false;
+  function prefix(nodes: ReactNode): ReactNode {
+    return Children.map(nodes, (node) => {
+      if (placed) return node;
+      if (typeof node === "string") {
+        const text = node.trimStart();
+        if (!text) return node;
+        const first = graphemes?.segment(text)[Symbol.iterator]().next().value?.segment ?? String.fromCodePoint(text.codePointAt(0)!);
+        const end = node.length - text.length + first.length;
+        placed = true;
+        return <><span className="path-link-start">{glyph}{node.slice(0, end)}</span>{node.slice(end)}</>;
+      }
+      if (isValidElement<{ children?: ReactNode }>(node) && node.props.children) {
+        return cloneElement(node, undefined, prefix(node.props.children));
+      }
+      return node;
+    });
+  }
+  const label = prefix(children);
+  return placed ? label : <>{glyph}{children}</>;
 }
 
-export function MachinePathLink({ mid, cwd, path, line, readOnly, title, detected, children }: {
+/** Activates the app's preview; ⌘ / Ctrl / middle click is the browser's (the raw file). */
+export function openPathRef(e: React.MouseEvent, mid: string, cwd: string | undefined, path: string, line?: number, readOnly?: boolean, sid?: string, open: (file: FilePanel) => void = openPanel) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  open({ kind: "file", mid, path: resolveRef(cwd ?? "", path) || path, cwd, line, ...(sid ? { sid } : {}), ...(readOnly ? { readOnly: true } : {}) });
+}
+
+/** Where a path link points for the browser itself (HTML files open in the sandboxed tab viewer; other files inline-download). */
+export function pathHref(mid: string, cwd: string | undefined, path: string, line?: number) {
+  const resolved = resolveRef(cwd ?? "", path) || path;
+  if (!line && isHtmlFilePath(resolved)) return htmlFileViewPath(mid, resolved);
+  return fileDownloadURL(mid, resolved, cwd, { inline: true });
+}
+
+export function MachinePathLink({ mid, cwd, path, line, sid, readOnly, title, detected, children }: {
   mid: string;
   cwd?: string;
   path: string;
   line?: number;
+  sid?: string;
   readOnly?: boolean;
   title?: string;
   detected?: boolean;
@@ -30,25 +67,30 @@ export function MachinePathLink({ mid, cwd, path, line, readOnly, title, detecte
 }) {
   const [preview, setPreview] = useState<FilePanel | null>(null);
   const resolved = resolveRef(cwd ?? "", path) || path;
+  // Authored Markdown links keep their label and can use the same stat answer as a path named in the text.
+  const statPath = detected ? path : path.split(/[?#]/, 1)[0];
+  const kind = pathStat(mid, cwd ?? "", statPath)?.kind;
+  const html = !line && (!kind || kind === "file") && isHtmlFilePath(resolved);
+  const showGlyph = detected || kind === "file" || kind === "dir";
   return (
     <>
       <a
-        href={fileDownloadURL(mid, resolved, cwd, { inline: true })}
-        title={title}
+        href={html ? htmlFileViewPath(mid, resolved) : fileDownloadURL(mid, resolved, cwd, { inline: true })}
+        title={title ?? (showGlyph ? path : undefined)}
         target="_blank"
         rel="noreferrer noopener"
         aria-label={detected ? title : undefined}
-        className={detected ? "path-link" : undefined}
-        onClick={(e) => openPathRef(e, mid, cwd, path, line, readOnly, (file) => {
-          const kind = pathStat(mid, cwd ?? "", path)?.kind;
+        className={showGlyph ? "path-link" : undefined}
+        onClick={html ? undefined : (e) => openPathRef(e, mid, cwd, path, line, readOnly, sid, (file) => {
+          const kind = pathStat(mid, cwd ?? "", statPath)?.kind;
           if (isImagePath(file.path) && (!kind || kind === "file")) setPreview(file);
           else openPanel(file);
         })}
       >
-        {children}
+        {showGlyph ? prefixGlyph(children, <FileGlyph name={kind === "denied" ? "" : resolved} dir={kind === "dir"} inline />) : children}
       </a>
       {preview && preview.path === resolved && (
-        <FileImagePreview mid={preview.mid} cwd={preview.cwd} path={preview.path} onClose={() => setPreview(null)} onOpenFile={() => openPanel(preview)} />
+        <FileImagePreview mid={preview.mid} cwd={preview.cwd} pictures={[{ path: preview.path }]} onClose={() => setPreview(null)} onOpenFile={() => openPanel(preview)} />
       )}
     </>
   );
@@ -69,6 +111,7 @@ export type PathTextProps = { text: string | (string | ReactElement)[]; mid?: st
 /** Plain text with verified paths linked, including the text on both sides of inline references. */
 export const PathText = memo(function PathText({ text, mid, cwd, readOnly }: PathTextProps) {
   const inheritedReadOnly = useReadOnlyFile();
+  const sourceCtx = useReviewSourceContext();
   const ro = Boolean(readOnly || inheritedReadOnly);
   const entries = useMemo(() => (typeof text === "string" ? [text] : text).map((part) =>
     typeof part === "string" ? { part, refs: mid ? findPathRefs(part) : [] } : part), [text, mid]);
@@ -90,6 +133,7 @@ export const PathText = memo(function PathText({ text, mid, cwd, readOnly }: Pat
             cwd={cwd}
             path={ref.path}
             line={ref.line}
+            sid={sourceCtx.assistant ? sourceCtx.sid : undefined}
             readOnly={ro || undefined}
             title={source.slice(ref.start, ref.end)}
             detected

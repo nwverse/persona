@@ -1,5 +1,36 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A node that has just started has not looked yet: no live Agent is not a stopped one (#25955)
+
+A node restart (an update) leaves the host's server and the Agents in its panes running, but the new node's agent
+list is empty until that host answers it once. A claude in a pane is left to its host to list (`claudeInPane`, with
+five seconds of grace), so until then it is in no live list at all. Lists are built before that answer: a push from
+what the node holds, a `sessions.list` whose refresh failed (the error is dropped), a poll after a host that timed
+out. `markInterrupted` read "not in a live list" as "the restart stopped it", listed running Agents as interrupted
+and recorded `StopRestart`, which the supervisor may resume on. herdr can also answer with the pane and without its
+claude while the claude runs a tool, and the node that would have kept it (`claudeGraceAgents`) is the one that
+exited.
+
+Decide a stop from evidence, not from an empty list: the pane's host has answered since this node started (a
+failure or a timeout is not an answer), and no claude process has the session open. Until both hold, the row stays
+offline and nothing is recorded; a later list marks an Agent that did stop. Seeing the Agent run in its pane clears
+a cause recorded by mistake (`recordRunning`).
+
+## Deferred notification is separate from decision visibility (#21149)
+
+A persisted owner ask can be correct while the list and badge hide it. Test the final server projection and client selector together with the no-push assertions. Keep `for_briefing` as delivery policy, not a frontend visibility filter; keep deferred urgency without putting a real owner decision into an uncounted section. Use the same original ask so answering and dismissal do not leave duplicates.
+
+## A log that ends at a prompt is not a command waiting for input (#25478)
+
+An agy background task's log keeps its last bytes after the task dies: npx's `Ok to proceed? (y)` stayed a
+command-input card long after the command was gone, because the node withdrew a card only on the two end messages it
+knew (`finished`, `was canceled`) in `messages/`. agy also ends tasks as `failed`, `was killed` or `was stopped`, records
+kills and task lists only in the transcript, and answers prompts itself with `manage_task send_input`; and an answer to
+the dead task reported "can't reach Antigravity" because no command left under the pane carried the language server's
+address. Decide such a card from every source of the task's state, the process included, and when a send finds the
+task gone, end the card and say so instead of offering a retry. When the evidence is incomplete (a process whose
+environment cannot be read), keep the card: hiding a real prompt is worse than a stale one the owner can close.
+
 ## agy keeps its own working files under the data directory it was started on (#24923)
 
 An Inbox conversation on Antigravity ended with no suggestion whenever a tool returned a lot: the model was refused
@@ -28,6 +59,22 @@ result as its error and kept the launcher failing (#24079), and the PR watch scr
 `"verbose":false` overrides both. Pass it with every `--output-format json` run, and still accept the array form and
 take its last `"type":"result"` element (`claudeResult`), since a launcher alias or a configured command can add
 `--verbose` itself. `stream-json` callers already pass `--verbose` and read line by line, so they are unaffected.
+
+## A background probe that limits the setting sources must carry the directory's own sign-in keys (2026-12-08, #25907)
+
+The Claude Code usage probe polls every config directory with `--setting-sources ""` so none of the owner's setup reaches
+it (hooks, plugins, permissions, status line), and passed one constant `{"disableAllHooks":true}` as `--settings`. On a
+machine whose launcher keeps its routing in `<config dir>/settings.json`'s `env` (a gateway, a proxy,
+`NODE_EXTRA_CA_CERTS`, a placeholder credential) that probe therefore signed in on the default credential path: it
+answered no windows for a directory the person uses every day, and that fallback rewrote the credential store of a
+directory a live session was using, which then reported its login expired. Flag settings always load whatever the
+sources say, so the fix carries that vocabulary in the probe's own `--settings` — `guestSettingsKeys` of the directory's
+`settings.json` (its `env`, login keys and model) through `keepGuestSettings`, written 0600 inside the probe's own
+temporary directory and never inline in argv, since that `env` can hold a token — read from the real directory even where
+the child's `CLAUDE_CONFIG_DIR` stays unset to reach the default Keychain item. Whenever a probe limits the setting
+sources, ask which keys decide "signed in" for the directory it runs in and carry those. Its cadence followed: a
+directory that answered no windows now waits for the idle interval however active it is, because activity there cannot
+make a probe that cannot sign in succeed.
 
 ## A cache the session list sweeps must hold the whole sweep (Antigravity metadata, 2026-12-04)
 
@@ -394,6 +441,13 @@ The Manager's call deadline does not travel with the Node RPC (#17773). Bound
 workspace preparation on the Node as well, so waiting for a network Git slot
 and running the command share a finite budget. Start the command timeout
 after admission to keep queue time out of that smaller budget.
+
+## A feature branch in a task worktree is not drift (#25383)
+
+Agents follow repository rules and switch to their own branch inside the task worktree before opening a PR. Checking
+`HEAD == task branch` made every such checkout `workspace_drift`, so resume refused intact work. Drift is about the
+checkout no longer holding the task: missing, detached, unborn, or back on the base / default branch. Inspection
+records the branch instead; cleanup still deletes only the task branch, so the Agent's branch keeps its commits.
 
 ## Task branch reuse is not forced worktree creation (#8357)
 
@@ -2493,10 +2547,16 @@ snapshot if the previous scan verified the home and the current scan is within t
 snapshot for the pass so an expired rollout cache cannot trigger another scan. First scans, failed or absent home
 results, and probes still follow the bounded availability check.
 
+When a list encounters a busy rollout cache outside a published refresh, it can pin the atomically published
+snapshot for a previously verified home with no active probe. The recorded hold time and any running home scan
+must be within the same grace period. When the mutex is held without a holder record, the hold time counts as
+zero. The pass uses cached titles and App data and defers rollout discovery on a miss.
+
 When a list pass marks a home unavailable, the node logs
-`codex home unavailable home="…" reason=… snapshot_rows=… scan_ms=… probe_ms=… refresh_ms=… suppressed=…`
+`codex home unavailable home="…" reason=… snapshot_rows=… scan_ms=… probe_ms=… refresh_ms=… suppressed=… holder=… held_ms=…`
 at most once per minute per home, with the last completed rollout count, elapsed milliseconds for active work, and the
-number of reports suppressed since the previous line.
+number of reports suppressed since the previous line. The last two fields capture the rollout lock's call site and
+elapsed hold time when contention was observed. Without an observed holder they read `holder=- held_ms=0`.
 
 ## A zero-token quota command that names no account must not replace a named reading
 
@@ -2560,3 +2620,35 @@ conversation in a runner, and four assumptions of the direct path broke at once:
   makes every fixture a custom data directory (assistant directories move with it). `testNode` is a node after
   `identity.PrepareHome` (`<home>/.persona` made); tests that lay out the state directory themselves start from
   `testNodeBeforePrepareHome`, and a restarted test node keeps the first one's home and data directory.
+
+## An Orca worker's coordinator is usually a chat, and Orca forgets it (#25242)
+
+Orca workers lingered as Unread rows for days although #4575 folded them under their coordinator. Three things the
+fold had assumed did not hold on a real computer. The coordinator was an Orca chat far more often than a terminal: its
+`parentPaneKey` is `structured-agent-session-<id>:…`, which matches no host pane, so the worker linked nothing from its
+first second. Orca names the parent only while it presents the dispatch (30 minutes after it completed). And once a
+worker's terminal closes, its conversation is listed from its transcript or runtime, where nothing names a parent;
+the Antigravity runtime lists such a conversation `done` for good. What outlives all three is the worker's first
+prompt, Orca's dispatch preamble, which also names the coordinator's Orca session id. So the node tells a worker by
+`parentPaneKey` or by the preamble, maps a chat coordinator through the bridge's chat map, and lists the worker as
+a child (`is_subagent`): a child whose coordinator is gone is an orphan the Agents list leaves out, where a side
+session stayed a row with its own Unread. A fork the user branches off a worker copies the preamble too; its records
+name `forkedFrom`, which tells it apart (`server/internal/node/orcaworkers.go`).
+
+## Node tests with runners: short homes, and a teardown that stops only what a runner hosts (#24971)
+
+Once every conversation ran in a runner, the node's test fixtures had to change three ways:
+
+- **A runner's socket paths come from the test's directories.** `<id>.sock.boot` under `<data dir>/run/runners` passes
+  `sun_path` when the data directory is a `t.TempDir()` (the test's name under `TMPDIR`, which is long on macOS and
+  under the server test runner). The runner's short mirror does not help when the fixture's `HOME` is a `t.TempDir()`
+  too, and a mirror under `HOME` moves with it: node fixtures that share one data directory across a simulated restart
+  each have their own `HOME`, so the restarted node looks in another mirror. Fixture homes are `shortTempDir`, and a data
+  directory shared across restarts is short enough for the conventional layout.
+- **A test node's teardown stops runner-hosted conversations only, through their runner.** A runner outlives its node,
+  so a conversation a test leaves running keeps writing after the test, and after the test binary. A test's fake
+  assistant can carry any pid, though (one gives it the test binary's parent, `go`), and stopping it directly signalled
+  that process's group: the package run died with exit status 247 and no final line, the rest of it never ran.
+- **`t.TempDir` registers its removal at its first call.** Cleanups run last-registered first, so in a test whose first
+  `t.TempDir` came after the node fixture, the removal ran before the node's conversations stopped and found a CLI still
+  writing. The fixture calls it once before it registers the stop.

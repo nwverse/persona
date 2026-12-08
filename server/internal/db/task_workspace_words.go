@@ -125,6 +125,35 @@ func (d *DB) CorrectOwnerUtterance(ctx context.Context, c OwnerUtteranceCorrecti
 	})
 }
 
+// RestoreOwnerUtterance takes back the correction of the line id that a sort made on the owner's answer, in one
+// transaction: the line has no correction again, so its triage stands, and its link is link again (the triage's, nil
+// for none). ErrUtteranceMissing when there is no such line (docs/assistant/owner-utterances.md "Sorting with Persona").
+func (d *DB) RestoreOwnerUtterance(ctx context.Context, id int64, link *TaskWordsLink) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE owner_utterances SET corrected = '', corrected_at = NULL WHERE id = $1`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrUtteranceMissing
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM task_workspace_utterances WHERE utterance_id = $1`, id); err != nil {
+			return err
+		}
+		if link == nil {
+			return nil
+		}
+		return putTaskWordsLink(ctx, tx, *link, false)
+	})
+}
+
+// UnseeTaskWordsTask takes back that the owner has seen the task the triage opened: it is new again (a sort's keep
+// undone).
+func (d *DB) UnseeTaskWordsTask(ctx context.Context, task string) error {
+	_, err := d.pool.Exec(ctx, `UPDATE task_workspace_tasks SET seen_at = NULL WHERE task_id = $1`, task)
+	return err
+}
+
 // PendingOwnerUtterances are the lines still waiting for a triage that arrived at or after since and that the owner has
 // not sorted themselves, newest first, at most limit.
 func (d *DB) PendingOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]OwnerUtteranceRow, error) {
@@ -252,6 +281,8 @@ func (d *DB) PruneTaskWords(ctx context.Context) error {
 type TriageTask struct {
 	ID, Title, Notes, Project string
 	UpdatedAt                 time.Time
+	CreatedAt                 time.Time
+	Finished                  time.Time // when it was done; zero while it is open
 	Sessions                  []TriageTaskSession
 }
 
@@ -278,7 +309,7 @@ func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([
 	if !span.OpenedSince.IsZero() {
 		since = &span.OpenedSince
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, updated_at FROM todos
+	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, updated_at, created_at, done_at FROM todos
 		WHERE item_type IS DISTINCT FROM 'personal' AND (created_at <= $2 OR created_at >= $3)
 			AND (done_at IS NULL OR done_at > $1)
 		ORDER BY updated_at DESC, id LIMIT $4`, span.From, span.To, since, limit)
@@ -289,11 +320,15 @@ func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([
 	at := map[string]int{}
 	for rows.Next() {
 		var t TriageTask
-		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt); err != nil {
+		var done *time.Time
+		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt, &t.CreatedAt, &done); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		t.UpdatedAt = t.UpdatedAt.UTC()
+		t.UpdatedAt, t.CreatedAt = t.UpdatedAt.UTC(), t.CreatedAt.UTC()
+		if done != nil {
+			t.Finished = done.UTC()
+		}
 		at[t.ID] = len(out)
 		out = append(out, t)
 	}
@@ -379,6 +414,44 @@ func (d *DB) SearchTurnReply(ctx context.Context, machine, session, item string,
 	}
 	slices.Reverse(reply)
 	return prev, append(reply, next...), nil
+}
+
+// laterRowsRead is the most rows SearchLaterTurns reads after a line's next message.
+const laterRowsRead = 400
+
+// SearchLaterTurns is how the conversation machine/session went on after item's reply (#25154): after the owner's
+// next message, the assistant's reply to it (its last item before the owner's message after), then up to exchanges
+// more messages of the owner, each followed by the assistant's last reply to it, in order. None when the owner wrote
+// nothing after item, or the index does not have it.
+func (d *DB) SearchLaterTurns(ctx context.Context, machine, session, item string, exchanges int) ([]SearchItemRow, error) {
+	rows, err := d.searchTurns(ctx, `WITH line AS (SELECT min(seq) AS seq FROM assistant_search_items
+			WHERE machine_id = $1 AND session_id = $2 AND item_id = $3),
+		next AS (SELECT min(x.seq) AS seq FROM assistant_search_items x, line
+			WHERE x.machine_id = $1 AND x.session_id = $2 AND x.seq > line.seq AND x.role = 'user')
+		SELECT x.seq, x.item_id, x.role, x.ts, x.body FROM assistant_search_items x, next
+		WHERE x.machine_id = $1 AND x.session_id = $2 AND x.seq > next.seq ORDER BY x.seq, x.item_id LIMIT $4`,
+		machine, session, item, laterRowsRead)
+	if err != nil {
+		return nil, err
+	}
+	var out []SearchItemRow
+	asked := 0
+	for _, r := range rows {
+		if r.Role == "user" {
+			if asked == exchanges {
+				break
+			}
+			asked++
+			out = append(out, r)
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].Role == "assistant" {
+			out[n-1] = r // only the last item of a reply
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 func (d *DB) searchTurns(ctx context.Context, query string, args ...any) ([]SearchItemRow, error) {

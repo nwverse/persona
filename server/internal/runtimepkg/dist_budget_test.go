@@ -253,7 +253,62 @@ func TestDistBudget(t *testing.T) {
 	// adds 182 B (426,173 B -> 426,355 B).
 	// Letting an Antigravity Inbox conversation read its own spilled step outputs under the policy directory
 	// (antigravity/lib/inbox-policy.js inboxOwnSteps, runtime.js; #24923) adds 508 B (426,355 B -> 426,863 B).
-	const budget = 426_863
+	// The 2026-12-07 runtime wave (#25049 protected physical segments, #25083 Inbox truncated step outputs and the
+	// intervening runtime changes) grows the generated set to 430,779 B on latest main, reproduced locally with
+	// Go 1.27.1 and byte-identical at 430,709 B by the v0.11.0-beta.2 CLI/Web run 47801671663 (macOS runner,
+	// releasecheck) at the web-gate fix 6706ca7385; raise the budget to the measured size rather than weakening
+	// the gate (#25263, #25264).
+	// Recovering Antigravity Assistant command-gate gate_rule denials with a single bounded policy follow-up and a
+	// fallback system notice on repeated block without reply (antigravity/lib/runtime.js; issue #25312, PR #25346) adds
+	// 733 B (430,779 B -> 431,512 B).
+	// Merging PR #25258 (issue #25251: clamp the logical conversation time against the persisted activity floor and
+	// harden zero-year timestamp parsing) onto latest main (through 451178ddd7, which already carries #25257, #25314,
+	// #25341 and the #25346 recovery above) preserves every main change and adds only the zero-year hardening:
+	// parseValidMs and historyMs trim their input before the 0000/0001 prefix guard and Date.parse, rejecting the
+	// space-separated Go zero form "0001-01-01 00:00:00+00:00" that V8's legacy parser mis-reads as 2001-01-01; the
+	// Desktop live list uses firstValidUpdatedMs over conversation state.updateTime, trajectory lastModifiedTime /
+	// createdTime, conversation metadata.createTime and session meta.createdAt, so a non-empty zero-time string cannot
+	// short-circuit the later valid fallbacks and an updated_at is emitted only for a real time. Regression tests for
+	// the space-separated form ship in the Antigravity status/desktop/history tests. The union generated set measures
+	// 431,991 B with Go 1.27.4 on the releasecheck generation path (pristine origin/main measures 431,581 B with the
+	// same toolchain, so the hardening adds 410 packed bytes on this merged base). Raise the budget to the measured
+	// union size rather than weakening the gate.
+	// PR #25402 (issue #25370, commit 2d435a8dec: reclaim closed runtime launch leases on continuation) reports
+	// `closed: true` on Antigravity session.items for irreversibly closed sessions and flushes runtime-sdk
+	// session.close list updates with schedulePush(0); the only integrations/ change between the #25258 budget raise
+	// and the v0.11.0-beta.4 source 0fec159ed0. The generated set measures 432,022 B with the module-pinned
+	// Go 1.27.1 on both the macOS CLI/Web release runner (run 47868293557, job 146805189808:
+	// "generated runtime packages are 432022 bytes, over the budget of 431991") and a Linux host at origin/main
+	// 23ecf0c892 (the five later commits do not touch integrations/). Raise the budget by the measured 31 B rather
+	// than weakening the gate (#25523).
+	// The v0.12.0 stable CLI/Web run 47951550686 (dispatched from 09376629b9, job 147090659311, step 8) failed at
+	// 433,177 B against this 432,022 ceiling. The growth is the #25622 runtime wave (commit a0b3263af1,
+	// "fix(update,nodeupdate,devices): reject node binaries built without embedded runtime packages"): it adds the
+	// new integrations/runtime-sdk/lib/powershell.js PowerShell 7 helper (+51 lines) with its test and a
+	// package.js entry, plus small Antigravity runtime.js and dsh/companion.mjs additions. The same deterministic
+	// measurement reproduces at 433,177 B on a Linux host with the module-pinned Go 1.27.1 (GOTOOLCHAIN=auto) at
+	// the budget branch base 5022dee5db (current origin/main); the macOS release runner reported the identical
+	// number. Raise the budget by the measured 1,155 B rather than weakening the gate (#25683).
+	// Skipping content-search tool (Grep/grep_search/ripgrep) regex `pattern` in the Inbox path-glob check
+	// (antigravity/lib/inbox-policy.js isContentSearchTool; #25728) adds 121 B (433,177 B -> 433,298 B).
+	// Classifying Antigravity `Verification Required` streamed/native errors, preserving owner `prompt_notice.error`
+	// across intermediate tool calls in `map.js`/`transcriptStateEvidence`, and rotating stale ACP workers on
+	// `Verification Required` in `runtime.js` (issue #25726) adds 393 B (433,298 B -> 433,691 B).
+	// Gating refreshUsageWindows and launchers.check quota refresh on isNativeOAuthChannel in
+	// antigravity/lib/runtime.js (#25755) adds 19 B (433,691 B -> 433,710 B).
+	// Enforcing Agy declaration budgets and #10756 meta-tool protection in folded mode (`mcp-proxy.mjs`), merging
+	// proxy-hidden core tools into `persona_tools_search`, and rewriting `persona_tool_call` for withheld core tools
+	// to direct upstream `tools/call` (issue #25770) adds 1,742 B (433,710 B -> 435,452 B).
+	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
+	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
+	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
+	// Eliminating Antigravity `output.txt` sync `statSync` storms via deferred window-only async hydration and an
+	// independent bounded `extOutputSizeCache`, plus breaking multi-session >64 MiB / >256 MiB LRU cache thrashing
+	// with incremental tail-window delta cursors (`rollingTails`, `listedIncStates`, and `turn.exportCursor` in
+	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
+	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
+	// `antigravity/lib/runtime.js` (#25962) adds 185 B (453,230 B -> 453,415 B).
+	const budget = 453_415
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

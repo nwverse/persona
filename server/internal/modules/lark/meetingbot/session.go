@@ -42,16 +42,22 @@ type session struct {
 	transcription string
 	attendance    string
 	pageToken     string
+	cardMessageID string
+	cardChatID    string
 	attendees     []string
 	attendeeSet   map[string]struct{}
 
-	seedSegments  []kbwire.RecordingSegment
-	captions      []captionEntry
-	seenSentences map[string]struct{}
-	chats         []larkmeetingwire.ChatItem
-	seenChats     map[string]struct{}
-	shares        []larkmeetingwire.ShareItem
-	seenShares    map[string]struct{}
+	seedSegments     []kbwire.RecordingSegment
+	captions         []captionEntry
+	seenSentences    map[string]struct{}
+	liveNext         int
+	liveSent         int
+	liveDisabled     bool
+	chats            []larkmeetingwire.ChatItem
+	seenChats        map[string]struct{}
+	shares           []larkmeetingwire.ShareItem
+	seenShares       map[string]struct{}
+	fetchedArtifacts map[string]struct{}
 
 	clock *captionClock
 	feed  recordingwire.CaptureFeed
@@ -60,24 +66,30 @@ type session struct {
 	audioCancel context.CancelFunc
 	audioWG     sync.WaitGroup
 
+	cardNotifyCh chan struct{}
+	cardCancel   context.CancelFunc
+	cardWG       sync.WaitGroup
+
 	endCh   chan string
 	endOnce sync.Once
 }
 
 func newSession(svc *Service, client meetingClient, capPort recordingwire.Capture, meetingNo, meetingID, topic string) *session {
 	return &session{
-		svc:           svc,
-		client:        client,
-		capture:       capPort,
-		recordingID:   RecordingID(meetingID),
-		meetingID:     meetingID,
-		meetingNo:     meetingNo,
-		topic:         topic,
-		attendeeSet:   map[string]struct{}{},
-		seenSentences: map[string]struct{}{},
-		seenChats:     map[string]struct{}{},
-		seenShares:    map[string]struct{}{},
-		endCh:         make(chan string, 1),
+		svc:              svc,
+		client:           client,
+		capture:          capPort,
+		recordingID:      RecordingID(meetingID),
+		meetingID:        meetingID,
+		meetingNo:        meetingNo,
+		topic:            topic,
+		attendeeSet:      map[string]struct{}{},
+		seenSentences:    map[string]struct{}{},
+		seenChats:        map[string]struct{}{},
+		seenShares:       map[string]struct{}{},
+		fetchedArtifacts: map[string]struct{}{},
+		cardNotifyCh:     make(chan struct{}, 1),
+		endCh:            make(chan string, 1),
 	}
 }
 
@@ -99,6 +111,12 @@ func (sess *session) seedFromActiveLocked(ac recordingwire.ActiveCapture, botOpe
 	sess.clock = newCaptionClock(sess.startedAt)
 	if ac.Capture.PageToken != "" {
 		sess.pageToken = ac.Capture.PageToken
+	}
+	if ac.Capture.CardMessageID != "" {
+		sess.cardMessageID = string(ac.Capture.CardMessageID)
+	}
+	if ac.Capture.CardChatID != "" {
+		sess.cardChatID = string(ac.Capture.CardChatID)
 	}
 	if ac.Transcription != "" {
 		sess.transcription = ac.Transcription
@@ -239,6 +257,8 @@ func (sess *session) run(ctx context.Context) {
 	uploadTicker := time.NewTicker(uploadInterval)
 	defer uploadTicker.Stop()
 
+	sess.startCardLoop(ctx)
+
 	// Kick an immediate initial poll so captions and participants arrive right away.
 	sess.pollOnce(ctx)
 
@@ -301,9 +321,16 @@ func (sess *session) pollOnce(ctx context.Context) {
 			cancelTok()
 		}
 
-		added := sess.ingestPage(page)
+		added, pending := sess.ingestPage(page)
 		if added {
 			gotAny = true
+		}
+		if len(pending) > 0 {
+			sess.persistMaterials(ctx, pending)
+		}
+		sess.flushDeviceLiveLines(ctx)
+		if added || len(pending) > 0 {
+			sess.notifyCardUpdate()
 		}
 		if page.Ended {
 			ended = true
@@ -326,6 +353,7 @@ func (sess *session) pollOnce(ctx context.Context) {
 		cancel()
 		if err == nil {
 			sess.applyMeetingInfo(info)
+			sess.notifyCardUpdate()
 			if info.Status.IsEnded() {
 				sess.requestEnd("meeting_status_ended")
 				return
@@ -353,12 +381,13 @@ func (sess *session) pollOnce(ctx context.Context) {
 	}
 }
 
-func (sess *session) ingestPage(page larkmeetingwire.EventsPage) bool {
+func (sess *session) ingestPage(page larkmeetingwire.EventsPage) (bool, []pendingMaterial) {
 	now := sess.svc.clock().UTC()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
 	gotAny := false
+	var pending []pendingMaterial
 	for _, item := range page.Transcripts {
 		gotAny = true
 		text := strings.TrimSpace(item.Text)
@@ -392,23 +421,26 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) bool {
 		sess.dirty = true
 	}
 
-	// Phase 1 records chat and magic-share events in session state for Phase 2 without injecting them into captions.
 	for _, chat := range page.Chats {
 		gotAny = true
-		if sess.botOpenID == "" || string(chat.SenderOpenID) != sess.botOpenID {
+		isBot := sess.botOpenID != "" && string(chat.SenderOpenID) == sess.botOpenID
+		if !isBot {
 			sess.addAttendeeLocked(chat.Sender)
 		}
 		var key string
 		if mid := strings.TrimSpace(string(chat.MessageID)); mid != "" {
 			key = "m:" + mid
 		} else {
-			key = fmt.Sprintf("c:%s|%s|%d", strings.TrimSpace(chat.Sender), strings.TrimSpace(chat.Text), chat.TimeMs)
+			key = fmt.Sprintf("c:%s|%s|%s|%s|%d", strings.TrimSpace(chat.Sender), strings.TrimSpace(chat.Text), string(chat.ImageKey), string(chat.FileKey), chat.TimeMs)
 		}
 		if _, seen := sess.seenChats[key]; seen {
 			continue
 		}
 		sess.seenChats[key] = struct{}{}
 		sess.chats = append(sess.chats, chat)
+		if !isBot && chatHasMaterial(chat) {
+			pending = append(pending, pendingMaterial{isChat: true, chat: chat, seenAt: now})
+		}
 	}
 
 	for _, sh := range page.Shares {
@@ -422,6 +454,7 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) bool {
 		}
 		sess.seenShares[key] = struct{}{}
 		sess.shares = append(sess.shares, sh)
+		pending = append(pending, pendingMaterial{share: sh, seenAt: now})
 	}
 
 	for _, p := range page.Participants {
@@ -432,7 +465,7 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) bool {
 		sess.addAttendeeLocked(p.UserName)
 	}
 
-	return gotAny
+	return gotAny, pending
 }
 
 func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwire.RecordingUpload {
@@ -489,12 +522,14 @@ func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwi
 		Calendar:      cal,
 		Transcription: sess.transcription,
 		Capture: &recordingwire.MeetingCapture{
-			Kind:      recordingwire.CaptureKindLark,
-			MeetingID: recordingwire.CaptureMeetingID(sess.meetingID),
-			MeetingNo: sess.meetingNo,
-			BotOpenID: recordingwire.CaptureBotID(sess.botOpenID),
-			PageToken: sess.pageToken,
-			JoinedAt:  sess.joinedAt,
+			Kind:          recordingwire.CaptureKindLark,
+			MeetingID:     recordingwire.CaptureMeetingID(sess.meetingID),
+			MeetingNo:     sess.meetingNo,
+			BotOpenID:     recordingwire.CaptureBotID(sess.botOpenID),
+			PageToken:     sess.pageToken,
+			JoinedAt:      sess.joinedAt,
+			CardMessageID: recordingwire.CaptureCardID(sess.cardMessageID),
+			CardChatID:    recordingwire.CaptureChatID(sess.cardChatID),
 		},
 	}
 	if complete {
@@ -536,10 +571,82 @@ func (sess *session) uploadState(ctx context.Context, complete bool) (recordingw
 	return put, err
 }
 
+func (sess *session) flushDeviceLiveLines(ctx context.Context) {
+	if ctx.Err() != nil || sess.capture == nil {
+		return
+	}
+	now := sess.svc.clock().UTC()
+	sess.mu.Lock()
+	if sess.liveDisabled || sess.transcription == recordingwire.TranscriptionHub || sess.attendance == recordingwire.AttendanceOff {
+		sess.mu.Unlock()
+		return
+	}
+	if sess.liveSent >= len(sess.captions) {
+		sess.mu.Unlock()
+		return
+	}
+	if sess.clock != nil {
+		sess.clock.MaybeCalibrate(now, sess.captions)
+	}
+	recID := sess.recordingID
+	from := sess.liveNext
+	startIdx := sess.liveSent
+	endIdx := len(sess.captions)
+	if endIdx-startIdx > 200 {
+		endIdx = startIdx + 200
+	}
+	batch := make([]recordingwire.LiveSegment, 0, endIdx-startIdx)
+	for _, c := range sess.captions[startIdx:endIdx] {
+		st, en := sess.clock.CaptionSpan(c.startTimeMs, c.endTimeMs, c.seenAt)
+		txt := c.text
+		if spk := strings.TrimSpace(c.speaker); spk != "" {
+			txt = spk + ": " + txt
+		}
+		batch = append(batch, recordingwire.LiveSegment{Start: st, End: en, Text: txt})
+	}
+	sess.mu.Unlock()
+
+	liveCtx, cancel := context.WithTimeout(ctx, meetingCallTimeout)
+	nextPos, err := sess.capture.AppendLive(liveCtx, recID, from, batch)
+	cancel()
+	if err != nil {
+		var gap *recordingwire.LiveGapError
+		switch {
+		case errors.As(err, &gap):
+			sess.mu.Lock()
+			sess.liveNext = gap.Next
+			sess.mu.Unlock()
+			retryCtx, rcancel := context.WithTimeout(ctx, meetingCallTimeout)
+			nextPos, err = sess.capture.AppendLive(retryCtx, recID, gap.Next, batch)
+			rcancel()
+			if err != nil {
+				sess.svc.logf("meetingbot: append live retry failed recording=%s: %v", recID, err)
+				return
+			}
+		case errors.Is(err, recordingwire.ErrHubTranscribes),
+			errors.Is(err, recordingwire.ErrNotAttending),
+			errors.Is(err, recordingwire.ErrLiveFull):
+			sess.mu.Lock()
+			sess.liveDisabled = true
+			sess.mu.Unlock()
+			return
+		default:
+			sess.svc.logf("meetingbot: append live failed recording=%s: %v", recID, err)
+			return
+		}
+	}
+
+	sess.mu.Lock()
+	sess.liveSent = endIdx
+	sess.liveNext = nextPos
+	sess.mu.Unlock()
+}
+
 func (sess *session) wrapUp(ctx context.Context, reason string) {
 	wrapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wrapUpTimeout)
 	defer cancel()
 
+	sess.stopCardLoop()
 	sess.stopAudioStream()
 
 	sess.mu.Lock()
@@ -547,6 +654,7 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 	sess.feed = nil
 	meetingID := sess.meetingID
 	recordingID := sess.recordingID
+	hasSpeech := sess.transcription == recordingwire.TranscriptionHub || len(sess.seedSegments) > 0 || len(sess.captions) > 0
 	sess.mu.Unlock()
 
 	sess.svc.logf("meetingbot: wrapping up meeting_id=%s recording=%s reason=%s", meetingID, recordingID, reason)
@@ -563,12 +671,19 @@ func (sess *session) wrapUp(ctx context.Context, reason string) {
 		sess.svc.logf("meetingbot: final upload failed recording=%s: %v", recordingID, err)
 	}
 
+	endState := larkmeetingwire.MeetingCardEnded
+	if hasSpeech {
+		endState = larkmeetingwire.MeetingCardTranscribing
+	}
+	_, _ = sess.syncLiveCard(wrapCtx, endState)
+
 	sess.svc.leaveBestEffort(wrapCtx, sess.client, meetingID)
 }
 
 // detachOnShutdown closes the capture feed without ending the recording or leaving the meeting,
 // flushing any pending captions/page_token so restart recovery can seamlessly resume it.
 func (sess *session) detachOnShutdown() {
+	sess.stopCardLoop()
 	sess.stopAudioStream()
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

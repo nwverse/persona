@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -457,13 +458,14 @@ type Service struct {
 	repoRootsMu       sync.Mutex              // pr_number_ref.go: one write of the repository roots at a time
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
-	ownerVerifiesAll   bool
-	visualEvidenceRoot string        // optional contained artifact root for local visual evidence reads (visual_evidence.go)
-	later              laterBook     // later.go: questions that can wait for a briefing
-	reporters          reporterBook  // reporters.go
-	tasks              tasksState    // tasks.go
-	taskSpaces         taskSpaceBook // task_space.go: herdr leader-task placement and ownership
-	questions          questions     // tools.go (ask_user)
+	ownerVerifiesAll    bool
+	visualEvidenceRoot  string        // optional contained artifact root for local visual evidence reads (visual_evidence.go)
+	decisionScratchRoot string        // contained host scratch artifacts used for decision screenshots
+	later               laterBook     // later.go: questions that can wait for a briefing
+	reporters           reporterBook  // reporters.go
+	tasks               tasksState    // tasks.go
+	taskSpaces          taskSpaceBook // task_space.go: herdr leader-task placement and ownership
+	questions           questions     // tools.go (ask_user)
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
 	deadlineSweeping   atomic.Bool
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
@@ -487,7 +489,7 @@ type Service struct {
 	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
 
 	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
-	outbound                 outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
+	outbound                 outboundonce.Once // one card per hand-off the owner is asked about, none again once allowed
 	dtree                    directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                    todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
@@ -962,6 +964,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				p["message_source"] = source
 				p["text"] = prompts.MessageSourceText(text, source)
 			}
+			s.trackAutonomyTurnSource(device, p, source)
 		}
 	}
 	if p, ok := params.(map[string]any); ok && sessionSend {
@@ -1357,26 +1360,31 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 
 // publish reports the whole snapshot (manager.snapshot) after a change; the hub shows it.
 func (s *Service) publish(ctx context.Context) {
+	s.seedFleetSessionViews(ctx)
 	s.pubMu.Lock()
 	snap := s.snapshot(ctx)
 	s.seq++
 	snap.Epoch, snap.Seq, snap.At = s.epoch, s.seq, time.Now().UTC()
-	s.pubMu.Unlock()
-	if s.fleetOn() {
-		s.fleetTakeSnapshot(snap) // the lists' decoration, its own cards on the phone (fleet_snapshot.go)
+	finishFleet := s.fleetKeepSnapshot(snap)
+	if finishFleet != nil {
 		snap.Interactions = nil
 	}
 	s.directionTreeSoon() // invalidate before the hub can announce the snapshot (direction_tree.go)
-	if _, err := s.currentHub().Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	_, err := s.currentHub().Snapshot(ctx, snap)
+	s.pubMu.Unlock()
+	if err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
+	}
+	if finishFleet != nil {
+		s.fleet.followUps.Add(1)
+		go func() { defer s.fleet.followUps.Add(-1); finishFleet() }()
 	}
 	s.directionsSoon() // a leader, its title or its tasks may have changed (directions.go)
 }
 
 func (s *Service) Resync(ctx context.Context) { s.publish(ctx) }
 
-// snapshot is what the assistant shows now; parts that could not be read are left out and the snapshot is partial.
-func (s *Service) snapshot(ctx context.Context) Snapshot {
+func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
 		v := views[id]
@@ -1386,18 +1394,15 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		}
 		return v
 	}
-	var snap Snapshot
 	titles, ok := s.conversationTitles()
-	snap.Partial = snap.Partial || !ok
+	partial := !ok
 	for id, t := range titles {
 		view(id, t.machine).Title = t.title
 	}
 	archived, ok := s.archivedSet()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	origins, ok := s.conversationOrigins()
-	snap.Partial = snap.Partial || !ok
-	cfg := s.settings(ctx)
-	snap.TasksKernel = cfg.tasksKernelOn()
+	partial = partial || !ok
 	for id, o := range origins {
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
@@ -1409,17 +1414,25 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		view(id, machine).Archived = true
 	}
 	tagRecords, ok := s.conversationTagsRecords()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	for id, rec := range tagRecords {
 		if len(rec.Tags) > 0 {
 			view(id, rec.MachineID).Tags = slices.Clone(rec.Tags)
 		}
 	}
 	picks, ok := s.models().ModelPicksSet()
-	snap.Partial = snap.Partial || !ok
+	partial = partial || !ok
 	for id, p := range picks {
 		view(id, p.MachineID).ModelPick = p.ProtoPick()
 	}
+	return views, view, titles, partial
+}
+
+// snapshot is what the assistant shows now; parts that could not be read are left out and the snapshot is partial.
+func (s *Service) snapshot(ctx context.Context) Snapshot {
+	cfg := s.settings(ctx)
+	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
+	snap := Snapshot{Partial: partial, TasksKernel: cfg.tasksKernelOn()}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, d := range directions {
@@ -1468,10 +1481,10 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for _, id := range s.heldConversations() {
 		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
-	if cfg.Main != "" { // not snap.Profile: that is left out while a settings read fails
+	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
-	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetTakeSnapshot reads both
+	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetKeepSnapshot reads both
 	snap.Work = s.workReport(ctx) // before the cards: they are read back with it
 	snap.Partial = snap.Partial || snap.Work == nil
 	snap.Interactions = append(s.pendingQuestions(), s.workCards()...)
@@ -1524,6 +1537,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.progressMade(r.MachineID, r.SessionID, time.Now()) // told something: a new stretch (supervise_progress.go)
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
+	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
@@ -1576,6 +1590,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 // turnEnded is TurnEnded; meeting: the turn was a meeting's batch's (meeting_turns.go), a side exchange that is
 // neither a task's progress nor triaged, mirrored or a reason to name the conversation.
 func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
+	s.clearAutonomyExternalTurn(r.MachineID, r.SessionID)
 	s.stopTurnEnded(r.MachineID, r.SessionID, time.Now()) // the turn a Stop interrupted, if one did (silent_turns.go)
 	s.clearToolLoop([2]string{r.MachineID, r.SessionID}, loopTurnChanged)
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)
@@ -1665,9 +1680,10 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	if s.retractConfirmedStartUnknowns(ctx, d.Sessions) {
 		s.drainRelays(d.MachineID, d.Sessions)
 	}
-	s.undeliveredSeen(d)                      // kept owner messages go once their conversation runs again (undelivered.go)
-	s.viewsComp().ViewActionsSeen(d)          // pending card actions retry once their conversation settles (views/view_actions.go)
-	s.originsChanged(d.MachineID, d.Sessions) // conversations from before origins were noted (origins.go)
+	s.schedule().SessionsUpdated(d.MachineID, d.Sessions) // session idle edge: wake busy-held schedules and busy-deferred retries
+	s.undeliveredSeen(d)                                  // kept owner messages go once their conversation runs again (undelivered.go)
+	s.viewsComp().ViewActionsSeen(d)                      // pending card actions retry once their conversation settles (views/view_actions.go)
+	s.originsChanged(d.MachineID, d.Sessions)             // conversations from before origins were noted (origins.go)
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
 	s.todosSessionsChanged(ctx, d)

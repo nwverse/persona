@@ -292,10 +292,56 @@ struct TasksKernelSessionTests {
         #expect(!session.discoveryLoaded)
     }
 
-    @Test func labModelTogglesTasksKernelAndHandlesUnsupportedHub() async {
+    /// One switch splits To-dos (#24893, K1): turning it on turns Personal To-dos on and restarts the assistant, then
+    /// says it is ready once the module runs; one the owner turned off stays off and nothing restarts.
+    @Test(arguments: [false, true]) func labModelTurningOnStartsPersonalToDos(ownerTurnedItOff: Bool) async {
         let mock = MockHTTP()
         await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
         await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
+        let restarted = Restarted()
+        await mock.on("GET", "/api/v1/assistant/modules") { _ in
+            let loaded = restarted.value ? #"["personal-todos"]"# : "[]"
+            let disabled = ownerTurnedItOff ? #"["personal-todos"]"# : "[]"
+            return (200, ["Content-Type": "application/json"], Data(#"{"enabled":[],"disabled":\#(disabled),"loaded":\#(loaded)}"#.utf8))
+        }
+        await mock.on("PUT", "/api/v1/assistant/modules", json: #"{"enabled":["personal-todos"],"loaded":[]}"#)
+        await mock.on("POST", "/api/v1/managers/assistant/restart") { _ in
+            restarted.set()
+            return (200, ["Content-Type": "application/json"], Data(#"{"ok":true,"manager":"assistant"}"#.utf8))
+        }
+        let lab = TasksKernelLabModel()
+        lab.configure(.init(
+            managerID: { TaskManagerID("assistant") },
+            makeTransport: { TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in try await mock.handle(req) } },
+            toast: { _ in }
+        ))
+        await lab.load()
+        await lab.setEnabled(true)
+
+        let requests = await mock.requests.map { "\($0.method) \($0.url.path)" }
+        if ownerTurnedItOff {
+            #expect(lab.split == .idle)
+            #expect(!requests.contains("POST /api/v1/managers/assistant/restart"))
+            #expect(!requests.contains("PUT /api/v1/assistant/modules"))
+        } else {
+            #expect(lab.split == .ready)
+            #expect(requests.contains("PUT /api/v1/assistant/modules"))
+            #expect(requests.contains("POST /api/v1/managers/assistant/restart"))
+        }
+    }
+
+    /// Whether the mock assistant was restarted, read and set from the mock's handlers.
+    private final class Restarted: @unchecked Sendable {
+        private let lock = NSLock()
+        private var restarted = false
+        var value: Bool { lock.withLock { restarted } }
+        func set() { lock.withLock { restarted = true } }
+    }
+
+    @Test func labModelReadsDefaultOnAndCanOptOutWithoutStartingPersonalToDos() async {
+        let mock = MockHTTP()
+        await mock.on("GET", "/api/v1/assistant", json: #"{"tasks_kernel":true}"#)
+        await mock.on("PUT", "/api/v1/assistant", json: #"{"tasks_kernel":false}"#)
 
         let lab = TasksKernelLabModel()
         lab.configure(.init(
@@ -308,16 +354,19 @@ struct TasksKernelSessionTests {
 
         await lab.load()
         #expect(lab.isSupported)
-        #expect(!lab.isEnabled)
-
-        await lab.setEnabled(true)
         #expect(lab.isEnabled)
+
+        await lab.setEnabled(false)
+        #expect(!lab.isEnabled)
         #expect(lab.savedNotice)
+        #expect(lab.split == .idle)
 
-        let putReq = await mock.requests.first { $0.method == "PUT" && $0.url.path == "/api/v1/assistant" }
-        #expect(putReq?.managerHeader == "assistant")
+        let requests = await mock.requests
+        #expect(requests.map { "\($0.method) \($0.url.path)" } == ["GET /api/v1/assistant", "PUT /api/v1/assistant"])
+        #expect(requests.last?.managerHeader == "assistant")
+    }
 
-        // Older assistant omitting tasks_kernel reports unsupported.
+    @Test func labModelReportsUnsupportedWhenTheHubOmitsTheSetting() async {
         let oldMock = MockHTTP()
         await oldMock.on("GET", "/api/v1/assistant", json: #"{}"#)
         let oldLab = TasksKernelLabModel()
@@ -365,5 +414,88 @@ struct TasksKernelSessionTests {
         #expect(title(.idle, .unknown("later_reason")) == idle)
         #expect(title(.working, .stopped) == TasksKernelFormat.phaseTitle(.working))
         #expect(title(.idle, .stopped) != idle)
+    }
+
+    /// 「交给 Agent」 on the task page (#24893): an open task with no Agent working on it, the web's and the to-dos page's rule.
+    @Test func taskPageOffersHandOffOnlyOnAnOpenTaskWithNoAgentAtWork() {
+        let offers = CoreTaskDetailView.offersHandOff
+        #expect(offers(.idle, false, false))
+        #expect(offers(.needsYou, false, false))
+        #expect(!offers(.idle, false, true))
+        #expect(!offers(.working, false, true))
+        #expect(!offers(.done, false, false))
+        #expect(!offers(.cancelled, false, false))
+        #expect(!offers(.idle, true, false))
+    }
+
+    /// Personal To-dos' search (#24893), the web's rule: the title, notes, section or a step, case ignored; "" is all.
+    @Test func personalSearchMatchesTitleNotesSectionAndSteps() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let item = try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+        {"id":"todo_p1","title":"Renew the passport","notes":"Bring two photos","section":"Paperwork",
+         "created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z",
+         "checklist":[{"id":"s1","title":"Book the appointment","done":false}]}
+        """#.utf8))
+        let matches = { (query: String) in TasksKernelFormat.personalItem(item, matches: TodoSearch.words(query)) }
+        #expect(matches(""))
+        #expect(matches("   "))
+        #expect(matches("PASSPORT"))
+        #expect(matches(" photos "))
+        #expect(matches("paperwork"))
+        #expect(matches("appointment"))
+        #expect(!matches("groceries"))
+    }
+
+    /// Personal To-dos' due sections (#24893): the module's buckets joined to the rows shown, in its order, an unknown
+    /// bucket, an item not shown and an empty bucket left out; the module's counts, or the rows shown under a search.
+    @Test func personalDueSectionsFollowTheModulesBuckets() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        func item(_ id: String) throws -> PersonalTodoItem {
+            try decoder.decode(PersonalTodoItem.self, from: Data(#"""
+            {"id":"\#(id)","title":"\#(id)","created_at":"2026-12-01T09:00:00Z","updated_at":"2026-12-01T09:00:00Z"}
+            """#.utf8))
+        }
+        let shown = try ["a", "b", "c", "d"].map(item)
+        let due = try JSONDecoder().decode(TodoBoardDue.self, from: Data("""
+        {"groups":[{"key":"overdue","total_count":2,"visible_count":2,"todo_ids":["b","gone"]},
+                   {"key":"someday_new","total_count":1,"visible_count":1,"todo_ids":["a"]},
+                   {"key":"due_today","total_count":0,"visible_count":0,"todo_ids":[]},
+                   {"key":"later","total_count":3,"visible_count":3,"todo_ids":["d","a","b"]}]}
+        """.utf8))
+        let whole = TasksKernelFormat.personalDueSections(due, shown: shown, narrowed: false)
+        #expect(whole.map(\.key) == [.overdue, .later])
+        #expect(whole.map { $0.items.map(\.id.rawValue) } == [["b"], ["d", "a"]])
+        #expect(whole.map(\.count) == [2, 3])
+        let searched = TasksKernelFormat.personalDueSections(due, shown: [shown[1], shown[3]], narrowed: true)
+        #expect(searched.map(\.count) == [1, 1])
+    }
+
+    /// The page reopens where this device left it (#24893): the calendar's day kept as a civil date, the Tasks filter
+    /// read back, and what cannot be read falling back to the default.
+    @Test func pagePositionsReadBackAndFallBack() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        let march = calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 23, minute: 30))!
+        let kept = TasksKernelFormat.storedDay(march, calendar: calendar)
+        #expect(kept == "2027-03-14")
+        let back = TasksKernelFormat.storedDay(kept, calendar: calendar)
+        #expect(back.map { calendar.dateComponents([.year, .month, .day], from: $0) } == DateComponents(year: 2027, month: 3, day: 14))
+        #expect(TasksKernelFormat.storedDay("", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("2027-02-30", calendar: calendar) == nil)
+        #expect(TasksKernelFormat.storedDay("soon", calendar: calendar) == nil)
+
+        let key = TasksKernelFormat.taskFilterKey
+        let before = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
+        TasksKernelFormat.rememberTaskFilter(.closed)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .closed)
+        TasksKernelFormat.rememberTaskFilter(.all)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .all)
+        UserDefaults.standard.set("later_choice", forKey: key)
+        #expect(TasksKernelFormat.rememberedTaskFilter == .active)
     }
 }

@@ -68,6 +68,10 @@ type Machine struct {
 	listedOnce           bool // a list of its sessions came since the hub started (hadList)
 	// lists decodes the manager's lists (fleet.sessions), only the sessions whose bytes changed (fleet_link.go).
 	lists proto.SessionListDecoder
+	// fleetList is the patch base, before local changes such as the deleted-conversation overlay. Its lock orders
+	// acceptance of whole lists and patches across bus connections.
+	fleetListMu sync.Mutex
+	fleetList   fleetListBase
 	// archived are the archived rows the manager archivedBy tells apart from its list (fleet.archived, #6836), in the
 	// order told, and archivedAt each one's index by id. The apps never get them (Hub.shown leaves archived rows out);
 	// everything else that read the manager's list when they were in it reads them too (session, sessionList,
@@ -245,6 +249,14 @@ func (m *Machine) snapshot() proto.Machine {
 		s.NodeMismatch = m.online && nodeMismatch(m.hub.version, m.info.Version)
 		can, why := m.canDeployLocked()
 		s.CanDeploy, s.DeployReason = &can, why
+	}
+	if s.SessionClear == proto.SessionClearUnreported {
+		// An older manager still reports the handshake and its reconnect window.
+		s.SessionClear = proto.SessionClearSupportOf(m.online && (m.snap == nil || s.Online) && m.warmUntil.IsZero() && s.NodeIncompatible == "" &&
+			m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionClear))
+	}
+	if !m.online {
+		s.SessionClear = proto.SessionClearSupportUnsupported
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)

@@ -139,12 +139,13 @@ type Node struct {
 	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
 	usageMap usageMapState
 
-	home         string
-	sessionScope *nodeSessionScope
-	dir          string // ~/.persona
-	exe          string // this program's file, links followed: what an update replaces ("" in tests: bin)
-	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
-	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
+	home          string
+	listHomeAlias listHomeAlias
+	sessionScope  *nodeSessionScope
+	dir           string // ~/.persona
+	exe           string // this program's file, links followed: what an update replaces ("" in tests: bin)
+	bin           string // the spelling of this program handed to the processes it starts (selfprogram.go)
+	uid           string // the computer's own id (machineuid.go); empty when it could not be read or made
 
 	// signingOnce caches the darwin code-signing probe behind node.info (#21415); signingProbe is a test seam.
 	signingOnce   sync.Once
@@ -215,6 +216,11 @@ type Node struct {
 	files   map[string]*transcript.File // session id -> parsed transcript
 	paths   map[string]string           // session id -> transcript path
 	pathsAt map[string]time.Time        // when a path was last reported or chosen (transcriptPath looks again after 30 s)
+	// compactDoneSnapshots keeps recent Compaction=Done rows for assistant conversations that have neither a live
+	// process nor a transcript file (the first-turn context-overflow heal removes the only JSONL, #24951). The
+	// ordinary row sources then have no row for the id, so without this snapshot the done state never reaches
+	// clients waiting on the compaction. Guarded by mu; entries expire and are skipped once a real row exists.
+	compactDoneSnapshots map[string]compactDoneSnapshot
 	// agyShown: agy pane row -> the conversation it showed when it was last listed (agyaliases.go).
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
@@ -238,7 +244,7 @@ type Node struct {
 	agyCleared      map[string]map[string]bool   // pane -> previous conversations excluded after session.clear
 	hostAgyRaw      map[string]map[string]string // host kind -> pane -> pre-enrichment host-reported agy conversation
 	agyRoots        agyRootsState                // agy data directories besides the default (agyroots.go)
-	agyTitles       *agyTitleBook                // agy's own conversation titles, as last read (agytitle.go)
+	agyTitles       map[string]*agyTitleBook     // metadata path -> agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
 	pumping bool
 	// waiting: watches of sessions with no transcript yet (watchFor), so session.unwatch finds them (#5389).
@@ -272,6 +278,7 @@ type Node struct {
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas               map[string]quickMeta              // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
+	orcaHeads           orcaWorkerHeads                   // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
 	goneDirs            map[string]time.Time              // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
 	bgScans             map[string]*bgScan                // transcript path -> incremental background-task scan
 	panePIDs            map[string]panePID                // pane -> its claude pid (machines without herdr's claude integration)
@@ -834,6 +841,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			case <-reaped:
 			case <-time.After(reaperStopWait()):
 			}
+			n.ownerLineReport().stop()
 		}()
 	}
 	go n.meterUsage(ctx, n.stateReady)
@@ -875,6 +883,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 			close(n.stateReady)
 		}
 	}()
+	go n.retryWorkerReports(ctx)
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
@@ -1672,6 +1681,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.ultracode" {
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
+	if method == "session.side_promote" {
+		return n.promoteSide(ctx, p.SessionID, false)
+	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
 		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
 			return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
@@ -1841,6 +1853,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ClaudeConfigDirs *[]string `json:"claude_config_dirs"`
 			// ClaudeDirsBlocked: patterns of config directories kept out (claudedirs.go); nil leaves them as they are.
 			ClaudeDirsBlocked *[]string `json:"claude_dirs_blocked"`
+			// CodexDirsBlocked: patterns of CODEX_HOME directories kept out (codexdirs.go, #24650); nil leaves them as they are.
+			CodexDirsBlocked *[]string `json:"codex_dirs_blocked"`
 			// AgentDirsBlocked: patterns of working folders whose sessions are kept out (agentdirs.go, #10053); nil
 			// leaves them as they are.
 			AgentDirsBlocked *[]string `json:"agent_dirs_blocked"`
@@ -1945,11 +1959,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
 		}
-		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil) { // partial updates leave the directories
+		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
 			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
+		}
+		if c.CodexDirsBlocked != nil {
+			n.setBlockedCodexDirs(*c.CodexDirsBlocked)
 		}
 		if c.Codex != nil {
 			n.configureCodex(*c.Codex)
@@ -2691,6 +2708,26 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		sctx = withSupervisionDelivery(sctx, p.MessageSource)
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 		sctx, queued := withSendQueued(sctx)
+		if p.SessionID == "" && p.NewSessionID == "" && p.OpID != "" {
+			existing, finishOp, err := n.beginStartOp(ctx, p.OpID)
+			if err != nil {
+				return nil, err
+			}
+			if existing != nil {
+				return n.assistantSendResult(existing.SessionID, false), nil
+			}
+			defer func() {
+				var sess *proto.Session
+				if resultErr == nil {
+					if out, ok := result.(map[string]any); ok {
+						if sid, _ := out["session_id"].(string); sid != "" {
+							sess = &proto.Session{SessionID: sid, Launcher: p.Launcher, Cwd: p.Cwd, Assistant: true}
+						}
+					}
+				}
+				finishOp(sess)
+			}()
+		}
 		send := func() (string, error) {
 			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole))
 		}
@@ -2835,9 +2872,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
-		ctx, waits := withComputerWait(ctx)    // claudebg.go: an outside Claude took it behind a dialog
-		ctx, queued := withSendQueued(ctx)     // codex_desktop_queue.go: it waits behind the turn under way
-		ctx, compacted := withCompactNote(ctx) // compact_before_send.go: compacted first, or held for it (#11137)
+		ctx = withRelayFrom(ctx, opts.RelayFrom) // claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox
+		ctx, waits := withComputerWait(ctx)      // claudebg.go: an outside Claude took it behind a dialog
+		ctx, queued := withSendQueued(ctx)       // codex_desktop_queue.go: it waits behind the turn under way
+		ctx, compacted := withCompactNote(ctx)   // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
 		if opts.OwnerInput && ownerInputExact(params) {
 			ctx, owner = withOwnerDelivery(ctx) // ccplugin.go: which way the owner's message went in
@@ -4058,7 +4096,7 @@ func claudeVersion(ctx context.Context) string {
 func claudeProbe(ctx context.Context) (version string, missing bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := loginShell(ctx, "command claude --version").Output()
+	out, err := loginShell(ctx, localClaudeVersionCommand()).Output()
 	return claudeProbeResult(out, err, ctx.Err() != nil)
 }
 
@@ -4093,20 +4131,28 @@ var terminalEscapes = lazyre.New(`\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?]*
 
 var claudeVersionLine = lazyre.New(`^\s*v?(\d+\.\d+\.\d+\S*)\s*(\(Claude Code\))?\s*$`)
 
-// interactiveShell is the shell a launcher runs in interactively, so its rc file defines the launcher function:
-// loginShellProgram. On Windows that is Git Bash, never a bare bash, which is WSL there (a claude handed to WSL found
-// no Claude Code and exited, and the assistant stayed silent, #1994); without Git Bash it says so.
+// interactiveShell selects the local launcher shell, including PowerShell 7 on Windows.
 func interactiveShell() (string, error) {
+	if runtime.GOOS == "windows" {
+		return windowsLoginShell()
+	}
 	if sh := loginShellProgram(); sh != "" {
 		return sh, nil
 	}
-	return "", errors.New("这台电脑上没有 Git Bash（Git for Windows）：Claude Code 在 Windows 上也要它，装上后再试")
+	return "", errors.New("no supported login shell is available")
 }
 
-// loginShell runs a command in the user's shell the way their terminal starts it, so the rc files' functions and PATH
-// are available (loginShellProgram, shellFlag: zsh -ic, or bash -ic; on macOS the account's own bash or zsh, -lic; Git
-// Bash on Windows).
+// loginShell runs a native script in the local launcher shell with its profile
+// available. PowerShell failures preserve their native exit code.
 func loginShell(ctx context.Context, script string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		shell, err := windowsLoginShell()
+		cmd := exec.CommandContext(ctx, shell, "-NoLogo", "-NonInteractive", "-Command", powerShellProcessScript(script))
+		if err != nil {
+			cmd.Err = err
+		}
+		return cmd
+	}
 	shell := loginShellProgram()
 	cmd := exec.CommandContext(ctx, shell, shellFlag(shell), script)
 	cmd.Stdin = nil

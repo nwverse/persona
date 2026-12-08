@@ -61,6 +61,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"The topics bar and topic organization work either way. Applies from the next turn",
 			Value: "true or false",
 		},
+		"assistant.conversation_topics_auto": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_auto"),
+			About: "Off by default. Enable automatic topic updates after a conversation turn ends. You can refresh topics yourself at any time.",
+			Value: "true or false",
+		},
 		"assistant.main_tasks_quiet": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_main_tasks_quiet"),
 			About: "on (the default): tasks the main conversation opens (task_plan, agent_start) send no pushes, stay off the Live Activity and " +
@@ -159,21 +164,23 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
-			About: "guided (the default) keeps step-by-step workflow instructions and strict ceremony checks. " +
-				"model_led keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
+			About: "three-tier autonomy level: guided (conservative default) keeps step-by-step workflow instructions and strict ceremony checks; " +
+				"model_led (balanced) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
 				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
-				"and surfacing unstarted backlog after task closeout. When switching to model_led, read assistant.model_led_bundle " +
-				"to preview recommended companion settings and bound project directories for tasks.trust, then submit the owner's " +
-				"chosen subset in one atomic changes batch card. Switch back to guided to restore the default",
-			Value: "guided or model_led",
+				"and surfacing unstarted backlog after task closeout; autonomous (full autonomy, opt-in) can only be enabled by " +
+				"the owner directly in App or Web Settings with explicit confirmation and can never be escalated via persona_settings " +
+				"or any AI/MCP tool. When switching to model_led, read assistant.model_led_bundle to preview recommended companion " +
+				"settings and bound project directories for tasks.trust, then submit the owner's chosen subset in one atomic changes " +
+				"batch card. Switching down to model_led or guided takes effect immediately",
+			Value: "guided, model_led, or autonomous (persona_settings may only set guided or model_led)",
 		},
 		ModelLedBundleKey: {
 			Title: "Model-led recommended enablement bundle",
 			About: "read-only preview of recommended companion settings (agent_card_supervision=supervised, task_lessons=true, " +
 				"auto_supervision_mode=all, autopull_idle_directions=true, supervision_batch_minutes=15) and unbound project " +
-				"directories for tasks.trust when switching to or tuning assistant.orchestration_policy=model_led. Already-met " +
-				"settings and already-trusted directories are automatically skipped. Submit selected changes via persona_settings " +
-				"changes (action=\"batch\") so the owner confirms them on one atomic approval card",
+				"directories for tasks.trust when switching to or tuning the balanced assistant.orchestration_policy=model_led tier " +
+				"(never escalates to autonomous). Already-met settings and already-trusted directories are automatically skipped. " +
+				"Submit selected changes via persona_settings changes (action=\"batch\") so the owner confirms them on one atomic approval card",
 			Value: "read-only (action=\"get\")",
 		},
 		"assistant.max_rework_rounds": {
@@ -185,7 +192,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.autopull_idle_directions": {
 			Title: "Idle direction autopull",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led: periodically scans " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous and " +
+				"auto_supervision_mode is all or outcomes: periodically scans " +
 				"active directions with open capacity and quietly wakes idle direction leaders that have unattended-eligible " +
 				"ready to-dos. Skips during usage-limit cooldowns or when execution nodes lack headroom, stays quiet during " +
 				"todos_v2_quiet_hours, and never bypasses P0 owner-approval gates",
@@ -193,7 +201,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.autopull_replenish_idle_directions": {
 			Title: "Idle direction autopull replenishment",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led, " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous, " +
 				"auto_supervision_mode is all, and assistant.autopull_idle_directions is true: quietly wakes " +
 				"idle repo-bound direction leaders with zero active agents and zero unattended-eligible ready to-dos " +
 				"(at most once per 24h per direction, with exponential quality backoff) to run a read-only repo scan " +
@@ -645,6 +653,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Execution Agent admission gate",
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
+				"min_free_disk_bytes (no line by default; also per machine) refuses a computer while any writable disk it reports has less free space. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
 				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +
 				"only a positive value limits one direction. launcher_groups (none by default) caps " +
@@ -692,11 +701,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.memory_extension_standing_bytes": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_extension_standing_bytes"),
 			About: "how many bytes of the memory extension's standing (always-in-context) entries each conversation's standing context carries: " +
-				"4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB), in bytes of entry text; no other value is accepted. " +
+				"4096 (4 KB, the default), 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB); no other value is accepted. " +
 				"It is the budget when the extension states none, and the most it may state when above 8192 (an extension's own " +
 				"stated budget up to 8192 holds as before). Past it the most important entries are kept and the rest left out whole. " +
 				"Applies from the next message, no restart; a larger choice adds up to that many bytes to every main-conversation snapshot",
-			Value: "4096, 8192 or 16384 (bytes)",
+			Value: "4096, 8192, 16384 or 32768 (bytes)",
+		},
+		"assistant.memory_entity_non_main": {
+			Title: "Entity-mentioned memory in all own conversations",
+			About: "off (the default): entity-triggered memory (non-sensitive entries whose project, repository, person, machine or " +
+				"tool/service names are mentioned in the current message, plus compact communication-style notes) is attached only to the " +
+				"main conversation, exactly as before. On: the same bounded (1536 bytes), ranked and sensitivity/scene-filtered entity " +
+				"section is also attached to the owner's direction supervisor conversations, registered space/track conversations " +
+				"(including the life space) and ordinary owner-owned non-main conversations, sharing the per-turn deduplication with the " +
+				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
+				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
+			Value: "true or false (default false)",
 		},
 	}
 })
@@ -742,6 +762,9 @@ var CardTitleKeys = map[string]string{
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
+	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	"assistant.conversation_topics_context":         "title_conversation_topics_context",
+	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
@@ -785,6 +808,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.close_ended_terminals":               "title_close_ended_terminals",
 	"assistant.agent_card_supervision":              "title_agent_card_supervision",
 	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",

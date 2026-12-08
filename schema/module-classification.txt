@@ -87,6 +87,7 @@ go server/internal/archguard core
 go server/internal/archguard/domainrules core
 go server/internal/archguard/wirecount core
 go server/internal/assistant core
+go server/internal/assistant/a2adirectory core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/agentdays core
 go server/internal/assistant/agentdelivery core
@@ -98,6 +99,7 @@ go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/answerlang core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
+go server/internal/assistant/agentwait core
 go server/internal/assistant/aisearch core
 go server/internal/assistant/archiveread core
 go server/internal/assistant/archiverecovery core
@@ -105,6 +107,7 @@ go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/attentionmetrics core
+go server/internal/assistant/autonomy core
 go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/callerror core
@@ -113,6 +116,8 @@ go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/cardburst core
 go server/internal/assistant/cardpolicy core
+go server/internal/assistant/cardreceipt core
+go server/internal/assistant/channelimages core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/closedtasks core
 go server/internal/assistant/codereview core
@@ -121,10 +126,15 @@ go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/conversationtopics/topicprogress core
+go server/internal/assistant/convinturn core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
+go server/internal/assistant/dbpools/pooltest core
+go server/internal/assistant/decisionformat core
 go server/internal/assistant/devicelist core
+go server/internal/assistant/dispatchcap core
+go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
@@ -168,12 +178,17 @@ go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
 go server/internal/assistant/lifecycle core
+go server/internal/assistant/linkroles core
+go server/internal/assistant/localimage core
 go server/internal/assistant/logicalrow core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/memoryapp core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
 go server/internal/assistant/navprefs core
+go server/internal/assistant/nodeupdate core
+go server/internal/assistant/outboundonce core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
@@ -195,7 +210,9 @@ go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
+go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core
+go server/internal/assistant/reviewgate core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
@@ -208,6 +225,7 @@ go server/internal/assistant/screencard core
 go server/internal/assistant/secondopinionadapt core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/sessionauth core
+go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/sharedelegation core
@@ -215,7 +233,9 @@ go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
+go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
+go server/internal/assistant/startops core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
@@ -228,6 +248,8 @@ go server/internal/assistant/task/projection core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
 go server/internal/assistant/task/taskapp core
+go server/internal/assistant/threadguard core
+go server/internal/assistant/titleguard core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
 go server/internal/assistant/todo/mergetrain core
@@ -244,7 +266,9 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
 go server/internal/assistant/topicsnapshot core
+go server/internal/assistant/tray core
 go server/internal/assistant/turnchanges core
+go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
@@ -642,6 +666,7 @@ web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
+web web/src/views/spaces/entries core
 web web/src/views/subscriptions core
 web web/src/views/terminal core
 web web/src/views/tasks core

@@ -188,7 +188,7 @@ Space ids carry no host kind, so a session's row names its host (`space_kind`), 
 
 Windows: herdr has native Windows support since 0.9.5; except live terminal, capabilities match above. Orca works too. See [windows.md](../operations/windows.md), "herdr."
 
-**Sessions another one started** fold into that session's chat as side sessions (`parent_agent_id`, [protocol.md](../protocol/protocol.md) "Session hierarchy"), with nothing to set up, where the engine says which pane started which: in Herdr App a terminal another terminal started (#11221), in Orca a worker its orchestration dispatched, under the coordinator Orca names for it (#4575, [orca.md](orca.md) "Mapping"). A worker keeps its own state, unread and sends and is reached from the coordinator's Side sessions; while its coordinator is not listed it is a row of its own.
+**Sessions another one started** fold into that session's chat, with nothing to set up, where the engine says which pane started which. In Herdr App a terminal another terminal started (#11221) is a side session (`parent_agent_id`, [protocol.md](../protocol/protocol.md) "Session hierarchy"): it keeps its own state, unread and sends and is reached from the coordinator's Side sessions. In Orca a worker its orchestration dispatched is a child of the coordinator Orca names for it, a terminal or an Orca chat (`is_subagent`, `parent_session_id`, #4575, #25242, [orca.md](orca.md) "Mapping"): a card in the coordinator's chat whose unseen result is the coordinator's to read, never the user's Unread. A worker waiting for the user stays a row while it waits; one whose coordinator is not listed is left out of the Agents list.
 
 **Fresh TRAE CLI conversations in Herdr and Herdr App** use the terminal's own lifecycle state. A plain start can be matched by its exact conversation title and a same-thread log from its own foreground client. The [TRAE CLI integration](codex.md#trae-cli) describes the process-start and ambiguity checks.
 
@@ -241,6 +241,10 @@ and whichever row lists the conversation names the pane rows that showed it befo
 The node remembers which conversation the last 256 pane rows it listed showed, in memory only, so a pane that closed
 while the node was not running is not named. A pane that runs another conversation now names that one: its ID is its
 own row's again. Agents' A2A addresses are resolved through these IDs (`docs/integrations/a2a.md`).
+
+After an external agy CLI exits, its companion row can be archived as soon as the node confirms the exit, including
+when agy has yet to export background completion notices. The conversation and its recorded outcomes stay in history
+(`docs/integrations/runtimes.md`, "Antigravity CLI", #25468).
 
 **Close…** on an agy Agent that is not busy archives and closes it, as it does a Claude Code one (#14520): from its
 pane's row the pane closes (`session.retire`), from its own row the companion closes it. The archive is kept under
@@ -714,20 +718,36 @@ through the model, so it needs no turn of the Agent's and never enters its conte
   outside the pane, and holds every message while a non-daemon task runs: neither a chat message (nor Send now) nor typing in the pane reaches
   it, and a message that carries the answer does not start a turn until the task ends. The node reads the pane's conversation instead
   (`server/internal/node/agyinput.go`, once a second with the Codex cards): a task log in `<agy data>/brain/<conversation>/.system_generated/tasks/`
-  that ends at a prompt and has not changed for 2 seconds, with no end message from the task (`Task id … finished`) and no restart notice
-  after it in the conversation's `messages/`, written since the pane's agy started, is a `command_input` card in the node's card list
+  that ends at a prompt and has not changed for 2 seconds, of a task that still waits on it, is a `command_input` card in the node's card list
   (`codex.interactions`). A prompt is the output's last line with no newline after it, at most 300 characters, ending in `:`, `?`, `>`, `]`
   or `)` (`proto.CommandPrompt`). The card carries the task's description from the transcript's start step, the prompt and up to 20 lines
   before it, escapes and blank lines removed.
-- **The answer** goes back as a Codex card's does (`codex.answer`). The node checks that the task still waits on the same prompt (otherwise
-  `prompt_changed`, nothing typed), finds the language server of the pane's agy in the environment agy gives the commands it runs
-  (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, read from a process under the pane's agy; a loopback address only), and posts
+- **When the card goes**: the log alone cannot tell a task waiting on its prompt from a dead one whose output stopped there (#25478: npx's
+  `Ok to proceed? (y)` stayed a card long after the command was gone, and an answer said agy could not be reached). The card goes, and stays
+  gone while the log does not change, once any of these says the task waits for nothing:
+  - an end message from the task in the conversation's `messages/` (`Task id … finished`, `failed`, `was canceled`, `was killed`,
+    `was stopped`), or a restart notice after its last output;
+  - the transcript (`logs/transcript.jsonl`, read as the session row's background tasks are, `agybackground.go`): the task's end the model
+    was told of, a `manage_task` kill, a status or a full task list that shows it over;
+  - agy typing into the task itself (`manage_task send_input`) at or after the log's last write: the prompt is answered. A new prompt
+    after that (the log written again) is a new card;
+  - a log older than the pane's agy: an earlier agy left it at its prompt, and it died with that agy;
+  - no process under the pane's agy carrying the environment agy gives the commands it runs (`ANTIGRAVITY_LS_ADDRESS` with
+    `ANTIGRAVITY_CSRF_TOKEN`; not its hooks or MCP servers), every process there readable, read after the log's last write: the command
+    that printed the prompt no longer runs. The card list reads the processes at most every 5 seconds, and only while a log ends at a prompt.
+    A process whose environment cannot be read (another user's, a zombie, a system binary such as `/bin/zsh` or `sudo` on macOS, or on Linux
+    one still in `exec`, whose environment reads empty for some microseconds) keeps the card: the command may be that one (#25627).
+- **The answer** goes back as a Codex card's does (`codex.answer`). The node checks that the task still waits on the same prompt: output past
+  it gives `prompt_changed`, and a task that waits for nothing any more by the rules above, or no command of agy's left under the pane,
+  gives `command_input_gone`; either way nothing is typed and the card ends. It finds the language server of the pane's agy in the
+  environment of one of its commands (a loopback address only), and posts
   `SendAgentMessage {recipient: "<conversation>/<task>", senderId: "<conversation>", content: "<line>\n"}`, the message agy's own
   `manage_task send_input` sends. The task's pseudo-terminal types it, and the task wakes agy when it ends. Not now and a hand-back type
-  nothing; after either, and after the line went in, the same prompt is not asked again. Refusals reach the device that answered, in its
+  nothing; after either, and after the line went in, the same prompt is not asked again. Other refusals reach the device that answered, in its
   language, and the card stays: `command_input_line` (empty, a line break or another control character, too long), `command_input_unreachable`
-  (no language server found or reached: nothing typed), `command_input_refused` (agy answered with an error: nothing typed) and
-  `command_input_unconfirmed` (the request went out and no answer came: the line may be in, so look before sending it again).
+  (no language server found or reached, a process that could not be read included: nothing typed), `command_input_refused` (agy answered
+  with an error: nothing typed) and `command_input_unconfirmed` (the request went out and no answer came: the line may be in, so look before
+  sending it again).
 - **A prompt in the pane itself** (a shell, `ssh`, `sudo` in a herdr or tmux pane): a blocked Agent gets a screen card as before, with a
   password field when its last line is a password prompt, and the web terminal's key bar has a line key that types one hidden line and Return
   into the pane (`docs/web/web.md`, "Terminal").
@@ -908,7 +928,7 @@ for Claude Code plain `claude --resume <id>`. Persona-created Claude uses launch
 
 Persona therefore reports its own recovery command for each Claude pane (`resume_argv`, only this pane):
 `eval "<Persona's original launch command, --resume <id>>"`. herdr types it into the pane shell during restore, retaining ~/.zshrc launchers.
-On Windows, where herdr restores into PowerShell unless `[terminal] default_shell` names another shell, a PowerShell pane gets the same command handed to Git Bash instead (#9853, "herdr" in [windows.md](../operations/windows.md)).
+On Windows, `[terminal] default_shell` must name PowerShell 7. A private retained PowerShell script holds the restore command, and `resume_argv` names that script; other Windows shells get no POSIX fallback ("herdr" in [windows.md](../operations/windows.md)).
 
 - User-started terminal claude is not reported; herdr restores normally; user `config.toml` untouched.
 - Older Persona sessions / sessions predating node restart (launcher in node session records): report once on refresh if running in herdr.

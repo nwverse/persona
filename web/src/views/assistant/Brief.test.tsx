@@ -77,13 +77,21 @@ const clickAccept = (button: HTMLButtonElement) => act(async () => {
 });
 
 describe("a brief item", () => {
+  it("keeps ordinary decision detail directly readable in briefing rows", () => {
+    const detail = "Review the screenshot and preserve the current actions. ".repeat(12);
+    drawDecision({ id: "long-detail", title: "Release", detail, waited_s: 0, asked_at: ASKED });
+    const description = host.querySelector("[title]");
+    expect(host.textContent).toContain(detail);
+    expect(host.querySelector(".line-clamp-4")).toBeNull();
+    expect(description?.getAttribute("title")).not.toBe(detail);
+  });
   it("puts the only pass and return pair below read-only criteria in the acceptance card", async () => {
     const prior = getState().features;
     getState().features = [...prior, "todo_criterion_review"];
-    const task: Todo = { id: "todo_v1", title: "Report", created_at: ASKED, updated_at: ASKED,
+    const task: Todo = { id: "todo_v1", title: "Report", created_at: ASKED, updated_at: ASKED, origin: "main",
       ask: { verdict: "Verify", asked_at: ASKED }, supervision: { supervisor: "main", state: "user_check", done_when: ["Report opens", "Screenshot attached"], criteria: [
-        { criterion: "Report opens", state: "met", review: { revision: "report-1", actions: ["pass", "return"] } },
-        { criterion: "Screenshot attached", state: "pending", review: { revision: "image-1", actions: ["pass", "return"] } },
+        { criterion: "Report opens", state: "met" },
+        { criterion: "Screenshot attached", state: "pending" },
       ] } };
     try {
       await act(async () => root.render(<NeedsYouBody item={{ kind: "task", key: "task:todo_v1", todo: task, status: "needs_you", asks: [], countsOpen: true }} />));
@@ -222,6 +230,19 @@ describe("a brief item", () => {
       expect(getPanel()).toBeNull();
       expect(location.pathname).toBe("/s/box/ag1");
       expect(handoffFrom()).toEqual({ path: "/persona/c1" });
+    });
+
+    it("opens a done row's task, as the Today card's done rows do (#25455)", () => {
+      draw(item(body({ done: [{ id: "todo_done_1", title: "整理周报", at: new Date().toISOString() }], done_total: 1 })));
+      act(() => open("整理周报").click());
+      expect(getPanel()).toEqual({ kind: "task", todo: "todo_done_1" });
+    });
+
+    it("marks a row that did not go through in red, a failure's color (#25455)", () => {
+      draw(item(body({ failed: [{ kind: "task", id: "todo_f", title: "数据备份检查", at: new Date().toISOString(), why: "连接超时" }], failed_total: 1 })));
+      const row = host.querySelector<HTMLElement>('[data-digest-row="failed"]')!;
+      expect(row.innerHTML).toContain("text-red");
+      expect(row.innerHTML).not.toContain("text-attention");
     });
 
     it("opens a card waiting in a Persona conversation as that conversation's page", () => {

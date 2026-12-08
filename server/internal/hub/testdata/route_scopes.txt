@@ -50,6 +50,10 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    /api/v1/subscriptions/
 -                    /api/v1/text-lookup
 -                    /api/v1/text-lookup/
+-                    /public-review/
+-                    /r
+-                    /r/
+-                    /review-assets/
 -                    DELETE /api/v1/admin/devices/{credential_id}/owner
 -                    DELETE /api/v1/admin/devices/{id}
 -                    DELETE /api/v1/admin/extensions/{id}
@@ -130,6 +134,8 @@ push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/push/web/{device}
 -                    DELETE /api/v1/recordings/{id}
 -                    DELETE /api/v1/recordings/{id}/photos/{n}
+-                    DELETE /api/v1/review-shares/{id}
+-                    DELETE /api/v1/review-shares/{id}/invites/{invite_id}
 -                    DELETE /api/v1/sessions/{mid}/{sid}
 -                    DELETE /api/v1/sessions/{mid}/{sid}/held/{msg}
 -                    DELETE /api/v1/subscriptions/{id}
@@ -213,6 +219,7 @@ assistant.ask        GET /api/v1/assistant
 -                    GET /api/v1/assistant-shares/{share_id}/messages
 -                    GET /api/v1/assistant/ai-search/models
 -                    GET /api/v1/assistant/attention
+-                    GET /api/v1/assistant/autonomy/audit
 -                    GET /api/v1/assistant/availability
 -                    GET /api/v1/assistant/calls
 -                    GET /api/v1/assistant/calls/{id}
@@ -435,6 +442,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/cloud/audit
 -                    GET /api/v1/machines/{mid}/cloud/snapshots
 -                    GET /api/v1/machines/{mid}/code-intel/status
+-                    GET /api/v1/machines/{mid}/codex-dirs
 -                    GET /api/v1/machines/{mid}/codex-settings
 -                    GET /api/v1/machines/{mid}/codex/{sid}/takeover
 -                    GET /api/v1/machines/{mid}/computer
@@ -543,12 +551,18 @@ notify               GET /api/v1/push/stats/daily
 -                    GET /api/v1/read-settings
 -                    GET /api/v1/ready
 -                    GET /api/v1/recordings
+-                    GET /api/v1/recordings/{id}/artifacts
+-                    GET /api/v1/recordings/{id}/artifacts/{n}
 -                    GET /api/v1/recordings/{id}/audio
 -                    GET /api/v1/recordings/{id}/live
 -                    GET /api/v1/recordings/{id}/photos
 -                    GET /api/v1/recordings/{id}/photos/{n}
 -                    GET /api/v1/remote-image
 -                    GET /api/v1/resources
+-                    GET /api/v1/review-shares
+-                    GET /api/v1/review-shares/{id}
+-                    GET /api/v1/review-shares/{id}/assets/{asset_id}
+-                    GET /api/v1/review-shares/{id}/invites
 agents.read          GET /api/v1/saved-agent-searches
 agents.read          GET /api/v1/sessions
 agents.archive_idle  GET /api/v1/sessions/archive-idle/audit
@@ -654,6 +668,8 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/managers/{id}
 -                    PATCH /api/v1/model-config/purposes/{id}
 -                    PATCH /api/v1/modules/personal-todos/items/{id}
+-                    PATCH /api/v1/review-shares/{id}
+-                    PATCH /api/v1/review-shares/{id}/comments/{comment_id}/resolution
 todos.write          PATCH /api/v1/tasks/{id}
 -                    PATCH /api/v1/tasks/{id}/decisions/{did}
 -                    PATCH /api/v1/tasks/{id}/links
@@ -693,6 +709,7 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/usage-sources
 -                    POST /api/v1/admin/usage-sources/test
 -                    POST /api/v1/agent-shares
+-                    POST /api/v1/agent-shares/{share_id}/link
 -                    POST /api/v1/agents/sessions/{id}/hide
 agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
@@ -706,15 +723,18 @@ agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/artifacts/{id}/restore
 -                    POST /api/v1/assistant-shares
 -                    POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview
+-                    POST /api/v1/assistant-shares/{share_id}/link
 -                    POST /api/v1/assistant/agents/{mid}/{sid}/supervisor
 -                    POST /api/v1/assistant/ai-search
 -                    POST /api/v1/assistant/approvals/{id}/explanation
+-                    POST /api/v1/assistant/autonomy/audit/{id}/rollback
 -                    POST /api/v1/assistant/calls/{id}/state
 -                    POST /api/v1/assistant/captures
 -                    POST /api/v1/assistant/conversation-switches
 assistant.ask        POST /api/v1/assistant/conversations
 -                    POST /api/v1/assistant/conversations/{id}/archive
 -                    POST /api/v1/assistant/conversations/{id}/aside
+-                    POST /api/v1/assistant/conversations/{id}/aside/promote
 -                    POST /api/v1/assistant/conversations/{id}/clear
 -                    POST /api/v1/assistant/conversations/{id}/compact
 -                    POST /api/v1/assistant/conversations/{id}/inputs/resolve
@@ -810,7 +830,10 @@ bots.feishu.handoff  POST /api/v1/bots/feishu/handoffs
 -                    POST /api/v1/channels/{id}/test
 -                    POST /api/v1/collab/groups
 -                    POST /api/v1/collab/groups/{id}/members
+-                    POST /api/v1/collab/groups/{id}/messages/{msg}/annotations
 -                    POST /api/v1/collab/groups/{id}/messages/{msg}/relay
+-                    POST /api/v1/collab/groups/{id}/messages/{msg}/request-revision
+-                    POST /api/v1/collab/groups/{id}/roundtable
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/pause
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/stop
 -                    POST /api/v1/collab/groups/{id}/takeover
@@ -905,6 +928,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/launchers/test
 -                    POST /api/v1/launchers/{name}/check
 -                    POST /api/v1/launchers/{name}/refresh-key
+-                    POST /api/v1/launchers/{name}/refresh-models
 -                    POST /api/v1/launchers/{name}/restore
 -                    POST /api/v1/looks/uploads
 -                    POST /api/v1/machines/ssh
@@ -1023,6 +1047,11 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/recordings/{id}/speakers
 -                    POST /api/v1/recordings/{id}/stop
 -                    POST /api/v1/resources/{action}
+-                    POST /api/v1/review-shares
+-                    POST /api/v1/review-shares/{id}/comments
+-                    POST /api/v1/review-shares/{id}/digest
+-                    POST /api/v1/review-shares/{id}/invites
+-                    POST /api/v1/review-shares/{id}/seen
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions
 -                    POST /api/v1/sessions/{mid}/{sid}/agent-messages
@@ -1099,7 +1128,6 @@ todos.write          POST /api/v1/todos
 -                    POST /api/v1/todos/{id}/backend-workspace/start
 -                    POST /api/v1/todos/{id}/blockers
 -                    POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy
--                    POST /api/v1/todos/{id}/criteria/review
 -                    POST /api/v1/todos/{id}/decision-dismiss
 -                    POST /api/v1/todos/{id}/decision-undo-dismiss
 todos.write          POST /api/v1/todos/{id}/decisions
@@ -1236,6 +1264,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/clipboard
 -                    PUT /api/v1/machines/{mid}/clipboard/settings
 -                    PUT /api/v1/machines/{mid}/cloud
+-                    PUT /api/v1/machines/{mid}/codex-dirs/blocked
 -                    PUT /api/v1/machines/{mid}/codex-settings
 -                    PUT /api/v1/machines/{mid}/computer
 -                    PUT /api/v1/machines/{mid}/engine

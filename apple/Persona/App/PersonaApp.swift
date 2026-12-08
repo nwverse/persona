@@ -356,6 +356,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #if os(iOS)
         // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
         if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
+        // `-openPublishedPages YES`: Published Pages in front (with `-showPublishedPagesDeleteConfirm YES`, its delete confirmation).
+        if d.bool(forKey: "openPublishedPages") { AppModel.shared.showShellPage(.publishedPages) }
         #endif
         // "machine/session", or "group|machine/session" for another group.
         if let open = d.string(forKey: "openSession") {
@@ -442,6 +444,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
         #if DEBUG
         RecordingSamples.showMeetingIfAsked() // `-showMeetingSample recording|paused|interrupted|minutes|pending|overview`
+        #if os(iOS)
+        RecordingSamples.installArtifactSampleIfAsked() // `-showArtifactSample full|legacy|after|readonly|readonly-overview`
+        #endif
         #if os(iOS)
         MeetingReminders.showIfAsked() // `-showMeetingReminder start|open`, after the made-up meetings are cleared
         #endif

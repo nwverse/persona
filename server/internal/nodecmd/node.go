@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodesign"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/sysmon"
 	"github.com/nwverse/persona/server/internal/tunnel"
 )
@@ -168,7 +169,12 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	updater = nodeupdate.New(b.Version, func(id string) {
 		reload.SetUpdateDraining(id, updater.PendingTarget(id))
 		updates <- id
-	}, nodeupdate.Options{Supervised: supervised, RequireResidentHandover: node.ResidentHandoverSupported, Signer: residentSigner(b.Program)})
+	}, nodeupdate.Options{
+		Supervised:              supervised,
+		RequireResidentHandover: node.ResidentHandoverSupported,
+		RequireRuntimePackages:  len(runtimepkg.Embedded()) > 0,
+		Signer:                  residentSigner(b.Program),
+	})
 	defer updater.Close()
 	askTailcatRestart := func() {
 		select {
@@ -196,6 +202,8 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	}
 	node.SetResident(b.Program, b.Version)
 	logger := log.New(logOut, "", log.LstdFlags)
+	stopIdleSleepHold := node.StartIdleSleepHold(ctx, logger)
+	defer stopIdleSleepHold()
 	// Before anything is served: runners an earlier node process handed over are kept for the first connection to take
 	// over, and whatever else a crashed, killed or rolled-back node left is reclaimed, or it would hold its
 	// conversation (node/runner_handover.go AdoptOrReclaimRunners).
@@ -271,6 +279,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	<-workerDone
 	tstop()
 	<-stopped
+	stopIdleSleepHold()
 	select {
 	case ho := <-handover:
 		defer ho.files.Close()

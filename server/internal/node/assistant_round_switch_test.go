@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/testkit"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -52,7 +54,7 @@ func supervisionWithoutRound(onceID string) map[string]any {
 // built-ins, no --strict-mcp-config, and Persona's MCP server told no tool set.
 func everyToolStart(t *testing.T, args []string) {
 	t.Helper()
-	if argAfter(args, "--resume") != roundConversation || hasArg(args, "--resume-session-at") || argAfter(args, "--tools") != assistantBuiltinTools || hasArg(args, "--strict-mcp-config") {
+	if argAfter(args, "--resume") != roundConversation || hasArg(args, "--resume-session-at") || argAfter(args, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || hasArg(args, "--strict-mcp-config") {
 		t.Fatalf("started as %q", args)
 	}
 	var mcp struct {
@@ -496,6 +498,7 @@ func sendWhileItSettles(t *testing.T, n *Node, p *assistantProc, params map[stri
 // conversation's next message starts a plain process with every tool, compacted when idle. A round that comes as the
 // process begins to work goes in as before the same way.
 func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
+	testkit.Slow(t, "waits out the assistant settle time at each step (about 8 s)")
 	for _, c := range []struct {
 		name string
 		send func(t *testing.T, n *Node, round *assistantProc) (words string, retires bool) // has a message join the working process

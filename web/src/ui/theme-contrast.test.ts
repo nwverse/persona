@@ -16,6 +16,7 @@ import { TONES } from "./tone";
 const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 // The minutes' summary card's own tokens load with the Knowledge page (#6563).
 const minutesCss = readFileSync(new URL("../modules/recording/minutes-overview.css", import.meta.url), "utf8");
+const markdownLinksCss = readFileSync(new URL("./markdown-links.css", import.meta.url), "utf8");
 const BACKGROUNDS = ["page", "canvas", "surface", "inset", "hover", "hover-2", "field"];
 const TEXT = ["ink", "ink-2", "ink-3", "accent-ink", "attention", "status-needs-ink", "green", "orange", "red", "ai", "source-desktop"];
 
@@ -51,6 +52,42 @@ describe("default palette contrast", () => {
         return ratio < 4.5 ? `--${fg} on --${bg}: ${ratio.toFixed(2)}` : "";
       })).filter(Boolean);
       expect(short).toEqual([]);
+    });
+    it(`${scheme}: file links stay readable on the user's accent bubble`, () => {
+      const bubble = [...css.matchAll(/--user-bubble:\s*(#[0-9a-f]{6})/gi)][scheme === "light" ? 0 : 1][1];
+      const choices = [
+        { ink: t["accent-ink"], bubble },
+        ...ACCENT_PRESETS.map((preset) => {
+          const { accent, bubble: presetBubble } = PRESET_COLORS[preset];
+          const tokens = accentTokens(accent, presetBubble)[scheme];
+          const tint = mix(t.surface, tokens["--accent"], scheme === "light" ? 0.14 : 0.24);
+          return { ink: tokens["--accent-ink"], bubble: presetBubble?.[scheme] ?? tint };
+        }),
+      ];
+      expect(css).toContain(".bg-user-bubble a.path-link { color: color-mix(in srgb, var(--accent-ink) 75%, var(--ink)); }");
+      for (const choice of choices) {
+        expect(contrast(mix(choice.ink, t.ink, 0.25), choice.bubble), `${choice.ink} on ${choice.bubble}`).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+    it(`${scheme}: linked code stays readable on its tint at rest and on hover or focus`, () => {
+      expect(markdownLinksCss).toContain("color-mix(in srgb, var(--accent-ink) 75%, var(--ink))");
+      const accents = [
+        t,
+        ...ACCENT_PRESETS.map((preset) => {
+          const tokens = accentTokens(PRESET_COLORS[preset].accent)[scheme];
+          return { accent: tokens["--accent"], "accent-ink": tokens["--accent-ink"] };
+        }),
+      ];
+      for (const percent of [8, 16]) {
+        expect(markdownLinksCss).toContain(`color-mix(in srgb, var(--accent) ${percent}%, transparent)`);
+        for (const palette of accents) {
+          const ink = mix(palette["accent-ink"], t.ink, 0.25);
+          for (const background of BACKGROUNDS) {
+            const fill = mix(t[background], palette.accent, percent / 100);
+            expect(contrast(ink, fill), `${ink} on ${fill} (${background})`).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
     });
     it(`${scheme}: semantic tints are pale while error and selection fills stay neutral`, () => {
       const expected = scheme === "light"

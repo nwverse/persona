@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -96,7 +97,7 @@ func (sc delegateScenario) input() prompts.AgentDelegateInput {
 
 // judge runs delegation on sc as the hub does, with m as the model.
 func (sc delegateScenario) judge(ctx context.Context, m jsonModel) (DelegateResult, error) {
-	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction())
+	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction(), "；")
 }
 
 func delegateDecision(res DelegateResult) string {
@@ -2105,7 +2106,7 @@ type containerTestHarness struct {
 
 type workspaceFixtureStore interface {
 	Store
-	workspaceNamingStore
+	managedworkspace.PlanStore
 	todoRepositoryStore
 }
 

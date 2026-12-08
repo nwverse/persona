@@ -165,6 +165,7 @@
   "prompt_placeholder": "例：ネットワーク層のテストを補い、リトライとタイムアウトをカバーしてください…",
   "preview": "送信内容のプレビュー",
   "preview_todo": "ToDo · {title}",
+  "preview_task": "タスク · {title}",
   "launch_and_hand": "起動して任せる",
   "send_and_hand": "送信して任せる",
   "empty_title": "ToDoはありません",
@@ -292,6 +293,7 @@
   "ask_ok": "OK",
   "ask_answer": "チャットで答える",
   "ask_failed": "できませんでした：{error}",
+  "ask_blocked": "「{option}」を記録しましたが、届いていません",
   "ask_resend": "もう一度送信",
   "ask_held": "次のブリーフィングで届きます",
   "ask_held_hint": "この決定は急がないため、通知は送っていません。次のブリーフィングで届き、ここでいつでも回答できます。",
@@ -642,5 +644,7 @@
   "bulk_deleted_other": "{count} 件のToDoを削除しました",
   "bulk_delete_title_other": "{count} 件のToDoを削除しますか？",
   "bulk_delete_body_other": "削除すると元に戻せません。関連付けられたエージェントには影響しません。",
-  "bulk_concern": "関心事は開いて報告してください"
+  "bulk_concern": "関心事は開いて報告してください",
+  "detail_origin_label": "派生元チャット：{title}",
+  "detail_origin_fallback": "派生元チャット"
 }

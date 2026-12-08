@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
@@ -59,7 +61,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
 		}
 	}()
-	wait, err := agentWaitDuration(args)
+	wait, err := agentwait.WaitDuration(args)
 	if err != nil {
 		return "", err
 	}
@@ -223,6 +225,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Audience = aud
 		t.DirectionID = strings.TrimSpace(t.DirectionID)
+		if err := s.checkTodoDirectionLabel(ctx, t.DirectionID); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		if s.settings(ctx).todosV2On() {
 			if len(t.BlockedByPR) > 0 {
 				normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
@@ -454,7 +459,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 		if fitOK {
-			if !t.preservePermission {
+			if !t.preservePermission && !dispatchcap.ExplicitCallerPermission(t.CallerPermission) {
 				switch {
 				case t.Readonly:
 					if fit.AllowAll() {
@@ -619,7 +624,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
 	// Launcher/provider choice is part of an authorized supervisor's dispatch authority. Continuations
-	// have already passed the safety, approval and non-escalation checks above; startPlan rechecks them.
+	// have already passed the approval, unknown-state and non-escalation checks above; startPlan rechecks them.
 	// Private hand-off policy, request prerequisites, implicit health detours and real owner steps still
 	// hold the plan. Ordinary conversations still need their existing auto-start authorization.
 	step := planOwnerStep(p.Tasks)
@@ -632,6 +637,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
+	var autonomousPlanCaller *autonomyPlanAudit
+	if scope == nil {
+		var autoPlanOK bool
+		if autonomousPlanCaller, autoPlanOK = s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, p.Tasks); autoPlanOK {
+			automatic = true
+		}
+	}
 	var replacement *TaskPlan
 	if automatic {
 		if pending := s.pendingPlanForRelease(ctx, p); pending != nil {
@@ -751,6 +763,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		startOpts.shareDelegation = &req
 	}
 	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
+	if err == nil && autonomousPlanCaller != nil {
+		s.recordAutonomousTaskPlan(ctx, autonomousPlanCaller, started)
+	}
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)
@@ -774,18 +789,20 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reason := "delegated by the direction lead"
 		if orchestrates && !s.isLeader(ctx, sessionID) {
 			reason = "released by you as their supervisor"
-		} else if !orchestrates {
+		} else if !orchestrates && i < len(autoStartReasons) {
 			reason = autoStartReasons[i]
+		} else if !orchestrates {
+			reason = "autonomous policy"
 		}
 		if t.Error != "" {
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
 		} else {
 			if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)%s\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)\n", t.Title, reason, t.TodoID)
+				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)%s\n", t.Title, reason, t.TodoID, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			} else {
-				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)\n", t.Title, reason, t.TodoID, t.Machine)
+				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			}
 			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
 				supervisor = todo.Supervision.Supervisor

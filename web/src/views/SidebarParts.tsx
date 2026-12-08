@@ -9,7 +9,6 @@ import { useInboxBadge } from "../lib/inbox";
 import { useMessagesHome } from "../lib/messages-home";
 import { agentKey } from "../lib/pins";
 import { enabledNavItems, useModuleStates } from "../core/module-host";
-import { moduleSwitchedOff } from "../core/module-switch";
 import { NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "../lib/persona-nav";
 import { handoffFrom, sidebarPageOf } from "../lib/handoff";
 import { arrangeSections, useSidebarPrefs } from "../lib/sidebar-pages";
@@ -24,12 +23,13 @@ import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
-import { PERSONAL_TODOS_PAGE, personalTodosNavItem, usePersonalTodosExplicitlyDisabled, useTasksKernelOn, useTodosSplit } from "../lib/todos-split";
+import { PERSONAL_TODOS_PAGE, useTodosSplit } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
 import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
 import { useStarredCount } from "../lib/starred-summary";
 import { useArtifactsEnabled } from "../lib/artifacts-availability";
+import { useReviewsUnread } from "../sharing/review-unread";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
 import type { Session } from "../lib/types";
 import type { MenuItem } from "../ui/atoms";
@@ -123,12 +123,13 @@ export function useNavPages() {
   // the counts on the pages are the current assistant's (docs/assistant/managers.md "Clients"); the other assistants' are in
   // the switcher at the sidebar's head. Numbers, not the computers: a push of a computer's load or memory leaves them
   // equal and doesn't draw the sidebar again.
-  const scope = useScope();
-  const online = useStore((s) => scoped(s.machines, scope).filter((m) => m.online).length);
-  const total = useStore((s) => scoped(s.machines, scope).length);
+  const machineScope = useScope();
+  const online = useStore((s) => scoped(s.machines, machineScope).filter((m) => m.online).length);
+  const total = useStore((s) => scoped(s.machines, machineScope).length);
   const assistant = useStore((s) => s.assistant);
   const todosSupported = useStore((s) => s.todosSupported);
-  const { layout, board: todoBoard } = useTodoRead(scope);
+  const todoScope = useScope("installed");
+  const { layout, board: todoBoard } = useTodoRead(todoScope);
   const legacyNeeds = useOwnerNeeds(layout !== null && !todoBoard);
   const todosBadge = todoBoard?.counts.needs_you ?? legacyNeeds.size;
   const todosBadgeLabel = todosBadge ? t("sidebar.todos_badge_title", { count: todosBadge }) : undefined;
@@ -148,8 +149,8 @@ export function useNavPages() {
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   const artifactsEnabled = useArtifactsEnabled();
   const messagesHome = useMessagesHome();
-  const tasksKernelOn = useTasksKernelOn();
-  // To-dos split into Personal To-dos and Tasks (#24893): those two in its place, Tasks with what needs the owner
+  const reviewsUnread = useReviewsUnread();
+  const reviewsBadgeTitle = reviewsUnread ? t("review-sharing.unread_badge_title", { count: reviewsUnread }) : undefined;
   const split = useTodosSplit();
   const tasksBadgeLabel = todosBadge ? t("sidebar.tasks_badge_title", { count: todosBadge }) : undefined;
 
@@ -163,10 +164,21 @@ export function useNavPages() {
     starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }), title: stars ? t("starred.count", { count: stars }) : undefined },
     "workspace-board": boardOn && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
     todos: todosSupported !== false && !split && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
-    tasks: tasksKernelOn && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), ...(split && { top: true, badge: todosBadge || undefined, badgeTone: "attention" as const, badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel }) },
+    tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), top: true, badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel },
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined, title: total ? t("sidebar.computers_online", { online, total, count: total }) : undefined },
+    "review-center": {
+      k: "review-center",
+      to: { name: "review-center" },
+      icon: "read",
+      label: t("review-sharing.nav_title"),
+      short: t("review-sharing.nav_title"),
+      badge: reviewsUnread || undefined,
+      badgeTone: "attention",
+      badgeLabel: reviewsBadgeTitle,
+      title: reviewsBadgeTitle,
+    },
     published: artifactsEnabled === true && { k: "published", to: { name: "published" }, icon: "web", label: t("sidebar.nav_published"), short: t("sidebar.nav_published_short") },
     terminal: false, // History belongs to Agents, not the general Pages grid (#10240).
     settings: { k: "settings", to: { name: "settings" }, icon: "gear", label: t("sidebar.nav_settings") },
@@ -174,15 +186,9 @@ export function useNavPages() {
   // the enabled feature modules' pages (core/module-host.ts), each right after the page it names (one this version does
   // not have: with the last of the built-in pages, before the extensions' and Settings)
   useModuleStates();
-  const navItems = enabledNavItems();
-  const personalTodosHidden = moduleSwitchedOff(PERSONAL_TODOS_PAGE);
-  const personalTodosDisabled = usePersonalTodosExplicitlyDisabled(shown);
-  // split, Personal To-dos is there before its module is up: its address says how far it is (lib/todos-split.ts),
-  // unless hidden in this browser or explicitly disabled on the shown assistant (#24955)
-  const waiting = split && !personalTodosHidden && !personalTodosDisabled && !navItems.some((m) => m.key === PERSONAL_TODOS_PAGE)
-    ? personalTodosNavItem()
-    : undefined;
-  const modulePages = (waiting ? [...navItems, waiting] : navItems).map((m) => ((NAV_PAGES as readonly string[]).includes(m.after) && m.after !== "settings" ? m : { ...m, after: "terminal" }));
+  const modulePages = enabledNavItems()
+    .filter((m) => split || m.key !== PERSONAL_TODOS_PAGE)
+    .map((m) => ((NAV_PAGES as readonly string[]).includes(m.after) && m.after !== "settings" ? m : { ...m, after: "terminal" }));
   const all = NAV_PAGES.flatMap((k): NavPage[] => [
     // the extensions' pages (docs/extensions/extensions.md "UI slots" nav_page): one entry each, right before "Settings"
     ...(k === "settings"
@@ -192,7 +198,7 @@ export function useNavPages() {
           return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.nav_icon_url ? { navIconUrl: u.nav_icon_url, manager: shown } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], badgeLabel: u.badge?.text, title: u.badge?.text ? `${extensionTitle} · ${u.badge.text}` : extensionTitle, group: u.group }, colorOf(u.icon_color));
         })
       : []),
-    ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
+    ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "review-center" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
     ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.(), ...(split && m.key === PERSONAL_TODOS_PAGE && { top: true }) }, m.color)),
   ]);
 
@@ -308,6 +314,15 @@ export function useRowMenuSource(s: Session) {
 export type NodeMenuFn = (node: MenuNode, at: MenuAt, header?: string, toggle?: boolean) => void;
 
 export const BADGE_CLASS = { attention: "bg-field text-status-needs-ink", neutral: "bg-field text-ink-2", red: "bg-red-tint text-red", orange: "bg-orange-tint text-orange", green: "bg-green-tint text-green", accent: "bg-accent-tint text-accent-ink" } as const;
+
+/** Section title and Agents title typography + touch hit targets shared with lazy agent tabs. */
+export const SECTION_TITLE = "text-base font-semibold text-ink";
+export const AGENTS_TITLE = `min-w-0 flex-1 ${SECTION_TITLE}`;
+export const TITLE_ICON_TOUCH = "size-7 before:absolute before:-inset-0.5 before:content-[''] [@media(pointer:coarse)]:size-11";
+export const TITLE_ROW_TOUCH = "[@media(pointer:coarse)]:pr-0";
+
+/** A group's rows on one rounded fill a step off the sidebar, concentric with row corners. */
+export const GROUP_FILL = "mt-1 flex flex-col gap-px rounded-[11px] bg-surface p-1";
 
 /** The badge of a folded page, as a dot on its icon. */
 export const DOT_CLASS = { attention: "bg-status-needs", neutral: "bg-ink-3", red: "bg-red", orange: "bg-orange", green: "bg-green", accent: "bg-accent" } as const;

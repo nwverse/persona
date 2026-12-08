@@ -23,10 +23,13 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
+import { connectModuleHub, MODULES_FEATURE, registerModule, resetModulesForTest } from "../../core/module-host";
+import { forgetModuleSwitches } from "../../core/module-switch";
 import { initI18n, t } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
+import { getState, reset as resetStore, subscribe } from "../../lib/store";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,7 +86,9 @@ const fullAssistantProfile = {
   idle_auto_rotate_turns: 40,
   idle_auto_rotate_days: 7,
   start_requested_tasks: true,
+  workspace_naming_version: "workspace-naming/v1",
   task_workspace_preference: "prefer-existing",
+  tasks_kernel: true,
   agent_auto_naming: true,
   agent_auto_naming_max: 2,
   agent_auto_naming_interval_hours: 24,
@@ -177,12 +182,16 @@ function installApiMock(onPut?: (url: string, body: Record<string, unknown>) => 
 }
 
 beforeAll(async () => {
-  await loadPages();
+  await Promise.all([loadPages(), import("../../ui/WorkspaceNaming")]);
 });
 
 beforeEach(async () => {
   mediaState.phone = false;
   localStorage.clear();
+  connectModuleHub(getState, subscribe);
+  forgetModuleSwitches();
+  resetModulesForTest();
+  resetStore();
   writeSettingsScrollMode(false);
   resetManagerChoice();
   setRosterDefault("assistant");
@@ -200,6 +209,9 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount());
   appShell.remove();
+  resetStore();
+  resetModulesForTest();
+  forgetModuleSwitches();
   localStorage.clear();
   writeSettingsScrollMode(false);
   history.replaceState(null, "", "/settings");
@@ -312,6 +324,8 @@ describe("Settings v2 AutomationPage", () => {
     expect(host.querySelector('[data-settings-row="follow-up-behavior"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="main-auto-rotate"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="dispatch-tasks"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-row="workspace-preference"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="workspace-naming"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="task-trust"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="agents"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="advanced-automation"]')).not.toBeNull();
@@ -330,6 +344,7 @@ describe("Settings v2 AutomationPage", () => {
     expect(tocItems).toContain(t("settings-assistantsettings.proactive_title"));
     expect(tocItems).toContain(t("settings-v2.section_conversation_flow"));
     expect(tocItems).toContain(t("settings-assistantsettings.start_title"));
+    expect(tocItems).toContain(t("workspace-naming.title"));
     expect(tocItems).toContain(t("settings-assistantsettings.agents_title"));
     expect(tocItems).toContain(t("settings-v2.section_supervision"));
     expect(tocItems).toContain(t("settings-triagesettings.title"));
@@ -350,6 +365,96 @@ describe("Settings v2 AutomationPage", () => {
     await act(async () => saveBtn.click());
     await flush();
     expect(puts).toContainEqual({ main_compact_window: 250000 });
+  });
+
+  it("switches orchestration policy across three tiers with explicit autonomous confirmation and one-click downgrade", async () => {
+    const puts: Record<string, unknown>[] = [];
+    let currentPolicy = "guided";
+    installApiMock((_url, body) => {
+      puts.push(body);
+      if (typeof body.orchestration_policy === "string") currentPolicy = body.orchestration_policy;
+      return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy };
+    });
+
+    history.replaceState(null, "", "/settings?tab=automation");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    const seg = host.querySelector('[data-testid="orchestration-policy-segmented"]');
+    expect(seg).not.toBeNull();
+    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
+
+    // Clicking Autonomous opens confirmation dialog without writing yet.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-autonomous"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).not.toBeNull();
+    expect(puts).toEqual([]);
+
+    // Confirming submits confirm_autonomous: true.
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="autonomous-confirm-submit"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
+    expect(puts).toEqual([{ orchestration_policy: "autonomous", confirm_autonomous: true }]);
+    expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
+
+    // Downgrading Autonomous -> Balanced works in one click with no confirmation dialog or bundle popup.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-model_led"]')!.click();
+    });
+    await flush();
+    expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
+    expect(document.body.querySelector("[data-model-led-bundle-dialog]")).toBeNull();
+    expect(puts.at(-1)).toEqual({ orchestration_policy: "model_led" });
+    expect(host.querySelector('[data-testid="orchestration-policy-model_led"]')?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it.each([false, true])("always renders workspace preference and WorkspaceNaming in Core AutomationPage when task-workspace is %s", async (moduleActive) => {
+    installApiMock();
+    if (moduleActive) {
+      registerModule({
+        id: "task-workspace",
+        feature: "module.task-workspace",
+        title: () => "Task Workspace",
+        description: () => "Task Workspace",
+        load: async () => ({}),
+      });
+    }
+    Object.assign(getState(), {
+      loaded: true,
+      features: moduleActive ? [MODULES_FEATURE, "module.task-workspace"] : [MODULES_FEATURE],
+      assistant: { manager: "assistant", tasks_kernel: true },
+    });
+
+    history.replaceState(null, "", "/settings?tab=task-workspace#workspace-naming");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    // Legacy task-workspace#workspace-naming deep link lands directly on Core Automation
+    expect(host.querySelector("h1")?.textContent).toBe(t("settings-v2.cat_automation"));
+    expect(host.querySelector('[data-settings-row="workspace-preference"] select')).not.toBeNull();
+    const namingGroup = host.querySelector<HTMLElement>('[data-settings-group="workspace-naming"]');
+    expect(namingGroup).not.toBeNull();
+    expect(namingGroup?.querySelector(".workspace-naming-toggle")?.textContent?.trim()).toBe(t("workspace-naming.title"));
+    expect(namingGroup?.querySelector("[data-group-title]")?.textContent?.trim()).toBe(t("workspace-naming.title"));
+    expect(Boolean(host.querySelector('[data-settings-row="task-workspace-moved"]'))).toBe(moduleActive);
   });
 });
 

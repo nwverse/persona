@@ -202,7 +202,7 @@ function startupPreload(idle: Set<string>): Plugin {
           catalogs: catalogs("client-startup"),
           matches: Object.fromEntries(Object.entries(langs).flatMap(([lang, ms]) => ms.map((m) => [m.toLowerCase(), lang]))),
         };
-        const script = preloadScript(files);
+        const script = preloadScript(files, { earlyAssistant: true });
         // What runs with only the startup catalog: the groups and main.tsx's other imports (not preloaded).
         const own = Object.values(files.standalone).flatMap((p) => p.files);
         const first = new Set([...entry, ...shared, ...files.app, ...own, ...group(["/src/lib/back-close.ts", "/src/lib/error-reports-start.ts"].map(find), new Set())]);
@@ -292,7 +292,8 @@ const katexFonts: Plugin = {
   },
 };
 
-const src = (path: string) => fileURLToPath(new URL(`./src/${path}`, import.meta.url));
+// A module id as the bundler writes it: fileURLToPath gives backslashes on Windows, module ids forward slashes (#25293).
+const src = (path: string) => normalizePath(fileURLToPath(new URL(`./src/${path}`, import.meta.url)));
 /** The files of the "modules-standalone" chunk (codeSplitting below); none in the core-only lane, which builds no module. */
 const STANDALONE_CHUNK: ReadonlySet<string> = new Set(CORE_ONLY ? [] : [
   src("modules/standalone.ts"), src("core/module-switch.ts"), src("core/module-flags.ts"),
@@ -353,13 +354,19 @@ export default defineConfig({
           if (tier) return `assets/${tier}-[hash].js`;
           return adminOnly(chunk.moduleIds) ? "admin/assets/[name]-[hash].js" : "assets/[name]-[hash].js";
         },
-        // src/chunk-groups.ts: what App loads at start in one chunk, one per page loaded at idle, and what main.tsx
+        // src/chunk-groups.ts: main.tsx's static dependencies in two chunks (entry-shared, which the admin page also
+        // loads, and entry-first), what App loads at start in one chunk, one per page loaded at idle, and what main.tsx
         // reads before App of the modules with a page of their own (src/modules/standalone.ts, the descriptors it
         // lists, this browser's switch, the flag names) in one: App shares all of it, and main.tsx's top-level await
         // keeps shared code out of main's own chunk, so it would be four chunks under 1 KB, which the first screen
         // counts uncompressed (src/startup-preload.ts firstScreenBytes).
         codeSplitting: codeSplitting({
-          entries: [src("main.tsx"), src("admin/main.tsx"), src("sw.ts"), src("ui/font-startup.ts")],
+          entries: {
+            main: src("main.tsx"),
+            admin: src("admin/main.tsx"),
+            sw: src("sw.ts"),
+            fonts: src("ui/font-startup.ts"),
+          },
           app: [src("ui/extension-theme-provider.tsx"), src("App.tsx")],
           idle: IDLE_PAGES,
           standalone: STANDALONE_CHUNK,

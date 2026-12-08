@@ -900,6 +900,10 @@ final class AppModel {
     @ObservationIgnored var flushingOutbox = Set<String>()
     /// Kept messages (#10194) a Retry or Delete is on its way for: a second tap does nothing.
     @ObservationIgnored var undeliveredActions: [SessionKey: Set<String>] = [:]
+    /// Conversations whose owner explicitly triggered "Stop background tasks and send" and the request is in flight (#25101).
+    var stoppingBackgroundUndelivered: Set<SessionKey> = []
+    /// Latest plain-language refusal from "Stop background tasks and send", keyed by conversation (#25101).
+    var stopBackgroundUndeliveredErrors: [SessionKey: String] = [:]
     var heldActionRequests: Set<HeldActionTarget> = []
     /// The startup read and the changes to replay over it; nil once the persisted receipts have been published.
     @ObservationIgnored var heldRetryRestoration: HeldRetryRestoration?
@@ -923,9 +927,8 @@ final class AppModel {
     #if DEBUG
     @ObservationIgnored var inboxHandOffDoneForTests: ((PendingMessage.InboxHandOff) -> Void)?
     #endif
-    /// Per group: the task asking whether a preferred candidate (the center, a hub's earlier address) answers again
-    /// while the socket is on a fallback (HubLinks.watchCenter).
-    @ObservationIgnored var centerWatch: [String: Task<Void, Never>] = [:]
+    /// A background wake can connect a socket without starting foreground route rechecks.
+    @ObservationIgnored var routesInForeground = false
     @ObservationIgnored let outboxWriter = Debouncer(.milliseconds(300))
     /// This device's own recent sends, and the withdrawn ones already handled (#24231, WithdrawnMessages.swift).
     @ObservationIgnored var ownSends = OwnSends()
@@ -1205,7 +1208,10 @@ final class AppModel {
             #endif
             out.append(link)
         }
-        for gone in links where !out.contains(where: { $0 === gone }) { gone.live.disconnect() }
+        for gone in links where !out.contains(where: { $0 === gone }) {
+            gone.stopRouteRechecks()
+            gone.live.disconnect()
+        }
         links = out
         for link in links where !link.isDemo { link.live.route = routePicker(link.group) }
         arrangeAddresses()
@@ -4554,7 +4560,10 @@ final class AppModel {
             #if os(iOS)
             if isHub { HomeWidgetData.shared.intakeChanged() }
             // `meeting_live` events sent while the socket was down are gone: the meetings on screen are read again (#3862).
-            if isHub { MeetingConversation.shared.reconnected() }
+            if isHub {
+                MeetingConversation.shared.reconnected()
+                MeetingArtifacts.shared.reconnected()
+            }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
                 MeetingAttendanceDefaults.remember(hello: Set(hello.features), role: MeetingAttendees.hubDefault(self))
@@ -4664,7 +4673,7 @@ final class AppModel {
         case .agents(let ids):
             if isHub { PersonalAgentSync.shared.received(ids) }
         case .inbox:
-            if isHub { InboxStore.shared.reload() }
+            if isHub { InboxStore.shared.pushed() }
         case .todos:
             // Every report of a running Agent pushes this: the store spaces its reads and asks the revision first.
             if isHub {
@@ -4781,7 +4790,10 @@ final class AppModel {
         #if os(iOS)
         case .meetingLive(let recordingID, let changed, let revs):
             // Recordings sync with the hub-level group's hub: another group's meetings are none of this phone's.
-            if isHub { MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs) }
+            if isHub {
+                MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
+                MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+            }
         #else
         case .meetingLive:
             break // the meeting conversation is the iPhone's (#3862)

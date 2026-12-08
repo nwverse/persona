@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -67,11 +67,9 @@ type fleetBook struct {
 	cardTell sync.Mutex
 	// A card can be withdrawn while it is being told. Reconnect takes both locks to order its
 	// complete inventory with new cards and withdrawals on the same connection.
-	cardEnd sync.Mutex
-	// codexAnnounced: Codex card id -> when it was announced (fleet_ix_codex.go)
-	codexAnnounced map[string]time.Time
-	// codexEnded: Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
-	codexEnded map[string]time.Time
+	cardEnd        sync.Mutex
+	codexAnnounced map[string]time.Time // Codex card id -> when it was announced (fleet_ix_codex.go)
+	codexEnded     map[string]time.Time // Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
 	// An exact occurrence can still be in an in-flight node inventory after its receipt.
 	codexAnswered map[string]time.Time
 	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
@@ -95,6 +93,7 @@ type fleetBook struct {
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
+	followUps                atomic.Int32   // publish's fleet follow-ups still running: tests wait for none, nothing else reads it
 	completionTimers         map[*time.Timer]struct{}
 	completionStopped        bool // test teardown only: no new delayed completion after the drain starts
 	// hooked: Persona's hooks run in the session (a hook event came since the manager started).
@@ -111,12 +110,11 @@ type fleetBook struct {
 	heldRows map[string]map[string]proto.Session
 	prevConn map[string]time.Time
 
-	// sent: what is kept of each machine's last session list told the hub (fleet.sessions): its length and digest, not
-	// its bytes. sentMu is held while a list is decorated, encoded into enc and told (publishList), so the lists reach
-	// the hub in the order they were made; enc is the one buffer every list is encoded into, reused.
+	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
+	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
+	// the lists reach the hub in order.
 	sentMu sync.Mutex
-	sent   map[string]sentList
-	enc    bytes.Buffer
+	sent   sessionspatch.History
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -153,7 +151,7 @@ type fleetBook struct {
 	hideAgentIntro   atomic.Uint64
 	hideAgentIntroAt atomic.Int64
 
-	// rep is the last snapshot's parts the session lists show (fleetTakeSnapshot).
+	// rep is the last snapshot's parts the session lists show (fleetKeepSnapshot).
 	rep fleetReport
 
 	mutesMu sync.Mutex
@@ -196,20 +194,21 @@ type fleetBook struct {
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
-	mu        sync.RWMutex
-	got       bool
-	seq       uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
-	sessions  map[string]SessionView // by session id
-	work      map[[2]string]proto.WorkState
-	workOn    bool
-	links     map[[2]string]TodoLink
-	completed map[[2]string]TodoLink
-	quiet     map[[2]string]bool
-	marks     map[[2]string][]string  // conversation → the channels its messages came from, newest first
-	turns     map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
-	inbox     map[string]bool         // the inbox agents' conversations
-	tasks     []TaskView              // the scheduled tasks (nil: not read yet)
-	profile   *Profile                // its settings as the hub's features need them (nil: not read yet)
+	mu           sync.RWMutex
+	got          bool
+	seedComplete bool
+	seq          uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
+	sessions     map[string]SessionView // by session id
+	work         map[[2]string]proto.WorkState
+	workOn       bool
+	links        map[[2]string]TodoLink
+	completed    map[[2]string]TodoLink
+	quiet        map[[2]string]bool
+	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
+	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
+	inbox        map[string]bool         // the inbox agents' conversations
+	tasks        []TaskView              // the scheduled tasks (nil: not read yet)
+	profile      *Profile                // its settings as the hub's features need them (nil: not read yet)
 }
 
 // fleetStore is what of the store the fleet keeps (db.DB); a store without it keeps nothing.
@@ -498,6 +497,12 @@ func turnErrorCode(text string) string {
 	case assistantwire.ImageLimitErrorText(t):
 		// Accumulated pictures pushed the request past the model API's size or multi-image limit (#13045).
 		return proto.TurnErrorImagesTooLarge
+	case assistantwire.ContextTooLongErrorText(t):
+		// The conversation's input exceeded the context/gateway length ceiling, including the numeric
+		// "prompt length <N> exceeds max length <M>" forms (#24951). After the image class (an image overflow can
+		// also phrase a size limit) and before account-exhausted/launcher classes, preserving the shared chain's
+		// precedence ToolSearchRefused -> Image -> ContextTooLong -> AccountExhausted -> ClassifyLauncherError.
+		return proto.TurnErrorContextTooLong
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
@@ -567,7 +572,7 @@ func signedOut(c proto.Session) bool {
 // agent's record says so).
 func userTurnError(code string) bool {
 	switch code {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge:
+	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorModelRoute, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge, proto.TurnErrorContextTooLong:
 		return true
 	}
 	return false

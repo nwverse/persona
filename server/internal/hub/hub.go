@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,6 +120,7 @@ type Hub struct {
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
+	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
 
 	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
 	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
@@ -208,6 +210,7 @@ type Hub struct {
 	readonlyMu      sync.Mutex            // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
 	viewLinks       viewLinkStore         // short-lived read-only view link tokens (view_links.go)
 	shareIngress    shareIngress          // anonymous admission limits; no sharing business state
+	review          reviewRuntimeState    // isolated external snapshot review rate limits & IP salt (review_shares.go)
 	artifacts       artifactsRuntimeState // published static pages runtime state (artifacts_*.go)
 	shareTurnProofs turnStartProofBook    // short-lived one-time start proofs for delegated sharing claims
 	public          publicState           // TLS identity, listener and advertised addresses (public.go)
@@ -252,6 +255,7 @@ type Store interface {
 	BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error)
 	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
 	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
+	SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error)
 	RecoverClientOps(ctx context.Context) error
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
@@ -367,7 +371,14 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			return err
 		}
 	}
-	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())))
+	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
+	const hubControlConns = 2
+	database, err := db.Open(
+		ctx, cfg.DatabaseURL, db.HubSet,
+		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
+		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithLogf(h.logf),
+	)
 	if err != nil {
 		return err
 	}
@@ -683,6 +694,44 @@ func (h *Hub) callPhone(ctx context.Context, name string, args json.RawMessage) 
 
 // callPhoneWithWait is callPhone with the ephemeral reporter for an opted-in MCP call; nil keeps the old behavior.
 func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind)) proto.ToolResult {
+	return h.callPhoneWithWaitAutonomous(ctx, name, args, report, false)
+}
+
+// phoneToolAutonomousEligible is the hub's independent secondary check for autonomous phone writes.
+// OS permission sheets (phone_health_request_access), secret clipboard files (phone_clipboard_set with file),
+// and physical home-security controls (locks/doors/garage/security systems) always stay owner-confirmed.
+func phoneToolAutonomousEligible(name string, args json.RawMessage) bool {
+	if name == "phone_health_request_access" {
+		return false
+	}
+	if name == "phone_clipboard_set" {
+		var in struct {
+			File string `json:"file"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		return strings.TrimSpace(in.File) == ""
+	}
+	if !phoneConfirmedTools[name] {
+		return false
+	}
+	if name == "phone_home_control" {
+		var in struct {
+			Control string `json:"control"`
+		}
+		if len(args) > 0 && json.Unmarshal(args, &in) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(in.Control)) {
+		case "lock", "door", "garage_door", "security_system":
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) proto.ToolResult {
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return result
 	}
@@ -769,14 +818,19 @@ func (h *Hub) callPhoneWithWait(ctx context.Context, name string, args json.RawM
 		delete(h.calls, id)
 		h.mu.Unlock()
 	}()
-	c.sendJSON(map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args})
+	autoEligible := autonomous && phoneToolAutonomousEligible(name, args)
+	wireCall := map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args}
+	if autoEligible {
+		wireCall["autonomous"] = true
+	}
+	c.sendJSON(wireCall)
 	wait, confirmed := phoneCallWait, phoneConfirmedTools[name]
 	if confirmed {
 		wait = phoneConfirmWait
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if confirmed && report != nil {
+	if confirmed && !autoEligible && report != nil {
 		report(proto.MCPWaitApproval)
 		defer report(proto.MCPWaitComputer)
 	}

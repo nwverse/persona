@@ -172,7 +172,7 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 		if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {
 			return true
 		}
-		switch agyPresenceLockProbe(filepath.Join(n.agyDataRoot(), "presence", conversation+".lock")) {
+		switch agyPresenceLockProbe(filepath.Join(n.agyRootFor(conversation), "presence", conversation+".lock")) {
 		case agyLockHeld, agyLockUnknown:
 			return true
 		}
@@ -482,8 +482,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					n.logRuntimeSendErr(h, method, p.SessionID, err)
 				}
 				said = out
-				if err == nil && h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
-					n.publishSessionsSoon()
+				if err == nil {
+					h.clearStopCause(p.SessionID)
+					h.clearClosed(p.SessionID)
+					if h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
+						n.publishSessionsSoon()
+					}
 				}
 				if (err != nil && !maybeDelivered(err)) || (err == nil && runtimeAnswerFlag(out, "queued")) {
 					n.ttft.disarm(p.SessionID, sentAt)
@@ -555,6 +559,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if gp := n.existingGates(); gp != nil {
 				gp.releaseSession(p.SessionID)
 			}
+			n.runtimes.markClosed(h, p.SessionID)
+			if ctx.Value(runtimeRetireCloseKey{}) == nil {
+				_ = n.runtimeStopCause(ctx, h, p.SessionID, proto.StopUser, false)
+			}
+			n.publishSessionsSoon()
 		}
 		return okResult(err), err, true
 	case "session.archive", "session.unarchive":
@@ -583,7 +592,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		_, err := call("session.rename", map[string]any{"session_id": p.SessionID, "title": strings.TrimSpace(*p.Title)})
 		return okResult(err), err, true
 	case "session.screen":
-		return map[string]any{"text": "", "status": n.runtimeStatus(h, p.SessionID)}, nil, true
+		status := proto.StatusUnknown
+		if row, ok := h.row(p.SessionID); ok {
+			status = n.agyRuntimeReadRow(h, row).Status
+		}
+		return map[string]any{"text": "", "status": status}, nil, true
 	case "session.info":
 		// The counts a transcript gives are unknown here, and usage_unknown says so: the apps leave them out rather than
 		// show "0 tokens, 0 turns" (#8261). They stay zero for the apps older than that, which decode them as required
@@ -596,6 +609,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			"compactions": 0, "turns": 0, "usage_unknown": true, "stop_cause": stopCause}
 		for _, s := range h.sessionsCopy() {
 			if s.SessionID == p.SessionID {
+				s = n.agyRuntimeReadRow(h, s)
 				info["cwd"], info["model"], info["agent"], info["last_activity"] = s.Cwd, s.Model, s.Agent, s.UpdatedAt
 				if s.Title != "" {
 					info["title"] = s.Title

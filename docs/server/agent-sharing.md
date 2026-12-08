@@ -112,7 +112,7 @@ session, access scope, JSON write checks and `X-Persona-CSRF` protection.
 | Administrative request | JSON fields / result |
 | --- | --- |
 | `GET /api/v1/admin/owner-subjects` | `{subjects:[{owner_subject,label,revision}]}` |
-| `GET /api/v1/admin/owner-subjects/overview` | `{subjects:[{owner_subject,label,revision,devices,sessions,shares}],managers:[{id,name,online,sharing_capable,owner_subject,owner_label?,binding_revision,bound_at?}],inventory_partial?}`; batch overview across Hub DB and connected sharing-capable managers; share entries carry `target_kind`, `revision`, status and expiry metadata only, never bodies, tokens or token hashes |
+| `GET /api/v1/admin/owner-subjects/overview` | `{subjects:[{owner_subject,label,revision,devices,sessions,shares}],managers:[{id,name,online,sharing_capable,owner_subject,owner_label?,binding_revision,bound_at?,auto_bound?}],enrollment_audits?,attribution_audits?,inventory_partial?}`; batch overview across Hub DB and connected sharing-capable managers; devices carry optional `auto_enrolled`/`approved_by_device_name`, sessions carry optional `attribution_actor_kind`/`attribution_device_name`, audit feeds stay bounded without raw admin hashes, and share entries carry `target_kind`, `revision`, status and expiry metadata only, never bodies, tokens or token hashes |
 | `POST /api/v1/admin/owner-subjects` | `{label,reason}` → 201 `{owner_subject,revision,label}` |
 | `PUT /api/v1/admin/owner-subjects/{subject}` | `{label,expected_revision,reason}` → `{owner_subject,label,revision}`; advances revision and records an append-only `subject_renamed` audit entry |
 | `GET /api/v1/admin/managers/{id}/owner` | `{manager_id,owner_subject:null or UUID,binding_revision,bound_at?}` (see [assistant-sharing.md](assistant-sharing.md)) |
@@ -122,7 +122,7 @@ session, access scope, JSON write checks and `X-Persona-CSRF` protection.
 | `GET /api/v1/admin/devices/{credential_id}/owner` | `{credential_id,owner_subject:null or UUID,binding_revision,revoked}` |
 | `PUT /api/v1/admin/devices/{credential_id}/owner` | `{owner_subject,expected_revision,reason}` → binding |
 | `DELETE /api/v1/admin/devices/{credential_id}/owner` | `{expected_revision,reason}` → retired binding; credential revoked atomically |
-| `GET /api/v1/admin/sessions?machine_id={mid}&q={query}&limit={n}` | `{machine?,sessions:[{machine_id,machine_name,session_id,title,agent?,status?,cwd?,updated_at?,owner_subject,owner_label?,owner_revision,attributed_at?,claim_candidate_subject?,claim_candidate_label?,claim_recorded_at?}],total,inventory_partial?}`; single batch ownership and pending-claim candidate lookup per manager |
+| `GET /api/v1/admin/sessions?machine_id={mid}&q={query}&limit={n}` | `{machine?,sessions:[{machine_id,machine_name,session_id,title,agent?,status?,cwd?,updated_at?,owner_subject,owner_label?,owner_revision,attributed_at?,attribution_actor_kind?,attribution_device_name?,claim_candidate_subject?,claim_candidate_label?,claim_recorded_at?}],total,inventory_partial?}`; single batch ownership and pending-claim candidate lookup per manager |
 | `GET /api/v1/admin/sessions/{mid}/{sid}/ownership-inspection` | `{verification_id,verification_version,incarnation,owner_subject,owner_revision,source_kind,complete,message_count,preview,expires_at}` |
 | `POST /api/v1/admin/sessions/{mid}/{sid}/owner` | `{verification_id,verification_version,owner_subject,expected_owner_revision:0,confirmed:true,reason}` → `{owner_subject,owner_revision,incarnation,audit_id}` |
 
@@ -134,6 +134,34 @@ revision. Every existing SQL credential-revocation path retires its binding.
 Replacement during token exchange never inherits the replaced credential's subject.
 Multiple explicitly enrolled credentials can share a subject; revoking one does
 not revoke the subject's publications or the other credentials.
+
+### Single-owner QR browser auto-enrollment
+
+On a primary hub with **exactly one** verified `owner_subject`, when an actively
+enrolled ordinary `full` device approves a browser sign-in via QR
+(`POST /api/v1/auth/browser-login/approve`) and the browser completes the two-digit
+confirmation (`POST /api/v1/auth/browser-login/confirm`), the hub atomically enrolls
+the newly issued `kind: web`, `role: full` credential to that same sole
+`owner_subject` (`AutoEnrollSingleOwnerBrowserDevice` in
+`server/internal/db/owner_subjects.go`):
+
+- **Strict gating**: runs only after the two-digit confirmation succeeds and live
+  `approver` verification passes, and before `replaceDeviceToken` revokes any prior
+  web credential named in `replaces`. It never runs on `/approve`, on wrong-code
+  voids, on denied or revoked approvers, on member hubs, on zero-owner hubs, on
+  multi-owner hubs, or when the approving device is unenrolled or non-ordinary.
+  Unenrolled approvers never inherit enrollment from `replaces`.
+- **Race safety**: acquires `LOCK TABLE owner_subjects IN SHARE MODE` followed by
+  deterministic-order `device_tokens` row locks (`FOR SHARE` on the approver,
+  `FOR UPDATE` on the new web credential), re-verifies sole ownership and live
+  enrollment inside the transaction, and uses `ON CONFLICT (credential_id) DO NOTHING`
+  so concurrent owner creation, approver withdrawal, or confirmation retries cannot
+  race or duplicate audit rows.
+- **Audit trail**: records an append-only `owner_enrollment_audit` row with
+  `action = 'auto_enrolled'`, `administrator = 'system:auto'`,
+  `approving_credential_id`, and a sanitized reason naming the approving device.
+  Hub Admin surfaces automatic enrollment provenance on both **Devices** and
+  **Sharing** (`auto_enrolled`, `approved_by_device_name`, and the audit feed).
 
 Owner subjects can be created and renamed (with `expected_revision` and an audit
 reason), but **retirement and merging of owner subjects are intentionally not
@@ -153,14 +181,19 @@ refuse mutations with `409 member_hub` and direct administrators to the primary
 hub):
 
 - **Hub Admin › `Devices`** (`web/src/admin/pages/Devices.tsx`): shows per-device
-  sharing enrollment status, enrolls eligible full-access credentials, and
-  withdraws enrollment (revoking the credential).
+  sharing enrollment status (including `Auto-enrolled` provenance and approving
+  device name for single-owner QR sign-ins), enrolls eligible full-access
+  credentials, and withdraws enrollment (revoking the credential).
 - **Hub Admin › `Sharing`** (`web/src/admin/pages/Sharing.tsx`):
   - **Sharing owners**: lists registered assistants with one-time owner binding
     controls (bind, change owner, unbind), lists every owner subject with its
-    bound devices (active and revoked), attributed sessions (computer and
-    title), and tokenless sharing links for both Agent sessions and assistant
-    conversations (status, kind, and expiry only), provides create and audited
+    bound devices (active, revoked, and automatic QR enrollment provenance),
+    attributed sessions (computer, title, and attribution provenance such as
+    `Self-claimed`, `Confirmed by owner`, or `Claimed by admin`), tokenless
+    sharing links for both Agent sessions and assistant conversations (status,
+    kind, and expiry only), and a bounded **Recent audit activity** feed showing
+    enrollment audits (including automatic QR enrollments) and session
+    attribution audits (including owner self-claims). Provides create and audited
     rename dialogs, and allows administrators to revoke any active link after
     entering a mandatory reason (audited and delivered to the link owner without
     exposing link bodies or secrets; administrators cannot create, preview, or
@@ -258,18 +291,58 @@ Tool results inside a verified human turn (a prompt-injection surface) can at
 most produce a Step 1 **candidate**, never direct ownership.
 
 Only the matching enrolled candidate on the primary hub sees `"can_claim": true`
-in `GET /api/v1/sessions/{mid}/{sid}/share-catalog`. Confirming ownership
-requires loading a sealed preview checkpoint (`GET /api/v1/sessions/{mid}/{sid}/ownership-claim`,
-which enforces `Inspect: false` strict incarnation matching) and explicitly
-submitting `POST /api/v1/sessions/{mid}/{sid}/ownership-claim`. Confirmation
-enforces the same write boundary as `POST /api/v1/agent-shares` (CSRF/Origin,
-bearer scope, single `X-Persona-Manager`, and `409 member_hub` refusal on
-member hubs), live re-verifies `issuer`, `owner_subject`,
-`assignment_generation`, device non-revocation, and unchanged session
-incarnation, promotes the candidate atomically to immutable
+(with `"claim_kind": "candidate"`) in `GET /api/v1/sessions/{mid}/{sid}/share-catalog`.
+Confirming ownership requires loading a sealed preview checkpoint
+(`GET /api/v1/sessions/{mid}/{sid}/ownership-claim`, which enforces `Inspect: false`
+strict incarnation matching) and explicitly submitting
+`POST /api/v1/sessions/{mid}/{sid}/ownership-claim`. Confirmation enforces the same
+write boundary as `POST /api/v1/agent-shares` (CSRF/Origin, bearer scope, single
+`X-Persona-Manager`, and `409 member_hub` refusal on member hubs), live re-verifies
+`issuer`, `owner_subject`, `assignment_generation`, device non-revocation, and
+unchanged session incarnation, promotes the candidate atomically to immutable
 `session_share_ownership`, and records an audit entry with
 `actor_kind = 'candidate_device'`. Non-candidates receive `404`, and existing
 ownership can never be overwritten.
+
+### Single-owner self-claim of unattributed sessions
+
+On a primary hub with **exactly one** verified `owner_subject`, that sole owner
+can also self-claim an unattributed Agent session (for example, started from a
+local CLI, Antigravity Desktop, or before device enrollment, with no pending-claim
+candidate) directly in the Share dialog from any actively enrolled ordinary `full`
+device, reusing the same sanitized preview-and-confirm `ownership-claim` flow:
+
+- **Catalog advertisement**: `GET /api/v1/sessions/{mid}/{sid}/share-catalog`
+  returns `can_share: false`, `reason: "ownership_unbound"`, `can_claim: true`,
+  and `claim_kind: "single_owner"` only when the primary hub verified sole ownership
+  for the admitted caller (`IsSoleOwnerSubject` in `server/internal/db/owner_subjects.go`).
+  If the connected node lacks `share_projection.v1` (or `share_projection_agy.v1`
+  for Antigravity sessions), `share-catalog` returns `reason: "node_outdated"`
+  without `can_claim`.
+- **Preview and safety parity**: `GET /api/v1/sessions/{mid}/{sid}/ownership-claim`
+  enforces every safety check applied by Hub Admin claim—the machine must belong
+  directly to this primary hub (mesh/derived machines fail with
+  `409 mesh_machine_unsupported`), assistant conversations fail with
+  `409 source_unsupported`, node capability and compatibility are verified
+  (`409 node_outdated` / `409 manager_unsupported` / `503 machine_offline`),
+  the session must exist and produce a complete sanitized preview (`Inspect: true`,
+  matching Hub Admin inspection), and the 5-minute sealed checkpoint is bound to
+  the caller's `(issuer, credential_id, binding_revision)`.
+- **Race-safe confirmation and audit**: `POST /api/v1/sessions/{mid}/{sid}/ownership-claim`
+  uses `AdmitOwnerWithSingleOwnerFence` (`server/internal/db/owner_subjects.go`)
+  to hold `LOCK TABLE owner_subjects IN SHARE MODE` alongside `device_tokens FOR SHARE`
+  across the bounded relay so a concurrent `CreateOwnerSubject` cannot race with
+  confirmation. The manager re-verifies unchanged projection and incarnation,
+  commits immutable `session_share_ownership` under the session advisory lock
+  (`ConfirmOwnerSelfClaim` in `server/internal/db/session_share_claims.go`), and
+  writes an append-only `session_attribution_audit` entry with
+  `actor_kind = 'owner_self_claim'`, `reason = 'owner_self_claimed'`,
+  `credential_id`, and `binding_revision`. Existing ownership is immutable
+  (`409 ownership_conflict`).
+- **Multi-owner hubs unchanged**: when two or more `owner_subjects` exist,
+  `SingleOwnerSelfClaim` is never set; unattributed sessions without a Step 1
+  candidate stay administrator-only (`404` on `/ownership-claim`, no `can_claim`
+  on `/share-catalog`).
 
 ### Step 2: Owner-started task plan cards (direct ownership)
 
@@ -484,7 +557,7 @@ ShareMetadata = {
   share_id,revision,content_version,selection:{mode,count},
   include_future,show_tools,created_at,updated_at,expires_at,
   status:"active"|"revoked"|"expired",
-  publication_status:"frozen"|"live"|"paused",pause_reason:string|null
+  publication_status:"frozen"|"live"|"paused",pause_reason:string|null,public_url?:string
 }
 ```
 
@@ -519,11 +592,12 @@ routes also require that the named manager currently owns the machine.
 | `POST /api/v1/sessions/{mid}/{sid}/ownership-claim` | `{verification_id,verification_version,confirmed:true}` → `{owner_subject,owner_revision,incarnation,audit_id}`; primary hub only (`409 member_hub` on members), live re-checks device binding/revocation and session incarnation |
 | `POST /api/v1/sessions/{mid}/{sid}/share-preview` | Exact proposed policy below → `{preview_id,expires_at,policy_version:1,selected_count,omitted_count,messages,next_cursor,requires_insecure_transport_ack,transport_warning}` |
 | `GET /api/v1/sessions/{mid}/{sid}/share-preview/{preview_id}?cursor=&limit=100` | Same bound preview |
-| `POST /api/v1/agent-shares` | Creation below → 201 `{share:ShareMetadata,public_url}`; raw link returned once |
-| `GET /api/v1/agent-shares?machine=&session_id=` | `{shares:ShareMetadata[]}`; tokenless, same subject across devices |
-| `GET /api/v1/agent-shares/{share_id}` | `{share,can_widen,reason}` |
+| `POST /api/v1/agent-shares` | Creation below → 201 `{share:ShareMetadata,public_url}` |
+| `GET /api/v1/agent-shares?machine=&session_id=` | `{shares:ShareMetadata[]}` for the same owner subject across devices, with `public_url` on recoverable active shares |
+| `GET /api/v1/agent-shares/{share_id}` | `{share,can_widen,reason}`, with `share.public_url` when recoverable |
 | `GET /api/v1/agent-shares/{share_id}/messages?cursor=&limit=100` | `{revision,content_version,messages,next_cursor}` from sealed content, without reaching the node |
-| `PATCH /api/v1/agent-shares/{share_id}` | Policy change below → `{share}` |
+| `PATCH /api/v1/agent-shares/{share_id}` | Policy change below → `{share}`, with `share.public_url` when recoverable |
+| `POST /api/v1/agent-shares/{share_id}/link` | Empty body or `{}` → 200 `{share,public_url,preserved_previous}`. Recovers the copyable link or issues the share's single additional link. |
 | `DELETE /api/v1/agent-shares/{share_id}` | `{expected_revision}` → `{share_id,revision,status:"revoked"}` |
 
 A denied catalog contains only `{can_share:false,reason,can_include_future:false,
@@ -546,6 +620,7 @@ plain-language guidance without collapsing every failure into "unavailable":
 | `manager_unsupported` | 409 (or denied catalog `reason`) | The connected manager lacks `agent_sharing.v1` or is too old for the node's sharing projection. |
 | `authority_unavailable` | 409 / 503 (or denied catalog `reason`) | Sharing authority is stale/missing for a non-derived machine, or the responsible manager/store is unreachable. |
 | `ownership_unbound`, `not_owner`, `owner_enrollment_required` | 403 / 409 (or denied catalog `reason`) | Ownership or device-enrollment preconditions are not met. |
+| `share_link_unrecoverable` | 409 | The owner requested `/link` for a share that already has an additional link, and the stored capability could not be recovered. The request leaves both links in place. |
 
 Reachability is checked before node capability so an offline computer reports
 `machine_offline` rather than `node_outdated` or `source_unsupported`, and
@@ -571,12 +646,11 @@ Creation uses that exact policy:
 Future and tools default off; lifetime defaults to 3 days. Only 1, 3, 7 and 30 days
 are accepted. Every later expiry is capped at creation plus 30 days. The capability
 is canonical base64url of a 16-byte opaque roster routing handle plus a CSPRNG
-32-byte secret (64 characters, 256 bits of secret entropy). Only SHA-256 of the
-**complete token** is stored, never the raw token or a recoverable token secret.
+32-byte secret (64 characters, 256 bits of secret entropy).
 An identical committed creation replay returns 409 `creation_already_committed`
 with tokenless metadata; a changed request under the same UUID returns 409
-`idempotency_conflict`. A lost link is recovered by list, revoke and recreate,
-never by token reconstruction or automatic create retries.
+`idempotency_conflict`. After a lost creation response, check the owner list for
+the share and its recoverable URL.
 
 Update preview uses `operation:"update"`, `share_id`, `expected_revision`,
 `expected_content_version`, proposed optional `include_future`, `show_tools`,
@@ -592,6 +666,39 @@ Replacement, tools-on, future-on/reactivation, or expiry extension needs
 `remove_message_ids` and selection replacement are mutually exclusive.
 Policy changes advance revision; public content changes advance content version.
 Revoked and expired capabilities cannot be revived.
+
+### Recover or issue a link
+
+The manager stores the SHA-256 hash of the complete original token in
+`agent_shares.token_hash`. `secondary_token_hash` holds the hash of an optional
+additional token on the same share. `token_sealed` holds the one copyable token
+encrypted with AES-256-GCM using the manager's `secret.key`. The sealing registry
+includes this column for manager key rotation. The manager uses the plaintext
+transiently to issue or recover a link. Stored share headers, bodies, and logs
+exclude plaintext tokens and URLs.
+
+The enrolled owner can receive `public_url` from create, list, detail, update, and
+`/link`. Recovery requires an active, unexpired share, a usable public origin,
+and a decrypted token that matches one of the row's hashes and the current
+routing handle. Other owner subjects, administrators, anonymous callers, and
+system callers cannot recover a URL. Owner responses that carry a URL use
+`Cache-Control: no-store`. Revocation clears `token_sealed` and disables both
+links. Expired shares omit the URL and both links stop serving content.
+
+`/link` requires current sharing authority. It returns a recoverable URL
+idempotently, with `preserved_previous` set to whether an additional token exists.
+Revoked or expired shares return `404 not_found`.
+When recovery fails and `secondary_token_hash` is empty, including for a legacy
+hash-only share, the server can issue one additional token. It stores the new
+hash and ciphertext on that share, preserves the original hash, and returns
+`preserved_previous:true`. Both tokens share the same policy, expiry, and
+revocation lifecycle.
+
+If recovery fails after an additional link was issued, `/link` returns
+`409 share_link_unrecoverable` before changing either stored hash or the
+ciphertext. Public reads use the hashes independently of the ciphertext.
+A retired routing handle or lost sharing authority can still
+prevent either link from resolving.
 
 ## Future publication and public read
 
@@ -622,9 +729,11 @@ GET /api/public/agent-shares/{token}?limit=100&cursor=<opaque>
 ```
 
 Public reads consume prepared Postgres content only. The token selects one original
-manager routing identity, with no fan-out/default fallback. Manager removal retires
-its handle permanently; machine moves and remove/recreate advance assignment
-identity. Every successful public response carries separate private authority
+manager routing identity, with no fan-out/default fallback. The manager hashes the
+presented token, matches either stored hash, and scopes cursors to the presented
+token's hash. Manager removal retires its handle permanently. Moving or
+recreating a machine advances its assignment identity. Every successful public
+response carries separate private authority
 metadata in the bus envelope; the hub verifies it against the current authoritative
 roster and removes it. Moving a machine back does not revive old capabilities.
 Unknown/unavailable authority, invalid token, revoked or expired shares return the
@@ -677,7 +786,8 @@ fixture, never the production database.
 - API5/function authorization: closed admin/CSRF boundary, ordinary enrolled device
   management only, exact anonymous exemption in direct and center dispatch.
 - API6/sensitive flows: preview bound to policy/actor/incarnation/assignment/revisions,
-  one-time capability, hash-only idempotency, no expiry/revoke revival.
+  tokenless creation replay, encrypted owner-only recovery, one additional link
+  per share, and no expiry/revoke revival.
 - API8/configuration: independent HTTP or HTTPS origin, HTTP warning/ack, missing
   public build, strict CSP/security headers on success/error/panic, no app fallback.
 - API9/inventory: explicit manager/node capabilities and honest source denials,

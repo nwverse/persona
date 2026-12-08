@@ -120,7 +120,7 @@ data class AssistantConfig(
      */
     @SerialName("memory_dreaming") val memoryDreaming: Boolean? = null,
     /** Task orchestration policy (`orchestration_policy` on `GET` / `PUT /api/v1/assistant`, #18766):
-     * `guided` (default) or `model_led`; null from a hub before it.
+     * `guided` (conservative default), `model_led` (balanced), or `autonomous` (full autonomy opt-in); null from a hub before it.
      */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
     /** Supervisor scope for ordinary Agents' cards (`agent_card_supervision` on `GET` / `PUT /api/v1/assistant`). */
@@ -186,9 +186,32 @@ data class AssistantConfig(
     @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266): false = queue (default), true = send immediately; null on older hubs. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
+    // High-frequency governance settings (all nullable: omitted by older hubs, hidden when null).
+    @SerialName("readonly_mode") val readonlyMode: String? = null,
+    @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
+    @SerialName("delivery_gate") val deliveryGate: String? = null,
+    @SerialName("done_needs_delivery") val doneNeedsDelivery: Boolean? = null,
+    @SerialName("agent_auto_naming") val agentAutoNaming: Boolean? = null,
+    @SerialName("agent_auto_naming_max") val agentAutoNamingMax: Int? = null,
+    @SerialName("agent_auto_naming_interval_hours") val agentAutoNamingIntervalHours: Int? = null,
+    @SerialName("cache_keepalive") val cacheKeepalive: Boolean? = null,
+    @SerialName("cache_keepalive_minutes") val cacheKeepaliveMinutes: Int? = null,
+    @SerialName("cache_keepalive_max") val cacheKeepaliveMax: Int? = null,
+    @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
+    @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
+    @SerialName("agent_tasks") val agentTasks: Boolean? = null,
+    @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
+    @SerialName("inbox_todo_forward") val inboxTodoForward: Boolean? = null,
+    @SerialName("idle_close_hours") val idleCloseHours: Int? = null,
+    @SerialName("archive_closed_days") val archiveClosedDays: Int? = null,
+    @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
 ) {
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
+
+    /** Delivery gate ("off", "merged", "live"), falling back to legacy `done_needs_delivery` when present. */
+    val effectiveDeliveryGate: String?
+        get() = deliveryGate?.takeIf(String::isNotBlank) ?: doneNeedsDelivery?.let { if (it) "live" else "off" }
 
     /** Whether background knowledge-point topic curation is enabled: on unless turned off, also when omitted. */
     val topicsCurationEnabled: Boolean get() = kbTopics ?: true
@@ -312,8 +335,10 @@ data class AssistantConfigUpdate(
     @SerialName("memory_extension_standing_bytes") val memoryExtensionStandingBytes: StandingMemoryBytes? = null,
     /** Consolidate durable preferences into memory (#18472). */
     @SerialName("memory_dreaming") val memoryDreaming: Boolean? = null,
-    /** Task orchestration policy (`guided` / `model_led`, #18766). */
+    /** Task orchestration policy (`guided` / `model_led` / `autonomous`, #18766). */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
+    /** Explicit owner confirmation flag required by the hub when escalating `orchestration_policy` to `autonomous`. */
+    @SerialName("confirm_autonomous") val confirmAutonomous: Boolean? = null,
     /** Unified Integrations & Extensions toggle (`integrations_v2`, #14802); null leaves the setting unchanged. */
     @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
     /** Optimistic-lock expected current value for `integrations_v2`; serialized only when non-null. */
@@ -354,6 +379,24 @@ data class AssistantConfigUpdate(
     @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
     /** Follow-up behavior while replying (`interject_background`, #3278, #23266); null leaves unchanged. */
     @SerialName("interject_background") val interjectBackground: Boolean? = null,
+    @SerialName("readonly_mode") val readonlyMode: String? = null,
+    @SerialName("start_requested_tasks") val startRequestedTasks: Boolean? = null,
+    @SerialName("delivery_gate") val deliveryGate: String? = null,
+    @SerialName("task_lessons") val taskLessons: Boolean? = null,
+    @SerialName("agent_auto_naming") val agentAutoNaming: Boolean? = null,
+    @SerialName("agent_auto_naming_max") val agentAutoNamingMax: Int? = null,
+    @SerialName("agent_auto_naming_interval_hours") val agentAutoNamingIntervalHours: Int? = null,
+    @SerialName("cache_keepalive") val cacheKeepalive: Boolean? = null,
+    @SerialName("cache_keepalive_minutes") val cacheKeepaliveMinutes: Int? = null,
+    @SerialName("cache_keepalive_max") val cacheKeepaliveMax: Int? = null,
+    @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
+    @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
+    @SerialName("agent_tasks") val agentTasks: Boolean? = null,
+    @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
+    @SerialName("inbox_todo_forward") val inboxTodoForward: Boolean? = null,
+    @SerialName("idle_close_hours") val idleCloseHours: Int? = null,
+    @SerialName("archive_closed_days") val archiveClosedDays: Int? = null,
+    @SerialName("claude_interactive") val claudeInteractive: Boolean? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"
@@ -489,14 +532,16 @@ sealed interface OrchestrationPolicy {
 
     data object Guided : OrchestrationPolicy { override val wire: String = "guided" }
     data object ModelLed : OrchestrationPolicy { override val wire: String = "model_led" }
+    data object Autonomous : OrchestrationPolicy { override val wire: String = "autonomous" }
     data class Unknown(override val wire: String) : OrchestrationPolicy
 
     companion object {
-        val OPTIONS: List<OrchestrationPolicy> = listOf(Guided, ModelLed)
+        val OPTIONS: List<OrchestrationPolicy> = listOf(Guided, ModelLed, Autonomous)
 
         fun fromWire(value: String): OrchestrationPolicy = when (value) {
             Guided.wire -> Guided
             ModelLed.wire -> ModelLed
+            Autonomous.wire -> Autonomous
             else -> Unknown(value)
         }
     }

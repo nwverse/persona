@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"strings"
 	"time"
 
@@ -101,6 +102,10 @@ type closedTasksHost struct{ *Service }
 
 func (h closedTasksHost) ManagerIdentity() string { return h.managerIdentity() }
 
+func (h closedTasksHost) CleanupBackendWorkspace(ctx context.Context, id, op string, force, deleteBranch bool, closedBefore ...time.Time) (*taskworkspace.Record, error) {
+	return h.managedWorkspace().Cleanup(ctx, id, op, force, deleteBranch, closedBefore...)
+}
+
 func (h closedTasksHost) EachTaskFolder(fn func(todo string, closed time.Time, machine, folder string)) {
 	if !h.todosLoaded() {
 		return
@@ -122,6 +127,8 @@ func (h closedTasksHost) EachTaskFolder(fn func(todo string, closed time.Time, m
 type doneTaskAgent struct {
 	todo, machine, session string
 	doneAt                 time.Time
+	// superseded: a later agent of the task took it over before the task was done (tasks_close_superseded.go).
+	superseded bool
 }
 
 // doneTaskAgents are the agents still linked to tasks that are done, except those that count for an open todo now.
@@ -204,6 +211,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 	if !s.todosLoaded() {
 		return
 	}
+	defer s.archiveSupersededTaskAgents(ctx, time.Now()) // the agents a later agent took a task over from (tasks_close_superseded.go)
 	if err := s.loadTaskCloseStops(ctx); err != nil {
 		s.logf("completed task agents: load stop evidence: %v", err)
 		return
@@ -503,7 +511,9 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	if s.sessionActivityReason(ctx, a.machine, a.session, time.Now()) != "" {
 		return
 	}
-	c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
+	if !a.superseded { // the takeover stopped it, not the task's close: its row says what it says
+		c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
+	}
 	rctx := withArchiveSource(ctx, &proto.ArchiveSource{
 		Kind:   proto.ArchiveSourceTaskRetired,
 		Action: proto.ArchiveActionTaskRetired,
