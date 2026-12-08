@@ -80,6 +80,13 @@ type Options struct {
 	origins func(sessionID string) (origin string, ok bool)
 	// startedAt returns when the manager knows the conversation began (Service.titleOf's started time).
 	startedAt func(sessionID string) (time.Time, bool)
+	// placeFacts returns authoritative space coordinates for the ids: map
+	// presence means known, with "" meaning outside every space. leaders has a
+	// key for each direction leader; its value is the bound project slug, which
+	// may be empty.
+	placeFacts func(ctx context.Context, ids []string) (spaces, leaders map[string]string)
+	// places is this Run's resolved copy, consumed by Page.
+	places map[string]conversationPlace
 	// logical resolves physical segments to their logical conversation; sameMachine recognizes an alias of
 	// the logical root's machine. A nil lookup means logical conversations are not configured.
 	logical     LogicalLookup
@@ -103,6 +110,43 @@ func (o Options) Ledgers(isGuest func(ctx context.Context, machine, sessionID st
 func (o Options) Book(origins func(sessionID string) (string, bool), startedAt func(sessionID string) (time.Time, bool)) Options {
 	o.origins, o.startedAt = origins, startedAt
 	return o
+}
+
+// Places is o with the manager's authoritative space and direction-project
+// facts for one conversations read.
+func (o Options) Places(facts func(ctx context.Context, ids []string) (spaces, leaders map[string]string)) Options {
+	o.placeFacts = facts
+	return o
+}
+
+type conversationPlace struct {
+	space      string
+	spaceKnown bool
+	leader     bool
+	project    string
+}
+
+// resolvePlaces asks once for the whole merged page catalog, never per row.
+func (o *Options) resolvePlaces(ctx context.Context, list []proto.Session) {
+	if o.placeFacts == nil {
+		return
+	}
+	ids := make([]string, 0, len(list))
+	for _, c := range list {
+		ids = append(ids, c.SessionID)
+	}
+	spaces, leaders := o.placeFacts(ctx, ids)
+	o.places = make(map[string]conversationPlace, len(ids))
+	for _, id := range ids {
+		p := conversationPlace{}
+		if space, ok := spaces[id]; ok {
+			p.space, p.spaceKnown = space, true
+		}
+		if project, ok := leaders[id]; ok {
+			p.leader, p.project = true, project
+		}
+		o.places[id] = p
+	}
 }
 
 // Logical is o with the manager's logical conversation index. Non-root physical segments are never listed
@@ -280,6 +324,7 @@ func Run(ctx context.Context, o Options, live []proto.Session) assistantwire.Ass
 			}
 		}
 	}
+	o.resolvePlaces(ctx, merged)
 	return Page(o, merged)
 }
 
@@ -391,6 +436,19 @@ func Page(o Options, list []proto.Session) assistantwire.AssistantConversationsR
 			Origin:   c.Origin,
 			Updated:  c.UpdatedAt,
 		}
+		space, project := c.Space, ""
+		if p, ok := o.places[c.SessionID]; ok {
+			if p.spaceKnown {
+				space = p.space
+			}
+			if p.leader {
+				space, project = "", p.project
+			}
+		}
+		if e.Main {
+			space, project = "", ""
+		}
+		e.Space, e.Project = space, project
 		if o.origins != nil {
 			if origin, ok := o.origins(c.SessionID); ok && e.Origin == "" {
 				e.Origin = origin
