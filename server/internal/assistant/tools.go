@@ -113,7 +113,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	}
 
 	if parent, aside, err := s.asideAuthority(ctx, call.MachineID, call.SessionID, ""); err != nil {
-		return proto.TextResult(err.Error(), true)
+		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 	} else if aside {
 		ctx = asideSourceContext(ctx, call.SessionID, parent, call.Name, call.Arguments)
 		call.SessionID = parent
@@ -807,6 +807,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
+		if me, ok := s.session(ctx, machine, self); ok {
+			params["relay_from"] = agentLabel(me) // who wrote it: an outside Claude's inbox names them, not the user (#25790)
+		}
 		inputID := ""
 		if handoff != nil {
 			inputID = handoff.ID
