@@ -1,0 +1,105 @@
+import { useState } from "react";
+import { t } from "../../i18n";
+import { api, enc, errorText } from "../../lib/api";
+import { managerHeaderFor } from "../../lib/manager-choice";
+import { useReadOnlyFile } from "../../lib/panel";
+import { Button, toast } from "../../ui/atoms";
+
+type Choice = "tier" | "launcher";
+type Target = { id: string; label: string };
+
+export function HandoffActions({ todo, machine }: { todo: string; machine?: string }) {
+  const readOnly = useReadOnlyFile();
+  const [choice, setChoice] = useState<Choice>();
+  const [choices, setChoices] = useState<Target[]>([]);
+  const [loadingChoices, setLoadingChoices] = useState(false);
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState("");
+  const [preview, setPreview] = useState("");
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+  if (readOnly) return null;
+
+  const choose = async (next: Choice) => {
+    setChoice(next);
+    setTarget("");
+    setOperation("");
+    setError("");
+    setPreview("");
+    setChoices([]);
+    setLoadingChoices(true);
+    try {
+      const manager = managerHeaderFor(`/todos/${enc(todo)}`);
+      if (next === "tier") {
+        const { modelRoles } = await import("../../lib/model-profiles");
+        const catalog = await modelRoles(manager);
+        setChoices(Object.entries(catalog?.roles ?? {}).map(([id, role]) => ({
+          id, label: `@${role.display_name?.replace(/^@/, "") || id}`,
+        })));
+      } else if (machine) {
+        const { machineLaunchers } = await import("../../lib/launcher-models");
+        const { launchers } = await machineLaunchers(machine, { purpose: "agent.new", manager });
+        setChoices((launchers ?? []).map((launcher) => ({ id: launcher.name, label: launcher.display_name || launcher.name })));
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setLoadingChoices(false);
+    }
+  };
+  const submit = async () => {
+    if (!target || !choice || busy) return;
+    setBusy(true);
+    setError("");
+    const id = operation || crypto.randomUUID();
+    setOperation(id);
+    try {
+      const result = await api<{ handoff?: { summary?: string; delivery_status?: string } }>(`/todos/${enc(todo)}/handoff`, {
+        method: "POST",
+        json: { operation_id: id, [choice]: target, ...(choice === "launcher" && machine && { machine }), ...(!preview && { preview: true }) },
+      });
+      if (preview) {
+        setDone(true);
+        toast(t("chat-engine.handoff_requested"));
+      } else {
+        const summary = result.handoff?.summary;
+        if (!summary) throw new Error(t("chat-engine.handoff_unavailable"));
+        setPreview(summary);
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (done) return <p role="status" className="mt-2 text-label text-ink-2">{t("chat-engine.handoff_requested")}</p>;
+  return (
+    <div className="mt-3 flex flex-col gap-2" data-handoff-actions>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" tone="quiet" disabled={busy || loadingChoices} onClick={() => void choose("tier")}>{t("chat-engine.handoff_choose_role")}</Button>
+        <Button size="sm" tone="quiet" disabled={busy || loadingChoices || !machine} onClick={() => void choose("launcher")}>{t("chat-engine.handoff_choose_engine")}</Button>
+      </div>
+      {choice && (
+        <div className="flex flex-wrap items-center gap-2">
+          <select aria-label={t(choice === "tier" ? "chat-engine.handoff_choose_role" : "chat-engine.handoff_choose_engine")}
+            className="min-w-0 max-w-full rounded-control border border-line-strong bg-page p-2 text-sm text-ink"
+            value={target} disabled={busy || choices.length === 0} onChange={(event) => {
+              setTarget(event.target.value);
+              setPreview("");
+              setOperation("");
+              setError("");
+            }}>
+            <option value="">{t(loadingChoices ? "chat-fulltext.loading" : choices.length ? "chat-engine.handoff_select_target" : "chat-engine.handoff_unavailable")}</option>
+            {choices.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <Button size="sm" disabled={!target || busy} onClick={() => void submit()}>
+            {t(busy ? "chat-fulltext.loading" : preview ? "chat-engine.handoff_confirm" : "chat-engine.handoff_preview")}
+          </Button>
+        </div>
+      )}
+      {preview && <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-label text-ink-2">{preview}</pre>}
+      {error && <p role="alert" className="break-words text-label text-red">{error}</p>}
+    </div>
+  );
+}

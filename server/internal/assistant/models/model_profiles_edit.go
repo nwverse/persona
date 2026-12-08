@@ -242,9 +242,8 @@ func checkModelTiers(tiers map[string]ModelTier, stored []StoredLauncher, agentF
 				return err
 			}
 		}
-		if t.Description = strings.TrimSpace(t.Description); utf8.RuneCountInString(t.Description) > ModelTierAbout ||
-			strings.ContainsAny(t.Description, "\r\n\x00") {
-			return i18n.Err("assistant-model_profiles.err_tier_description", i18n.Args{"tier": name, "max": ModelTierAbout})
+		if err := checkTierText(name, &t); err != nil {
+			return err
 		}
 		tiers[name] = t
 	}
@@ -277,6 +276,21 @@ func candidateWhere(name string, i int) string {
 
 // checkTierCandidate is what one candidate of a tier needs: a launcher Persona can start an Agent on, and the form of
 // its model, effort, speed and permission mode.
+func checkTierText(name string, t *ModelTier) error {
+	if t.Description = strings.TrimSpace(t.Description); utf8.RuneCountInString(t.Description) > ModelTierAbout ||
+		strings.ContainsAny(t.Description, "\r\n\x00") {
+		return i18n.Err("assistant-model_profiles.err_tier_description", i18n.Args{"tier": name, "max": ModelTierAbout})
+	}
+	if t.DisplayName = strings.TrimSpace(t.DisplayName); utf8.RuneCountInString(t.DisplayName) > modelTierNameLimit ||
+		strings.ContainsAny(t.DisplayName, "\r\n\t\x00") {
+		return i18n.Err("assistant-model_profiles.err_role_display_name", i18n.Args{"tier": name, "max": modelTierNameLimit})
+	}
+	if t.Prompt = strings.TrimSpace(t.Prompt); utf8.RuneCountInString(t.Prompt) > modelTierPromptLimit || strings.ContainsRune(t.Prompt, 0) {
+		return i18n.Err("assistant-model_profiles.err_role_prompt", i18n.Args{"tier": name, "max": modelTierPromptLimit})
+	}
+	return nil
+}
+
 func checkTierCandidate(where string, c TierCandidate, stored []StoredLauncher, agentFor func(string, string) string) error {
 	if proto.IsExternalLauncher(c.Launcher) {
 		return i18n.Err("external-adapter.purpose_unsupported")

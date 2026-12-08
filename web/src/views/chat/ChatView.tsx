@@ -1161,10 +1161,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const legacyModel = usePickedModel(conversationKey(mid, sid));
   const assistantLauncher = useStore((s) => assistant ? s.assistant?.launcher : undefined);
   const skillEnvironment = JSON.stringify([session?.launcher, session?.model_pick, session?.pending_switch, session?.source_kind, assistantLauncher]);
+  const collaborationRoles = hubFeatures.includes("model_roles");
   const mention = useMemo(() => ({ cwd: session?.cwd, self: draftKey, files: () => chatFiles(items.current), workspaces: Boolean(assistant),
     repositories: assistant ? skillManager : undefined,
+    roles: collaborationRoles ? skillManager || true as const : undefined,
     skills: { manager: skillManager, session: sid, launcher: assistant ? skillLauncher : undefined, environment: skillEnvironment, agent: !assistant },
-  }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment]);
+  }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment, collaborationRoles]);
   const reviewSource = useMemo(() => ({ sid: session?.session_id, assistant: Boolean(assistant) }), [session?.session_id, assistant]);
 
   // a sent message stays as a "sending" bubble until the transcript has it (lib/echo.ts): an item the hub tied to it

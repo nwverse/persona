@@ -180,6 +180,7 @@ func (c *Component) modelProfileSwitchLocked(ctx context.Context, id string, by 
 		writes[LaunchersManagedKey] = persistedLaunchers(stored)
 	}
 	state.Active, state.At, state.By = id, now, by
+	state.RoleRevision++
 	state.pushRollback(*image)
 	state.record(ModelProfileEvent{At: now, Action: "switch", From: sw.From, To: id, By: by, Changed: sw.Changed})
 	writes[ModelProfileStateKey] = state
@@ -325,6 +326,7 @@ func (c *Component) modelProfileRollbackLocked(ctx context.Context, targetID str
 		return sw, false, nil
 	}
 	state.Active, state.At, state.By = prev.Profile, now, by
+	state.RoleRevision++
 	if remaining := slices.Clone(stack[:idx]); len(remaining) > 0 {
 		state.SetRollbacks(remaining)
 	} else {

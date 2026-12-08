@@ -27,5 +27,9 @@
   "engine_switched": "已从 {from} 切换到 {to}",
   "engine_handoff_view": "查看交接内容",
   "engine_continued": "已通过摘要继续",
-  "engine_resumed": "已恢复原会话"
+  "engine_resumed": "已恢复原会话",
+  "background_failed": "后台处理已停止",
+  "collaborator": "协作角色",
+  "compact_handoff": "精简交接",
+  "collaboration_trace": "启动详情"
 }

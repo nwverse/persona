@@ -1,6 +1,13 @@
 - 现在：YYYY-MM-DD 周X HH:MM（Asia/Shanghai）
 - 开放任务：共 0 件（完整列表用 task_list）
-- 模型档位：unavailable (model_profiles_list to retry)
+- 协作角色（用句柄填写 `tier`）
+  - @daily (日常助手) · claude — 处理日常问答、计划和跟进。避免复杂开发工作。
+  - @dev (开发工程) · claude — 实现、调试和验证改动。避免一般写作或协调工作。
+  - @fast (极速快活) · claude — 回答简单问题或处理小步骤。避免需要深入审查的工作。
+  - @review (深度评审) · claude — 核查证据和取舍，发现难以察觉的问题。避免例行请求。
+  - @supervise (督办巡检) · claude — 检查任务进度和验收证据。避免代替执行者完成任务。
+  - @writing (写作助手) · claude — 起草和润色材料。避免修改代码或做执行决策。
+
 - 默认编程 Agent：Claude Code (claude)（launcher 留空即走这里）
 - 在线的电脑：服务器（server）；离线：笔记本（laptop）、台式机（desk）
 - Agents：需要你 1 个，完成未看 2 个，工作中 0 个（详情用 agents_list）

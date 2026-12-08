@@ -53,7 +53,22 @@ const HISTORY_GAP_MS = 30 * 60 * 1000;
 const AGENT_TOOLS = new Set(["Task", "Agent"]);
 const PLAN_TOOLS = new Set(["TodoWrite"]);
 
-export const isAgentStep = (s: Step): boolean => s.kind === "tool" && AGENT_TOOLS.has(s.use.tool_name ?? "");
+export function collaborationHandle(use: Item): string | undefined {
+  const args = use.tool_input;
+  const tool = use.tool_name ?? "";
+  if (/(?:^|__)task_spawn$/.test(tool)) return roleHandle(args?.tier) ?? "";
+  if (/(?:^|__)agent_start$/.test(tool)) return roleHandle(args?.tier);
+  if (/(?:^|__)task_plan$/.test(tool) && Array.isArray(args?.tasks) && args.tasks.length === 1) {
+    return roleHandle(args.tasks[0]?.tier);
+  }
+}
+
+function roleHandle(value: unknown): string | undefined {
+  return typeof value === "string" && /^@?[a-z0-9_-]+$/.test(value) ? value.replace(/^@/, "") : undefined;
+}
+
+export const isAgentStep = (s: Step): boolean =>
+  s.kind === "tool" && (AGENT_TOOLS.has(s.use.tool_name ?? "") || collaborationHandle(s.use) !== undefined);
 export const isPlanStep = (s: Step): boolean => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
 /** Claude Code's Workflow call (#3434): its run's card where the hub lists the run, else the row it always was. */
 export const isWorkflowStep = (s: Step): s is ToolStep => s.kind === "tool" && s.use.tool_name === "Workflow";

@@ -14,6 +14,10 @@ export interface EngineSwitch {
   from: string;
   to: string;
   model?: string;
+  handoffId?: string;
+  todoId?: string;
+  fromTier?: string;
+  toTier?: string;
   resumed: boolean;
   text: string;
 }
@@ -29,6 +33,12 @@ export function engineSwitchOf(c: { kind: string; text: string; attrs?: Record<s
   const a = c.attrs ?? {};
   const from = a.from?.trim() ?? "";
   const to = a.to?.trim() ?? "";
+  if (a.handoff_id && a.todo_id && from && to) {
+    return {
+      from, to, model: a.model?.trim() || undefined, resumed: false, text: c.text,
+      handoffId: a.handoff_id, todoId: a.todo_id, fromTier: a.from_tier, toTier: a.to_tier,
+    };
+  }
   if (from === to || !ENGINES.includes(from) || !ENGINES.includes(to)) return undefined;
   return { from, to, model: a.model?.trim() || undefined, resumed: a.resumed === "1", text: c.text };
 }

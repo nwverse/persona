@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -117,6 +118,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	open, total := s.snapshotOpenTodos(ctx, web)
 	snapshot := prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String(), NoPhone: true, TasksKernel: cfg.tasksKernelOn(),
 		Tasks: s.snapshotTasksIncludingRecent(ctx, web, false), OpenTodos: open, OpenTodosTotal: total, OpenTodosLoaded: open != nil}
+	s.addSnapshotRoles(ctx, &snapshot)
 	if s.isMain(ctx, session) {
 		s.addSourceSyncToSnapshot(ctx, &snapshot)
 	}
@@ -220,8 +222,11 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if main && !background {
 		s.addSourceSyncToSnapshot(ctx, &out)
 	}
-	if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
-		out.ModelProfile.Lookup = lookup()
+	s.addSnapshotRoles(ctx, &out)
+	if len(out.Roles) == 0 {
+		if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
+			out.ModelProfile.Lookup = lookup()
+		}
 	}
 	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
 	// The recently notified list is read live (the cached snapshot may be 45 s behind), from the log's in-memory view
@@ -243,6 +248,32 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		out = backgroundSnapshot(out)
 	}
 	return fitSnapshotWithin(out, autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev
+}
+
+func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
+	profile, err := s.models().RoleSnapshot(ctx)
+	if err != nil || profile == nil {
+		return
+	}
+	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.ModelProfile = nil
+	if profile.ID != "" {
+		out.ModelProfile = &prompts.SnapshotProfile{ID: profile.ID, Name: profile.Name, Gone: profile.Name == ""}
+	}
+	out.Roles = make([]prompts.SnapshotRole, 0, len(profile.Tiers))
+	for _, handle := range slices.Sorted(maps.Keys(profile.Tiers)) {
+		tier := profile.Tiers[handle]
+		binding := tier.First()
+		display := clip(oneLine(tier.DisplayName), 36)
+		if strings.EqualFold(display, handle) {
+			display = ""
+		}
+		out.Roles = append(out.Roles, prompts.SnapshotRole{
+			Handle: handle, Name: display, Description: clip(oneLine(tier.Description), 100),
+			Launcher: clip(oneLine(binding.Launcher), 32), Model: clip(oneLine(binding.Model), 44),
+			Effort: binding.Effort, Speed: binding.Speed,
+		})
+	}
 }
 
 // defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored

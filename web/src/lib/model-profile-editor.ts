@@ -63,6 +63,10 @@ export interface TierDraftEntry {
   originalName?: string;
   name: string;
   description: string;
+  displayName?: string;
+  prompt?: string;
+  host?: string;
+  candidatePolicy?: string;
   /** Read-only aliases preserved across round-trips. */
   aliases?: string[];
   candidates: CandidateDraftEntry[];
@@ -139,6 +143,10 @@ export function profileToDraft(profile: ModelProfile, catalogPurposeIds?: readon
         originalName: name,
         name,
         description: tier.description ?? "",
+        displayName: tier.display_name,
+        prompt: tier.prompt,
+        host: tier.host,
+        candidatePolicy: tier.candidate_policy,
         aliases: tier.aliases?.length ? [...tier.aliases] : undefined,
         candidates: sourceCandidates.map((c, ci) => ({
           key: `tier-${index}-${name}-cand-${ci}`,
@@ -431,6 +439,10 @@ export function draftToProfileInput(draft: ProfileDraft, revision: number): Mode
     if (primary.speed) out.speed = primary.speed;
     const description = entry.description.trim();
     if (description) out.description = description;
+    if (entry.displayName) out.display_name = entry.displayName;
+    if (entry.prompt) out.prompt = entry.prompt;
+    if (entry.host !== undefined) out.host = entry.host;
+    if (entry.candidatePolicy) out.candidate_policy = entry.candidatePolicy;
     // State `candidates` when there is more than one or the submitted tier name was listed with candidates by the hub,
     // so cutting a tier down to one (including delete-and-recreate or name swaps) sends `[the one]` rather than the
     // flat-only shape that causes the hub to keep stored candidates. Never emit `[]`.

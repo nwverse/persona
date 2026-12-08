@@ -30,16 +30,18 @@ export function EngineSwitchDivider({ sw, id, item, mid, sid }: { sw: EngineSwit
   const { scope } = useChatContext();
   const [open, setOpen] = useExpanded(`${scope}engine-switch:${id}`);
   const panel = useId();
-  const label = engineSwitchLabel(sw);
+  const label = sw.handoffId
+    ? [sw.fromTier ? `@${sw.fromTier}` : agentName(sw.from), sw.toTier ? `@${sw.toTier}` : agentName(sw.to)].join(" → ")
+    : engineSwitchLabel(sw);
   const model = sw.model ? replyModelName(sw.model) : "";
-  const badge = t(sw.resumed ? "chat-lines.engine_resumed" : "chat-lines.engine_continued");
-  const has = Boolean(sw.text.trim());
+  const badge = t(sw.handoffId ? "chat-lines.compact_handoff" : sw.resumed ? "chat-lines.engine_resumed" : "chat-lines.engine_continued");
+  const has = Boolean(sw.handoffId || sw.text.trim());
   const [HandoffPanel, setPanel] = useState<Panel | undefined>(() => loadedPanel);
   const fetchPanel = () => void loadPanel().then((p) => setPanel(() => p)).catch(() => {}); // a failed load tries again on the next press
   useEffect(() => {
-    if (has && !HandoffPanel) fetchPanel();
+    if (has && !sw.handoffId && !HandoffPanel) fetchPanel();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [has, HandoffPanel]);
+  }, [has, sw.handoffId, HandoffPanel]);
   // Too narrow for all of it (a long model id): the model and the badge give up their room, the words saying what
   // happened keep theirs (cut only past the chip's whole width). A phone's column has room for less: the engines as the
   // model change divider names models ("Claude Code → Codex") and the badge, no model, the hairlines and gaps narrower.
@@ -47,7 +49,7 @@ export function EngineSwitchDivider({ sw, id, item, mid, sid }: { sw: EngineSwit
     <>
       <Icon name="arrowLeftRight" size={12} className="shrink-0" />
       <span className="max-w-full min-w-0 shrink-0 truncate max-sm:hidden">{label}</span>
-      <span className="max-w-full min-w-0 shrink-0 truncate sm:hidden">{`${agentName(sw.from)} → ${agentName(sw.to)}`}</span>
+      <span className="max-w-full min-w-0 shrink-0 truncate sm:hidden">{sw.handoffId ? label : `${agentName(sw.from)} → ${agentName(sw.to)}`}</span>
       {model && (
         <>
           <span aria-hidden className="shrink-0 opacity-50 max-sm:hidden">·</span>

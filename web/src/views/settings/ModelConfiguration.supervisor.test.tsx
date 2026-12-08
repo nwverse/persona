@@ -11,8 +11,9 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: { children: (id: string) => unknown }) => children("assistant") }));
-vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: (select: (s: { machines: []; features: [] }) => unknown) => select({ machines: [], features: [] }) }));
+const { flags } = vi.hoisted(() => ({ flags: { features: [] as string[] } }));
+vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged }: { onChanged: () => void }) => <button data-testid="profiles" onClick={onChanged} /> }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: { machines: []; features: string[] }) => unknown) => select({ machines: [], features: flags.features }) }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
@@ -29,6 +30,9 @@ const supervise: ModelPurpose = { ...base, id: "assistant.supervise", category_i
 /** What the hub does with the purpose: answers it by id (as built, #4927), also lists it, or has none (an older hub). */
 let mode: "detail" | "listed" | "described" | "used" | "none" | "failing";
 let patches: Record<string, unknown>[];
+let rolesRevision: number;
+let roleModel: string;
+let roleWrites: Record<string, unknown>[];
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const DESCRIPTIONS: Record<string, string> = {
   assistant: "Talks with you, splits work into tasks and hands them out.",
@@ -46,11 +50,24 @@ const hub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respon
   const path = String(input).split("?")[0];
   if (init?.method === "PATCH") {
     patches.push(JSON.parse(String(init.body)));
+    roleModel = "purpose-edited-model";
+    rolesRevision++;
     return json({ purpose: { ...supervise, override: { model: "small-model" }, effective: { ...supervise.effective, model: "small-model" }, revision: 2 }, providers });
   }
   // a hub since #5806 lists the row last among its own purposes, each with its description since #5086
   if (path.endsWith("/model-config")) return json({ purposes: mode === "listed" ? [main, agents, supervise] : mode === "used" ? [{ ...main, usage }, { ...agents, usage: cleanUsage }, supervise] : mode === "described" ? [described(main), described(agents), described(supervise)] : [main, agents], providers });
   if (path.endsWith("/purposes/assistant.supervise")) return mode === "none" ? json({ error: "not found" }, 404) : mode === "failing" ? json({ error: "hub busy" }, 503) : json({ purpose: supervise, providers });
+  if (path.endsWith("/model-roles") || path.endsWith("/model-roles/supervise")) {
+    if (init?.method === "PUT") {
+      roleWrites.push(JSON.parse(String(init.body)));
+      roleModel = "restored-default";
+      rolesRevision++;
+    }
+    return json({ revision: rolesRevision, roles: {
+      supervise: { launcher: "default", model: roleModel, built_in: true, display_name: "Supervise" },
+      review: { launcher: "default", model: "review-model", description: "Review critical tasks" },
+    } });
+  }
   if (path.endsWith("/models")) return json({ error: "unavailable" }, 404);
   throw new Error(`Unexpected request: ${path}`);
 };
@@ -75,7 +92,11 @@ async function render() {
 beforeEach(async () => {
   await initI18n("en");
   mode = "detail";
+  flags.features = [];
   patches = [];
+  roleWrites = [];
+  rolesRevision = 5;
+  roleModel = "role-initial-model";
   vi.stubGlobal("fetch", vi.fn(hub));
   host = document.createElement("div");
   document.body.append(host);
@@ -89,6 +110,41 @@ afterEach(async () => {
 });
 
 describe("the background supervisor's model purpose (#5082)", () => {
+  it("places live collaboration roles in By purpose and refreshes them after purpose or profile edits", async () => {
+    flags.features = ["model_roles"];
+    mode = "listed";
+    await render();
+    const card = host.querySelector('[data-testid="collaboration-roles-card"]')!;
+    expect(card.previousElementSibling?.getAttribute("data-testid")).toBe("model-effective-overview");
+    expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
+    expect(card.textContent).toContain("Linked to background supervision");
+    expect(card.textContent).toContain("role-initial-model");
+
+    await act(async () => [...rows()[1].querySelectorAll("button")].find((b) => b.textContent?.includes("Background supervisor"))!.click());
+    await flush();
+    await act(async () => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Save")?.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flush();
+    expect(card.textContent).toContain("purpose-edited-model");
+
+    roleModel = "profile-applied-model";
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="profiles"]')!.click());
+    await flush();
+    expect(card.textContent).toContain("profile-applied-model");
+
+    await act(async () => {
+      card.querySelector<HTMLButtonElement>('[data-testid="collaboration-role-supervise"]')!.click();
+      await vi.dynamicImportSettled();
+    });
+    const editor = document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
+    expect(editor.querySelector("input")?.disabled).toBe(true);
+    expect(editor.closest('[role="dialog"]')?.textContent).not.toContain("Delete role");
+    await act(async () => editor.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites).toEqual([{ revision: 6, launcher: "", inherit: true, display_name: "Supervise" }]);
+    expect(card.textContent).toContain("restored-default");
+  });
+
   it("is the row after Main chat, in its group, following it, with what it is for", async () => {
     await render();
     expect(rows().map((r) => r.dataset.modelPurpose)).toEqual(["assistant", "assistant.supervise", "agent.new"]);

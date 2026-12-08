@@ -40,6 +40,8 @@ type ModelRecord struct {
 	Binding  assistantwire.ModelBinding `json:"binding"`
 	// Candidates: an extension's purpose only, what the user decided about its candidate models (model_candidates.go).
 	Candidates *CandidateSetting `json:"candidates,omitempty"`
+	// Role holds the supplementary fields of assistant.supervise. Its launch binding is Binding above.
+	Role *supervisionRole `json:"role,omitempty"`
 }
 
 // ModelProvider is one provider as Settings › Model configuration offers it: never its key.
@@ -427,7 +429,7 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		return i18n.Err("assistant-models.err_no_database")
 	}
 	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates}
-	if !setCandidates && isExtensionPurpose(id) { // a binding change keeps what the user decided about candidates
+	if id == PurposeSupervise || !setCandidates && isExtensionPurpose(id) {
 		var old ModelRecord
 		if _, err := st.Setting(ctx, ModelRecordKey(id), &old); err != nil {
 			return err
@@ -435,7 +437,19 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		if old.Revision != revision {
 			return ErrModelConflict
 		}
-		r.Candidates = old.Candidates
+		if id == PurposeSupervise {
+			if old.Role != nil {
+				role := *old.Role
+				if b == (assistantwire.ModelBinding{}) {
+					role.Speed, role.Fallbacks = "", nil
+				} else if b.Provider != old.Binding.Provider {
+					role.Speed = ""
+				}
+				r.Role = &role
+			}
+		} else {
+			r.Candidates = old.Candidates // keep what the user decided about candidates
+		}
 	}
 	if cas, ok := st.(interface {
 		CompareSetting(context.Context, string, int64, any) (bool, error)

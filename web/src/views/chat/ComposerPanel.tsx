@@ -16,6 +16,7 @@ import type { FsListing } from "../../lib/files";
 import { displayTitle } from "../../lib/mentions";
 import { browseTarget, byPrefix, nameMatches, otherSessions, pageSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
 import type { RepositoryMentionRow } from "../../lib/mentions-repositories";
+import type { ModelRoles } from "../../lib/model-profiles";
 import { modeTitle } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import type { Workspace } from "../../lib/workspace-board";
@@ -23,6 +24,7 @@ import { useStore } from "../../lib/store";
 import { useCloseOnBack } from "../../lib/back-close";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
+import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
 import { matchingSkills, type MentionSkill, type SkillSource } from "../../lib/skill-mentions";
@@ -106,12 +108,15 @@ export interface MentionSource {
   workspaces?: boolean;
   /** Offer the assistant's bound repositories (GET /assistant/repositories); string names the manager for X-Persona-Manager. */
   repositories?: string | boolean;
+  /** Collaboration roles from the conversation's assistant manager. */
+  roles?: string | true;
   /** Execution catalog. Ordinary Agents use session-owned facts; environment changes invalidate visible rows. */
   skills?: SkillSource;
 }
 
 export type MentionRow =
   | { kind: "skill"; id: string; skill: MentionSkill }
+  | { kind: "role"; id: string; handle: string; name: string; detail: string }
   | { kind: "file"; id: string; name: string; detail: string; insert: string; dir: boolean }
   | { kind: "workspace"; id: string; name: string; detail: string; workspace: Workspace; toContext: () => { title: string; url: string; text: string; attrs: Record<string, string> } }
   | RepositoryMentionRow
@@ -264,7 +269,9 @@ function useMentionRowsCore(
     }
     // A large skill inventory must not crowd the existing resource groups out of the empty panel.
     const matches: MentionRow[] = matchingSkills(skills ?? [], q).map(skill => ({ kind: "skill", id: `skill:${skill.id}`, skill }));
-    return [...matches, ...(q.trim() ? out : firstOfEach(out)).slice(0, MAX_ROWS)];
+    const roleRows = out.filter((row) => row.kind === "role");
+    const resources = out.filter((row) => row.kind !== "role");
+    return [...roleRows, ...matches, ...(q.trim() ? resources : firstOfEach(resources)).slice(0, MAX_ROWS)];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, source, listing, candidateSessions, cwd, files, assistant, skills]);
 
@@ -305,6 +312,44 @@ function firstOfEach(rows: MentionRow[]): MentionRow[] {
 }
 
 export function ComposerPanel(props: ComposerPanelProps) {
+  if (props.rows === undefined && props.source?.roles) {
+    return <RoleMentionRows {...props} manager={props.source.roles === true ? undefined : props.source.roles} />;
+  }
+  return <ComposerPanelWithRoles {...props} />;
+}
+
+function RoleMentionRows({ manager, assistant: surrounding, ...props }: ComposerPanelProps & { manager?: string }) {
+  const [result, setResult] = useState<{ manager?: string; data: ModelRoles | null }>();
+  useEffect(() => {
+    const request = new AbortController();
+    void import("../../lib/model-profiles")
+      .then((m) => m.modelRoles(manager, { signal: request.signal }))
+      .then((data) => { if (!request.signal.aborted) setResult({ manager, data }); })
+      .catch(() => { if (!request.signal.aborted) setResult({ manager, data: null }); });
+    return () => request.abort();
+  }, [manager]);
+  const active = result?.manager === manager ? result : undefined;
+  const assistant = useMemo<AssistantMentions>(() => ({
+    ...surrounding,
+    rows: (query) => {
+      const key = query.trim().toLowerCase();
+      const roles: MentionRow[] = [];
+      for (const [handle, role] of Object.entries(active?.data?.roles ?? {})) {
+        const display = role.display_name?.replace(/^@/, "");
+        if (key && !handle.includes(key) && !display?.toLowerCase().includes(key)) continue;
+        roles.push({
+          kind: "role", id: `role:${handle}`, handle, name: `@${display || handle}`,
+          detail: display && display !== handle ? handle : role.description ?? "",
+        });
+      }
+      return [...roles, ...(surrounding?.rows(query) ?? [])];
+    },
+    loading: !active || Boolean(surrounding?.loading),
+  }), [active, surrounding]);
+  return <ComposerPanelWithRoles {...props} assistant={assistant} />;
+}
+
+function ComposerPanelWithRoles(props: ComposerPanelProps) {
   if (props.rows === undefined && props.skillCatalog === undefined && Boolean(props.source?.skills)) {
     return <DefaultSkillCatalogBridge {...props} />;
   }
@@ -516,7 +561,7 @@ function ComposerPanelView({
 
   const group = (e: Entry) => {
     if (e.kind === "action") return t("chat-composerpanel.add");
-    return t(({ skill: "chat-composerpanel.skills", file: "chat-composerpanel.files",
+    return t(({ skill: "chat-composerpanel.skills", role: "chat-composerpanel.roles", file: "chat-composerpanel.files",
       session: "chat-composerpanel.sessions", workspace: "chat-composerpanel.workspaces",
       repository: "chat-composerpanel.repositories" } as const)[e.row.kind]);
   };
@@ -540,8 +585,8 @@ function ComposerPanelView({
           if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
           else common.onClick?.(event);
         }}>
-        <Icon name={r.kind === "session" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
-        <span className="min-w-0 flex-1 truncate">{r.name}</span>
+        <Icon name={r.kind === "role" ? "sparkles" : r.kind === "session" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+        <span className={cx("min-w-0 flex-1 truncate", r.kind === "role" && "text-accent-ink")}>{r.name}</span>
         {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-[12px] text-ink-3">{r.detail}</span>}
         {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
       </button>

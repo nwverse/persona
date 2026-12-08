@@ -258,6 +258,50 @@ func TestTaskSpawnDoesNotElevatePermissions(t *testing.T) {
 	}
 }
 
+func TestTaskSpawnUsesRoleAndKeepsCallerAuthority(t *testing.T) {
+	store := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
+	s, f, _ := spawnFixtureOn(t, "claude", "plan", store)
+	ctx := context.Background()
+	f.mu.Lock()
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Agent: "codex"})
+	f.mu.Unlock()
+	if err := store.PutSetting(ctx, "model_tiers", map[string]any{"tiers": map[string]models.ModelTier{
+		"specialist": {Launcher: "codex", DisplayName: "Evidenced review", Prompt: "Include the evidence.", PermissionMode: "bypassPermissions"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.taskSpawn(ctx, "box", "s1", json.RawMessage(`{"title":"Review","prompt":"Check the report.","tier":"@specialist","effort":"high"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt struct {
+		Session string                           `json:"session_id"`
+		Launch  assistantwire.ResolvedLaunchWire `json:"launch"`
+	}
+	if err := json.Unmarshal([]byte(reply), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	starts := startsOf(f)
+	start := starts[len(starts)-1]
+	if start["launcher"] != "codex" || start["permission_mode"] != "plan" || start["cwd"] != "/code/app" {
+		t.Fatalf("role dispatch did not preserve the parent's authority and directory: %+v", start)
+	}
+	prompt, _ := start["prompt"].(string)
+	if !strings.Contains(prompt, "Include the evidence.\n\nCheck the report.") {
+		t.Fatalf("role instruction missing or out of order in %q", prompt)
+	}
+	if receipt.Session != "s2" || receipt.Launch.Preset != "specialist" || receipt.Launch.RequestedPreset != "specialist" ||
+		receipt.Launch.LegacyLauncher != "codex" || receipt.Launch.Effort != "high" {
+		t.Fatalf("unexpected dispatch receipt: %s", reply)
+	}
+	if _, err := s.taskSpawn(ctx, "box", "s1", json.RawMessage(`{"title":"Review","prompt":"Check the report.","tier":"unknown-role"}`)); err == nil {
+		t.Fatal("an unknown collaboration role started a child")
+	}
+	if len(startsOf(f)) != len(starts) {
+		t.Fatal("a refused role reached the launcher")
+	}
+}
+
 // A child task_spawn starts takes the model of its parent's original assignment while the parent still runs on that
 // assignment's launcher (named, or the default one); a parent switched to another launcher, or one that is no agent of
 // the assignment (spawned itself), passes on the model it reports.
@@ -540,7 +584,7 @@ func TestTaskSpawnAmbiguousContinuationAssignmentStaysReadOnly(t *testing.T) {
 
 func TestTaskSpawnAllowsLegacyWorkTrust(t *testing.T) {
 	s, f, _ := spawnFixture(t, "codex", "plan")
-	f.hello.Assistant.WorkMachines = []string{"box"}
+	f.setHello(func(h *Hello) { h.Assistant.WorkMachines = []string{"box"} })
 	delegationMachineTrust(t, s, "box", "work")
 	s.devs.(*fleetDevs).setSessions("box", f.sessions["box"])
 	ctx := context.Background()

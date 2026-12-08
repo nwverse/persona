@@ -78,6 +78,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
 });
 
 describe("EngineHandoffPanel with controlled props", () => {
@@ -675,4 +676,35 @@ describe("EngineHandoffPanel default compatibility", () => {
     expect(fullButton()).toBeNull();
     expect(mocks.fullItem).not.toHaveBeenCalled();
   });
+});
+
+it("loads the handoff computer's eligible launchers independently of the role catalog", async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url.endsWith("/todos/task-example/handoffs")) {
+      return Response.json({ handoffs: [{ id: "handoff-example", summary: HANDOFF, target_machine: "task-computer" }] });
+    }
+    if (url.endsWith("/machines/task-computer/launchers?purpose=agent.new")) {
+      return Response.json({ launchers: [{ name: "primary" }, { name: "alternate", display_name: "Alternate runtime" }] });
+    }
+    if (url.endsWith("/model-roles")) {
+      return Response.json({ roles: { daily: { display_name: "Everyday helper", launcher: "primary" } } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  await mount({ sw: { ...makeSwitch(), handoffId: "handoff-example", todoId: "task-example" }, mid: "view-computer" });
+  const urls = () => fetchMock.mock.calls.map(([url]) => url);
+  const openChoice = (key: "handoff_choose_engine" | "handoff_choose_role", expectedPath: string) =>
+    act(async () => {
+      Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t(`chat-engine.${key}`))!.click();
+      await vi.waitFor(() => expect(urls()).toEqual(expect.arrayContaining([expect.stringContaining(expectedPath)])));
+    });
+  const options = () => Array.from(host.querySelectorAll("select option")).slice(1).map((option) => option.textContent);
+  expect(urls()).toEqual([expect.stringContaining("/todos/task-example/handoffs")]);
+  await openChoice("handoff_choose_engine", "/machines/task-computer/launchers?purpose=agent.new");
+  expect(options()).toContain("Alternate runtime");
+  expect(urls().some((url) => url.includes("/model-roles"))).toBe(false);
+  await openChoice("handoff_choose_role", "/model-roles");
+  expect(options()).toEqual(["@Everyday helper"]);
+  expect(urls().filter((url) => url.includes("/machines/"))).toEqual([expect.stringContaining("/machines/task-computer/launchers?purpose=agent.new")]);
 });

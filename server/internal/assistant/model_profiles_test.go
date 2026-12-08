@@ -67,14 +67,15 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 				t.Fatalf("capture lost launcher field %s", field.Name)
 			}
 		}
-		// Core is the main chat's choice and dev the Agents'.
-		core, dev := p.Tiers["core"], p.Tiers["dev"]
-		if core.Description == "" || dev.Description == "" || len(p.Tiers) != 2 {
+		// Daily follows Main chat and dev follows New Agents.
+		core, dev := p.Tiers["daily"], p.Tiers["dev"]
+		if core.Description == "" || dev.Description == "" || len(p.Tiers) != 5 {
 			t.Fatalf("captured tiers lack descriptions: %+v", p.Tiers)
 		}
 		core.Description, dev.Description = "", ""
+		core.DisplayName, dev.DisplayName = "", ""
 		// Each answers to its older name too, as a migrated one does (#15010).
-		if !core.Equal(models.ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"strong"}}) ||
+		if !core.Equal(models.ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"core", "strong"}}) ||
 			!dev.Equal(models.ModelTier{Launcher: "current", Model: "test-agents", Aliases: []string{"standard"}}) {
 			t.Fatalf("tiers are not the current configuration: %+v", p.Tiers)
 		}
@@ -92,7 +93,7 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 	profilesOf(t, s)
 	requireProfileStoreUnchanged(t, st.memStore, before, puts)
 
-	// Capture changes only the selected profile, retaining its existing tier definitions.
+	// Capture copies live roles into the selected profile.
 	if err := st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 4,
 		Binding: ModelBinding{Provider: "launcher.current", Model: "test-later", ConfigDir: models.AssistantConfigDirLegacy}}); err != nil {
 		t.Fatal(err)
@@ -110,7 +111,7 @@ func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
 	}
 	v = profilesOf(t, s)
 	if v.Profiles[0].Purposes["assistant"].Model != "test-later" ||
-		!reflect.DeepEqual(v.Profiles[0].Tiers, customTiers) || v.Profiles[1].Purposes["assistant"].Model != "test-chat" || v.Active != "" {
+		v.Profiles[0].Tiers["daily"].Model != "test-later" || v.Profiles[0].Tiers["custom"].Launcher != "" || v.Profiles[1].Purposes["assistant"].Model != "test-chat" || v.Active != "" {
 		t.Fatalf("capture applied or overwrote other profile data: %+v", v)
 	}
 	if got, err := s.models().ModelRecord(ctx, "assistant"); err != nil || got.Binding.Model != "test-later" || got.Revision != 4 {
@@ -876,10 +877,10 @@ func TestModelProfilesViewReadsEachRecordOnce(t *testing.T) {
 		t.Fatalf("changes = %v, %v", v.Profiles[0].Changes, v.Profiles[1].Changes)
 	}
 
-	// An explicit capture reads every record once (inbox.triage twice more for the delegation and translation defaults).
+	// Capture shares read-through settings across model purpose and role resolution.
 	s, _, st = modelService(t)
 	counter = countRecordReads(s, st)
-	capture := map[string]int{"assistant": 1, "agent.new": 1, "kb": 1, "inbox.triage": 3, "agent.delegate": 1, "translate": 1}
+	capture := map[string]int{"assistant": 1, "agent.new": 1, "kb": 1, "inbox.triage": 1, "agent.delegate": 1, "translate": 1}
 	if _, _, _, err := s.models().CaptureModels(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1575,7 +1576,7 @@ func TestLegacyTierModelBlocksNothing(t *testing.T) {
 		}
 	}
 	_, _, tiers, err := s.models().CaptureModels(ctx)
-	if err != nil || len(tiers) != 2 || tiers["core"].Model != "" || tiers["dev"].Model != "" {
+	if err != nil || len(tiers) != 5 || tiers["daily"].Model != "" || tiers["dev"].Model != "" {
 		t.Fatalf("unexpected captured tiers: %+v, %v", tiers, err)
 	}
 	old := map[string]models.ModelTier{"strong": {Launcher: "claude", Model: "old+model"}, "standard": {Launcher: "claude", Model: "old+model"}}
@@ -1603,20 +1604,26 @@ func TestLegacyTierModelBlocksNothing(t *testing.T) {
 	}
 }
 
-func TestProfileSettingsRequireSavedProfiles(t *testing.T) {
+func TestProfileSettingsRequireSavedProfilesForProfileEdits(t *testing.T) {
 	s, f, store := modelService(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	before, puts := profileStoreSnapshot(store.memStore)
-	for _, get := range []func(context.Context) (string, error){s.getModelTiers, s.getModelProfileBindings} {
-		if _, err := get(ctx); !errors.Is(err, models.ErrModelProfileEmpty) {
-			t.Fatalf("reading profile settings: %v", err)
-		}
+	if _, err := s.getModelProfileBindings(ctx); !errors.Is(err, models.ErrModelProfileEmpty) {
+		t.Fatalf("reading profile bindings: %v", err)
+	}
+	roles, err := s.getModelTiers(ctx)
+	if err != nil || !strings.Contains(roles, "@dev") || !strings.Contains(roles, "@supervise") {
+		t.Fatalf("reading standalone roles: %q, %v", roles, err)
+	}
+	proposal, err := s.setModelTiers(ctx, json.RawMessage(`{"tier":"daily","description":"Use for planning and reminders."}`))
+	if err != nil || proposal == nil || proposal.apply == nil {
+		t.Fatalf("preparing a standalone tier edit: %+v, %v", proposal, err)
 	}
 	for _, set := range []struct {
 		apply func(context.Context, json.RawMessage) (*ownChange, error)
 		value string
 	}{
-		{s.setModelTiers, `{"tier":"dev","launcher":"missing"}`},
+		{s.setModelTiers, `{"tier":"dev","launcher":"claude","profiles":["performance"]}`},
 		{s.setModelProfileBindings, `{"profile":"performance","purposes":{"agent.new":{}}}`},
 	} {
 		if _, err := set.apply(ctx, json.RawMessage(set.value)); !errors.Is(err, models.ErrModelProfileEmpty) {

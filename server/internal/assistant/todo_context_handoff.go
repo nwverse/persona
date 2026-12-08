@@ -16,7 +16,7 @@ import (
 // A handoff keeps the exact context a continuation carries and the outcome of its launch.
 const (
 	handoffStrategyFreshFull        = "fresh_full_summary"
-	handoffGeneratorDeterministicV1 = "deterministic_v1"
+	handoffGeneratorDeterministicV2 = "deterministic_v2"
 
 	handoffDeliveryPending  = "pending"
 	handoffDeliveryAccepted = "accepted"
@@ -33,6 +33,16 @@ type HandoffSourceRange struct {
 	ToSeq     int    `json:"to_seq"`
 	ItemCount int    `json:"item_count"`
 	Truncated bool   `json:"truncated,omitempty"`
+	History   string `json:"history,omitempty"`
+	Omitted   bool   `json:"omitted,omitempty"`
+}
+
+type handoffMetadata struct {
+	SourceModel string                           `json:"source_model,omitempty"`
+	SourceTier  string                           `json:"source_tier,omitempty"`
+	TargetModel string                           `json:"target_model,omitempty"`
+	TargetTier  string                           `json:"target_tier,omitempty"`
+	Budget      *assistantwire.TodoHandoffBudget `json:"budget,omitempty"`
 }
 
 // HandoffDiffRef records the exact Git workspace snapshot base at handoff time.
@@ -57,6 +67,7 @@ type HandoffGap struct {
 
 // TodoContextHandoff is an auditable handoff record persisted for a to-do continuation.
 type TodoContextHandoff struct {
+	handoffMetadata
 	ID             string               `json:"id"`
 	OperationID    string               `json:"operation_id"`
 	TodoID         string               `json:"todo_id"`
@@ -180,6 +191,7 @@ func (s *Service) latestTodoContextHandoff(ctx context.Context, todoID string) *
 func todoContextHandoffToRow(h TodoContextHandoff) db.TodoContextHandoffRow {
 	sr, _ := json.Marshal(nonNilSlice(h.SourceRanges))
 	ms, _ := json.Marshal(nonNilSlice(h.MissingSources))
+	meta, _ := json.Marshal(h.handoffMetadata)
 	var dr json.RawMessage
 	if h.DiffRef != nil {
 		dr, _ = json.Marshal(h.DiffRef)
@@ -203,6 +215,7 @@ func todoContextHandoffToRow(h TodoContextHandoff) db.TodoContextHandoffRow {
 		Generator:      h.Generator,
 		Summary:        h.Summary,
 		MissingSources: ms,
+		Metadata:       meta,
 		SupersedesID:   h.SupersedesID,
 		DeliveryStatus: h.DeliveryStatus,
 		DeliveryError:  h.DeliveryError,
@@ -256,6 +269,9 @@ func todoContextHandoffFromRow(r db.TodoContextHandoffRow) TodoContextHandoff {
 			h.MissingSources = []HandoffGap{}
 		}
 	}
+	if len(r.Metadata) > 0 {
+		_ = json.Unmarshal(r.Metadata, &h.handoffMetadata)
+	}
 	return h
 }
 
@@ -270,8 +286,10 @@ type todoHandoffPostRequest struct {
 	OperationID           string `json:"operation_id"`
 	Machine               string `json:"machine"`
 	Launcher              string `json:"launcher"`
+	Tier                  string `json:"tier,omitempty"`
 	Model                 string `json:"model,omitempty"`
 	Effort                string `json:"effort,omitempty"`
+	Speed                 string `json:"speed,omitempty"`
 	Prompt                string `json:"prompt,omitempty"`
 	Permission            string `json:"permission,omitempty"`
 	Preview               bool   `json:"preview,omitempty"`

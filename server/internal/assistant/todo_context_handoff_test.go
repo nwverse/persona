@@ -137,7 +137,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 				t.Fatalf("expected optional handoff on to-do detail: %s", detailW.Body.String())
 			}
 			h := detail.Handoff
-			if h.Generator != handoffGeneratorDeterministicV1 || h.Strategy != handoffStrategyFreshFull {
+			if h.Generator != handoffGeneratorDeterministicV2 || h.Strategy != handoffStrategyFreshFull {
 				t.Fatalf("unexpected generator/strategy: %+v", h)
 			}
 			if h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession != replacement.SessionID || h.DeliveredAt == nil {
@@ -149,7 +149,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			if !strings.HasPrefix(h.BriefRevision, brief.ID+"@") {
 				t.Fatalf("brief_revision mismatch: %q", h.BriefRevision)
 			}
-			if len(h.SourceRanges) != 1 || h.SourceRanges[0].FromSeq != 1 || h.SourceRanges[0].ToSeq != 5 || h.SourceRanges[0].ItemCount != 5 {
+			if len(h.SourceRanges) == 0 || h.SourceRanges[0].FromSeq != 1 || h.SourceRanges[0].ToSeq != 5 || h.SourceRanges[0].ItemCount != 5 {
 				t.Fatalf("source_ranges mismatch: %+v", h.SourceRanges)
 			}
 			if h.DiffRef == nil || h.DiffRef.Scope != proto.ReviewUncommitted || h.DiffRef.BaseShort != "1111222" || h.DiffRef.Branch != "fix/auth-race" {
@@ -158,7 +158,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 			if !strings.Contains(h.Summary, "server/auth.go (+18/-4)") || !strings.Contains(h.Summary, ".env.local [refused]") || !strings.Contains(h.Summary, "Initial task prompt:\nInvestigate and fix the refresh race.") {
 				t.Fatalf("summary missing workspace snapshot or refused marker:\n%s", h.Summary)
 			}
-			if utf8.RuneCountInString(h.Summary) > todoHandoffMaxRunes {
+			if h.Budget == nil || h.Budget.KeptTokens+h.Budget.ReservedTokens > h.Budget.LimitTokens {
 				t.Fatalf("summary exceeded cap: %d runes", utf8.RuneCountInString(h.Summary))
 			}
 
@@ -170,9 +170,10 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 				t.Fatalf("expected 1 start, got %d", len(starts))
 			}
 			sentPrompt, _ := starts[0]["prompt"].(string)
-			handoffIdx := strings.Index(sentPrompt, h.Summary)
+			handoffIdx := strings.Index(sentPrompt, prompts.ContextBody(h.Summary))
 			taskIdx := strings.Index(sentPrompt, "Finish the remaining auth refresh test")
-			if handoffIdx != 0 || taskIdx <= handoffIdx {
+			if !strings.HasPrefix(sentPrompt, `<persona-context kind="engine-switch"`) || !strings.Contains(sentPrompt, `handoff_id="`+h.ID+`"`) ||
+				starts[0]["compact_handoff_id"] != h.ID || handoffIdx < 0 || taskIdx <= handoffIdx {
 				t.Fatalf("saved handoff was not injected before the task prompt: handoffIdx=%d taskIdx=%d", handoffIdx, taskIdx)
 			}
 			if starts[0]["permission_mode"] != "acceptEdits" {
@@ -209,6 +210,22 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 				t.Fatalf("extension POST handoff = %d, want 403", extPost.Code)
 			}
 		})
+	}
+}
+
+func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
+	pred := todoPredecessorInfo{
+		agent: TodoAgent{MachineID: "box"}, tier: "fast", hasSess: true,
+		session: proto.Session{Agent: "runtime", Launcher: "local", Model: "small"},
+	}
+	if got := pred.switchTo("box", "local", "runtime", "small", "fast"); got.any() {
+		t.Fatalf("same model and role reported as a switch: %+v", got)
+	}
+	for _, destination := range []struct{ model, tier string }{{"large", "fast"}, {"small", "review"}} {
+		got := pred.switchTo("box", "local", "runtime", destination.model, destination.tier)
+		if !got.modelChanged || !got.any() || got.launcherChanged || got.machineChanged {
+			t.Fatalf("expected only model or role switch for %+v, got %+v", destination, got)
+		}
 	}
 }
 

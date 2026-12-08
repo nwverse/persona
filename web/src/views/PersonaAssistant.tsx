@@ -283,9 +283,10 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const assistant = useStore((s) => s.assistant);
   const manager = useShownManager();
   const selectedLauncher = usePickedLauncher(NEW_CONVERSATION);
-  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager,
+  const collaborationRoles = useStore((s) => s.features.includes("model_roles"));
+  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager, roles: collaborationRoles ? manager || true : undefined,
     skills: { manager, launcher: selectedLauncher, environment: assistant?.launcher ?? "" },
-  }), [manager, selectedLauncher, assistant?.launcher]);
+  }), [manager, selectedLauncher, assistant?.launcher, collaborationRoles]);
   const persona = usePersona();
   const [seed, setSeed] = useState(0);
 

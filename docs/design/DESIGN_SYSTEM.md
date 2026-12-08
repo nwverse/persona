@@ -5824,6 +5824,10 @@ own model). The everyday answer is the first page; each later page is one step m
   with `shadow-inset-field`, `text-meta`, and the accent ring on focus (`settingsInputClass` across a row,
   `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
   `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
+- **Collaboration roles (#26447)** sit in By purpose between the everyday model overview and model profiles. The
+  list gives each role a handle and one line of execution details. The existing Settings dialog opens on request
+  with identity, description, execution and an optional instruction. Backup choices stay collapsed until opened.
+  The built-in supervision role shares its settings with the background supervision purpose.
 
 ## Integrations & Extensions in web Settings
 

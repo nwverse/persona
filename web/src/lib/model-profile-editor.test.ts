@@ -36,6 +36,22 @@ const baseProfile: ModelProfile = {
 };
 
 describe("model-profile-editor", () => {
+  it("keeps role identity and instructions when saving its profile", () => {
+    const role = {
+      launcher: "gw",
+      display_name: "Delivery review",
+      description: "a".repeat(500),
+      prompt: "Check the acceptance criteria.\nReport any missing evidence.",
+      aliases: ["delivery"],
+      host: "local",
+      candidate_policy: "ordered",
+      candidates: [{ launcher: "gw" }, { launcher: "backup" }],
+    };
+    const draft = profileToDraft({ ...baseProfile, tiers: { "1-review": role } });
+    expect(profileDraftProblems(draft)).toEqual([]);
+    expect(draftToProfileInput(draft, 5).tiers).toEqual({ "1-review": role });
+  });
+
   it("round-trips a profile through draft and save input without emitting config_dir or secrets", () => {
     const draft = profileToDraft(baseProfile, ["assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate"]);
     expect(isProfileDraftDirty(draft, profileToDraft(baseProfile))).toBe(false);

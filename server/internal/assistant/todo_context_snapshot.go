@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/todohandoff"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -15,7 +16,6 @@ import (
 )
 
 const (
-	todoHandoffMaxRunes          = todohandoff.MaxSummaryRunes
 	todoHandoffTranscriptLimit   = 200
 	todoHandoffTranscriptTimeout = 10 * time.Second
 	todoHandoffDiffTimeout       = 15 * time.Second
@@ -28,7 +28,11 @@ type todoHandoffBuildInput struct {
 	targetMachine  string
 	targetLauncher string
 	targetAgent    string
+	targetModel    string
+	targetTier     string
 	targetCwd      string
+	prompt         string
+	context        string
 	operationID    string
 	supersedesID   string
 }
@@ -45,6 +49,10 @@ func handoffBriefRevision(brief *TaskBrief) string {
 func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBuildInput) TodoContextHandoff {
 	now := time.Now().UTC()
 	h := TodoContextHandoff{
+		handoffMetadata: handoffMetadata{
+			SourceModel: in.source.model(), SourceTier: in.source.tier,
+			TargetModel: in.targetModel, TargetTier: in.targetTier,
+		},
 		ID:             "handoff_" + randomHex(8),
 		OperationID:    in.operationID,
 		TodoID:         in.todo.ID,
@@ -57,7 +65,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		TargetAgent:    in.targetAgent,
 		BriefRevision:  handoffBriefRevision(in.brief),
 		Strategy:       handoffStrategyFreshFull,
-		Generator:      handoffGeneratorDeterministicV1,
+		Generator:      handoffGeneratorDeterministicV2,
 		SupersedesID:   in.supersedesID,
 		DeliveryStatus: handoffDeliveryPending,
 		CreatedAt:      now,
@@ -69,6 +77,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		Strategy:  h.Strategy, Generator: h.Generator, SupersedesID: h.SupersedesID,
 		SourceMachine: h.SourceMachine, SourceSession: h.SourceSession, SourceLauncher: h.SourceLauncher, SourceAgent: h.SourceAgent,
 		TargetMachine: h.TargetMachine, TargetLauncher: h.TargetLauncher, TargetAgent: h.TargetAgent,
+		SourceModel: h.SourceModel, SourceTier: h.SourceTier, TargetModel: h.TargetModel, TargetTier: h.TargetTier,
 		BriefRevision: h.BriefRevision, KnownFailure: clip(oneLine(in.source.session.TurnError), 240),
 		DiffScope: proto.ReviewUncommitted,
 	}
@@ -83,28 +92,64 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	}
 	data.Goal = clip(oneLine(goal), 300)
 	data.Decisions = s.readHandoffDecisions(ctx, &h)
-	transcriptTruncated := s.enrichHandoffTranscript(ctx, &h, &data)
+	transcriptTruncated, seqs := s.enrichHandoffTranscript(ctx, &h, &data)
+	turns := data.RecentTurns
 	initialPrompt, initialSource, remainingTurns, preserveOpening := todohandoff.ResolveInitialPrompt(
-		in.todo.Notes, h.TodoID, h.SourceMachine, h.SourceSession, data.RecentTurns, transcriptTruncated,
+		in.todo.Notes, h.TodoID, h.SourceMachine, h.SourceSession, turns, transcriptTruncated,
 	)
+	initialSeq := 0
+	if len(turns) > len(remainingTurns) {
+		initialSeq = turns[0].Seq
+	}
+	if initialPrompt == "" && transcriptTruncated && len(h.SourceRanges) > 0 {
+		initialPrompt, initialSeq = s.handoffOpeningPrompt(ctx, h.SourceRanges[0])
+		if initialPrompt != "" {
+			initialSource = todohandoff.TranscriptSourceHint(h.SourceMachine, h.SourceSession)
+		}
+	}
 	data.InitialPrompt = initialPrompt
 	data.RecentTurns = remainingTurns
 	s.enrichHandoffWorkspace(ctx, &h, &data, cmp.Or(in.targetMachine, h.SourceMachine), cmp.Or(in.targetCwd, in.source.cwd()))
 	for _, gap := range h.MissingSources {
 		data.MissingSources = append(data.MissingSources, prompts.TodoContextGap(gap))
 	}
-	summary, extraGaps := todohandoff.RenderSnapshot(
+	snapshot := todohandoff.RenderSnapshot(
 		data,
 		initialSource,
 		todohandoff.TranscriptSourceHint(h.SourceMachine, h.SourceSession),
 		preserveOpening,
+		todohandoff.NewSnapshotOptions(s.handoffTargetTokenCap(ctx, in.targetLauncher, in.targetModel), in.prompt, in.context, seqs, initialSeq),
 	)
-	h.Summary = summary
-	for _, gap := range extraGaps {
+	budget, ranges := snapshot.Budget(), snapshot.SourceRanges()
+	h.Summary, h.Budget = snapshot.Text(), &budget
+	h.SourceRanges = make([]HandoffSourceRange, len(ranges))
+	for i, span := range ranges {
+		h.SourceRanges[i] = HandoffSourceRange(span)
+	}
+	for _, gap := range snapshot.Gaps() {
 		h.MissingSources = append(h.MissingSources, HandoffGap(gap))
 	}
 	h.SourceRanges, h.MissingSources = nonNilSlice(h.SourceRanges), nonNilSlice(h.MissingSources)
 	return h
+}
+
+func (s *Service) handoffTargetTokenCap(ctx context.Context, launcher, model string) int {
+	if managed, ok := s.models().ManagedNamed(ctx, launcher); ok {
+		if managed.CompactWindow > 0 {
+			return managed.CompactWindow
+		}
+		model = cmp.Or(model, managed.Model)
+		for _, row := range managed.Models {
+			if row.ID == model && row.ContextWindow > 0 {
+				return row.ContextWindow
+			}
+		}
+		if managed.MaxContext > 0 {
+			return managed.MaxContext
+		}
+	}
+	row, _ := models.CatalogModel(model)
+	return row.ContextWindow
 }
 
 func (s *Service) readHandoffDecisions(ctx context.Context, h *TodoContextHandoff) []prompts.TodoContextDecision {
@@ -139,16 +184,17 @@ func (s *Service) readHandoffDecisions(ctx context.Context, h *TodoContextHandof
 	return decisions
 }
 
-func (s *Service) enrichHandoffTranscript(ctx context.Context, h *TodoContextHandoff, data *prompts.TodoContextHandoff) bool {
+func (s *Service) enrichHandoffTranscript(ctx context.Context, h *TodoContextHandoff, data *prompts.TodoContextHandoff) (bool, []int) {
 	if h.SourceMachine == "" || h.SourceSession == "" {
 		h.MissingSources = append(h.MissingSources, HandoffGap{"transcript", "no predecessor session was linked to this to-do"})
-		return true
+		return true, nil
 	}
 	read, cancel := context.WithTimeout(ctx, todoHandoffTranscriptTimeout)
 	defer cancel()
 	var page struct {
 		Items   []proto.Item `json:"items"`
 		HasMore bool         `json:"has_more"`
+		History string       `json:"history"`
 	}
 	err := s.call(read, h.SourceMachine, DeviceSessionItems, map[string]any{
 		"session_id": h.SourceSession, "limit": todoHandoffTranscriptLimit, "lazy_images": true,
@@ -157,24 +203,27 @@ func (s *Service) enrichHandoffTranscript(ctx context.Context, h *TodoContextHan
 		h.MissingSources = append(h.MissingSources, HandoffGap{
 			"transcript", fmt.Sprintf("could not read predecessor transcript %s/%s: %s", h.SourceMachine, short(h.SourceSession), clip(oneLine(err.Error()), 120)),
 		})
-		return true
+		return true, nil
 	}
 	if len(page.Items) == 0 {
 		h.MissingSources = append(h.MissingSources, HandoffGap{
 			"transcript", fmt.Sprintf("predecessor transcript %s/%s had no readable items", h.SourceMachine, short(h.SourceSession)),
 		})
-		return true
+		return true, nil
 	}
 	r := HandoffSourceRange{
 		MachineID: h.SourceMachine, SessionID: h.SourceSession, Agent: h.SourceAgent,
-		FromSeq: page.Items[0].Seq, ToSeq: page.Items[len(page.Items)-1].Seq, ItemCount: len(page.Items), Truncated: page.HasMore,
+		FromSeq: page.Items[0].Seq, ToSeq: page.Items[len(page.Items)-1].Seq, ItemCount: len(page.Items), Truncated: page.HasMore, History: page.History,
 	}
+	seqs := make([]int, 0, len(page.Items))
 	for _, item := range page.Items {
 		if item.Seq > 0 && (r.FromSeq == 0 || item.Seq < r.FromSeq) {
 			r.FromSeq = item.Seq
 		}
 		r.ToSeq = max(r.ToSeq, item.Seq)
+		seqs = append(seqs, item.Seq)
 	}
+	slices.Sort(seqs)
 	h.SourceRanges = append(h.SourceRanges, r)
 	data.SourceRanges = append(data.SourceRanges, prompts.TodoContextSourceRange(r))
 	if page.HasMore {
@@ -182,8 +231,33 @@ func (s *Service) enrichHandoffTranscript(ctx context.Context, h *TodoContextHan
 			"transcript", fmt.Sprintf("earlier transcript items before seq %d were omitted (capped at latest %d items)", r.FromSeq, r.ItemCount),
 		})
 	}
-	data.Files, data.Commands, data.Failed, data.RecentTurns = todohandoff.ExtractTranscript(page.Items)
-	return page.HasMore
+	data.Files, data.Commands, data.Failed, data.RecentTurns, data.CommandResults = todohandoff.ExtractTranscriptWithResults(page.Items)
+	return page.HasMore, seqs
+}
+
+// Read the opening turn separately when the recent page starts late and no task notes survived.
+func (s *Service) handoffOpeningPrompt(ctx context.Context, source HandoffSourceRange) (string, int) {
+	if source.FromSeq < 2 {
+		return "", 0
+	}
+	read, cancel := context.WithTimeout(ctx, todoHandoffTranscriptTimeout)
+	defer cancel()
+	var first struct {
+		Items   []proto.Item `json:"items"`
+		History string       `json:"history"`
+	}
+	if err := s.call(read, source.MachineID, DeviceSessionItems, map[string]any{
+		"session_id": source.SessionID, "from_seq": 1, "through_seq": min(source.FromSeq-1, 40), "lazy_images": true,
+	}, &first); err != nil || source.History != "" && first.History != source.History {
+		return "", 0
+	}
+	_, _, _, turns := todohandoff.ExtractTranscript(first.Items)
+	for _, turn := range turns {
+		if turn.Seq > 0 && turn.Seq < source.FromSeq && turn.Speaker == "user" {
+			return turn.Text, turn.Seq
+		}
+	}
+	return "", 0
 }
 
 func (s *Service) enrichHandoffWorkspace(ctx context.Context, h *TodoContextHandoff, data *prompts.TodoContextHandoff, machine, cwd string) {

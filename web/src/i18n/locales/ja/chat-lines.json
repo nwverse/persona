@@ -27,5 +27,9 @@
   "engine_switched": "{from} から {to} に切り替えました",
   "engine_handoff_view": "引き継ぎ内容を表示",
   "engine_continued": "要約から続行",
-  "engine_resumed": "セッション再開"
+  "engine_resumed": "セッション再開",
+  "background_failed": "バックグラウンド処理が停止しました",
+  "collaborator": "協力ロール",
+  "compact_handoff": "簡潔な引き継ぎ",
+  "collaboration_trace": "起動の詳細"
 }

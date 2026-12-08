@@ -290,13 +290,13 @@ func TestCapturedTiersAnswerToOldNames(t *testing.T) {
 	}
 	oldNames := func(where string, tiers map[string]models.ModelTier) {
 		t.Helper()
-		if !slices.Equal(tiers["core"].Aliases, []string{"strong"}) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
+		if !slices.Equal(tiers["daily"].Aliases, []string{"core", "strong"}) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
 			t.Fatalf("%s: tiers do not answer to their older names: %+v", where, tiers)
 		}
 	}
 	resolves := func(where string) {
 		t.Helper()
-		for name, want := range map[string][2]string{"strong": {"core", "test-chat"}, "standard": {"dev", "test-agents"}} {
+		for name, want := range map[string][2]string{"strong": {"daily", "test-chat"}, "standard": {"dev", "test-agents"}} {
 			pick, err := s.models().PickTierCandidate(ctx, name, models.TierFacts{})
 			if err != nil {
 				t.Fatalf("%s: %s: %v", where, name, err)
@@ -583,8 +583,8 @@ func TestPickerTiers(t *testing.T) {
 		}
 		return out
 	}
-	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
-		t.Fatalf("tiers with no profiles: %s", out["tiers"])
+	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"name":"dev"`) {
+		t.Fatalf("standalone tiers: %s", out["tiers"])
 	}
 	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
 		"review": {Launcher: "fast", Model: "m-review", Effort: "high", Description: "Code review"},
@@ -596,7 +596,7 @@ func TestPickerTiers(t *testing.T) {
 	if err := json.Unmarshal(out["tiers"], &tiers); err != nil {
 		t.Fatal(err)
 	}
-	if len(tiers) != 2 || tiers[0]["name"] != "quick" || tiers[1]["name"] != "review" || tiers[1]["launcher"] != "fast" ||
+	if len(tiers) != 3 || tiers[2]["name"] != models.SuperviseRole || tiers[0]["name"] != "quick" || tiers[1]["name"] != "review" || tiers[1]["launcher"] != "fast" ||
 		tiers[1]["model"] != "m-review" || tiers[1]["effort"] != "high" || tiers[1]["description"] != "Code review" {
 		t.Fatalf("tiers: %s", out["tiers"])
 	}
@@ -617,8 +617,8 @@ func TestPickerTiers(t *testing.T) {
 		t.Fatal("the main chat's picker got the Agents' presets")
 	}
 	putTierProfiles(t, s, "", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
-	if out := get("/api/v1/machines/server/launchers"); out["tiers"] != nil {
-		t.Fatal("presets with no profile in use")
+	if out := get("/api/v1/machines/server/launchers"); !strings.Contains(string(out["tiers"]), `"name":"dev"`) || strings.Contains(string(out["tiers"]), `"name":"quick"`) {
+		t.Fatalf("standalone roles after deactivation: %s", out["tiers"])
 	}
 }
 
@@ -627,6 +627,12 @@ func TestDeletedProfileInUse(t *testing.T) {
 	putTierProfiles(t, s, "gone", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
 	if _, err := s.models().PickTierCandidate(context.Background(), "quick", models.TierFacts{}); err == nil || !strings.Contains(err.Error(), "no longer exists") {
 		t.Fatalf("tier: %v", err)
+	}
+	if got := readTestModelRoles(t, s); len(got.Roles) != 1 || !got.Roles[models.SuperviseRole].BuiltIn {
+		t.Fatalf("supervision role was lost with the profile: %+v", got)
+	}
+	if pick, err := s.models().PickTierCandidate(t.Context(), models.SuperviseRole, models.TierFacts{}); err != nil || pick.Tier.Launcher == "" {
+		t.Fatalf("supervision role cannot start: %+v, %v", pick, err)
 	}
 	if got := s.modelProfileContext(context.Background()); got == nil || !got.Gone || got.ID != "gone" {
 		t.Fatalf("snapshot: %+v", got)

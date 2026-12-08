@@ -111,7 +111,7 @@ func TestAgentStartOnAnUnknownOrMissingTierStartsNothing(t *testing.T) {
 		{"dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review.","tier":"nope","message_id":"d-nope"}`, "d-nope"},
 	} {
 		res := presetsCall(ctx, s, parent, c.tool, c.args)
-		if text := resultText(res); !res.IsError || !strings.Contains(text, "has no tier nope") || !strings.Contains(text, "plain, review") ||
+		if text := resultText(res); !res.IsError || !strings.Contains(text, "has no tier nope") || !strings.Contains(text, "plain, review, supervise") ||
 			!strings.Contains(text, "nothing was started") {
 			t.Errorf("%s on an unknown tier: %s", c.tool, text)
 		}
@@ -222,8 +222,14 @@ func TestAgentsSeeThePresetsEachComputerCanStart(t *testing.T) {
 	for i, c := range listed.Computers {
 		byMachine[c.Machine] = i
 	}
+	active, err := s.models().ActiveTiers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervise := active.Tiers[models.SuperviseRole]
 	want := map[string][]preset{
-		"mac": {{Name: "plain", Launcher: "claude", Description: "Everyday work"}},
+		"mac": {{Name: "plain", Launcher: "claude", Description: "Everyday work"},
+			{Name: models.SuperviseRole, Launcher: supervise.Launcher, Description: supervise.Description}},
 		"box": {{Name: "review", Launcher: "gateway", Model: "gw-big", Effort: "max", Speed: "fast", Description: "Reviews a change before merge"}},
 		"l4":  nil,
 	}

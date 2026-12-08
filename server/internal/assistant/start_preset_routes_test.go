@@ -7,14 +7,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 )
 
-// GET /api/v1/assistant/worker-presets lists only the profile's presets whose launcher the computer has, with the
+// GET /api/v1/assistant/worker-presets lists available collaboration roles whose launcher the computer has, with the
 // launchers whose health check fails now marked, and 404 for a computer that does not exist.
 func TestWorkerPresetsRoute(t *testing.T) {
 	s, f := defaultsHub(t)
@@ -43,7 +42,7 @@ func TestWorkerPresetsRoute(t *testing.T) {
 	for _, p := range body.Presets {
 		got[p.Name] = p
 	}
-	if len(got) != 2 { // "elsewhere" is not offered on box
+	if len(got) != 3 || got[models.SuperviseRole].Launcher == "" { // "elsewhere" is unavailable on box
 		t.Fatalf("presets = %+v", body.Presets)
 	}
 	deep, plain := got["deep"], got["plain"]
@@ -60,7 +59,7 @@ func TestWorkerPresetsRoute(t *testing.T) {
 		t.Fatalf("unknown machine: code %d", rec.Code)
 	}
 
-	// No profile in use: an empty list, not an error.
+	// Without an active profile the standalone catalog is available.
 	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{}); err != nil {
 		t.Fatal(err)
 	}
@@ -69,8 +68,16 @@ func TestWorkerPresetsRoute(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("no profile: code %d", rec.Code)
 	}
-	if got := strings.TrimSpace(rec.Body.String()); got != `{"presets":[]}` {
-		t.Fatalf("body = %q", got)
+	body.Presets = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	got = map[string]workerPreset{}
+	for _, preset := range body.Presets {
+		got[preset.Name] = preset
+	}
+	if got["dev"].Launcher == "" || got[models.SuperviseRole].Launcher == "" {
+		t.Fatalf("standalone presets = %+v", body.Presets)
 	}
 	_ = f
 }

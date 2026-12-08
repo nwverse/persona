@@ -11,11 +11,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type taskSpawnLaunchKey struct{}
+
+func withRoleInstruction(agent, prompt string, pick *models.TierPick) string {
+	if pick == nil || pick.Bypass {
+		return prompt
+	}
+	return agentprompt.WithContext(agent, prompt, pick.Tier.Prompt)
+}
 
 // taskSpawn keeps a separate coding session on its caller's task. Unlike a leader's task_plan, it creates no task,
 // role or supervision level. The node supplies the caller; none of those identities come from tool arguments.
@@ -23,6 +33,10 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	var a struct {
 		Title  string `json:"title"`
 		Prompt string `json:"prompt"`
+		Tier   string `json:"tier"`
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+		Speed  string `json:"speed"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(args))
 	dec.DisallowUnknownFields()
@@ -98,17 +112,28 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if launcherDefault {
 		parentDefaults.Model = ""
 	}
-	resolved, _, rerr := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft:   assistantwire.LaunchDraftInput{Machine: machine, Workdir: parent.Cwd, Todo: t.ID, LegacyPermissionMode: mode, ReadonlyWork: mode == "plan"},
-		DraftFn: launchadapt.DraftFromTaskSpawn, SpaceDefaults: &parentDefaults,
-		FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: mode, ParentMachine: machine, ParentSession: session, Outbound: "allowed"}, SkipModelDefaults: launcherDefault,
-	})
+	caller := assistantwire.LaunchCallerInput{Ceiling: mode, ParentMachine: machine, ParentSession: session, Outbound: "allowed"}
 	child := PlanTask{TodoID: t.ID, Project: project, Supervisor: t.Supervision.Supervisor,
 		Title: a.Title, Prompt: a.Prompt, Machine: machine, Cwd: parent.Cwd,
 		Launcher: parent.Launcher, Model: parentDefaults.Model, Effort: parent.Effort,
 		Permission: mode, Readonly: mode == "plan", preservePermission: true,
 		LauncherDefaultModel: launcherDefault}
-	if rerr == nil {
+	child.Tier = strings.TrimPrefix(strings.TrimSpace(a.Tier), "@")
+	override := child.Tier != "" || strings.TrimSpace(a.Model) != "" || strings.TrimSpace(a.Effort) != "" || strings.TrimSpace(a.Speed) != ""
+	if override {
+		if child.Tier != "" {
+			child.Launcher, child.Model, child.Effort = "", "", ""
+			child.LauncherDefaultModel = false
+		}
+		if model := strings.TrimSpace(a.Model); model != "" {
+			child.Model, child.LauncherDefaultModel = model, false
+		}
+		child.Effort, child.Speed = firstNonEmpty(strings.TrimSpace(a.Effort), child.Effort), strings.TrimSpace(a.Speed)
+	} else if resolved, _, rerr := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+		Draft:   assistantwire.LaunchDraftInput{Machine: machine, Workdir: parent.Cwd, Todo: t.ID, LegacyPermissionMode: mode, ReadonlyWork: mode == "plan"},
+		DraftFn: launchadapt.DraftFromTaskSpawn, SpaceDefaults: &parentDefaults,
+		FailClosedReadonly: true, Caller: caller, SkipModelDefaults: launcherDefault,
+	}); rerr == nil {
 		child.Resolved = &resolved
 		child.Launcher = firstNonEmpty(resolved.LegacyLauncher, parent.Launcher)
 		child.Model, child.Effort = firstNonEmpty(parentDefaults.Model, resolved.EffectiveModel()), resolved.Effort
@@ -116,6 +141,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	// A caller disconnecting must not abandon a start before its ownership is recorded.
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
+	if override {
+		startCtx = context.WithValue(startCtx, taskSpawnLaunchKey{}, caller)
+	}
 	mid, sid, err := s.startTaskAgent(startCtx, &child, false)
 	// This path is not wrapped by runPlanTaskStart, so release the gate's claim itself once the child is linked or the
 	// start has failed for good (by then the ledger carries the linked agent, or nothing runs).
@@ -138,6 +166,11 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", fmt.Errorf("child %s/%s was not linked: %w; stop result: %v; tell your supervisor", mid, sid, err, stopErr)
 	}
 	s.recordSubagentLink(mid, sid, machine, session, proto.SubagentOriginSpawned)
+	if child.Resolved != nil {
+		s.recordCustodyResolvedLaunch(startCtx, mid, sid, *child.Resolved, launchCustodyMeta{
+			ParentMachine: machine, ParentSession: session, Origin: proto.SubagentOriginSpawned, TodoID: t.ID,
+		})
+	}
 	if s.fleetOn() {
 		go s.publishSessions(mid)
 	}
@@ -145,8 +178,12 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if !ok {
 		return "", fmt.Errorf("child %s/%s was linked, but the task closed or lost its supervisor; tell your supervisor", mid, sid)
 	}
-	out, _ := json.Marshal(map[string]string{"machine_id": mid, "session_id": sid, "todo_id": t.ID,
-		"supervisor": t.Supervision.Supervisor, "parent": machine + "/" + session})
+	receipt := map[string]any{"machine_id": mid, "session_id": sid, "todo_id": t.ID,
+		"supervisor": t.Supervision.Supervisor, "parent": machine + "/" + session}
+	if override && child.Resolved != nil {
+		receipt["launch"] = child.Resolved
+	}
+	out, _ := json.Marshal(receipt)
 	return string(out), nil
 }
 
