@@ -286,7 +286,7 @@ func TestAChangedDatabaseIsNotAFreshCopy(t *testing.T) {
 				}
 				t.Fatalf("%s: %v", c.sql, err)
 			}
-			err = resetOn(r.ctx, tx.Conn(), want)
+			err = bin.resetOn(r.ctx, tx.Conn(), want)
 			switch {
 			case c.says == "" && err != nil: // undone in full
 				t.Fatalf("found different: %v", err)
@@ -309,7 +309,9 @@ func TestAChangedDatabaseIsNotAFreshCopy(t *testing.T) {
 // End to end, a database a test changed is refused when it is given back, and dropped; the next test gets a new copy,
 // which, given back unchanged, waits for the next one. One change of the catalogs and one of the database's settings:
 // each drop is a checkpoint of the whole server, and the check itself has the test above. The first is returned as
-// outside Main, where Return's error says why; the second as in a run under Main, where the check goes on after Return.
+// outside Main, where Return's error says why; the second as in a run under Main, where the check goes on after Return
+// and the test has ended by the time it refuses: what Main's summary prints of a refusal names the test that gave the
+// database back (ForTest) and the database's name in that test.
 func TestAChangedDatabaseIsRefused(t *testing.T) {
 	r := newRecycleRun(t)
 	for _, c := range []struct {
@@ -326,18 +328,22 @@ func TestAChangedDatabaseIsRefused(t *testing.T) {
 			u, oid := r.copy(t)
 			r.exec(t, u, c.sql)
 			_, before, _ := bin.counts()
-			err := Return(r.ctx, r.own, u)
+			err := Return(ForTest(r.ctx, t.Name()), r.own, u)
+			kept := refusedSince(before)
 			if c.late {
 				if err != nil {
 					t.Fatalf("Return did not leave the check to after it: %v", err)
 				}
-				err = refusedSince(before)
+				err = kept
 			}
 			if err == nil {
 				t.Fatal("handed on")
 			}
 			if !strings.Contains(err.Error(), c.says) {
 				t.Errorf("refused for %v, want something about %q", err, c.says)
+			}
+			if who := "(" + t.Name() + ", database " + databaseOf(u) + "): "; kept == nil || !strings.HasPrefix(kept.Error(), who) {
+				t.Errorf("the refusal kept for the summary: %v, want it to start with %q", kept, who)
 			}
 			if r.exists(t, oid) {
 				t.Fatal("refused but not dropped")
@@ -394,7 +400,8 @@ func TestOneDatabaseWaits(t *testing.T) {
 
 // In a run under Main, Return closes the test's sessions and renames the database before it returns, and checks and
 // empties it after: a Copy of the same template meanwhile waits for that check, and gets the database once the check is
-// done, never before.
+// done, never before. The test's cleanup cancels the context it gave Return as soon as Return returns (each fixture's
+// defer cancel()): the check goes on with that context's deadline but not its cancellation, and keeps the database.
 func TestACopyWaitsForTheCheckUnderWay(t *testing.T) {
 	r := newRecycleRun(t)
 	a, oid := r.copy(t)
@@ -407,10 +414,24 @@ func TestACopyWaitsForTheCheckUnderWay(t *testing.T) {
 	checking, release, awaiting := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var released, waited sync.Once
 	t.Cleanup(func() { released.Do(func() { close(release) }) }) // before settle: cleanups run last first
-	bin.checking = func() { close(checking); <-release }
+	type checkContext struct {
+		err      error
+		deadline time.Time
+		ok       bool
+	}
+	checkedWith := make(chan checkContext, 1)
+	bin.checking = func(ctx context.Context) {
+		close(checking)
+		<-release
+		d, ok := ctx.Deadline()
+		checkedWith <- checkContext{ctx.Err(), d, ok}
+	}
 	bin.awaiting = func() { waited.Do(func() { close(awaiting) }) }
+	ctx, cancel := context.WithTimeout(r.ctx, time.Minute)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	returned := make(chan error, 1)
-	go func() { returned <- Return(r.ctx, r.own, a) }()
+	go func() { returned <- Return(ctx, r.own, a) }()
 	select {
 	case err := <-returned:
 		if err != nil {
@@ -418,6 +439,13 @@ func TestACopyWaitsForTheCheckUnderWay(t *testing.T) {
 		}
 	case <-time.After(time.Minute): // only a failure waits this out
 		t.Fatal("Return waits for the check")
+	}
+	cancel()
+	bin.mu.Lock()
+	underWay := len(bin.returning)
+	bin.mu.Unlock()
+	if underWay != 1 { // else no check comes to wait for
+		t.Fatalf("%d returns under way once Return returned, want the one checking the database", underWay)
 	}
 	<-checking
 	if _, err := leaked.Exec(r.ctx, `SELECT 1`); err == nil {
@@ -442,6 +470,10 @@ func TestACopyWaitsForTheCheckUnderWay(t *testing.T) {
 	case <-awaiting:
 	}
 	released.Do(func() { close(release) })
+	if with := <-checkedWith; with.err != nil || !with.ok || !with.deadline.Equal(deadline) {
+		t.Errorf("checked with a context ended %v, deadline %v (%v), want the deadline Return was given (%v) and no end",
+			with.err, with.deadline, with.ok, deadline)
+	}
 	c := <-got
 	if c.err != nil {
 		t.Fatal(c.err)
@@ -470,7 +502,7 @@ func TestTheRunWaitsForTheReturnsUnderWay(t *testing.T) {
 	checking, release := make(chan struct{}), make(chan struct{})
 	var released sync.Once
 	t.Cleanup(func() { released.Do(func() { close(release) }) })
-	bin.checking = func() { close(checking); <-release }
+	bin.checking = func(context.Context) { close(checking); <-release }
 	ran := make(chan int, 1)
 	go func() {
 		ran <- bin.run(func() int {
@@ -480,7 +512,11 @@ func TestTheRunWaitsForTheReturnsUnderWay(t *testing.T) {
 			return 3
 		})
 	}()
-	<-checking
+	select {
+	case <-checking:
+	case code := <-ran: // Return refused or dropped the database before any check
+		t.Fatalf("the run ended (%d) without checking the database returned", code)
+	}
 	select {
 	case <-ran:
 		t.Fatal("the run ended with a return under way")
