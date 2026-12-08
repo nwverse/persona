@@ -124,7 +124,7 @@ func (m *memRepoMirrorStore) ListRepoMirrors(_ context.Context, machineID, repoI
 	return out, nil
 }
 
-func (m *memRepoMirrorStore) CreateOnDemandRepoMirror(_ context.Context, machineID, repoID string, now time.Time) (*repository.RepoMirrorRecord, error) {
+func (m *memRepoMirrorStore) CreateOnDemandRepoMirror(_ context.Context, machineID, repoID string, policy repository.RepoMirrorDefaultPolicy, now time.Time) (*repository.RepoMirrorRecord, error) {
 	m.mmu.Lock()
 	defer m.mmu.Unlock()
 	if m.enrollmentErr != nil {
@@ -137,8 +137,12 @@ func (m *memRepoMirrorStore) CreateOnDemandRepoMirror(_ context.Context, machine
 			MachineID:           wireids.MachineID(machineID),
 			RepoID:              repository.RepositoryID(repoID),
 			Enabled:             true,
-			SyncIntervalMinutes: repository.DefaultMirrorSyncIntervalMinutes,
+			AutoSync:            policy.Mode == repository.RepoMirrorAutoSync,
+			SyncIntervalMinutes: policy.SyncIntervalMinutes,
 			UpdatedAt:           now,
+		}
+		if rec.AutoSync {
+			rec.NextSyncAt = now.Add(time.Duration(policy.SyncIntervalMinutes) * time.Minute)
 		}
 		m.mirrors[key] = rec
 	}
@@ -168,12 +172,13 @@ func (m *memRepoMirrorStore) UpsertRepoMirrorConfig(_ context.Context, cfg repos
 	if ok {
 		existing.Enabled = cfg.Enabled
 		existing.AutoSync = cfg.AutoSync
+		existing.ManualOnly = cfg.ManualOnly
 		existing.SyncIntervalMinutes = cfg.SyncIntervalMinutes
 		existing.NextSyncAt = cfg.NextSyncAt
 		if !cfg.Enabled || !cfg.AutoSync {
 			existing.ConsecutiveFailures = 0
 		}
-		existing.UpdatedAt = cfg.UpdatedAt
+		existing.UpdatedAt = nextVersion(cfg.UpdatedAt, existing.UpdatedAt)
 		m.mirrors[key] = existing
 		return existing, nil
 	}
@@ -186,7 +191,7 @@ func (m *memRepoMirrorStore) SaveRepoMirrorSyncResult(_ context.Context, machine
 	defer m.mmu.Unlock()
 	key := mirrorKey(machineID, repoID)
 	rec, ok := m.mirrors[key]
-	if !ok {
+	if !ok || !rec.Enabled || !rec.UpdatedAt.Equal(res.ExpectedUpdatedAt) {
 		return nil
 	}
 	if res.LastSyncedAt != nil {
@@ -207,7 +212,7 @@ func (m *memRepoMirrorStore) SaveRepoMirrorSyncResult(_ context.Context, machine
 	if res.NextSyncAt != nil {
 		rec.NextSyncAt = *res.NextSyncAt
 	}
-	rec.UpdatedAt = res.UpdatedAt
+	rec.UpdatedAt = nextVersion(res.UpdatedAt, rec.UpdatedAt)
 	m.mirrors[key] = rec
 	return nil
 }
@@ -217,6 +222,26 @@ func (m *memRepoMirrorStore) DeleteRepoMirror(_ context.Context, machineID, repo
 	defer m.mmu.Unlock()
 	delete(m.mirrors, mirrorKey(machineID, repoID))
 	return nil
+}
+
+func (m *memRepoMirrorStore) DisableRepoMirror(_ context.Context, machineID, repoID string, now time.Time) error {
+	m.mmu.Lock()
+	defer m.mmu.Unlock()
+	key := mirrorKey(machineID, repoID)
+	old := m.mirrors[key]
+	interval, _ := repository.NormalizeMirrorSyncIntervalMinutes(old.SyncIntervalMinutes)
+	m.mirrors[key] = repository.RepoMirrorRecord{
+		MachineID: wireids.MachineID(machineID), RepoID: repository.RepositoryID(repoID),
+		SyncIntervalMinutes: interval, UpdatedAt: nextVersion(now, old.UpdatedAt),
+	}
+	return nil
+}
+
+func nextVersion(now, old time.Time) time.Time {
+	if !now.After(old) {
+		return old.Add(time.Microsecond)
+	}
+	return now
 }
 
 func TestRepoMirrorHTTPRoutesValidationAndLifecycle(t *testing.T) {
@@ -488,13 +513,14 @@ func TestPrepareBackendWorkspaceFreshRefreshPreservesAutoSyncSchedule(t *testing
 		t.Fatal(err)
 	}
 	if err := st.SaveRepoMirrorSyncResult(t.Context(), "dev1", "repo_web", repository.RepoMirrorSyncUpdate{
-		LastSyncedAt:   &baseTime,
-		LastHeadCommit: strings.Repeat("a", 40),
-		LastDefaultRef: "refs/heads/main",
-		DiskBytes:      2048,
-		HasDiskBytes:   true,
-		NextSyncAt:     &scheduledNext,
-		UpdatedAt:      baseTime,
+		ExpectedUpdatedAt: baseTime,
+		LastSyncedAt:      &baseTime,
+		LastHeadCommit:    strings.Repeat("a", 40),
+		LastDefaultRef:    "refs/heads/main",
+		DiskBytes:         2048,
+		HasDiskBytes:      true,
+		NextSyncAt:        &scheduledNext,
+		UpdatedAt:         baseTime,
 	}); err != nil {
 		t.Fatal(err)
 	}
