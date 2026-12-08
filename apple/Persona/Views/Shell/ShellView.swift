@@ -168,17 +168,21 @@ struct ShellView: View {
         }
     }
 
-    /// The places along the foot in the Tab Bar layout (#24480): on each place's own root only — More keeps the bar
-    /// through its own stack, whose pages are lists with a Back — and away while the keyboard is up, so the composer
-    /// keeps its room. A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar.
-    /// This is the room the page gives up for it (`room`, out of the page's own height), which the drawer must not
-    /// change: taking the room back as the drawer slides would lay the page out again under it, and the composer
-    /// would move while the owner looked at the chats.
-    private var barRoom: Bool { shell.tabBar && (shell.moreShown || shell.atRoot) && !KeyboardState.shared.isUp }
+    /// The room the pages give the bar in the Tab Bar layout (#24480), out of their own height (`room`). Kept for as
+    /// long as the layout is on, whatever is in front: a page pushed over a place has no bar, but it keeps the room
+    /// (the owner's pick, 2026-12-08, #25538). Taking it back at the push laid the pushed page out for a height it
+    /// was heading to — the composer hung below the screen's foot behind a bare band for the length of every push,
+    /// and the same is true of the drawer, which must not change the room as it slides.
+    ///
+    /// The keyboard is the one thing that still takes it back, since the bar goes away then and the composer needs
+    /// the room; that change happens with the keyboard, not under a page being pushed.
+    private var barRoom: Bool { shell.tabBar && !KeyboardState.shared.isUp }
 
-    /// Whether the bar is drawn. Not while the drawer is out: the drawer is the navigation then, and the bar stood
-    /// over its New Chat and its Settings (12-07). The page keeps the bar's room throughout (`barRoom`).
-    private var barShows: Bool { barRoom && !shell.drawer.isOut }
+    /// Whether the bar is drawn: on each place's own root only — More keeps the bar through its own stack, whose
+    /// pages are lists with a Back — and never while the drawer is out, since the drawer is the navigation then and
+    /// the bar stood over its New Chat and its Settings (12-07). A page pushed over a place has its own way back and
+    /// no bar, and keeps the room all the same (`barRoom`).
+    private var barShows: Bool { barRoom && (shell.moreShown || shell.atRoot) && !shell.drawer.isOut }
 
     @ViewBuilder private var footBar: some View {
         if barShows {
