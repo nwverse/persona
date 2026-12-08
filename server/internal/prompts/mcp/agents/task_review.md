@@ -1,4 +1,4 @@
-Review done_when and findings. Uncovered scope: needs_user or deferred_scope. Waits: evidence.wake_on/.watch; else timer. Non-main: accept/cancel. Internal date delay: owner consent first.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {

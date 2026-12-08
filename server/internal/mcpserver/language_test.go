@@ -31,6 +31,7 @@ func TestAssistantInitializationNamesOnlyMountedTools(t *testing.T) {
 }
 
 func TestClaudeInitializationDeduplicatesEnglishGuidance(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
 	tool := prompts.Tool("ask_user", "en")
 	suffix := prompts.MCPLanguageGuidance("en")
 	if suffix == "" || !strings.HasSuffix(tool.Description, suffix) {
@@ -44,14 +45,19 @@ func TestClaudeInitializationDeduplicatesEnglishGuidance(t *testing.T) {
 		{"old node during initialization", "claude-code", "", "en", false, false},
 		{"locale changed", "claude-code", "en", "ja", true, false},
 		{"other client", "codex", "en", "en", false, false},
+		{"Chinese account", "claude-code", "zh-Hans", "zh-Hans", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			list := func(lang string) []byte {
 				t.Helper()
+				visible := tool
+				if lang == "zh-Hans" {
+					visible = prompts.Tool(tool.Name, lang)
+				}
 				body, err := json.Marshal(map[string]any{
 					"tool_language": lang,
 					"tools": []map[string]any{
-						{"name": tool.Name, "description": tool.Description, "input_schema": tool.InputSchema},
+						{"name": visible.Name, "description": visible.Description, "input_schema": visible.InputSchema},
 					},
 				})
 				if err != nil {
@@ -79,12 +85,26 @@ func TestClaudeInitializationDeduplicatesEnglishGuidance(t *testing.T) {
 				t.Fatal(rpcErr)
 			}
 			wantDescription := tool.Description
+			if tc.listed == "zh-Hans" {
+				wantDescription = prompts.Tool(tool.Name, tc.listed).Description
+			}
 			if tc.wantTrim {
 				wantDescription = strings.TrimSuffix(wantDescription, suffix)
 			}
 			tools := result.(map[string]any)["tools"].([]map[string]any)
 			if len(tools) != 1 || tools[0]["description"] != wantDescription {
 				t.Fatalf("unexpected tools/list description for %s", tc.name)
+			}
+			if tc.wantTrim {
+				combined := init.(map[string]any)["instructions"].(string) + tools[0]["description"].(string)
+				if strings.Count(combined, suffix) != 1 {
+					t.Fatal("English guidance must appear once across initialize and tools/list")
+				}
+				for _, name := range []string{"agents_*", "lark_*", "AskUserQuestion"} {
+					if strings.Contains(combined, name) {
+						t.Errorf("unexpected tool guidance %q", name)
+					}
+				}
 			}
 		})
 	}
