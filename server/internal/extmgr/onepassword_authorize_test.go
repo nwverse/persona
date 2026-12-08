@@ -107,6 +107,18 @@ func TestAuthorizeNodeParamsNeverForwardsQuiet(t *testing.T) {
 	}
 }
 
+func TestUnknownAuthorizeMethodClassification(t *testing.T) {
+	if !isUnknownNodeMethod(errors.New("unknown method op.authorize")) {
+		t.Fatal("an old op program should require an extension update")
+	}
+	if isUnknownNodeMethod(errors.New("unknown method plugin.node.call")) {
+		t.Fatal("an old Persona node must not be misreported as an extension update")
+	}
+	if isUnknownNodeMethod(errors.New("connection refused")) {
+		t.Fatal("a transport failure is not an unknown method")
+	}
+}
+
 func TestParseStoreAuthorizationRequiredData(t *testing.T) {
 	for _, reason := range []string{opAuthorizeReasonCold, opAuthorizeReasonIdle, opAuthorizeReasonHard} {
 		raw, _ := json.Marshal(map[string]string{

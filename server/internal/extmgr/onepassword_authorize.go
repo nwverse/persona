@@ -136,7 +136,13 @@ func isUnknownNodeMethod(err error) bool {
 	if errors.As(err, &re) && re.Code == extension.CodeUnknownMethod {
 		return true
 	}
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown method")
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	// Do not confuse an old Persona node that lacks plugin.node.call itself with an old op program that lacks
+	// op.authorize: only the latter is an extension update.
+	return strings.Contains(msg, "unknown method") && strings.Contains(msg, strings.ToLower(opAuthorizeMethod))
 }
 
 // authorizeNodeParams removes quiet from the explicit authorization call. The node also exempts authorize from its
