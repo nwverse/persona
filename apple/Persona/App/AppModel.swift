@@ -4982,8 +4982,8 @@ final class AppModel {
             interactionResolvedOccurrence(id, assistant: assistant, createdAt: createdAt, group: group)
         case .interactionReanswered(let id, let answers):
             noteReanswer(group.isEmpty ? id : group + "|" + id, answers)
-        case .toolCall(let callID, let name, let args):
-            Task { await runPhoneTool(callID: callID, name: name, args: args, group: group) }
+        case .toolCall(let callID, let name, let args, let autonomous):
+            Task { await runPhoneTool(callID: callID, name: name, args: args, autonomous: autonomous, group: group) }
         case .hookEvent:
             break
         case .error(let key, let message):
@@ -5101,7 +5101,9 @@ final class AppModel {
 
     // MARK: Phone tools
 
-    private func runPhoneTool(callID: String, name: String, args: JSONValue, group: String) async {
+    /// autonomous: the hub's full-autonomy flag; `PhoneToolRegistry.call` checks it again and only then skips the card,
+    /// so such a call never waits in `phoneConfirmations` behind another write's card.
+    private func runPhoneTool(callID: String, name: String, args: JSONValue, autonomous: Bool, group: String) async {
         #if DEBUG && (os(iOS) || os(visionOS))
         if name == RuntimeCLI.hubTool {
             let (text, isError) = await RuntimeCLI.runFromHub(args)
@@ -5110,7 +5112,7 @@ final class AppModel {
             return
         }
         #endif
-        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args) { [weak self] summary in
+        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args, autonomous: autonomous) { [weak self] summary in
             await self?.confirm(summary) ?? false
         }
         guard let data = try? JSON.encoder.encode(content), let arr = try? JSONSerialization.jsonObject(with: data) else { return }
@@ -5399,7 +5401,10 @@ final class AppModel {
         guard allowSend(key), let api = api(key.group), let session = session(key), let queue = session.queued,
               queue.indices.contains(index), index < session.ownQueuedCount else { return }
         do {
-            let response = try await api.editQueue(key, keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index })
+            let response = try await api.editQueue(
+                key, keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index },
+                expectedQueue: session.isCodex ? Array(queue.prefix(session.ownQueuedCount)) : nil
+            )
             let pulled = response.queue
             let taken = pulled.indices.contains(index) ? pulled[index] : nil
             // A Persona hub returns its photos with the queue. An Agent queue has only text, so use this phone's outbox.

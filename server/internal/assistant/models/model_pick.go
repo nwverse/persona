@@ -2,6 +2,7 @@ package models
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -434,6 +435,10 @@ func (c *Component) PickModel(ctx context.Context, sid, machine string, in proto
 			model = out.Turn.WireModel
 		}
 		if err := c.PickedModelRefusal(ctx, launcherMachine, in.Launcher, model); err != nil {
+			var re *rpc.Error
+			if errors.As(err, &re) && re.Code != "" {
+				return ModelPick{}, err
+			}
 			return ModelPick{}, RefusePick(http.StatusBadRequest, err)
 		}
 	}
@@ -500,13 +505,103 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 		}
 	}
 	d, _ := c.host.Device(ctx, machine)
-	data, _ := json.Marshal(map[string]string{"launcher": name, "machine_name": d.Name}) // the hub words it (apierr.Sentence)
+	payload := map[string]any{"delivered": "none", "retryable": false, "launcher": name, "machine_name": d.Name}
+	if avail := c.availableLauncherNames(ctx, machine); len(avail) > 0 {
+		payload["available_launchers"] = avail
+	}
+	data, _ := json.Marshal(payload) // the hub words it (apierr.Sentence)
 	return &rpc.Error{Code: proto.CodeLauncherMissing, Message: fmt.Sprintf("launcher %s is not on %s", name, machine), Data: data}
 }
 
-// PickedModelRefusal: model can't be picked with launcher on machine because the launcher would not pass it to its
-// agent (it sets its own --model, or its agent takes no model). A model its list lacks is a typed one and is kept, as a
-// message's pick (#1644); a list that can't be read refuses nothing.
+// ExplicitLauncherRefusal verifies an explicitly requested launcher exists and is usable on machine. Unlike
+// MainChatFit, it fails immediately with launcher_missing (plus available_launchers) when the machine's live launcher
+// catalog is known and does not contain name, even when the machine defines no shell launchers of its own (it lists
+// plain claude then). An answer that names none of the node's own launchers is no list (LaunchersHere): nothing is
+// refused on it.
+func (c *Component) ExplicitLauncherRefusal(ctx context.Context, machine, name string) error {
+	return c.explicitLauncherRefusal(ctx, machine, name, true)
+}
+
+// ExplicitAgentLauncherRefusal is ExplicitLauncherRefusal for direct Agent session starts (POST /api/v1/sessions),
+// reporting all launchers available on machine in available_launchers rather than only assistant-capable ones.
+func (c *Component) ExplicitAgentLauncherRefusal(ctx context.Context, machine, name string) error {
+	return c.explicitLauncherRefusal(ctx, machine, name, false)
+}
+
+func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name string, assistantOnly bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" || proto.IsExternalLauncher(name) {
+		return nil
+	}
+	lang := c.RequestCtxLang(ctx)
+	if l, managed := c.ManagedNamed(ctx, name); managed {
+		if key := c.ScopeReason(l, machine); key != "" {
+			return &rpc.Error{Code: proto.CodeLauncherOutOfScope, Message: c.scopeText(ctx, lang, key, l, machine)}
+		}
+		if l.SkipsOwnService() {
+			return c.ownServiceErr(ctx, lang, l, machine)
+		}
+		if l.Kind == "api" && !MessagesAPI(l.API) {
+			return RefusePick(http.StatusBadRequest, i18n.Err("assistant-models.err_api_as_launcher"))
+		}
+		if l.Agent != "agy" {
+			return nil
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
+	if err != nil || !known {
+		return nil
+	}
+	if slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == name }) {
+		return nil
+	}
+	if _, readable := c.LaunchersHere(cctx, machine); !readable {
+		return nil // the hub-added built-in and managed launchers alone are no proof the node read its shell
+	}
+	avail := availablePickerLauncherNames(cctx, c, machine, picker, assistantOnly)
+	d, _ := c.host.Device(ctx, machine)
+	payload := map[string]any{
+		"delivered":           "none",
+		"retryable":           false,
+		"launcher":            name,
+		"machine_name":        d.Name,
+		"available_launchers": avail,
+	}
+	data, _ := json.Marshal(payload)
+	return &rpc.Error{Code: proto.CodeLauncherMissing, Message: fmt.Sprintf("launcher %s is not on %s", name, machine), Data: data}
+}
+
+func (c *Component) availableLauncherNames(ctx context.Context, machine string) []string {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
+	if err != nil || !known {
+		return nil
+	}
+	return availablePickerLauncherNames(cctx, c, machine, picker, true)
+}
+
+func availablePickerLauncherNames(ctx context.Context, c *Component, machine string, picker []assistantwire.ConfiguredLauncher, assistantOnly bool) []string {
+	source := picker
+	if assistantOnly {
+		if fits, err := c.AssistantLaunchersOf(ctx, machine, picker); err == nil && len(fits) > 0 {
+			source = fits
+		}
+	}
+	out := make([]string, 0, len(source))
+	for _, l := range source {
+		if l.Name != "" && !slices.Contains(out, l.Name) {
+			out = append(out, l.Name)
+		}
+	}
+	return out
+}
+
+// PickedModelRefusal reports why model cannot be picked with launcher on machine: the launcher fixes its own --model,
+// its agent takes no model, or its channel uses a fixed model policy and does not offer model (returning a structured
+// model_not_offered rpc.Error with available_models). Passthrough channels accept typed models (#1644).
 func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, model string) error {
 	ctx = WithLauncherPurpose(ctx, "assistant")
 	if proto.IsExternalLauncher(launcher) {
@@ -520,41 +615,570 @@ func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, m
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res, err := c.AskLauncherModels(cctx, machine, launcher, false) // the node keeps its list a while
+	if err != nil || (res.Locked == "" && res.Agent == "" && len(res.Models) == 0) {
+		return c.managedFixedChannelModelRefusal(ctx, machine, launcher, model)
+	}
 	switch {
-	case err != nil:
-		return nil
 	case res.Locked != "":
 		return i18n.Err("assistant-model_pick.err_locked", i18n.Args{"launcher": launcher})
-	case !takesTypedModel(res) && !ListsModel(res, model):
-		return i18n.Err("assistant-model_pick.err_no_model", i18n.Args{"launcher": launcher})
+	case res.ModelPolicy == proto.ModelPolicyFixed && !ListsModel(res, model):
+		if len(res.Models) == 0 && !takesTypedModel(res) && res.Agent != "" {
+			return i18n.Err("assistant-model_pick.err_no_model", i18n.Args{"launcher": launcher})
+		}
+		if c.managedChannelOffersModel(ctx, launcher, model) {
+			return nil
+		}
+		avail := availableAgentModelIDs(res.Models)
+		if len(avail) == 0 {
+			if ch, ok := c.managedChannelSupply(ctx, launcher); ok {
+				avail = availableChannelModelIDs(ch.Models)
+			}
+		}
+		return c.modelNotOfferedError(ctx, machine, launcher, model, avail)
+	case !takesTypedModel(res) && res.ModelPolicy != proto.ModelPolicyPassthrough && !ListsModel(res, model):
+		if len(res.Models) == 0 {
+			return i18n.Err("assistant-model_pick.err_no_model", i18n.Args{"launcher": launcher})
+		}
+		if c.managedChannelOffersModel(ctx, launcher, model) {
+			return nil
+		}
+		return c.modelNotOfferedError(ctx, machine, launcher, model, availableAgentModelIDs(res.Models))
 	}
 	return nil
 }
 
-// KeepStartPick keeps the launcher / model / effort a new main conversation was started with (POST
-// /api/v1/assistant/conversations, Main: true) as its pick, so its later messages keep them, and shows it on sess.
-// Only the main conversation keeps a pick (#6911): main is passed explicitly because a carried start
-// (startMain) calls this before settings name the new conversation as the main one. Another conversation's start
-// runs on what it named but keeps nothing. Nothing is kept when neither a launcher nor a model was named, or when
-// the start fell back to another launcher than the one named (or than the one the model was for); an effort a pick
-// can't carry is left out.
-func (c *Component) KeepStartPick(ctx context.Context, sess *proto.Session, launcher, model, effort string, main bool) {
-	launcher, effort = strings.TrimSpace(launcher), strings.TrimSpace(effort)
-	switch {
-	case !main, launcher == "" && model == "", sess.Launcher == "":
-		return // an effort alone (iOS sends its last one with every start) is no pick: Model configuration still holds
-	case launcher != "" && launcher != sess.Launcher, model != "" && model != sess.Model:
-		return // it fell back: the pick is not what runs
+func (c *Component) managedChannelSupply(ctx context.Context, launcher string) (proto.ChannelSupply, bool) {
+	l, managed := c.ManagedNamed(ctx, launcher)
+	if !managed {
+		return proto.ChannelSupply{}, false
 	}
-	if !slices.Contains(pickEfforts, effort) {
+	chName := cmp.Or(l.ChannelAlias, l.Channel, l.Name)
+	if catalog, ok := c.channelCatalog(ctx); ok {
+		if i := slices.IndexFunc(catalog, func(ch StoredChannel) bool { return ch.Name == chName }); i >= 0 {
+			return catalog[i].supply(), true
+		}
+	}
+	p := managedProtocol(l.ManagedLauncher, MergeRuntimeCaps(BuiltinRuntimeCaps(), nil))
+	return proto.ChannelSupply{
+		Name:        chName,
+		DisplayName: l.DisplayName,
+		Kind:        proto.ChannelManaged,
+		Runtime:     l.AgentType(),
+		Models:      channelModels(l.Models, p),
+	}, true
+}
+
+func (c *Component) managedChannelOffersModel(ctx context.Context, launcher, model string) bool {
+	ch, ok := c.managedChannelSupply(ctx, launcher)
+	if !ok || len(ch.Models) == 0 {
+		return false
+	}
+	_, _, listed := FindModel(ch, model)
+	return listed
+}
+
+func (c *Component) managedFixedChannelModelRefusal(ctx context.Context, machine, launcher, model string) error {
+	ch, ok := c.managedChannelSupply(ctx, launcher)
+	if !ok {
+		return nil
+	}
+	if proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) != proto.ModelPolicyFixed || len(ch.Models) == 0 {
+		return nil
+	}
+	if _, _, listed := FindModel(ch, model); listed {
+		return nil
+	}
+	return c.modelNotOfferedError(ctx, machine, launcher, model, availableChannelModelIDs(ch.Models))
+}
+
+func availableAgentModelIDs(rows []proto.AgentModel) []string {
+	out := make([]string, 0, len(rows))
+	var defaultResolved string
+	for _, m := range rows {
+		if m.Custom {
+			continue
+		}
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		if strings.EqualFold(id, "default") {
+			if defaultResolved == "" && strings.TrimSpace(m.Resolved) != "" {
+				defaultResolved = strings.TrimSpace(m.Resolved)
+			}
+			continue
+		}
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	if defaultResolved != "" && !slices.Contains(out, defaultResolved) {
+		out = append([]string{defaultResolved}, out...)
+	}
+	return out
+}
+
+func availableChannelModelIDs(models []proto.ChannelModel) []string {
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		id := strings.TrimSpace(m.Canonical)
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (c *Component) modelNotOfferedError(ctx context.Context, machine, launcher, model string, available []string) *rpc.Error {
+	if available == nil {
+		available = []string{}
+	}
+	d, _ := c.host.Device(ctx, machine)
+	payload := map[string]any{
+		"delivered":        "none",
+		"retryable":        false,
+		"launcher":         launcher,
+		"model":            model,
+		"available_models": available,
+	}
+	if d.Name != "" {
+		payload["machine_name"] = d.Name
+	}
+	data, _ := json.Marshal(payload)
+	lang := c.RequestCtxLang(ctx)
+	msg := apierr.Sentence(lang, proto.CodeModelNotOffered, payload)
+	return &rpc.Error{Code: proto.CodeModelNotOffered, Message: msg, Data: data}
+}
+
+// ApplyAndCheckPickFor applies pick to p (ApplyPickFor) and validates any remembered non-external model against the
+// launcher's and channel's model policy so a model removed from a fixed catalog is refused instead of silently changed.
+func (c *Component) ApplyAndCheckPickFor(ctx context.Context, machine, purpose string, p map[string]any, pick ModelPick) error {
+	if err := c.ApplyPickFor(ctx, purpose, p, pick); err != nil {
+		return err
+	}
+	if proto.IsExternalLauncher(pick.Launcher) || pick.Model == "" {
+		return nil
+	}
+	used, _ := p["launcher"].(string)
+	if pick.Channel != "" {
+		if err := c.fixedChannelModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Channel, pick.Model); err != nil {
+			return err
+		}
+	}
+	return c.PickedModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Model)
+}
+
+func (c *Component) fixedChannelModelRefusal(ctx context.Context, machine, launcher, chName, model string) error {
+	catalog, ok := c.channelCatalog(ctx)
+	if !ok {
+		return nil
+	}
+	i := slices.IndexFunc(catalog, func(ch StoredChannel) bool { return ch.Name == chName })
+	if i < 0 {
+		return nil
+	}
+	ch := catalog[i].supply()
+	if proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) != proto.ModelPolicyFixed || len(ch.Models) == 0 {
+		return nil
+	}
+	if _, _, listed := FindModel(ch, model); listed {
+		return nil
+	}
+	return c.modelNotOfferedError(ctx, machine, launcher, model, availableChannelModelIDs(ch.Models))
+}
+
+// FillRequestedModel sets sess.RequestedModel from sess.ModelPick when the conversation was explicitly given a model
+// and the node has not yet reported a non-empty requested_model or transcript model.
+func FillRequestedModel(sess *proto.Session) {
+	if sess == nil || sess.ModelPick == nil || sess.ModelPick.Model == "" {
+		return
+	}
+	if sess.RequestedModel == nil || (*sess.RequestedModel == "" && sess.Model == "") {
+		m := sess.ModelPick.Model
+		sess.RequestedModel = &m
+	}
+}
+
+// SetStartModel populates sess.Effort, sess.Model, and sess.RequestedModel from the resolved start params.
+func SetStartModel(sess *proto.Session, params map[string]any) {
+	sess.Effort, _ = params["effort"].(string)
+	if sess.Effort == "" {
+		if turn, ok := params["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Effort != "" {
+			sess.Effort = turn.Spec.Effort
+		}
+	}
+	requestedModel, _ := params["model"].(string)
+	sess.Model = requestedModel // what it was started with ("": the launcher's default)
+	sess.RequestedModel = &requestedModel
+}
+
+// KeepStartRoutePick persists an explicit runtime/channel execution route on a newly started conversation.
+func (c *Component) KeepStartRoutePick(ctx context.Context, sess *proto.Session, runtime, channel, model, effort string) {
+	if !ValidPickEffort(effort) {
 		effort = ""
 	}
-	p := ModelPick{MachineID: sess.MachineID, Launcher: sess.Launcher, Model: model, Effort: effort, At: time.Now().UTC()}
+	pick := ModelPick{MachineID: sess.MachineID, Launcher: sess.Launcher, Runtime: runtime, Channel: channel, Model: model, Effort: effort, At: time.Now().UTC()}
+	if err := c.SetModelPick(ctx, sess.SessionID, &pick); err != nil {
+		c.host.Logf("[%s] %s: keep the execution route it started on: %v", sess.MachineID, textfmt.Short(sess.SessionID), err)
+		return
+	}
+	sess.ModelPick = pick.ProtoPick()
+}
+
+// ReconcileStartPick preserves or persists the start pick and requested_model on a reconciled start.status session.
+func (c *Component) ReconcileStartPick(ctx context.Context, sess *proto.Session, launcher, model, effort, runtime, channel string, allowEffortOnly bool) {
+	if existingPick, already := c.ModelPickOf(ctx, sess.MachineID, sess.SessionID); already {
+		sess.ModelPick = existingPick.ProtoPick()
+	} else {
+		if sess.Launcher == "" && strings.TrimSpace(launcher) != "" {
+			sess.Launcher = strings.TrimSpace(launcher)
+		}
+		if sess.Model == "" && sess.RequestedModel == nil && strings.TrimSpace(model) != "" {
+			req := strings.TrimSpace(model)
+			sess.RequestedModel = &req
+		}
+		c.KeepStartPick(ctx, sess, launcher, model, effort, runtime, channel, allowEffortOnly)
+	}
+	FillRequestedModel(sess)
+}
+
+// StartPurposeKeepsPick reports whether a conversation started under purpose persists an explicit start model or
+// execution-route pick. Ordinary conversations (purpose == "") and Lark /agent conversations keep explicit start
+// picks; other purpose-bound conversations (such as inbox.agent) continue following their purpose configuration.
+func StartPurposeKeepsPick(purpose string) bool {
+	return purpose == "" || purpose == PurposeLarkAgent
+}
+
+// ResolveSendPick loads conversation sid's persisted pick for a follow-up message: enforcing external-pick scope,
+// returning usePick=true when the message picks neither launcher nor model so the caller runs sendOnPick, inheriting
+// the persisted launcher on non-global-following conversations when only model is sent, and carrying the persisted
+// effort forward when re-sending the same launcher and model without an explicit effort.
+func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p map[string]any, launcher, askedEffort string, asked, picked, followsSetting bool) (string, ModelPick, bool, bool, error) {
+	resolvedLauncher := launcher
+	var existingPick ModelPick
+	hasPick := false
+	if !asked {
+		var err error
+		existingPick, hasPick, err = c.ReadModelPick(ctx, machine, sid)
+		if err != nil {
+			return "", ModelPick{}, false, false, err // an unreadable pick book is not permission to fall back to the default
+		}
+		if hasPick {
+			if proto.IsExternalLauncher(existingPick.Launcher) {
+				if model, _ := p["model"].(string); picked && model != existingPick.Model {
+					return "", ModelPick{}, false, false, i18n.Err("external-adapter.scope_required") // change the persisted pick, not a message's model
+				}
+				return resolvedLauncher, existingPick, true, true, nil
+			}
+			if !picked {
+				return resolvedLauncher, existingPick, true, true, nil
+			}
+			if !followsSetting && existingPick.Launcher != "" {
+				resolvedLauncher = existingPick.Launcher
+				p["launcher"] = resolvedLauncher
+			}
+		}
+	} else if pick, ok, err := c.ReadModelPick(ctx, machine, sid); err == nil && ok {
+		existingPick, hasPick = pick, true
+	}
+	if hasPick && (asked || picked) && askedEffort == "" && existingPick.Effort != "" {
+		curModel, _ := p["model"].(string)
+		if resolvedLauncher == existingPick.Launcher && curModel == existingPick.Model {
+			p["effort"] = existingPick.Effort
+		}
+	}
+	return resolvedLauncher, existingPick, hasPick, false, nil
+}
+
+// KeepSendPick persists a validated explicit launcher/model choice sent on a follow-up message so subsequent
+// model-less turns stay on it instead of reverting to an earlier pick or the purpose default.
+func (c *Component) KeepSendPick(ctx context.Context, machine, sid, askedLauncher string, asked, picked bool, p map[string]any) {
+	if c.host.Store() == nil {
+		return
+	}
+	used, _ := p["launcher"].(string)
+	if used == "" || proto.IsExternalLauncher(used) {
+		return
+	}
+	if asked && used != askedLauncher {
+		return // FinishMainChatModel fell back to a substitute launcher; do not persist the unrun launcher
+	}
+	model, _ := p["model"].(string)
+	effort, _ := p["effort"].(string)
+	if turn, ok := p["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Effort != "" {
+		if turn.Spec.Model != "" {
+			model = turn.Spec.Model
+		}
+		effort = turn.Spec.Effort
+	}
+	if !picked {
+		model = "" // message named only a launcher (launcher default)
+	} else if model == "" {
+		return // FinishMainChatModel dropped the explicit model during fallback
+	}
+	if !ValidPickEffort(effort) {
+		effort = ""
+	}
+	pick := ModelPick{MachineID: machine, Launcher: used, Model: model, Effort: effort, At: time.Now().UTC()}
+	if err := c.SetModelPick(ctx, sid, &pick); err != nil {
+		c.host.Logf("[%s] %s: keep the message's model choice: %v", machine, textfmt.Short(sid), err)
+	}
+}
+
+// FinishLogicalSendPick validates the active or explicit model on a switched logical conversation against fixed-channel
+// catalogs and persists explicit follow-up overrides onto the active segment pick.
+func (c *Component) FinishLogicalSendPick(ctx context.Context, machine, sid, execMachine, launcher, askedLauncher, askedModel string, inherited bool, p map[string]any) error {
+	if inherited || proto.IsExternalLauncher(launcher) {
+		return nil
+	}
+	if model, _ := p["model"].(string); model != "" {
+		checkModel := model
+		if turn, ok := p["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Model != "" {
+			checkModel = turn.Spec.Model
+		}
+		if err := c.PickedModelRefusal(ctx, execMachine, launcher, checkModel); err != nil {
+			return err
+		}
+	}
+	if askedLauncher != "" || askedModel != "" {
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, askedLauncher != "", askedModel != "", p)
+	}
+	return nil
+}
+
+// CheckSendLauncherFit validates an explicit send launcher against MainChatFit and resolves or clears a carried-over
+// non-picked model that is no longer in the launcher's list.
+func (c *Component) CheckSendLauncherFit(ctx context.Context, machine, sid, launcher string, p map[string]any, asked, picked bool, lang i18n.Lang) error {
+	if launcher == "" {
+		return nil
+	}
+	model, _ := p["model"].(string)
+	fit, refusal := c.MainChatFit(ctx, machine, launcher)
+	switch {
+	case fit == MainChatRefused && asked:
+		return refusal
+	case fit == MainChatFits && model != "" && !picked:
+		resolved, ok := c.ResolveLauncherModel(ctx, machine, launcher, model)
+		if !ok {
+			c.host.Logf("[%s] %s: model %s is not in %s's list any more, using its default", machine, textfmt.Short(sid), model, launcher)
+			delete(p, "model")
+			LeaveLauncherNote(ctx, i18n.T(lang, "assistant-start.model_missing", i18n.Args{"model": model, "launcher": launcher}))
+		} else if resolved != "" && resolved != model {
+			// The gateway echoed a routed name for an older node's row: send the launcher's clean declared id.
+			p["model"] = resolved
+		}
+	}
+	return nil
+}
+
+// ValidPickEffort reports whether effort is one a conversation pick may carry.
+func ValidPickEffort(effort string) bool {
+	return slices.Contains(pickEfforts, strings.TrimSpace(effort))
+}
+
+// KeepStartPick keeps an explicit launcher / model / effort (or runtime / channel route) a conversation was started
+// with (POST /api/v1/assistant/conversations) as its persisted pick, so follow-up messages without a model keep
+// running on it, and shows it on sess. Nothing is kept when no explicit choice was named (an effort alone without a
+// purpose is ignored because older mobile builds send their last effort with every start), or when the start fell back
+// to another launcher or dropped the requested model; an effort a pick can't carry is left out.
+func (c *Component) KeepStartPick(ctx context.Context, sess *proto.Session, launcher, model, effort, runtime, channel string, allowEffortOnly bool) {
+	launcher, model, effort = strings.TrimSpace(launcher), strings.TrimSpace(model), strings.TrimSpace(effort)
+	runtime, channel = strings.TrimSpace(runtime), strings.TrimSpace(channel)
+	if sess == nil || sess.SessionID == "" || sess.Launcher == "" {
+		return
+	}
+	hasRoute := launcher != "" || model != "" || runtime != "" || channel != ""
+	if !hasRoute && (!allowEffortOnly || !ValidPickEffort(effort)) {
+		return // an effort alone without a purpose (iOS sends its last one with every start) is no pick: Model configuration still holds
+	}
+	ranModel := sess.Model
+	if ranModel == "" && sess.RequestedModel != nil {
+		ranModel = *sess.RequestedModel
+	}
+	if launcher != "" && launcher != sess.Launcher {
+		return // it fell back: the pick is not what runs
+	}
+	if model == "default" && ranModel == "" {
+		model = ""
+	} else if model != "" && !startModelMatches(model, effort, ranModel) {
+		return // it fell back: the pick is not what runs
+	}
+	if !ValidPickEffort(effort) {
+		effort = ""
+	}
+	if !hasRoute {
+		model = ranModel
+	}
+	p := ModelPick{MachineID: sess.MachineID, Launcher: sess.Launcher, Model: model, Effort: effort, Runtime: runtime, Channel: channel, At: time.Now().UTC()}
 	if err := c.SetModelPick(ctx, sess.SessionID, &p); err != nil {
 		c.host.Logf("[%s] %s: keep the model it started on: %v", sess.MachineID, textfmt.Short(sess.SessionID), err)
 		return
 	}
 	sess.ModelPick = p.ProtoPick()
+}
+
+func startModelMatches(asked, effort, ran string) bool {
+	if asked == ran {
+		return true
+	}
+	if ran == "" {
+		return false
+	}
+	if base, suffixEffort, ok := SplitEffortSuffix(proto.TrimModelWindow(ran)); ok {
+		if base == proto.TrimModelWindow(asked) && (effort == "" || effort == suffixEffort) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckStartLauncher checks an explicit start launcher, refusing missing launchers immediately when strict (extension
+// and lark.agent starts) and enforcing MainChatFit otherwise.
+func (c *Component) CheckStartLauncher(ctx context.Context, machine, launcher string, strict bool) error {
+	if strict {
+		if err := c.ExplicitLauncherRefusal(ctx, machine, launcher); err != nil {
+			return err
+		}
+	}
+	if fit, refusal := c.MainChatFit(ctx, machine, launcher); fit == MainChatRefused {
+		return refusal
+	}
+	return nil
+}
+
+// CheckPickedStartModel validates an explicit start model against the settled launcher, returning structured rpc.Error
+// refusals (e.g. model_not_offered) directly or wrapping other pick rejections as 400 PickError.
+func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher, askedModel string, params map[string]any) error {
+	model, _ := params["model"].(string)
+	if askedModel == "" || model != askedModel {
+		return nil
+	}
+	err := c.PickedModelRefusal(ctx, machine, launcher, model)
+	if err == nil {
+		return nil
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code != "" {
+		return err
+	}
+	return RefusePick(http.StatusBadRequest, err)
+}
+
+// CheckAskedSendLauncher verifies an explicit launcher picked on a message send exists on machine and matches the
+// conversation's agent kind.
+func (c *Component) CheckAskedSendLauncher(ctx context.Context, machine, sid, launcher string) error {
+	if err := c.ExplicitLauncherRefusal(ctx, machine, launcher); err != nil {
+		return err
+	}
+	return c.OtherKindPick(ctx, machine, sid, launcher)
+}
+
+// FinishAndCheckSendModel finalizes a conversation message's launcher/model parameters and validates an explicit model
+// pick against fixed-channel catalogs.
+func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, purpose string, p map[string]any, pickedLauncher, pickedModel bool) error {
+	if _, err := c.FinishMainChatModel(ctx, machine, purpose, p, pickedLauncher); err != nil {
+		return err
+	}
+	if pickedModel {
+		if model, _ := p["model"].(string); model != "" {
+			used, _ := p["launcher"].(string)
+			return c.PickedModelRefusal(ctx, machine, used, model)
+		}
+	}
+	return nil
+}
+
+// ResolveAgentLaunch resolves a direct-session start via ResolveLaunch, mapping fixed-channel model refusals and
+// missing explicit launchers to structured model_not_offered / launcher_missing rpc.Errors.
+func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
+	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
+	if err != nil {
+		var re *rpc.Error
+		if errors.As(err, &re) && (re.Code == proto.CodeLauncherOutOfScope || re.Code == proto.CodeLauncherOwnService) {
+			return assistantwire.ResolvedLaunchWire{}, err
+		}
+		if structured := c.StructuredLaunchRefusal(ctx, req.Draft.Machine, own, err, req.Lang); structured != nil {
+			return assistantwire.ResolvedLaunchWire{}, structured
+		}
+		return assistantwire.ResolvedLaunchWire{}, &rpc.Error{Code: assistantwire.CodeBadRequest, Message: i18n.Localize(err, req.Lang)}
+	}
+	if own.Launcher != "" && req.Draft.Host == "" && req.Draft.Runtime == "" && req.Draft.Channel == "" {
+		if err := c.ExplicitAgentLauncherRefusal(ctx, req.Draft.Machine, own.Launcher); err != nil {
+			return assistantwire.ResolvedLaunchWire{}, err
+		}
+	}
+	return resolved, nil
+}
+
+// StructuredLaunchRefusal converts LaunchRefusalError and missing-launcher errors into coded rpc.Errors with
+// available_models or available_launchers payloads.
+func (c *Component) StructuredLaunchRefusal(ctx context.Context, machineID string, own StartPick, err error, lang i18n.Lang) error {
+	devName := ""
+	if d, ok := c.host.Device(ctx, machineID); ok {
+		devName = d.Name
+	}
+	var lre *assistantwire.LaunchRefusalError
+	if errors.As(err, &lre) {
+		switch lre.Code {
+		case assistantwire.LaunchFailModelNotFound:
+			avail := lre.Available
+			if avail == nil {
+				avail = []string{}
+			}
+			payload := map[string]any{
+				"delivered":        "none",
+				"retryable":        false,
+				"launcher":         cmp.Or(own.Launcher, lre.Launcher),
+				"model":            cmp.Or(lre.Model, own.Model),
+				"available_models": avail,
+			}
+			if devName != "" {
+				payload["machine_name"] = devName
+			}
+			data, _ := json.Marshal(payload)
+			return &rpc.Error{Code: proto.CodeModelNotOffered, Message: lre.Message, Data: data}
+		case assistantwire.LaunchFailLauncherUnknown:
+			launcher := cmp.Or(lre.Launcher, own.Launcher)
+			payload := map[string]any{
+				"delivered":           "none",
+				"retryable":           false,
+				"launcher":            launcher,
+				"available_launchers": []string{},
+			}
+			if devName != "" {
+				payload["machine_name"] = devName
+			}
+			data, _ := json.Marshal(payload)
+			return &rpc.Error{Code: proto.CodeLauncherMissing, Message: lre.Message, Data: data}
+		}
+	}
+	var msg *i18n.Message
+	if errors.As(err, &msg) && (msg.Key == "assistant-tasks.launcher_not_on_machine" || msg.Key == "apierr-apierr.launcher_missing") {
+		launcher, _ := msg.Args["launcher"].(string)
+		launcher = cmp.Or(launcher, own.Launcher)
+		avail := []string{}
+		if raw, _ := msg.Args["launchers"].(string); strings.TrimSpace(raw) != "" {
+			for _, name := range strings.Split(raw, ",") {
+				if name = strings.TrimSpace(name); name != "" {
+					avail = append(avail, name)
+				}
+			}
+		}
+		machineName, _ := msg.Args["machine"].(string)
+		machineName = cmp.Or(devName, machineName)
+		payload := map[string]any{
+			"delivered":           "none",
+			"retryable":           false,
+			"launcher":            launcher,
+			"available_launchers": avail,
+		}
+		if machineName != "" {
+			payload["machine_name"] = machineName
+		}
+		data, _ := json.Marshal(payload)
+		return &rpc.Error{Code: proto.CodeLauncherMissing, Message: i18n.Localize(err, lang), Data: data}
+	}
+	return nil
 }
 
 // StoredPickRefused: err refuses a pick, or a message on its conversation's pick, and carries a code the hub words and
@@ -563,7 +1187,7 @@ func (c *Component) KeepStartPick(ctx context.Context, sess *proto.Session, laun
 func StoredPickRefused(err error) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && slices.Contains([]string{proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService,
-		proto.CodeLauncherMissing, assistantwire.CodeLauncherOtherKind, assistantwire.CodeBadRequest}, re.Code)
+		proto.CodeLauncherMissing, proto.CodeModelNotOffered, assistantwire.CodeLauncherOtherKind, assistantwire.CodeBadRequest}, re.Code)
 }
 
 // ModelPickRoutes: PUT /api/v1/assistant/conversations/{id}/model {launcher | runtime?+channel?, model?, effort?,

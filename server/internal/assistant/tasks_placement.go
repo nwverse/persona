@@ -699,7 +699,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	language := answerLanguage(s.hello(ctx).Locale)
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
-		entry = s.taskEntry(ctx, m.ID, fit)
+		entryHost, _ := params["host"].(string)
+		if t.inPane != "" && entryHost == "" {
+			entryHost = proto.EngineHerdr
+		}
+		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
 	entry.Readonly = t.Readonly
 	criteria := t.DoneWhen
@@ -726,7 +730,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		case t.Role == roleLeader: // the leader uses the same verified entry as the handoff note above
 			rules = append(rules, prompts.RenderTaskLeader(prompts.TaskLeader{Terminal: entry.Terminal()}))
 		case t.Parent != "":
-			rules = append(rules, prompts.RenderTaskWorker())
+			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).

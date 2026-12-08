@@ -856,6 +856,7 @@ func TestAgentStartUnknownLinksDelayedCreationIDAfterTaskClosed(t *testing.T) {
 func TestAgentStartDelayedCreationKeepsOriginalRun(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retried=%t", retry), func(t *testing.T) {
+			agentStartTimeoutOf(t, agentStartTimeout) // the start's own wait; the pause before adopting's second list 5 ms
 			ctx := t.Context()
 			database := taskRecoveryDatabase(t)
 			s, f := newQuietServiceOn(t, database)
@@ -1194,12 +1195,12 @@ func TestAgentStartDefiniteFailuresStayErrors(t *testing.T) {
 // definite failure. This is the release-side control for the detached failure write above.
 func TestAgentStartCallerCancellationKeepsUnknownResultNeutral(t *testing.T) {
 	s, f := newQuietServiceOn(t, todoTestDB(t))
-	// The bound running out is what makes the start unknown here (the fake never answers, and the detached start
-	// outlives the caller's cancel). It also covers the reads before the node is asked, the model configuration from
-	// Postgres among them: one second was not always enough for those on a loaded machine (#14159).
+	// The bound covers the reads before the node is asked, the model configuration from Postgres among them (one second
+	// was not always enough on a loaded machine, #14159). Nothing waits it out: the node's answer, after the caller's
+	// cancel, is the bound running out (DeadlineExceeded), as for a detached start that outlived the cancel.
 	agentStartTimeoutOf(t, 3*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
-	f.slowStart = true
+	f.failStart = context.DeadlineExceeded
 	f.onStart = func(*fakeHub, map[string]any) { cancel() }
 	res, err := s.runTool(ctx, "server", "conv1", "agent_start",
 		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"check CI"}`))
@@ -1340,6 +1341,7 @@ func TestSendDeadlineBeforeDispatch(t *testing.T) {
 
 // The adoption filter: new, hub-started, non-assistant, same launcher and directory, fresh sign of life.
 func TestAdoptStartedSessionFilters(t *testing.T) {
+	shortAgentStartTimeout(t) // each session it does not adopt waits out the pause before a second list
 	s, f := newTaskService(t)
 	now := time.Now().UTC()
 	mk := func(id string, fn func(*proto.Session)) proto.Session {

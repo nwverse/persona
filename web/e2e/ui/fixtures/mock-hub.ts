@@ -90,6 +90,7 @@ export interface OpenAppOptions {
   viewport?: { width: number; height: number };
   reducedMotion?: "reduce" | "no-preference";
   path?: string;
+  features?: string[];
   inboxItems?: MockInboxItem[];
   todos?: Todo[];
 }
@@ -103,10 +104,12 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
     page.on("pageerror", (err) => pageErrors.push(String(err)));
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
-      // Negative API tests may expect one mocked 502. Keep all other console failures actionable.
+      // Negative / compatibility API tests may expect a mocked 404 or 502. Keep all other console failures actionable.
       const expected502 = msg.text() === "Failed to load resource: the server responded with a status of 502 (Bad Gateway)"
         && testInfo.annotations.some((a) => a.type === "expected-http-502" && a.description === msg.location().url);
-      if (!expected502) consoleErrors.push(msg.text());
+      const expected404 = msg.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        && testInfo.annotations.some((a) => a.type === "expected-http-404" && a.description === msg.location().url);
+      if (!expected502 && !expected404) consoleErrors.push(msg.text());
     });
 
     const openApp: OpenAppFn = async (options = {}) => {
@@ -117,6 +120,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         viewport,
         reducedMotion = "reduce",
         path = "/",
+        features = [],
         inboxItems = DEFAULT_INBOX_ITEMS,
         todos = [],
       } = options;
@@ -256,7 +260,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
       });
 
       await page.routeWebSocket("**/api/v1/ws**", (ws) => {
-        ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [] }));
+        ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features }));
         ws.onMessage((msg) => {
           if (String(msg).includes("app_ping")) ws.send(JSON.stringify({ type: "pong" }));
         });
