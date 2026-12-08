@@ -1467,6 +1467,7 @@ Writes without items (titles, modes) also advance `updated_at`, returning empty 
 ## Wrap horizontal rows when they do not fit; do not rely on horizontal scrolling (#3594)
 
 Scrollbars are globally hidden, and mouse wheels scroll vertically only. Overflowing horizontal rows (Settings categories) hide later items from mouse users, who cannot scroll to them. Wrap the row (button text stays single-line) or use a menu.
+A row that has to stay on one line (the sidebar's computer tabs, a filter strip) instead takes `useSidewaysRow` (`ui/use-sideways-row.ts`, #26203), which turns the wheel sideways over it. React's `onWheel` is passive, so a hand-written handler there cannot stop the page from scrolling too, and the two ad-hoc ones (Inbox sections, the team panel) also kept the wheel at the row's end, trapping the sidebar under them. The hook listens without `passive`, gives the turn back at either end, and leaves `deltaX` (a trackpad's swipe), Shift and Ctrl to the browser. A notch that lands mid-glide would count from `scrollLeft`, wherever the glide had reached, and fall short, so quick notches count from the pending target instead. Playwright's `page.mouse.wheel(0, 100)` is a real wheel through Chrome's input path and shows the hand-back (`scrollLeft` stops at the end, then the sidebar's `scrollTop` moves).
 Nothing may float under a page's header assuming its height: the connection-status pill once sat at `--page-header` (Settings wrote its taller header's height there) and still covered fields and titles, so it is now a strip above the page that pushes it down (`App.tsx`, web usability audit item 87).
 
 ## Do not fade answers in again after remounting (2026-11-06, #4107)
@@ -2040,3 +2041,12 @@ node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rena
 target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
 box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
 `reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.
+
+## The build's typecheck reads the tests; `tsc -p .` does not (2026-12-08, #26233)
+
+`npm run build` starts with `node scripts/typecheck.mjs`, which also checks the `tsconfig.tests-*.json` projects. A bare
+`npx tsc --noEmit -p .` checks no test file. #25950 passed the bare run and broke `main`'s build with two TS2345s in a
+test: the fixture gave a due bucket's `todo_ids` as plain strings, and `TodoBoardDueGroup.todo_ids` is `TodoID[]`, a
+branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run typecheck`; build wire ids in fixtures
+with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
+written.

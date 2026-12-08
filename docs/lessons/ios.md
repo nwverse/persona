@@ -3655,6 +3655,44 @@ at the root (`RootView.DemoStripAbove`) — which shortens the container every p
 place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
 its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
 
+## A UI test's row below the screen does not exist yet (2026-12-08, #26184)
+
+The drawer is a `List`, and a `List` makes only the rows on screen. When the Separate layout's drawer gained more places,
+the All Chats row slid below the screen, and three UI tests that waited for `sidebar-all-chats` to exist failed with
+"no All Chats row". Nothing in the app had broken: a person scrolls to the row. The tests had passed only while the row
+happened to fit. Wait for something that is always on screen (the Recent heading), then
+`for _ in 0..<8 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }`, and swipe back down before
+looking for anything above. Look a heading up with `app.descendants(matching: .any)[id]`, not `app.buttons[id]`: the
+fold's identifier is on its cell, so it is not a button.
+
+The same day, #26012 reordered the tab bar and left `TabBarDrawerTests` asserting the old order of the drawer's places,
+which read the bar's list (#26229). **When you change an order the app reads from one list, grep the UI tests for the
+identifiers it orders** (`sidebar-place-…` as well as `shell-tab-…`), not only for the words.
+
+## An answer's delivery states exist only while To-dos V1 is on (2026-12-08, #24893)
+
+The answer states #25906 added (on its way: the asks route said `delivered: "pending"`; not reached: a 423 with
+`recorded: true`) come from the held answer: `DecisionAnswers.answer` holds it in `TodoOutbox` and sends it through the
+asks route only while `Hold.live` has a value, which needs `TodosV1.shared.isOn`. With V1 off, and it is off in every
+build while `TodosV1.released` is `false`, the answer goes straight to `POST …/todos/{id}/accept` and the card says
+"Answered" whatever the hub did with it. The Tasks page's ask card (#25381) and the To-dos page behave alike, so there
+was no defect; the screenshots just could not exist yet. Three rounds of shots were spent before the mock's own log
+showed `accept` every time.
+
+- Before shooting an answer's outcome, check which route the mock received (its request log), not the pixels.
+- A to-do answer reaches the asks route only with both: the hub's hello listing `todo_view` and `todo_asks`, and V1 on
+  (`-showTodosV1 YES` in a DEBUG build, as `TodosV1AnswersTests` launches). With V1 forced on, the To-dos place opens
+  the V1 list, so a launch argument aimed at another page there may not land.
+- The release issue (#18023) carries the shots still owed, so they are taken when V1 ships.
+
+## A `Task { … }` as a closure's only expression can be ambiguous (2026-12-08, #25687)
+
+`EmptyStateView`'s `action: (title: String, run: () -> Void)` written as `run: { Task { await store.send(.loadNextPage) } }`
+failed to build with "ambiguous use of `init(name:priority:operation:)`", and `Task { @MainActor in … }` did not help:
+the closure's single expression is the `Task` itself, and Swift tries to match the `Task` value against the closure's
+`Void` result. Give the action a method (`private func loadMore() { Task { await store.send(.loadNextPage) } }`) and pass
+`loadMore`; a statement before the `Task`, or `_ = Task { … }`, also works.
+
 ## An identifier on a `DisclosureSection` replaces its rows' own (2026-12-08, #26282)
 
 - `DisclosureSection` (`apple/Persona/DesignSystem/Disclosure.swift`) lays its header and its body out as rows of the
