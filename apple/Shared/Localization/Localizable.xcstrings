@@ -102166,6 +102166,29 @@
       },
       "extractionState": "manual"
     },
+    "Hide it here for now; nothing is sent [Decision Menu]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide it here for now; nothing is sent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここではいったん隠します。何も送りません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先在这里藏起来，什么都不发"
+          }
+        }
+      }
+    },
     "HTML Card": {
       "shouldTranslate": false,
       "localizations": {
@@ -115339,6 +115362,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "继续录"
+          }
+        }
+      }
+    },
+    "Keep the task open and choose nothing; you can undo it [Decision Menu]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the task open and choose nothing; you can undo it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクは開いたまま、どれも選びません。元に戻せます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务保持开着，不选任何选项；可以撤销"
           }
         }
       }
@@ -237708,6 +237754,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "The supervisor passes on “%@” instead; this can't be undone [Decision Menu]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The supervisor passes on “%@” instead; this can't be undone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代わりに監督役が「%@」を引き継いで伝えます。元に戻せません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改由督办接手转交「%@」；不能撤销"
+          }
+        }
+      }
     },
     "The switch result is unconfirmed. Retrying uses the same request; it will not start another switch. %@": {
       "extractionState": "manual",

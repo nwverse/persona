@@ -634,12 +634,14 @@ def blocked_round(t):
         return
     if t.get("ask"):
         t["ask"].update(delivery="blocked", chosen=chosen, resume_terminal={"machine_id": "macbook", "session_id": sid(0)},
-                        card={"card_class": "answer", "actions": [{"key": "later"}, {"key": "dismiss"}]})
+                        card={"card_class": "answer", "actions": [{"key": "later"}, {"key": "dismiss"}]}, default="never")
+        t["ask"].pop("deadline", None)  # no default is taken once an answer is recorded (#25913)
     if t.get("view"):
         t["view"] = copy.deepcopy(t["view"])
         for a in t["view"].get("asks", []):
             if a.get("kind") == "decision":
                 a.update(delivery="blocked", chosen=chosen)
+                a.pop("default_at", None)
 
 
 def answers(now):

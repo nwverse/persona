@@ -455,6 +455,8 @@ struct DecisionRow: View {
     /// A fixed answer went back to Persona (from this phone, or the hub says so): the decision may still wait, and the
     /// row keeps its controls.
     var sentBack: Bool { state == .sentBack || ask.response != nil }
+    /// The answer this round kept though its Agent's computer refused it: just now, or as the hub lists the round (#25490).
+    private var keptChoice: String? { state?.kept ?? ask.keptAnswer }
 
     var body: some View {
         // Completed directly: the task is done, and the row goes as `BriefAcceptRow` does.
@@ -469,7 +471,8 @@ struct DecisionRow: View {
                 // Keyed by round (`ask.askedAt`) so reusing a row on the same `todo.id` recreates
                 // `@State` (`expanded`, `cuts`) and every `ClampMeasure` even when a new round has
                 // the exact same measured height as the previous one.
-                DecisionRowTextBody(ask: ask, options: options)
+                // a kept answer (refused, or the round listed blocked) takes only itself again: no options to read as choices
+                DecisionRowTextBody(ask: ask, options: keptChoice == nil ? options : [])
                     .id(ask.askedAt)
                 TodoCardLinks(links: ask.links, legacy: ask.link)
                 // Held for the briefing (#5803): nothing was pushed for it, which is why it did not ring.
@@ -770,11 +773,13 @@ struct DecisionRow: View {
     /// Later and Don't handle where the row has them. On a blocked round Don't handle hands the kept answer to the
     /// supervisor (the asks route's decline, #25534), which no Undo takes back.
     @ViewBuilder private func asideItems(_ secondary: CardActions.Decision) -> some View {
+        // each with what it does, as the web's ⋯ says it
         if secondary.later != nil {
             Button {
                 withAnimation(Theme.Motion.state) { TasksStore.shared.laterDecision(todo) }
             } label: {
                 Text("Later [Task Views 9d2ca2]")
+                Text("Hide it here for now; nothing is sent [Decision Menu]")
             }
             .disabled(TasksStore.shared.busyDecisions.contains(todo.id))
         }
@@ -783,6 +788,11 @@ struct DecisionRow: View {
                 Task { await TasksStore.shared.dismissDecision(todo) }
             } label: {
                 Text("Do not handle [Task Draft]")
+                if let kept = keptChoice {
+                    Text("The supervisor passes on “\(kept)” instead; this can't be undone [Decision Menu]")
+                } else {
+                    Text("Keep the task open and choose nothing; you can undo it [Decision Menu]")
+                }
             }
             .disabled(dismiss.disabled || TasksStore.shared.busyDecisions.contains(todo.id))
         }
