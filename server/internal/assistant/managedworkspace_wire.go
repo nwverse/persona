@@ -33,7 +33,7 @@ func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.manage
 func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
 
 func (h managedWorkspaceHost) PrepareEnabledMirrors(ctx context.Context, r *taskworkspace.Record) []string {
-	return h.s.prepareEnabledMirrorsForWorkspace(ctx, r)
+	return h.s.repoMirrors().PrepareEnabledMirrors(ctx, r)
 }
 
 func (h managedWorkspaceHost) NamingSettings(ctx context.Context) (workspacenaming.Rules, string, bool) {
