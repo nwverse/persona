@@ -28,15 +28,13 @@ import (
 
 // An Agent's card is settled in three steps (unified dispatch and supervision, section 3.3.2):
 //
-//  1. Its session's level decides (capability.Decide, capabilityDecide): within the level it is allowed, past a
-//     read-only level it is refused with the reason; neither becomes a card. This runs in nodeInteraction, before the
-//     card exists. A standing authorization answers next.
+//  1. The session level allows or refuses requests before a card exists (capabilityDecide).
+//     A standing authorization answers next.
 //  2. The owner's six decision classes and owner proposals go to the owner (ownersOwnCard). An asker may still close
 //     or stop an agent within its custody.
-//  3. A dispatched agent's other cards climb its custody chain: the launching agent and its A2A task, the dispatching
-//     conversation, its space's supervisor, and the main conversation. Each can answer with interaction_answer while
-//     it holds the relay. An unhandled card climbs on a turn end or timeout (askTick, climbChainCardLocked). At main
-//     it stays there for a decision. Inherited routes require a Node that can apply the supervisor's answer.
+//  3. Other dispatched cards climb the custody chain from the launching agent through the dispatching conversation
+//     and space supervisor to main. Each can answer with interaction_answer while it holds the relay. An inherited
+//     route requires a Node that can apply the supervisor's answer.
 //
 // "Agents' cards to me" sends step 3 to the owner. Supervised to-dos try their own ladder first (routeAsk).
 
@@ -173,7 +171,7 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 	return dispatch
 }
 
-// dispatchForCard also reports when an observer's inherited dispatch restricts capability but cannot receive its card.
+// dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
 	if s.dispatchedAgent(ctx, machine, session) {
@@ -194,7 +192,12 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 	}, func(id string) bool {
 		return s.ensureTodosLoaded(ctx) == nil && s.dispatchedAgent(ctx, machine, id)
 	})
-	return dispatch, unverifiedObserver && dispatch != ""
+	if !unverifiedObserver || dispatch != "" {
+		return dispatch, unverifiedObserver
+	}
+	row, listed := s.nodeSession(machine, session)
+	return "", listed && row.Agent == "codex" && row.IsSubagent && !row.IsDeleted() && row.ParentMachineID() == "" &&
+		(row.SourceKind == "codex_app_server" || row.SourceKind == "codex_history")
 }
 
 type nativeCodexCardKey struct{}
@@ -219,9 +222,7 @@ func (s *Service) nativeCodexParent(ctx context.Context, ix proto.Interaction) s
 	return ""
 }
 
-// routeCard is where new card ix goes (announce): the routes fixed before any decision (an Orca owner item, a watch
-// command's reviewer), a standing authorization, then steps 2 and 3 for an agent a party dispatched, and for any other
-// card the routes it had.
+// routeCard announces a card after checking fixed routes and standing authorizations.
 func (s *Service) routeCard(ix proto.Interaction) {
 	// The owner answers this in Orca. Do not delegate it, route it to a supervisor, or fold a quiet task's
 	// copy into the main conversation: an answer from there cannot be written back.
@@ -246,8 +247,7 @@ func (s *Service) routeCard(ix proto.Interaction) {
 		s.tellApps(ix) // Retain the card for explicit inspection without routing it into Assistant context.
 		return
 	}
-	// The owner is in this turn and no task supervises the agent. Do not relay the question, and do not let a
-	// word list call it an outward send. The source stamped here is what the ledger records.
+	// Keep the owner's interactive questions on their own route and ledger source.
 	if s.claimOwnerTurnQuestion(ix) {
 		s.tell(ix)
 		return
@@ -315,15 +315,15 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), askOwnerLookup)
 	defer cancel()
 	dispatch, ownerOnly := s.dispatchForCard(ctx, ix)
-	if dispatch == "" {
-		return false
-	}
-	if ownerOnly || s.agentCardsToOwner(ctx) { // A workspace match cannot make an observer's card answerable by a supervisor.
+	if ownerOnly || dispatch != "" && s.agentCardsToOwner(ctx) {
 		if !s.ownersOwnCard(ctx, ix) {
 			s.stampOwnerAgentCard(ix)
 		}
 		s.tell(ix)
 		return true
+	}
+	if dispatch == "" {
+		return false
 	}
 	if dispatch != ix.SessionID && s.ownersOwnCard(ctx, ix) {
 		s.tell(ix)
