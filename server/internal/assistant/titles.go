@@ -635,6 +635,17 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 	refining := len(input.Exchanges) > 1
 	thin := !refining && len(first.Contexts) == 0 && genericTitleText.MatchString(first.User) && genericTitleText.MatchString(input.Source)
 	day := titleDay(started, s.location(ctx))
+	// A label the owner put on the opening message (e.g. "[体验测试]") is their own prefix and must survive the
+	// automatic title even when the model treats it as boilerplate (UX review G16). Attached deterministically.
+	tag := titleLeadingTag(first.User)
+	compose := func(kind, topic string) string {
+		base := day + " | " + kind + " | " + topic
+		// The fallback topic is cut from the first message and may already begin with the tag; never draw it twice.
+		if tag != "" && !strings.HasPrefix(strings.TrimSpace(topic), tag) {
+			return withTitleTag(base, tag)
+		}
+		return base
+	}
 	fallback := func(final, answered bool) (string, bool, bool) {
 		if refining {
 			return "", true, false
@@ -650,7 +661,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 		if topic == "" {
 			topic = "新对话"
 		}
-		return day + " | " + titleFallback + " | " + topic, final, answered && (thin || genericTitleText.MatchString(topic))
+		return compose(titleFallback, topic), final, answered && (thin || genericTitleText.MatchString(topic))
 	}
 	if first.User == "" && len(first.Contexts) == 0 && !refining {
 		return fallback(false, false)
@@ -698,12 +709,12 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 			return "", true, false
 		}
 		if ok && !leaked {
-			return day + " | " + kind + " | " + topic, true, thin || generic
+			return compose(kind, topic), true, thin || generic
 		}
 		if misformed {
 			if kind != "" && topic != "" && !leaked { // a known kind and a topic that is still too long: cut it
 				topic = cutRunes(topic, max)
-				return day + " | " + kind + " | " + topic, true, thin || genericTitleText.MatchString(topic)
+				return compose(kind, topic), true, thin || genericTitleText.MatchString(topic)
 			}
 			return fallback(true, true)
 		}
@@ -825,4 +836,45 @@ func cutRunes(s string, n int) string {
 		return strings.TrimSpace(string(r[:n]))
 	}
 	return s
+}
+
+// titleLeadingTagRe matches a bracket label the owner wrote at the very start of the first message, allowing leading
+// whitespace and stripped tag blocks (the title input already has context blocks replaced by spaces).
+var titleLeadingTagRe = lazyre.New(`^\s*(?:<[^>]+>\s*)*([\[【][^\]】\r\n]{1,20}[\]】])`)
+
+// titleTagPlaceholders are bracket tokens that stand for an attached image/file rather than a user label.
+var titleTagPlaceholders = map[string]bool{
+	"图片": true, "照片": true, "图像": true, "截图": true, "附件": true, "文件": true,
+	"视频": true, "语音": true, "音频": true, "消息": true, "贴图": true,
+	"image": true, "photo": true, "screenshot": true, "attachment": true, "file": true,
+	"video": true, "audio": true, "voice": true, "message": true, "img": true,
+}
+
+// titleLeadingTag returns the user's leading bracket prefix as written (e.g. "[体验测试]"), or "" when there is none
+// or it is a media placeholder / too long to be a label (UX review G16: the auto title dropped "[体验测试]").
+func titleLeadingTag(firstUser string) string {
+	m := titleLeadingTagRe.FindStringSubmatch(firstUser)
+	if m == nil {
+		return ""
+	}
+	tag := strings.TrimSpace(m[1])
+	inner := strings.Trim(strings.TrimSpace(tag), "[]【】")
+	if inner == "" || utf8.RuneCountInString(inner) > 16 {
+		return ""
+	}
+	if titleTagPlaceholders[strings.ToLower(strings.TrimSpace(inner))] {
+		return ""
+	}
+	return tag
+}
+
+// withTitleTag places the owner's bracket tag immediately before the topic of a "MMDD | kind | topic" title.
+func withTitleTag(title, tag string) string {
+	if tag == "" {
+		return title
+	}
+	if i := strings.LastIndex(title, " | "); i >= 0 {
+		return title[:i+3] + tag + " " + title[i+3:]
+	}
+	return tag + " " + title
 }

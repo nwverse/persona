@@ -6,9 +6,9 @@ import { isUntouchedStart } from "../../lib/agent-archives";
 import { agentId, sessionAgent } from "../../lib/agent-kind";
 import { api, enc, errorText, sessionPath } from "../../lib/api";
 import { sessionEngineName } from "../../lib/engine-names";
-import { herdrTabName, sessionCan, sessionCanRename, sessionHasRenameTab, sessionHasRenameTitle, sessionTitle } from "../../lib/format";
+import { sessionCan, sessionCanRename, sessionHasRenameTab, sessionHasRenameTitle, sessionTitle } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
-import { renameBody } from "../../lib/session-actions";
+import { renameUnifiedBody } from "../../lib/session-actions";
 import { href, navigate } from "../../lib/router";
 import { askOnTheSide, SIDE_TEXT_MAX, sideParentOf } from "../../lib/side-chat";
 import { showSide } from "../../lib/side-panel";
@@ -19,34 +19,39 @@ import { homeSession } from "../../lib/space-name";
 import { currentLanguage, t } from "../../i18n";
 import { cleanupReady, KEEP, runCleanup, useAgentWorktree, WorktreeCleanup, type Cleanup } from "./SessionWorktreeCleanup";
 
-// "Rename": edit the tab and session names the Agent supports, and submit only changes.
+// "Rename": one name for the user; the hub and node sync it to the engine tab and, where the CLI supports it, the
+// session name themselves (UX review G15 — the old dialog asked for a "herdr tab name" and a "Session name" separately).
 export function RenameDialog({ session, open, onClose }: { session: Session; open: boolean; onClose: () => void }) {
-  const [tab, setTab] = useState("");
-  const [title, setTitle] = useState("");
+  const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const preferTab = useHerdrTabName();
+  const hasTab = sessionHasRenameTab(session);
+  const hasTitle = sessionHasRenameTitle(session);
   useEffect(() => {
     if (!open) return;
-    setTab(session.slot_name ?? "");
-    setTitle(session.title ?? "");
+    // Open on the name the row/header shows; a tab-only session edits its tab, a title-only one its Persona title.
+    setName(
+      session.assistant
+        ? (session.title ?? "")
+        : hasTab && (!hasTitle || preferTab)
+          ? (session.slot_name ?? "")
+          : (session.title?.trim() || (hasTab ? (session.slot_name ?? "") : "")),
+    );
     // only when it opens: a push while typing must not overwrite the field
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  const hasTab = sessionHasRenameTab(session);
-  const hasTitle = sessionHasRenameTitle(session);
-  const unified = preferTab && Boolean(herdrTabName(session));
   // the tab is in the session's own engine: Orca's, Tern's, herdr's (#17053)
   const engine = sessionEngineName(session);
-  const body = renameBody(session, tab, title, unified);
+  const body = renameUnifiedBody(session, name);
   const agent = agentId(sessionAgent(session).agent);
   let renameHint;
   if (session.assistant) {
     renameHint = t("chat-sessiondialogs.rename_hint_assistant");
   } else if (sessionCan(session, "terminal")) {
-    if (hasTab && (!hasTitle || (unified && session.source_kind === "runtime"))) {
-      renameHint = t("chat-sessiondialogs.rename_hint_tab_only", { engine });
-    } else if (unified) {
+    if (hasTab && hasTitle) {
       renameHint = t("chat-sessiondialogs.rename_hint_unified", { engine });
+    } else if (hasTab) {
+      renameHint = t("chat-sessiondialogs.rename_hint_tab_only", { engine });
     } else if (hasTitle && session.source_kind !== "runtime") {
       renameHint = t(agent === "codex" ? "chat-sessiondialogs.rename_hint_codex" : "chat-sessiondialogs.rename_hint_agent", { engine });
     }
@@ -93,10 +98,7 @@ export function RenameDialog({ session, open, onClose }: { session: Session; ope
           void save();
         }}
       >
-        {unified ? <Field label={t("chat-sessiondialogs.name")} value={tab} onChange={setTab} autoFocus /> : <>
-          {hasTab && <Field label={t("chat-sessiondialogs.tab_name", { engine })} value={tab} onChange={setTab} autoFocus />}
-          {hasTitle && <Field label={t("chat-sessiondialogs.session_name")} value={title} onChange={setTitle} autoFocus={!hasTab} />}
-        </>}
+        <Field label={t("chat-sessiondialogs.name")} value={name} onChange={setName} autoFocus />
         {renameHint && <p className="text-label leading-relaxed text-ink-3">{renameHint}</p>}
         <button type="submit" hidden />
       </form>

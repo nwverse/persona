@@ -73,11 +73,29 @@ describe("RenameDialog", () => {
     expect(document.querySelector("[role=dialog]")!.textContent).toContain("herdr");
   });
 
-  it("shows just the tab field and sends just the tab name for a Gemini terminal", async () => {
+  it("shows one Name field that syncs the herdr tab and the Claude session together (G15)", async () => {
+    const agent = { ...session, agent: "claude", slot_id: "tab-1", slot_name: "list-persona-hub-files", title: "list-persona-hub-files" } as Session;
+    await act(async () => root.render(<RenameDialog session={agent} open onClose={closed} />));
+    const dialog = document.querySelector("[role=dialog]")!;
+    expect(dialog.querySelectorAll("input")).toHaveLength(1);
+    expect([...dialog.querySelectorAll("label")].map((label) => label.textContent)).toEqual(["Name"]);
+    // the old two-field wording and the Claude /rename note are gone from the default path
+    expect(dialog.textContent).not.toContain("herdr tab name");
+    expect(dialog.textContent).not.toContain("/rename");
+    expect(dialog.textContent).toContain("Updates the herdr tab");
+    await type("整理测试目录文件");
+    await enter();
+    expect(JSON.parse(String(posts("/sessions/m/s/rename")[0].init.body))).toEqual({
+      tab_name: "整理测试目录文件",
+      title: "整理测试目录文件",
+    });
+  });
+
+  it("shows just the Name field and sends just the tab name for a Gemini terminal", async () => {
     const terminal = { ...session, agent: "gemini", slot_id: "tab", slot_name: "Old tab" };
     await act(async () => root.render(<RenameDialog session={terminal} open onClose={closed} />));
     const dialog = document.querySelector("[role=dialog]")!;
-    expect([...dialog.querySelectorAll("label")].map((label) => label.textContent)).toEqual(["herdr tab name"]);
+    expect([...dialog.querySelectorAll("label")].map((label) => label.textContent)).toEqual(["Name"]);
     expect(dialog.textContent).toContain("Only updates the herdr tab name.");
     await type("New tab");
     await enter();

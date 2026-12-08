@@ -5,8 +5,6 @@
   "change_failed": "変更できませんでした：{error}",
   "change_unconfirmed": "95秒以内に変更結果を確認できませんでした。変更は適用されている可能性があります。現在の設定を確認してからもう一度お試しください。",
   "rename": "名前を変更",
-  "tab_name": "{engine} のタブ名",
-  "session_name": "セッション名",
   "name": "名前",
   "rename_hint_unified": "{engine} のタブ名を変更します。CLI がセッション名の変更に対応している場合は、そちらも変更します。",
   "rename_hint_assistant": "Personaでのこのチャットのタイトルだけを変更します。",

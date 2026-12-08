@@ -350,9 +350,13 @@ export function countsText(c: SpaceGroup["counts"]): string {
 }
 
 /** The tab label and, for anything but Claude Code, which agent it is: "#2 · Codex". */
+/** The runtime/engine kind label for a row's mono meta (e.g. "Codex", "TRAE CLI"); "" for the built-in Claude. */
+export function agentKindLabel(s: Session): string {
+  return s.agent && s.agent !== "claude" ? normalizeTraeCliName(s.agent_label || (s.agent === "codex" ? "Codex" : s.agent)) : "";
+}
+
 export function agentMeta(s: Session): string {
-  const agent = s.agent && s.agent !== "claude" ? normalizeTraeCliName(s.agent_label || (s.agent === "codex" ? "Codex" : s.agent)) : "";
-  return [tabLabel(s), agent].filter(Boolean).join(" · ");
+  return [tabLabel(s), agentKindLabel(s)].filter(Boolean).join(" · ");
 }
 
 /** States that say something next to the dot (idle stays quiet: the gray dot says it). */

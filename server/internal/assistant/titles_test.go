@@ -115,6 +115,33 @@ func TestMakeTitle(t *testing.T) {
 	}
 }
 
+// G16: the owner's leading bracket prefix is kept in the automatic title on both the model and fallback paths, and
+// the date stays in the profile zone (the fixture service is Asia/Shanghai; started is 16:30 UTC → 1102).
+func TestMakeTitleKeepsLeadingBracketTag(t *testing.T) {
+	started := time.Date(2026, 12, 8, 17, 30, 0, 0, time.UTC) // 2026-12-09 01:30 in Shanghai
+	ctx := context.Background()
+	first := "[体验测试] 渲染测试：Markdown 全元素页面渲染"
+
+	f := newFakeHub()
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.replies = []string{"探索 | 全元素页面渲染测试"}
+	s := newTestService(t, f)
+	got, _, _ := s.makeTitle(ctx, started, titleInputForTest(first, "渲染结果正常", ""))
+	if want := "1209 | 探索 | [体验测试] 全元素页面渲染测试"; got != want {
+		t.Fatalf("model title with tag = %q, want %q", got, want)
+	}
+
+	// Model unavailable: the fallback topic comes from the first message and the tag is still attached once.
+	f2 := newFakeHub()
+	f2.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f2.noModel = true
+	s2 := newTestService(t, f2)
+	got, _, _ = s2.makeTitle(ctx, started, titleInputForTest(first, "", ""))
+	if !strings.HasPrefix(got, "1209 | 探索 | [体验测试] ") {
+		t.Fatalf("fallback title should keep the tag and the local date: %q", got)
+	}
+}
+
 // shortTitleCalls gives each title call d and the whole naming room for a few of them, for this test.
 func shortTitleCalls(t *testing.T, d time.Duration) {
 	t.Helper()

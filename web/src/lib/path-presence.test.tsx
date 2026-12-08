@@ -17,7 +17,7 @@ vi.mock("./store", () => ({
   },
 }));
 
-import { askPaths, pathStat, resetPathPresence, usePathLinks } from "./path-presence";
+import { askPaths, canLinkPath, isDeviceNamespacePath, pathStat, resetPathPresence, usePathLinks } from "./path-presence";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -118,5 +118,26 @@ describe("path presence", () => {
     await answered();
     expect(api).toHaveBeenCalledTimes(2);
     expect(pathStat("mac", "/repo", "src/a.ts")?.kind).toBe("dir");
+  });
+});
+
+describe("device namespace paths (UX review D8)", () => {
+  it("recognizes POSIX and Windows device paths", () => {
+    expect(isDeviceNamespacePath("/dev/vda1")).toBe(true);
+    expect(isDeviceNamespacePath("/dev/null")).toBe(true);
+    expect(isDeviceNamespacePath("/dev")).toBe(true);
+    expect(isDeviceNamespacePath(String.raw`\\.\PhysicalDrive0`)).toBe(true);
+    expect(isDeviceNamespacePath("/home/me/report.md")).toBe(false);
+    expect(isDeviceNamespacePath("/development/notes.md")).toBe(false);
+  });
+
+  it("never links a device path even when an older node reports it as a file", () => {
+    expect(canLinkPath("/dev/vda1", { kind: "file" })).toBe(false);
+    expect(canLinkPath("/dev/vda1", { kind: "device" })).toBe(false);
+    expect(canLinkPath("/dev/vda1", { kind: "missing" })).toBe(false);
+    expect(canLinkPath("/home/me/a.ts", { kind: "file" })).toBe(true);
+    expect(canLinkPath("/home/me/folder", { kind: "dir" })).toBe(true);
+    expect(canLinkPath("/home/me/secret", { kind: "denied" })).toBe(true);
+    expect(canLinkPath("/home/me/gone", undefined)).toBe(false);
   });
 });
