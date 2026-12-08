@@ -102,7 +102,18 @@ import { HubTransport, EndpointConfig, HttpFailure } from '../platform/HubTransp
 import { CredentialVault } from '../platform/CredentialVault';
 import { LocalStore } from '../platform/LocalStore';
 import { sessionRelations, SessionRelations, unavailableSessionSources } from './SessionRelations';
-import { SessionArchive } from './SessionArchive';
+import {
+  applyOptimisticArchivedToRows,
+  canArchiveSessionRecord,
+  canDeleteSessionRecord,
+  isSessionCloseBusy,
+  isUnanswerableClaudeBg,
+  acceptConversationTrayRecord,
+  parseConversationTrayRecord,
+  SessionArchive
+} from './SessionArchive';
+import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
+import type { ConversationTray } from './ConversationTrayWire';
 import { HubRepository, segment } from './HubRepository';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
 import { parseAssistantActionSource } from '../core/CardReplyPlace';
@@ -167,7 +178,8 @@ import {
   isIntelligentUIV1Supported,
   isVisualAnswersDensitySupported,
   resolveIntelligentUIV1Enabled,
-  resolveVisualAnswersDensity
+  resolveVisualAnswersDensity,
+  shouldShowWorkspaceNamingSection
 } from '../core/LabsSettings';
 import type { VisualAnswersDensity } from '../core/LabsSettings';
 import type { AssistantLaunchComputer, AssistantLeaderInfo, ConversationSwitchReport, ConversationSwitchesRequestOptions, RawMachineRecordLike } from '../core/MultiComputerLaunch';
@@ -913,6 +925,9 @@ export class ClientModel {
   @Trace private attentionOwner: string = '';
   private attentionReadRevision: number = 0;
   @Trace archives: SessionArchive = new SessionArchive();
+  @Trace conversationTrays: Map<string, TraySyncSnapshot> = new Map();
+  @Trace conversationTrayRevision: number = 0;
+  private optimisticArchivedSessions: Map<string, boolean> = new Map();
   @Trace conversations: ResourceRow[] = [];
   @Trace namingAgentKeys: string[] = [];
   @Trace machines: ResourceRow[] = [];
@@ -2331,7 +2346,7 @@ export class ClientModel {
       this.routePreferences = new HubRoutePreferences();
     }
     this.reconnectPaused = false; this.pairingRequired = false;
-    if (!keep) { this.reconnectAttempt = 0; this.archives = new SessionArchive(); }
+    if (!keep) { this.reconnectAttempt = 0; this.archives = new SessionArchive(); this.conversationTrays.clear(); this.conversationTrayRevision++; this.optimisticArchivedSessions.clear(); }
     if (!keep) { this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; }
     const targetScope = this.demo ? 'demo' : profile.id;
     if (this.pendingShareDraft && this.pendingShareDraft.profileScope !== targetScope) {
@@ -2739,6 +2754,7 @@ export class ClientModel {
       this.closePendingRoute();
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
     this.archives = new SessionArchive();
+    this.conversationTrays.clear(); this.conversationTrayRevision++; this.optimisticArchivedSessions.clear();
       this.sendAttempts.clear(); this.feedbackChanged();
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
@@ -2969,9 +2985,15 @@ export class ClientModel {
       } else if (type === 'interaction_reanswered') {
         const parsedRe = parseInteractionReansweredEvent(data);
         if (parsedRe) this.noteReanswered(parsedRe.id, parsedRe.answers);
+      } else if (type === 'assistant_tray' || type === 'conversation_tray') {
+        const convId = Wire.text(data, 'conversation') || Wire.text(data, 'conversation_id');
+        const trayPayload = Wire.has(data, 'tray') ? (data['tray'] as Object | undefined) : (Wire.has(data, 'entries') ? data : undefined);
+        if (convId) this.acceptConversationTrayPayload(convId, trayPayload);
       } else if (type === 'conversation_deleted') {
         const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'id'));
         if (convId) {
+          this.conversationTrays.delete(this.conversationTrayKey(convId));
+          this.conversationTrayRevision++;
           this.conversations = this.conversations.filter((row: ResourceRow) => (row.session || row.id) !== convId);
           this.sessions = this.sessions.filter((row: ResourceRow) => !(Wire.bool(row.data(), 'assistant') && (row.session || row.id) === convId));
           this.publishDirectory();
@@ -3061,7 +3083,7 @@ export class ClientModel {
       }
       if (!this.owns(generation, scope)) return;
       if (heldRevision !== owner.heldRevision(scope)) { this.queueRefresh(); return; }
-      const liveSessions = sessions.filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted'));
+      const liveSessions = this.applyOptimisticArchiveState(sessions.filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted')));
       liveSessions.forEach((row: ResourceRow) => row.group = this.profile.id); machines.forEach((row: ResourceRow) => row.group = this.profile.id);
       this.sessions = ResourceRow.reconcile(this.sessions, liveSessions);
       this.sessionsReady = true;
@@ -3412,7 +3434,7 @@ export class ClientModel {
         return row;
       });
     if (immediate && conversations.length === 0 && this.conversations.length > 0) return;
-    this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+    this.conversations = ResourceRow.reconcile(this.conversations, this.applyOptimisticArchiveState(conversations));
   }
   private async hydrateSessionListAfterHello(generation: number, scope: string): Promise<void> {
     if (!this.owns(generation, scope)) return;
@@ -6799,7 +6821,88 @@ export class ClientModel {
     if (key === 'agent-hub-mode') return 'device:agent-hub-mode';
     if (key === 'usage.hiddenProviders') return 'device:usage.hiddenProviders';
     if (key === 'workstation.layout') return 'device:workstation.layout';
+    if (key === 'tasks.filter' || key === 'personalTodos.filter' || key === 'personal.todos.filter.v1') {
+      return 'device:' + key;
+    }
     return key === 'ssh-tunnel' ? this.sshViewKey(this.profile.id) : 'view:' + this.scope() + ':' + key;
+  }
+
+  supportsAssistantTray(): boolean {
+    return this.features.includes('assistant_tray') || this.features.includes('assistant_tray_v1');
+  }
+
+  private conversationTrayKey(conversationId: string): string {
+    return this.scope() + ':' + conversationId;
+  }
+
+  conversationTraySnapshot(conversationId: string): TraySyncSnapshot | undefined {
+    void this.conversationTrayRevision;
+    return conversationId ? this.conversationTrays.get(this.conversationTrayKey(conversationId)) : undefined;
+  }
+
+  acceptConversationTrayPayload(conversationId: string, rawTray: Object | undefined | null): TraySyncSnapshot | undefined {
+    if (!conversationId) return undefined;
+    const parsed: ConversationTray | undefined = parseConversationTrayRecord(rawTray);
+    if (!parsed) return undefined;
+    const key = this.conversationTrayKey(conversationId);
+    const decision: TraySyncDecision = acceptConversationTrayRecord(this.conversationTrays.get(key), parsed);
+    if (!decision.accepted || !decision.snapshot) return decision.snapshot;
+    this.conversationTrays.set(key, decision.snapshot);
+    this.conversationTrayRevision++;
+    return decision.snapshot;
+  }
+
+  private optimisticArchiveKey(machineId: string, sessionId: string): string {
+    return JSON.stringify([(machineId || '').trim(), (sessionId || '').trim()]);
+  }
+
+  private applyOptimisticArchiveState(rows: readonly ResourceRow[]): ResourceRow[] {
+    if (!this.optimisticArchivedSessions.size) return rows.slice();
+    return rows.map((row: ResourceRow): ResourceRow => {
+      const sid = row.session || row.id;
+      const key = this.optimisticArchiveKey(row.machine, sid);
+      const pending = this.optimisticArchivedSessions.get(key);
+      if (pending === undefined) return row;
+      const data = row.data();
+      if (Wire.bool(data, 'archived') === pending) {
+        this.optimisticArchivedSessions.delete(key);
+        return row;
+      }
+      data['archived'] = pending;
+      const updated = row.copy(row.group, row.state);
+      updated.raw = JSON.stringify(data);
+      return updated;
+    });
+  }
+
+  /** Optimistically marks a session/conversation archived until the next Hub snapshot agrees (#26006). */
+  setConversationArchived(machineId: string, sessionId: string, archived: boolean): void {
+    const cleanSession = (sessionId || '').trim();
+    if (!cleanSession) return;
+    const cleanMachine = (machineId || '').trim();
+    this.optimisticArchivedSessions.set(this.optimisticArchiveKey(cleanMachine, cleanSession), archived);
+    const nextSessions = applyOptimisticArchivedToRows(this.sessions, cleanMachine, cleanSession, archived);
+    if (nextSessions.changed) this.sessions = nextSessions.rows;
+    const nextDirectory = applyOptimisticArchivedToRows(this.directorySessions, cleanMachine, cleanSession, archived);
+    if (nextDirectory.changed) this.directorySessions = nextDirectory.rows;
+    const nextConversations = applyOptimisticArchivedToRows(this.conversations, cleanMachine, cleanSession, archived);
+    if (nextConversations.changed) this.conversations = nextConversations.rows;
+    if (nextSessions.changed || nextDirectory.changed || nextConversations.changed) this.publishDirectory();
+  }
+
+  isUnanswerableClaudeBgRow(row: ResourceRow): boolean { return isUnanswerableClaudeBg(row); }
+  canArchiveSessionRow(row: ResourceRow): boolean { return canArchiveSessionRecord(row); }
+  canCloseSessionRow(row: ResourceRow): boolean { return !isSessionCloseBusy(row); }
+  canDeleteSessionRow(row: ResourceRow): boolean { return canDeleteSessionRecord(row); }
+
+  supportsWorkspaceNamingSection(): boolean {
+    const active = this.listedManagers().find((row: ResourceRow) => row.id === this.profile.manager);
+    if (!active) return false;
+    const data = active.data();
+    return shouldShowWorkspaceNamingSection({
+      manager: active.id,
+      workspace_naming_version: Wire.text(data, 'workspace_naming_version')
+    }, this.profile.manager);
   }
   viewRevision(key: string): number { return this.local.revision(this.viewKey(key)); }
   /** Outcome bookkeeping stays on the admitted scope, even after navigation; Forget retires the captured epoch. */
@@ -6992,6 +7095,7 @@ export class ClientModel {
   useDemo(): void {
     this.ssh.stop(); this.stopReconnect(); this.closePendingRoute(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
     this.archives = new SessionArchive();
+    this.conversationTrays.clear(); this.conversationTrayRevision++; this.optimisticArchivedSessions.clear();
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
     this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
