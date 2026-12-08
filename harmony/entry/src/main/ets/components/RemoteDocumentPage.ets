@@ -87,14 +87,23 @@ export struct RemoteDocumentPage {
   @Local private targetReviewId: string = '';
   private revision: number = 0;
   private visible: boolean = false;
+  private releaseReviewStore: (() => void) | undefined = undefined;
 
   aboutToAppear(): void {
     this.visible = true;
-    this.reviewStore.configure(this.model);
+    this.releaseReviewStore = this.reviewStore.attach(this.model);
     void this.load();
   }
-  aboutToDisappear(): void { this.visible = false; this.revision++; this.document = undefined; }
-  @Monitor('model.connected', 'active', 'row') changed(): void {
+  aboutToDisappear(): void {
+    this.visible = false;
+    this.revision++;
+    this.document = undefined;
+    if (this.releaseReviewStore) {
+      this.releaseReviewStore();
+      this.releaseReviewStore = undefined;
+    }
+  }
+  @Monitor('model', 'model.connected', 'model.profile', 'active', 'row') changed(): void {
     this.reviewStore.configure(this.model);
     if (this.active && this.visible && (!this.document || this.isArchiveTarget())) void this.load();
   }

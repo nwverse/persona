@@ -4,6 +4,7 @@ import { interfaceIntlLocale } from '../core/ClientLocale';
 import {
   buildReviewInviteUrl,
   buildReviewThreadGroups,
+  extractReviewTokenPath,
   filterReviewSnapshots,
   filterReviewThreadGroups,
   formatReviewTime,
@@ -56,6 +57,7 @@ export struct ReviewCenterPage {
   @Local private detailTab: ReviewDetailTab = 'open';
   @Local private sectionFilter: string = '';
   @Local private baseLinkInput: string = '';
+  @Local private editingBaseLink: boolean = false;
   @Local private passcodeDraft: string = '';
   @Local private showPasscodeEditor: boolean = false;
   @Local private revealPasscode: boolean = false;
@@ -66,15 +68,32 @@ export struct ReviewCenterPage {
   @Local private noteDraft: string = '';
   @Local private replyVisibility: ReviewCommentVisibility = 'public';
 
+  private alive: boolean = false;
+  private releaseStore: (() => void) | undefined = undefined;
+
   aboutToAppear(): void {
+    this.alive = true;
     this.nowMs = Date.now();
-    this.store.configure(this.model);
+    this.releaseStore = this.store.attach(this.model);
     if (this.initialSnapshotId) {
       void this.openSnapshot(this.initialSnapshotId);
     } else {
-      this.store.selectedId = '';
+      this.store.closeShare();
       void this.store.refreshList(this.model);
     }
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    if (this.releaseStore) {
+      this.releaseStore();
+      this.releaseStore = undefined;
+    }
+  }
+
+  @Monitor('model', 'model.connected', 'model.profile')
+  syncReviewStore(): void {
+    this.store.configure(this.model);
   }
 
   private async openSnapshot(id: string): Promise<void> {
@@ -86,14 +105,17 @@ export struct ReviewCenterPage {
     this.showPasscodeEditor = false;
     this.passcodeDraft = '';
     this.baseLinkInput = this.store.knownPublicUrl(id);
+    this.editingBaseLink = !this.baseLinkInput;
     this.detailTab = 'open';
     await this.store.openShare(id, this.model);
   }
 
   private backToList(): void {
-    this.store.selectedId = '';
-    this.store.detail = undefined;
-    this.store.mutationError = '';
+    this.activeThreadId = '';
+    this.replyDraft = '';
+    this.noteDraft = '';
+    this.editingBaseLink = false;
+    this.store.closeShare();
     this.nowMs = Date.now();
     void this.store.refreshList(this.model);
   }
@@ -105,6 +127,7 @@ export struct ReviewCenterPage {
       pasteboard.getSystemPasteboard().setData(
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, clean)
       ).then(() => {
+        if (!this.alive) return;
         Haptics.success();
         toastCenter.success(tr(toastKey));
       }).catch(() => {});
@@ -162,9 +185,16 @@ export struct ReviewCenterPage {
   }
 
   private effectiveShareUrl(reviewId: string): string {
-    const known = this.store.knownPublicUrl(reviewId);
-    if (known) return known;
-    return this.baseLinkInput.trim();
+    return this.store.knownPublicUrl(reviewId);
+  }
+
+  private saveBaseLink(reviewId: string): void {
+    const resolved = this.store.rememberPublicUrl(reviewId, this.baseLinkInput);
+    if (resolved) {
+      this.baseLinkInput = resolved;
+      this.editingBaseLink = false;
+      Haptics.success();
+    }
   }
 
   private sectionKeysFor(bundle: ReviewDetailBundle): string[] {
@@ -184,6 +214,7 @@ export struct ReviewCenterPage {
   }
 
   private confirmRevoke(snapshot: ReviewSnapshotSummary): void {
+    if (this.store.mutating) return;
     try {
       this.getUIContext().showAlertDialog({
         title: tr('review_share_revoke_action'),
@@ -209,6 +240,7 @@ export struct ReviewCenterPage {
 
   private async runDigest(snapshotId: string): Promise<void> {
     const res = await this.store.sendDigest(snapshotId, this.model);
+    if (!this.alive) return;
     if (res) {
       Haptics.success();
       toastCenter.success(tr('review_share_digest_sent').replace('{count}', String(res.digested_count)));
@@ -217,8 +249,9 @@ export struct ReviewCenterPage {
 
   private async submitReply(snapshotId: string, root: ReviewExternalComment): Promise<void> {
     const body = this.replyDraft.trim();
-    if (!body) return;
+    if (!body || this.store.mutating) return;
     const sent = await this.store.replyToComment(snapshotId, root, body, this.replyVisibility, this.model);
+    if (!this.alive) return;
     if (sent) {
       this.replyDraft = '';
       Haptics.success();
@@ -230,16 +263,21 @@ export struct ReviewCenterPage {
     root: ReviewExternalComment,
     nextStatus: ReviewCommentResolutionStatus
   ): Promise<void> {
-    const ok = await this.store.updateCommentResolution(snapshotId, root.id, nextStatus, this.noteDraft, this.model);
+    if (this.store.mutating) return;
+    const note = this.activeThreadId === root.id ? this.noteDraft : '';
+    const ok = await this.store.updateCommentResolution(snapshotId, root.id, nextStatus, note, this.model);
+    if (!this.alive) return;
     if (ok) {
-      this.noteDraft = '';
+      if (this.activeThreadId === root.id) {
+        this.noteDraft = '';
+      }
       Haptics.success();
     }
   }
 
   private async submitCreateInvite(snapshotId: string): Promise<void> {
     const label = this.inviteLabelDraft.trim();
-    if (!label) return;
+    if (!label || this.store.mutating) return;
     const created = await this.store.createInvite(
       snapshotId,
       label,
@@ -247,6 +285,7 @@ export struct ReviewCenterPage {
       168,
       this.model
     );
+    if (!this.alive) return;
     if (created) {
       this.inviteLabelDraft = '';
       Haptics.success();
@@ -254,8 +293,9 @@ export struct ReviewCenterPage {
   }
 
   private async submitPasscodeUpdate(snapshotId: string): Promise<void> {
-    if (!validateReviewPasscode(this.passcodeDraft) || !this.passcodeDraft.trim()) return;
+    if (!validateReviewPasscode(this.passcodeDraft) || !this.passcodeDraft.trim() || this.store.mutating) return;
     const ok = await this.store.updateSharePasscode(snapshotId, this.passcodeDraft, false, this.model);
+    if (!this.alive) return;
     if (ok) {
       this.passcodeDraft = '';
       this.showPasscodeEditor = false;
@@ -437,49 +477,53 @@ export struct ReviewCenterPage {
 
       if (group.replies.length > 0) {
         Column({ space: Tokens.spaceS }) {
-          ForEach(group.replies.slice(), (reply: ReviewExternalComment) => {
-            Column({ space: Tokens.spaceXs }) {
-              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-                Text(reply.author_name || tr('review_share_owner_badge'))
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontWeight(600)
-                  .fontColor(Colors.ink)
-                  .margin({ right: Tokens.spaceS })
-                if (reply.author_role === 'owner') {
-                  Row() {
-                    PersonaStatusPill({ tone: 'ai', label: tr('review_share_owner_badge') })
-                  }.margin({ right: Tokens.spaceS })
-                }
-                if (reply.visibility === 'internal') {
-                  Row() {
-                    PersonaStatusPill({ tone: 'neutral', label: tr('review_share_internal_badge') })
-                  }.margin({ right: Tokens.spaceS })
-                }
-                if (formatReviewTime(reply.created_at, this.nowMs, interfaceIntlLocale())) {
-                  Text(formatReviewTime(reply.created_at, this.nowMs, interfaceIntlLocale()))
-                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('label'))
-                    .maxFontScale(Tokens.typeMaxScale('label'))
-                    .fontColor(Colors.secondary)
-                }
-              }.width('100%')
+          ForEach(
+            group.replies.slice(),
+            (reply: ReviewExternalComment) => {
+              Column({ space: Tokens.spaceXs }) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+                  Text(reply.author_name || tr('review_share_owner_badge'))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontWeight(600)
+                    .fontColor(Colors.ink)
+                    .margin({ right: Tokens.spaceS })
+                  if (reply.author_role === 'owner') {
+                    Row() {
+                      PersonaStatusPill({ tone: 'ai', label: tr('review_share_owner_badge') })
+                    }.margin({ right: Tokens.spaceS })
+                  }
+                  if (reply.visibility === 'internal') {
+                    Row() {
+                      PersonaStatusPill({ tone: 'neutral', label: tr('review_share_internal_badge') })
+                    }.margin({ right: Tokens.spaceS })
+                  }
+                  if (formatReviewTime(reply.created_at, this.nowMs, interfaceIntlLocale())) {
+                    Text(formatReviewTime(reply.created_at, this.nowMs, interfaceIntlLocale()))
+                      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.secondary)
+                  }
+                }.width('100%')
 
-              Text(reply.body)
-                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-                .fontColor(Colors.ink)
-                .copyOption(CopyOptions.LocalDevice)
-                .width('100%')
-            }
-            .width('100%')
-            .padding(Tokens.spaceM)
-            .backgroundColor(Colors.control)
-            .borderRadius(Tokens.radiusControl)
-          }, (reply: ReviewExternalComment) => reply.id)
+                Text(reply.body)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                  .fontColor(Colors.ink)
+                  .copyOption(CopyOptions.LocalDevice)
+                  .width('100%')
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusControl)
+            },
+            (reply: ReviewExternalComment) => reply.id + ':' + reply.updated_at + ':' + String(reply.body.length)
+          )
         }.width('100%').padding({ left: Tokens.spaceM })
       }
 
@@ -496,6 +540,8 @@ export struct ReviewCenterPage {
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.control)
         .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+        .enabled(!this.store.mutating)
+        .accessibilityText(tr(isResolvedStatus(group.resolvedStatus) ? 'review_share_reopen_action' : 'review_share_resolve_action'))
         .onClick(() => {
           const targetStatus = nextToggleResolutionStatus(group.resolvedStatus);
           void this.applyResolution(bundle.review.id, group.root, targetStatus);
@@ -514,13 +560,16 @@ export struct ReviewCenterPage {
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(this.activeThreadId === group.root.id ? Colors.selectedFilterFill : Colors.control)
         .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+        .accessibilityText(tr('review_share_reply_send'))
         .onClick(() => {
           if (this.activeThreadId === group.root.id) {
             this.activeThreadId = '';
+            this.replyDraft = '';
+            this.noteDraft = '';
           } else {
             this.activeThreadId = group.root.id;
             this.replyDraft = '';
-            this.noteDraft = group.root.resolution_note;
+            this.noteDraft = group.root.resolution_note || '';
           }
         })
         .id('review_center.thread.reply_open.' + group.root.id)
@@ -537,6 +586,8 @@ export struct ReviewCenterPage {
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(Colors.control)
           .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+          .enabled(!this.store.mutating)
+          .accessibilityText(tr('review_share_in_progress_action'))
           .onClick(() => { void this.applyResolution(bundle.review.id, group.root, 'in_progress'); })
           .id('review_center.thread.in_progress.' + group.root.id)
         }
@@ -553,6 +604,8 @@ export struct ReviewCenterPage {
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(Colors.control)
           .margin({ bottom: Tokens.spaceXs })
+          .enabled(!this.store.mutating)
+          .accessibilityText(tr('review_share_wontfix_action'))
           .onClick(() => { void this.applyResolution(bundle.review.id, group.root, 'wontfix'); })
           .id('review_center.thread.wontfix.' + group.root.id)
         }
@@ -584,7 +637,9 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(this.replyVisibility === 'public' ? Colors.selectedFilterFill : Colors.control)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+            .accessibilityText(tr('review_share_visibility_public'))
             .onClick(() => { this.replyVisibility = 'public'; })
+            .id('review_center.thread.visibility.public.' + group.root.id)
 
             Button({ type: ButtonType.Capsule }) {
               Text(tr('review_share_visibility_internal'))
@@ -597,7 +652,9 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(this.replyVisibility === 'internal' ? Colors.selectedFilterFill : Colors.control)
             .margin({ bottom: Tokens.spaceXs })
+            .accessibilityText(tr('review_share_visibility_internal'))
             .onClick(() => { this.replyVisibility = 'internal'; })
+            .id('review_center.thread.visibility.internal.' + group.root.id)
           }.width('100%')
 
           TextArea({ text: this.replyDraft, placeholder: tr('review_share_reply_placeholder') })
@@ -617,6 +674,7 @@ export struct ReviewCenterPage {
             .minFontScale(Tokens.typeMinScale('buttonPrimary'))
             .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
             .width('100%')
+            .accessibilityText(tr('review_share_reply_send'))
             .enabled(!!this.replyDraft.trim() && !this.store.mutating)
             .onClick(() => { void this.submitReply(bundle.review.id, group.root); })
             .id('review_center.thread.reply_send.' + group.root.id)
@@ -662,13 +720,16 @@ export struct ReviewCenterPage {
         }
         .width('100%')
         .constraintSize({ minHeight: Tokens.controlBar })
+        .accessibilityText(tr('review_share_invite_bypass'))
         .onClick(() => { this.inviteBypassPasscode = !this.inviteBypassPasscode; })
+        .id('review_center.invite.bypass')
 
         Button(tr('review_share_invite_create'), { type: ButtonType.Capsule })
           .attributeModifier(ButtonStyles.primaryFor(this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('buttonPrimary'))
           .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
           .width('100%')
+          .accessibilityText(tr('review_share_invite_create'))
           .enabled(!!this.inviteLabelDraft.trim() && !this.store.mutating && bundle.review.status !== 'revoked' && bundle.review.status !== 'expired')
           .onClick(() => { void this.submitCreateInvite(bundle.review.id); })
           .id('review_center.invite.create')
@@ -686,77 +747,85 @@ export struct ReviewCenterPage {
           .fontColor(Colors.secondary)
           .width('100%')
       } else {
-        ForEach(bundle.invites.slice(), (invite: ReviewInviteSummary) => {
-          Column({ space: Tokens.spaceS }) {
-            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-              Text(invite.reviewer_label)
-                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('cardTitle'))
-                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                .fontWeight(600)
-                .fontColor(Colors.ink)
-                .flexGrow(1)
-                .margin({ right: Tokens.spaceS })
-              PersonaStatusPill({
-                tone: invite.status === 'active' ? 'unread' : invite.status === 'revoked' ? 'danger' : 'neutral',
-                label: tr(invite.status === 'active' ? 'review_share_status_active' : invite.status === 'revoked' ? 'review_share_status_revoked' : 'review_share_status_expired')
-              })
-            }.width('100%')
-
-            if (formatReviewTime(invite.expires_at, this.nowMs, interfaceIntlLocale(), true) || formatReviewTime(invite.last_used_at, this.nowMs, interfaceIntlLocale())) {
-              Text(
-                [
-                  formatReviewTime(invite.last_used_at, this.nowMs, interfaceIntlLocale()),
-                  formatReviewTime(invite.expires_at, this.nowMs, interfaceIntlLocale(), true)
-                ].filter((s: string) => s.length > 0).join(' · ')
-              )
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.secondary)
-                .width('100%')
-            }
-
-            if (invite.status === 'active' && invite.signed_token) {
+        ForEach(
+          bundle.invites.slice(),
+          (invite: ReviewInviteSummary) => {
+            Column({ space: Tokens.spaceS }) {
               Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-                Button({ type: ButtonType.Capsule }) {
-                  Text(tr(this.effectiveShareUrl(bundle.review.id) ? 'review_share_invite_copy_url' : 'review_share_invite_copy_token'))
-                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                    .fontColor(Colors.link)
-                }
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .backgroundColor(Colors.control)
-                .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
-                .onClick(() => {
-                  const built = buildReviewInviteUrl(this.effectiveShareUrl(bundle.review.id), invite.signed_token);
-                  this.copyPlainText(built, 'review_share_link_copied');
+                Text(invite.reviewer_label)
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(600)
+                  .fontColor(Colors.ink)
+                  .flexGrow(1)
+                  .margin({ right: Tokens.spaceS })
+                PersonaStatusPill({
+                  tone: invite.status === 'active' ? 'unread' : invite.status === 'revoked' ? 'danger' : 'neutral',
+                  label: tr(invite.status === 'active' ? 'review_share_status_active' : invite.status === 'revoked' ? 'review_share_status_revoked' : 'review_share_status_expired')
                 })
-                .id('review_center.invite.copy.' + invite.id)
-
-                Button({ type: ButtonType.Capsule }) {
-                  Text(tr('review_share_invite_revoke'))
-                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                    .fontColor(Colors.danger)
-                }
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .backgroundColor(Colors.dangerWash)
-                .margin({ bottom: Tokens.spaceXs })
-                .onClick(() => { void this.store.revokeInvite(bundle.review.id, invite.id, this.model); })
-                .id('review_center.invite.revoke.' + invite.id)
               }.width('100%')
+
+              if (formatReviewTime(invite.expires_at, this.nowMs, interfaceIntlLocale(), true) || formatReviewTime(invite.last_used_at, this.nowMs, interfaceIntlLocale())) {
+                Text(
+                  [
+                    formatReviewTime(invite.last_used_at, this.nowMs, interfaceIntlLocale()),
+                    formatReviewTime(invite.expires_at, this.nowMs, interfaceIntlLocale(), true)
+                  ].filter((s: string) => s.length > 0).join(' · ')
+                )
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }
+
+              if (invite.status === 'active' && invite.signed_token) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+                  Button({ type: ButtonType.Capsule }) {
+                    Text(tr(this.effectiveShareUrl(bundle.review.id) ? 'review_share_invite_copy_url' : 'review_share_invite_copy_token'))
+                      .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                      .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                      .fontColor(Colors.link)
+                  }
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(Colors.control)
+                  .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+                  .accessibilityText(tr(this.effectiveShareUrl(bundle.review.id) ? 'review_share_invite_copy_url' : 'review_share_invite_copy_token'))
+                  .onClick(() => {
+                    const built = buildReviewInviteUrl(this.effectiveShareUrl(bundle.review.id), invite.signed_token);
+                    this.copyPlainText(built, 'review_share_link_copied');
+                  })
+                  .id('review_center.invite.copy.' + invite.id)
+
+                  Button({ type: ButtonType.Capsule }) {
+                    Text(tr('review_share_invite_revoke'))
+                      .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                      .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                      .fontColor(Colors.danger)
+                  }
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(Colors.dangerWash)
+                  .margin({ bottom: Tokens.spaceXs })
+                  .enabled(!this.store.mutating)
+                  .accessibilityText(tr('review_share_invite_revoke'))
+                  .onClick(() => { void this.store.revokeInvite(bundle.review.id, invite.id, this.model); })
+                  .id('review_center.invite.revoke.' + invite.id)
+                }.width('100%')
+              }
             }
-          }
-          .width('100%')
-          .padding(Tokens.spaceL)
-          .backgroundColor(Colors.surface)
-          .borderRadius(Tokens.radiusCard)
-        }, (invite: ReviewInviteSummary) => invite.id)
+            .width('100%')
+            .padding(Tokens.spaceL)
+            .backgroundColor(Colors.surface)
+            .borderRadius(Tokens.radiusCard)
+          },
+          (invite: ReviewInviteSummary) =>
+            invite.id + ':' + invite.status + ':' + invite.last_used_at + ':' + invite.revoked_at + ':' + invite.reviewer_label
+        )
       }
     }.width('100%')
   }
@@ -799,7 +868,16 @@ export struct ReviewCenterPage {
           }
         }.width('100%')
 
-        if (this.effectiveShareUrl(bundle.review.id)) {
+        if (this.effectiveShareUrl(bundle.review.id) && !this.editingBaseLink) {
+          if (extractReviewTokenPath(this.effectiveShareUrl(bundle.review.id))) {
+            Text(extractReviewTokenPath(this.effectiveShareUrl(bundle.review.id)))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFamily('monospace')
+              .fontColor(Colors.link)
+              .width('100%')
+          }
           Text(this.effectiveShareUrl(bundle.review.id))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
@@ -820,20 +898,56 @@ export struct ReviewCenterPage {
             .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary)
             .width('100%')
-          TextInput({ text: this.baseLinkInput, placeholder: tr('review_share_base_link_placeholder') })
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.ink)
-            .backgroundColor(Colors.control)
-            .borderRadius(Tokens.radiusControl)
+          Row({ space: Tokens.spaceS }) {
+            TextInput({ text: this.baseLinkInput, placeholder: tr('review_share_base_link_placeholder') })
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.ink)
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusControl)
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .layoutWeight(1)
+              .onChange((val: string) => {
+                this.baseLinkInput = val;
+              })
+              .id('review_center.detail.base_link')
+
+            Button({ type: ButtonType.Capsule }) {
+              Text(tr('save'))
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontColor(Colors.onAction)
+            }
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .onChange((val: string) => {
-              this.baseLinkInput = val;
-              this.store.rememberPublicUrl(bundle.review.id, val);
-            })
-            .id('review_center.detail.base_link')
+            .backgroundColor(Colors.action)
+            .accessibilityText(tr('save'))
+            .enabled(!!this.baseLinkInput.trim())
+            .onClick(() => { this.saveBaseLink(bundle.review.id); })
+            .id('review_center.detail.base_link.save')
+
+            if (this.effectiveShareUrl(bundle.review.id)) {
+              Button({ type: ButtonType.Capsule }) {
+                Text(tr('cancel'))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.ink)
+              }
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .accessibilityText(tr('cancel'))
+              .onClick(() => {
+                this.baseLinkInput = this.effectiveShareUrl(bundle.review.id);
+                this.editingBaseLink = false;
+              })
+              .id('review_center.detail.base_link.cancel')
+            }
+          }.width('100%').alignItems(VerticalAlign.Center)
         }
 
         if (this.store.lastCreatedPasscode && this.store.lastCreatedSnapshotId === bundle.review.id) {
@@ -855,7 +969,10 @@ export struct ReviewCenterPage {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
+            .accessibilityText(tr(this.revealPasscode ? 'review_share_passcode_hide' : 'review_share_passcode_reveal'))
             .onClick(() => { this.revealPasscode = !this.revealPasscode; })
+            .id('review_center.detail.passcode_reveal')
+
             Button({ type: ButtonType.Capsule }) {
               Text(tr('review_share_passcode_copy'))
                 .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
@@ -866,7 +983,9 @@ export struct ReviewCenterPage {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
+            .accessibilityText(tr('review_share_passcode_copy'))
             .onClick(() => this.copyPlainText(this.store.lastCreatedPasscode, 'review_share_passcode_copied'))
+            .id('review_center.detail.passcode_copy')
           }.width('100%').alignItems(VerticalAlign.Center)
         }
 
@@ -883,6 +1002,7 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+            .accessibilityText(tr('review_share_copy_link'))
             .onClick(() => this.copyPlainText(this.effectiveShareUrl(bundle.review.id), 'review_share_link_copied'))
             .id('review_center.detail.copy_link')
 
@@ -898,8 +1018,29 @@ export struct ReviewCenterPage {
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
               .backgroundColor(Colors.control)
               .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+              .accessibilityText(tr('review_share_open_link'))
               .onClick(() => this.openExternalUrl(this.effectiveShareUrl(bundle.review.id)))
               .id('review_center.detail.open_link')
+            }
+
+            if (!this.editingBaseLink) {
+              Button({ type: ButtonType.Capsule }) {
+                Text(tr('edit'))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.secondary)
+              }
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+              .accessibilityText(tr('edit'))
+              .onClick(() => {
+                this.baseLinkInput = this.effectiveShareUrl(bundle.review.id);
+                this.editingBaseLink = true;
+              })
+              .id('review_center.detail.edit_link')
             }
           }
 
@@ -915,6 +1056,8 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+            .enabled(!this.store.mutating)
+            .accessibilityText(tr(bundle.review.locked ? 'review_share_unlock_action' : 'review_share_lock_action'))
             .onClick(() => { void this.store.setShareLocked(bundle.review.id, !bundle.review.locked, this.model); })
             .id('review_center.detail.lock')
 
@@ -929,6 +1072,7 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+            .accessibilityText(tr('review_share_passcode_update'))
             .onClick(() => { this.showPasscodeEditor = !this.showPasscodeEditor; })
             .id('review_center.detail.passcode_open')
 
@@ -944,6 +1088,7 @@ export struct ReviewCenterPage {
             .backgroundColor(Colors.control)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
             .enabled(!this.store.digestBusy)
+            .accessibilityText(tr('review_share_digest_action'))
             .onClick(() => { void this.runDigest(bundle.review.id); })
             .id('review_center.detail.digest')
 
@@ -958,6 +1103,8 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.dangerWash)
             .margin({ bottom: Tokens.spaceXs })
+            .enabled(!this.store.mutating)
+            .accessibilityText(tr('review_share_revoke_action'))
             .onClick(() => this.confirmRevoke(bundle.review))
             .id('review_center.detail.revoke')
           }
@@ -990,6 +1137,7 @@ export struct ReviewCenterPage {
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
               .backgroundColor(Colors.action)
               .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
+              .accessibilityText(tr('review_share_passcode_update'))
               .enabled(!!this.passcodeDraft.trim() && validateReviewPasscode(this.passcodeDraft) && !this.store.mutating)
               .onClick(() => { void this.submitPasscodeUpdate(bundle.review.id); })
               .id('review_center.detail.passcode_save')
@@ -1006,6 +1154,7 @@ export struct ReviewCenterPage {
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .backgroundColor(Colors.dangerWash)
                 .margin({ bottom: Tokens.spaceXs })
+                .accessibilityText(tr('review_share_passcode_clear'))
                 .enabled(!this.store.mutating)
                 .onClick(() => { void this.store.updateSharePasscode(bundle.review.id, '', true, this.model); })
                 .id('review_center.detail.passcode_clear')
@@ -1043,6 +1192,7 @@ export struct ReviewCenterPage {
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .backgroundColor(this.detailTab === tab ? Colors.selectedFilterFill : Colors.surface)
           .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
+          .accessibilityText(tr(this.tabLabelKey(tab)))
           .onClick(() => {
             Haptics.tap();
             this.detailTab = tab;
@@ -1081,24 +1231,32 @@ export struct ReviewCenterPage {
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(!this.sectionFilter ? Colors.selectedFilterFill : Colors.surface)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
+            .accessibilityText(tr('review_center_section_all'))
             .onClick(() => { this.sectionFilter = ''; })
+            .id('review_center.section.all')
 
-            ForEach(this.sectionKeysFor(bundle), (secKey: string) => {
-              Button({ type: ButtonType.Capsule }) {
-                Text(this.sectionDisplayName(bundle, secKey))
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(this.sectionFilter === secKey ? Colors.selectedFilterInk : Colors.ink)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(this.sectionFilter === secKey ? Colors.selectedFilterFill : Colors.surface)
-              .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
-              .onClick(() => { this.sectionFilter = secKey; })
-            }, (secKey: string) => secKey)
+            ForEach(
+              this.sectionKeysFor(bundle),
+              (secKey: string) => {
+                Button({ type: ButtonType.Capsule }) {
+                  Text(this.sectionDisplayName(bundle, secKey))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(this.sectionFilter === secKey ? Colors.selectedFilterInk : Colors.ink)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .backgroundColor(this.sectionFilter === secKey ? Colors.selectedFilterFill : Colors.surface)
+                .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
+                .accessibilityText(this.sectionDisplayName(bundle, secKey))
+                .onClick(() => { this.sectionFilter = secKey; })
+                .id('review_center.section.' + secKey)
+              },
+              (secKey: string) => secKey + ':' + this.sectionDisplayName(bundle, secKey)
+            )
           }.width('100%')
         }
 
@@ -1115,13 +1273,23 @@ export struct ReviewCenterPage {
             .padding(Tokens.spaceL)
             .width('100%')
         } else {
-          ForEach(filterReviewThreadGroups(
-            buildReviewThreadGroups(bundle.comments),
-            this.detailTab as 'open' | 'all' | 'resolved',
-            this.sectionFilter
-          ), (group: ReviewThreadGroup) => {
-            this.threadCard(bundle, group)
-          }, (group: ReviewThreadGroup) => group.root.id)
+          ForEach(
+            filterReviewThreadGroups(
+              buildReviewThreadGroups(bundle.comments),
+              this.detailTab as 'open' | 'all' | 'resolved',
+              this.sectionFilter
+            ),
+            (group: ReviewThreadGroup) => {
+              this.threadCard(bundle, group)
+            },
+            (group: ReviewThreadGroup) =>
+              group.root.id +
+              ':' + group.resolvedStatus +
+              ':' + group.root.resolution_note +
+              ':' + String(group.replies.length) +
+              ':' + group.root.updated_at +
+              ':' + String(this.activeThreadId === group.root.id)
+          )
         }
       } else if (this.detailTab === 'invites') {
         this.invitesTabContent(bundle)
@@ -1134,46 +1302,50 @@ export struct ReviewCenterPage {
             .fontColor(Colors.secondary)
             .width('100%')
         } else {
-          ForEach(bundle.events.slice(), (ev: ReviewCommentEvent, idx: number) => {
-            Column({ space: Tokens.spaceXs }) {
-              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-                Text((ev.actor_name || ev.actor_role || 'owner') + ' · ' + ev.event_kind)
-                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('cardTitle'))
-                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                  .fontWeight(600)
-                  .fontColor(Colors.ink)
-                  .flexGrow(1)
-                if (formatReviewTime(ev.created_at, this.nowMs, interfaceIntlLocale())) {
-                  Text(formatReviewTime(ev.created_at, this.nowMs, interfaceIntlLocale()))
+          ForEach(
+            bundle.events.slice(),
+            (ev: ReviewCommentEvent, idx: number) => {
+              Column({ space: Tokens.spaceXs }) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+                  Text((ev.actor_name || ev.actor_role || 'owner') + ' · ' + ev.event_kind)
+                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontWeight(600)
+                    .fontColor(Colors.ink)
+                    .flexGrow(1)
+                  if (formatReviewTime(ev.created_at, this.nowMs, interfaceIntlLocale())) {
+                    Text(formatReviewTime(ev.created_at, this.nowMs, interfaceIntlLocale()))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                  }
+                }.width('100%')
+                if (ev.from_status || ev.to_status) {
+                  Text((ev.from_status || 'open') + ' → ' + (ev.to_status || 'open'))
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontColor(Colors.secondary)
+                    .fontColor(Colors.link)
+                    .width('100%')
                 }
-              }.width('100%')
-              if (ev.from_status || ev.to_status) {
-                Text((ev.from_status || 'open') + ' → ' + (ev.to_status || 'open'))
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.link)
-                  .width('100%')
+                if (ev.note) {
+                  Text(ev.note)
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                }
               }
-              if (ev.note) {
-                Text(ev.note)
-                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('secondary'))
-                  .maxFontScale(Tokens.typeMaxScale('secondary'))
-                  .fontColor(Colors.ink)
-                  .width('100%')
-              }
-            }
-            .width('100%')
-            .padding(Tokens.spaceM)
-            .backgroundColor(Colors.surface)
-            .borderRadius(Tokens.radiusCard)
-          }, (ev: ReviewCommentEvent, idx: number) => ev.id || String(idx))
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.surface)
+              .borderRadius(Tokens.radiusCard)
+            },
+            (ev: ReviewCommentEvent, idx: number) => (ev.id || String(idx)) + ':' + ev.created_at + ':' + ev.to_status
+          )
         }
       } else {
         Column() {
@@ -1277,6 +1449,7 @@ export struct ReviewCenterPage {
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .backgroundColor(this.store.filter === filter ? Colors.selectedFilterFill : Colors.surface)
                 .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
+                .accessibilityText(tr(this.filterLabelKey(filter)))
                 .onClick(() => {
                   Haptics.tap();
                   this.store.filter = filter;
@@ -1319,7 +1492,17 @@ export struct ReviewCenterPage {
                 (item: ReviewSnapshotSummary) => {
                   this.listCard(item)
                 },
-                (item: ReviewSnapshotSummary) => item.id + ':' + item.status + ':' + String(item.unread_comment_count) + ':' + String(item.open_comment_count) + ':' + String(item.resolved_comment_count)
+                (item: ReviewSnapshotSummary) =>
+                  item.id +
+                  ':' + item.status +
+                  ':' + String(item.locked) +
+                  ':' + String(item.has_passcode) +
+                  ':' + item.title +
+                  ':' + item.updated_at +
+                  ':' + String(item.unread_comment_count) +
+                  ':' + String(item.open_comment_count) +
+                  ':' + String(item.resolved_comment_count) +
+                  ':' + String(item.asset_count)
               )
             }
           }

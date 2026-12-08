@@ -96,6 +96,7 @@
     { "name": "review_share_error_forbidden", "value": "无权访问或修改此评审快照。" },
     { "name": "review_share_error_unavailable", "value": "该评审快照已过期或已被撤销。" },
     { "name": "review_share_error_locked", "value": "该评审快照已设为只读锁定。" },
+    { "name": "review_share_error_too_large", "value": "评审快照或包含的图片附件超出大小限制。" },
     { "name": "review_share_error_offline", "value": "请先连接 Hub 后再管理评审分享。" },
     { "name": "review_share_error_generic", "value": "评审操作请求失败，请稍后重试。" }
   ]

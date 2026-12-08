@@ -29,9 +29,17 @@ export struct PhoneMoreOverlay {
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private reviewCenterOpen: boolean = false;
+  private releaseReviewStore: (() => void) | undefined = undefined;
 
   aboutToAppear(): void {
-    this.reviewStore.configure(this.model);
+    this.releaseReviewStore = this.reviewStore.attach(this.model);
+  }
+
+  aboutToDisappear(): void {
+    if (this.releaseReviewStore) {
+      this.releaseReviewStore();
+      this.releaseReviewStore = undefined;
+    }
   }
 
   @Monitor('model', 'model.connected', 'model.profile')

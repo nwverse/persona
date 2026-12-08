@@ -96,6 +96,7 @@
     { "name": "review_share_error_forbidden", "value": "Permission denied for this review snapshot." },
     { "name": "review_share_error_unavailable", "value": "This review snapshot has already expired or been revoked." },
     { "name": "review_share_error_locked", "value": "This review snapshot is locked read-only." },
+    { "name": "review_share_error_too_large", "value": "This review snapshot or its bundled images exceed the size limit." },
     { "name": "review_share_error_offline", "value": "Connect to a Hub to manage review shares." },
     { "name": "review_share_error_generic", "value": "Unable to complete the review request. Try again." }
   ]

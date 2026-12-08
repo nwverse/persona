@@ -7,6 +7,7 @@ import {
   canSubmitReviewCreate,
   defaultReviewTitle,
   extractLocalReviewAssetRefs,
+  extractReviewTokenPath,
   isSafeExternalReviewUrl,
   validateReviewPasscode
 } from '../core/ReviewShares';
@@ -45,8 +46,12 @@ export struct ReviewShareSheet {
   @Local private revealCreatedPasscode: boolean = false;
   @Local private localAssetCount: number = 0;
 
+  private alive: boolean = false;
+  private releaseStore: (() => void) | undefined = undefined;
+
   aboutToAppear(): void {
-    this.store.configure(this.model);
+    this.alive = true;
+    this.releaseStore = this.store.attach(this.model);
     this.store.clearLastCreated();
     this.titleInput = (this.draft.title || '').trim() || defaultReviewTitle(this.draft.source_item_id || '', '');
     this.passcodeInput = '';
@@ -57,6 +62,19 @@ export struct ReviewShareSheet {
     this.createdPasscode = '';
     this.revealCreatedPasscode = false;
     this.localAssetCount = extractLocalReviewAssetRefs(this.draft.markdown).length;
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    if (this.releaseStore) {
+      this.releaseStore();
+      this.releaseStore = undefined;
+    }
+  }
+
+  @Monitor('model', 'model.connected', 'model.profile')
+  syncReviewStore(): void {
+    this.store.configure(this.model);
   }
 
   private expiryLabelKey(hours: number): string {
@@ -80,6 +98,7 @@ export struct ReviewShareSheet {
       pasteboard.getSystemPasteboard().setData(
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, clean)
       ).then(() => {
+        if (!this.alive) return;
         Haptics.success();
         toastCenter.success(tr(toastKey));
       }).catch(() => {});
@@ -88,7 +107,7 @@ export struct ReviewShareSheet {
 
   private async shareLinkViaSystem(url: string): Promise<void> {
     const clean = (url || '').trim();
-    if (!clean) return;
+    if (!clean || !this.alive) return;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!context) {
       this.copyPlainText(clean, 'review_share_link_copied');
@@ -100,9 +119,9 @@ export struct ReviewShareSheet {
         content: clean
       };
       await new systemShare.ShareController(new systemShare.SharedData(record)).show(context, {});
-      Haptics.success();
+      if (this.alive) Haptics.success();
     } catch (_) {
-      this.copyPlainText(clean, 'review_share_link_copied');
+      if (this.alive) this.copyPlainText(clean, 'review_share_link_copied');
     }
   }
 
@@ -113,18 +132,20 @@ export struct ReviewShareSheet {
   }
 
   private async submit(): Promise<void> {
-    if (this.store.mutating) return;
+    if (this.store.mutating || !this.alive) return;
+    const snapshotPasscode = this.passcodeInput;
     const result = await this.store.createShare(
       this.titleInput,
       this.draft,
-      this.passcodeInput,
+      snapshotPasscode,
       this.expiresInHours,
       this.confirmed,
       this.model
     );
+    if (!this.alive) return;
     if (result) {
       this.created = result;
-      this.createdPasscode = this.passcodeInput;
+      this.createdPasscode = snapshotPasscode;
       this.revealCreatedPasscode = false;
       Haptics.success();
       this.onCreated(result);
@@ -159,6 +180,17 @@ export struct ReviewShareSheet {
           .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
           .fontColor(Colors.needs)
           .width('100%')
+
+        if (extractReviewTokenPath(result.public_url)) {
+          Text(extractReviewTokenPath(result.public_url))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFamily('monospace')
+            .fontColor(Colors.link)
+            .width('100%')
+            .id('review_share.created.token_path')
+        }
 
         Text(result.public_url)
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -263,6 +295,7 @@ export struct ReviewShareSheet {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
+            .accessibilityText(tr(this.revealCreatedPasscode ? 'review_share_passcode_hide' : 'review_share_passcode_reveal'))
             .onClick(() => { this.revealCreatedPasscode = !this.revealCreatedPasscode; })
             .id('review_share.created.passcode_reveal')
 
@@ -276,6 +309,7 @@ export struct ReviewShareSheet {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(Colors.control)
+            .accessibilityText(tr('review_share_passcode_copy'))
             .onClick(() => this.copyPlainText(this.createdPasscode, 'review_share_passcode_copied'))
             .id('review_share.created.passcode_copy')
           }.width('100%').alignItems(VerticalAlign.Center)
@@ -297,6 +331,7 @@ export struct ReviewShareSheet {
       .width('100%')
       .constraintSize({ minHeight: Tokens.touch })
       .backgroundColor(Colors.control)
+      .accessibilityText(tr('review_share_manage_invites_cta'))
       .onClick(() => {
         const id = result.review.id;
         this.onClose();
@@ -338,6 +373,7 @@ export struct ReviewShareSheet {
               .backgroundColor(Colors.surface)
               .borderRadius(Tokens.radiusCard)
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+              .accessibilityText(tr('review_center_manage_reviews'))
               .onClick(() => {
                 const targetId = this.existingReviewId;
                 this.onClose();
@@ -377,6 +413,7 @@ export struct ReviewShareSheet {
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .backgroundColor(this.expiresInHours === hours ? Colors.selectedFilterFill : Colors.surface)
                   .margin({ right: Tokens.spaceS, bottom: Tokens.spaceS })
+                  .accessibilityText(tr(this.expiryLabelKey(hours)))
                   .onClick(() => {
                     Haptics.tap();
                     this.expiresInHours = hours;
@@ -414,6 +451,7 @@ export struct ReviewShareSheet {
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .backgroundColor(Colors.surface)
+                .accessibilityText(tr(this.revealPasscode ? 'review_share_passcode_hide' : 'review_share_passcode_reveal'))
                 .onClick(() => { this.revealPasscode = !this.revealPasscode; })
                 .id('review_share.passcode.toggle')
               }.width('100%').alignItems(VerticalAlign.Center)
@@ -482,6 +520,7 @@ export struct ReviewShareSheet {
             .backgroundColor(Colors.surface)
             .borderRadius(Tokens.radiusControl)
             .alignItems(VerticalAlign.Center)
+            .accessibilityText(tr('review_share_confirm_label'))
             .onClick(() => {
               Haptics.tap();
               this.confirmed = !this.confirmed;
@@ -502,6 +541,7 @@ export struct ReviewShareSheet {
               .minFontScale(Tokens.typeMinScale('buttonPrimary'))
               .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
               .width('100%')
+              .accessibilityText(tr(this.store.mutating ? 'review_share_creating_cta' : 'review_share_create_cta'))
               .enabled(!this.store.mutating && canSubmitReviewCreate({
                 title: this.titleInput,
                 markdown: this.draft.markdown,

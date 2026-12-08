@@ -437,6 +437,7 @@ export struct KnowledgeWorkspacePage {
   @Local private reviewCenterOpen: boolean = false;
   @Local private reviewTargetId: string = '';
   @Local private reviewDraft: ReviewShareDraft = { title: '', markdown: '' };
+  private releaseReviewStore: (() => void) | undefined = undefined;
 
   private menuCurrent():boolean { return this.pageAvailable && this.visible && !this.row && (!this.initialKind || this.initialKind === 'meetings'); }
   @Monitor('workspace.tags','workspace.tag','workspace.query','model.profile','model.connected','visible','row','landingMenu')
@@ -448,7 +449,7 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
-    this.reviewStore.configure(this.model);
+    this.releaseReviewStore = this.reviewStore.attach(this.model);
     this.syncRecordingArtifactObserver();
     if (!this.row || this.initialKind === 'recordings') {
       this.activeRecordings.configure(this.model);
@@ -460,6 +461,10 @@ export struct KnowledgeWorkspacePage {
     }
   }
   aboutToDisappear(): void {
+    if (this.releaseReviewStore) {
+      this.releaseReviewStore();
+      this.releaseReviewStore = undefined;
+    }
     if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
     this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
@@ -498,6 +503,7 @@ export struct KnowledgeWorkspacePage {
     if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
   }
   @Monitor('model.connected') connectionChanged(): void {
+    this.reviewStore.configure(this.model);
     this.meetingFeaturesChanged();
     this.syncRecordingArtifactObserver();
     if (this.model.connected) {
@@ -3955,7 +3961,7 @@ export struct KnowledgeWorkspacePage {
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
               .backgroundColor(Colors.control)
               .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
-              .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
               .accessibilityText(tr('review_center_action_share'))
               .onClick(() => this.openKbShareSheet())
               .id('knowledge.recording.share_review')
@@ -3977,7 +3983,7 @@ export struct KnowledgeWorkspacePage {
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
               .backgroundColor(Colors.control)
               .margin({ bottom: Tokens.spaceXs })
-              .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
               .accessibilityText(tr('review_center_manage_reviews'))
               .onClick(() => {
                 this.reviewTargetId = this.matchedKbReview()?.id || '';

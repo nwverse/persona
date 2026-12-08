@@ -96,6 +96,7 @@
     { "name": "review_share_error_forbidden", "value": "このレビューへの権限がありません。" },
     { "name": "review_share_error_unavailable", "value": "このスナップショットは期限切れまたは取り消されています。" },
     { "name": "review_share_error_locked", "value": "このスナップショットは読み取り専用にロックされています。" },
+    { "name": "review_share_error_too_large", "value": "レビュースナップショットまたは添付画像がサイズ上限を超えています。" },
     { "name": "review_share_error_offline", "value": "レビュー共有を管理するには Hub に接続してください。" },
     { "name": "review_share_error_generic", "value": "レビュー操作を完了できませんでした。再試行してください。" }
   ]

@@ -13,15 +13,28 @@ import { formatWhen, formatWhenAhead, isMeaningfulTime, parseTimeMs } from './Ti
 export type ReviewSnapshotStatus = 'active' | 'locked' | 'expired' | 'revoked';
 export type ReviewCommentResolutionStatus = 'open' | 'in_progress' | 'resolved' | 'wontfix';
 export type ReviewCommentVisibility = 'public' | 'internal';
-export type ReviewCommentAuthorRole = 'reviewer' | 'owner';
-export type ReviewInviteStatus = 'active' | 'expired' | 'revoked';
 export type ReviewListFilter = 'all' | 'open' | 'unread' | 'archived';
 export type ReviewDetailTab = 'open' | 'all' | 'resolved' | 'ledger' | 'invites' | 'doc';
 
+type ReviewCommentAuthorRole = 'reviewer' | 'owner';
+type ReviewInviteStatus = 'active' | 'expired' | 'revoked';
+
 export const REVIEW_EXPIRY_PRESETS_HOURS: readonly number[] = [24, 72, 168, 720, 0];
+export const MAX_REVIEW_ASSETS: number = 32;
 export const MAX_REVIEW_ASSET_BYTES: number = 8 * 1024 * 1024;
-export const MIN_REVIEW_PASSCODE_BYTES: number = 4;
-export const MAX_REVIEW_PASSCODE_BYTES: number = 128;
+export const MAX_REVIEW_TOTAL_ASSET_BYTES: number = 16 * 1024 * 1024;
+export const MAX_REVIEW_BODY_BYTES: number = 24 * 1024 * 1024;
+export const MAX_REVIEW_DIRECT_HTTP_BYTES: number = 3_800_000;
+
+const MIN_REVIEW_PASSCODE_BYTES: number = 4;
+const MAX_REVIEW_PASSCODE_BYTES: number = 128;
+const ALLOWED_IMAGE_MIMES: readonly string[] = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/svg+xml'
+];
 
 export interface ReviewSnapshotSummary {
   readonly id: string;
@@ -50,7 +63,7 @@ export interface ReviewSnapshotDetail extends ReviewSnapshotSummary {
   readonly markdown: string;
 }
 
-export interface ReviewAssetInfo {
+interface ReviewAssetInfo {
   readonly id: string;
   readonly snapshot_id: string;
   readonly original_ref: string;
@@ -128,7 +141,7 @@ export interface ReviewThreadGroup {
   readonly resolvedStatus: ReviewCommentResolutionStatus;
 }
 
-export interface ReviewShareCreateAsset {
+interface ReviewShareCreateAsset {
   readonly original_ref: string;
   readonly filename: string;
   readonly mime_type: string;
@@ -157,7 +170,7 @@ export interface ReviewDigestResult {
   readonly notified: boolean;
 }
 
-export interface ReviewDigestSignal {
+interface ReviewDigestSignal {
   readonly shouldRefresh: boolean;
   readonly snapshotId: string;
 }
@@ -203,7 +216,7 @@ function normalizeInviteStatus(raw: string): ReviewInviteStatus {
   return 'active';
 }
 
-export function normalizeResolutionStatus(raw: string): ReviewCommentResolutionStatus {
+function normalizeResolutionStatus(raw: string): ReviewCommentResolutionStatus {
   const clean = raw.trim().toLowerCase();
   if (clean === 'in_progress' || clean === 'resolved' || clean === 'wontfix') return clean;
   return 'open';
@@ -284,7 +297,7 @@ export function parseReviewSnapshotSummary(raw: Record<string, Object>): ReviewS
   };
 }
 
-export function parseReviewSnapshotDetail(raw: Record<string, Object>): ReviewSnapshotDetail {
+function parseReviewSnapshotDetail(raw: Record<string, Object>): ReviewSnapshotDetail {
   const base = parseReviewSnapshotSummary(raw);
   return {
     id: base.id,
@@ -311,7 +324,7 @@ export function parseReviewSnapshotDetail(raw: Record<string, Object>): ReviewSn
   };
 }
 
-export function parseReviewAssetInfo(raw: Record<string, Object>): ReviewAssetInfo {
+function parseReviewAssetInfo(raw: Record<string, Object>): ReviewAssetInfo {
   return {
     id: readTrimmed(raw, 'id'),
     snapshot_id: readTrimmed(raw, 'snapshot_id'),
@@ -445,7 +458,7 @@ export function parseReviewDigestResponse(raw: Record<string, Object>): ReviewDi
   };
 }
 
-function utf8ByteLength(text: string): number {
+export function utf8ByteLength(text: string): number {
   let count = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -464,12 +477,54 @@ function utf8ByteLength(text: string): number {
   return count;
 }
 
+export function encodeUtf8ToBytes(text: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
 /** Hub requires empty passcode (disabled) OR non-blank 4..128 UTF-8 bytes. */
 export function validateReviewPasscode(passcode: string): boolean {
   if (passcode.length === 0) return true;
   if (!passcode.trim()) return false;
   const bytes = utf8ByteLength(passcode);
   return bytes >= MIN_REVIEW_PASSCODE_BYTES && bytes <= MAX_REVIEW_PASSCODE_BYTES;
+}
+
+/** Enforces Hub `validateDisplayName`: trimmed, zero control chars, max 40 code points. */
+export function sanitizeReviewDisplayName(raw: string): string {
+  const clean = Array.from((raw || '').trim())
+    .filter((ch: string) => {
+      const cp = ch.codePointAt(0) || 0;
+      return cp >= 0x20 && cp !== 0x7f;
+    })
+    .slice(0, 40)
+    .join('')
+    .trim();
+  return clean;
 }
 
 export function canSubmitReviewCreate(opts: {
@@ -512,7 +567,7 @@ export function buildReviewCreatePayload(opts: {
   }
   if (opts.assets && opts.assets.length > 0) {
     const assetRows: Object[] = [];
-    for (const asset of opts.assets) {
+    for (const asset of opts.assets.slice(0, MAX_REVIEW_ASSETS)) {
       const row: Record<string, Object> = {};
       row['original_ref'] = asset.original_ref;
       row['filename'] = asset.filename;
@@ -558,7 +613,8 @@ export function buildReviewReplyPayload(opts: {
   payload['body'] = opts.body.trim();
   if (opts.parent_id && opts.parent_id.trim()) payload['parent_id'] = opts.parent_id.trim();
   if (opts.section_key && opts.section_key.trim()) payload['section_key'] = opts.section_key.trim();
-  if (opts.author_name && opts.author_name.trim()) payload['author_name'] = opts.author_name.trim();
+  const safeName = opts.author_name ? sanitizeReviewDisplayName(opts.author_name) : '';
+  if (safeName) payload['author_name'] = safeName;
   payload['visibility'] = opts.visibility || 'public';
   return payload;
 }
@@ -575,7 +631,8 @@ export function buildReviewResolutionPayload(opts: {
   if (opts.resolved_in_snapshot_id && opts.resolved_in_snapshot_id.trim()) {
     payload['resolved_in_snapshot_id'] = opts.resolved_in_snapshot_id.trim();
   }
-  if (opts.actor_name && opts.actor_name.trim()) payload['actor_name'] = opts.actor_name.trim();
+  const safeActor = opts.actor_name ? sanitizeReviewDisplayName(opts.actor_name) : '';
+  if (safeActor) payload['actor_name'] = safeActor;
   return payload;
 }
 
@@ -664,39 +721,74 @@ function normalizePosixPath(pathValue: string): string {
 
 function isRemoteOrSpecialRef(ref: string): boolean {
   const trimmed = ref.trim();
-  if (!trimmed || trimmed.startsWith('#')) return true;
-  if (trimmed.startsWith('//')) return true;
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return true;
   return /^(https?|data|blob|mailto|tel|javascript|file):/i.test(trimmed);
 }
 
+function mimeFromImageExtension(filename: string): string {
+  const clean = (filename || '').trim().split(/[?#]/)[0].toLowerCase();
+  if (clean.endsWith('.png')) return 'image/png';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.svg')) return 'image/svg+xml';
+  return '';
+}
+
+/** Validates MIME against Hub's `validateAndSanitizeReviewAsset` allowlist; returns `''` if unsupported. */
+export function resolveAllowedReviewAssetMime(headerContentType: string, filename: string): string {
+  const ct = (headerContentType || '').split(';')[0].trim().toLowerCase();
+  if (ALLOWED_IMAGE_MIMES.includes(ct)) return ct;
+  return mimeFromImageExtension(filename);
+}
+
+/**
+ * Extracts local image refs from Markdown outside fenced and inline code spans:
+ * - Markdown images (`![alt](ref)`)
+ * - Markdown links targeting allowed image extensions (`[label](ref.svg)`)
+ * - Inline HTML `<img src="...">`
+ */
 export function extractLocalReviewAssetRefs(markdown: string): string[] {
   const refs: string[] = [];
   const seen = new Set<string>();
-  const addRef = (raw: string): void => {
-    let cleaned = (raw || '').trim();
-    if (!cleaned) return;
-    if (cleaned.startsWith('<') && cleaned.endsWith('>')) {
-      cleaned = cleaned.slice(1, -1).trim();
-    } else {
-      const spaceIdx = cleaned.search(/\s+["']/);
-      if (spaceIdx > 0) cleaned = cleaned.slice(0, spaceIdx).trim();
-    }
+  const addRef = (raw: string, requireImageExt: boolean): void => {
+    const cleaned = (raw || '').trim();
     if (!cleaned || isRemoteOrSpecialRef(cleaned) || seen.has(cleaned)) return;
+    if (requireImageExt && !mimeFromImageExtension(cleaned)) return;
     seen.add(cleaned);
     refs.push(cleaned);
   };
 
-  const mdRe = /!\[[^\]]*\]\(([^)\n]+)\)/g;
-  let m: RegExpExecArray | null = mdRe.exec(markdown);
-  while (m !== null) {
-    addRef(m[1]);
-    m = mdRe.exec(markdown);
-  }
-  const imgRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  let im: RegExpExecArray | null = imgRe.exec(markdown);
-  while (im !== null) {
-    addRef(im[1] || im[2] || '');
-    im = imgRe.exec(markdown);
+  let fence: string | null = null;
+  for (const line of (markdown || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    const open = fenceMatch ? fenceMatch[1] : '';
+    if (fence) {
+      if (open && open[0] === fence[0] && open.length >= fence.length && trimmed.slice(open.length).trim() === '') {
+        fence = null;
+      }
+      continue;
+    }
+    if (open && !(open[0] === '`' && trimmed.slice(open.length).includes('`'))) {
+      fence = open;
+      continue;
+    }
+    const noCode = line.replace(/`[^`]*`/g, '');
+    const mdRe = /(!?)\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+["'][^"'\n]*["'])?\s*\)/g;
+    let m: RegExpExecArray | null = mdRe.exec(noCode);
+    while (m !== null) {
+      const isImg = m[1] === '!';
+      const rawRef = (m[2] || m[3] || '').trim();
+      addRef(rawRef, !isImg);
+      m = mdRe.exec(noCode);
+    }
+    const imgRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let im: RegExpExecArray | null = imgRe.exec(noCode);
+    while (im !== null) {
+      addRef(im[1] || im[2] || '', false);
+      im = imgRe.exec(noCode);
+    }
   }
   return refs;
 }
@@ -710,17 +802,6 @@ export function resolveLocalReviewAssetPath(docPath: string, ref: string, cwd: s
   const baseDir = slash >= 0 ? cleanDoc.slice(0, slash) : (cwd || '').trim().replace(/\\/g, '/');
   if (!baseDir) return '';
   return normalizePosixPath(baseDir + '/' + cleanRef);
-}
-
-export function guessReviewMimeType(filename: string): string {
-  const lower = (filename || '').trim().toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.svg')) return 'image/svg+xml';
-  if (lower.endsWith('.pdf')) return 'application/pdf';
-  return 'application/octet-stream';
 }
 
 export function encodeBytesToBase64(bytes: Uint8Array): string {
@@ -741,20 +822,59 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
   return out;
 }
 
-/** Rewrites bundled relative image links inside owner preview markdown to clear asset badges/labels. */
+/**
+ * Rewrites local image references in owner preview Markdown outside fenced and inline code spans,
+ * using function-based replacement so `$` characters in filenames cannot corrupt replacement strings.
+ */
 export function rewriteReviewMarkdownAssets(markdown: string, assets: readonly ReviewAssetInfo[]): string {
-  if (!assets || assets.length === 0) return markdown;
-  const byRef = new Map<string, ReviewAssetInfo>();
+  if (!markdown || !assets || assets.length === 0) return markdown;
+  const byRef = new Map<string, string>();
   for (const a of assets) {
-    if (a.original_ref) byRef.set(a.original_ref, a);
+    if (a.original_ref && a.filename) byRef.set(a.original_ref, a.filename);
   }
-  let out = markdown;
-  byRef.forEach((asset: ReviewAssetInfo, orig: string) => {
-    if (!orig || !asset.filename) return;
-    const escaped = orig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp('\\]\\(' + escaped + '\\)', 'g'), '](' + asset.filename + ')');
+  if (byRef.size === 0) return markdown;
+
+  const lines = markdown.split(/\r?\n/);
+  let fence: string | null = null;
+  const rewritten = lines.map((line: string): string => {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    const open = fenceMatch ? fenceMatch[1] : '';
+    if (fence) {
+      if (open && open[0] === fence[0] && open.length >= fence.length && trimmed.slice(open.length).trim() === '') {
+        fence = null;
+      }
+      return line;
+    }
+    if (open && !(open[0] === '`' && trimmed.slice(open.length).includes('`'))) {
+      fence = open;
+      return line;
+    }
+    return line
+      .split(/(`[^`]*`)/g)
+      .map((seg: string, idx: number): string => {
+        if (idx % 2 === 1) return seg;
+        return seg.replace(
+          /(!?\[[^\]]*\]\()\s*(?:<([^>\n]+)>|([^\s)]+))(\s+["'][^"'\n]*["'])?(\s*\))/g,
+          (
+            full: string,
+            head: string,
+            angRef: string | undefined,
+            plainRef: string | undefined,
+            title: string | undefined,
+            tail: string
+          ): string => {
+            const rawRef = (angRef || plainRef || '').trim();
+            if (!rawRef || isRemoteOrSpecialRef(rawRef)) return full;
+            const mapped = byRef.get(rawRef);
+            if (!mapped) return full;
+            return head + mapped + (title || '') + tail;
+          }
+        );
+      })
+      .join('');
   });
-  return out;
+  return rewritten.join('\n');
 }
 
 /** Matches upstream `sumUnreadReviewComments` in `review-unread.ts`: excludes revoked & expired snapshots. */
@@ -893,15 +1013,218 @@ export function replaceSummaryInList(
   return replaced ? next : [updated].concat(next);
 }
 
+/** Matches Hub SQL (`review_snapshots.go`): counts only root (`parent_id === ''`) reviewer comments. */
 export function countThreadStatuses(comments: readonly ReviewExternalComment[]): { open: number; resolved: number } {
-  const groups = buildReviewThreadGroups(comments);
   let open = 0;
   let resolved = 0;
-  for (const g of groups) {
-    if (isResolvedStatus(g.resolvedStatus)) resolved++;
+  for (const c of comments) {
+    if (c.parent_id.trim() || c.author_role !== 'reviewer') continue;
+    const status = normalizeResolutionStatus(c.resolution_status);
+    if (isResolvedStatus(status)) resolved++;
     else open++;
   }
   return { open, resolved };
+}
+
+function cloneSummaryWithCounts(
+  base: ReviewSnapshotSummary,
+  open: number,
+  resolved: number
+): ReviewSnapshotSummary {
+  return {
+    id: base.id,
+    token_preview: base.token_preview,
+    title: base.title,
+    source_machine: base.source_machine,
+    source_session: base.source_session,
+    source_item_id: base.source_item_id,
+    supersedes_snapshot_id: base.supersedes_snapshot_id,
+    has_passcode: base.has_passcode,
+    locked: base.locked,
+    status: base.status,
+    expires_at: base.expires_at,
+    revoked_at: base.revoked_at,
+    owner_seen_at: base.owner_seen_at,
+    created_at: base.created_at,
+    updated_at: base.updated_at,
+    comment_count: base.comment_count,
+    unread_comment_count: base.unread_comment_count,
+    open_comment_count: open,
+    resolved_comment_count: resolved,
+    asset_count: base.asset_count
+  };
+}
+
+function cloneDetailWithCounts(
+  base: ReviewSnapshotDetail,
+  open: number,
+  resolved: number
+): ReviewSnapshotDetail {
+  return {
+    id: base.id,
+    token_preview: base.token_preview,
+    title: base.title,
+    source_machine: base.source_machine,
+    source_session: base.source_session,
+    source_item_id: base.source_item_id,
+    supersedes_snapshot_id: base.supersedes_snapshot_id,
+    has_passcode: base.has_passcode,
+    locked: base.locked,
+    status: base.status,
+    expires_at: base.expires_at,
+    revoked_at: base.revoked_at,
+    owner_seen_at: base.owner_seen_at,
+    created_at: base.created_at,
+    updated_at: base.updated_at,
+    comment_count: base.comment_count,
+    unread_comment_count: base.unread_comment_count,
+    open_comment_count: open,
+    resolved_comment_count: resolved,
+    asset_count: base.asset_count,
+    markdown: base.markdown
+  };
+}
+
+export function applyTargetedShareLockSummary(
+  list: readonly ReviewSnapshotSummary[],
+  id: string,
+  locked: boolean,
+  status: ReviewSnapshotStatus
+): ReviewSnapshotSummary[] {
+  return list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary => {
+    if (item.id !== id) return item;
+    return {
+      id: item.id,
+      token_preview: item.token_preview,
+      title: item.title,
+      source_machine: item.source_machine,
+      source_session: item.source_session,
+      source_item_id: item.source_item_id,
+      supersedes_snapshot_id: item.supersedes_snapshot_id,
+      has_passcode: item.has_passcode,
+      locked,
+      status,
+      expires_at: item.expires_at,
+      revoked_at: item.revoked_at,
+      owner_seen_at: item.owner_seen_at,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+      comment_count: item.comment_count,
+      unread_comment_count: item.unread_comment_count,
+      open_comment_count: item.open_comment_count,
+      resolved_comment_count: item.resolved_comment_count,
+      asset_count: item.asset_count
+    };
+  });
+}
+
+export function applyTargetedShareLockDetail(
+  bundle: ReviewDetailBundle,
+  locked: boolean,
+  status: ReviewSnapshotStatus
+): ReviewDetailBundle {
+  const review: ReviewSnapshotDetail = {
+    id: bundle.review.id,
+    token_preview: bundle.review.token_preview,
+    title: bundle.review.title,
+    source_machine: bundle.review.source_machine,
+    source_session: bundle.review.source_session,
+    source_item_id: bundle.review.source_item_id,
+    supersedes_snapshot_id: bundle.review.supersedes_snapshot_id,
+    has_passcode: bundle.review.has_passcode,
+    locked,
+    status,
+    expires_at: bundle.review.expires_at,
+    revoked_at: bundle.review.revoked_at,
+    owner_seen_at: bundle.review.owner_seen_at,
+    created_at: bundle.review.created_at,
+    updated_at: bundle.review.updated_at,
+    comment_count: bundle.review.comment_count,
+    unread_comment_count: bundle.review.unread_comment_count,
+    open_comment_count: bundle.review.open_comment_count,
+    resolved_comment_count: bundle.review.resolved_comment_count,
+    asset_count: bundle.review.asset_count,
+    markdown: bundle.review.markdown
+  };
+  return {
+    review,
+    assets: bundle.assets,
+    comments: bundle.comments,
+    events: bundle.events,
+    invites: bundle.invites,
+    section_titles: bundle.section_titles
+  };
+}
+
+export function applyTargetedSeenSummary(
+  list: readonly ReviewSnapshotSummary[],
+  id: string,
+  ownerSeenAt: string,
+  unreadCount: number
+): ReviewSnapshotSummary[] {
+  return list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary => {
+    if (item.id !== id) return item;
+    return {
+      id: item.id,
+      token_preview: item.token_preview,
+      title: item.title,
+      source_machine: item.source_machine,
+      source_session: item.source_session,
+      source_item_id: item.source_item_id,
+      supersedes_snapshot_id: item.supersedes_snapshot_id,
+      has_passcode: item.has_passcode,
+      locked: item.locked,
+      status: item.status,
+      expires_at: item.expires_at,
+      revoked_at: item.revoked_at,
+      owner_seen_at: ownerSeenAt || item.owner_seen_at,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+      comment_count: item.comment_count,
+      unread_comment_count: Math.max(0, unreadCount),
+      open_comment_count: item.open_comment_count,
+      resolved_comment_count: item.resolved_comment_count,
+      asset_count: item.asset_count
+    };
+  });
+}
+
+export function applyTargetedSeenBundle(
+  bundle: ReviewDetailBundle,
+  ownerSeenAt: string,
+  unreadCount: number
+): ReviewDetailBundle {
+  const review: ReviewSnapshotDetail = {
+    id: bundle.review.id,
+    token_preview: bundle.review.token_preview,
+    title: bundle.review.title,
+    source_machine: bundle.review.source_machine,
+    source_session: bundle.review.source_session,
+    source_item_id: bundle.review.source_item_id,
+    supersedes_snapshot_id: bundle.review.supersedes_snapshot_id,
+    has_passcode: bundle.review.has_passcode,
+    locked: bundle.review.locked,
+    status: bundle.review.status,
+    expires_at: bundle.review.expires_at,
+    revoked_at: bundle.review.revoked_at,
+    owner_seen_at: ownerSeenAt || bundle.review.owner_seen_at,
+    created_at: bundle.review.created_at,
+    updated_at: bundle.review.updated_at,
+    comment_count: bundle.review.comment_count,
+    unread_comment_count: Math.max(0, unreadCount),
+    open_comment_count: bundle.review.open_comment_count,
+    resolved_comment_count: bundle.review.resolved_comment_count,
+    asset_count: bundle.review.asset_count,
+    markdown: bundle.review.markdown
+  };
+  return {
+    review,
+    assets: bundle.assets,
+    comments: bundle.comments,
+    events: bundle.events,
+    invites: bundle.invites,
+    section_titles: bundle.section_titles
+  };
 }
 
 export function applyOptimisticCommentResolution(
@@ -909,7 +1232,9 @@ export function applyOptimisticCommentResolution(
   commentId: string,
   status: ReviewCommentResolutionStatus,
   note: string,
-  event?: ReviewCommentEvent
+  resolvedBy?: string,
+  resolvedAt?: string,
+  resolvedInSnapshotId?: string
 ): ReviewDetailBundle {
   const updatedComments = bundle.comments.map((c: ReviewExternalComment): ReviewExternalComment => {
     if (c.id !== commentId) return c;
@@ -931,45 +1256,33 @@ export function applyOptimisticCommentResolution(
       invite_label: c.invite_label,
       resolution_status: status,
       resolution_note: note,
-      resolved_by: c.resolved_by,
-      resolved_at: c.resolved_at,
-      resolved_in_snapshot_id: c.resolved_in_snapshot_id,
+      resolved_by: resolvedBy !== undefined ? resolvedBy : c.resolved_by,
+      resolved_at: resolvedAt !== undefined ? resolvedAt : c.resolved_at,
+      resolved_in_snapshot_id: resolvedInSnapshotId !== undefined ? resolvedInSnapshotId : c.resolved_in_snapshot_id,
       created_at: c.created_at,
       updated_at: c.updated_at
     };
   });
   const counts = countThreadStatuses(updatedComments);
-  const nextReview: ReviewSnapshotDetail = {
-    id: bundle.review.id,
-    token_preview: bundle.review.token_preview,
-    title: bundle.review.title,
-    source_machine: bundle.review.source_machine,
-    source_session: bundle.review.source_session,
-    source_item_id: bundle.review.source_item_id,
-    supersedes_snapshot_id: bundle.review.supersedes_snapshot_id,
-    has_passcode: bundle.review.has_passcode,
-    locked: bundle.review.locked,
-    status: bundle.review.status,
-    expires_at: bundle.review.expires_at,
-    revoked_at: bundle.review.revoked_at,
-    owner_seen_at: bundle.review.owner_seen_at,
-    created_at: bundle.review.created_at,
-    updated_at: bundle.review.updated_at,
-    comment_count: bundle.review.comment_count,
-    unread_comment_count: bundle.review.unread_comment_count,
-    open_comment_count: counts.open,
-    resolved_comment_count: counts.resolved,
-    asset_count: bundle.review.asset_count,
-    markdown: bundle.review.markdown
-  };
   return {
-    review: nextReview,
+    review: cloneDetailWithCounts(bundle.review, counts.open, counts.resolved),
     assets: bundle.assets,
     comments: updatedComments,
-    events: event ? [event].concat(bundle.events) : bundle.events,
+    events: bundle.events,
     invites: bundle.invites,
     section_titles: bundle.section_titles
   };
+}
+
+export function applySummaryResolutionCounts(
+  list: readonly ReviewSnapshotSummary[],
+  id: string,
+  open: number,
+  resolved: number
+): ReviewSnapshotSummary[] {
+  return list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary =>
+    item.id === id ? cloneSummaryWithCounts(item, open, resolved) : item
+  );
 }
 
 /** Matches Hub `notify_api` / web `attention-signals-runtime.ts` (`review-digest-*` IDs & `/review-center/<id>` links). */
@@ -1024,12 +1337,20 @@ export function classifyReviewError(error: Object | undefined | null): string {
   if (!error) return 'review_share_error_generic';
   const rec = asRecord(error);
   const status = readInt(rec, 'status', 0);
-  const code = readTrimmed(rec, 'code');
-  const message = error instanceof Error ? error.message.trim() : '';
+  const code = readTrimmed(rec, 'code').toLowerCase();
+  const message = error instanceof Error ? error.message.trim().toLowerCase() : '';
+  if (status === 410 || code === 'revoked' || code === 'expired' || code === 'review_revoked' || code === 'review_expired') {
+    return 'review_share_error_unavailable';
+  }
+  if (status === 423 || code === 'locked' || code === 'review_locked') {
+    return 'review_share_error_locked';
+  }
+  if (code === 'request_too_large' || code === 'asset_limit' || code === 'invalid_markdown' || code === 'invalid_asset' || message === 'request_too_large') {
+    return 'review_share_error_too_large';
+  }
+  if (code === 'invalid_title') return 'review_share_title_required';
   if (status === 404 || status === 405 || status === 501) return 'review_share_error_not_found';
   if (status === 401 || status === 403 || code === 'permission_denied') return 'review_share_error_forbidden';
-  if (status === 410 || code === 'review_revoked' || code === 'review_expired') return 'review_share_error_unavailable';
-  if (status === 423 || code === 'review_locked') return 'review_share_error_locked';
   if (code === 'invalid_passcode' || message === 'invalid_passcode') return 'review_share_passcode_hint';
   if (code === 'confirmation_required') return 'review_share_confirm_required';
   if (message === 'offline' || message === 'demo_unsupported' || code === 'demo_unsupported') return 'review_share_error_offline';
@@ -1118,34 +1439,11 @@ export function reconcileBundleResolution(
     c.id === comment.id ? comment : c
   );
   const counts = countThreadStatuses(updatedComments);
-  const nextReview: ReviewSnapshotDetail = {
-    id: bundle.review.id,
-    token_preview: bundle.review.token_preview,
-    title: bundle.review.title,
-    source_machine: bundle.review.source_machine,
-    source_session: bundle.review.source_session,
-    source_item_id: bundle.review.source_item_id,
-    supersedes_snapshot_id: bundle.review.supersedes_snapshot_id,
-    has_passcode: bundle.review.has_passcode,
-    locked: bundle.review.locked,
-    status: bundle.review.status,
-    expires_at: bundle.review.expires_at,
-    revoked_at: bundle.review.revoked_at,
-    owner_seen_at: bundle.review.owner_seen_at,
-    created_at: bundle.review.created_at,
-    updated_at: bundle.review.updated_at,
-    comment_count: bundle.review.comment_count,
-    unread_comment_count: bundle.review.unread_comment_count,
-    open_comment_count: counts.open,
-    resolved_comment_count: counts.resolved,
-    asset_count: bundle.review.asset_count,
-    markdown: bundle.review.markdown
-  };
   const nextEvents = event && event.id
     ? [event].concat(bundle.events.filter((e: ReviewCommentEvent) => e.id !== event.id))
     : bundle.events;
   return {
-    review: nextReview,
+    review: cloneDetailWithCounts(bundle.review, counts.open, counts.resolved),
     assets: bundle.assets,
     comments: updatedComments,
     events: nextEvents,

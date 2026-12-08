@@ -116,9 +116,9 @@ function makeMockClient({
   const byteCalls = [];
   const repo = {
     transport: {
-      async requestBytes(path) {
-        byteCalls.push(path);
-        return await bytesHandler(path);
+      async requestBytes(path, method = 'GET', body = undefined, contentType = '', opId = '', requestLimit = 0) {
+        byteCalls.push({ path, method, body, contentType, opId, requestLimit });
+        return await bytesHandler(path, method, body, contentType, opId, requestLimit);
       }
     },
     async call(path, method = 'GET', body = {}, _op = '', admit = undefined) {
@@ -228,12 +228,16 @@ test('ReviewShares API path builders, passcode validation, and URL/invite helper
 test('ReviewShares local asset extraction, unread counting, filtering, thread grouping, and Design System 5.8 time rule', () => {
   const md = [
     '# Architecture',
+    '```markdown',
+    '![ignored-in-fence](./img/fence.png)',
+    '```',
+    'Inline `![ignored-inline](./img/inline.png)` and [link](./img/diagram.svg)',
     '![diagram](./img/arch.png "Diagram")',
     '![remote](https://cdn.example/pic.png)',
     '![dup](./img/arch.png)',
     '<img src="../assets/flow.webp" alt="flow">'
   ].join('\n');
-  assert.deepEqual(reviewShares.extractLocalReviewAssetRefs(md), ['./img/arch.png', '../assets/flow.webp']);
+  assert.deepEqual(reviewShares.extractLocalReviewAssetRefs(md), ['./img/diagram.svg', './img/arch.png', '../assets/flow.webp']);
   assert.equal(
     reviewShares.resolveLocalReviewAssetPath('/repo/docs/spec.md', './img/arch.png'),
     '/repo/docs/img/arch.png'
@@ -242,12 +246,21 @@ test('ReviewShares local asset extraction, unread counting, filtering, thread gr
     reviewShares.resolveLocalReviewAssetPath('/repo/docs/spec.md', '../assets/flow.webp'),
     '/repo/assets/flow.webp'
   );
-  assert.equal(
-    reviewShares.rewriteReviewMarkdownAssets(md, [
-      { id: 'a1', snapshot_id: 's1', original_ref: './img/arch.png', filename: 'arch-01.png', mime_type: 'image/png', size_bytes: 10, created_at: '' }
-    ]).includes('](arch-01.png)'),
-    true
-  );
+  const rewritten = reviewShares.rewriteReviewMarkdownAssets(md, [
+    { id: 'a1', snapshot_id: 's1', original_ref: './img/arch.png', filename: 'arch-$1-$$.png', mime_type: 'image/png', size_bytes: 10, created_at: '' }
+  ]);
+  assert.equal(rewritten.includes('](arch-$1-$$.png "Diagram")'), true, 'should preserve literal $ signs in asset names');
+  assert.equal(rewritten.includes('`![ignored-inline](./img/inline.png)`'), true, 'should skip inline code');
+  assert.equal(rewritten.includes('![ignored-in-fence](./img/fence.png)'), true, 'should skip fenced code blocks');
+
+  assert.equal(reviewShares.resolveAllowedReviewAssetMime('application/pdf', 'file.pdf'), '');
+  assert.equal(reviewShares.resolveAllowedReviewAssetMime('image/png; charset=utf-8', 'x.bin'), 'image/png');
+  assert.equal(reviewShares.resolveAllowedReviewAssetMime('application/octet-stream', 'photo.webp'), 'image/webp');
+
+  assert.equal(reviewShares.classifyReviewError({ code: 'revoked' }), 'review_share_error_unavailable');
+  assert.equal(reviewShares.classifyReviewError({ code: 'expired' }), 'review_share_error_unavailable');
+  assert.equal(reviewShares.classifyReviewError({ code: 'locked' }), 'review_share_error_locked');
+  assert.equal(reviewShares.classifyReviewError({ code: 'asset_limit' }), 'review_share_error_too_large');
 
   const list = [
     makeSummary({ id: 'a', status: 'active', unread_comment_count: 3, open_comment_count: 1 }),
@@ -399,17 +412,21 @@ test('ReviewCenterStore handles create, open/seen, invites, reply, optimistic re
   assert.equal(store.detail?.review.open_comment_count, 1);
   assert.equal(store.mutationError, 'review_share_error_generic');
 
-  // Resolution succeeds -> reconciles authoritative comment + event
+  // Resolution succeeds -> reconciles authoritative comment + event and forwards actor_name
   resolutionFail = false;
   const succeeded = await store.updateCommentResolution('rev-1', 'c-1', 'resolved', 'Fixed now', mock.model);
   assert.equal(succeeded, true);
   assert.equal(store.detail?.comments[0].resolution_status, 'resolved');
   assert.equal(store.detail?.events[0].id, 'ev-1');
+  const resCall = mock.calls.findLast((c) => c.path.endsWith('/resolution'));
+  assert.equal(resCall.body.actor_name, 'Test Hub');
 
-  // Reply & Invite & Digest & Revoke
+  // Reply & Invite & Digest & Revoke (forwards sanitized author_name)
   const reply = await store.replyToComment('rev-1', commentOpen, 'Updated limits', 'internal', mock.model);
   assert.equal(reply?.visibility, 'internal');
   assert.equal(store.detail?.comments.length, 2);
+  const replyCall = mock.calls.findLast((c) => c.path.endsWith('/comments'));
+  assert.equal(replyCall.body.author_name, 'Test Hub');
 
   const inv = await store.createInvite('rev-1', 'PM', false, 24, mock.model);
   assert.equal(inv?.id, 'inv-2');
@@ -526,7 +543,104 @@ test('RemoteDocument shareability helpers and 4-locale wave43a_review_center.jso
   assert.match(kbPageSrc, /ReviewShareSheet/);
   assert.match(kbPageSrc, /knowledge\.share_review/);
   assert.match(kbPageSrc, /knowledge\.recording\.share_review/);
+  assert.match(kbPageSrc, /ButtonStyles\.barTouchRegion\(Tokens\.controlCompact\)/);
 
   const reviewCenterSrc = readFileSync(resolve(etsRoot, 'components/ReviewCenterPage.ets'), 'utf8');
   assert.match(reviewCenterSrc, /formatReviewTime/);
+  assert.match(reviewCenterSrc, /editingBaseLink/);
+  assert.match(reviewCenterSrc, /closeShare\(\)/);
+
+  const reviewShareSheetSrc = readFileSync(resolve(etsRoot, 'components/ReviewShareSheet.ets'), 'utf8');
+  assert.match(reviewShareSheetSrc, /this\.alive/);
+  assert.match(reviewShareSheetSrc, /extractReviewTokenPath/);
+});
+
+test('ReviewCenterStore enforces Hub asset/MIME/byte caps, deferred hello refresh, ref-counted attach/dispose, targeted rollbacks, and countThreadStatuses root-reviewer parity', async () => {
+  // 1. countThreadStatuses matches Go SQL (`parent_id === '' && author_role === 'reviewer'`)
+  const mixedComments = [
+    { id: 'r1', parent_id: '', section_key: 's1', section_label: '', author_name: 'Ext1', author_role: 'reviewer', visibility: 'public', body: 'q1', quote_text: '', quote_prefix: '', quote_suffix: '', quote_start: 0, quote_end: 0, invite_id: '', invite_label: '', resolution_status: 'open', resolution_note: '', resolved_by: '', resolved_at: '', resolved_in_snapshot_id: '', created_at: '2026-12-08T08:00:00Z', updated_at: '' },
+    { id: 'o1', parent_id: '', section_key: 's1', section_label: '', author_name: 'Owner', author_role: 'owner', visibility: 'internal', body: 'note', quote_text: '', quote_prefix: '', quote_suffix: '', quote_start: 0, quote_end: 0, invite_id: '', invite_label: '', resolution_status: 'open', resolution_note: '', resolved_by: '', resolved_at: '', resolved_in_snapshot_id: '', created_at: '2026-12-08T08:01:00Z', updated_at: '' },
+    { id: 'r2', parent_id: 'r1', section_key: 's1', section_label: '', author_name: 'Ext2', author_role: 'reviewer', visibility: 'public', body: 'follow', quote_text: '', quote_prefix: '', quote_suffix: '', quote_start: 0, quote_end: 0, invite_id: '', invite_label: '', resolution_status: 'resolved', resolution_note: '', resolved_by: '', resolved_at: '', resolved_in_snapshot_id: '', created_at: '2026-12-08T08:02:00Z', updated_at: '' }
+  ];
+  assert.deepEqual(reviewShares.countThreadStatuses(mixedComments), { open: 1, resolved: 0 });
+
+  // 2. Ref-counted attach/release keeps observer until last retainer unmounts, and deferred hello checks model.connected
+  const mock = makeMockClient({
+    connected: false,
+    handler: async (path, method, body) => {
+      if (path === '/api/v1/review-shares' && method === 'GET') {
+        return { reviews: [makeSummary({ id: 'rev-hello', unread_comment_count: 1 })] };
+      }
+      if (path === '/api/v1/review-shares' && method === 'POST') {
+        return {
+          review: makeSummary({ id: 'rev-cap', asset_count: body.assets.length }),
+          public_url: '/r/tokcap'
+        };
+      }
+      return {};
+    },
+    async bytesHandler(path, method) {
+      if (method === 'POST') {
+        return { data: new TextEncoder().encode(JSON.stringify({ review: makeSummary({ id: 'rev-large' }), public_url: '/r/bigtok' })).buffer, contentType: 'application/json' };
+      }
+      if (path.includes('doc.pdf')) {
+        return { data: new Uint8Array([37, 80, 68, 70]).buffer, contentType: 'application/pdf' };
+      }
+      if (path.includes('img-')) {
+        return { data: new Uint8Array([137, 80, 78, 71]).buffer, contentType: 'image/png' };
+      }
+      return { data: new ArrayBuffer(0), contentType: 'application/octet-stream' };
+    }
+  });
+  const store = new storeMod.ReviewCenterStore();
+  const rel1 = store.attach(mock.model);
+  const rel2 = store.attach(mock.model);
+  // Simulate hello arriving slightly before model.connected flips to true in same turn
+  mock.emitEvent('hello', {});
+  mock.model.connected = true;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.reviews.length, 1);
+  assert.equal(store.reviews[0].id, 'rev-hello');
+
+  rel1();
+  // One retainer still alive -> hello still refreshes
+  mock.emitEvent('notify', { id: 'review-digest-99' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(mock.calls.filter((c) => c.path === '/api/v1/review-shares').length >= 2);
+
+  // Asset MIME filtering & max-32 cap
+  const manyImgs = Array.from({ length: 35 }, (_, i) => `![i](./img-${i}.png)`).concat(['![bad](./doc.pdf)']).join('\n');
+  const capped = await store.createShare(
+    'Many Assets',
+    { title: 'Many Assets', markdown: manyImgs, source_machine: 'mac-1', source_item_id: '/docs/many.md' },
+    '',
+    24,
+    true,
+    mock.model
+  );
+  assert.equal(capped?.review.asset_count, 32, 'should enforce Hub 32-asset limit and drop unsupported PDF');
+
+  // >3.8 MiB body routes via requestBytes POST; >24 MiB fails cleanly with review_share_error_too_large
+  const largeMd = '# Large\n' + 'x'.repeat(3_900_000);
+  const bigCreated = await store.createShare(
+    'Large Doc',
+    { title: 'Large Doc', markdown: largeMd },
+    '',
+    24,
+    true,
+    mock.model
+  );
+  assert.equal(bigCreated?.public_url, 'https://hub.example/r/bigtok');
+  assert.ok(mock.byteCalls.some((c) => c.path === '/api/v1/review-shares' && c.method === 'POST'));
+
+  const hugeMd = 'y'.repeat(24 * 1024 * 1024 + 100);
+  const hugeResult = await store.createShare('Too Big', { title: 'Too Big', markdown: hugeMd }, '', 24, true, mock.model);
+  assert.equal(hugeResult, undefined);
+  assert.equal(store.mutationError, 'review_share_error_too_large');
+
+  rel2();
+  const callsAfterRelease = mock.calls.length;
+  mock.emitEvent('notify', { id: 'review-digest-after-dispose' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mock.calls.length, callsAfterRelease, 'observer must detach when final retainer releases');
 });

@@ -1,7 +1,17 @@
+import { util } from '@kit.ArkTS';
 import {
+  MAX_REVIEW_ASSETS,
   MAX_REVIEW_ASSET_BYTES,
+  MAX_REVIEW_BODY_BYTES,
+  MAX_REVIEW_DIRECT_HTTP_BYTES,
+  MAX_REVIEW_TOTAL_ASSET_BYTES,
   appendBundleComment,
   applyOptimisticCommentResolution,
+  applySummaryResolutionCounts,
+  applyTargetedSeenBundle,
+  applyTargetedSeenSummary,
+  applyTargetedShareLockDetail,
+  applyTargetedShareLockSummary,
   buildReviewCreatePayload,
   buildReviewInviteCreatePayload,
   buildReviewPatchPayload,
@@ -9,9 +19,10 @@ import {
   buildReviewResolutionPayload,
   canSubmitReviewCreate,
   classifyReviewError,
+  countThreadStatuses,
   encodeBytesToBase64,
+  encodeUtf8ToBytes,
   extractLocalReviewAssetRefs,
-  guessReviewMimeType,
   isReviewDigestNotification,
   parseReviewCommentEvent,
   parseReviewCreateResponse,
@@ -23,6 +34,7 @@ import {
   parseReviewSnapshotSummary,
   reconcileBundleResolution,
   replaceSummaryInList,
+  resolveAllowedReviewAssetMime,
   resolveLocalReviewAssetPath,
   resolveReviewPublicUrl,
   reviewShareCommentsPath,
@@ -33,7 +45,9 @@ import {
   reviewShareResolutionPath,
   reviewShareSeenPath,
   reviewSharesListPath,
+  sanitizeReviewDisplayName,
   sumUnreadReviewComments,
+  utf8ByteLength,
   validateReviewPasscode,
   withBundleInvites,
   withBundleReview
@@ -47,7 +61,6 @@ import type {
   ReviewExternalComment,
   ReviewInviteSummary,
   ReviewListFilter,
-  ReviewShareCreateAsset,
   ReviewShareDraft,
   ReviewSnapshotSummary
 } from '../core/ReviewShares';
@@ -56,6 +69,13 @@ import type { ClientModel } from './ClientModel';
 import { segment } from './HubRepository';
 import type { HubRepository } from './HubRepository';
 import { Wire } from './Wire';
+
+interface ReviewAssetUploadItem {
+  readonly original_ref: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly data_base64: string;
+}
 
 function isUnsupportedStatus(error: Object | undefined | null): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -96,6 +116,8 @@ export class ReviewCenterStore {
   @Trace urlRevision: number = 0;
 
   private knownUrlsById: Map<string, string> = new Map<string, string>();
+  private retainers: Set<string> = new Set<string>();
+  private nextLeaseId: number = 1;
   private boundModel: ClientModel | undefined = undefined;
   private boundScope: string = '';
   private boundHub: string = '';
@@ -105,7 +127,27 @@ export class ReviewCenterStore {
   private scopeEpoch: number = 0;
   private listSeq: number = 0;
   private detailSeq: number = 0;
+  private detailMutationVersion: number = 0;
   private stopObservingEvents: (() => void) | undefined = undefined;
+
+  /**
+   * Acquires a component-scoped store lease so multiple views sharing `reviewCenterStore`
+   * do not clobber each other on unmount, while the final unmount cleanly tears down observers.
+   */
+  attach(model: ClientModel): () => void {
+    const lease = 'w43a-' + String(this.nextLeaseId++);
+    this.retainers.add(lease);
+    this.configure(model);
+    let released = false;
+    return (): void => {
+      if (released) return;
+      released = true;
+      this.retainers.delete(lease);
+      if (this.retainers.size === 0) {
+        this.dispose(model);
+      }
+    };
+  }
 
   configure(model: ClientModel): void {
     const scope = model.scope();
@@ -131,6 +173,7 @@ export class ReviewCenterStore {
       this.scopeEpoch++;
       this.listSeq++;
       this.detailSeq++;
+      this.detailMutationVersion++;
       this.boundModel = model;
       this.boundScope = scope;
       this.boundHub = hub;
@@ -178,6 +221,7 @@ export class ReviewCenterStore {
     this.scopeEpoch++;
     this.listSeq++;
     this.detailSeq++;
+    this.detailMutationVersion++;
     this.boundModel = undefined;
     this.boundScope = '';
     this.boundHub = '';
@@ -206,7 +250,27 @@ export class ReviewCenterStore {
 
   dispose(model?: ClientModel): void {
     if (model && this.boundModel && model !== this.boundModel) return;
+    this.retainers.clear();
     this.detachObserver();
+    this.scopeEpoch++;
+    this.listSeq++;
+    this.detailSeq++;
+    this.detailMutationVersion++;
+    this.boundModel = undefined;
+    this.boundScope = '';
+    this.boundHub = '';
+    this.boundGeneration = -1;
+    this.boundConnected = false;
+  }
+
+  closeShare(): void {
+    this.detailSeq++;
+    this.detailMutationVersion++;
+    this.selectedId = '';
+    this.detail = undefined;
+    this.loadingDetail = false;
+    this.detailError = '';
+    this.mutationError = '';
   }
 
   private detachObserver(): void {
@@ -220,27 +284,61 @@ export class ReviewCenterStore {
 
   private resolveModel(explicit?: ClientModel): ClientModel | undefined {
     if (explicit) {
-      if (this.boundModel !== explicit) this.configure(explicit);
+      const changed =
+        this.boundModel !== explicit ||
+        this.boundScope !== explicit.scope() ||
+        this.boundHub !== explicit.profile.id ||
+        this.boundGeneration !== explicit.connectionGeneration() ||
+        this.boundDemo !== explicit.demo ||
+        this.boundConnected !== explicit.connected;
+      if (changed) this.configure(explicit);
       return explicit;
+    }
+    if (this.boundModel) {
+      const m = this.boundModel;
+      if (
+        this.boundScope !== m.scope() ||
+        this.boundHub !== m.profile.id ||
+        this.boundGeneration !== m.connectionGeneration() ||
+        this.boundDemo !== m.demo ||
+        this.boundConnected !== m.connected
+      ) {
+        this.configure(m);
+      }
     }
     return this.boundModel;
   }
 
   private isScopeCurrent(model: ClientModel, generation: number, scope: string, epoch: number): boolean {
     if (epoch !== this.scopeEpoch) return false;
-    if (this.boundModel && this.boundModel !== model) return false;
+    if (this.boundModel !== model) return false;
     return model.owns(generation, scope);
   }
 
   private handleEvent(model: ClientModel, payload: string, type: string): void {
     if (model !== this.boundModel || model.demo) return;
     if (!model.owns(this.boundGeneration, this.boundScope)) return;
+    if (type === 'hello') {
+      Promise.resolve().then(() => {
+        if (model === this.boundModel && model.owns(this.boundGeneration, this.boundScope) && model.connected && !model.demo) {
+          void this.refreshList(model);
+        }
+      });
+      return;
+    }
     const signal = isReviewDigestNotification(type, payload);
     if (!signal.shouldRefresh) return;
     void this.refreshList(model);
     if (signal.snapshotId && this.selectedId === signal.snapshotId) {
       void this.openShare(signal.snapshotId, model);
     }
+  }
+
+  private ownerActorName(model: ClientModel, overrideName?: string): string {
+    const cleanOverride = overrideName ? sanitizeReviewDisplayName(overrideName) : '';
+    if (cleanOverride) return cleanOverride;
+    const fromProfile = sanitizeReviewDisplayName(model.profile.name);
+    return fromProfile || 'Owner';
   }
 
   baseOrigin(explicit?: ClientModel): string {
@@ -347,8 +445,12 @@ export class ReviewCenterStore {
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const seq = ++this.detailSeq;
+    this.detailMutationVersion++;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch) && seq === this.detailSeq;
 
+    if (this.detail && this.detail.review.id !== cleanId) {
+      this.detail = undefined;
+    }
     this.selectedId = cleanId;
     this.loadingDetail = true;
     this.detailError = '';
@@ -361,7 +463,8 @@ export class ReviewCenterStore {
       this.detail = bundle;
       this.setSummaryList(replaceSummaryInList(this.reviews, bundle.review));
       if (bundle.review.unread_comment_count > 0) {
-        void this.markSeen(cleanId, model, epoch, generation, scope);
+        const seenVer = this.detailMutationVersion;
+        void this.markSeen(cleanId, model, epoch, generation, scope, seenVer);
       }
       return bundle;
     } catch (error) {
@@ -380,7 +483,8 @@ export class ReviewCenterStore {
     model: ClientModel,
     epoch: number,
     generation: number,
-    scope: string
+    scope: string,
+    mutationVer: number
   ): Promise<void> {
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
     try {
@@ -390,9 +494,11 @@ export class ReviewCenterStore {
       const rec = asRecord(raw['review']);
       if (Wire.text(rec, 'id')) {
         const updated = parseReviewSnapshotSummary(rec);
-        this.setSummaryList(replaceSummaryInList(this.reviews, updated));
-        if (this.detail && this.detail.review.id === updated.id) {
-          this.detail = withBundleReview(this.detail, updated);
+        this.setSummaryList(
+          applyTargetedSeenSummary(this.reviews, updated.id, updated.owner_seen_at, updated.unread_comment_count)
+        );
+        if (this.detail && this.detail.review.id === updated.id && this.detailMutationVersion === mutationVer) {
+          this.detail = applyTargetedSeenBundle(this.detail, updated.owner_seen_at, updated.unread_comment_count);
         }
       }
     } catch (_) {}
@@ -428,15 +534,16 @@ export class ReviewCenterStore {
     repo: HubRepository,
     draft: ReviewShareDraft,
     admit: () => boolean
-  ): Promise<ReviewShareCreateAsset[]> {
+  ): Promise<ReviewAssetUploadItem[]> {
     const machine = (draft.source_machine || '').trim();
     const docPath = (draft.source_item_id || '').trim();
     const refs = extractLocalReviewAssetRefs(draft.markdown);
     if (!machine || refs.length === 0 || typeof repo.transport?.requestBytes !== 'function') return [];
 
-    const out: ReviewShareCreateAsset[] = [];
+    const out: ReviewAssetUploadItem[] = [];
+    let totalBytes = 0;
     for (const ref of refs) {
-      if (!admit()) break;
+      if (!admit() || out.length >= MAX_REVIEW_ASSETS) break;
       const absPath = resolveLocalReviewAssetPath(docPath, ref, draft.cwd || '');
       if (!absPath) continue;
       try {
@@ -447,17 +554,54 @@ export class ReviewCenterStore {
         if (!downloaded || !downloaded.data || downloaded.data.byteLength <= 0 || downloaded.data.byteLength > MAX_REVIEW_ASSET_BYTES) {
           continue;
         }
+        if (totalBytes + downloaded.data.byteLength > MAX_REVIEW_TOTAL_ASSET_BYTES) {
+          continue;
+        }
         const leaf = absPath.split('/').pop() || 'asset';
-        const mime = (downloaded.contentType || '').split(';')[0].trim() || guessReviewMimeType(leaf);
+        const allowedMime = resolveAllowedReviewAssetMime(downloaded.contentType || '', leaf);
+        if (!allowedMime) continue;
+        totalBytes += downloaded.data.byteLength;
         out.push({
           original_ref: ref,
           filename: leaf,
-          mime_type: mime,
+          mime_type: allowedMime,
           data_base64: encodeBytesToBase64(new Uint8Array(downloaded.data))
         });
       } catch (_) {}
     }
     return out;
+  }
+
+  private async sendCreateRequest(
+    repo: HubRepository,
+    body: Record<string, Object>,
+    admit: () => boolean
+  ): Promise<Record<string, Object>> {
+    if (!admit()) throw new HttpFailure(0, 'request_updated', false);
+    const jsonText = JSON.stringify(body);
+    const totalBytes = utf8ByteLength(jsonText);
+    if (totalBytes > MAX_REVIEW_BODY_BYTES) {
+      throw new HttpFailure(0, 'request_too_large', false);
+    }
+    if (totalBytes <= MAX_REVIEW_DIRECT_HTTP_BYTES) {
+      return await this.requestJson(repo, '/api/v1/review-shares', 'POST', body, admit);
+    }
+    if (typeof repo.transport?.requestBytes === 'function') {
+      const encoded = encodeUtf8ToBytes(jsonText);
+      const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+      const res = await repo.transport.requestBytes(
+        '/api/v1/review-shares',
+        'POST',
+        buf,
+        'application/json',
+        '',
+        MAX_REVIEW_BODY_BYTES
+      );
+      if (!res || !res.data) return {};
+      const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(res.data));
+      return Wire.parse(text);
+    }
+    throw new HttpFailure(0, 'request_too_large', false);
   }
 
   async createShare(
@@ -505,7 +649,7 @@ export class ReviewCenterStore {
         confirmed: true,
         assets
       });
-      const raw = await this.requestJson(repo, '/api/v1/review-shares', 'POST', body, admit);
+      const raw = await this.sendCreateRequest(repo, body, admit);
       if (!admit()) return undefined;
       const parsed = parseReviewCreateResponse(raw);
       const resolvedUrl = resolveReviewPublicUrl(this.baseOrigin(model), parsed.public_url);
@@ -538,28 +682,21 @@ export class ReviewCenterStore {
   async setShareLocked(id: string, locked: boolean, explicit?: ClientModel): Promise<boolean> {
     const cleanId = id.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !model || model.demo) return false;
+    if (!cleanId || !model || model.demo || this.mutating) return false;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
-    const prevReviews = this.reviews;
-    const prevDetail = this.detail;
-    if (prevDetail && prevDetail.review.id === cleanId) {
-      const nextReview = parseReviewSnapshotSummary(Wire.payload(
-        ['id', 'token_preview', 'title', 'source_machine', 'source_session', 'source_item_id', 'supersedes_snapshot_id',
-          'has_passcode', 'locked', 'status', 'expires_at', 'revoked_at', 'owner_seen_at', 'created_at', 'updated_at',
-          'comment_count', 'unread_comment_count', 'open_comment_count', 'resolved_comment_count', 'asset_count'],
-        [prevDetail.review.id, prevDetail.review.token_preview, prevDetail.review.title, prevDetail.review.source_machine,
-          prevDetail.review.source_session, prevDetail.review.source_item_id, prevDetail.review.supersedes_snapshot_id,
-          prevDetail.review.has_passcode, locked, locked ? 'locked' : 'active', prevDetail.review.expires_at,
-          prevDetail.review.revoked_at, prevDetail.review.owner_seen_at, prevDetail.review.created_at, prevDetail.review.updated_at,
-          prevDetail.review.comment_count, prevDetail.review.unread_comment_count, prevDetail.review.open_comment_count,
-          prevDetail.review.resolved_comment_count, prevDetail.review.asset_count]
-      ));
-      this.detail = withBundleReview(prevDetail, nextReview);
-      this.setSummaryList(replaceSummaryInList(prevReviews, nextReview));
+    const existingSummary = this.reviews.find((r: ReviewSnapshotSummary) => r.id === cleanId);
+    const prevLocked = this.detail?.review.id === cleanId ? this.detail.review.locked : (existingSummary?.locked ?? false);
+    const prevStatus = this.detail?.review.id === cleanId ? this.detail.review.status : (existingSummary?.status ?? 'active');
+    const nextStatus = locked ? 'locked' : 'active';
+
+    this.detailMutationVersion++;
+    this.setSummaryList(applyTargetedShareLockSummary(this.reviews, cleanId, locked, nextStatus));
+    if (this.detail && this.detail.review.id === cleanId) {
+      this.detail = applyTargetedShareLockDetail(this.detail, locked, nextStatus);
     }
 
     this.mutating = true;
@@ -579,8 +716,10 @@ export class ReviewCenterStore {
       return true;
     } catch (error) {
       if (this.isScopeCurrent(model, generation, scope, epoch)) {
-        this.setSummaryList(prevReviews);
-        if (prevDetail && this.detail?.review.id === cleanId) this.detail = prevDetail;
+        this.setSummaryList(applyTargetedShareLockSummary(this.reviews, cleanId, prevLocked, prevStatus));
+        if (this.detail && this.detail.review.id === cleanId) {
+          this.detail = applyTargetedShareLockDetail(this.detail, prevLocked, prevStatus);
+        }
         this.mutationError = classifyReviewError(error as Object);
       }
       return false;
@@ -597,7 +736,7 @@ export class ReviewCenterStore {
   ): Promise<boolean> {
     const cleanId = id.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !model || model.demo) return false;
+    if (!cleanId || !model || model.demo || this.mutating) return false;
     if (!clearPasscode && (!passcode.trim() || !validateReviewPasscode(passcode))) {
       this.mutationError = 'review_share_passcode_hint';
       return false;
@@ -607,6 +746,7 @@ export class ReviewCenterStore {
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
+    this.detailMutationVersion++;
     this.mutating = true;
     this.mutationError = '';
     try {
@@ -641,12 +781,13 @@ export class ReviewCenterStore {
   async revokeShare(id: string, explicit?: ClientModel): Promise<boolean> {
     const cleanId = id.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !model || model.demo) return false;
+    if (!cleanId || !model || model.demo || this.mutating) return false;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
+    this.detailMutationVersion++;
     this.mutating = true;
     this.mutationError = '';
     try {
@@ -682,17 +823,19 @@ export class ReviewCenterStore {
     parent: ReviewExternalComment,
     body: string,
     visibility: ReviewCommentVisibility,
-    explicit?: ClientModel
+    explicit?: ClientModel,
+    authorName?: string
   ): Promise<ReviewExternalComment | undefined> {
     const cleanId = snapshotId.trim();
     const trimmedBody = body.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !trimmedBody || !model || model.demo) return undefined;
+    if (!cleanId || !trimmedBody || !model || model.demo || this.mutating) return undefined;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
+    this.detailMutationVersion++;
     this.mutating = true;
     this.mutationError = '';
     try {
@@ -701,6 +844,7 @@ export class ReviewCenterStore {
         parent_id: parent.id,
         section_key: parent.section_key,
         body: trimmedBody,
+        author_name: this.ownerActorName(model, authorName),
         visibility
       });
       const raw = await this.requestJson(repo, reviewShareCommentsPath(cleanId), 'POST', payload, admit);
@@ -727,23 +871,34 @@ export class ReviewCenterStore {
     commentId: string,
     status: ReviewCommentResolutionStatus,
     note: string,
-    explicit?: ClientModel
+    explicit?: ClientModel,
+    actorName?: string
   ): Promise<boolean> {
     const cleanId = snapshotId.trim();
     const cleanCommentId = commentId.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !cleanCommentId || !model || model.demo) return false;
+    if (!cleanId || !cleanCommentId || !model || model.demo || this.mutating) return false;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
-    const prevReviews = this.reviews;
-    const prevDetail = this.detail;
-    if (prevDetail && prevDetail.review.id === cleanId) {
-      const optimistic = applyOptimisticCommentResolution(prevDetail, cleanCommentId, status, note.trim());
+    const prevComment = this.detail?.review.id === cleanId
+      ? this.detail.comments.find((c: ReviewExternalComment) => c.id === cleanCommentId)
+      : undefined;
+
+    this.detailMutationVersion++;
+    if (prevComment && this.detail && this.detail.review.id === cleanId) {
+      const optimistic = applyOptimisticCommentResolution(this.detail, cleanCommentId, status, note.trim());
       this.detail = optimistic;
-      this.setSummaryList(replaceSummaryInList(prevReviews, optimistic.review));
+      this.setSummaryList(
+        applySummaryResolutionCounts(
+          this.reviews,
+          cleanId,
+          optimistic.review.open_comment_count,
+          optimistic.review.resolved_comment_count
+        )
+      );
     }
 
     this.mutating = true;
@@ -752,7 +907,8 @@ export class ReviewCenterStore {
       const repo = model.repo();
       const payload = buildReviewResolutionPayload({
         resolution_status: status,
-        resolution_note: note
+        resolution_note: note,
+        actor_name: this.ownerActorName(model, actorName)
       });
       const raw = await this.requestJson(
         repo,
@@ -771,14 +927,31 @@ export class ReviewCenterStore {
           updatedEvent.id ? updatedEvent : undefined
         );
         this.detail = reconciled;
-        this.setSummaryList(replaceSummaryInList(this.reviews, reconciled.review));
+        this.setSummaryList(
+          applySummaryResolutionCounts(
+            this.reviews,
+            cleanId,
+            reconciled.review.open_comment_count,
+            reconciled.review.resolved_comment_count
+          )
+        );
       }
       return true;
     } catch (error) {
       if (this.isScopeCurrent(model, generation, scope, epoch)) {
-        this.setSummaryList(prevReviews);
-        if (prevDetail && this.detail?.review.id === cleanId) {
-          this.detail = prevDetail;
+        if (prevComment && this.detail && this.detail.review.id === cleanId) {
+          const rolledBack = applyOptimisticCommentResolution(
+            this.detail,
+            cleanCommentId,
+            prevComment.resolution_status,
+            prevComment.resolution_note,
+            prevComment.resolved_by,
+            prevComment.resolved_at,
+            prevComment.resolved_in_snapshot_id
+          );
+          const counts = countThreadStatuses(rolledBack.comments);
+          this.detail = rolledBack;
+          this.setSummaryList(applySummaryResolutionCounts(this.reviews, cleanId, counts.open, counts.resolved));
         }
         this.mutationError = classifyReviewError(error as Object);
       }
@@ -798,12 +971,13 @@ export class ReviewCenterStore {
     const cleanId = snapshotId.trim();
     const label = reviewerLabel.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !label || !model || model.demo) return undefined;
+    if (!cleanId || !label || !model || model.demo || this.mutating) return undefined;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
+    this.detailMutationVersion++;
     this.mutating = true;
     this.mutationError = '';
     try {
@@ -837,12 +1011,13 @@ export class ReviewCenterStore {
     const cleanId = snapshotId.trim();
     const cleanInviteId = inviteId.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !cleanInviteId || !model || model.demo) return false;
+    if (!cleanId || !cleanInviteId || !model || model.demo || this.mutating) return false;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
+    this.detailMutationVersion++;
     this.mutating = true;
     this.mutationError = '';
     try {
