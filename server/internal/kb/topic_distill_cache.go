@@ -179,10 +179,12 @@ func hashDistillSummary(raw []byte, _ error) string {
 	return summaryHash(sum)
 }
 
-// distillLogCount keeps the number of project timeline entries and the archive zone they were read in.
+// distillLogCount keeps the number of project timeline entries and the zone information settleLogLocked uses
+// to decide whether the timeline header is current.
 type distillLogCount struct {
-	lines int
-	zone  *time.Location
+	lines    int
+	zoneName string
+	local    bool
 }
 
 // distillLogLines reuses the scan's path stat and checks the zone so a hit can skip even the header read. On a miss
@@ -194,7 +196,8 @@ func (s *Store) distillLogLines(slug, path string, info os.FileInfo) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	zone := s.zoneLocked()
-	if saved, ok := c.match(key, info); ok && saved.zone == zone {
+	zoneName, local := zone.String(), zone == time.Local
+	if saved, ok := c.match(key, info); ok && saved.zoneName == zoneName && saved.local == local {
 		s.mu.Unlock()
 		return saved.lines
 	}
@@ -211,7 +214,7 @@ func (s *Store) distillLogLines(slug, path string, info os.FileInfo) int {
 	if err != nil {
 		return 0
 	}
-	count := distillLogCount{zone: zone}
+	count := distillLogCount{zoneName: zoneName, local: local}
 	err = scanLogFile(f, before.Size(), func([]byte) bool {
 		count.lines++
 		return true

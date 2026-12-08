@@ -379,6 +379,46 @@ func TestDueForDistillCachesProjectTimelineLineCounts(t *testing.T) {
 	}
 }
 
+func TestDueForDistillReusesTimelineCountAfterZoneReload(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-time.Hour)
+	const zoneName = "Asia/Shanghai"
+	first, err := time.LoadLocation(zoneName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Rezone(first); err != nil {
+		t.Fatal(err)
+	}
+	p := &Project{Slug: "project", Name: "Project"}
+	size := seedDistillProject(t, s, p, 1, old)
+	mark := topicMark{Lines: 1, Size: size - 1, At: old}
+	if err := writeJSON(s.path(KindProject, p.Slug, topicMarkFile), mark); err != nil {
+		t.Fatal(err)
+	}
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 1 {
+		t.Fatalf("cold scan read %d timelines, want 1", got)
+	}
+
+	second, err := time.LoadLocation(zoneName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("expected separate locations for the same named zone")
+	}
+	if _, err := s.Rezone(second); err != nil {
+		t.Fatal(err)
+	}
+	requireDistillSources(t, e, now)
+	if got := s.distillLogCounts.reads; got != 1 {
+		t.Fatalf("scan after reloading the zone brought timeline reads to %d, want 1", got)
+	}
+}
+
 // A zone change must retry timeline settlement even if the file itself has yet to change.
 func TestDueForDistillResettlesTimelineAfterZoneChange(t *testing.T) {
 	e := distillTestEngine(t)
@@ -410,6 +450,27 @@ func TestDueForDistillResettlesTimelineAfterZoneChange(t *testing.T) {
 	if got := s.distillLogCounts.reads; got != 2 {
 		t.Fatalf("timeline reads after settling into the new zone = %d, want 2", got)
 	}
+}
+
+func TestDueForDistillUsesTimelineMtimeBeforeSettlement(t *testing.T) {
+	e := distillTestEngine(t)
+	s := e.Store
+	if _, err := s.Rezone(time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-time.Hour)
+	p := &Project{Slug: "project", Name: "Project"}
+	seedDistillProject(t, s, p, 2, old)
+	if err := writeJSON(s.path(KindProject, p.Slug, topicMarkFile), topicMark{Lines: 1, At: old}); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the old log for the scan to settle so it observes both mtimes across the two passes.
+	s.mu.Lock()
+	s.zone = time.FixedZone("UTC+01", 60*60)
+	s.mu.Unlock()
+	requireDistillSources(t, e, now, distillSource{KindProject, p.Slug, 0})
+	requireDistillSources(t, e, now)
 }
 
 func TestTopicMarkCacheWritesThroughOnlyOnSuccess(t *testing.T) {
