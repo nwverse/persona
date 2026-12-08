@@ -135,7 +135,7 @@ func renderKBGetFull(
 		}
 	}
 	if len(d.Moments) > 0 {
-		b.WriteString("\n公司圈 posts about it (full text: moments/posts/<id>.md):\n")
+		b.WriteString("\nRelated social posts (full text: moments/posts/<id>.md):\n")
 		for _, m := range d.Moments {
 			fmt.Fprintf(&b, "- %s %s · %d comments · %s — %s\n", m.ID, m.At.In(loc).Format("2006-01-02"), m.Comments, m.Note, m.Text)
 		}
