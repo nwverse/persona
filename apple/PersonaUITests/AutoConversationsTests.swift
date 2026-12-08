@@ -74,9 +74,11 @@ final class AutoConversationsTests: XCTestCase {
         XCTAssertFalse(conversation("帮我约周五").exists, "an older conversation of the user's is in 最近")
         XCTAssertFalse(app.buttons["sidebar-auto"].exists, "the Auto Chats row is back")
         XCTAssertTrue(all.exists)
-        // The heading folds Recent and keeps working while folded (#6228).
-        let fold = app.buttons["sidebar-recent-fold"].firstMatch
-        XCTAssertTrue(fold.waitForExistence(timeout: 5), "no foldable Recent heading")
+        // The heading folds Recent and keeps working while folded (#6228). Its identifier is on the heading's cell, not
+        // its button, and the drawer is scrolled down to All Chats: back up to it (#26184).
+        let fold = app.descendants(matching: .any)["sidebar-recent-fold"].firstMatch
+        for _ in 0..<8 where !(fold.exists && fold.isHittable) { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(fold.waitForExistence(timeout: 5), "no foldable Recent heading:\n\(app.debugDescription)")
         fold.tap()
         XCTAssertTrue(app.buttons.matching(identifier: "sidebar-conversation").firstMatch.waitForNonExistence(timeout: 5), "最近 did not fold")
         fold.tap()
