@@ -50,6 +50,17 @@ while retaining every existing path; pass each printed path as one argument, not
 spaces cannot select another identity. Never fall back to an ad-hoc, Debug or alternate certificate. Verify the formal
 archive **and** export, then entitlements, and keep TestFlight processing as a separate result.
 
+## A hosted release config must carry every value the local one did (2026-12-08, #25892)
+
+The first TestFlight build archived by the hosted iOS release workflow shipped an empty `PersonaPushRelay`:
+`ci_release_config.py apple` builds the config from protected values and had no `app.push_relay`, which the local
+config of every earlier release carried. Nothing failed. The archive, export, upload and TestFlight processing all
+passed, and the phones that installed it told their hubs they had no relay, so the hubs dropped it and background
+pushes stopped. An empty build setting is a valid build setting. When a release moves to another source of
+configuration, check every value the App reads from Info.plist against the old build (`plutil -p` on both
+archives), and give each value the App cannot work without a release check that fails on empty
+(`scripts/release/check_push_relay.py`), not only a key in the generated config.
+
 ## What a development build redid with nothing changed (2026-11-19, #10713)
 
 `scripts/app/sim.sh` rebuilt more than the change it was run for (`docs/operations/testing.md`, "Development builds"):
@@ -2827,7 +2838,9 @@ A worktree's display name and its Agents' conversation names are different comma
   needs a real touch through `idb`), so a DEBUG switch picks the launcher for the screenshot instead (`-showRunHereLauncher`).
 - **DisclosureGroup**: `.tint(.secondary)` on it leaves its chevron in the primary color, so a gray "Details" label sat
   next to a black / white chevron that read as a navigation link. Use a borderless button with the expand / collapse icon
-  in `.secondary`, as `ReadinessCard`'s Details does.
+  in `.secondary`, as `ReadinessCard`'s Details does. Since #23900 a section's own fold is `DisclosureSection`
+  (`apple/Persona/DesignSystem/Disclosure.swift`), which draws its chevron in the accent; the app has no
+  `DisclosureGroup` left.
 
 ## A `Menu` draws no section header over an inline picker (2026-11-11, #3719)
 
@@ -3641,3 +3654,17 @@ else.** Chrome over a shell whose bars are overlays takes its own room instead �
 at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
 place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
 its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
+
+## A UI test's row below the screen does not exist yet (2026-12-08, #26184)
+
+The drawer is a `List`, and a `List` makes only the rows on screen. When the Separate layout's drawer gained more places,
+the All Chats row slid below the screen, and three UI tests that waited for `sidebar-all-chats` to exist failed with
+"no All Chats row". Nothing in the app had broken: a person scrolls to the row. The tests had passed only while the row
+happened to fit. Wait for something that is always on screen (the Recent heading), then
+`for _ in 0..<8 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }`, and swipe back down before
+looking for anything above. Look a heading up with `app.descendants(matching: .any)[id]`, not `app.buttons[id]`: the
+fold's identifier is on its cell, so it is not a button.
+
+The same day, #26012 reordered the tab bar and left `TabBarDrawerTests` asserting the old order of the drawer's places,
+which read the bar's list (#26229). **When you change an order the app reads from one list, grep the UI tests for the
+identifiers it orders** (`sidebar-place-…` as well as `shell-tab-…`), not only for the words.
