@@ -140,6 +140,11 @@ func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, w
 	if !current {
 		return prompts.SuperviseEntry{}, false, false
 	}
+	if g.Minutes <= 0 {
+		// Queued/restored signals may predate the Minutes field. Recompute from the same stagnation baseline rather
+		// than rendering a misleading "0 minutes"; live sweep signals already carry the elapsed value.
+		g.Minutes = int(time.Since(staleTodoBaseline(t)).Minutes())
+	}
 	var doneWhen []string
 	if t.Supervision != nil {
 		doneWhen = t.Supervision.DoneWhen
