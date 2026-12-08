@@ -130,6 +130,10 @@ func (h *Hub) centerSharing(next http.Handler) http.Handler {
 			h.forwardSharePublic(w, r)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, publicReviewPrefix) {
+			h.handlePublicReviewAPI(w, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -349,7 +353,7 @@ func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{"can_share":false,"reason":"manager_owner_unbound","can_include_future":false,"messages":[]}`))
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/api/v1/assistant-shares/conversations/") || (r.URL.Path == "/api/v1/assistant-shares" && r.Method == http.MethodPost) {
+			if strings.HasPrefix(r.URL.Path, "/api/v1/assistant-shares/conversations/") || (r.URL.Path == "/api/v1/assistant-shares" && r.Method == http.MethodPost) || (strings.HasSuffix(r.URL.Path, "/link") && r.Method == http.MethodPost) {
 				h.shareTransportError(w, r, http.StatusConflict, "manager_owner_unbound")
 				return
 			}
@@ -827,6 +831,15 @@ func (h *Hub) sharingDispatcher(next http.Handler) http.Handler {
 			hostOrigin = canonicalShareOrigin(u.Scheme + "://" + r.Host)
 		}
 		if origin != "" && hostOrigin == origin {
+			if strings.HasPrefix(r.URL.Path, publicReviewPrefix) {
+				reviewHeaders(w)
+				h.memberForward(h.centerSharing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reviewNotFound(w) }))).ServeHTTP(w, r)
+				return
+			}
+			if isReviewPath(r.URL.Path) {
+				h.serveReviewSite(w, r)
+				return
+			}
 			shareHeaders(w)
 			if exactPublicShare(r) {
 				h.memberForward(h.centerSharing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { shareNotFound(w) }))).ServeHTTP(w, r)

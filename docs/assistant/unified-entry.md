@@ -321,6 +321,13 @@ own words (the report line, a wait, a limit, a stop reason) stay on the line as 
 displayed subtasks are complete. Its open steps include nested subtasks and link to each task and its live worker.
 Steps: `buildRowSteps` in
 `web/src/lib/assistant-overview.ts`; the opened part: `web/src/views/assistant/RowSteps.tsx`.
+iOS does the same since #25668 (`RowSteps` / `RowStepsView` in `apple/Persona/Views/Assistant/Tasks/`, drawn by
+`AssistantActionBar`): the line leads with "Step n/m" from the Agent's latest progress report (the owner's 7c, 2026-12-07),
+else from its checklist, or "Subtasks n/m", then the hub's `activity_summary`; a row with subtasks, a checklist or an
+original opens in place with Open Task, else it opens the task. It folds a subtask into its parent's In progress row as
+the web does since #25173 (`ActionTrayContent.foldRunning`), but only the rows: the entry still counts every task until the
+hub sends the number of groups (the web counts the groups itself today). Mock: `MOCK_ROW_STEPS=1`
+(`scripts/mock/row_steps_mock.py`); `RunningRowsUITests`.
 
 **A stopped task says why it is still open (#3180).** When a task's Agents all stop, the hub's completion check keeps its
 verdict and reason on the to-do (`check`, [To-dos](todos.md#automatic-completion)). While the task is neither working nor
@@ -1466,11 +1473,17 @@ Agent a party dispatched without a to-do too: its session's title is the task, a
 
 **What reaches a conversation in its turn.** An A2A child's report (a question, completion, progress) waits while its
 parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a card on its way up (a chain card's
-relay, a to-do card's supervision entry) waits for its rung's turn to end. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
+relay, a to-do card's supervision entry) waits for its rung's turn to end. A cross-conversation message from the
+reporting chain sent with `conversation_send` while the receiver is running is queued in the relay queue as usual and
+also kept in the same in-turn book under its stable relay id. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
 result (a report's body budgeted as an `expand_event`), and are marked delivered then, so each is shown once: a card
-shown there leaves its relay or supervision entry, and its rung's hold starts then, though the turn goes on. Several
+shown there leaves its relay or supervision entry, a conversation relay is claimed out of the durable relay queue (the
+end-of-turn drain is the fallback and never redelivers it), and its rung's hold starts then, though the turn goes on.
+Receipt events for one A2A task are gated by event sequence so an `auth_required` receipt cannot overtake a later
+`resumed work` receipt. Several
 kept for one conversation come together as one block, and a wake that delivers one report to an idle conversation
-carries the others kept for it (`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`). A
+carries the report/card entries kept for it (conversation relays stay for the tool-result path)
+(`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`, `server/internal/assistant/convinturn`). A
 dispatched task's end notice names the conversation supervising it.
 
 #### Repeated card burst coalescing and fail-closed circuit breaker

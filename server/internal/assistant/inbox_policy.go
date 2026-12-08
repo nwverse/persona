@@ -16,7 +16,7 @@ var inboxReadOnlyTools = map[string]bool{
 	"kb_search": true, "kb_list": true, "kb_get": true, "kb_update": true, "kb_history_status": true,
 	"machines_list": true, "agents_list": true, "agent_read": true,
 	"conversations_list": true, "conversation_read": true, "view_get": true, "task_scope": true,
-	"repositories_list": true, "repository_get": true, "todo_repositories_get": true, "todo_list": true, "todo_get": true,
+	"repositories_list": true, "repository_get": true, "review_shares_list": true, "review_comments_get": true, "todo_repositories_get": true, "todo_list": true, "todo_get": true,
 	"list_followups": true, "list_places": true, "model_profiles_list": true, "model_profile_get": true,
 }
 
@@ -100,8 +100,7 @@ func (s *Service) managerOriginDecision(ctx context.Context, machine, session, s
 	origin, originMachine := o.Origin, o.MachineID
 	b.mu.Unlock()
 	if origin == OriginInbox || origin == OriginAside {
-		// A side chat is re-attested on every send like a handling chat, so a node reload keeps its read-only tools
-		// (aside_policy.go) instead of resuming it as an ordinary conversation.
+		// Keep the side's source identity across node reloads; Inbox policy remains independently enforced.
 		if originMachine == "" || s.sameMachine(machine, originMachine) {
 			return origin, true
 		}

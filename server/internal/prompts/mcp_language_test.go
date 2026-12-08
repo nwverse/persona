@@ -115,6 +115,7 @@ func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
 
 var workspaceProgressTools = []string{
 	"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
+	"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done",
 }
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
@@ -336,6 +337,15 @@ func TestMCPTaskReviewSchemaGuidesWakeOn(t *testing.T) {
 		}
 		if got, want := fuWake.Properties["source"]["enum"], []any{"lark", "larkx", "larkcli"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("schedule_followup/%s wake_on.source enum = %v, want %v", lang, got, want)
+		}
+	}
+}
+
+func TestMCPComputerRunDocumentsLCUTopLevelJS(t *testing.T) {
+	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
+		desc := Tool("computer_run", lang).Description
+		if !strings.Contains(desc, "Illegal return statement") || !strings.Contains(desc, "top-level `return`") {
+			t.Errorf("computer_run/%s description missing LCU top-level return guidance: %q", lang, desc)
 		}
 	}
 }

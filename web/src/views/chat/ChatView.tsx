@@ -2,6 +2,7 @@
 import { useAssistantIdentity } from "../../lib/assistant-identity";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
+import { ReviewSourceContext } from "../../ui/review-source-context";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
@@ -108,8 +109,8 @@ import { scrollsAFold } from "./fold-scroll";
 import type { CommentMarks as CommentMarksComponent } from "./CommentMarks";
 import { isWorker, recordTeam, shownWorker, teamPanelOf, teamWorkers, useTeamReveal, workerCount } from "../../lib/team";
 import { hubSides, isSide, sidesAmong, SESSIONS_SIDE_FOLD_FEATURE } from "../../lib/side-fold";
-import { doneSideAsk, shownSide, sidesPanelOf, toggleSides, useSideAsk } from "../../lib/side-panel";
-import { ASSISTANT_ASIDE_FEATURE, canAskOnTheSide, isAside } from "../../lib/side-chat";
+import { doneSideAsk, shownSide, showSide, sidesPanelOf, toggleSides, useSideAsk } from "../../lib/side-panel";
+import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
@@ -189,11 +190,11 @@ import type { DecisionScroll } from "../assistant/decision-scroll";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { isConversationReplyCard } from "../../lib/decision-details";
-import { t } from "../../i18n";
+import { currentLanguage, t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
+import type { ReviewDraftInput } from "../../sharing/ReviewShareDialog";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
 import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
-import { PinnedCardSlot } from "./PinnedCardSlot";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
 import type { ReturnPosition } from "./PinnedAnchorBar";
 import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../lib/message-pins";
@@ -212,6 +213,7 @@ const DecisionSourceDialog = lazyDialog(() => import("./DecisionSourceDialog").t
 const LinkTodoDialog = lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog));
 const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 const SharingDialog = lazyOverlay(() => import("../../sharing/SharingDialog").then((m) => m.default));
+const ReviewShareDialog = lazyOverlay(() => import("../../sharing/ReviewShareDialog").then((m) => m.default));
 const TerminalPanel = lazy(() => loadTerminal().then((m) => ({ default: m.TerminalPanel })));
 const GoalBar = lazy(() => import("./GoalBar").then((m) => ({ default: m.GoalBar })));
 const SessionOverview = lazy(() => import("./SessionOverview").then((m) => ({ default: m.SessionOverview })));
@@ -654,7 +656,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const live = useTranscript(mid, sid, { starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant, onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing });
   const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
-  const clearTarget = useStore((s) => s.machines.find((m) => m.id === displayMachineId));
+  const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
+  const clearTargetSupport = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.session_clear);
+  const clearTarget = useMemo(
+    () => clearTargetOnline === undefined ? undefined : { online: clearTargetOnline, session_clear: clearTargetSupport },
+    [clearTargetOnline, clearTargetSupport],
+  );
   const canUseSessionClear = !assistant && !readOnlySession && !archivedHere;
   const sessionClearAvailable = canUseSessionClear && canClearTerminalSession(session, hubFeatures, clearTarget);
   const [sessionClearingKey, setSessionClearingKey] = useState<string>();
@@ -1085,18 +1092,30 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // to); they are dropped on Cancel or once they went (every host keys a ChatView by its chat: a new chat starts afresh)
   const [picker, setPicker] = useState<MessagePick>();
   const endPick = useCallback(() => setPicker(undefined), []);
+  const [reviewShare, setReviewShare] = useState<{ open: boolean; draft?: ReviewDraftInput }>({ open: false });
   // a Persona conversation's side chat: its replies can go back to the conversation it was asked from (ReplyBar)
-  const asideOf = assistant && session && isAside(session) ? session.origin_ref || session.folded_under : undefined;
+  const canSideQuestion = useStore((s) => canAskOnTheSide(session, s.features, s.assistant));
+  const asideOf = session?.folded_as === "side" || (assistant && session && isAside(session)) ? session?.origin_ref || session?.folded_under : undefined;
   const asideMid = session?.folded_under_machine_id || mid;
   const asideMain = useStore((s) => Boolean(asideOf) && s.assistant?.main === asideOf);
   const asideTitle = useStore(() => (asideOf ? getSession(asideMid, asideOf)?.title ?? "" : ""));
   const parentChat = useMemo(() => (asideOf ? { draftKey: `${asideMid}/${asideOf}`, main: asideMain, title: asideTitle } : undefined), [asideOf, asideMid, asideMain, asideTitle]);
+  const openSelectionSide = useCallback<NonNullable<ChatActions["sideQuestion"]>>((quote) => {
+    const source = getSession(mid, sid);
+    if (source) void openSideQuestion(source, quote).catch((error) => toast(errorText(error), "error"));
+  }, [mid, sid]);
+  const promoteSelectionSide = useCallback(() => {
+    const source = getSession(mid, sid);
+    if (source) void import("../../lib/side-question-promote").then((m) => m.promoteSideQuestion(source)).catch((error) => toast(errorText(error), "error"));
+  }, [mid, sid]);
   const actions = useMemo<ChatActions>(
     () => ({
       draftKey,
       title,
       sourceManager: session?.manager ?? mainCache?.manager,
       canCompose,
+      source: { mid, sid },
+      sideQuestion: canSideQuestion ? openSelectionSide : undefined,
       // `now`: the message menu's Select messages (#9469), Forward to's chunk starts picking with it, showing nothing
       forward: (p: ForwardPick, now?: boolean) => openForward({ from: { chat: forwardFrom(), picks: [p] }, select: { first: p, start: setPicker }, now }),
       pick: picker,
@@ -1117,8 +1136,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       branchSwitchers: reCtl?.branchSwitchers,
       retrySendLabel: reCtl?.retrySendLabel,
       parent: parentChat,
+      promoteSideQuestion: parentChat ? promoteSelectionSide : undefined,
+      publishReview: ({ markdown, itemId }: { markdown: string; itemId?: string }) =>
+        setReviewShare({ open: true, draft: { markdown, itemId, mid, sid, cwd: session?.cwd, defaultTitle: title } }),
     }),
-    [parentChat, draftKey, title, session?.manager, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
+    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
   );
   // the assistant works on any computer, so its @ menu offers workspaces too
   const skillLauncher = usePickedLauncher(conversationKey(mid, sid));
@@ -1129,6 +1151,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     repositories: assistant ? skillManager : undefined,
     skills: { manager: skillManager, session: sid, launcher: assistant ? skillLauncher : undefined, environment: skillEnvironment, agent: !assistant },
   }), [session?.cwd, skillManager, draftKey, assistant, sid, skillLauncher, skillEnvironment]);
+  const reviewSource = useMemo(() => ({ sid: session?.session_id, assistant: Boolean(assistant) }), [session?.session_id, assistant]);
 
   // a sent message stays as a "sending" bubble until the transcript has it (lib/echo.ts): an item the hub tied to it
   // (any kind, a notice too), or else a latest user message with its words; one that answered one answers no other
@@ -2272,6 +2295,22 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, cancelCompactResend]);
 
   const sendMessage = async (out: Outgoing): Promise<boolean> => {
+    const sideQuestion = !out.edit && !out.images.length ? btwQuestion(out.text) : undefined;
+    if (!embedded && session && sideQuestion !== undefined && canSideQuestion) {
+      if (!sideQuestion) { await openSideQuestion(session); return true; }
+      try {
+        const result = await askOnTheSide(session, sideQuestion, currentLanguage());
+        showSide(mid, session.folded_under || sid, result.session_id);
+        if (result.send_error) {
+          sendDraft(`${mid}/${result.session_id}`, { type: "replace", text: sideQuestion });
+          toast(t("chat-sessiondialogs.side_not_sent", { error: result.send_error }), "error");
+        }
+        return true;
+      } catch (error) {
+        toast(t("chat-sessiondialogs.side_failed", { error: errorText(error) }), "error");
+        return false;
+      }
+    }
     // /clear in the main conversation clears its context in place, it is not words for Persona (#5095); an edit of the
     // last message stays an edit (its rewind already ran)
     if (!out.edit && isClearCommand(out.text, out.images.length)) {
@@ -3744,18 +3783,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the main conversation's /clear (#5095, lib/main-clear.ts) and every Persona conversation's /permissions (#6476)
   // /workflows opens this page's side panel: a chat drawn inside a panel (the Team panel's worker) does not offer it (#5421)
   const commands = useMemo(
-    () => (assistant ? [...(clears || directionClear.available ? mainCommands() : []), ...(session ? [permissionsCommand()] : [])] : agentCommands(AGENT_COMMANDS, session, hubFeatures, clearTarget).filter((c) => !(embedded && c.text === WORKFLOWS_COMMAND))),
-    [assistant, clears, directionClear.available, session, hubFeatures, clearTarget, embedded],
+    () => [...(!embedded && canSideQuestion ? [{ word: "/btw", text: "/btw ", desc: t("chat-chatview.btw_desc") }] : []), ...(assistant ? [...(clears || directionClear.available ? mainCommands() : []), ...(session ? [permissionsCommand()] : [])] : agentCommands(AGENT_COMMANDS, session, hubFeatures, clearTarget).filter((c) => !(embedded && c.text === WORKFLOWS_COMMAND)))],
+    [assistant, clears, directionClear.available, session, hubFeatures, clearTarget, embedded, canSideQuestion],
   );
   // the permission picker after the + (#5324), where the mode can be switched: a Persona conversation whatever its state
   // (the hub applies it, #2416), an agent with modes while it runs; Plan mode is the + panel's check row. An agent that
-  // lists its own modes (#8261) gets the picker with those two, and no Plan mode.
-  const modesOn = Boolean(session) && (Boolean(assistant) || (hasModes(session) && activityOf(session!) !== "offline"));
-  const listedOn = Boolean(session) && !assistant && Boolean(listedModesOf(session)) && activityOf(session!) !== "offline";
-  const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={assistant} /> : null), [session, modesOn, listedOn, assistant]);
-  const planMode = usePlanMode(modesOn ? session : undefined, assistant);
+  // lists its own modes (#8261) gets the picker with those two, and no Plan mode. "Is this a Persona conversation" is
+  // `isAssistantChat`, not the page's `assistant` prop: a direction leader's conversation and an embedded chat
+  // (`session.assistant`, the Team/Sides panel) reach here without the prop and are Persona conversations all the same.
+  const modesOn = Boolean(session) && (isAssistantChat || (hasModes(session) && activityOf(session!) !== "offline"));
+  const listedOn = Boolean(session) && !isAssistantChat && Boolean(listedModesOf(session)) && activityOf(session!) !== "offline";
+  const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={isAssistantChat} /> : null), [session, modesOn, listedOn, isAssistantChat]);
+  const planMode = usePlanMode(modesOn ? session : undefined, isAssistantChat);
   // the model pill: an Agent's (#5032), a Persona conversation's (#5033, its pick kept for the conversation)
-  const trailing = useMemo(() => (session ? assistant ? <AssistantModelPill session={session} /> : <AgentModelPill session={session} /> : null), [session, assistant]);
+  const trailing = useMemo(() => (session ? isAssistantChat ? <AssistantModelPill session={session} /> : <AgentModelPill session={session} /> : null), [session, isAssistantChat]);
 
   // the header's Team button (#5180): on a lead with workers, at every width (a phone has no other way to the panel); its dot
   // says a worker needs you while the panel is shut
@@ -4081,6 +4122,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onInterrupt={interrupt}
         last={faceLast}
         onSearch={openSearch}
+        onManageReviews={() => setReviewShare({ open: true })}
         onImportantTurns={timelineHighlightsOn && !embedded ? openImportant : undefined}
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
@@ -4102,7 +4144,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && !notFound && <PinnedCardSlot conversation={sid} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
           key={`${mid}/${sid}`}
@@ -4705,10 +4746,21 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <p className="text-[13px] leading-relaxed text-ink-2">{t("chat-chatview.draft_detail")}{draftRefusal?.clearable === undefined && t("chat-chatview.draft_multiline")}</p>
         {draftRefusal?.draft && <pre className="mt-2.5 max-h-40 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink shadow-hairline">{draftRefusal.draft}</pre>}
       </Dialog>
+      {reviewShare.open && (
+        <ReviewShareDialog
+          key={`${mid}/${sid}/${reviewShare.draft?.itemId ?? "list"}`}
+          draft={reviewShare.draft}
+          onClose={() => setReviewShare({ open: false })}
+        />
+      )}
     </div>
   );
-  // a link tapped in the chat opens what it opens as the chat's manager
-  return <LinkManager.Provider value={session?.manager}>{page}</LinkManager.Provider>;
+  // a link tapped in the chat opens what it opens as the chat's manager, and markdown links carry originating session context.
+  return (
+    <LinkManager.Provider value={session?.manager}>
+      <ReviewSourceContext.Provider value={reviewSource}>{page}</ReviewSourceContext.Provider>
+    </LinkManager.Provider>
+  );
 }
 
 /** Over the chat's top edge when the page keeps getting its items by asking for them, not by push (lib/stale-page.ts). */
@@ -4816,6 +4868,7 @@ export const Header = memo(function Header({
   onInterrupt,
   last,
   onSearch,
+  onManageReviews,
   onImportantTurns,
   onActivity,
   topCenter,
@@ -4858,6 +4911,8 @@ export const Header = memo(function Header({
   last?: Pick<Item, "role" | "kind">;
   /** "Search in chat" (ChatSearch.tsx). */
   onSearch?: () => void;
+  /** Opens external snapshot review management list. */
+  onManageReviews?: () => void;
   /** Opens the Important turns drawer when timeline_highlights Labs toggle is enabled (#18867). */
   onImportantTurns?: () => void;
   /** Background supervision, with its full transcript and feed records. */
@@ -5061,6 +5116,7 @@ export const Header = memo(function Header({
         ...(sessionClear ? [{ key: "clear", label: t("assistant-assistantchat.clear"), icon: "retry" as const,
           disabled: sessionClear.busy, onSelect: () => void sessionClear.clear() }] : []),
         { key: "share", label: t("chat-chatview.share"), icon: "link" as const, onSelect: () => setSharingOpen(true) },
+        ...(onManageReviews ? [{ key: "review-shares", label: t("review-sharing.manage_action"), icon: "external" as const, onSelect: onManageReviews }] : []),
         ...(linkedTodo
           ? [
               {
@@ -5116,7 +5172,7 @@ export const Header = memo(function Header({
         ...(sides && phone ? [{ key: "sides", label: t("chat-chatview.side_sessions_count", { count: sides.count }), icon: "sideSessions" as const, checked: sides.open, onSelect: sides.onToggle }] : []),
         // a question to a side chat that shares this session's context and tools and leaves it alone (#19005)
         // a Persona conversation's too, its side chat read-only (lib/side-chat.ts); laid out just before Compact
-        ...(canAskOnTheSide(session, features, assistantPick) ? [{ key: "side-chat", label: t("chat-chatview.ask_on_side"), icon: "sideSessions" as const, onSelect: () => setDialog("side") }] : []),
+        ...(canAskOnTheSide(session, features, assistantPick) ? [{ key: "side-chat", label: t("chat-chatview.ask_on_side"), icon: "sideSessions" as const, onSelect: () => { void openSideQuestion(session); } }] : []),
         ...(showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible) ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, checked: view === "term", onSelect: flipView }] : []),
         ...(jumpTerminal && phone ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, onSelect: openTerminalPage }] : []),
         ...(resumeOffer !== "hidden"

@@ -2252,6 +2252,7 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	}
 	h.agyPaneBackground = agy.background
 	h.agyNative = agy.native
+	h.agyACPActive = agy.acpActive
 	h.inputWaits = b.reconcileInputs(h, list, waits)
 	if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
 		h.agyPreviews = nextAgyPreviews(h.agyPreviews, list)
@@ -2360,15 +2361,21 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 	return b.owner[id]
 }
 
-// agyCompanionRows are the rows the Antigravity companion on this computer (not a daemon's) lists now, each true when
-// it marks the row agy_native (agyexited.go); nil when there are none.
-func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
+type agyCompanionRow struct {
+	native            bool
+	acpActive         bool
+	acpKnown          bool
+	hasPaneBackground bool
+}
+
+// agyCompanionRows reports the local Antigravity companion's row provenance and activity as of its last list.
+func (b *runtimeRegistry) agyCompanionRows() map[string]agyCompanionRow {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var rows map[string]bool
+	var rows map[string]agyCompanionRow
 	for _, h := range b.conns {
 		h.mu.Lock()
 		if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
@@ -2377,9 +2384,15 @@ func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
 					continue
 				}
 				if rows == nil {
-					rows = make(map[string]bool, len(h.sessions))
+					rows = make(map[string]agyCompanionRow, len(h.sessions))
 				}
-				rows[s.SessionID] = h.agyNative[s.SessionID]
+				active, known := h.agyACPActive[s.SessionID]
+				rows[s.SessionID] = agyCompanionRow{
+					native:            h.agyNative[s.SessionID],
+					acpActive:         active,
+					acpKnown:          known,
+					hasPaneBackground: len(h.agyPaneBackground[s.SessionID]) > 0,
+				}
 			}
 		}
 		h.mu.Unlock()
@@ -2543,6 +2556,31 @@ func (b *runtimeRegistry) launcherOwners() map[string]*runtimeConn {
 		}
 	}
 	return owners
+}
+
+// piModelCatalog is the live Pi runtime that can answer for the `pi` launcher models query. Its agent/caps are enough
+// to supply the directory; only launcherOwners (which requires caps.start) can claim session.start.
+func (b *runtimeRegistry) piModelCatalog() *runtimeConn {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conns := make([]*runtimeConn, 0, len(b.conns))
+	for _, h := range b.conns {
+		conns = append(conns, h)
+	}
+	sort.Slice(conns, func(i, j int) bool { return conns[i].serial < conns[j].serial })
+	for _, h := range conns {
+		h.mu.Lock()
+		agent, available := h.hello.Agent, h.ready && h.hello.Caps.Models
+		runtime := h.hello.Runtime
+		h.mu.Unlock()
+		if available && agent == piAgent && (b.hostOff == nil || !b.hostOff(runtime)) {
+			return h
+		}
+	}
+	return nil
 }
 
 // launchers are the runtimes' entries for the new-session form.

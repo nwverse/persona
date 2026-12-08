@@ -7760,6 +7760,42 @@
       },
       "extractionState": "manual"
     },
+    "%lld Files [Reply Files]": {
+      "comment": "A chip under an answer that opens the files it names other than its pictures (#25541); always two or more.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld File"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld Files"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld個のファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个文件"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld Forwarded Messages": {
       "localizations": {
         "en": {
@@ -9367,6 +9403,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "%lld covered [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld covered"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応済み%lld件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个已覆盖"
+          }
+        }
+      }
     },
     "%lld criteria": {
       "extractionState": "manual",
@@ -72715,6 +72774,52 @@
         }
       }
     },
+    "Covered by another task [To-dos Line]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Covered by another task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のタスクで対応済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由其他任务覆盖"
+          }
+        }
+      }
+    },
+    "Covered by “%@” [To-dos Line]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Covered by “%@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」で対応済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由「%@」覆盖"
+          }
+        }
+      }
+    },
     "Crashes, hangs, uncaught exceptions": {
       "extractionState": "manual",
       "localizations": {
@@ -82852,6 +82957,30 @@
           }
         }
       }
+    },
+    "Done [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Done Chats": {
       "extractionState": "manual",
@@ -93256,6 +93385,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个版本的 node 多报的项"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Failed [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失敗"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已失败"
           }
         }
       },
@@ -104810,6 +104963,29 @@
         }
       }
     },
+    "Hold to add note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to add note"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按住 补充说明"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しで補足"
+          }
+        }
+      }
+    },
     "Hold to speak": {
       "extractionState": "manual",
       "localizations": {
@@ -104829,6 +105005,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "長押しして話してください"
+          }
+        }
+      }
+    },
+    "Hold to transcribe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to transcribe"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按住 转文字"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しで文字起こし"
           }
         }
       }
@@ -108215,6 +108414,30 @@
           }
         }
       }
+    },
+    "In progress [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In progress"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "In Screen & System Audio Recording in the same place (Screen Recording on older macOS), turn on Cua Driver too": {
       "localizations": {
@@ -135970,6 +136193,30 @@
       },
       "extractionState": "manual"
     },
+    "New [Summary]": {
+      "comment": "Said on the Summary entry and its transcript line while the summary still needs the owner's look",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新着あり"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有新情况"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "New Agent Chat…": {
       "localizations": {
         "en": {
@@ -140388,6 +140635,30 @@
           }
         }
       }
+    },
+    "No summary yet. [Action Bar]": {
+      "comment": "The Summary tray when the conversation has no summary card",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No summary yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まとめはまだありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有汇总。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "No Tasks Yet [Tasks Kernel]": {
       "extractionState": "manual",
@@ -161459,6 +161730,54 @@
       },
       "extractionState": "manual"
     },
+    "Open “%@” [Summary]": {
+      "comment": "VoiceOver: the transcript line that opens the progress summary; the argument is its title",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open “%1$@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开「%1$@」"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Open “%@”, %@ [Row Steps]": {
+      "comment": "VoiceOver: a subtask in an opened In Progress row; its title and its state",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open “%1$@”, %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」を開く、%2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开「%1$@」，%2$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Open: %@": {
       "extractionState": "manual",
       "localizations": {
@@ -162628,6 +162947,30 @@
       }
     },
     "Original": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Original [Row Steps]": {
+      "comment": "Marks the Agent's own words in an opened In Progress row (the web's ui-disclosure raw)",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -164278,6 +164621,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "PDF 文档"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Pending [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待开始"
           }
         }
       },
@@ -172542,30 +172909,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Pinned": {
-      "comment": "The title of a card pinned to the top of a conversation when the card has none (#23000).",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pinned"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ピン留め"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "置顶"
-          }
-        }
-      }
     },
     "Pinned Messages": {
       "localizations": {
@@ -195105,6 +195448,30 @@
       },
       "extractionState": "manual"
     },
+    "Skipped [Row Steps]": {
+      "comment": "A checklist item's state in an opened In Progress row",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "SMS": {
       "localizations": {
         "en": {
@@ -199510,6 +199877,144 @@
           "stringUnit": {
             "state": "translated",
             "value": "分组（可选）"
+          }
+        }
+      }
+    },
+    "Search Tasks [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索任务"
+          }
+        }
+      }
+    },
+    "Only the titles of tasks loaded so far were searched (%lld). [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the titles of tasks loaded so far were searched (%lld)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み込み済みのタスクのタイトルだけを検索しました（%lld 件）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了已加载任务的标题（%lld 个）。"
+          }
+        }
+      }
+    },
+    "Only the titles of tasks loaded so far in %@ were searched (%lld). [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the titles of tasks loaded so far in %1$@ were searched (%2$lld)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」で読み込み済みのタスクのタイトルだけを検索しました（%2$lld 件）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了「%1$@」里已加载任务的标题（%2$lld 个）。"
+          }
+        }
+      }
+    },
+    "Searched the titles and notes of every task in %@. [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searched the titles and notes of every task in %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」のすべてのタスクのタイトルとメモを検索しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜了「%@」里所有任务的标题和备注。"
+          }
+        }
+      }
+    },
+    "Search Personal To-dos [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Personal To-dos"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人ToDoを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索个人待办"
+          }
+        }
+      }
+    },
+    "Searched titles, notes, sections and checklists in %@ only. [Tasks Kernel]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searched titles, notes, sections and checklists in %@ only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」のタイトル、メモ、セクション、チェックリストだけを検索しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只搜了「%@」里的标题、备注、分组和清单。"
           }
         }
       }
@@ -216108,6 +216613,30 @@
       },
       "extractionState": "manual"
     },
+    "Step %lld/%lld [Row Steps]": {
+      "comment": "An In Progress row's count from its Agent's progress report or checklist (the web's progress_steps)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Step %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ステップ %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %1$lld/%2$lld 步"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Step %lld/%lld · %@": {
       "localizations": {
         "en": {
@@ -218917,6 +219446,30 @@
       },
       "extractionState": "manual"
     },
+    "Subtasks %lld/%lld [Row Steps]": {
+      "comment": "An In Progress row's count of its subtasks done (the web's progress_subtasks)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtasks %1$lld/%2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブタスク %1$lld/%2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子任务 %1$lld/%2$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Subtasks (%lld)": {
       "localizations": {
         "en": {
@@ -219419,6 +219972,30 @@
           }
         }
       }
+    },
+    "Summary [Action Bar]": {
+      "comment": "The capsule and tray for the progress summary the hub keeps current (the web's tray_summary)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Summary"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まとめ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "汇总"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Summary [Hand-Off Card]": {
       "extractionState": "manual",
@@ -223346,6 +223923,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "轻点开始说，说完再点一下；也可以按住说，松手发出。"
+          }
+        }
+      }
+    },
+    "Tap to type, or touch and hold to transcribe.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap to type, or touch and hold to transcribe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轻点输入文字，按住可语音转文字。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タップして入力、長押しで文字起こし。"
           }
         }
       }
@@ -234291,6 +234891,98 @@
         }
       }
     },
+    "The minutes couldn't be written because the model declined the request. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model declined the request. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルが作成を拒否したため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型拒绝生成本次纪要，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the model took too long repeatedly. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model took too long repeatedly. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの応答が繰り返しタイムアウトしたため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型多次响应超时，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the model's reply couldn't be used. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the model's reply couldn't be used. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの出力を議事録にまとめられませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型返回的内容无法整理为纪要，请尝试重新生成。"
+          }
+        }
+      }
+    },
+    "The minutes couldn't be written because the reply exceeded its length limit. Try regenerating them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The minutes couldn't be written because the reply exceeded its length limit. Try regenerating them."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの出力が長さの上限に達したため議事録を作成できませんでした。再生成してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要生成失败：模型输出超出长度上限，请尝试重新生成。"
+          }
+        }
+      }
+    },
     "The minutes couldn't be written.": {
       "extractionState": "manual",
       "localizations": {
@@ -238643,6 +239335,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "These are the earlier minutes. %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These are the earlier minutes. %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示しているのは前回の議事録です。%1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前显示的是上一次生成的纪要。%1$@"
+          }
+        }
+      }
     },
     "These extensions depend on it and will be turned off too: %@. They're only turned off, not uninstalled; their settings and data stay.": {
       "localizations": {
@@ -266664,6 +267379,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "View Task [To-dos Superseded]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看任务"
+          }
+        }
+      }
     },
     "View Terminal": {
       "localizations": {
@@ -294794,6 +295532,1133 @@
           "stringUnit": {
             "state": "translated",
             "value": "任务：%@"
+          }
+        }
+      }
+    },
+    "Shared material [Meeting After]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享材料"
+          }
+        }
+      }
+    },
+    "Shared material [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享材料"
+          }
+        }
+      }
+    },
+    "Referenced material [Recording Minutes]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Referenced material"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参照資料"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用材料"
+          }
+        }
+      }
+    },
+    "Material %lld [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Material %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料%lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "材料 %lld"
+          }
+        }
+      }
+    },
+    "Magic Share [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magic Share"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Magic Share"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "妙享"
+          }
+        }
+      }
+    },
+    "Meeting chat [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting chat"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会議チャット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会中聊天"
+          }
+        }
+      }
+    },
+    "Document excerpt [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Document excerpt"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドキュメント内容"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文档内容"
+          }
+        }
+      }
+    },
+    "Cited in the minutes [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cited in the minutes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "議事録で引用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纪要已引用"
+          }
+        }
+      }
+    },
+    "Content unavailable: %@ [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content unavailable: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文を取得できませんでした：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文不可读：%@"
+          }
+        }
+      }
+    },
+    "View shared image %lld [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View shared image %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有画像%lldを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看共享图片 %lld"
+          }
+        }
+      }
+    },
+    "Go to referenced material: %@ [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go to referenced material: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参照資料へ移動：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳转至引用材料：%@"
+          }
+        }
+      }
+    },
+    "The transcript has expired. Only the shared materials kept with the minutes remain. [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transcript has expired. Only the shared materials kept with the minutes remain."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしは保存期間を過ぎました。議事録で参照されている共有資料のみ残っています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转写已过保留期，仅保留纪要引用的共享材料。"
+          }
+        }
+      }
+    },
+    "No shared material in this meeting. [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No shared material in this meeting."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会議の共有資料はありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次会议没有共享材料。"
+          }
+        }
+      }
+    },
+    "Loading shared material… [Recording Artifact]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading shared material…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有資料を読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载共享材料…"
+          }
+        }
+      }
+    },
+    "Feishu meeting bot [Meeting Device]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feishu meeting bot"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feishu 会議ボット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "飞书会议机器人"
+          }
+        }
+      }
+    },
+    "Recorded by [Recording Meta]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recorded by"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録音元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录制来源"
+          }
+        }
+      }
+    },
+    "Duration [Recording Meta]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duration"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長さ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时长"
+          }
+        }
+      }
+    },
+    "%lld messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件のメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共 %lld 条消息"
+          }
+        }
+      }
+    },
+    "%@ – %@ [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        }
+      }
+    },
+    "Choose where the shared page opens for readers. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose where the shared page opens for readers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有リンクを開いたときに最初に表示する位置を選びます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择查看者打开分享链接时默认定位到的位置。"
+          }
+        }
+      }
+    },
+    "Claim conversation [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を帰属"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领会话"
+          }
+        }
+      }
+    },
+    "Claim this conversation to share [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claim this conversation to share"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有するにはこの会話を帰属してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领此会话后即可分享"
+          }
+        }
+      }
+    },
+    "Close [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "Copy this link now or anytime later from Existing links until it expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy this link now or anytime later from Existing links until it expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリンクは今すぐコピーでき、期限切れまたは失効するまで「既存のリンク」からいつでも再コピーできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在即可复制此链接，之后也可随时在「已有链接」中再次复制，直到到期或撤销。"
+          }
+        }
+      }
+    },
+    "Copyable link ready. Your previous link keeps working until this share expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copyable link ready. Your previous link keeps working until this share expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピー用リンクを用意しました。元のリンクも期限切れまたは失効まで引き続き使えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可复制链接已就绪，旧链接在到期或撤销前仍可继续使用。"
+          }
+        }
+      }
+    },
+    "Created before link recovery was added. Get a copyable link—your existing link keeps working until this share expires or is revoked. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Created before link recovery was added. Get a copyable link—your existing link keeps working until this share expires or is revoked."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンク再取得への対応前に作成されました。コピー用リンクを取得しても、元のリンクは期限切れまたは失効まで引き続き使えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此分享创建于支持找回链接之前。一键获取可复制链接后，旧链接在到期或撤销前仍可继续使用。"
+          }
+        }
+      }
+    },
+    "Credentials are hidden automatically, and images and attachments aren't included. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credentials are hidden automatically, and images and attachments aren't included."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報は自動で隠され、画像や添付ファイルは含まれません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "凭据会自动隐藏，图片和附件不会包含在内。"
+          }
+        }
+      }
+    },
+    "Credentials are hidden automatically, and images, attachments, and tool output aren't included. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credentials are hidden automatically, and images, attachments, and tool output aren't included."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報は自動で隠され、画像・添付ファイル・ツール出力は含まれません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "凭据会自动隐藏，图片、附件和工具输出不会包含在内。"
+          }
+        }
+      }
+    },
+    "External or incomplete tool records not stored inline [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External or incomplete tool records not stored inline"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本文内に保存されていない外部または不完全なツール記録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未内联保存的外部或不完整工具记录"
+          }
+        }
+      }
+    },
+    "Future sharing paused because the conversation was cleared with /clear. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Future sharing paused because the conversation was cleared with /clear. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/clear により会話がクリアされたため、今後の共有を一時停止しました。保存済みの履歴は保持されます。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话已通过 /clear 清空，后续分享已暂停。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "Future sharing paused because the conversation was edited, rewound, or changed. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Future sharing paused because the conversation was edited, rewound, or changed. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話が編集・巻き戻しまたは変更されたため、今後の共有を一時停止しました。保存済みの履歴は保持されます。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话已被编辑、回退或变更，后续分享已暂停。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "Get copyable link [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get copyable link"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピー用リンクを取得"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取可复制链接"
+          }
+        }
+      }
+    },
+    "Latest message [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新のメッセージから"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新消息"
+          }
+        }
+      }
+    },
+    "Latest messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新のメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新消息"
+          }
+        }
+      }
+    },
+    "Load older messages [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load older messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "古いメッセージを読み込む"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更早的消息"
+          }
+        }
+      }
+    },
+    "Loading older messages… [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading older messages…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "古いメッセージを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载更早的消息…"
+          }
+        }
+      }
+    },
+    "Messages whose source couldn't be verified [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages whose source couldn't be verified"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出所を確認できないメッセージ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核验来源的消息"
+          }
+        }
+      }
+    },
+    "Open at [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open at"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最初に表示する位置"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开位置"
+          }
+        }
+      }
+    },
+    "Ownership claiming is only available on the primary hub. Open this conversation on the primary hub to claim it. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ownership claiming is only available on the primary hub. Open this conversation on the primary hub to claim it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の帰属はメインハブでのみ利用できます。メインハブでこの会話を開いて帰属してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅中心 hub 支持认领会话，请前往中心 hub 认领后再分享。"
+          }
+        }
+      }
+    },
+    "Records exceeding the 1 MB per-item limit [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Records exceeding the 1 MB per-item limit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1件あたり1 MBの上限を超える記録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超过单条 1 MB 限制的记录"
+          }
+        }
+      }
+    },
+    "Reply still in progress (wait for it to finish, then refresh) [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply still in progress (wait for it to finish, then refresh)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成中の返信（完了後に更新すると含まれます）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍在生成中的回复（等待完成后刷新即可包含）"
+          }
+        }
+      }
+    },
+    "Sharing changed elsewhere or this snapshot expired. Refresh and try again. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sharing changed elsewhere or this snapshot expired. Refresh and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有が別の場所で変更されたか、スナップショットが期限切れです。更新してやり直してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分享设置已在其他地方更新或快照已过期，请刷新后重试。"
+          }
+        }
+      }
+    },
+    "Some records aren't included in shared links: [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some records aren't included in shared links:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以下の記録は共有リンクに含まれません："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以下记录不会包含在分享链接中："
+          }
+        }
+      }
+    },
+    "Start of conversation [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start of conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の最初から"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从头开始"
+          }
+        }
+      }
+    },
+    "The conversation changed while claiming ownership. Try again. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The conversation changed while claiming ownership. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帰属処理中に会話が変更されました。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "认领期间会话已发生变化，请重试。"
+          }
+        }
+      }
+    },
+    "The source changed or its limits were reached. Sealed history is kept; save with future messages on to resume. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source changed or its limits were reached. Sealed history is kept; save with future messages on to resume."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の記録が変わったか、上限に達しました。保存済みの履歴は保持します。「今後のメッセージを含める」をオンにして保存すると再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源已变更或已达上限。已封存的历史消息会继续保留；开启「包含后续消息」并保存即可恢复。"
+          }
+        }
+      }
+    },
+    "This conversation was started on your behalf by an assistant. Claim it under your account to create a sharing link. [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation was started on your behalf by an assistant. Claim it under your account to create a sharing link."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話はアシスタントが代わりに開始しました。自分のアカウントに帰属すると共有リンクを作成できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此会话由助手代你开启，点击下方按钮将其归属到你的名下即可创建分享链接。"
+          }
+        }
+      }
+    },
+    "Tool output not linked to a message [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tool output not linked to a message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージに紐付いていないツール出力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未关联到消息的工具输出"
+          }
+        }
+      }
+    },
+    "Unsupported item types (such as search cards or subagent events) [Agent Sharing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported item types (such as search cards or subagent events)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未対応の記録形式（検索カードや子タスクのイベントなど）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不支持的记录类型（如搜索卡片或子任务事件）"
           }
         }
       }
