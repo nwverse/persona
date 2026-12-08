@@ -141,21 +141,14 @@ func RetryAfterSeconds(d time.Duration) int {
 
 // ReportRateLimitError marks a rate-limited report_to_supervisor call so callers receive structured retry metadata.
 type ReportRateLimitError struct {
-	limit      int
-	window     time.Duration
-	retryAfter int
+	Limit      int
+	Window     time.Duration
+	RetryAfter int
 }
-
-func NewReportRateLimitError(limit int, window, retryAfter time.Duration) ReportRateLimitError {
-	return ReportRateLimitError{limit: limit, window: window, retryAfter: RetryAfterSeconds(retryAfter)}
-}
-
-// RetryAfterSeconds returns the rounded delay carried on the tool result.
-func (e ReportRateLimitError) RetryAfterSeconds() int { return e.retryAfter }
 
 func (e ReportRateLimitError) Error() string {
 	return fmt.Sprintf("too many reports: at most %d in %d minutes; put what is left into one report later (retry in %ds)",
-		e.limit, int(e.window.Minutes()), max(1, e.retryAfter))
+		e.Limit, int(e.Window.Minutes()), max(1, e.RetryAfter))
 }
 
 const reportMinimalExample = `{"kind":"progress","text":"...","evidence":["..."]}`

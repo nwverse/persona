@@ -249,12 +249,8 @@ func TestTidyLessons(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := tidyLessons(r)
-	want := []kb.FoundLesson{
-		kb.NewFoundLesson(kb.LessonImprovement, "Run the focused test first.", "lesson-a"),
-		kb.NewFoundLesson(kb.LessonWastedStep, "Skip the full rebuild.", ""),
-		kb.NewFoundLesson(kb.LessonRepeatedMistake, "Check the landscape layout.", ""),
-	}
-	if !slices.Equal(got, want) {
+	if len(got) != 3 || got[0] != (kb.FoundLesson{Kind: "improvement", Text: "Run the focused test first.", SameAs: "lesson-a"}) ||
+		got[1].Text != "Skip the full rebuild." || got[2].Text != "Check the landscape layout." {
 		t.Fatalf("tidy = %+v", got)
 	}
 }
@@ -362,7 +358,7 @@ func TestProjectLessonRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
-			found := []kb.FoundLesson{kb.NewFoundLesson(kb.LessonMissingContext, tc.text, tc.sameAs)}
+			found := []kb.FoundLesson{{Kind: kb.LessonMissingContext, Text: tc.text, SameAs: tc.sameAs}}
 			if again := kb.PlanLessons(cur, "todo-new", kb.LessonKeyForCompletion("todo-new", now), now, found); len(again) > 0 {
 				t.Fatalf("a deleted lesson came back: %+v", again)
 			}

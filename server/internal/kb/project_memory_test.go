@@ -390,9 +390,14 @@ func TestSettleAcceptedProjectMemoryPromotesIdempotentlyAndPreservesConflicts(t 
 	}
 
 	doneAt := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
-	in := NewAcceptedProjectMemoryInput("todo-1", "a1", doneAt, "Verified in-memory cache with race tests").
-		WithEvidence([]string{"https://example.com/pr/2", "https://example.com/pr/1"}, nil, nil)
-	in.recordedAt = doneAt
+	in := AcceptedProjectMemoryInput{
+		TodoID:     "todo-1",
+		Agent:      "a1",
+		DoneAt:     doneAt,
+		Outcome:    "Verified in-memory cache with race tests",
+		Links:      []string{"https://example.com/pr/2", "https://example.com/pr/1"},
+		RecordedAt: doneAt,
+	}
 	if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
 		t.Fatal(err)
 	}
@@ -438,11 +443,15 @@ func TestSettleAcceptedProjectMemoryPromotesIdempotentlyAndPreservesConflicts(t 
 
 	// Direct accepted settlement when no worker records existed for todo-3.
 	done3 := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
-	direct := NewAcceptedProjectMemoryInput("todo-3", "a3", done3, "Shipped retry guard").
-		WithEvidence(nil, []string{"Reset backoff after success"},
-			[]AcceptedProjectMemoryDecision{NewAcceptedProjectMemoryDecision("Backoff", "Exponential", "Avoid storms")})
-	direct.recordedAt = done3
-	if err := e2.SettleAcceptedProjectMemory("persona", direct); err != nil {
+	if err := e2.SettleAcceptedProjectMemory("persona", AcceptedProjectMemoryInput{
+		TodoID:     "todo-3",
+		Agent:      "a3",
+		DoneAt:     done3,
+		Outcome:    "Shipped retry guard",
+		Decisions:  []AcceptedProjectMemoryDecision{{Question: "Backoff", Choice: "Exponential", Reason: "Avoid storms"}},
+		Pitfalls:   []string{"Reset backoff after success"},
+		RecordedAt: done3,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	disp3, _ := e2.ProjectMemoryForDispatch("persona", 5, 5, 3)

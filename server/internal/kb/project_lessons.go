@@ -241,13 +241,9 @@ const (
 
 // FoundLesson is one tidied lesson returned by the retrospective model.
 type FoundLesson struct {
-	kind   string
-	text   string
-	sameAs string
-}
-
-func NewFoundLesson(kind, text, sameAs string) FoundLesson {
-	return FoundLesson{kind: kind, text: text, sameAs: sameAs}
+	Kind   string
+	Text   string
+	SameAs string
 }
 
 // LessonKeyForCompletion deterministically keys one completion of a to-do among lesson IDs.
@@ -287,13 +283,13 @@ func PlanLessons(cur ProjectLessons, todoID, key string, now time.Time, found []
 	at := now.UTC().Format(time.RFC3339Nano)
 	var out []ProjectMemoryRecord
 	for i, l := range found {
-		k := LessonKey(l.text)
-		if _, retired := cur.RetiredTextByID[l.sameAs]; retired || retiredKeys[k] {
+		k := LessonKey(l.Text)
+		if _, retired := cur.RetiredTextByID[l.SameAs]; retired || retiredKeys[k] {
 			continue
 		}
 		target := -1
-		if l.sameAs != "" {
-			target = slices.IndexFunc(live, func(r ProjectMemoryRecord) bool { return r.ID == l.sameAs })
+		if l.SameAs != "" {
+			target = slices.IndexFunc(live, func(r ProjectMemoryRecord) bool { return r.ID == l.SameAs })
 		}
 		if j, ok := byKey[k]; target < 0 && ok {
 			target = j
@@ -316,7 +312,7 @@ func PlanLessons(cur ProjectLessons, todoID, key string, now time.Time, found []
 			out = append(out, r)
 			continue
 		}
-		r := ProjectMemoryRecord{ID: id, Type: ProjectMemoryLesson, Kind: l.kind, Conclusion: l.text, TodoID: todoID,
+		r := ProjectMemoryRecord{ID: id, Type: ProjectMemoryLesson, Kind: l.Kind, Conclusion: l.Text, TodoID: todoID,
 			Verification: ProjectMemoryAccepted, RecordedAt: at, Seen: 1, FirstSeenAt: at, LastSeenAt: at, Sources: []string{todoID}}
 		byKey[k] = len(live)
 		live = append(live, r)
