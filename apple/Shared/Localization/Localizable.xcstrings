@@ -21115,6 +21115,29 @@
       },
       "extractionState": "manual"
     },
+    "About & Labs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About & Labs"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリ情報と実験機能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于与实验"
+          }
+        }
+      }
+    },
     "About %@": {
       "localizations": {
         "en": {
@@ -26024,6 +26047,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agents"
+          }
+        }
+      }
+    },
+    "Agents & Repositories": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents & Repositories"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントとリポジトリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents 与代码仓"
           }
         }
       }
@@ -33171,6 +33217,29 @@
         }
       }
     },
+    "Appearance & Navigation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appearance & Navigation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外観とナビゲーション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外观与导航"
+          }
+        }
+      }
+    },
     "Appearance, language, storage, devices and more.": {
       "extractionState": "manual",
       "localizations": {
@@ -36295,6 +36364,29 @@
         }
       }
     },
+    "Assistant & Capabilities": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant & Capabilities"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントと機能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手与能力"
+          }
+        }
+      }
+    },
     "Assistant [Agent Search Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -38187,6 +38279,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "运动后自动生成报告"
+          }
+        }
+      }
+    },
+    "Automation & Safety": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automation & Safety"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動化と安全性"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动化与安全"
           }
         }
       }
@@ -80049,6 +80164,29 @@
       },
       "extractionState": "manual"
     },
+    "Devices & Hub": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Devices & Hub"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイスとハブ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备与 Hub"
+          }
+        }
+      }
+    },
     "Devices & Pairing": {
       "extractionState": "manual",
       "localizations": {
@@ -80068,6 +80206,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "デバイスとペアリング"
+          }
+        }
+      }
+    },
+    "Devices & System": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Devices & System"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイスとシステム"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备与系统"
           }
         }
       }
@@ -92653,6 +92814,29 @@
       },
       "extractionState": "manual"
     },
+    "Experience [Settings V2]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Experience"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示と操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外观与体验"
+          }
+        }
+      }
+    },
     "Export Diagnostics": {
       "extractionState": "manual",
       "localizations": {
@@ -99911,6 +100095,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "General & Features": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "General & Features"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一般と機能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通用与功能"
+          }
+        }
+      }
     },
     "General [Integrations Config Group]": {
       "extractionState": "manual",
@@ -111772,6 +111979,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "集成与受限访问"
+          }
+        }
+      }
+    },
+    "Integrations & Extensions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Integrations & Extensions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連携と拡張機能"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接与扩展"
           }
         }
       }
@@ -131975,6 +132205,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "モデル"
+          }
+        }
+      }
+    },
+    "Models & Quota": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models & Quota"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルと利用枠"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型与额度"
           }
         }
       }
@@ -171672,6 +171925,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Persona, Memory & Knowledge": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona, Memory & Knowledge"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロフィール・記憶・ナレッジ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "人设、记忆与知识"
+          }
+        }
+      }
     },
     "Persona, the AI twin and the agents on your computers can all read this folder directly.": {
       "localizations": {
@@ -290997,19 +291273,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "model providers API key purpose subscription launcher execution"
+            "value": "model providers API key purpose subscription launcher execution Model Settings 模型配置 quota usage"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "模型 供应商 API Key 密钥 用途 订阅 运行方式"
+            "value": "模型配置 Model Settings 供应商 API Key 密钥 用途 订阅 运行方式 额度 用量"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "モデル プロバイダー API キー API Key 用途 サブスクリプション 実行方式"
+            "value": "モデル設定 Model Settings 模型配置 プロバイダー API キー API Key 用途 サブスクリプション 実行方式 利用枠 使用量"
           }
         }
       }
