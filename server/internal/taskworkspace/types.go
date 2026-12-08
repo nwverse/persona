@@ -190,13 +190,16 @@ type Request struct {
 	// Transient per-call hint only; excluded from InputKey and backward-compatible with older Nodes.
 	MirrorRepos      []string `json:"mirror_repos,omitempty"`
 	MirrorTTLSeconds int      `json:"mirror_ttl_seconds,omitempty"`
+	// InlineMirrorRefresh reserves time to refresh MirrorRepos before fetching
+	// workspace sources. Send it only to Nodes advertising MirrorCacheOnly.
+	InlineMirrorRefresh bool `json:"inline_mirror_refresh,omitempty"`
 	// Cache-only repositories must resolve and seed from their local mirror,
 	// without a fetch or direct fallback to the upstream repository.
 	MirrorCacheOnlyRepos []string `json:"mirror_cache_only_repos,omitempty"`
 }
 
-// PrepareTimeout budgets a mirror refresh and an upstream fallback for each
-// remote repository that can use a mirror.
+// PrepareTimeout preserves the workspace budget for pre-ensured mirror hints.
+// A negotiated inline refresh reserves extra time for each eligible remote.
 func (r Request) PrepareTimeout() time.Duration {
 	remote := 0
 	for _, source := range r.Plan.Source.Repositories.Repositories {
@@ -204,7 +207,11 @@ func (r Request) PrepareTimeout() time.Duration {
 			remote++
 		}
 	}
-	return PrepareTimeout(remote) + time.Duration(min(remote, len(r.MirrorRepos)))*repository.MirrorEnsureTimeout
+	timeout := PrepareTimeout(remote)
+	if r.InlineMirrorRefresh {
+		timeout += time.Duration(min(remote, len(r.MirrorRepos))) * repository.MirrorEnsureTimeout
+	}
+	return timeout
 }
 
 func (r Record) Request() Request {

@@ -473,6 +473,57 @@ func TestPrepareWorkspaceDoesNotEnrollLocalOrLinkOnlyRepositories(t *testing.T) 
 	}
 }
 
+func TestPrepareWorkspacePreEnsuresMirrorsForLegacyNode(t *testing.T) {
+	st := newMemRepoMirrorStore()
+	host := newTestHost(t, st)
+	c := New(host)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+	const ready, unavailable = "repo_web", "repo_api"
+	var ensures []repository.RepositoryID
+	host.HandleCalls(func(ctx context.Context, device, method string, raw any) (any, error) {
+		in, ok := raw.(repository.MirrorEnsureRequest)
+		if !ok || method != repository.MethodRepoMirrorEnsure || device != "dev1" {
+			t.Fatalf("unexpected Node call: %s %s %+v", device, method, raw)
+		}
+		if in.TTLSeconds != repository.DefaultMirrorFetchTTLSeconds || in.Force {
+			t.Fatalf("unexpected legacy ensure request: %+v", in)
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > repository.MirrorEnsureTimeout ||
+			time.Until(deadline) < repository.MirrorEnsureTimeout-time.Second {
+			t.Fatalf("legacy ensure deadline = %v, want %v", time.Until(deadline), repository.MirrorEnsureTimeout)
+		}
+		ensures = append(ensures, in.RepoID)
+		if in.RepoID == unavailable {
+			return nil, context.DeadlineExceeded
+		}
+		return repository.MirrorInfo{RepoID: in.RepoID, Exists: true, Fetched: true, LastSyncedAt: now}, nil
+	})
+
+	req := workspaceRequest(registeredRepo(ready), registeredRepo(unavailable))
+	prepares := 0
+	_, err := c.PrepareWorkspace(t.Context(), req, false, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
+		prepares++
+		if !slices.Equal(ensures, []repository.RepositoryID{ready, unavailable}) {
+			t.Fatalf("legacy prepare ran before its separate mirror ensures: %v", ensures)
+		}
+		if sent.InlineMirrorRefresh || !slices.Equal(sent.MirrorRepos, []string{ready}) || len(sent.MirrorCacheOnlyRepos) != 0 {
+			t.Fatalf("legacy prepare must hint only the ready mirror: %+v", sent)
+		}
+		if got, want := sent.PrepareTimeout(), taskworkspace.PrepareTimeout(2); got != want {
+			t.Fatalf("legacy prepare timeout = %v, want %v", got, want)
+		}
+		rec, err := st.RepoMirror(t.Context(), "dev1", ready)
+		if err != nil || rec == nil || !rec.LastSyncedAt.Equal(now) {
+			t.Fatalf("legacy ensure result was not saved before prepare: %+v, %v", rec, err)
+		}
+		return taskworkspace.Record{State: "ready"}, nil
+	})
+	if err != nil || prepares != 1 {
+		t.Fatalf("legacy prepare calls = %d, error = %v", prepares, err)
+	}
+}
+
 func TestPrepareWorkspaceMirrorsStopsOnCallerCancellation(t *testing.T) {
 	st := newMemRepoMirrorStore()
 	c := New(newTestHost(t, st))

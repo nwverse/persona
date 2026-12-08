@@ -10,7 +10,7 @@ import (
 const BackendWorkspaceRPCTimeout = nodeproto.TaskWorkspaceRPCSeconds * time.Second
 
 // BackendWorkspacePrepareTimeout covers mirror refreshes and direct fallback
-// within preparation, with time for planning, status writes and the reply.
+// across the whole flow, with time for planning, status writes and the reply.
 func BackendWorkspacePrepareTimeout(repositories int) time.Duration {
 	mirrorTimeout := time.Duration(repositories) * nodeproto.RepoMirrorEnsureSeconds * time.Second
 	return mirrorTimeout + time.Duration(nodeproto.TaskWorkspacePrepareSeconds(repositories))*time.Second + time.Minute

@@ -397,7 +397,8 @@ type TaskWorkspaceCapabilities struct {
 	Start             bool   `json:"start,omitempty"`
 	EmptyRepositories bool   `json:"empty_repositories,omitempty"`
 	LocalGit          bool   `json:"local_git,omitempty"`
-	MirrorCacheOnly   bool   `json:"mirror_cache_only,omitempty"`
+	// MirrorCacheOnly also advertises budgeted inline refresh and its sync results.
+	MirrorCacheOnly bool `json:"mirror_cache_only,omitempty"`
 }
 
 // OwnerLines: the node reports its Agent sessions' user lines (assistantwire.MethodOwnerLines, #22405) once its manager

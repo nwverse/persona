@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -212,17 +213,23 @@ func TestWorkspaceMirrorSelectionRespectsOverridesAndNodeSupport(t *testing.T) {
 		t.Fatalf("unsupported cache-only prepare returned %v", err)
 	}
 
-	// Older Nodes can still receive the existing refresh hint. Their replies omit
-	// sync observations and must leave the Manager's last observation alone.
+	// An older Node returns its observation through the separate ensure RPC.
 	legacy := workspaceRequest(registeredRepo("legacy"))
+	syncedAt := time.Now().UTC().Truncate(time.Microsecond)
+	host.HandleCalls(func(_ context.Context, _ string, method string, raw any) (any, error) {
+		if in, ok := raw.(repositorywire.MirrorEnsureRequest); !ok || method != repositorywire.MethodRepoMirrorEnsure || in.RepoID != "legacy" {
+			t.Fatalf("unexpected legacy RPC: %s %+v", method, raw)
+		}
+		return repositorywire.MirrorInfo{RepoID: "legacy", Exists: true, LastSyncedAt: syncedAt, Fetched: true}, nil
+	})
 	_, err = c.PrepareWorkspace(t.Context(), legacy, false, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
-		if !slices.Equal(sent.MirrorRepos, []string{"legacy"}) || len(sent.MirrorCacheOnlyRepos) != 0 {
+		if sent.InlineMirrorRefresh || !slices.Equal(sent.MirrorRepos, []string{"legacy"}) || len(sent.MirrorCacheOnlyRepos) != 0 {
 			t.Fatalf("legacy prepare got %+v", sent)
 		}
 		return taskworkspace.Record{State: "ready"}, nil
 	})
-	if rec, readErr := st.RepoMirror(t.Context(), "dev1", "legacy"); err != nil || readErr != nil || rec == nil || !rec.LastSyncedAt.IsZero() {
-		t.Fatalf("legacy prepare recorded unobserved sync: %+v, %v, %v", rec, readErr, err)
+	if rec, readErr := st.RepoMirror(t.Context(), "dev1", "legacy"); err != nil || readErr != nil || rec == nil || !rec.LastSyncedAt.Equal(syncedAt) {
+		t.Fatalf("legacy prepare lost the ensure result: %+v, %v, %v", rec, readErr, err)
 	}
 }
 
