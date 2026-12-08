@@ -80,6 +80,7 @@ type kbState struct {
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
 	postWrites       sync.Mutex // separate: a connector read may synchronously submit posts
+	itemWrites       sync.Mutex // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
 	archiveCleanupMu sync.Mutex
 	archiveCleanup   map[string]archiveReservation
 	mu               sync.Mutex
@@ -248,6 +249,9 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		}
 		if n := e.DedupeLarkSyncChats(); n > 0 {
 			c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
+		}
+		if n := e.ClearStaleCompressBackoff(); n > 0 {
+			c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 		}
 	}
 	k.cur.Store(&Opened{eng: e, set: set})
