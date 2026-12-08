@@ -24,13 +24,17 @@ vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
-const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null }));
-vi.mock("../../ui/model-panel/ModelPanel", () => ({
-  ModelPanel: (p: ModelPanelProps) => {
-    panel.props = p;
-    return <div data-testid="panel">{p.header}</div>;
-  },
-}));
+const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null, renderRows: false }));
+vi.mock("../../ui/model-panel/ModelPanel", async (importOriginal) => {
+  const { ModelPanel } = await importOriginal<typeof import("../../ui/model-panel/ModelPanel")>();
+  return {
+    ModelPanel: (p: ModelPanelProps) => {
+      panel.props = p;
+      if (panel.renderRows) return <ModelPanel {...p} />;
+      return <div data-testid="panel">{p.header}</div>;
+    },
+  };
+});
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 
@@ -121,6 +125,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  panel.renderRows = false;
   host.remove();
   vi.unstubAllGlobals();
   pickLauncher(`${mid()}/c1`, undefined);
@@ -145,6 +150,16 @@ const strip = () => document.querySelector<HTMLElement>("[data-pick-strip]");
 const sent = (method: string) => calls.filter((c) => c.method === method && c.url.includes("/assistant/conversations/c1/model")).map((c) => c.body ?? null);
 
 describe("a Persona chat's pill on a hub that keeps picks", () => {
+  it("saves an explicit main-chat pick even when it matches the displayed default", async () => {
+    panel.renderRows = true;
+    await show(chat({ model: "claude-haiku-5-5", requested_model: "haiku" }));
+    await open();
+    const row = document.querySelector<HTMLElement>("[data-panel-row][data-current]");
+    expect(row?.textContent).toContain("Opus 5.5");
+    await act(async () => row!.click());
+    expect(sent("PUT")).toEqual([{ launcher: "claude", model: "opus", effort: "high", machine_id: mid() }]);
+  });
+
   it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
     Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
     const original = fetch;
@@ -405,18 +420,13 @@ describe("an older hub and the new-conversation page", () => {
     expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
   });
 
-  it("the new-conversation page drops such a pick whole, its model and effort too, so none of it goes with the start", async () => {
+  it("the new-conversation page keeps the selected model when its launcher is gone", async () => {
     pickLauncher(NEW_CONVERSATION, "gone-gw");
     pickModel(NEW_CONVERSATION, "glm-5");
     pickEffort(NEW_CONVERSATION, "max");
     await show(undefined);
-    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual([undefined, undefined, undefined]);
-    expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
-    // what it says now is the default's, effort included
-    expect(pill().textContent).toContain("Opus 5.5");
-    await open();
-    expect(strip()!.textContent).toBe(t("chat-modelpill.header_new", { setup: "Claude Code · Opus 5.5" }));
-    expect(panel.props!.state.current).toEqual({ provider: "claude", model: "opus", effort: "high" });
+    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["gone-gw", "glm-5", "max"]);
+    expect(pill().textContent).toContain("glm-5");
   });
 
   it("the new-conversation page offers Fast only for a model whose catalog advertises it, independently of effort", async () => {
