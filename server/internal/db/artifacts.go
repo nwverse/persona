@@ -21,6 +21,7 @@ var (
 	ErrArtifactInvalidState      = errors.New("published artifact invalid state")
 	ErrArtifactOriginMismatch    = errors.New("published artifact did not originate from this conversation")
 	ErrArtifactNotRevoked        = errors.New("published artifact is not revoked")
+	ErrArtifactNotActive         = errors.New("published artifact is not active")
 )
 
 const artifactSingleUserPrefix = "hub:"
@@ -225,6 +226,8 @@ type PublishedArtifact struct {
 	RevokedReason          string
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
+	// OwnerStateLocked makes the page's stored data read-only for the page and the assistant (#26565).
+	OwnerStateLocked bool
 }
 
 type PublishedArtifactVersion struct {
@@ -323,6 +326,9 @@ type AdminArtifactRow struct {
 	RevokedReason     string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	// StateBytes and StateKeys total the page's stored data (#26565); administrators never see keys or values.
+	StateBytes int64
+	StateKeys  int
 }
 
 type ArtifactDraftInput struct {
@@ -364,6 +370,7 @@ type ArtifactPublishInput struct {
 	TokenHash        string
 	TokenSealed      string
 	ExpiresAt        *time.Time
+	ExpiresAtSet     bool
 	AutoUpdate       bool
 	ByActor          string
 	ByCredentialID   string
@@ -407,6 +414,7 @@ type ArtifactUpdatePatch struct {
 	NetworkLevel        *string
 	AllowDownloads      *bool
 	ExpiryReminderMuted *bool
+	OwnerStateLocked    *bool
 	ByCredentialID      string
 	Now                 time.Time
 }
@@ -453,6 +461,7 @@ func scanPublishedArtifact(row pgx.Row) (PublishedArtifact, error) {
 		&a.AutoUpdateEnabled, &a.AutoUpdateSourceKind, &a.AutoUpdateManager, &a.AutoUpdateMachine, &a.AutoUpdateConversation,
 		&a.ExpiresAt, &a.ExpiryReminderMuted, &a.ViewCount, &a.LastViewedAt,
 		&a.RevokedAt, &a.RevokedByKind, &a.RevokedReason, &a.CreatedAt, &a.UpdatedAt,
+		&a.OwnerStateLocked,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PublishedArtifact{}, ErrArtifactNotFound
@@ -468,7 +477,8 @@ const selectArtifactCols = `artifact_id, issuer, owner_subject, token_hash, toke
 	source_session, source_session_title, source_todo_id, source_todo_title,
 	auto_update_enabled, auto_update_source_kind, auto_update_manager, auto_update_machine, auto_update_conversation,
 	expires_at, expiry_reminder_muted, view_count, last_viewed_at,
-	revoked_at, revoked_by_kind, revoked_reason, created_at, updated_at`
+	revoked_at, revoked_by_kind, revoked_reason, created_at, updated_at,
+	owner_state_locked`
 
 func scanPublishedDraft(row pgx.Row) (PublishedArtifactDraft, error) {
 	var d PublishedArtifactDraft
@@ -596,15 +606,19 @@ func (d *DB) CreateArtifactDraft(ctx context.Context, in ArtifactDraftInput, max
 			return err
 		}
 		if in.TargetArtifactID != "" {
-			var exists int
-			err := tx.QueryRow(ctx, `SELECT 1 FROM published_artifacts
+			var status string
+			var expiresAt *time.Time
+			err := tx.QueryRow(ctx, `SELECT status, expires_at FROM published_artifacts
 				WHERE issuer = $1 AND owner_subject = $2 AND artifact_id = $3 FOR SHARE`,
-				in.Issuer, in.OwnerSubject, in.TargetArtifactID).Scan(&exists)
+				in.Issuer, in.OwnerSubject, in.TargetArtifactID).Scan(&status, &expiresAt)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrArtifactNotFound
 			}
 			if err != nil {
 				return err
+			}
+			if status != "active" || (expiresAt != nil && !expiresAt.After(now)) {
+				return ErrArtifactNotActive
 			}
 		}
 		if maxPendingPerOwner > 0 {
@@ -857,8 +871,8 @@ func (d *DB) PublishArtifactDraft(ctx context.Context, in ArtifactPublishInput) 
 			if err != nil {
 				return err
 			}
-			if cur.Status != "active" {
-				return ErrArtifactInvalidState
+			if cur.Status != "active" || (cur.ExpiresAt != nil && !cur.ExpiresAt.After(now)) {
+				return ErrArtifactNotActive
 			}
 			nextVer := cur.CurrentVersion + 1
 			// Preserve existing auto-update binding if already enabled and owner didn't opt into a new one.
@@ -868,7 +882,7 @@ func (d *DB) PublishArtifactDraft(ctx context.Context, in ArtifactPublishInput) 
 				keepAuto, keepKind, keepMgr, keepMach, keepConv = true, autoKind, autoMgr, autoMach, autoConv
 			}
 			expiresAt := cur.ExpiresAt
-			if in.ExpiresAt != nil {
+			if in.ExpiresAtSet || in.ExpiresAt != nil {
 				expiresAt = in.ExpiresAt
 			}
 			out, err = scanPublishedArtifact(tx.QueryRow(ctx, `UPDATE published_artifacts
@@ -1291,13 +1305,18 @@ func (d *DB) UpdateArtifactForOwner(ctx context.Context, issuer, ownerSubject, a
 		if patch.ExpiryReminderMuted != nil {
 			muted = *patch.ExpiryReminderMuted
 		}
+		stateLocked := cur.OwnerStateLocked
+		if patch.OwnerStateLocked != nil {
+			stateLocked = *patch.OwnerStateLocked
+		}
 		out, err = scanPublishedArtifact(tx.QueryRow(ctx, `UPDATE published_artifacts
 			SET title = $2, expires_at = $3, auto_update_enabled = $4,
 			    network_level = $5, allow_downloads = $6, expiry_reminder_muted = $7,
+			    owner_state_locked = $9,
 			    revision = revision + 1, updated_at = $8
 			WHERE artifact_id = $1
 			RETURNING `+selectArtifactCols,
-			cur.ArtifactID, title, expiresAt, autoUpdate, netLevel, allowDL, muted, now))
+			cur.ArtifactID, title, expiresAt, autoUpdate, netLevel, allowDL, muted, now, stateLocked))
 		return err
 	})
 	return out, err
@@ -1556,14 +1575,16 @@ func (d *DB) AdminListArtifacts(ctx context.Context, issuer string, limit int) (
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := d.pool.Query(ctx, `SELECT artifact_id, owner_subject, title, status,
-		current_version, revision, network_level, allow_downloads,
-		total_bytes, file_count, auto_update_enabled,
-		view_count, last_viewed_at, expires_at,
-		revoked_at, revoked_by_kind, revoked_reason, created_at, updated_at
-		FROM published_artifacts
-		WHERE issuer = $1
-		ORDER BY updated_at DESC
+	rows, err := d.pool.Query(ctx, `SELECT a.artifact_id, a.owner_subject, a.title, a.status,
+		a.current_version, a.revision, a.network_level, a.allow_downloads,
+		a.total_bytes, a.file_count, a.auto_update_enabled,
+		a.view_count, a.last_viewed_at, a.expires_at,
+		a.revoked_at, a.revoked_by_kind, a.revoked_reason, a.created_at, a.updated_at,
+		COALESCE(m.mine_bytes + m.public_read_bytes, 0), COALESCE(m.mine_keys + m.public_read_keys, 0)
+		FROM published_artifacts a
+		LEFT JOIN published_artifact_state_meta m ON m.artifact_id = a.artifact_id
+		WHERE a.issuer = $1
+		ORDER BY a.updated_at DESC
 		LIMIT $2`, issuer, limit)
 	if err != nil {
 		return nil, err
@@ -1576,7 +1597,8 @@ func (d *DB) AdminListArtifacts(ctx context.Context, issuer string, limit int) (
 			&r.CurrentVersion, &r.Revision, &r.NetworkLevel, &r.AllowDownloads,
 			&r.TotalBytes, &r.FileCount, &r.AutoUpdateEnabled,
 			&r.ViewCount, &r.LastViewedAt, &r.ExpiresAt,
-			&r.RevokedAt, &r.RevokedByKind, &r.RevokedReason, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.RevokedAt, &r.RevokedByKind, &r.RevokedReason, &r.CreatedAt, &r.UpdatedAt,
+			&r.StateBytes, &r.StateKeys); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1849,6 +1871,9 @@ func (d *DB) SweepArtifactGarbage(ctx context.Context, now, graceBefore time.Tim
 		}
 		if _, err := tx.Exec(ctx, `UPDATE published_artifact_drafts SET status = 'expired', updated_at = $1
 			WHERE status = 'pending' AND expires_at <= $1`, now); err != nil {
+			return err
+		}
+		if err := sweepArtifactOwnerSessions(ctx, tx, now); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, `DELETE FROM published_artifact_blobs b

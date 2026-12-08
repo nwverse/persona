@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -21,11 +23,12 @@ import (
 
 // The assistant's tools on Persona's todos (#1683, docs/assistant/todos.md "The assistant's todo tools"): list, read,
 // create, change, complete, reopen and delete them, as the apps do through /api/v1/todos. Deleting a to-do is confirmed
-// on the phone every time, and reopening a task or a to-do with Agents is confirmed too. Completing a to-do asks on the
-// phone only when it has a real side effect: crossing conversation/supervisor ownership or stopping/closing a live or
-// hanging linked Agent (tasks_close.go). Plain to-dos and same-session to-dos with no active Agents complete directly.
-// A health conversation still asks before anything leaves its space (confirmOutbound). Plain todos only: work for an
-// agent still goes through task_plan.
+// on the phone, and reopening a task or a to-do with Agents is confirmed too. Completing a to-do asks on the phone only
+// when it has a real side effect: crossing conversation/supervisor ownership or stopping/closing a live or hanging
+// linked Agent (tasks_close.go). Plain to-dos and same-session to-dos with no active Agents complete directly. A health
+// conversation still asks before anything leaves its space (confirmOutbound). In autonomous mode a trusted caller's
+// card with no privacy boundary or live work runs audited instead (autonomy/todo_gate.go). Plain todos only: work for
+// an agent still goes through task_plan.
 
 // The tools' descriptions and arguments are in prompts/mcp/todo (todo_list … todo_delete; tools.go lists them).
 
@@ -455,7 +458,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
 	}
 
-	if err := checkToolRepositoryRows(a.RepositoryBindings, "repository_bindings."); err != nil {
+	if err := repository.CheckToolRows(a.RepositoryBindings, "repository_bindings."); err != nil {
 		return "", err
 	}
 	bindings, err := parseCreateBindings(a.RepositoryBindings)
@@ -905,6 +908,9 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
+	if autonomy.ExecuteTodoManage(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, machine, self), ix, todoID, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, s.todoManageGuard(ctx, machine)) {
+		return "", nil // autonomous: a trusted caller, no privacy boundary and no live work, audited first (todo_gate.go)
+	}
 	r, err := s.ask(ctx, ix)
 	if errors.Is(err, errUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", nil
@@ -987,6 +993,15 @@ func todoHasWork(t Todo, todosV2 bool) bool {
 
 func todoCompleteCrossSession(t Todo, self string) bool {
 	return tododir.CompleteCrossSession(supervisorOf(t), t.Origin, self)
+}
+
+// todoManageGuard is autonomy.TodoGuard over the to-dos now: a to-do todoPolicyBlocked keeps behind the owner is private,
+// one with a live Agent or an active external run is active, and one that is gone is both.
+func (s *Service) todoManageGuard(ctx context.Context, hintMachine string) autonomy.TodoGuard {
+	return func(id string) (bool, bool) {
+		t, ok := s.todoNow(id)
+		return !ok || s.todoPolicyBlocked(ctx, hintMachine, t), !ok || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
+	}
 }
 
 // todoCompleteNeedsConfirm reports whether completing t from session self has a real side effect

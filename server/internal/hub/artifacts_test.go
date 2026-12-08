@@ -33,18 +33,18 @@ func TestArtifactsExactCSPHeadersPerNetworkLevel(t *testing.T) {
 	const sitePrefix = "https://pages.example.com/s/testtoken123456789012345678901234567890123/"
 	cdns := defaultArtifactCDNHosts()
 
-	wantOffline := "default-src 'none'; script-src " + sitePrefix + " 'unsafe-inline'; style-src " + sitePrefix + " 'unsafe-inline'; img-src " + sitePrefix + " data: blob:; font-src " + sitePrefix + " data:; media-src " + sitePrefix + " data: blob:; connect-src " + sitePrefix + "; form-action " + sitePrefix + "; frame-src 'none'; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
+	wantOffline := "default-src 'none'; script-src " + sitePrefix + " 'unsafe-inline'; style-src " + sitePrefix + " 'unsafe-inline'; img-src " + sitePrefix + " data: blob:; font-src " + sitePrefix + " data:; media-src " + sitePrefix + " data: blob:; connect-src " + sitePrefix + "; form-action " + sitePrefix + "; frame-src 'none'; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
 	if got := buildArtifactCSP(sitePrefix, artifactNetOffline, false, cdns, "'none'", false); got != wantOffline {
 		t.Fatalf("offline CSP mismatch:\ngot:  %s\nwant: %s", got, wantOffline)
 	}
 
 	cdnStr := strings.Join(cdns, " ")
-	wantStandard := "default-src 'none'; script-src " + sitePrefix + " 'unsafe-inline' " + cdnStr + "; style-src " + sitePrefix + " 'unsafe-inline' https://fonts.googleapis.com " + cdnStr + "; img-src " + sitePrefix + " data: blob: https:; font-src " + sitePrefix + " data: https://fonts.gstatic.com " + cdnStr + "; media-src " + sitePrefix + " data: blob: https:; connect-src " + sitePrefix + "; form-action " + sitePrefix + "; frame-src 'none'; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
+	wantStandard := "default-src 'none'; script-src " + sitePrefix + " 'unsafe-inline' " + cdnStr + "; style-src " + sitePrefix + " 'unsafe-inline' https://fonts.googleapis.com " + cdnStr + "; img-src " + sitePrefix + " data: blob: https:; font-src " + sitePrefix + " data: https://fonts.gstatic.com " + cdnStr + "; media-src " + sitePrefix + " data: blob: https:; connect-src " + sitePrefix + "; form-action " + sitePrefix + "; frame-src 'none'; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
 	if got := buildArtifactCSP(sitePrefix, artifactNetStandard, false, cdns, "'none'", false); got != wantStandard {
 		t.Fatalf("standard CSP mismatch:\ngot:  %s\nwant: %s", got, wantStandard)
 	}
 
-	wantOpen := "default-src " + sitePrefix + " https: data: blob:; script-src " + sitePrefix + " 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src " + sitePrefix + " 'unsafe-inline' https: data:; img-src " + sitePrefix + " https: data: blob:; font-src " + sitePrefix + " https: data:; media-src " + sitePrefix + " https: data: blob:; connect-src " + sitePrefix + " https: wss:; form-action " + sitePrefix + " https:; frame-src https:; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
+	wantOpen := "default-src " + sitePrefix + " https: data: blob:; script-src " + sitePrefix + " 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src " + sitePrefix + " 'unsafe-inline' https: data:; img-src " + sitePrefix + " https: data: blob:; font-src " + sitePrefix + " https: data:; media-src " + sitePrefix + " https: data: blob:; connect-src " + sitePrefix + " https: wss:; form-action " + sitePrefix + " https:; frame-src https:; object-src 'none'; base-uri " + sitePrefix + "; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
 	if got := buildArtifactCSP(sitePrefix, artifactNetOpen, false, cdns, "'none'", false); got != wantOpen {
 		t.Fatalf("open CSP mismatch:\ngot:  %s\nwant: %s", got, wantOpen)
 	}
@@ -54,8 +54,9 @@ func TestArtifactsExactCSPHeadersPerNetworkLevel(t *testing.T) {
 	if !strings.HasSuffix(withDL, " allow-downloads") {
 		t.Fatalf("expected allow-downloads suffix, got: %s", withDL)
 	}
-	if strings.Contains(withDL, "allow-same-origin") || strings.Contains(withDL, "allow-top-navigation") {
-		t.Fatalf("CSP must never include allow-same-origin or allow-top-navigation: %s", withDL)
+	// Pages have the publishing origin (page storage, #26565) but never navigate their opener's top window.
+	if !strings.Contains(withDL, "sandbox allow-scripts allow-same-origin ") || strings.Contains(withDL, "allow-top-navigation") {
+		t.Fatalf("CSP must include allow-same-origin and never allow-top-navigation: %s", withDL)
 	}
 
 	// Preview CSP restricts frame-ancestors to exact configured App origins and strips popups/downloads.
@@ -64,7 +65,7 @@ func TestArtifactsExactCSPHeadersPerNetworkLevel(t *testing.T) {
 	if !strings.Contains(previewCSP, "frame-ancestors https://app.example.com https://hub.example.com:8443;") {
 		t.Fatalf("preview CSP missing exact frame-ancestors: %s", previewCSP)
 	}
-	if strings.Contains(previewCSP, "allow-downloads") || strings.Contains(previewCSP, "allow-popups") || strings.Contains(previewCSP, "allow-same-origin") {
+	if strings.Contains(previewCSP, "allow-downloads") || strings.Contains(previewCSP, "allow-popups") || !strings.HasSuffix(previewCSP, "sandbox allow-scripts allow-same-origin allow-forms allow-modals") {
 		t.Fatalf("preview CSP too permissive: %s", previewCSP)
 	}
 }
@@ -171,7 +172,7 @@ func TestArtifactsEndToEndServingIsolationHKDFAndHumanOnly(t *testing.T) {
 	if prevResp.Code != http.StatusOK {
 		t.Fatalf("preview GET on publishing origin = %d body=%s", prevResp.Code, prevResp.Body.String())
 	}
-	if csp := prevResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors https://app.example.com;") || !strings.Contains(csp, "sandbox allow-scripts") || strings.Contains(csp, "allow-same-origin") {
+	if csp := prevResp.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors https://app.example.com;") || !strings.Contains(csp, "sandbox allow-scripts allow-same-origin") {
 		t.Fatalf("bad preview CSP: %q", csp)
 	}
 	if prevResp.Header().Get("Cache-Control") != "no-store" {
@@ -256,7 +257,7 @@ func TestArtifactsEndToEndServingIsolationHKDFAndHumanOnly(t *testing.T) {
 		if r.Header().Get("Access-Control-Allow-Origin") != "*" || r.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" {
 			t.Errorf("%s CORS/CORP headers missing for opaque sandbox module loading", tc.rel)
 		}
-		if csp := r.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox allow-scripts") || strings.Contains(csp, "allow-same-origin") {
+		if csp := r.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox allow-scripts allow-same-origin") {
 			t.Errorf("%s bad CSP: %q", tc.rel, csp)
 		}
 	}
@@ -2193,6 +2194,345 @@ func TestArtifactsAgentSessionEndToEndProvenanceAndAutoUpdateIsolation(t *testin
 	})
 	if err != nil || !wdRes.Withdrawn {
 		t.Fatalf("owner Agent session withdraw own draft = %+v err=%v", wdRes, err)
+	}
+}
+
+func TestArtifactsOwnerUploadNewVersionInPlace(t *testing.T) {
+	h, srv, store := newBusHub(t)
+	ctx := t.Context()
+	h.cfg.dir = t.TempDir()
+	h.cfg.PublicURL = "https://app.example.com"
+	h.cfg.Artifacts = &ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
+	h.public.mu.Lock()
+	h.public.id = randomToken()
+	h.public.mu.Unlock()
+	issuer := h.hubID()
+
+	// Registered hub with two owners so we verify strict same-owner isolation on target_artifact_id.
+	subA, err := store.CreateOwnerSubject(ctx, issuer, "Owner A", "admin-1", "test")
+	if err != nil {
+		t.Fatalf("CreateOwnerSubject A: %v", err)
+	}
+	subB, err := store.CreateOwnerSubject(ctx, issuer, "Owner B", "admin-1", "test")
+	if err != nil {
+		t.Fatalf("CreateOwnerSubject B: %v", err)
+	}
+	makeEnrolled := func(subject string) string {
+		t.Helper()
+		id := "dev_" + randomHex(6)
+		raw := "jd_" + randomToken()
+		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "web", Kind: "web", Role: roleFull}, hashToken(raw)); err != nil {
+			t.Fatalf("CreateDeviceToken: %v", err)
+		}
+		if _, err := store.EnrollOwner(ctx, issuer, id, subject, "admin-1", "enroll", 0); err != nil {
+			t.Fatalf("EnrollOwner: %v", err)
+		}
+		t.Cleanup(func() { _, _ = store.RevokeDeviceToken(context.Background(), id) })
+		return raw
+	}
+	tokA := makeEnrolled(subA.Subject)
+	tokB := makeEnrolled(subB.Subject)
+
+	doReq := func(host, method, path, tok, contentType string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "https://"+host+path, bytes.NewReader(body))
+		req.Host = host
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		w := httptest.NewRecorder()
+		srv.Config.Handler.ServeHTTP(w, req)
+		return w
+	}
+
+	makeZip := func(files map[string]string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for name, content := range files {
+			fw, err := zw.Create(name)
+			if err != nil {
+				t.Fatalf("zip create %s: %v", name, err)
+			}
+			_, _ = fw.Write([]byte(content))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zip close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	// 1. Publish v1 via HTML upload (30-day lifetime).
+	d1 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?title=Release+Notes&summary=Initial+summary&network=offline&allow_downloads=true&expires_in_days=30", tokA, "text/html",
+		[]byte("<!doctype html><html><body>Version 1</body></html>"))
+	if d1.Code != http.StatusCreated {
+		t.Fatalf("v1 draft = %d %s", d1.Code, d1.Body.String())
+	}
+	var d1Out artifactDraftDetailResponse
+	_ = json.Unmarshal(d1.Body.Bytes(), &d1Out)
+	p1Body, _ := json.Marshal(map[string]any{
+		"expected_revision": d1Out.Draft.Revision,
+		"content_sha256":    d1Out.Draft.ContentSHA256,
+		"confirmed":         true,
+		"expires_in_days":   30,
+	})
+	p1 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+d1Out.Draft.DraftID+"/publish", tokA, "application/json", p1Body)
+	if p1.Code != http.StatusOK {
+		t.Fatalf("v1 publish = %d %s", p1.Code, p1.Body.String())
+	}
+	var artV1 artifactSingleResponse
+	_ = json.Unmarshal(p1.Body.Bytes(), &artV1)
+	if artV1.Artifact.URL == "" || artV1.Artifact.ExpiresAt == nil {
+		t.Fatalf("v1 artifact missing URL or expiry: %+v", artV1.Artifact)
+	}
+	origURL := artV1.Artifact.URL
+	origExp := *artV1.Artifact.ExpiresAt
+	sitePath := strings.TrimPrefix(origURL, "https://pages.example.com")
+
+	// 2. Upload v2 in place via binary HTML upload with target_artifact_id (omits title/network/downloads/expires_in_days -> inherits from target).
+	d2 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+artV1.Artifact.ArtifactID, tokA, "text/html",
+		[]byte("<!doctype html><html><body>Version 2 HTML</body></html>"))
+	if d2.Code != http.StatusCreated {
+		t.Fatalf("v2 binary HTML draft = %d %s", d2.Code, d2.Body.String())
+	}
+	var d2Out artifactDraftDetailResponse
+	_ = json.Unmarshal(d2.Body.Bytes(), &d2Out)
+	if d2Out.Draft.Title != "Release Notes" || d2Out.Draft.Summary != "Initial summary" || d2Out.Draft.NetworkLevel != artifactNetOffline || !d2Out.Draft.AllowDownloads {
+		t.Fatalf("v2 did not inherit target defaults: %+v", d2Out.Draft)
+	}
+	p2Body, _ := json.Marshal(map[string]any{
+		"expected_revision": d2Out.Draft.Revision,
+		"content_sha256":    d2Out.Draft.ContentSHA256,
+		"confirmed":         true,
+	})
+	p2 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+d2Out.Draft.DraftID+"/publish", tokA, "application/json", p2Body)
+	if p2.Code != http.StatusOK {
+		t.Fatalf("v2 publish = %d %s", p2.Code, p2.Body.String())
+	}
+	var artV2 artifactSingleResponse
+	_ = json.Unmarshal(p2.Body.Bytes(), &artV2)
+	if artV2.Artifact.URL != origURL || artV2.Artifact.CurrentVersion != 2 {
+		t.Fatalf("v2 url=%q ver=%d, want %q v2", artV2.Artifact.URL, artV2.Artifact.CurrentVersion, origURL)
+	}
+	if artV2.Artifact.ExpiresAt == nil || !artV2.Artifact.ExpiresAt.Equal(origExp) {
+		t.Fatalf("v2 expiry = %v, want preserved %v", artV2.Artifact.ExpiresAt, origExp)
+	}
+	if w := doReq("pages.example.com", http.MethodGet, sitePath, "", "", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Version 2 HTML") {
+		t.Fatalf("public site after v2 = %d %q", w.Code, w.Body.String())
+	}
+
+	// 3. Upload v3 in place via binary ZIP upload with target_artifact_id.
+	zipBytes := makeZip(map[string]string{
+		"index.html": "<!doctype html><html><body>Version 3 ZIP<script src=\"./app.js\"></script></body></html>",
+		"app.js":     "console.log('v3');",
+	})
+	d3 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?title=Release+Notes+v3&target_artifact_id="+artV1.Artifact.ArtifactID, tokA, "application/zip", zipBytes)
+	if d3.Code != http.StatusCreated {
+		t.Fatalf("v3 binary ZIP draft = %d %s", d3.Code, d3.Body.String())
+	}
+	var d3Out artifactDraftDetailResponse
+	_ = json.Unmarshal(d3.Body.Bytes(), &d3Out)
+	p3Body, _ := json.Marshal(map[string]any{
+		"expected_revision": d3Out.Draft.Revision,
+		"content_sha256":    d3Out.Draft.ContentSHA256,
+		"confirmed":         true,
+	})
+	p3 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+d3Out.Draft.DraftID+"/publish", tokA, "application/json", p3Body)
+	if p3.Code != http.StatusOK {
+		t.Fatalf("v3 publish = %d %s", p3.Code, p3.Body.String())
+	}
+	var artV3 artifactSingleResponse
+	_ = json.Unmarshal(p3.Body.Bytes(), &artV3)
+	if artV3.Artifact.URL != origURL || artV3.Artifact.CurrentVersion != 3 {
+		t.Fatalf("v3 url=%q ver=%d, want %q v3", artV3.Artifact.URL, artV3.Artifact.CurrentVersion, origURL)
+	}
+	if w := doReq("pages.example.com", http.MethodGet, sitePath+"app.js", "", "", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "v3") {
+		t.Fatalf("public zip asset after v3 = %d %q", w.Code, w.Body.String())
+	}
+
+	// 4. Upload v4 in place via JSON pasted HTML with target_artifact_id.
+	d4Body, _ := json.Marshal(map[string]any{
+		"title":              "Release Notes v4",
+		"target_artifact_id": artV1.Artifact.ArtifactID,
+		"html":               "<!doctype html><html><body>Version 4 Pasted</body></html>",
+	})
+	d4 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts", tokA, "application/json", d4Body)
+	if d4.Code != http.StatusCreated {
+		t.Fatalf("v4 JSON draft = %d %s", d4.Code, d4.Body.String())
+	}
+	var d4Out artifactDraftDetailResponse
+	_ = json.Unmarshal(d4.Body.Bytes(), &d4Out)
+	p4Body, _ := json.Marshal(map[string]any{
+		"expected_revision": d4Out.Draft.Revision,
+		"content_sha256":    d4Out.Draft.ContentSHA256,
+		"confirmed":         true,
+	})
+	p4 := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+d4Out.Draft.DraftID+"/publish", tokA, "application/json", p4Body)
+	if p4.Code != http.StatusOK {
+		t.Fatalf("v4 publish = %d %s", p4.Code, p4.Body.String())
+	}
+	var artV4 artifactSingleResponse
+	_ = json.Unmarshal(p4.Body.Bytes(), &artV4)
+	if artV4.Artifact.URL != origURL || artV4.Artifact.CurrentVersion != 4 {
+		t.Fatalf("v4 url=%q ver=%d, want %q v4", artV4.Artifact.URL, artV4.Artifact.CurrentVersion, origURL)
+	}
+
+	// 5. Version history records owner-published entries and supports rollback to v1 under the same link.
+	vw := doReq("app.example.com", http.MethodGet, "/api/v1/artifacts/"+artV1.Artifact.ArtifactID+"/versions", tokA, "", nil)
+	if vw.Code != http.StatusOK {
+		t.Fatalf("versions = %d %s", vw.Code, vw.Body.String())
+	}
+	var vers artifactVersionsResponse
+	_ = json.Unmarshal(vw.Body.Bytes(), &vers)
+	if len(vers.Versions) != 4 {
+		t.Fatalf("versions len = %d, want 4", len(vers.Versions))
+	}
+	for _, v := range vers.Versions {
+		if v.ByKind != "owner" {
+			t.Fatalf("version %d by_kind = %q, want owner", v.Version, v.ByKind)
+		}
+	}
+	rbBody, _ := json.Marshal(map[string]any{"version": 1, "expected_revision": artV4.Artifact.Revision})
+	rb := doReq("app.example.com", http.MethodPost, "/api/v1/artifacts/"+artV1.Artifact.ArtifactID+"/restore", tokA, "application/json", rbBody)
+	if rb.Code != http.StatusOK {
+		t.Fatalf("restore v1 = %d %s", rb.Code, rb.Body.String())
+	}
+	var artV5 artifactSingleResponse
+	_ = json.Unmarshal(rb.Body.Bytes(), &artV5)
+	if artV5.Artifact.URL != origURL || artV5.Artifact.CurrentVersion != 5 {
+		t.Fatalf("v5 after restore url=%q ver=%d, want %q v5", artV5.Artifact.URL, artV5.Artifact.CurrentVersion, origURL)
+	}
+	if w := doReq("pages.example.com", http.MethodGet, sitePath, "", "", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Version 1") {
+		t.Fatalf("public site after restore = %d %q", w.Code, w.Body.String())
+	}
+
+	// 6. Cross-owner binary/JSON target_artifact_id MUST fail closed with 404 not_found.
+	if w := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+artV1.Artifact.ArtifactID, tokB, "text/html",
+		[]byte("<!doctype html><html><body>Hijack</body></html>")); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"not_found"`) {
+		t.Fatalf("cross-owner binary HTML target = %d %s, want 404 not_found", w.Code, w.Body.String())
+	}
+	if w := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+artV1.Artifact.ArtifactID, tokB, "application/zip", zipBytes); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"not_found"`) {
+		t.Fatalf("cross-owner binary ZIP target = %d %s, want 404 not_found", w.Code, w.Body.String())
+	}
+
+	// 7. Revoked target MUST fail immediately on binary HTML/ZIP/JSON draft creation with 409 not_active.
+	revBody, _ := json.Marshal(map[string]any{"expected_revision": artV5.Artifact.Revision})
+	if rw := doReq("app.example.com", http.MethodDelete, "/api/v1/artifacts/"+artV1.Artifact.ArtifactID, tokA, "application/json", revBody); rw.Code != http.StatusOK {
+		t.Fatalf("revoke = %d %s", rw.Code, rw.Body.String())
+	}
+	if w := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+artV1.Artifact.ArtifactID, tokA, "text/html",
+		[]byte("<!doctype html><html><body>After revoke</body></html>")); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"not_active"`) {
+		t.Fatalf("revoked target binary HTML = %d %s, want 409 not_active", w.Code, w.Body.String())
+	}
+	if w := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+artV1.Artifact.ArtifactID, tokA, "application/zip", zipBytes); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"not_active"`) {
+		t.Fatalf("revoked target binary ZIP = %d %s, want 409 not_active", w.Code, w.Body.String())
+	}
+
+	// 8. Expired target MUST also fail immediately with 409 not_active.
+	expAt := time.Now().UTC().Add(-time.Hour)
+	expDraft, err := store.CreateArtifactDraft(ctx, db.ArtifactDraftInput{
+		Issuer: issuer, OwnerSubject: subA.Subject, SourceKind: "owner_upload", Title: "Soon Expired",
+		NetworkLevel: artifactNetStandard, ManifestJSON: json.RawMessage(`[]`), ContentSHA256: "exp-sha",
+		TotalBytes: 1, FileCount: 0, ExpiresAt: time.Now().UTC().Add(time.Hour), Now: time.Now().UTC(),
+	}, 20)
+	if err != nil {
+		t.Fatalf("CreateArtifactDraft expired fixture: %v", err)
+	}
+	expArt, err := store.PublishArtifactDraft(ctx, db.ArtifactPublishInput{
+		DraftID: expDraft.DraftID, Issuer: issuer, OwnerSubject: subA.Subject,
+		ExpectedRevision: expDraft.Revision, ContentSHA256: expDraft.ContentSHA256,
+		TokenHash: "th_" + randomHex(8), TokenSealed: "sealed-exp", ExpiresAt: &expAt, ExpiresAtSet: true,
+		MaxActivePerUser: 50, MaxVersions: 20, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("PublishArtifactDraft expired fixture: %v", err)
+	}
+	if w := doReq("app.example.com", http.MethodPost, "/api/v1/artifact-drafts?target_artifact_id="+expArt.ArtifactID, tokA, "text/html",
+		[]byte("<!doctype html><html><body>After expire</body></html>")); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"not_active"`) {
+		t.Fatalf("expired target binary HTML = %d %s, want 409 not_active", w.Code, w.Body.String())
+	}
+}
+
+func TestArtifactsUnavailablePagesFaviconsAndNegotiation(t *testing.T) {
+	h := newTestHub(t)
+	h.cfg.PublicURL = "https://app.example.com"
+	h.cfg.Artifacts = &ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
+	handler := h.artifactsDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	// Browser requests on publish root, malformed links, and unknown/revoked tokens return the branded localized 404 HTML.
+	unknownTok, _, err := newArtifactToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		lang string
+		want string
+	}{
+		{"/", "en-US", "Link unavailable — Persona"},
+		{"/s/truncated", "zh-CN", "链接不存在或已失效"},
+		{"/s/" + unknownTok + "/", "ja-JP", "リンクは無効です — Persona"},
+		{"/p/" + unknownTok + "/", "en-US", "This link doesn&#39;t exist or is no longer available"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://pages.example.com"+tc.path, nil)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+		req.Header.Set("Accept-Language", tc.lang)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s status = %d, want 404", tc.path, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("%s Content-Type = %q, want text/html", tc.path, ct)
+		}
+		if !strings.Contains(w.Body.String(), tc.want) || !strings.Contains(w.Body.String(), `href="/favicon.ico"`) {
+			t.Fatalf("%s body missing %q or favicon: %s", tc.path, tc.want, w.Body.String())
+		}
+		if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'none'") || strings.Contains(csp, "unsafe-inline") {
+			t.Fatalf("%s unexpected unavailable CSP: %s", tc.path, csp)
+		}
+	}
+
+	// JSON requests, API paths on publish origin, and direct internal artifact paths on non-artifact hosts return JSON 404.
+	for _, tc := range []struct {
+		method string
+		url    string
+		accept string
+	}{
+		{http.MethodGet, "https://pages.example.com/", "application/json"},
+		{http.MethodGet, "https://pages.example.com/s/" + unknownTok + "/", "application/json"},
+		{http.MethodGet, "https://pages.example.com/api/v1/health", "text/html"},
+		{http.MethodPost, "https://pages.example.com/s/" + unknownTok + "/", "text/html"},
+		{http.MethodGet, "https://app.example.com/api/public/artifacts/site/" + unknownTok + "/", "text/html"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.url, nil)
+		req.Header.Set("Accept", tc.accept)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s %s = %d %q, want 404 JSON", tc.method, tc.url, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+
+	// Publish origin serves Persona favicons.
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/favicon.ico", "image/x-icon"},
+		{"/favicon-light.png", "image/png"},
+		{"/favicon-dark.png", "image/png"},
+	} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://pages.example.com"+tc.path, nil))
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != tc.ct || w.Body.Len() == 0 {
+			t.Fatalf("publish favicon %s: status=%d ct=%q len=%d", tc.path, w.Code, w.Header().Get("Content-Type"), w.Body.Len())
+		}
 	}
 }
 
