@@ -1,4 +1,12 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import type { JsonObject } from '../core/Domain';
+import {
+  ResolvedStartDefaults,
+  StartDefaultsPolicy,
+  parseStartDefaultsPolicy,
+  resolveStartDefaults,
+  startDefaultValueForPickerKind
+} from '../core/StartDefaults';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Tokens } from '../design/Tokens';
 import { AgentLaunchChoices, LaunchChoice, typedAgentDirectory } from '../models/AgentLaunchChoices';
@@ -16,6 +24,10 @@ export struct AgentStartPicker {
   @Param selected:string = '';
   @Param heading:string = '';
   @Param manual:boolean = false;
+  @Param directionId:string = '';
+  @Param projectSlug:string = '';
+  @Param startDefaultsPolicy: StartDefaultsPolicy | undefined = undefined;
+  @Param rawStartDefaults: JsonObject | undefined = undefined;
   @Local query:string = '';
   @Local address:string = '';
   @Local typingModel:boolean = false;
@@ -43,6 +55,37 @@ export struct AgentStartPicker {
     const term = this.query.trim().toLowerCase();
     return this.options.filter((o:LaunchChoice) => !term || (this.kind !== 'model' || !!o.id) &&
       [o.title,o.detail,o.description,o.id].concat(o.aliases).some((word:string) => word.toLowerCase().includes(term)));
+  }
+
+  @Computed get effectiveStartDefaults(): ResolvedStartDefaults {
+    const policy = this.startDefaultsPolicy || (this.rawStartDefaults ? parseStartDefaultsPolicy(this.rawStartDefaults) : undefined);
+    return resolveStartDefaults(policy, {
+      supervisor: '',
+      role: 'worker',
+      readonly: false,
+      direction: this.directionId,
+      project: this.projectSlug
+    });
+  }
+
+  private isMatchedDefaultOption(choice: LaunchChoice): boolean {
+    const matched = startDefaultValueForPickerKind(this.effectiveStartDefaults, this.kind);
+    return !!matched && !!choice.id && choice.id === matched;
+  }
+
+  private resolvedScopeBanner(): string {
+    const matched = startDefaultValueForPickerKind(this.effectiveStartDefaults, this.kind);
+    if (!matched || this.effectiveStartDefaults.scope === 'none') return '';
+    if (this.effectiveStartDefaults.scope === 'direction_project') {
+      return tr('start_defaults_scope_direction_project').replace('{value}', matched);
+    }
+    if (this.effectiveStartDefaults.scope === 'direction') {
+      return tr('start_defaults_scope_direction').replace('{value}', matched);
+    }
+    if (this.effectiveStartDefaults.scope === 'project') {
+      return tr('start_defaults_scope_project').replace('{value}', matched);
+    }
+    return tr('start_defaults_scope_global').replace('{value}', matched);
   }
   private canTypeModel():boolean { return this.kind === 'model' && this.manual && !this.choices.locked; }
   private openTypedModel():void {
@@ -117,7 +160,7 @@ export struct AgentStartPicker {
           space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
         }) {
           Text(o.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).minFontScale(Tokens.typeMinScale('cardTitle')).fontWeight(folder ? FontWeight.Normal : FontWeight.Medium).fontColor(folder ? Colors.link : Colors.ink).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          if (this.kind === 'model' && o.isDefault && o.id) Text(tr('admin_default'))
+          if ((this.kind === 'model' && o.isDefault && o.id) || this.isMatchedDefaultOption(o)) Text(tr('admin_default'))
             .fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
             .fontColor(Colors.link).padding({left:6,right:6,top:2,bottom:2})
             .backgroundColor(Colors.selection).borderRadius(Tokens.radiusCapsule)
@@ -220,6 +263,18 @@ export struct AgentStartPicker {
           }
           if (this.choices.path && !this.choices.directories.length) ListItem() { Text(tr('flow_folder_empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {
+          if (this.resolvedScopeBanner()) ListItem() {
+            Text(this.resolvedScopeBanner())
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.link)
+              .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+              .width('100%')
+              .backgroundColor(Colors.selection)
+              .borderRadius(Tokens.radiusControl)
+              .id('agent.picker.start_defaults_banner')
+          }
           if (this.choices.locked && this.kind === 'model') ListItem() { Text(this.choices.locked).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(12) }
           if (this.kind === 'model') {
             if (this.filtered.some((o:LaunchChoice) => !o.id)) ListItem() {

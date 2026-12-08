@@ -3,6 +3,13 @@ import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
 import { segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
+import type { JsonObject } from '../core/Domain';
+import {
+  isPiEffortSwitchingAllowed,
+  isPiSessionRow,
+  parseSessionEfforts,
+  sessionHasModelsCapability
+} from '../core/ComposerIdentity';
 import type {
   AssistantDefaultRule,
   AssistantEffectiveSetup,
@@ -129,6 +136,17 @@ export function sessionSnapshotFromRow(row: ResourceRow): AssistantSessionSnapsh
   };
 }
 
+function mapAssistantSwitchError(errObj: Record<string, Object>): string {
+  const userMessage = Wire.text(errObj, 'userMessage').trim();
+  if (userMessage) return userMessage;
+  const code = Wire.text(errObj, 'code').trim().toLowerCase();
+  if (code === 'busy') return 'pi_mode_busy';
+  if (code === 'not_running') return 'pi_session_not_running';
+  if (code === 'unsupported') return 'pi_mode_unsupported';
+  if (code === 'bad_request' || code === 'invalid_model' || code === 'invalid_effort') return 'pi_mode_invalid';
+  return mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), userMessage);
+}
+
 @ObservedV2
 export class AssistantModelSwitchController {
   @Trace loading: boolean = false;
@@ -146,6 +164,12 @@ export class AssistantModelSwitchController {
     source: 'running',
     picked: false
   };
+
+  @Trace sessionEfforts: string[] = [];
+  @Trace sessionPermissionMode: string = '';
+  @Trace sessionIsPi: boolean = false;
+  @Trace sessionHasModelsCap: boolean = false;
+  @Trace selectedEffort: string = '';
 
   @Trace inspectedLauncher: string = '';
   @Trace targetMachineId: string = '';
@@ -275,7 +299,13 @@ export class AssistantModelSwitchController {
       this.unavailableLaunchers = this.mainCatalogCache.unavailable;
 
       const snap = sessionSnapshotFromRow(row);
+      const rawSessionObj = data as Object as JsonObject;
+      this.sessionEfforts = parseSessionEfforts(rawSessionObj);
+      this.sessionPermissionMode = Wire.text(data, 'permission_mode').trim();
+      this.sessionIsPi = isPiSessionRow(rawSessionObj);
+      this.sessionHasModelsCap = sessionHasModelsCapability(rawSessionObj);
       this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, rule, this.superviseCatalogCache);
+      this.selectedEffort = this.effectiveSetup.effort || snap.effort;
 
       const savedLauncher = snap.pick?.launcher || '';
       this.missingSavedLauncher = savedLauncher && !this.launchers.some((l: AssistantLauncherOption) => l.name === savedLauncher)
@@ -300,7 +330,7 @@ export class AssistantModelSwitchController {
     } catch (e) {
       if (seq !== this.sequence) return;
       const errObj = e as Object as Record<string, Object>;
-      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      this.error = mapAssistantSwitchError(errObj);
     } finally {
       if (seq === this.sequence) this.loading = false;
     }
@@ -389,6 +419,46 @@ export class AssistantModelSwitchController {
   selectedModelIdFor(launcherName: string): string | undefined {
     const option = this.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
     return selectedModelForLauncher(this.effectiveSetup, launcherName, this.aliases, option?.model || '');
+  }
+
+  activeEffortsForSheet(): string[] {
+    const selectedId = this.selectedModelIdFor(this.inspectedLauncher);
+    const chosen = selectedId !== undefined
+      ? this.models.find((m: AssistantModelOption) => (m.isDefault ? selectedId === '' : m.id === selectedId))
+      : this.models.find((m: AssistantModelOption) => m.isDefault);
+    if (chosen && chosen.efforts.length > 0) return chosen.efforts;
+    const launcher = (this.inspectedLauncher || '').trim().toLowerCase();
+    if (this.sessionIsPi || launcher === 'pi' || launcher.startsWith('execution:pi:')) {
+      return this.sessionEfforts;
+    }
+    return [];
+  }
+
+  currentEffortForSheet(): string {
+    return this.effectiveSetup.effort || this.selectedEffort || '';
+  }
+
+  canSwitchEffortOnRow(row: ResourceRow): boolean {
+    const raw = row.data() as Object as JsonObject;
+    const launcher = (this.inspectedLauncher || '').trim().toLowerCase();
+    if (!isPiSessionRow(raw) && launcher !== 'pi' && !launcher.startsWith('execution:pi:')) return true;
+    if (isPiSessionRow(raw)) {
+      return isPiEffortSwitchingAllowed(raw, Wire.text(row.data(), 'permission_mode'));
+    }
+    return true;
+  }
+
+  async chooseEffort(client: ClientModel, row: ResourceRow, effort: string): Promise<boolean> {
+    if (this.saving) return false;
+    if (!this.canSwitchEffortOnRow(row)) {
+      this.error = 'pi_effort_default_mode_required';
+      return false;
+    }
+    const cleanEffort = (effort || '').trim();
+    const activeModel = this.selectedModelIdFor(this.inspectedLauncher) || '';
+    const saved = await this.chooseModelOrStageSwitch(client, row, this.inspectedLauncher, activeModel, cleanEffort);
+    if (saved) this.selectedEffort = cleanEffort;
+    return saved;
   }
 
   isOtherEngineLauncher(row: ResourceRow, option: AssistantLauncherOption): boolean {
@@ -538,13 +608,14 @@ export class AssistantModelSwitchController {
         channel: Wire.text(pick, 'channel', effectiveChannel)
       };
       this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, this.defaultRule, this.superviseCatalogCache);
+      this.selectedEffort = this.effectiveSetup.effort || Wire.text(pick, 'effort', effort);
       this.missingSavedLauncher = '';
       this.notice = 'assistant_model_picked_notice';
       await client.refresh();
       return true;
     } catch (e) {
       const errObj = e as Object as Record<string, Object>;
-      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      this.error = mapAssistantSwitchError(errObj);
       return false;
     } finally {
       this.saving = false;
@@ -571,6 +642,7 @@ export class AssistantModelSwitchController {
       const snap = sessionSnapshotFromRow(row);
       snap.pick = undefined;
       this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, this.defaultRule, this.superviseCatalogCache);
+      this.selectedEffort = this.effectiveSetup.effort;
       this.missingSavedLauncher = '';
       this.notice = 'assistant_model_picked_notice';
       await client.refresh();
