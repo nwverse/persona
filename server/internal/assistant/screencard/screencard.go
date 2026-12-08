@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -54,6 +56,8 @@ func WithHeld(d *screen.Dialog, sent *dialogwire.HeldSend, l i18n.Lang) *screen.
 	if sent != nil {
 		d.Held.HeldSend = *sent
 		d.Detail = cmp.Or(strings.TrimSpace(sent.Text), d.Detail)
+	} else {
+		d.Detail = heldShown(d.Detail)
 	}
 	d.Header = i18n.T(l, "assistant-screen_cards.held_header")
 	d.Question = i18n.T(l, "assistant-screen_cards.held_title_unknown")
@@ -82,4 +86,21 @@ func HeldAnswer(d *screen.Dialog, option, text string, keys []string) error {
 		return errors.New("a held message is only delivered or declined here, or handed back to the computer")
 	}
 	return nil
+}
+
+// heldCutRE is the row Claude Code puts under a held message it shows only the start of: "…[7 lines, 683 chars total
+// — expand to review before approving]".
+var heldCutRE = lazyre.New(`(?m)^\s*…\[[^\]\n]*\bchars total\b[^\]\n]*\]\s*$`)
+
+// heldShown is a held message as the dialog shows it (detail), as its card shows it when the node that sent it kept
+// nothing (#25941): without Persona's head, which is for the model (prompts.PeerShownBody, any language; a screen that
+// shows only the head leaves nothing), and with Claude Code's cut row as "…". The sender a relay head names is text of
+// the message and is not taken for the sender.
+func heldShown(detail string) string {
+	cut := heldCutRE.MatchString(detail)
+	body, _ := prompts.PeerShownBody(strings.TrimSpace(heldCutRE.ReplaceAllString(detail, "")))
+	if cut && body != "" {
+		return body + "…"
+	}
+	return body
 }

@@ -86,8 +86,14 @@ func TestHeldCard(t *testing.T) {
 			t.Fatalf("%s: options %+v", l, d.Options)
 		}
 		unknown := WithHeld(Dialog(text, "noderev00002", l), nil, l)
-		if unknown.Detail != plain.Detail || unknown.Held.From != "" || unknown.Question != i18n.T(l, "assistant-screen_cards.held_title_unknown") {
+		if unknown.Held.From != "" || unknown.Question != i18n.T(l, "assistant-screen_cards.held_title_unknown") || unknown.Rev != plain.Rev {
 			t.Fatalf("%s: nothing kept: %+v", l, unknown)
+		}
+		// Nothing kept: the screen's rows without Persona's head for the model, nor the name it carries (message text,
+		// not a sender), nor Claude Code's cut row (#25941).
+		const want = "Pause the database migration you are running now and wait until I confirm the backup is done (about 20 more…"
+		if unknown.Detail != want {
+			t.Fatalf("%s: nothing kept, detail %q", l, unknown.Detail)
 		}
 	}
 	other := fixture(t, "claude-2.1.312-trust-162.txt")

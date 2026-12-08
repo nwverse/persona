@@ -11115,7 +11115,8 @@ if os.environ.get("MOCK_SCREEN_HELD") in ("before", "after", "unknown", "nokeys"
             for _k in ("from", "from_runtime", "from_session", "text"):
                 _held["held"].pop(_k, None)
             _held["question"] = "电脑上的 Claude 扣下了一条消息"
-            _held["detail"] = _held_screen.split("Message body (this is what will be delivered):\n", 1)[1].split("\n\n ❯", 1)[0].strip()
+            # what the hub shows of the screen's rows (screencard.heldShown): Persona's head and Claude Code's cut row out
+            _held["detail"] = "Pause the database migration you are running now and wait until I confirm the backup is done (about 20 more…"
         if os.environ["MOCK_SCREEN_HELD"] == "nokeys":
             _held["held"].pop("deliver", None)
             _held["held"].pop("deny", None)
