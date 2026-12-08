@@ -18,12 +18,12 @@ import { LazyFileCards } from "./LazyFileCards";
 import { MessageActions } from "./MessageActions";
 import { QuoteStack } from "./Quote";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
-import { PathText } from "../../ui/PathLinks";
+import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { FoldedReport, isHandbackText } from "./FoldedReport";
 import { useFullText } from "./FullText";
 import { t } from "../../i18n";
 
-export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string; sid: string }) {
+export function MergedBubble({ msg, mid, sid, lineId }: { msg: UserMessage; mid: string; sid: string; lineId?: string }) {
   const parts = msg.parts ?? [msg.text];
   const rawTexts = msg.rawInput?.filter((item) => item.kind === "text") ?? [];
   const canMapParts = rawTexts.length === parts.length;
@@ -37,12 +37,12 @@ export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string;
       <MessagePictures items={msg.images} mid={mid} sid={sid} />
       {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
       {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-      <MessageActions text={parts.join("\n\n")} loadFull={loadFull} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} className="max-w-full">
+      <MessageActions text={parts.join("\n\n")} loadFull={loadFull} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} pinSource={mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined} className="max-w-full">
         <div className="flex max-w-full flex-col gap-2 rounded-[14px] bg-user-bubble px-3.5 py-2 text-[length:var(--chat-secondary)] leading-[1.55] text-ink" title={clock(msg.ts)} aria-label={t("chat-messages.message_count", { count: parts.length })}>
           {parts.map((part, i) => (
             <div key={i} className="flex flex-col gap-2">
               {i > 0 && <span aria-hidden className="mx-auto h-[2px] w-6 rounded-full bg-ink/20" />}
-              <MergedPart text={part} item={canMapParts ? rawTexts[i] : undefined} mid={mid} sid={sid} />
+              <MergedPart text={part} item={canMapParts ? rawTexts[i] : undefined} mid={mid} sid={sid} images={msg.images} />
             </div>
           ))}
         </div>
@@ -53,17 +53,17 @@ export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string;
 }
 
 /** One of the merged messages; one sent with "Quote" starts with its quote card (Quote.tsx). */
-function MergedPart({ text, item, mid, sid }: { text: string; item?: Item; mid: string; sid: string }) {
+function MergedPart({ text, item, mid, sid, images }: { text: string; item?: Item; mid: string; sid: string; images: Item[] }) {
   const full = useFullText(item, mid, sid);
   const resolved = full.loaded && full.text ? parseUserText(full.text).text : full.more ? withoutCutMark(text) : text;
   const split = splitQuotes(resolved);
   const words = split ? split.rest : resolved;
   return (
     <>
-      {split && <QuoteStack blocks={split.quotes} mid={mid} sid={sid} />}
+      {split && <QuoteStack blocks={split.quotes} mid={mid} sid={sid} images={item && images} imageOwner={item?.id} />}
       {words && (
         <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-          <PathText text={words} mid={mid} cwd={getSession(mid, sid)?.cwd} />
+          <PathTextOnDemand text={words} mid={mid} cwd={getSession(mid, sid)?.cwd} />
         </span>
       )}
       {full.more}

@@ -1,4 +1,25 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import {
+  TURN_CHANGES_SETTINGS_PATH,
+  buildTurnChangesSettingsPayload,
+  canShowTurnChangesCard,
+  isTurnChangesUnsupportedStatus,
+  parseTurnChangesSettings
+} from '../core/TurnChanges';
+import {
+  BOTMUX_DISPLAY_MODE_KEY,
+  normalizeBotmuxDisplayMode,
+  parseAgentsDisplaySettings
+} from '../core/BotmuxSettings';
+import {
+  CONVERSATION_ORDER_UNSUPPORTED,
+  ConversationOrderCoordinator,
+  afterConversationMove,
+  afterConversationStep,
+  moveConversationIndices,
+  parseConversationOrder,
+  sortByConversationOrder
+} from '../core/ConversationOrder';
 import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import {
   emptyColdStartMetrics,
@@ -7,14 +28,14 @@ import {
   formatColdStartMetricsSummary
 } from './ClientBootstrap';
 import type { ColdStartMetrics } from './ClientBootstrap';
-import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
+import type { BotmuxAttachmentMeta, BotmuxDisplayMode, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
 import type { MentionContextPayload } from '../core/MentionMenu';
 import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
-import { liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
+import { extractAssistantReplyFiles, liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
 import type { ConversationRecapItem } from './Wire';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AssistantViewModel } from './AssistantView';
@@ -66,7 +87,8 @@ import {
 import type { DelegatedAnswer, DelegatedQuestion } from '../core/DelegateDecisions';
 import { answeredViaToWire, parseAnsweredVia } from '../core/SupervisionFleet';
 import { ChatAttachments } from './ChatAttachments';
-import { AgentAttentionCard, agentAttentionCards, waitingAgentBadge } from './AgentAttention';
+import { AgentAttentionCard, agentAttentionCards, assistantQuestionEvidenceRows, waitingAgentBadge } from './AgentAttention';
+import type { AssistantQuestionEvidenceRow } from './AgentAttention';
 import type { PreparedAttachmentSend } from './ChatAttachments';
 import { nativeNotifications } from '../platform/NativeNotifications';
 import { nativeLiveView } from '../platform/NativeLiveView';
@@ -82,7 +104,13 @@ import { LocalStore } from '../platform/LocalStore';
 import { sessionRelations, SessionRelations, unavailableSessionSources } from './SessionRelations';
 import { SessionArchive } from './SessionArchive';
 import { HubRepository, segment } from './HubRepository';
-import { groupUserImages } from '../core/MessageImageGallery';
+import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
+import { parseAssistantActionSource } from '../core/CardReplyPlace';
+import type { CardReplyParsed } from '../core/CardReplyPlace';
+import { extractSideRequest } from '../core/SideRequest';
+import type { SideRequestExtraction } from '../core/SideRequest';
+import { OwnSendsBook, filterWithdrawnItems, restorableTextForOwnSend, withdrawnClientMsgIds, withdrawnClientMsgIdSet } from '../core/WithdrawnMessages';
+import type { WithdrawnPendingRef } from '../core/WithdrawnMessages';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
@@ -91,12 +119,26 @@ import { TranscriptModel } from './TranscriptModel';
 import type { TranscriptLoadState } from './TranscriptModel';
 import type { ItemsErrorKind } from '../core/ItemsLoadRecovery';
 import { Pairing, PairingTarget } from '../platform/Pairing';
-import { CENTER_GRACE_MS, CENTER_RECHECK_MS, canonicalUrlKey, isPrivateOrLanHost } from '../core/MeshPairing';
+import type { NetBearerKind } from '../platform/NativeNetResilience';
+import {
+  CENTER_RECHECK_MS,
+  buildMeshRouteCandidates,
+  canonicalUrlKey,
+  candidateTlsPin,
+  isAllowedAltAddress,
+  isPrivateOrLanHost,
+  normalizeAltCandidateUrl,
+  resolveHelloHubIdentity
+} from '../core/MeshPairing';
+import type { MeshRouteCandidate } from '../core/MeshPairing';
+import { HubRoutePreferences } from '../core/HubRoutePreferences';
+import type { HubRouteTransport } from '../core/HubRoutePreferences';
+import type { RouteMeasurement } from '../core/HubRouteSelection';
 import { ConversationPlanReplay } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { isAgentInput, recordedDuration } from '../core/AgentEvents';
 import { scopeKey, sessionCapabilities, projectToolTurn, TranscriptReducer, projectTranscriptRows, transcriptRecord, displayQuestionReply } from '../core/Domain';
-import type { SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import type { TranscriptProjectionMemory, TranscriptDisplayRow, SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
 import { extractPublishedModules, isRecordingModuleAllowed, parseStoredHubModules, serializeStoredHubModules } from '../core/XiaoYiActions';
 import { LARK_MODULE_FEATURE, MAIL_MODULE_FEATURE, hasRegisteredPushRoute, isHubModuleAllowed, parseHiddenHubPages } from '../core/HubModules';
 import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
@@ -186,6 +228,22 @@ import type { ConfidentialVaultStatus } from '../platform/ConfidentialVault';
 import type { LocalRagAnswer, LocalRagCitation, VisualSearchHit } from '../core/LocalRagEngine';
 import { nativePushKit } from '../platform/NativePushKit';
 import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
+
+export interface UndeliveredBackgroundTask {
+  readonly description: string;
+  readonly startedAtMs: number | null;
+}
+
+export interface HeldBlockerMeta {
+  readonly blocker: string;
+  readonly tasks: readonly UndeliveredBackgroundTask[];
+  readonly totalCount: number;
+}
+
+export interface ActiveBackgroundBlockedHeld {
+  readonly message: ChatMessage;
+  readonly blocker: HeldBlockerMeta;
+}
 
 export interface LocalAiDiagnosticsSnapshot {
   readonly ai: LocalAiDiagnostics;
@@ -414,6 +472,7 @@ export class ClientModel {
     const root = this.directoryParent || this;
     if (root.profile.id === id) {
       root.stopReconnect(); root.reconnectAttempt = 0; root.generation++; root.selectionGeneration++; root.connected = false;
+      root.closePendingRoute();
       root.transcript?.clearLive(); root.transcript?.pauseAutoRetry(); root.clearPendingDecisions();
       root.ssh.stop(); root.repository?.close(); root.repository = undefined;
       root.releaseTerminal();
@@ -454,6 +513,27 @@ export class ClientModel {
   @Trace agentsDisplaySaving: boolean = false;
   hideAgentIntroducedUnreadSaving: boolean = false;
   private agentsDisplayRevision: number = 0;
+  @Trace showBotmux: boolean = true;
+  @Trace showBotmuxSupported: boolean = false;
+  @Trace botmuxOwnerUnionId: string | undefined = undefined;
+  @Trace botmuxDisplayMode: BotmuxDisplayMode = 'decode';
+  @Trace turnChangesShown: boolean | null = null;
+  @Trace turnChangesConfigured: boolean = false;
+  @Trace turnChangesCanWrite: boolean = false;
+  @Trace turnChangesUnsupported: boolean = false;
+  @Trace turnChangesSaving: boolean = false;
+  @Trace turnChangesError: string = '';
+  private turnChangesRevision: number = 0;
+  private turnChangesPendingWrite: boolean | undefined = undefined;
+  @Trace conversationOrder: string[] = [];
+  private savedConversationOrder: string[] = [];
+  private conversationArrange: ConversationOrderCoordinator = new ConversationOrderCoordinator();
+  private botmuxDisplayModeRevision: number = 0;
+  private initialSessionsListHydrated: boolean = false;
+  private initialHydratedKey: string = '';
+  private refreshStartedWithSessionsList: boolean = false;
+  private helloHydrationKey: string = '';
+  private helloHydrationPromise: Promise<void> | undefined = undefined;
   @Trace nextSuggestionsValue: boolean | null = null;
   @Trace nextSuggestionsLoaded: boolean = false;
   @Trace nextSuggestionsSaving: boolean = false;
@@ -668,6 +748,7 @@ export class ClientModel {
     if (!saved || this.forgettingProfiles.has(saved.id) || this.cleanupProfiles.has(saved.id)) return false;
     const profile = new HubProfile(saved.id, saved.name, saved.baseUrl);
     profile.addresses = saved.addresses.slice();
+    profile.manualAddressOrder = saved.manualAddressOrder;
     profile.viaAddresses = (saved.viaAddresses || []).slice();
     profile.hubId = saved.hubId;
     profile.pin = saved.pin;
@@ -780,7 +861,7 @@ export class ClientModel {
    */
   @Trace pushRegistered: boolean = false;
   @Trace networkOnline: boolean = true;
-  @Trace networkBearer: string = '';
+  @Trace networkBearer: NetBearerKind | '' = '';
   setPushRouteRegistered(registered: boolean): void {
     this.pushRegistered = registered;
     for (const view of this.views.values()) view.setPushRouteRegistered(registered);
@@ -839,7 +920,22 @@ export class ClientModel {
   @Trace directoryMachines: ResourceRow[] = [];
   @Trace directoryLoading: boolean = false;
   @Trace directoryUnavailable: number = 0;
+  @Trace directoryUnavailableHubs: ResourceRow[] = [];
   @Trace directoryReady: boolean = false;
+  @Trace withdrawnNoticeId: string = '';
+  @Trace withdrawnNoticeText: string = '';
+  @Trace withdrawnRestoreImages: string[] = [];
+  @Trace stoppingBackgroundKey: string = '';
+  @Trace stopBackgroundErrorTarget: string = '';
+  @Trace stopBackgroundErrorMessage: string = '';
+  private readonly ownSends: OwnSendsBook = new OwnSendsBook();
+  private ownSendsLoadedScope: string = '';
+  private ownSendsLoadTask: Promise<void> | undefined;
+  private withdrawnRestoreChain: Promise<void> | undefined;
+  private messageSideRequests: Map<string, SideRequestExtraction> = new Map<string, SideRequestExtraction>();
+  private messageCardReplies: Map<string, CardReplyParsed> = new Map<string, CardReplyParsed>();
+  private heldBlockerCache: Map<string, HeldBlockerMeta> = new Map<string, HeldBlockerMeta>();
+  private continuingNewChatTarget: string = '';
   private directoryTask: Promise<void> | undefined;
   private directoryOwner: string = '';
   private directoryParent: ClientModel | undefined;
@@ -1190,7 +1286,7 @@ export class ClientModel {
   @Trace itemsRetrying: boolean = false;
   @Trace itemsAutoRetryPending: boolean = false;
   @Trace tailBranches: TailBranchSummary[] = [];
-  viewerRole: ViewerRole = 'full';
+  @Trace viewerRole: ViewerRole = 'full';
   private revisionHistory: string = '';
   private publishedBranchSource?: readonly TailBranchSummary[];
   @Trace chatHistoryLoading: boolean = false;
@@ -1198,6 +1294,9 @@ export class ClientModel {
   private transcriptKey: string = '';
   private revisionItems: TranscriptItem[] = [];
   private publishedSource?: readonly TranscriptItem[];
+  private messageProjectionScope: string = '';
+  private exchangeProjection?: TranscriptProjectionMemory;
+  private projectedMessages?: WeakMap<TranscriptDisplayRow, ChatMessage>;
   private publishedRunning: boolean = false;
   private revisionItemsVersion: number = 0;
   get transcriptVersion(): number { return this.revisionItemsVersion; }
@@ -1355,10 +1454,11 @@ export class ClientModel {
       view = new ClientModel(); view.detached = true; view.local = this.local; view.vault = this.vault; view.context = this.context;
       if (this.context) view.ssh.initialize(this.context);
       view.ready = this.ready; view.foreground = this.foreground; view.appearance = this.appearance; view.style = this.style; view.alerts = false;
+      view.networkOnline = this.networkOnline; view.networkBearer = this.networkBearer;
       view.profiles = this.profiles.slice(); view.directoryParent = this; this.views.set(key, view);
     }
     const profile = new HubProfile(source.id, source.name, source.baseUrl);
-    profile.addresses = source.addresses.slice(); profile.viaAddresses = (source.viaAddresses || []).slice(); profile.hubId = source.hubId; profile.pin = source.pin; profile.manager = manager;
+    profile.addresses = source.addresses.slice(); profile.manualAddressOrder = source.manualAddressOrder; profile.viaAddresses = (source.viaAddresses || []).slice(); profile.hubId = source.hubId; profile.pin = source.pin; profile.manager = manager;
     await view.selectProfile(profile, true);
     this.publishDirectory();
     if (!this.owns(generation, scope) || this.forgettingProfiles.has(source.id) || view.retired || !view.connected) throw new Error(view.error || 'request_updated');
@@ -1411,6 +1511,19 @@ export class ClientModel {
   }
   private async loadDirectory(generation: number, scope: string): Promise<void> {
     this.directoryLoading = true; let unavailable = 0;
+    const failedHubs: ResourceRow[] = [];
+    const seenFailedProfileIds = new Set<string>();
+    const noteUnavailable = (profile: HubProfile): void => {
+      unavailable++;
+      if (!seenFailedProfileIds.has(profile.id)) {
+        seenFailedProfileIds.add(profile.id);
+        const errRow = new ResourceRow();
+        errRow.id = profile.id;
+        errRow.title = this.workspaceName(profile);
+        errRow.detail = 'directory_partly_unavailable';
+        failedHubs.push(errRow);
+      }
+    };
     const profiles = this.profiles.slice();
     try {
       for (const profile of profiles) {
@@ -1418,19 +1531,19 @@ export class ClientModel {
         if (this.forgettingProfiles.has(profile.id)) continue;
         const target = new ResourceRow(); target.group = profile.id; target.manager = profile.manager;
         let view: ClientModel;
-        try { view = await this.viewFor(target); if (view.connected) await view.refresh(); else unavailable++; }
-        catch (_) { unavailable++; continue; }
+        try { view = await this.viewFor(target); if (view.connected) await view.refresh(); else noteUnavailable(profile); }
+        catch (_) { noteUnavailable(profile); continue; }
         if (!this.owns(generation, scope)) return;
         const managers = view.managers.slice();
         for (const manager of managers) {
           if (!this.owns(generation, scope)) return;
           if (manager.id === view.profile.manager) continue;
           const scoped = new ResourceRow(); scoped.group = profile.id; scoped.manager = manager.id;
-          try { const child = await this.viewFor(scoped); if (child.connected) await child.refresh(); else unavailable++; } catch (_) { unavailable++; }
+          try { const child = await this.viewFor(scoped); if (child.connected) await child.refresh(); else noteUnavailable(profile); } catch (_) { noteUnavailable(profile); }
         }
       }
     } finally {
-      if (this.owns(generation, scope)) { this.directoryLoading = false; this.directoryUnavailable = unavailable; this.directoryReady = true; this.publishDirectory(); }
+      if (this.owns(generation, scope)) { this.directoryLoading = false; this.directoryUnavailable = unavailable; this.directoryUnavailableHubs = failedHubs; this.directoryReady = true; this.publishDirectory(); }
     }
   }
   private directoryCopies = new WeakMap<ResourceRow, DirectoryCopy>();
@@ -1451,7 +1564,7 @@ export class ClientModel {
     const views: ClientModel[] = [this]; for (const view of this.views.values()) views.push(view);
     for (const view of views) {
       if (view.retired || !profiles.has(view.profile.id) || this.forgettingProfiles.has(view.profile.id)) continue;
-      for (const row of view.sessions) { const entry = this.directoryRow(row, view); if (!entry.assistant) sessions.set(entry.key, entry.row); }
+      for (const row of view.sessions) { if (Wire.bool(row.data(), 'deleted')) continue; const entry = this.directoryRow(row, view); if (!entry.assistant) sessions.set(entry.key, entry.row); }
       for (const row of view.machines) { const entry = this.directoryRow(row, view); machines.set(entry.key, entry.row); }
     }
     this.directorySessions = ResourceRow.reconcile(this.directorySessions, Array.from(sessions.values()));
@@ -1529,24 +1642,49 @@ export class ClientModel {
   private reconnectPaused: boolean = false;
   private centerRecheckTimer: number = -1;
   private centerRechecking: boolean = false;
+  private routeCheckRevision: number = 0;
+  private networkRouteRevision: number = 0;
+  private routePreferences = new HubRoutePreferences();
+  private routeProfileKey: string = '';
+  private activeRouteProxied: boolean = false;
+  private cancelPendingRoute: (() => void) | undefined;
   private syncedGeneration: number = -1;
   private savedSnapshotStamp: string = '';
   activeRouteUrl(): string { return this.activeUrl || this.profile.baseUrl; }
   isUsingViaRoute(): boolean { return this.activeRouteVia; }
-  private stopCenterRecheck(): void {
+  private clearCenterRecheckTimer(): void {
     if (this.centerRecheckTimer !== -1) {
       clearTimeout(this.centerRecheckTimer);
       this.centerRecheckTimer = -1;
     }
   }
+  private stopCenterRecheck(): void {
+    this.clearCenterRecheckTimer();
+    this.routeCheckRevision++;
+    this.routePreferences.resetRecheck();
+  }
+  private routeTransport(): HubRouteTransport {
+    const bearer = this.networkBearer;
+    return bearer === 'wifi' || bearer === 'cellular' || bearer === 'ethernet' ? bearer : 'other';
+  }
+  private routeCandidates(profile: HubProfile): MeshRouteCandidate[] {
+    const via = profile.hubId ? profile.viaAddresses || [] : [];
+    const alternate = profile.hubId && (profile.pin || via.length > 0) ? profile.addresses : [];
+    return buildMeshRouteCandidates(profile.baseUrl, alternate, via, profile.pin, profile.manualAddressOrder);
+  }
+  private canRecheckRoutes(): boolean {
+    return this.foreground && this.networkOnline && !this.demo && !this.retired && this.connected &&
+      !this.activeRouteProxied && !!this.profile.hubId && !this.profile.manualAddressOrder &&
+      ((!!this.profile.pin && this.profile.addresses.length > 0) || (this.profile.viaAddresses || []).length > 0) &&
+      !(this.ssh.configuration?.enabled && this.ssh.configuration?.routePolicy === 'always');
+  }
   private scheduleCenterRecheck(): void {
-    this.stopCenterRecheck();
-    if (!this.foreground || this.demo || this.retired || !this.connected || !this.activeRouteVia || !this.profile.id) return;
-    if (this.ssh.configuration?.enabled && this.ssh.configuration?.routePolicy === 'always') return;
+    this.clearCenterRecheckTimer();
+    if (!this.canRecheckRoutes()) return;
     const generation = this.generation, scope = this.scope();
     this.centerRecheckTimer = setTimeout(() => {
       this.centerRecheckTimer = -1;
-      if (this.foreground && this.owns(generation, scope) && this.connected && this.activeRouteVia) {
+      if (this.owns(generation, scope)) {
         this.recheckPreferredRoute().catch(() => {});
       }
     }, CENTER_RECHECK_MS);
@@ -1554,53 +1692,90 @@ export class ClientModel {
   private hasInFlightRouteWrites(): boolean {
     return this.hasLocalSendInFlight() ||
       this.navigationSaving ||
-      this.unresolvedWrites.some((record: MutationRecord) => record.state === 'pending');
+      this.unresolvedWrites.some((record: MutationRecord) => record.state === 'pending') ||
+      Array.from(this.sideViews.values()).some((view: ClientModel): boolean => !view.retired && view.hasInFlightRouteWrites());
   }
   async recheckPreferredRoute(): Promise<boolean> {
-    if (!this.foreground || this.demo || this.retired || !this.connected || !this.activeRouteVia || this.centerRechecking || !this.profile.id) return false;
-    if (this.ssh.configuration?.enabled && this.ssh.configuration?.routePolicy === 'always') return false;
-    if (this.cleanupProfiles.has(this.profile.id) || this.pairingProfiles.size > 0) return false;
-    if (this.hasInFlightRouteWrites()) {
+    if (!this.canRecheckRoutes() || this.centerRechecking) return false;
+    if (this.cleanupProfiles.has(this.profile.id) || this.pairingProfiles.size > 0 || this.hasInFlightRouteWrites()) {
+      this.routePreferences.resetRecheck();
       this.scheduleCenterRecheck();
       return false;
     }
     const generation = this.generation, scope = this.scope(), targetProfile = this.profile;
-    const current = (): boolean => this.owns(generation, scope) && this.foreground && this.connected && this.activeRouteVia;
+    const revision = this.routeCheckRevision, transport = this.routeTransport();
+    const active = canonicalUrlKey(this.activeRouteUrl());
+    const current = (): boolean => this.owns(generation, scope) && this.canRecheckRoutes() &&
+      this.routeCheckRevision === revision && this.profile === targetProfile;
     this.centerRechecking = true;
-    let switched = false;
+    let challenger: MeshRouteCandidate | undefined;
     try {
+      const candidates = this.routeCandidates(targetProfile);
+      if (candidates.length < 2 || !candidates.some((candidate: MeshRouteCandidate): boolean => canonicalUrlKey(candidate.url) === active)) return false;
       let access: HubAccess | undefined;
-      if (this.vault && targetProfile.id) {
-        try { await this.vault.get(targetProfile.id, (value: HubAccess | undefined): void => { access = value; }); } catch (_) {}
-      }
-      if (!current() || this.hasInFlightRouteWrites()) return false;
-      if (typeof Pairing.reachableRoute === 'function') {
-        await Pairing.reachableRoute(
-          targetProfile.baseUrl,
-          targetProfile.addresses,
-          [],
-          targetProfile.hubId,
-          targetProfile.pin,
-          current,
-          access,
-          true,
-          CENTER_GRACE_MS
-        );
-      } else {
-        await Pairing.reachable(targetProfile.baseUrl, targetProfile.addresses, targetProfile.hubId, targetProfile.pin, current, access, true);
-      }
-      if (!current() || this.hasInFlightRouteWrites()) return false;
-      switched = true;
-      await this.selectProfile(targetProfile, true);
-      return true;
+      const token = await this.vault?.get(targetProfile.id, (value: HubAccess | undefined): void => { access = value; });
+      if (!current() || this.hasInFlightRouteWrites() || !token) return false;
+      const attempts = await Pairing.measureRoutes(candidates, targetProfile.hubId, current, access);
+      if (!current()) return false;
+      if (this.hasInFlightRouteWrites()) { this.routePreferences.resetRecheck(); return false; }
+      const key = this.routePreferences.recheck(transport, active, this.routeSamples(attempts));
+      challenger = candidates.find((route: MeshRouteCandidate): boolean => canonicalUrlKey(route.url) === key);
+      if (!challenger) return false;
+      return await this.handoffRoute(challenger, token, access, transport, current);
     } catch (_) {
+      if (current()) {
+        if (challenger) this.routePreferences.defer(transport, canonicalUrlKey(challenger.url));
+        this.routePreferences.resetRecheck();
+      }
       return false;
     } finally {
       this.centerRechecking = false;
-      if (!switched && this.foreground && this.owns(generation, scope) && this.connected && this.activeRouteVia) {
-        this.scheduleCenterRecheck();
-      }
+      if (current()) this.scheduleCenterRecheck();
     }
+  }
+  private handoffRoute(route: MeshRouteCandidate, token: string, access: HubAccess | undefined,
+    transport: HubRouteTransport, current: () => boolean): Promise<boolean> {
+    const repository = this.repository;
+    if (!repository) return Promise.resolve(false);
+    const profile = this.profile, scope = this.scope(), key = canonicalUrlKey(route.url);
+    const generation = this.generation;
+    let installed = false;
+    const config = new EndpointConfig(route.url, profile.hubId, token, route.pin, profile.manager, [], undefined, access);
+    const replacement = new HubTransport(config);
+    // Publish the verified WebSocket itself, while the old route can still serve requests.
+    return this.connectHubSocket(replacement, profile.hubId, (): boolean =>
+      this.owns(generation, scope) && this.repository === repository && (!installed || repository.transport === replacement),
+      (): boolean => {
+        if (!current() || this.repository !== repository || this.cleanupProfiles.has(profile.id) ||
+          this.pairingProfiles.size > 0 || this.hasInFlightRouteWrites()) {
+          if (current()) this.routePreferences.resetRecheck();
+          return false;
+        }
+        installed = true;
+        repository.replaceTransport(replacement);
+        this.clearPendingDecisions();
+        this.releaseTerminal();
+        this.transcript?.clearLive();
+        this.activeUrl = route.url;
+        this.activeRouteVia = route.isVia;
+        this.routePreferences.prefer(transport, key);
+        for (const view of this.sideViews) {
+          if (!view.retired && view.repository === repository) {
+            view.transcript?.clearLive();
+            view.resumeSocketChat(true);
+          }
+        }
+        return true;
+      }, (_error: Error): void => {
+        if (current()) this.routePreferences.defer(transport, key);
+      });
+  }
+  private routeSamples(attempts: RouteMeasurement<PairingTarget>[]): Map<string, number> {
+    const samples = new Map<string, number>();
+    for (const attempt of attempts) {
+      if (attempt.ok) samples.set(canonicalUrlKey(attempt.candidate.url), attempt.rttMs);
+    }
+    return samples;
   }
   private stopReconnect(): void { if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer); this.reconnectTimer = -1; this.stopCenterRecheck(); }
   private scheduleReconnect(): void {
@@ -1615,34 +1790,41 @@ export class ClientModel {
    * Reacts immediately to OS network reachability (`netAvailable` / `netCapabilitiesChange`) and
    * NetworkBoostKit handover transitions instead of waiting out 30s backoff or 120s SSH direct polls.
    */
-  handleNetworkResilienceEvent(kind: string, online: boolean, shouldReconnect: boolean, shouldProbeDirect: boolean, bearer: string = ''): void {
+  handleNetworkResilienceEvent(kind: string, online: boolean, shouldReconnect: boolean, shouldProbeDirect: boolean, bearer: NetBearerKind | '' = ''): void {
+    const previousTransport = this.routeTransport();
+    const wasOnline = this.networkOnline;
     this.networkOnline = online;
     if (bearer) this.networkBearer = bearer;
+    const networkChanged = online !== wasOnline || previousTransport !== this.routeTransport() || kind === 'handover_complete';
+    if (networkChanged) {
+      this.networkRouteRevision++;
+      this.stopCenterRecheck();
+      if (this.connected || !online) this.closePendingRoute();
+    }
+    for (const view of this.views.values()) {
+      view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
+    }
     if (!online) return;
     if (this.retired || !this.foreground || this.demo || !this.profile.id) return;
     if (shouldProbeDirect) {
       if (typeof this.ssh?.probeDirectNow === 'function') {
         this.ssh.probeDirectNow().catch(() => false);
       }
-      if (this.connected && this.activeRouteVia) {
-        this.recheckPreferredRoute().catch(() => false);
-      }
     }
-    if (shouldReconnect && !this.reconnectPaused && !this.pairingRequired &&
+    if ((shouldReconnect || networkChanged) && !this.reconnectPaused && !this.pairingRequired &&
       this.error !== 'cloudflare_access_required' && this.error !== 'cloudflare_access_rejected' &&
       !this.cleanupProfiles.has(this.profile.id) && this.pairingProfiles.size === 0) {
       this.reconnectAttempt = 0;
-      this.stopReconnect();
       if (!this.connected) {
+        this.stopReconnect();
         this.selectProfile(this.profile, true).catch((error: Error) => this.failure(error));
-      } else if (this.activeRouteVia) {
-        this.recheckPreferredRoute().catch(() => false);
       } else if (kind === 'handover_complete') {
         this.queueRefresh();
       }
     }
-    for (const view of this.views.values()) {
-      view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
+    if (networkChanged && this.canRecheckRoutes()) {
+      this.scheduleCenterRecheck();
+      this.recheckPreferredRoute().catch(() => false);
     }
   }
   /** Trims truly disposable in-memory caches in response to `UIAbility.onMemoryLevel` without touching authoritative send/echo state. */
@@ -1712,6 +1894,12 @@ export class ClientModel {
     const card = matches[0];
     return this.sessions.find((row: ResourceRow) => row.manager === this.profile.manager &&
       (!row.group || row.group === this.profile.id) && row.machine === card.machine && (row.session || row.id) === card.session);
+  }
+
+  needsYouQuestionEvidence(): AssistantQuestionEvidenceRow[] {
+    if (!this.connected || this.attentionOwner !== JSON.stringify([this.generation, this.scope()])) return [];
+    return assistantQuestionEvidenceRows(this.attentionCards, this.conversations, this.selected,
+      this.profile.id, this.profile.manager);
   }
 
   phoneAgentBadge(muted: (row: ResourceRow, space: string) => boolean): number {
@@ -1850,7 +2038,7 @@ export class ClientModel {
       const profile = new HubProfile(Wire.text(item, 'id'), Wire.text(item, 'name'), Wire.text(item, 'baseUrl'));
       const label = Wire.text(item, 'label');
       if (label) this.workspaceNames.set(profile.id, label);
-      profile.addresses = Wire.strings(item, 'addresses'); profile.viaAddresses = Wire.strings(item, 'viaAddresses'); profile.hubId = Wire.text(item, 'hubId'); profile.pin = Wire.text(item, 'pin'); profile.manager = Wire.text(item, 'manager');
+      profile.addresses = Wire.strings(item, 'addresses'); profile.manualAddressOrder = Wire.bool(item, 'manualAddressOrder'); profile.viaAddresses = Wire.strings(item, 'viaAddresses'); profile.hubId = Wire.text(item, 'hubId'); profile.pin = Wire.text(item, 'pin'); profile.manager = Wire.text(item, 'manager');
       return profile;
     });
     this.ready = true;
@@ -1983,7 +2171,7 @@ export class ClientModel {
   isChat(): boolean { return this.selected.kind === 'conversation' || this.selected.kind === 'session'; }
   isAppInForeground(): boolean { return !this.retired && this.foreground; }
   isForegroundChat(): boolean { return !this.retired && this.foreground && this.chatVisible && this.isChat(); }
-  reportError(error: Error): void { this.failure(error); }
+  reportError(error: Error | HttpFailure): void { this.failure(error as Error); }
   operationBlocked(path: string): boolean { return this.unresolvedWrites.some((record: MutationRecord) => record.path === path); }
   private failure(error: Error): void {
     // Reads cancelled by a rejected socket must not replace the reason already shown for this connection.
@@ -2009,8 +2197,8 @@ export class ClientModel {
   private async saveProfiles(): Promise<void> {
     if (this.detached) return;
     const profiles = this.profiles.map((p: HubProfile) => Wire.payload(
-      ['id', 'name', 'baseUrl', 'addresses', 'viaAddresses', 'hubId', 'pin', 'manager', 'label'],
-      [p.id, p.name, p.baseUrl, p.addresses, p.viaAddresses || [], p.hubId, p.pin, p.manager, this.workspaceNames.get(p.id) || '']));
+      ['id', 'name', 'baseUrl', 'addresses', 'viaAddresses', 'hubId', 'pin', 'manager', 'label', 'manualAddressOrder'],
+      [p.id, p.name, p.baseUrl, p.addresses, p.viaAddresses || [], p.hubId, p.pin, p.manager, this.workspaceNames.get(p.id) || '', p.manualAddressOrder]));
     await this.local.put('profiles', JSON.stringify({ profiles: profiles, active: this.profile.id }));
   }
   private async applyAppearance(change: DevicePreferenceChange): Promise<boolean> {
@@ -2135,6 +2323,11 @@ export class ClientModel {
     if (profile.hubId && profile.hubId !== profile.id) this.localAiBridge.allowHub(profile.hubId);
     this.offlineOutbox.allowScope(scopeKey({ groupId: profile.id, managerId: profile.manager }));
     this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
+    const routeProfileKey = JSON.stringify([profile.id, profile.hubId, profile.pin]);
+    if (this.routeProfileKey !== routeProfileKey) {
+      this.routeProfileKey = routeProfileKey;
+      this.routePreferences = new HubRoutePreferences();
+    }
     this.reconnectPaused = false; this.pairingRequired = false;
     if (!keep) { this.reconnectAttempt = 0; this.archives = new SessionArchive(); }
     if (!keep) { this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; }
@@ -2149,13 +2342,16 @@ export class ClientModel {
     this.todayTokensRefreshing = false; this.todayTokensEpoch++;
     const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks();
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
+    this.closePendingRoute();
     this.closeTranscript(); this.releaseTerminal(); this.repository?.close(); this.repository = undefined;
     this.sendAttempts.clear(); this.feedbackChanged();
     const previousHub = this.activeHubKey();
-    this.profile = profile; this.activeUrl = profile.baseUrl; this.activeRouteVia = false; const scope = this.scope(); this.connected = false;
+    this.profile = profile; this.activeUrl = profile.baseUrl; this.activeRouteVia = false; this.activeRouteProxied = false;
+    const scope = this.scope(); this.connected = false;
     this.clearPendingDecisions();
     this.unresolvedWrites = []; this.operationState = '';
-    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); }
+    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); }
+    void this.loadBotmuxDisplayMode();
     if (!keep && previousHub !== this.activeHubKey()) { this.countsViews = {}; this.countsRevision++; }
     this.demo = false; this.demoRepository = undefined;
     this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
@@ -2171,7 +2367,7 @@ export class ClientModel {
     }
     this.namingAgentKeys = [];
     if (!keep) { this.sessionsReady = false; this.sessions = []; this.machines = []; this.conversations = []; this.todos = []; this.inbox = []; this.knowledge = []; this.messages = []; } this.selected = keep ? selection : new ResourceRow(); this.draftLoading = false;
-    if (!keep && !this.detached) { this.directoryReady = false; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); }
+    if (!keep && !this.detached) { this.directoryReady = false; this.directoryLoading = false; this.directoryUnavailable = 0; this.directoryUnavailableHubs = []; this.publishDirectory(); }
     if (!keep) { this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; }
     await Promise.all([saved, flushed]); if (!this.owns(generation, scope)) return;
     const hubKey = this.activeHubKey();
@@ -2198,6 +2394,13 @@ export class ClientModel {
         if (typeof p['hide_agent_introduced_unread'] === 'boolean') {
           this.hideAgentIntroducedUnread = p['hide_agent_introduced_unread'] === true;
           this.hideAgentIntroducedUnreadSupported = true;
+        }
+        if (typeof p['show_botmux'] === 'boolean') {
+          this.showBotmux = p['show_botmux'] === true;
+          this.showBotmuxSupported = true;
+        }
+        if (typeof p['turn_changes_shown'] === 'boolean' && this.turnChangesShown === null && !this.turnChangesUnsupported) {
+          this.turnChangesShown = p['turn_changes_shown'] === true;
         }
       } catch (_) {}
     }
@@ -2229,65 +2432,90 @@ export class ClientModel {
     const restore = !keep || !this.sessionsReady;
     if (profile.manager && restore) await this.restoreSnapshot(generation, scope);
     let proxy: SshProxyLease | undefined;
-    const viaList = (profile.viaAddresses || []).slice();
+    const networkRevision = this.networkRouteRevision, transport = this.routeTransport();
     let activeAddress = profile.baseUrl;
-    let activePin = profile.pin;
+    let activePin = candidateTlsPin(profile.pin, false, profile.baseUrl);
     let activeIsVia = false;
+    let automaticRoute = false;
+    const ownsSelection = (): boolean => this.owns(generation, scope) && this.foreground;
+    const current = (): boolean => ownsSelection() && this.networkRouteRevision === networkRevision;
     try {
       await this.ssh.bind(this, (): boolean => this.foreground && !this.retired && !this.forgettingProfiles.has(profile.id));
-      if (!this.owns(generation, scope) || !this.foreground) return;
-      const current = (): boolean => this.owns(generation, scope) && this.foreground;
-      const direct = async (required: boolean): Promise<string> => {
-        if (viaList.length > 0 && typeof Pairing.reachableRoute === 'function') {
-          const route = await Pairing.reachableRoute(profile.baseUrl, profile.addresses, viaList,
-            profile.hubId, profile.pin, current, access, required);
-          activeAddress = route.url;
-          activePin = route.pin;
-          activeIsVia = route.isVia;
-          return route.url;
-        }
-        const chosen = await Pairing.reachable(profile.baseUrl, profile.addresses,
-          profile.hubId, profile.pin, current, access, required);
-        activeAddress = chosen;
-        activePin = profile.pin;
-        activeIsVia = false;
-        return chosen;
+      if (!current()) return;
+      const candidates = this.routeCandidates(profile);
+      const allowAutomatic = !profile.manualAddressOrder && candidates.length > 1;
+      const direct = async (required: boolean, admit: () => boolean, bearer: HubRouteTransport): Promise<MeshRouteCandidate> => {
+        if (candidates.length === 1 && !required) return candidates[0];
+        const ordered = allowAutomatic ? this.routePreferences.order(bearer, candidates) : candidates;
+        const eligible = allowAutomatic ? ordered.filter((route: MeshRouteCandidate): boolean =>
+          !this.routePreferences.isDeferred(bearer, canonicalUrlKey(route.url))) : ordered;
+        const result = await Pairing.selectRoutes(eligible.length ? eligible : ordered, profile.hubId,
+          profile.manualAddressOrder, admit, access).catch(async (error: Error) => {
+          if (!admit() || !eligible.length || eligible.length === ordered.length) throw error;
+          const deferred = ordered.filter((route: MeshRouteCandidate): boolean => !eligible.includes(route));
+          return Pairing.selectRoutes(deferred, profile.hubId, false, admit, access);
+        });
+        if (allowAutomatic && admit()) this.routePreferences.observe(bearer, this.routeSamples(result.attempts));
+        if (!result.winner) throw new Error('hub_unavailable');
+        return result.winner;
       };
       const config = this.ssh.configuration, policy = config?.enabled ? config.routePolicy : 'legacy';
-      let address = profile.baseUrl;
+      let chosen: MeshRouteCandidate | undefined;
       if (policy === 'fallback') {
-        try { address = await direct(true); }
+        try { chosen = await direct(true, current, transport); }
         catch (error) {
           if (!current()) return;
           proxy = await this.ssh.acquire(current);
           if (!proxy) throw error as Error;
-          activeAddress = profile.baseUrl; activePin = profile.pin; activeIsVia = false;
-          this.ssh.watchDirect((): Promise<string> => direct(true), (): void => {
-            if (current()) this.selectProfile(profile,true).catch((failure: Error) => this.failure(failure));
+          this.ssh.watchDirect(async (): Promise<string> => {
+            const revision = this.networkRouteRevision;
+            const route = await direct(true, (): boolean => ownsSelection() && this.networkRouteRevision === revision, this.routeTransport());
+            return route.url;
+          }, (): void => {
+            if (ownsSelection()) this.selectProfile(profile,true).catch((failure: Error) => this.failure(failure));
           });
         }
       } else {
         try { proxy = await this.ssh.acquire(); }
         catch (error) { if (policy !== 'always' || !current()) throw error as Error; }
-        if (!proxy) address = await direct(policy === 'always');
-        else { activeAddress = profile.baseUrl; activePin = profile.pin; activeIsVia = false; }
+        if (!proxy) chosen = await direct(policy === 'always', current, transport);
       }
-      if (!this.owns(generation, scope) || !this.foreground) return;
+      if (!current()) return;
       if (!proxy && (policy === 'always' || policy === 'fallback')) this.ssh.usingDirectAddress();
-      if (!activeIsVia && address !== profile.baseUrl) { profile.addresses = Array.from(new Set<string>([profile.baseUrl].concat(profile.addresses))).filter((value: string) => value !== address && value.startsWith('https://')); profile.baseUrl = address; await this.saveProfiles(); }
+      if (chosen) {
+        activeAddress = chosen.url; activePin = chosen.pin; activeIsVia = chosen.isVia;
+        automaticRoute = allowAutomatic;
+      } else if (proxy) {
+        activePin = profile.pin;
+      }
       this.activeUrl = activeAddress;
       this.activeRouteVia = activeIsVia;
-    } catch (error) { if (this.owns(generation, scope)) this.connectionFailure(error as Error); return; }
-    if (!this.owns(generation, scope) || !this.foreground) return;
+      this.activeRouteProxied = !!proxy;
+    } catch (error) { if (current()) this.connectionFailure(error as Error); return; }
+    if (!current()) return;
+    const routeKey = canonicalUrlKey(activeAddress);
+    const dialFailure = (error: Error): void => {
+      if (automaticRoute && current()) {
+        this.routePreferences.defer(transport, routeKey);
+        if (this.routeCandidates(profile).some((route: MeshRouteCandidate): boolean =>
+          !this.routePreferences.isDeferred(transport, canonicalUrlKey(route.url)))) {
+          this.error = 'offline';
+          this.scheduleReconnect();
+          return;
+        }
+      }
+      this.connectionFailure(error);
+    };
     let defaultOwner = '';
     const probe = new HubTransport(new EndpointConfig(activeAddress, profile.hubId, token, activePin, '', [], proxy, access));
     try {
       const roster = Wire.parse(await probe.request('/api/v1/managers'));
-      if (!this.owns(generation, scope)) return;
+      if (!current()) return;
       defaultOwner = Wire.text(roster, 'default'); this.rosterDefaultId = defaultOwner;
       const managerId = resolveManagerScope(profile.manager, defaultOwner, Wire.rows(roster, 'managers').map((item: Record<string, Object>) => Wire.text(item, 'id')));
       if (managerId !== profile.manager) {
         const canonical = new HubProfile(profile.id, profile.name, profile.baseUrl);
+        canonical.manualAddressOrder = profile.manualAddressOrder;
         canonical.addresses = profile.addresses.slice(); canonical.viaAddresses = (profile.viaAddresses || []).slice(); canonical.hubId = profile.hubId; canonical.pin = profile.pin; canonical.manager = managerId;
         this.profiles = this.profiles.map((item: HubProfile) => item.id === canonical.id ? canonical : item);
         await this.selectProfile(canonical); return;
@@ -2296,53 +2524,124 @@ export class ClientModel {
       this.syncIntegrationsProjectionCapability();
       this.applyCountsRosterReconcile(this.activeHubKey());
     } catch (error) {
-      if (!this.owns(generation, scope)) return;
+      if (!current()) return;
       // A hub without manager support has one legacy scope. Never downgrade a named manager.
-      if (!(error instanceof HttpFailure && error.status === 404 && !profile.manager)) { this.connectionFailure(error as Error); return; }
+      if (!(error instanceof HttpFailure && error.status === 404 && !profile.manager)) { dialFailure(error as Error); return; }
     } finally { probe.close(); }
     if (!profile.manager && restore) await this.restoreSnapshot(generation, scope);
-    if (!this.owns(generation, scope) || !this.foreground) return;
+    if (!current()) return;
     const config = new EndpointConfig(activeAddress, profile.hubId, token, activePin, profile.manager, [], proxy, access);
-    this.repository = new HubRepository(config, this.local, () => { if (this.owns(generation, scope)) this.unresolvedWrites = this.repository?.mutations?.blocked() || []; }, defaultOwner);
-    await this.repository.mutations?.load(); if (!this.owns(generation, scope) || !this.foreground) return; this.unresolvedWrites = this.repository.mutations?.blocked() || [];
-    let onlineSince = 0, closeHandled = false;
-    await this.repository.transport.connect((payload: string) => {
-      if (this.owns(generation, scope)) this.event(payload);
-    }, (state: string, cause?: Error) => {
-      if (!this.owns(generation, scope)) return;
-      const wasConnected = this.connected;
-      this.connected = state === 'ready' || state === 'online';
-      if (this.connected) {
-        if (!onlineSince) onlineSince = Date.now();
-        this.stopReconnect();
-        if (this.activeRouteVia) this.scheduleCenterRecheck();
-        if (!wasConnected) this.notifyModelSyncHooks();
-      }
-      if (state === 'offline' || state === 'closed') {
-        closeHandled = true; this.helloGeneration = -1; this.hubCompat = 'ok';
-        // The upgrade can succeed just before the initial snapshot fails. Keep backing off across short-lived sockets.
-        if (onlineSince && Date.now() - onlineSince >= 30000) this.reconnectAttempt = 0;
-        this.transcript?.clearLive(); this.transcript?.pauseAutoRetry(); this.clearPendingDecisions(); this.releaseTerminal();
-        this.connectionFailure(cause || new Error('offline'));
-      }
-      else if (this.connected && this.isChat() && (this.chatVisible || this.decisionsVisible)) {
-        const row = this.selected;
-        if (this.chatVisible) {
-          if (this.transcript && this.transcriptKey === this.target(row) && !this.transcript.anchored) {
-            this.transcript.onSocketReconnected().catch((error: Error) => {
-              if (!this.itemsPageError) this.failure(error);
-            });
-            this.refreshDecisions().catch(() => {});
-          } else {
-            this.loadChat(row).catch((error: Error) => this.failure(error));
-          }
-        }
-        else this.refreshDecisions().catch((error: Error) => this.failure(error));
-      }
-      this.publishDirectory();
-      if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
-    }).catch((error: Error) => { if (this.owns(generation, scope) && !closeHandled) this.connectionFailure(error); });
+    const repository = new HubRepository(config, this.local, () => { if (this.owns(generation, scope)) this.unresolvedWrites = this.repository?.mutations?.blocked() || []; }, defaultOwner);
+    if (!automaticRoute) this.repository = repository;
+    await repository.mutations?.load(); if (!current()) { repository.close(); return; }
+    this.unresolvedWrites = repository.mutations?.blocked() || [];
+    const confirm = (): boolean => {
+      if (!current()) return false;
+      this.repository = repository;
+      this.routePreferences.prefer(transport, routeKey);
+      return true;
+    };
+    const socket = repository.transport;
+    await this.connectHubSocket(socket, profile.hubId, (): boolean =>
+      this.owns(generation, scope) && repository.transport === socket,
+      automaticRoute ? confirm : undefined, (error: Error): void => {
+        if (current()) dialFailure(error);
+      });
     if (this.owns(generation, scope)) await this.flushNotification();
+  }
+  private connectHubSocket(transport: HubTransport, hubId: string, owns: () => boolean,
+    confirm: (() => boolean) | undefined, dialFailure: (cause: Error) => void): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let confirmed = !confirm, closed = false, onlineSince = 0, readyPublished = false, timer = -1;
+      const cancel = (): void => {
+        closed = true;
+        finish(false);
+        transport.close();
+      };
+      const finish = (ready: boolean): void => {
+        if (timer !== -1) clearTimeout(timer);
+        timer = -1;
+        if (this.cancelPendingRoute === cancel) this.cancelPendingRoute = undefined;
+        resolve(ready);
+      };
+      const failed = (cause: Error): void => {
+        if (closed) return;
+        closed = true;
+        finish(false);
+        if (!owns()) return;
+        if (!confirmed) dialFailure(cause);
+        else {
+          this.connected = false;
+          this.helloGeneration = -1; this.hubCompat = 'ok';
+          this.stopCenterRecheck();
+          // Keep backing off across short-lived sockets.
+          if (onlineSince && Date.now() - onlineSince >= 30000) this.reconnectAttempt = 0;
+          this.transcript?.clearLive(); this.transcript?.pauseAutoRetry();
+          this.clearPendingDecisions(); this.releaseTerminal();
+          this.connectionFailure(cause);
+          this.publishConnectionState();
+        }
+      };
+      const ready = (): void => {
+        if (readyPublished || !owns()) return;
+        readyPublished = true;
+        onlineSince = Date.now();
+        finish(true);
+        this.hubSocketReady();
+      };
+      if (confirm) {
+        this.cancelPendingRoute = cancel;
+        timer = setTimeout((): void => {
+          failed(new Error('hub_unavailable'));
+          transport.close();
+        }, 10000);
+      }
+      transport.connect((payload: string): void => {
+        if (closed || !owns()) return;
+        if (!confirmed) {
+          if (!resolveHelloHubIdentity(payload, hubId).valid) return;
+          if (!confirm?.()) { cancel(); return; }
+          confirmed = true;
+          ready();
+        }
+        this.event(payload);
+      }, (state: string, cause?: Error): void => {
+        if (state === 'offline' || state === 'closed') failed(cause || new Error('offline'));
+        else if (confirmed && (state === 'ready' || state === 'online')) ready();
+      }).catch((error: Error): void => failed(error));
+    });
+  }
+  private hubSocketReady(): void {
+    const wasConnected = this.connected;
+    this.connected = true;
+    this.stopReconnect();
+    this.scheduleCenterRecheck();
+    if (!wasConnected) this.notifyModelSyncHooks();
+    this.resumeSocketChat(wasConnected);
+    this.publishConnectionState();
+  }
+  private resumeSocketChat(replacedRoute: boolean): void {
+    if (this.isChat() && (this.chatVisible || this.decisionsVisible)) {
+      const row = this.selected;
+      if (this.chatVisible) {
+        if (this.transcript && this.transcriptKey === this.target(row) && (replacedRoute || !this.transcript.anchored)) {
+          this.transcript.onSocketReconnected().catch((error: Error) => {
+            if (!this.itemsPageError) this.failure(error);
+          });
+          this.refreshDecisions().catch(() => {});
+        } else {
+          this.loadChat(row).catch((error: Error) => this.failure(error));
+        }
+      }
+      else this.refreshDecisions().catch((error: Error) => this.failure(error));
+    }
+  }
+  private publishConnectionState(): void {
+    this.publishDirectory();
+    if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
+  }
+  private closePendingRoute(): void {
+    this.cancelPendingRoute?.();
   }
   private async restoreSnapshot(generation: number, scope: string): Promise<void> {
     try {
@@ -2360,14 +2659,14 @@ export class ClientModel {
       }
       owner.heldReceipts = restored;
       this.sessionsReady = Wire.has(snapshot, 'sessions');
-      this.sessions = Wire.rows(snapshot, 'sessions').map((data: Record<string, Object>) => this.cachedRow(data, 'session'));
+      this.sessions = Wire.rows(snapshot, 'sessions').map((data: Record<string, Object>) => this.cachedRow(data, 'session')).filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted'));
       this.sidebarConfig = Wire.text(snapshot, 'sidebarConfig');
       if (this.sidebarConfig) {
         const config=Wire.parse(this.sidebarConfig);
         this.mainId=Wire.text(config,'main'); this.mainMachineId=Wire.text(config,'main_machine_id');
         this.startPageKey = typeof config['start'] === 'string' ? (config['start'] as string) : '';
       }
-      this.conversations = Wire.rows(snapshot, 'conversations').map((data: Record<string, Object>) => this.cachedRow(data, 'conversation')); this.publishDirectory();
+      this.conversations = Wire.rows(snapshot, 'conversations').map((data: Record<string, Object>) => this.cachedRow(data, 'conversation')).filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted')); this.publishDirectory();
     } catch (_) { if (this.owns(generation, scope)) this.error = 'cache_unavailable'; }
   }
   listedManagers(): ResourceRow[] {
@@ -2386,7 +2685,7 @@ export class ClientModel {
   async selectManager(id: string): Promise<void> {
     if (this.demo && id === this.profile.manager) return;
     const profile = new HubProfile(this.profile.id, this.profile.name, this.profile.baseUrl);
-    profile.addresses = this.profile.addresses.slice(); profile.viaAddresses = (this.profile.viaAddresses || []).slice(); profile.hubId = this.profile.hubId; profile.pin = this.profile.pin; profile.manager = id;
+    profile.addresses = this.profile.addresses.slice(); profile.manualAddressOrder = this.profile.manualAddressOrder; profile.viaAddresses = (this.profile.viaAddresses || []).slice(); profile.hubId = this.profile.hubId; profile.pin = this.profile.pin; profile.manager = id;
     this.profiles = this.profiles.map((item: HubProfile) => item.id === profile.id ? profile : item);
     await this.selectProfile(profile);
   }
@@ -2435,6 +2734,7 @@ export class ClientModel {
       this.ssh.stop();
       this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); this.closeTranscript(); this.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.generation++; this.selectionGeneration++;
+      this.closePendingRoute();
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
     this.archives = new SessionArchive();
       this.sendAttempts.clear(); this.feedbackChanged();
@@ -2442,7 +2742,7 @@ export class ClientModel {
       this.clearPendingDecisions();
       this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.integrationsV2 = true; this.integrationsV2Supported = false; this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = ''; this.integrationsProjectionCapable = false; this.timelineHighlights = false; this.timelineHighlightsSupported = false; this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = ''; this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++; this.tasksKernel = false; this.tasksKernelSupported = false; this.tasksKernelSaving = false; this.tasksKernelConflict = false; this.tasksKernelError = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.publishedImageLimits = {};
@@ -2598,13 +2898,17 @@ export class ClientModel {
         }
         this.repository?.transport.hello(this.helloFeaturesList());
         const generation = this.generation, scope = this.scope();
-        this.reconcileWrites().then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.refresh(); }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).then((): void => { if (this.owns(generation, scope)) void this.drainAutoSendOfflineQueue(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
+        this.reconcileWrites().then(async (): Promise<void> => {
+          if (this.owns(generation, scope)) await this.hydrateSessionListAfterHello(generation, scope);
+        }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).then((): void => { if (this.owns(generation, scope)) void this.drainAutoSendOfflineQueue(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
       } else if (type === 'counts') {
         this.applyCountsFrame(payload);
       } else if (type === 'push_grading') {
         this.pushGradingEnabled = Wire.bool(data, 'enabled');
       } else if (type === 'sessions_list') {
-        if (!this.repository?.hasSessionRevision(Wire.text(data, 'revision'))) this.queueRefresh(true);
+        const rev = Wire.text(data, 'revision');
+        const hydrating = this.helloHydrationPromise && this.helloHydrationKey === JSON.stringify([this.generation, this.scope()]);
+        if (!(hydrating && !rev) && !this.repository?.hasSessionRevision(rev)) this.queueRefresh(true);
       } else if (type === 'notify') { if (!this.detached) nativeNotifications.receive(this, data); }
       else if (type === 'fleet') { if (!this.detached) nativeLiveView.receiveFleetEvent(this, data).catch(() => {}); }
       else if (type === 'navigation') {
@@ -2641,6 +2945,8 @@ export class ClientModel {
             this.queueRefresh(true);
           }
         }
+      } else if (type === 'read_settings') {
+        this.assistantSettingsRevision++;
       } else if (type === 'assistant_labs_seen') {
         const eventManager = Wire.text(data, 'manager');
         if (!eventManager || eventManager === this.profile.manager) {
@@ -2659,6 +2965,14 @@ export class ClientModel {
       } else if (type === 'interaction_reanswered') {
         const parsedRe = parseInteractionReansweredEvent(data);
         if (parsedRe) this.noteReanswered(parsedRe.id, parsedRe.answers);
+      } else if (type === 'conversation_deleted') {
+        const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'id'));
+        if (convId) {
+          this.conversations = this.conversations.filter((row: ResourceRow) => (row.session || row.id) !== convId);
+          this.sessions = this.sessions.filter((row: ResourceRow) => !(Wire.bool(row.data(), 'assistant') && (row.session || row.id) === convId));
+          this.publishDirectory();
+        }
+        this.queueRefresh(true);
       } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
         if (type === 'interaction_resolved') {
           const ixObj = Wire.object(data, 'interaction');
@@ -2719,7 +3033,20 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), repo = this.repository, owner = this.heldOwner(), heldRevision = owner.heldRevision(scope);
     this.busy = true;
     try {
-      const sessions = await repo.sessions(this.features.includes('sessions_list')), assistant = await repo.call('/api/v1/assistant');
+      const startGeneration = this.generation, startScope = this.scope();
+      const startAssistantRev = this.assistantSettingsReadRev;
+      const previousSessions = this.sessions, previousChats = this.conversations;
+      const paged = this.features.includes('sessions_list');
+      this.refreshStartedWithSessionsList = paged;
+      const sessionsPromise = repo.sessions(paged);
+      const assistantPromise = repo.call('/api/v1/assistant').then((snapshot: Record<string, Object>): Record<string, Object> => {
+        if (this.owns(startGeneration, startScope) && this.repository === repo && (paged || !this.sessionsReady || this.conversations.length === 0)) {
+          this.landAssistantSnapshot(snapshot, true, this.assistantSettingsReadRev === startAssistantRev);
+        }
+        return snapshot;
+      });
+      const fetched = await Promise.all([sessionsPromise, assistantPromise]);
+      const sessions = fetched[0], assistant = fetched[1];
       const machines = await repo.machines();
       let managers: ResourceRow[] = [];
       let managersReadOk = false;
@@ -2730,9 +3057,9 @@ export class ClientModel {
       }
       if (!this.owns(generation, scope)) return;
       if (heldRevision !== owner.heldRevision(scope)) { this.queueRefresh(); return; }
-      sessions.forEach((row: ResourceRow) => row.group = this.profile.id); machines.forEach((row: ResourceRow) => row.group = this.profile.id);
-      const previousSessions = this.sessions, previousChats = this.conversations;
-      this.sessions = ResourceRow.reconcile(this.sessions, sessions);
+      const liveSessions = sessions.filter((row: ResourceRow) => !Wire.bool(row.data(), 'deleted'));
+      liveSessions.forEach((row: ResourceRow) => row.group = this.profile.id); machines.forEach((row: ResourceRow) => row.group = this.profile.id);
+      this.sessions = ResourceRow.reconcile(this.sessions, liveSessions);
       this.sessionsReady = true;
       this.machines = ResourceRow.reconcile(this.machines, machines);
       this.managers = ResourceRow.reconcile(this.managers, managers);
@@ -2771,15 +3098,7 @@ export class ClientModel {
         else { this.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.selected.state = 'unknown'; this.clearPendingDecisions(); }
         this.reconcileMessageCopies();
       }
-      this.acceptSidebarConfig(assistant);
-      this.acceptAssistantSettings(assistant);
-      this.mainId = Wire.text(assistant, 'main'); this.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
-      const conversations = Wire.rows(assistant, 'conversations').map((data: Record<string, Object>) => {
-        const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
-        if (!row.machine) row.machine = Wire.text(assistant, 'machine_id'); if (!row.session) row.session = row.id;
-        return row;
-      });
-      this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+      this.landAssistantSnapshot(assistant, false, this.assistantSettingsReadRev === startAssistantRev);
       this.indexDirectoryArchive();
       if (this.selected.kind === 'conversation') {
         const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine));
@@ -2807,6 +3126,7 @@ export class ClientModel {
       if (this.section === 2) await this.refreshPhoneList('inbox', repo, generation, scope, true);
       else if (!this.detached) this.refreshPhoneList('inbox', repo, generation, scope, false).catch(() => {});
       this.refreshAgentsDisplay(repo, generation, scope).catch(() => {});
+      this.refreshTurnChangesSettings(repo, generation, scope).catch(() => {});
       this.refreshNavigation(repo, generation, scope).catch(() => {});
       this.refreshTodayTokens(repo, generation, scope).catch(() => {});
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
@@ -2826,12 +3146,46 @@ export class ClientModel {
     this.hideAgentIntroducedUnreadSupported = supported; this.hideAgentIntroducedUnread = enabled;
     for (const v of this.views.values()) if (v.profile.id === profileId && !v.retired) { v.hideAgentIntroducedUnreadSupported = supported; v.hideAgentIntroducedUnread = enabled; }
   }
+  private syncViewsBotmuxDisplayMode(profileId: string, mode: BotmuxDisplayMode): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        view.botmuxDisplayModeRevision++;
+        view.botmuxDisplayMode = mode;
+      }
+    }
+  }
+  private syncViewsShowBotmux(profileId: string, supported: boolean, showBotmux: boolean, ownerUnionId?: string): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        view.showBotmuxSupported = supported;
+        view.showBotmux = showBotmux;
+        view.botmuxOwnerUnionId = ownerUnionId;
+      }
+    }
+  }
+  private syncViewsTurnChanges(profileId: string): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        const prev = view.turnChangesShown;
+        view.turnChangesShown = this.turnChangesShown;
+        view.turnChangesConfigured = this.turnChangesConfigured;
+        view.turnChangesCanWrite = this.turnChangesCanWrite;
+        view.turnChangesUnsupported = this.turnChangesUnsupported;
+        view.turnChangesError = this.turnChangesError;
+        if (prev !== view.turnChangesShown && view.renderedMessages.length > 0) {
+          view.publishMessages();
+        }
+      }
+    }
+  }
   private persistAgentsDisplayCache(profileId: string): Promise<void> {
     if (this.demo) return Promise.resolve();
     const k: string[] = [], v: Object[] = [];
     if (this.agentsDisplaySupported) { k.push('use_herdr_tab_name'); v.push(this.useHerdrTabName); }
     if (this.keepSeenUnreadSupported) { k.push('keep_seen_unread'); v.push(this.keepSeenUnread); }
     if (this.hideAgentIntroducedUnreadSupported) { k.push('hide_agent_introduced_unread'); v.push(this.hideAgentIntroducedUnread); }
+    if (this.showBotmuxSupported) { k.push('show_botmux'); v.push(this.showBotmux); }
+    if (this.turnChangesShown !== null && !this.turnChangesUnsupported) { k.push('turn_changes_shown'); v.push(this.turnChangesShown === true); }
     return k.length ? this.local.put(this.agentsDisplayKey(profileId), JSON.stringify(Wire.payload(k, v))).catch(() => {}) : Promise.resolve();
   }
   dismissAgentIntroducedUnreadHint(): void { this.agentIntroducedUnreadHintDismissed = true; this.local.put('agents-introduced-unread-hint-dismissed', '1').catch(() => {}); }
@@ -2937,8 +3291,14 @@ export class ClientModel {
         this.useHerdrTabName = false;
         this.syncViewsAgentsDisplay(this.profile.id, false, false, keepSupported, keepEnabled);
       }
+      const parsedDisplay = parseAgentsDisplaySettings(result);
+      this.showBotmuxSupported = parsedDisplay.showBotmuxSupported;
+      this.showBotmux = parsedDisplay.showBotmux;
+      this.botmuxOwnerUnionId = parsedDisplay.botmuxOwnerUnionId;
+      this.syncViewsShowBotmux(this.profile.id, this.showBotmuxSupported, this.showBotmux, this.botmuxOwnerUnionId);
       const hasHide = typeof result['hide_agent_introduced_unread'] === 'boolean';
       this.applyHideAgentIntroduced(this.profile.id, hasHide, hasHide && result['hide_agent_introduced_unread'] === true);
+      if (this.showBotmuxSupported) this.publishDirectory();
       this.persistAgentsDisplayCache(this.profile.id);
     } catch (error) {
       if (error instanceof HttpFailure && [404, 501].includes(error.status) && this.owns(generation, scope) && rev === this.agentsDisplayRevision) {
@@ -2946,8 +3306,13 @@ export class ClientModel {
         this.useHerdrTabName = false;
         this.keepSeenUnreadSupported = false;
         this.keepSeenUnread = false;
+        this.showBotmuxSupported = false;
+        this.showBotmux = true;
+        this.botmuxOwnerUnionId = undefined;
         this.syncViewsAgentsDisplay(this.profile.id, false, false, false, false);
+        this.syncViewsShowBotmux(this.profile.id, false, true, undefined);
         this.applyHideAgentIntroduced(this.profile.id, false, false);
+        this.publishDirectory();
       }
     }
   }
@@ -3024,6 +3389,306 @@ export class ClientModel {
       return false;
     } finally {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
+    }
+  }
+  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean = true): void {
+    if (applySettings) {
+      this.acceptSidebarConfig(assistant);
+      this.acceptAssistantSettings(assistant, false, true);
+      this.acceptConversationOrder(assistant, true);
+    }
+    this.mainId = Wire.text(assistant, 'main');
+    this.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
+    const conversations = Wire.rows(assistant, 'conversations')
+      .filter((data: Record<string, Object>) => !Wire.bool(data, 'deleted'))
+      .map((data: Record<string, Object>) => {
+        const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
+        if (!row.machine) row.machine = Wire.text(assistant, 'machine_id');
+        if (!row.session) row.session = row.id;
+        return row;
+      });
+    if (immediate && conversations.length === 0 && this.conversations.length > 0) return;
+    this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+  }
+  private async hydrateSessionListAfterHello(generation: number, scope: string): Promise<void> {
+    if (!this.owns(generation, scope)) return;
+    const paged = this.features.includes('sessions_list');
+    if (!paged) {
+      await this.refresh();
+      return;
+    }
+    const key = JSON.stringify([generation, scope]);
+    if (this.initialSessionsListHydrated && this.initialHydratedKey === key) return;
+    if (this.helloHydrationPromise && this.helloHydrationKey === key) {
+      return this.helloHydrationPromise;
+    }
+    const task = (async (): Promise<void> => {
+      if (this.refreshTask && this.refreshOwner === key && !this.refreshStartedWithSessionsList) {
+        await this.refreshTask.catch(() => {});
+      }
+      if (!this.owns(generation, scope)) return;
+      await this.refresh();
+      if (this.owns(generation, scope)) {
+        this.initialSessionsListHydrated = true;
+        this.initialHydratedKey = key;
+      }
+    })();
+    this.helloHydrationKey = key;
+    this.helloHydrationPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.helloHydrationPromise === task) this.helloHydrationPromise = undefined;
+    }
+  }
+  private async loadBotmuxDisplayMode(): Promise<void> {
+    const rev = this.botmuxDisplayModeRevision;
+    try {
+      const saved = await this.local.get(BOTMUX_DISPLAY_MODE_KEY);
+      if (rev === this.botmuxDisplayModeRevision && saved) {
+        this.botmuxDisplayMode = normalizeBotmuxDisplayMode(saved);
+      }
+    } catch (_) {}
+  }
+  async setBotmuxDisplayMode(mode: BotmuxDisplayMode): Promise<void> {
+    const next = normalizeBotmuxDisplayMode(mode);
+    this.botmuxDisplayModeRevision++;
+    this.botmuxDisplayMode = next;
+    this.syncViewsBotmuxDisplayMode(this.profile.id, next);
+    await this.local.put(BOTMUX_DISPLAY_MODE_KEY, next).catch(() => {});
+  }
+  async setShowBotmux(enabled: boolean): Promise<boolean> {
+    if (this.demo || !this.connected || !this.repository || this.agentsDisplaySaving) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id;
+    const previous = this.showBotmux;
+    const rev = ++this.agentsDisplayRevision;
+    this.agentsDisplaySaving = true;
+    this.showBotmux = enabled;
+    this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, enabled, this.botmuxOwnerUnionId);
+    this.publishDirectory();
+    try {
+      const result = await repo.call('/api/v1/agents/display-settings', 'PUT', Wire.payload(['show_botmux'], [enabled]));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.agentsDisplayRevision) return false;
+      const parsed = parseAgentsDisplaySettings(result);
+      this.showBotmuxSupported = parsed.showBotmuxSupported || true;
+      this.showBotmux = parsed.showBotmuxSupported ? parsed.showBotmux : enabled;
+      if (parsed.botmuxOwnerUnionId !== undefined) this.botmuxOwnerUnionId = parsed.botmuxOwnerUnionId;
+      this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, this.showBotmux, this.botmuxOwnerUnionId);
+      this.publishDirectory();
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.agentsDisplayRevision) {
+        this.showBotmux = previous;
+        this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, previous, this.botmuxOwnerUnionId);
+        this.publishDirectory();
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.agentsDisplaySaving = false;
+    }
+  }
+  showsTurnChanges(): boolean {
+    const row = this.sessionRow();
+    const data: Record<string, Object> = row.kind ? row.data() : Wire.parse('{}');
+    return canShowTurnChangesCard(
+      this.turnChangesShown,
+      this.demo,
+      this.selected.kind,
+      Wire.bool(data, 'assistant'),
+      Wire.text(data, 'source_kind'),
+      this.selected.session || this.selected.id
+    );
+  }
+  async refreshTurnChangesSettings(repo: HubRepository, generation: number, scope: string): Promise<void> {
+    if (this.demo || this.turnChangesSaving || !this.owns(generation, scope)) return;
+    const rev = this.turnChangesRevision;
+    try {
+      const result = await repo.call(TURN_CHANGES_SETTINGS_PATH);
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision || this.turnChangesSaving) return;
+      const parsed = parseTurnChangesSettings(result);
+      if (!parsed) return;
+      const prev = this.turnChangesShown;
+      this.turnChangesShown = parsed.shown;
+      this.turnChangesConfigured = parsed.configured;
+      this.turnChangesCanWrite = parsed.canWrite;
+      this.turnChangesUnsupported = false;
+      if (this.turnChangesPendingWrite === undefined) this.turnChangesError = '';
+      if (prev !== this.turnChangesShown) this.publishMessages();
+      this.syncViewsTurnChanges(this.profile.id);
+      await this.persistAgentsDisplayCache(this.profile.id);
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision || this.turnChangesSaving) return;
+      if (error instanceof HttpFailure && isTurnChangesUnsupportedStatus(error.status)) {
+        const prev = this.turnChangesShown;
+        this.turnChangesShown = null;
+        this.turnChangesConfigured = false;
+        this.turnChangesCanWrite = false;
+        this.turnChangesUnsupported = true;
+        this.turnChangesPendingWrite = undefined;
+        this.turnChangesError = '';
+        if (prev !== null) this.publishMessages();
+        this.syncViewsTurnChanges(this.profile.id);
+        await this.persistAgentsDisplayCache(this.profile.id);
+      }
+    }
+  }
+  async setTurnChangesShown(enabled: boolean): Promise<boolean> {
+    if (this.demo || this.turnChangesSaving || this.turnChangesUnsupported || !this.turnChangesCanWrite) return false;
+    if (!this.connected || !this.repository) {
+      this.turnChangesPendingWrite = enabled;
+      this.turnChangesError = 'offline';
+      this.syncViewsTurnChanges(this.profile.id);
+      return false;
+    }
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id;
+    const rev = ++this.turnChangesRevision;
+    const previous = this.turnChangesShown;
+    this.turnChangesSaving = true;
+    this.turnChangesError = '';
+    this.turnChangesPendingWrite = enabled;
+    try {
+      const result = await repo.call(TURN_CHANGES_SETTINGS_PATH, 'PUT', buildTurnChangesSettingsPayload(enabled));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision) return false;
+      const parsed = parseTurnChangesSettings(result);
+      const nextShown = parsed ? parsed.shown : enabled;
+      this.turnChangesShown = nextShown;
+      this.turnChangesConfigured = parsed ? parsed.configured : true;
+      this.turnChangesCanWrite = parsed ? parsed.canWrite : true;
+      this.turnChangesUnsupported = false;
+      this.turnChangesPendingWrite = undefined;
+      this.turnChangesError = '';
+      if (previous !== nextShown) this.publishMessages();
+      this.syncViewsTurnChanges(profileId);
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision) return false;
+      if (error instanceof HttpFailure && isTurnChangesUnsupportedStatus(error.status)) {
+        this.turnChangesShown = null;
+        this.turnChangesConfigured = false;
+        this.turnChangesCanWrite = false;
+        this.turnChangesUnsupported = true;
+        this.turnChangesPendingWrite = undefined;
+        this.turnChangesError = '';
+        if (previous !== null) this.publishMessages();
+        this.syncViewsTurnChanges(profileId);
+        await this.persistAgentsDisplayCache(profileId);
+        return false;
+      }
+      this.turnChangesShown = previous;
+      this.turnChangesError = error instanceof HttpFailure
+        ? (error.status === 401 || error.status === 403 ? 'permission_denied' : (error.code || 'failed'))
+        : 'failed';
+      this.syncViewsTurnChanges(profileId);
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.turnChangesRevision) this.turnChangesSaving = false;
+    }
+  }
+  async retryTurnChanges(): Promise<boolean> {
+    if (this.turnChangesPendingWrite !== undefined) return this.setTurnChangesShown(this.turnChangesPendingWrite);
+    if (!this.repository) return false;
+    this.turnChangesError = '';
+    await this.refreshTurnChangesSettings(this.repository, this.generation, this.scope());
+    return !this.turnChangesError;
+  }
+  conversationOrderScope(): string {
+    return (this.profile.id || '') + '|' + (this.profile.manager || '');
+  }
+  private syncDisplayedConversationOrder(): void {
+    this.conversationOrder = this.conversationArrange.shown(this.conversationOrderScope(), this.savedConversationOrder);
+  }
+  acceptConversationOrder(assistant: Record<string, Object> | undefined, fullSnapshot: boolean = false): void {
+    if (!assistant) return;
+    const hasField = Wire.has(assistant, 'conversation_order');
+    if (!hasField && !fullSnapshot) return;
+    const parsed = parseConversationOrder(assistant['conversation_order']);
+    this.savedConversationOrder = parsed ?? [];
+    this.syncDisplayedConversationOrder();
+  }
+  private arrangedConversationIds(): string[] {
+    const main = this.mainId, mainMachine = this.mainMachineId, group = this.profile.id, manager = this.profile.manager;
+    const open = this.conversations.filter((row: ResourceRow): boolean => {
+      const id = row.session || row.id;
+      const data = row.data();
+      return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
+        !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
+        Wire.text(data, 'origin').trim() !== 'aside';
+    });
+    const timestamp = (row: ResourceRow): number => {
+      const data = row.data();
+      const raw = Wire.text(data, 'updated_at', Wire.text(data, 'created_at'));
+      const stamp = Date.parse(raw);
+      if (!Number.isFinite(stamp)) return Number.NEGATIVE_INFINITY;
+      const fraction = raw.match(/:\d{2}\.\d{3}(\d+)/);
+      return stamp + (fraction ? Number('0.' + fraction[1]) : 0);
+    };
+    const byActivity = open.slice().sort((a: ResourceRow, b: ResourceRow): number => {
+      const diff = timestamp(b) - timestamp(a);
+      if (diff !== 0) return diff;
+      const left = a.session || a.id, right = b.session || b.id;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return sortByConversationOrder(byActivity, this.conversationOrder, (row: ResourceRow): string => row.session || row.id)
+      .map((row: ResourceRow): string => row.session || row.id);
+  }
+  async moveConversation(shown: readonly string[], fromIndex: number, toIndex: number): Promise<boolean> {
+    const move = moveConversationIndices(shown, fromIndex, toIndex);
+    if (!move) return false;
+    const order = afterConversationMove(this.arrangedConversationIds(), this.conversationOrder, move.from, move.to);
+    return this.saveConversationOrder(order);
+  }
+  async stepConversation(id: string, step: -1 | 1, shown: readonly string[]): Promise<boolean> {
+    const order = afterConversationStep(this.arrangedConversationIds(), shown, this.conversationOrder, id, step);
+    if (!order) return false;
+    return this.saveConversationOrder(order);
+  }
+  async resetConversationOrder(): Promise<string[] | undefined> {
+    const before = this.conversationOrder.slice();
+    if (before.length === 0) return undefined;
+    const ok = await this.saveConversationOrder([]);
+    return ok ? before : undefined;
+  }
+  async saveConversationOrder(order: readonly string[]): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, orderScope = this.conversationOrderScope();
+    const manager = this.profile.manager || this.rosterDefaultId || '';
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    this.assistantSettingsReadRev++;
+    try {
+      const saveTask = this.conversationArrange.save(
+        order,
+        orderScope,
+        async (nextOrder: string[]): Promise<Record<string, Object> | undefined> => {
+          const result = await repo.call(path, 'PUT', { 'conversation_order': nextOrder }, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+          if (!this.owns(generation, scope) || this.repository !== repo) throw new Error('stale_owner');
+          return result;
+        },
+        (saved: string[]): void => {
+          if (this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+            this.savedConversationOrder = saved;
+            this.assistantSettingsReadRev++;
+            this.syncDisplayedConversationOrder();
+          }
+        }
+      );
+      this.syncDisplayedConversationOrder();
+      const res = await saveTask;
+      if (res.outcome === 'superseded') return true;
+      if (res.outcome === 'saved' && this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+        this.syncDisplayedConversationOrder();
+      }
+      return res.outcome === 'saved';
+    } catch (error) {
+      if (this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+        this.syncDisplayedConversationOrder();
+        this.refreshAssistantSettings().catch(() => {});
+        const msg = (error as Error).message || '';
+        this.error = msg === CONVERSATION_ORDER_UNSUPPORTED ? CONVERSATION_ORDER_UNSUPPORTED : 'failed';
+      }
+      return false;
     }
   }
   syncIntegrationsProjectionCapability(): void {
@@ -3219,6 +3884,7 @@ export class ClientModel {
     }
   }
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
+    this.acceptConversationOrder(assistant, fullSnapshot);
     const supported = typeof assistant['todos_v2'] === 'boolean';
     const nextTodosV2 = supported ? assistant['todos_v2'] === true : true;
     const intSupported = typeof assistant['integrations_v2'] === 'boolean';
@@ -3602,7 +4268,7 @@ export class ClientModel {
     this.notificationEpoch++;
     if (!this.foreground) return;
     if (!isDemoTarget && (this.profile.id !== id || this.profile.manager !== manager || !this.connected)) {
-      const profile = new HubProfile(saved.id, saved.name, saved.baseUrl); profile.addresses = saved.addresses.slice(); profile.viaAddresses = (saved.viaAddresses || []).slice(); profile.hubId = saved.hubId; profile.pin = saved.pin; profile.manager = manager;
+      const profile = new HubProfile(saved.id, saved.name, saved.baseUrl); profile.addresses = saved.addresses.slice(); profile.manualAddressOrder = saved.manualAddressOrder; profile.viaAddresses = (saved.viaAddresses || []).slice(); profile.hubId = saved.hubId; profile.pin = saved.pin; profile.manager = manager;
       await this.selectProfile(profile, this.profile.id === id && this.profile.manager === manager, true);
     }
     await this.flushNotification();
@@ -4013,6 +4679,7 @@ export class ClientModel {
   }
   async restoreLocalDelivery(): Promise<void> { await this.restoreOutbox(this.generation, this.scope()); }
   private async restoreOutbox(generation: number, scope: string): Promise<void> {
+    void this.restoreOwnSendsForScope(scope);
     const epoch = this.local.revision('outbox:' + scope), target = this.target(), repository = this.repository, entries = await new ChatDraftStore(this.local).list(scope);
     if (!this.owns(generation, scope) || target !== this.target() || !this.local.accepts('outbox:' + scope, epoch)) return;
     this.localMessages = entries;
@@ -4071,30 +4738,79 @@ export class ClientModel {
     return ImageLimits.forAgent(this.publishedImageLimits, Wire.text(data, 'agent') || Wire.text(data, 'launcher'));
   }
   private heldMessages(row: ResourceRow = this.selected): HeldAgentMessage[] {
-    if (row.kind !== 'session') return [];
+    if (row.kind !== 'session' && row.kind !== 'conversation') return [];
     const data = this.sessionRow(row).data();
-    if (Wire.bool(data, 'assistant')) return [];
     const seen = new Set<string>(), held: HeldAgentMessage[] = [];
     for (const raw of Wire.rows(data, 'undelivered')) {
       const message = HeldAgentMessage.from(raw);
-      if (message && !seen.has(message.id)) { seen.add(message.id); held.push(message); }
+      if (message && !seen.has(message.id)) {
+        seen.add(message.id);
+        held.push(message);
+        const blocker = this.parseHeldBlockerMeta(raw);
+        if (blocker) this.heldBlockerCache.set(message.id, blocker);
+        else this.heldBlockerCache.delete(message.id);
+      }
     }
     return held;
   }
+  private parseHeldBlockerMeta(raw: Record<string, Object>): HeldBlockerMeta | undefined {
+    const blocker = Wire.text(raw, 'blocker');
+    if (blocker !== 'background_tasks') return undefined;
+    const tasks: UndeliveredBackgroundTask[] = [];
+    const rawTasks = raw['background_tasks'];
+    if (Array.isArray(rawTasks)) {
+      for (const entry of rawTasks as Object[]) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, Object>;
+        const desc = Wire.text(rec, 'description') || Wire.text(rec, 'command') || Wire.text(rec, 'title');
+        if (!desc) continue;
+        const startedRaw = rec['started_at'];
+        let startedAtMs: number | null = null;
+        if (typeof startedRaw === 'number' && Number.isFinite(startedRaw) && startedRaw > 0) {
+          startedAtMs = startedRaw > 1e12 ? startedRaw : startedRaw * 1000;
+        } else if (typeof startedRaw === 'string' && startedRaw.trim()) {
+          const parsed = Date.parse(startedRaw.trim());
+          if (Number.isFinite(parsed) && parsed > 0) startedAtMs = parsed;
+        }
+        tasks.push({ description: desc, startedAtMs });
+      }
+    }
+    const rawCount = Wire.number(raw, 'background_tasks_count', 0);
+    const totalCount = Math.max(rawCount > 0 ? Math.floor(rawCount) : 0, tasks.length);
+    return { blocker, tasks, totalCount };
+  }
+  private applyOutboxUserTags(message: ChatMessage, rawText: string, localOps: boolean = false): void {
+    const side = extractSideRequest(rawText || '');
+    const display = messageDisplay(side.cleanText), content = parseMessageContent(display?.text ?? side.cleanText);
+    const cardReply = parseAssistantActionSource(content?.text || '');
+    message.text = cardReply ? cardReply.text : (content?.text || '');
+    message.source = display.sources;
+    if (!localOps) {
+      message.filePaths = content.files;
+      message.imagePaths = content.images;
+    } else {
+      message.imagePaths = content.images;
+      message.filePaths = content.files;
+    }
+    this.indexMessageExtras(message, side, cardReply);
+  }
+
   private publishMessages(): void {
     const held = this.heldMessages().filter((item: HeldAgentMessage) => !this.echoedMessages.has(item.id));
     const heldIds = new Set(held.map((item: HeldAgentMessage) => item.id));
     const heldBubbles = held.map((item: HeldAgentMessage): ChatMessage => {
-      const display = messageDisplay(item.text), content = parseMessageContent(display.text);
-      const message = new ChatMessage('held:' + item.id, 'user', content.text);
-      message.held = item; message.at = Date.parse(item.at) || 0; message.localImageCount = item.images; message.source = display.sources;
-      message.ownerTarget = this.target(); message.filePaths = content.files; message.imagePaths = content.images;
+      const message = new ChatMessage('held:' + item.id, 'user', '');
+      message.held = item; message.at = Date.parse(item.at) || 0; message.localImageCount = item.images;
+      message.ownerTarget = this.target();
+      this.applyOutboxUserTags(message, item.text, false);
       return message;
     });
     const messages = this.localMessages.filter((entry: ChatOutboxEntry) => entry.target === this.target() && !this.echoedMessages.has(entry.id) && !heldIds.has(entry.id)).map((entry: ChatOutboxEntry): ChatMessage => {
-      const display = messageDisplay(entry.text), content = parseMessageContent(display.text), message = new ChatMessage('local:' + entry.id, 'user', content.text);
-      message.at = entry.at; message.source = display.sources; message.imagePaths = content.images; message.filePaths = content.files;
-      message.ownerTarget = entry.target; message.localImageCount = entry.imageCount; message.localOperation = entry.id; message.deliveryState = entry.state; message.failed = entry.state === 'failed'; return message;
+      const message = new ChatMessage('local:' + entry.id, 'user', '');
+      message.at = entry.at; message.ownerTarget = entry.target; message.localImageCount = entry.imageCount;
+      message.localOperation = entry.id; message.deliveryState = entry.state; message.failed = entry.state === 'failed';
+      this.applyOutboxUserTags(message, entry.text, true);
+      return message;
     });
     const stream = this.transcript;
     const tailWork = this.renderedMessages[this.renderedMessages.length - 1]?.work;
@@ -4118,7 +4834,11 @@ export class ClientModel {
           !(tailWork?.agent === 'claude' && tailWork.sectionTitle)) pulse = tr('work_live_active');
       }
     }
-    const display = this.renderedMessages.filter(message => !hideEmptyWork || !message.work || message.work.inspectionSteps.length > 0);
+    const rawDisplay = this.renderedMessages.filter(message => !hideEmptyWork || !message.work || message.work.inspectionSteps.length > 0);
+    const showTurnChanges = this.showsTurnChanges();
+    const display = showTurnChanges
+      ? rawDisplay
+      : rawDisplay.map((item: ChatMessage): ChatMessage => item.turnChanges ? item.withoutTurnChanges() : item);
     if (this.liveTranscriptText) {
       const last = display[display.length - 1];
       const continues = last?.role === 'assistant' && !!last.text && !last.turnDuration && !last.processIds && this.liveTranscriptText.startsWith(last.text);
@@ -4158,7 +4878,13 @@ export class ClientModel {
     overrideHistory?: string,
     overrideTailBranches?: readonly TailBranchSummary[],
   ): void {
-    const changed = !stableItems || items !== this.publishedSource, working = running || !!this.transcript?.liveActive;
+    const changed = !stableItems || items !== this.publishedSource;
+    const tailWithdrawn = items.length > 0 && (items[items.length - 1] as Object as Record<string, Object>)['withdrawn'] === true;
+    if (changed && tailWithdrawn) {
+      this.transcript?.clearLive();
+      if (this.liveTranscriptText) this.liveTranscriptText = '';
+    }
+    const working = tailWithdrawn ? running : (running || !!this.transcript?.liveActive);
     const history = overrideHistory !== undefined ? overrideHistory : (this.transcript?.historyKey || '');
     const branches = overrideTailBranches !== undefined ? overrideTailBranches : this.transcript?.tailBranches?.();
     const branchesChanged = overrideTailBranches !== undefined
@@ -4170,24 +4896,37 @@ export class ClientModel {
     if (branchesChanged) this.tailBranches = branches ? branches.slice() : [];
     if (changed || this.planFromStart !== fromStart) this.planReplay = undefined;
     this.planFromStart = fromStart;
+    const rawVisible = filterWithdrawnItems(items);
+    const withdrawnIds = withdrawnClientMsgIds(items);
+    const withdrawnSet = withdrawnClientMsgIdSet(items);
     if (changed) {
-      this.publishedSource = stableItems ? items : undefined; this.revisionItems = items.slice();
+      this.publishedSource = stableItems ? items : undefined; this.revisionItems = rawVisible.slice();
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
       if (items.length > 0 && this.selected.id && this.profile.id) {
-        this.indexTranscriptArchive(this.selected, items);
+        this.indexTranscriptArchive(this.selected, rawVisible);
+      }
+      if (withdrawnIds.length > 0 && this.target()) {
+        this.scheduleWithdrawnRestore(this.scope(), this.target(), items, withdrawnIds);
       }
     }
     if (changed || this.publishedRunning !== working) {
       const liveSid = this.selected.session || this.selected.id;
       const historyLegs = this.selected.kind === 'session' ? Wire.rows(this.sessionRow().data(), 'engine_history') : [];
-      const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(items, historyLegs, liveSid) : items;
+      const activeItems = historyLegs.length ? this.sliceLiveEngineStretch(rawVisible, historyLegs, liveSid) : rawVisible;
       const isMain = this.isMainActivityRow(this.selected);
       const projection = isMain ? splitBackgroundRounds(activeItems, running) : undefined;
       this.activityOwner = isMain ? this.target() : '';
       this.activityRounds = projection?.rounds || [];
       this.renderedMessages = this.projectMessages(projection?.timeline || activeItems, running);
       const feedback = this.sendAttempts.get(this.target());
-      if (feedback) { feedback.observeItems(projection?.timeline || activeItems); this.feedbackChanged(); }
+      if (feedback) {
+        if (withdrawnSet.has(feedback.id.toLowerCase())) {
+          feedback.finish();
+        } else {
+          feedback.observeItems(projection?.timeline || activeItems);
+        }
+        this.feedbackChanged();
+      }
     }
     this.publishedRunning = working;
     this.reconcileMessageCopies();
@@ -4420,19 +5159,44 @@ export class ClientModel {
     return this.projectMessages(items, running, historical);
   }
   private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
+    const visibleInputItems = this.messageSideRequests
+      ? filterWithdrawnItems(items)
+      : (items.some((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] === true)
+        ? items.filter((it: TranscriptItem) => (it as Object as Record<string, Object>)['withdrawn'] !== true)
+        : items);
     const target = this.target();
     const session = this.sessionRow().data();
     const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
     const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript' || (this.selected?.session || this.selected?.id || '').includes('@');
-    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
+    const agent = Wire.text(session, 'agent');
+    const scope = JSON.stringify([target, this.revisionHistory, agent, cwd, delegated, this.language]);
+    if (!historical && this.messageProjectionScope !== scope) {
+      this.messageProjectionScope = scope;
+      this.exchangeProjection = { exchanges: new Map() };
+      this.projectedMessages = new WeakMap<TranscriptDisplayRow, ChatMessage>();
+    }
+    const mapped = historical ? undefined : this.projectedMessages;
+    const messages = projectTranscriptRows(visibleInputItems, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, agent,
       (action: string): string => tr('next_step_' + action),
-      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
+      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(visibleInputItems[0]?.seq ?? 0) ?? 0 : 0,
+      historical ? undefined : this.exchangeProjection).map((row, index, rows): ChatMessage => {
+      // Image grouping mutates the anchor, and expanding clipped inputs can supply
+      // attachments without a wire item change. Rebuild those rows even in old turns.
+      let reusable = row.kind !== 'image';
+      if (row.kind === 'input') {
+        const before = rows[index - 1]?.kind, after = rows[index + 1]?.kind;
+        reusable = !row.item.full_size && !row.item.question_replies_cut &&
+          before !== 'image' && before !== 'input' && after !== 'image' && after !== 'input';
+      }
+      const cached = reusable ? mapped?.get(row) : undefined;
+      if (cached) return cached;
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
         summary.historical = historical;
         summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work, cwd); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
+        mapped?.set(row, summary);
         return summary;
       }
       const item = row.item;
@@ -4493,23 +5257,51 @@ export class ClientModel {
         message.role = 'next_step'; message.nextStep = row.proposal;
       } else if (row.kind === 'image') {
         message.role = item.role === 'user' ? 'user' : 'assistant'; message.imageId = item.id;
+        const itemMachine = transcriptItemSourceMachine(item);
+        const itemVer = transcriptItemImageVersion(item);
+        message.sourceMachine = itemMachine;
+        message.imageVersion = itemVer;
+        if (item.id && (itemMachine || itemVer)) {
+          const meta: Record<string, string> = {};
+          if (itemMachine) meta['sourceMachine'] = itemMachine;
+          if (itemVer) meta['imageVersion'] = itemVer;
+          message.imageMeta[item.id] = meta;
+        }
       } else if (row.kind === 'event' || (row.kind === 'input' && isAgentInput(item))) {
         message.role = 'event'; message.event = item;
       } else if (row.kind === 'input') {
         message.taskBrief = delegated;
         message.userTextClipped = Number(item.full_size) > 0 || item.question_replies_cut === true;
-        const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
-        message.role = 'user'; message.text = content.text; message.source = display.sources;
-        if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
-        const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
-        const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
-          expanded.at === message.at && expanded.preview === item.text;
-        if (same && expanded!.attachmentOnly) message.text = '';
-        message.imagePaths = same ? expanded!.images : content.images;
-        message.filePaths = same ? expanded!.files : content.files;
+        if (this.messageSideRequests) {
+          const side = extractSideRequest(item.text || '');
+          const display = messageDisplay(side.cleanText), content = parseMessageContent(display?.text ?? side.cleanText, message.userTextClipped, !delegated);
+          const cardReply = parseAssistantActionSource(content?.text || '');
+          message.role = 'user'; message.text = cardReply ? cardReply.text : (content?.text || ''); message.source = display.sources;
+          if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
+          this.indexMessageExtras(message, side, cardReply);
+          const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
+          const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
+            expanded.at === message.at && expanded.preview === item.text;
+          if (same && expanded!.attachmentOnly) message.text = '';
+          message.imagePaths = same ? expanded!.images : content.images;
+          message.filePaths = same ? expanded!.files : content.files;
+        } else {
+          const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
+          message.role = 'user'; message.text = content.text; message.source = display.sources;
+          if (display.engineSwitch) message.engineSwitch = display.engineSwitch;
+          const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
+          const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
+            expanded.at === message.at && expanded.preview === item.text;
+          if (same && expanded!.attachmentOnly) message.text = '';
+          message.imagePaths = same ? expanded!.images : content.images;
+          message.filePaths = same ? expanded!.files : content.files;
+        }
         message.queued = item.queued === true;
       } else {
         message.role = 'assistant'; message.text = item.text || ''; message.narration = row.kind === 'narration';
+        if (this.messageSideRequests && message.text) {
+          message.filePaths = extractAssistantReplyFiles(message.text);
+        }
         message.textLang = typeof item.text_lang === 'string' ? item.text_lang.trim() : '';
         message.replyModel = typeof item['model'] === 'string' ? (item['model'] as string).trim() : '';
         message.replySeq = typeof item.seq === 'number' ? item.seq : 0;
@@ -4522,6 +5314,7 @@ export class ClientModel {
         message.unread = item['unread'] === true;
         message.replyUsage = parseReplyTokenUsage(item['usage'] as Object);
       }
+      if (reusable) mapped?.set(row, message);
       return message;
     });
     const combined: ChatMessage[] = [];
@@ -4574,6 +5367,9 @@ export class ClientModel {
   }
   private closeTranscript(): Promise<void> {
     this.expandedAttachments.clear();
+    this.messageProjectionScope = '';
+    this.exchangeProjection = undefined;
+    this.projectedMessages = undefined;
     this.transcriptHistoryReady = false;
     this.resetTranscriptLoadState();
     const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch(() => {}) : Promise.resolve();
@@ -4728,7 +5524,7 @@ export class ClientModel {
     const root=this.directoryParent;
     return root && root.profile.id===this.profile.id && root.profile.hubId===this.profile.hubId ? root : this;
   }
-  canForwardTo(row:ResourceRow,ended:boolean=true):boolean {
+  canForwardTo(row:ResourceRow,ended:boolean=true,allowSelected:boolean=false):boolean {
     if (!this.connected || (row.group && row.group!==this.profile.id) || !['session','conversation'].includes(row.kind) ||
       !row.id || !row.machine || !this.profile.id) return false;
     const endpoints=this.forwardDirectory();
@@ -4739,15 +5535,15 @@ export class ClientModel {
     if(Wire.bool(d,'deleted') || Wire.has(d,'capabilities') && !Wire.bool(caps,'send'))return false;
     if (!effective.canSend || Wire.bool(d,'archived') || Wire.bool(d,'health') || Wire.bool(d,'is_health') ||
         Wire.text(d,'space')==='health' || Wire.text(d,'purpose')==='health' || Wire.text(d,'kind')==='health') return false;
-    if (this.selected.machine===row.machine && (this.selected.session||this.selected.id)===(row.session||row.id)) return false;
+    if (!allowSelected && this.selected.machine===row.machine && (this.selected.session||this.selected.id)===(row.session||row.id)) return false;
     if (row.kind==='conversation' || Wire.bool(d,'assistant')) return true;
     const machine=endpoints.machines.find((m:ResourceRow)=>m.id===row.machine && (!m.group || m.group===this.profile.id));
     return !!machine && Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
   }
-  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean):Promise<void> {
+  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false):Promise<void> {
     const generation=this.connectionGeneration(),scope=this.scope();
     const key=JSON.stringify([scopeKey({groupId:this.profile.id,managerId:target.manager || this.profile.manager}),target.kind,target.machine,target.id]);
-    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target);
+    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected);
     if(!current()) throw new Error('request_updated');
     const root=this.directoryParent || this, viewers:ClientModel[]=[root,...Array.from(root.views.values())];
     const active=viewers.filter((v:ClientModel)=>v.selected.id && v.target()===key && !v.draftLoading && !v.retired);
@@ -4839,6 +5635,22 @@ export class ClientModel {
       await store.stage(scope, entry); staged = true;
       if (admit && !admit() || !this.owns(generation, scope) || this.target() !== target || this.repository !== repo || !draftCurrent() || this.decisionBlocksMessage() || !this.canSend()) { feedback.finish(); this.feedbackChanged(); await store.settle(scope, entry.id, 'failed'); this.activeMessages.delete(entry.id); entry.state = 'failed'; if (this.owns(generation, scope) && this.target() === target) { this.operationState = 'failed'; this.error = 'request_updated'; this.publishMessages(); } return false; }
       this.localMessages = this.localMessages.filter((old: ChatOutboxEntry) => old.id !== entry.id).concat([entry]); this.publishMessages();
+      const ownImageData = images.map((img: Object) => {
+        const rec = img as Record<string, Object>;
+        const data = typeof rec['data'] === 'string' ? rec['data'] as string : '';
+        const mime = typeof rec['mime'] === 'string' && (rec['mime'] as string).trim() ? (rec['mime'] as string).trim() : 'image/jpeg';
+        return data ? (mime + '\n' + data) : '';
+      }).filter((v: string) => !!v);
+      const ownSendText = restorableTextForOwnSend(
+        text,
+        draft,
+        context,
+        attachmentSnapshot,
+        images.length,
+        ClientModel.withdrawnStandInNotes()
+      );
+      this.ownSends.noteSend(target, entry.id, ownSendText, images.length, ownImageData, context, entry.at);
+      void this.persistOwnSends(scope);
       dispatched = true;
       const currentRow = this.sessionRow(row);
       const isAssistant = row.kind === 'conversation' || Wire.bool(currentRow.data(), 'assistant');
@@ -4850,7 +5662,7 @@ export class ClientModel {
         if (feedback.visible(now) === 'processing') entry.acceptedAt = now;
       }
       this.feedbackChanged();
-      if (reply && row.kind === 'session' && Wire.text(reply, 'delivered') === 'later') {
+      if (reply && (row.kind === 'session' || row.kind === 'conversation') && Wire.text(reply, 'delivered') === 'later') {
         const raw = Wire.object(reply, 'undelivered'), held = HeldAgentMessage.from(raw);
         if (held?.id === entry.id) {
           if (!paired()) { this.activeMessages.delete(entry.id); return true; }
@@ -5695,8 +6507,16 @@ export class ClientModel {
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
-      !this.features.includes('agent_message_hold') || this.echoedMessages.has(expected.id)) return false;
+      this.echoedMessages.has(expected.id)) return false;
     const row = this.sessionRow(), data = row.data(), capabilities = this.capabilities();
+    if (row.kind === 'conversation') {
+      if (!(row.session || row.id) || (row.group && row.group !== this.profile.id) ||
+        (row.manager && row.manager !== this.profile.manager)) return false;
+      if (!this.canCompose() && Wire.bool(data, 'deleted')) return false;
+      const held = this.matchingHeldInstruction(expected, row);
+      return !!held && (!retry || (held.state === 'failed' && !held.deleteOnly));
+    }
+    if (!this.features.includes('agent_message_hold')) return false;
     if (!row.machine || !(row.session || row.id) || (row.group && row.group !== this.profile.id) ||
       (row.manager && row.manager !== this.profile.manager)) return false;
     // The manager keeps this read-capable placeholder while a runtime is absent from its computer.
@@ -5736,6 +6556,9 @@ export class ClientModel {
   }
   private heldActionPath(id: string): string {
     const row = this.selected;
+    if (row.kind === 'conversation') {
+      return '/api/v1/assistant/conversations/' + segment(row.session || row.id) + '/undelivered/' + segment(id);
+    }
     return '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/held/' + segment(id);
   }
   async actOnHeld(message: ChatMessage, retry: boolean, admit?: () => boolean): Promise<void> {
@@ -6101,7 +6924,7 @@ export class ClientModel {
     this.managers = [ResourceRow.from(Wire.payload(['id', 'name', 'integrations_projection_v1'], ['demo', tr('local_demo'), true]), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
     else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
-    this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); this.syncSideViews();
+    this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.directoryUnavailableHubs = []; this.publishDirectory(); this.syncSideViews();
     if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
     if (this.context && !this.detached) {
       scheduleWidgetSnapshotSync(this.context, this);
@@ -6110,14 +6933,15 @@ export class ClientModel {
     if (demo) void this.refreshTodayTokens(demo, this.generation, this.scope());
   }
   useDemo(): void {
-    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
+    this.ssh.stop(); this.stopReconnect(); this.closePendingRoute(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
     this.archives = new SessionArchive();
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
     this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
     this.features = []; this.rememberedHubModules = null; this.sidebarConfig = ''; this.navigationSyncStatus = 'localOnly'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
     this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
-    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
+    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined;
+    void this.loadBotmuxDisplayMode();
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.todosV2 = true; this.todosV2Supported = true; this.todosV2Prefs = defaultClientTodosV2Prefs();
     this.integrationsV2 = true; this.integrationsV2Supported = true; this.integrationsProjectionCapable = true;
@@ -6144,6 +6968,7 @@ export class ClientModel {
   async background(keepTransportAlive: boolean = false): Promise<void> {
     this.foreground = false;
     this.stopCenterRecheck();
+    this.closePendingRoute();
     if (!this.detached) { nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); replyTranslationStore.pauseAll(); }
     if (!keepTransportAlive) { this.ssh.stop(); this.stopReconnect(); }
     this.cancelDraftTimer();
@@ -6164,63 +6989,21 @@ export class ClientModel {
     repository?.close();
     for (const view of this.views.values()) view.suspendBackgroundTransport();
   }
-  activateForeground(): void { this.foreground = true; if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
-  async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo) await this.selectProfile(this.profile, true); await this.flushNotification(); }
+  activateForeground(): void { this.foreground = true; this.scheduleCenterRecheck(); if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
+  async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo && !this.connected) await this.selectProfile(this.profile, true); await this.flushNotification(); }
   async shutdown(): Promise<void> { await this.background(); this.retireViews(); if (!this.detached) { await this.local.close(); await this.archiveStore.close(); await this.localAiBridge.release(); } }
 
   /** Normalizes a candidate Hub alternate URL matching `HubTransport.normalizeBaseUrl()` and `EndpointConfig` (`https://`-only). */
   private normalizeCandidateHubUrl(raw: string): string {
-    const trimmed = (raw || '').trim();
-    if (!trimmed || trimmed.length > 2048 || /[\s\r\n\\\u0000-\u001f\u007f]/.test(trimmed)) return '';
-    const m = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?$/i.exec(trimmed);
-    if (!m || m[1].toLowerCase() !== 'https') return '';
-    const authority = m[2];
-    const rawPath = m[3] || '';
-    if (authority.includes('@')) return '';
-    let host = '';
-    let portText = '';
-    if (authority.startsWith('[')) {
-      const closeIdx = authority.indexOf(']');
-      if (closeIdx <= 1) return '';
-      host = authority.slice(0, closeIdx + 1).toLowerCase();
-      const rest = authority.slice(closeIdx + 1);
-      if (rest.length > 0) {
-        if (!rest.startsWith(':')) return '';
-        portText = rest.slice(1);
-      }
-      if (!/^\[[0-9a-f:.]+\]$/.test(host)) return '';
-    } else {
-      const firstColon = authority.indexOf(':');
-      const lastColon = authority.lastIndexOf(':');
-      if (firstColon !== lastColon) return '';
-      host = (firstColon >= 0 ? authority.slice(0, firstColon) : authority).toLowerCase();
-      portText = firstColon >= 0 ? authority.slice(firstColon + 1) : '';
-      if (!host || host.includes('..') || host.startsWith('.') || host.endsWith('.') ||
-          host.startsWith('-') || host.endsWith('-') || !/^[a-z0-9.-]+$/.test(host)) {
-        return '';
-      }
-      if (!host.includes('.') && host !== 'localhost') return '';
+    try {
+      const normalized = normalizeAltCandidateUrl(raw);
+      return isAllowedAltAddress(normalized) ? normalized : '';
+    } catch (_) {
+      return '';
     }
-    let port = 443;
-    if (portText.length > 0) {
-      if (!/^\d{1,5}$/.test(portText)) return '';
-      port = Number(portText);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
-    }
-    if (rawPath.length > 0) {
-      for (const part of rawPath.split('/')) {
-        let decoded = '';
-        try { decoded = decodeURIComponent(part); } catch (_) { return ''; }
-        if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return '';
-      }
-    }
-    const strippedPath = rawPath.replace(/\/+$/, '');
-    const normalizedPath = strippedPath === '' || strippedPath === '/' ? '' : strippedPath;
-    const portSuffix = port !== 443 ? ':' + String(port) : '';
-    return 'https://' + host + portSuffix + normalizedPath + '/';
   }
 
-  /** Updates post-pairing candidate Hub addresses (`https://`-only, max 8) and refreshes active transport. */
+  /** Updates post-pairing candidate Hub addresses (`https://` or direct LAN `http://`, max 8) and refreshes active transport. */
   async updateHubAddresses(hubId: string, addresses: string[]): Promise<boolean> {
     const cleanId = (hubId || this.profile.id || '').trim();
     if (!cleanId) return false;
@@ -6244,9 +7027,11 @@ export class ClientModel {
       deduped.push(normalized);
     }
     targetProfile.addresses = deduped;
+    targetProfile.manualAddressOrder = deduped.length > 0;
     if (this.profile.id === cleanId) {
       const next = new HubProfile(this.profile.id, this.profile.name, this.profile.baseUrl);
       next.addresses = deduped.slice();
+      next.manualAddressOrder = targetProfile.manualAddressOrder;
       next.viaAddresses = (this.profile.viaAddresses || []).slice();
       next.hubId = this.profile.hubId;
       next.pin = this.profile.pin;
@@ -7018,6 +7803,257 @@ export class ClientModel {
       }
     } finally {
       this.offlineDrainRunning = false;
+    }
+  }
+
+  private indexMessageExtras(message: ChatMessage, side: SideRequestExtraction, cardReply: CardReplyParsed | null): void {
+    const keys: string[] = [];
+    if (message.itemId) keys.push(message.itemId);
+    if (message.id && message.id !== message.itemId) keys.push(message.id);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (side.isSideRequest) this.messageSideRequests.set(k, side);
+      else this.messageSideRequests.delete(k);
+      if (cardReply) this.messageCardReplies.set(k, cardReply);
+      else this.messageCardReplies.delete(k);
+    }
+  }
+
+  sideRequestFor(message: ChatMessage): SideRequestExtraction | undefined {
+    return (message.itemId ? this.messageSideRequests.get(message.itemId) : undefined) ||
+      this.messageSideRequests.get(message.id);
+  }
+
+  cardReplyFor(message: ChatMessage): CardReplyParsed | undefined {
+    return (message.itemId ? this.messageCardReplies.get(message.itemId) : undefined) ||
+      this.messageCardReplies.get(message.id);
+  }
+
+  heldBlockerFor(message: ChatMessage): HeldBlockerMeta | undefined {
+    if (!message.held) return undefined;
+    return this.heldBlockerCache.get(message.held.id);
+  }
+
+  activeBackgroundBlockedHeld(): ActiveBackgroundBlockedHeld | undefined {
+    if (this.selected.kind !== 'conversation') return undefined;
+    for (let i = 0; i < this.messages.length; i++) {
+      const msg = this.messages[i];
+      if (!msg.held) continue;
+      const blocker = this.heldBlockerFor(msg);
+      if (blocker && blocker.blocker === 'background_tasks') {
+        return { message: msg, blocker };
+      }
+    }
+    return undefined;
+  }
+
+  isStoppingBackground(): boolean {
+    return this.stoppingBackgroundKey === this.interruptIdentity();
+  }
+
+  stopBackgroundError(): string {
+    return this.stopBackgroundErrorTarget === this.target() ? this.stopBackgroundErrorMessage : '';
+  }
+
+  private mapStopBackgroundErrorKey(error: Object): string {
+    if (error instanceof HttpFailure) {
+      const code = (error.code || '').trim().toLowerCase();
+      if (code === 'active_turn' || code === 'turn_active') return 'chat_undelivered_bg_refusal_active_turn';
+      if (code === 'compacting' || code === 'compaction') return 'chat_undelivered_bg_refusal_compaction';
+      if (code === 'pending_question' || code === 'question_pending') return 'chat_undelivered_bg_refusal_question';
+      if (code === 'node_outdated' || code === 'unsupported' || error.status === 404 || error.status === 501) {
+        return 'chat_undelivered_bg_refusal_outdated';
+      }
+      if (error.message && !/^[a-z0-9_]+$/.test(error.message)) return error.message;
+    }
+    return error instanceof Error && error.message ? error.message : 'failed';
+  }
+
+  async stopBackgroundTasksAndSend(heldId: string): Promise<boolean> {
+    if (!this.connected || this.demo || !this.repository || !heldId) return false;
+    const row = this.selected;
+    if (row.kind !== 'conversation') return false;
+    const key = this.interruptIdentity();
+    if (this.stoppingBackgroundKey === key) return false;
+    const generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const sid = row.session || row.id;
+    const path = '/api/v1/assistant/conversations/' + segment(sid) + '/undelivered/' + segment(heldId) + '/stop-background-and-send';
+    this.stoppingBackgroundKey = key;
+    if (this.stopBackgroundErrorTarget === target) this.stopBackgroundErrorMessage = '';
+    try {
+      await repo.call(path, 'POST', {}, '', (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo);
+      if (!this.owns(generation, scope) || this.target() !== target || this.repository !== repo) return false;
+      const source = this.sessionRow(row), data = source.data(), list = Wire.rows(data, 'undelivered');
+      if (list.length > 0) {
+        const updated = list.map((entry: Record<string, Object>) => {
+          const eid = Wire.text(entry, 'id');
+          if (eid !== heldId && Wire.text(entry, 'blocker') !== 'background_tasks') return entry;
+          const next: Record<string, Object> = {};
+          const keys = Object.keys(entry);
+          for (let ki = 0; ki < keys.length; ki++) {
+            const k = keys[ki];
+            if (k === 'blocker' || k === 'background_tasks' || k === 'background_tasks_count' || k === 'error') continue;
+            next[k] = entry[k];
+          }
+          next['state'] = 'waiting';
+          return next;
+        });
+        data['undelivered'] = updated;
+        source.raw = JSON.stringify(data);
+        this.heldBlockerCache.delete(heldId);
+        this.publishMessages();
+      }
+      this.queueRefresh(true);
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.target() === target) {
+        const msgKey = this.mapStopBackgroundErrorKey(error as Object);
+        this.stopBackgroundErrorTarget = target;
+        this.stopBackgroundErrorMessage = tr(msgKey) !== msgKey ? tr(msgKey) : msgKey;
+      }
+      return false;
+    } finally {
+      if (this.stoppingBackgroundKey === key) this.stoppingBackgroundKey = '';
+    }
+  }
+
+  async continueInNewChat(): Promise<boolean> {
+    if (!this.connected || this.demo || !this.repository) return false;
+    const row = this.selected;
+    if (!row || (row.kind !== 'session' && row.kind !== 'conversation')) return false;
+    const sid = row.session || row.id;
+    const machine = row.machine || this.mainMachineId;
+    if (!sid || !machine) return false;
+    const target = this.target();
+    if (this.continuingNewChatTarget === target) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    this.continuingNewChatTarget = target;
+    try {
+      const path = '/api/v1/sessions/' + segment(machine) + '/' + segment(sid) + '/continue-in-new-chat';
+      const result = await repo.call(path, 'POST', {}, util.generateRandomUUID(), (): boolean => this.owns(generation, scope) && this.repository === repo);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      const sessionObj = Wire.object(result, 'session');
+      const nextRow = Object.keys(sessionObj).length > 0
+        ? ResourceRow.from(sessionObj, row.kind)
+        : undefined;
+      await this.refresh();
+      if (nextRow && this.owns(generation, scope)) {
+        nextRow.group = this.profile.id;
+        await this.select(nextRow);
+      }
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope)) this.failure(error as Error);
+      return false;
+    } finally {
+      if (this.continuingNewChatTarget === target) this.continuingNewChatTarget = '';
+    }
+  }
+
+  private async restoreOwnSendsForScope(scope: string): Promise<void> {
+    if (!scope || this.ownSendsLoadedScope === scope) return;
+    if (this.ownSendsLoadTask) {
+      await this.ownSendsLoadTask.catch(() => {});
+      if (this.ownSendsLoadedScope === scope) return;
+    }
+    const task = (async (): Promise<void> => {
+      try {
+        const raw = await this.local.get('own-sends:' + scope);
+        if (raw && this.scope() === scope) {
+          this.ownSends.adoptJson(raw);
+        }
+        if (this.scope() === scope) this.ownSendsLoadedScope = scope;
+      } catch (_) {}
+    })();
+    this.ownSendsLoadTask = task;
+    try { await task; } finally { if (this.ownSendsLoadTask === task) this.ownSendsLoadTask = undefined; }
+  }
+
+  private async persistOwnSends(scope: string): Promise<void> {
+    if (!scope) return;
+    try { await this.local.put('own-sends:' + scope, this.ownSends.exportJson()); } catch (_) {}
+  }
+
+  private agentLabelForWithdrawn(): string {
+    const data = this.sessionRow().data();
+    return Wire.text(data, 'agent_label') || Wire.text(data, 'agent') || this.selected?.title || 'Claude';
+  }
+
+  private static readonly withdrawnStandInKeys: readonly string[] = [
+    'chat_context_only_note',
+    'chat_forward_single_note',
+    'chat_forward_several_note',
+    'chat_context_image_note',
+    'chat_context_files_note'
+  ];
+
+  private static withdrawnStandInNotes(): string[] {
+    return ClientModel.withdrawnStandInKeys.map((key: string): string => tr(key)).filter((v: string): boolean => !!v.trim());
+  }
+
+  private static mergeWithdrawnDraft(currentDraft: string, restoredText: string): string {
+    const cur = currentDraft.trim();
+    const back = restoredText.trim();
+    if (!cur) return back;
+    if (!back) return cur;
+    return back + '\n' + cur;
+  }
+
+  private scheduleWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
+    const prev = this.withdrawnRestoreChain;
+    const task = (async (): Promise<void> => {
+      if (prev) await prev.catch(() => {});
+      await this.restoreOwnSendsForScope(scope);
+      if (this.retired || this.scope() !== scope) return;
+      this.processWithdrawnMessages(target, rawItems, withdrawnIds);
+    })();
+    this.withdrawnRestoreChain = task;
+    void task.finally(() => {
+      if (this.withdrawnRestoreChain === task) this.withdrawnRestoreChain = undefined;
+    });
+  }
+
+  private processWithdrawnMessages(target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
+    if (target !== this.target()) return;
+    const scope = this.scope();
+    const pending: WithdrawnPendingRef[] = this.localMessages
+      .filter((entry: ChatOutboxEntry) => entry.target === target && entry.state !== 'done')
+      .map((entry: ChatOutboxEntry): WithdrawnPendingRef => ({ id: entry.id, createdAt: entry.at }));
+    const plan = this.ownSends.peekNewestRestore(
+      target,
+      rawItems,
+      withdrawnIds,
+      pending,
+      (item: TranscriptItem): boolean => isAgentInput(item),
+      ClientModel.withdrawnStandInNotes()
+    );
+    if (target !== this.target()) return;
+    if (plan.handledIds.length > 0) {
+      this.ownSends.commitRestoreClaim(target, plan.handledIds);
+      void this.persistOwnSends(scope);
+    }
+    const restored = plan.candidate;
+    if (!restored) return;
+    if (restored.text.trim()) {
+      this.updateDraft(ClientModel.mergeWithdrawnDraft(this.draft, restored.text));
+    }
+    if (restored.context) {
+      this.sourceContext = this.sourceContext.trim()
+        ? this.appendContextEntries(this.sourceContext, restored.context)
+        : restored.context;
+    }
+    this.withdrawnRestoreImages = restored.images.slice();
+    void this.persistDraft().catch(() => {});
+    const agent = this.agentLabelForWithdrawn();
+    this.withdrawnNoticeId = restored.id;
+    this.withdrawnNoticeText = tr('chat_withdrawn_restored').replace('{agent}', agent);
+  }
+
+  clearWithdrawnNotice(id: string): void {
+    if (this.withdrawnNoticeId === id) {
+      this.withdrawnNoticeId = '';
+      this.withdrawnNoticeText = '';
+      this.withdrawnRestoreImages = [];
     }
   }
 }

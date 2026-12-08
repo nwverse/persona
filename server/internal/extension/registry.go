@@ -168,10 +168,10 @@ type Registry struct {
 	Logf func(format string, args ...any)
 	// RemoteManifest asks a remote plugin for its manifest (the hub's host; initialize, or GET /manifest).
 	RemoteManifest func(ctx context.Context, r Remote) (*Manifest, error)
-	// CanEnable says why a plugin (its source and manifest) may not be on now, nil when it may: asked before it is
+	// CanEnable says why a plugin (its record and manifest) may not be on now, nil when it may: asked before it is
 	// switched on, installed (on at once) or upgraded while on. A rollback is not asked (it goes back to a version
 	// that ran; the hub rolls back a broken upgrade itself).
-	CanEnable func(ctx context.Context, source string, m *Manifest) error
+	CanEnable func(ctx context.Context, rec Record, m *Manifest) error
 	// PlanCandidates gives the main preview the joint upgrade graph; PlanGuard keeps market trust unchanged while committing.
 	PlanCandidates func(context.Context, *Manifest, string) []*Manifest
 	PlanGuard      func(context.Context, []*Preview) (func(), error)
@@ -187,6 +187,14 @@ type Registry struct {
 	// after a change work (#5906): an error saves nothing. Called outside the registry's operation, with the values in
 	// plain text, never kept.
 	SettingsCheck func(ctx context.Context, p *Extension, config json.RawMessage, secrets map[string]string) error
+	// TriageRulesExempt says a package manifest does not need the conventional top-level triage_rules setting even
+	// though it contributes an inbox connector: its inbox role is admitted as a compiled-in connector's official
+	// hand-off successor and the host runs the same inbox admission as for the built-in (#16271, the imessage
+	// package). The source and verifiedOfficial arguments carry the install provenance the registry established, so
+	// the composition root limits the exemption to the verified official-market hand-off slot; the manifest's id and
+	// shape alone never prove its source. The composition root owns the product-specific shape; nil keeps the
+	// generic gate for every package.
+	TriageRulesExempt func(m *Manifest, source Source, verifiedOfficial bool) bool
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload

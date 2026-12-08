@@ -43,12 +43,13 @@ struct ReplyUsageFooter: View {
             }
             .font(Theme.Font.caption)
             .foregroundStyle(Theme.Reply.secondaryInk)
-            .padding(.top, Theme.Space.xs)
+            // 12 pt under the reply: at 4 pt a press on its last line went to Translate below it (#24011).
+            .padding(.top, Theme.Space.m)
         } else if let view {
             usageLine(view)
                 .font(Theme.Font.caption)
                 .foregroundStyle(Theme.Reply.secondaryInk)
-                .padding(.top, Theme.Space.xs)
+                .padding(.top, Theme.Space.m)
         }
     }
 
@@ -110,18 +111,24 @@ extension ReplyTranslations {
     }
 }
 
-/// The card in a sheet a tap on the cost opens.
+/// The card in a sheet a tap on the cost opens, as tall as the card (the owner, 2026-12-06: no empty half sheet under it).
+/// Measured inside the scroll view, as `KBRemoveLinkSheet` does: a card taller than the screen (the largest text
+/// sizes) gets the tallest sheet the system gives and scrolls; `.medium` only until it is measured.
 private struct ReplyUsageDetails: View {
     var detail: ReplyUsageDetail
     var lines: [String]
+    @State private var height: CGFloat = 0
 
     var body: some View {
         ScrollView {
             ReplyUsageCardView(detail: detail, lines: lines)
                 .padding(Theme.Space.page)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height.rounded(.up) }) { height = $0 }
         }
+        .scrollBounceBehavior(.basedOnSize)
         .themedGroupedPage()
-        .presentationDetents([.medium, .large])
+        .presentationDetents(height > 0 ? [.height(height)] : [.medium])
+        .presentationDragIndicator(.visible)
     }
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1178,5 +1179,435 @@ func TestInboxLocalReadOnlyBashPlumbingAndHelpAllowlist(t *testing.T) {
 	}
 	if inboxHelpOrVersionAllowed([]string{"lark-cli", "foo.bar", "--help"}, nil) {
 		t.Fatalf("inboxHelpOrVersionAllowed unexpectedly allowed dotted lark-cli subcommand")
+	}
+}
+
+func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanRepo := filepath.Join(f.home, "work")
+	subDir := filepath.Join(cleanRepo, "sub")
+	otherDir := filepath.Join(f.home, "other")
+	agyDir := filepath.Join(f.home, ".gemini", "antigravity-cli")
+	for _, d := range []string{subDir, otherDir, filepath.Join(f.home, ".ssh"), filepath.Join(f.home, ".persona"), agyDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cleanRepo, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".ssh", "id_rsa"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, ".persona", "hub.json"), []byte(`{"token":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "mcp_config.json"), []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasSymlink := os.Symlink(otherDir, filepath.Join(cleanRepo, "link")) == nil
+
+	// Layer 3 and policy helpers must fail closed when baseCwd itself is relative.
+	if f.n.inboxReadOnlyPathAllowed("../.ssh", ".", true) {
+		t.Fatal("inboxReadOnlyPathAllowed unexpectedly allowed relative path against relative baseCwd")
+	}
+	if !f.n.inboxSecretPathDeniedWithMode("../.ssh/id_rsa", ".", false) {
+		t.Fatal("inboxSecretPathDeniedWithMode failed open on relative baseCwd")
+	}
+	if _, bad := f.n.resolveInboxBaseDir("sub", "."); !bad {
+		t.Fatal("resolveInboxBaseDir failed open on relative baseCwd")
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		{"fd --base-directory . --search-path ../.ssh", "fd --base-directory . --search-path ../.ssh"},
+		{"fd --base-directory=. positional ../.ssh", "fd --base-directory=. '' ../.ssh"},
+		{"fd --base-directory . --ignore-file ../.persona/hub.json", "fd --base-directory . --ignore-file ../.persona/hub.json"},
+		{"fd --base-directory sub --search-path ../../.ssh", "fd --base-directory sub --search-path ../../.ssh"},
+		{"fd --base-directory sub --search-path ../../.persona", "fd --base-directory sub --search-path ../../.persona"},
+		{"fd duplicate --base-directory", "fd --base-directory sub --base-directory ../.ssh"},
+		{"fd search-path plus positional path", "fd --search-path . '' ../.ssh"},
+		{"fd nonexistent --base-directory", "fd --base-directory does-not-exist --search-path ."},
+		{"fd inline tilde --base-directory", "fd --base-directory=~/work/sub --search-path ."},
+		{"fd leading-space --base-directory", "fd --base-directory ' sub' --search-path ."},
+		{"cat leading-space path", "cat ' sub'"},
+		{"git diff leading-space pathspec", "git diff -- ' link'"},
+		{"git show rev:path with leading space", "git show 'HEAD: link'"},
+		{"git log -L with leading space", "git log -L '1,10: link'"},
+		{"git diff --relative with leading space", "git diff --relative=' link'"},
+	}
+	if hasSymlink {
+		rejected = append(rejected,
+			struct {
+				name string
+				cmd  string
+			}{"fd symlinked --base-directory escaping via ../.ssh", "fd --base-directory link --search-path ../.ssh"},
+			struct {
+				name string
+				cmd  string
+			}{"fd tilde symlink + .. collapse bypass", "fd --base-directory ~/work/link/.. --search-path .ssh"},
+			struct {
+				name string
+				cmd  string
+			}{"cat tilde symlink + .. collapse bypass", "cat ~/work/link/../.ssh/id_rsa"},
+			struct {
+				name string
+				cmd  string
+			}{"git -C tilde symlink + .. collapse bypass", "git -C ~/work/link/.. status"},
+		)
+		// Literal "~" directory inside cleanRepo pointing to ~/.ssh, Antigravity secrets, and recursive secret ancestors.
+		if err := os.MkdirAll(filepath.Join(cleanRepo, "~"), 0o755); err == nil {
+			if os.Symlink(filepath.Join(f.home, ".ssh"), filepath.Join(cleanRepo, "~", "leak")) == nil {
+				rejected = append(rejected,
+					struct {
+						name string
+						cmd  string
+					}{"quoted tilde pointing into repo literal ~ symlink", "cat '~/leak/id_rsa'"},
+					struct {
+						name string
+						cmd  string
+					}{"fd --base-directory with literal ~ in repo", "fd --base-directory '~/leak'"},
+				)
+			}
+			if os.Symlink(filepath.Join(agyDir, "mcp_config.json"), filepath.Join(cleanRepo, "~", "agy_mcp")) == nil {
+				rejected = append(rejected,
+					struct {
+						name string
+						cmd  string
+					}{"quoted tilde pointing to Antigravity mcp_config.json", "cat '~/agy_mcp'"},
+				)
+				if !f.n.inboxSecretPathDeniedWithMode("~/agy_mcp", cleanRepo, false) {
+					t.Fatal("inboxSecretPathDeniedWithMode missed literal <baseCwd>/~/agy_mcp symlink")
+				}
+				if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":"~/agy_mcp"}`), cleanRepo) {
+					t.Fatal("inboxRuntimePermissionSecretDenied missed literal <baseCwd>/~/agy_mcp symlink")
+				}
+			}
+			if os.Symlink(filepath.Join(f.home, ".gemini"), filepath.Join(cleanRepo, "~", "gemini_dir")) == nil {
+				rejected = append(rejected,
+					struct {
+						name string
+						cmd  string
+					}{"quoted tilde recursive search over ~/.gemini ancestor", "find '~/gemini_dir' -maxdepth 2"},
+				)
+			}
+		}
+		// Non-Bash whitespace-prefixed and whitespace-only symlinks in cleanRepo must be caught without trimming.
+		if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, " link_ssh")) == nil {
+			if !f.n.inboxSecretPathDeniedWithMode(" link_ssh", cleanRepo, false) {
+				t.Fatal("inboxSecretPathDeniedWithMode trimmed leading space and missed ' link_ssh' symlink")
+			}
+		}
+		if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, " ")) == nil {
+			if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":" "}`), cleanRepo) {
+				t.Fatal("inboxRuntimePermissionSecretDenied dropped whitespace-only path ' '")
+			}
+		}
+		jsonStr := func(s string) string {
+			b, _ := json.Marshal(s)
+			return string(b)
+		}
+		if os.Symlink(filepath.Join(f.home, ".ssh"), filepath.Join(cleanRepo, " link_dir")) == nil {
+			if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"cwd":" link_dir","path":"id_rsa"}`), cleanRepo) {
+				t.Fatal("inboxRuntimePermissionSecretDenied trimmed cwd ' link_dir'")
+			}
+			if !f.n.inboxRuntimePermissionSecretDenied("Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":" link_dir/*"}`), cleanRepo) {
+				t.Fatal("inboxPatternCheck trimmed leading whitespace from ' link_dir/*' pattern")
+			}
+		}
+		if os.Symlink(filepath.Join(agyDir, "mcp_config.json"), filepath.Join(cleanRepo, "mcp_link ")) == nil {
+			if !f.n.inboxRuntimePermissionSecretDenied("Glob", json.RawMessage(`{"path":`+jsonStr(cleanRepo)+`,"pattern":"./mcp_link "}`), cleanRepo) {
+				t.Fatal("inboxPatternCheck trimmed trailing whitespace from './mcp_link ' pattern")
+			}
+		}
+		// Multi-candidate baseDirs must not drop secondary candidates when resolving nested toolInput cwds.
+		if !f.n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"cwd":"antigravity-cli","file_path":"mcp_config.json"}`), " "+filepath.Join(f.home, ".gemini")) {
+			t.Fatal("inboxRuntimePermissionSecretDenied dropped secondary baseDirs candidate when resolving nested cwd")
+		}
+		// file:// URI with trailing control whitespace must still match isInboxSharedMemoryPath.
+		memDir := f.n.memoryDir(filepath.Join(f.home, ".persona", "assistant"))
+		if !f.n.isInboxSharedMemoryPath("file://"+filepath.ToSlash(filepath.Join(memDir, "MEMORY.md"))+"\n", cleanRepo) {
+			t.Fatal("isInboxSharedMemoryPath missed file:// URI with trailing newline")
+		}
+		// On POSIX, backslash is a literal filename character: `~\leak` must resolve under baseCwd, not $HOME.
+		if runtime.GOOS != "windows" {
+			if os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(cleanRepo, `~\leak`)) == nil {
+				if !f.n.inboxSecretPathDeniedWithMode(`~\leak`, cleanRepo, false) {
+					t.Fatal(`inboxSecretPathDeniedWithMode expanded ~\leak on POSIX instead of checking <baseCwd>/~\leak`)
+				}
+			}
+		}
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("fd bypass cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+
+	// Positive control: benign relative --base-directory inside cleanRepo stays allowed.
+	dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, "fd --base-directory sub --search-path .",
+		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec != "allow" {
+		t.Fatalf("benign fd --base-directory sub was rejected: dec=%q reason=%q", dec, reason)
+	}
+
+	// Positive control: benign ~/... commands executed from the default Inbox workspace (~/.persona/assistant)
+	// must NOT be falsely rejected when no literal "~" entry exists in ~/.persona/assistant.
+	assistantDir := filepath.Join(f.home, ".persona", "assistant")
+	for _, cmd := range []string{
+		"cat ~/work/a.txt",
+		"ls ~/work/sub",
+		"fd --base-directory ~/work/sub --search-path .",
+		"git -C ~/work/sub status",
+	} {
+		dec, reason, err := f.n.larkCheck(context.Background(), testThread, assistantDir, cmd,
+			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec != "allow" {
+			t.Fatalf("benign tilde command %q from ~/.persona/assistant was falsely rejected: dec=%q reason=%q", cmd, dec, reason)
+		}
+	}
+}
+
+func TestInboxReadOnlyBashFlagParsingHardening(t *testing.T) {
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+
+	cleanDir := filepath.Join(f.home, "clean_flag_proj")
+	subDir := filepath.Join(cleanDir, "server", "internal", "node")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safeFile := filepath.Join(cleanDir, "safe.txt")
+	safeFile2 := filepath.Join(cleanDir, "safe2.txt")
+	safeJSON := filepath.Join(cleanDir, "sample.json")
+	for path, data := range map[string]string{
+		safeFile:                         "alpha,beta\ngamma,delta\n",
+		safeFile2:                        "alpha,beta\nepsilon,zeta\n",
+		safeJSON:                         `{"name":"ok"}`,
+		filepath.Join(subDir, "main.go"): "package node\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.n.procs[testThread].cwd = cleanDir
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		// 1. Positional-before-flag permutation in grep / rg / git grep
+		{"rg positional secret before -e", "rg ~/.ssh/id_rsa -e ."},
+		{"rg positional secret before --regexp", "rg ~/.ssh/id_rsa --regexp ."},
+		{"rg positional secret before -f", "rg ~/.ssh/id_rsa -f " + safeFile},
+		{"rg positional secret before --files", "rg ~/.ssh --files"},
+		{"rg positional secret before --type-list", "rg ~/.ssh --type-list"},
+		{"grep positional secret before -e", "grep ~/.ssh/id_rsa -e ."},
+		{"grep positional secret before --regexp", "grep ~/.ssh/id_rsa --regexp ."},
+		{"grep positional secret before -f", "grep ~/.ssh/id_rsa -f " + safeFile},
+		{"git grep rev secret before -e", "git grep HEAD:.env -e foo"},
+		{"git grep rev secret before -e with pathspec", "git grep HEAD:.env -e foo -- server/internal/node"},
+		{"git grep flag after positional pattern", "git grep foo -i -- server/internal/node"},
+		{"git grep missing pattern before --", "git grep -- server/internal/node"},
+
+		// 2. Option-after-operand parsing (POSIX non-permuting getopt divergence)
+		{"cut flag after operand", "cut -f1 " + safeFile + " -d ~/.ssh/id_rsa"},
+		{"cut flag after dash stdin operand", "cut -f1 - -d ~/.ssh/id_rsa"},
+		{"fold flag after operand", "fold " + safeFile + " -w ~/.ssh/id_rsa"},
+		{"paste flag after operand", "paste " + safeFile + " -d ~/.ssh/id_rsa"},
+		{"nl flag after operand", "nl " + safeFile + " -s ~/.ssh/id_rsa"},
+		{"cmp flag after operand", "cmp " + safeFile + " " + safeFile2 + " -n ~/.ssh/id_rsa"},
+		{"stat flag after operand", "stat " + safeFile + " -c ~/.ssh/id_rsa"},
+		{"df flag after operand", "df " + cleanDir + " -B ~/.ssh"},
+		{"head flag after operand", "head " + safeFile + " -n 10"},
+		{"head numeric flag after operand", "head " + safeFile + " -5"},
+		{"head long flag after operand", "head " + safeFile + " --lines 10"},
+		{"tail flag after operand", "tail " + safeFile + " -n 10"},
+		{"tail plus numeric flag after operand", "tail " + safeFile + " +5"},
+		{"tail minus numeric flag after operand", "tail " + safeFile + " -5"},
+		{"fmt flag after operand", "fmt " + safeFile + " -w ~/.ssh/id_rsa"},
+		{"fmt numeric flag after operand", "fmt " + safeFile + " -72"},
+		{"strings flag after operand", "strings " + safeFile + " -s ~/.ssh/id_rsa"},
+		{"strings numeric flag after operand", "strings " + safeFile + " -4"},
+		{"ls long flag after operand", "ls " + cleanDir + " --width ~/.ssh"},
+		{"ls short flag after operand", "ls " + cleanDir + " -l"},
+		{"ls double-dash after operand", "ls " + cleanDir + " -- " + safeFile},
+		{"tree flag after operand", "tree " + cleanDir + " -L ~/.ssh"},
+		{"du flag after operand", "du " + cleanDir + " -d ~/.ssh"},
+		{"sort flag after operand", "sort " + safeFile + " -t ~/.ssh/id_rsa"},
+		{"uniq flag after operand", "uniq " + safeFile + " -f ~/.ssh/id_rsa"},
+		{"diff flag after operand", "diff " + safeFile + " " + safeFile2 + " -U ~/.ssh/id_rsa"},
+		{"diff numeric flag after operand", "diff " + safeFile + " " + safeFile2 + " -U3"},
+		{"grep flag after operand", "grep alpha " + safeFile + " -A ~/.ssh/id_rsa"},
+		{"grep numeric flag after operand", "grep alpha " + safeFile + " -3"},
+		{"rg flag after operand", "rg alpha " + safeFile + " -A ~/.ssh/id_rsa"},
+		{"jq --indent after operand", "jq '.' " + safeJSON + " --indent ~/.ssh/id_rsa"},
+		{"jq --arg after operand", "jq '.' " + safeJSON + " --arg k ~/.ssh/id_rsa"},
+		{"basename flag after operand", "basename " + safeFile + " -s ~/.ssh/id_rsa"},
+		{"realpath flag after operand", "realpath " + safeFile + " --no-symlinks"},
+
+		// 3. Ambiguous cross-platform value-vs-boolean short flags
+		{"ls -T secret", "ls -T ~/.ssh"},
+		{"ls -RT secret", "ls -RT ~/.ssh"},
+		{"ls -w secret", "ls -w ~/.ssh"},
+		{"ls -Rw secret", "ls -Rw ~/.ssh"},
+		{"ls -I secret", "ls -I ~/.ssh"},
+		{"ls -RI secret", "ls -RI ~/.ssh"},
+		{"ls -T attached rejected fail-closed", "ls -T8 " + cleanDir},
+		{"stat -f secret", "stat -f ~/.ssh/id_rsa"},
+		{"stat -Lf secret", "stat -Lf ~/.ssh/id_rsa"},
+		{"fmt -p secret", "fmt -p ~/.ssh/id_rsa"},
+		{"fmt -cp secret", "fmt -cp ~/.ssh/id_rsa"},
+	}
+
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("bypass cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"rg -e before safe file", "rg -e alpha " + safeFile},
+		{"rg --files on clean dir", "rg --files " + cleanDir},
+		{"rg --type-list", "rg --type-list"},
+		{"grep -e before safe file", "grep -e alpha " + safeFile},
+		{"grep flags before pattern and file", "grep -n -C 2 alpha " + safeFile},
+		{"grep double-dash before hyphen pattern", "grep -- -alpha " + safeFile},
+		{"git grep pattern rev and -- pathspec", "git grep foo HEAD -- server/internal/node"},
+		{"git grep -e with rev and -- pathspec", "git grep -e foo HEAD -- server/internal/node"},
+		{"git grep boolean combiners before --", "git grep -n -e foo --and -e bar -- server/internal/node"},
+		{"cut flags before file", "cut -f1 -d , " + safeFile},
+		{"fold flags before file", "fold -w 80 " + safeFile},
+		{"head flags before file", "head -n 5 " + safeFile},
+		{"tail flags before file", "tail -n 5 " + safeFile},
+		{"ls long width and ignore flags", "ls --width=80 --ignore='*.tmp' " + cleanDir},
+		{"ls short flags and -- before path", "ls -la -- " + cleanDir},
+		{"stat --file-system long flag", "stat --file-system " + safeFile},
+		{"stat --format long flag", "stat --format=%s " + safeFile},
+		{"stat -c short flag", "stat -c %s " + safeFile},
+		{"fmt --prefix long flag", "fmt --prefix=# " + safeFile},
+		{"fmt -w short flag", "fmt -w 72 " + safeFile},
+		{"jq flags before filter and file", "jq -r --indent 2 '.name' " + safeJSON},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("benign cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+		})
+	}
+}
+
+func TestInboxReadOnlyBashJQEnvFilterFalsePositives(t *testing.T) {
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanDir := filepath.Join(f.home, "workspace", "jq-fp")
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safeJSON := filepath.Join(cleanDir, "data.json")
+	if err := os.WriteFile(safeJSON, []byte(`{"env":"prod","items":[{"type":"env","name":"a"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.n.procs[testThread].cwd = cleanDir
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"string equality with env", `jq '.items[] | select(.type == "env")' ` + safeJSON},
+		{"bracket string key env", `jq '.["env"]' ` + safeJSON},
+		{"dot field access env", `jq '.env' ` + safeJSON},
+		{"nested dot field access env", `jq '.items[0].env' ` + safeJSON},
+		{"digit-ending field before .env", `jq '.v1.env' ` + safeJSON},
+		{"object literal key env", `jq '{env: .env, count: (.items | length)}' ` + safeJSON},
+		{"second object literal key env", `jq '{name: .items[0].name, env: .env}' ` + safeJSON},
+		{"object shorthand {env} reads .env", `jq '{env}' ` + safeJSON},
+		{"object shorthand {name, env} reads .env", `jq '{name, env}' ` + safeJSON},
+		{"object key import", `jq '{import: .env}' ` + safeJSON},
+		{"string containing import quote", `jq 'select(.env != "import \"foo\"")' ` + safeJSON},
+		{"lowercase arg variable $env", `jq --arg env prod 'select(.env == $env)' ` + safeJSON},
+		{"string interpolation with safe $env and string env", `jq --arg env prod '"\($env)-\("env")"' ` + safeJSON},
+		{"nested object key inside interpolation", `jq '"\({env: .env})"' ` + safeJSON},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("benign jq cmd=%q was falsely rejected: dec=%q reason=%q", tc.cmd, dec, reason)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		{"bare env builtin", `jq 'env' ` + safeJSON},
+		{"env field read", `jq 'env.HOME' ` + safeJSON},
+		{"$ENV variable", `jq '$ENV' ` + safeJSON},
+		{"$ENV field read", `jq '$ENV.HOME' ` + safeJSON},
+		{"object shorthand {$ENV}", `jq '{$ENV}' ` + safeJSON},
+		{"object value env", `jq '{a: env}' ` + safeJSON},
+		{"dynamic object key (env)", `jq '{(env): 1}' ` + safeJSON},
+		{"array slice env:2", `jq '.[env:2]' ` + safeJSON},
+		{"interpolated env inside string", `jq '"\(env.HOME)"' ` + safeJSON},
+		{"interpolated $ENV inside string", `jq '"\($ENV.HOME)"' ` + safeJSON},
+		{"interpolated {$ENV} shorthand", `jq '"\({$ENV})"' ` + safeJSON},
+		{"nested interpolation env", `jq '"\("\(\(env))")"' ` + safeJSON},
+		{"jq 1.8 multiline backslash comment desync", "jq -n '(1\n# \\\n\"\\(\n) | env # \"\n# \\\n)'"},
+		{"string backslash before newline fail-closed", "jq '\"a\\\n\"' " + safeJSON},
+		{"import directive", `jq 'import "mod" as m; .' ` + safeJSON},
+		{"include directive", `jq 'include "mod"; .' ` + safeJSON},
+		{"comment newline env", "jq '# comment\nenv' " + safeJSON},
+		{"juxtaposed 0env", `jq '0env' ` + safeJSON},
+		{"recursive descent ..env", `jq '..env' ` + safeJSON},
+		{"unclosed string fail-closed", `jq '"env' ` + safeJSON},
+		{"bare CR inside comment fail-closed", "jq '# comment\renv' " + safeJSON},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unsafe jq cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
 	}
 }

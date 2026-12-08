@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -80,11 +82,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		approve := false
-		r = proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, prompts.RenderReadonlyTaskPlanExit())
 	case rule.Verdict == "deny":
-		allow := false
-		r = proto.Resolution{Allow: &allow, Message: prompts.RenderReadonlyTaskPlanExit()}
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, prompts.RenderReadonlyTaskPlanExit())
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -94,10 +94,6 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	return r, true, nil
 }
 
-// sessionLevel is the level ("readonly", "workspace" or "full") the session that raised ix runs at, as the hub
-// resolved it: a read-only task of a started plan is readonly; an agent a party dispatched runs at its permission mode's
-// level. Empty when the hub resolved none: a session the owner
-// started, or an assistant conversation, keeps every card for its route.
 func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (string, error) {
 	if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
 		plans, err := s.conversationPlans(ctx, todo.Origin)
@@ -123,7 +119,30 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 	if !ok || s.listedAssistant(machine, ix.SessionID) {
 		return "", nil
 	}
+	lvl := func(capability, legacyMode string) string {
+		return capabilityadapt.ResolvedLevel(capability, legacyMode).Level
+	}
+	if st := s.custodyStore(); st != nil {
+		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
+			return capabilityadapt.Level(true, "").Level, nil
+		}
+	}
+	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
+		return capabilityadapt.Level(true, "").Level, nil
+	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
+}
+
+func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, self string) string {
+	chain, ok := s.custodyChain(ctx, ix.MachineID, ix.SessionID)
+	var kinds, sessions []string
+	if ok {
+		for _, lvl := range custodyadapt.Levels(chain) {
+			kinds = append(kinds, lvl.Kind)
+			sessions = append(sessions, lvl.Session)
+		}
+	}
+	return cardreceipt.ActorForCard(self, ok, kinds, sessions)
 }
 
 // dispatchedAgent says whether a party (a conversation or another agent) started the agent machine/session, so a
@@ -288,6 +307,13 @@ func (s *Service) routeDeviceControlCard(ix proto.Interaction, restore bool) boo
 			return false
 		}
 		s.tell(ix)
+		return true
+	}
+	if s.interactiveOwnerDeviceControl(ctx, ix) {
+		if restore {
+			return false
+		}
+		s.showInteractiveOwnerPermission(ix)
 		return true
 	}
 	ladder, machines, tasks, home, work, chain, via := s.deviceControlLadder(ctx, ix)
@@ -691,7 +717,8 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 	s.fleet.mu.Unlock()
 	s.retireRoutedCardWakes(ctx, self, p.ix.ID, before)
 	s.climbChainCards([]chainUp{up})
-	return "The card went one level up its custody chain, to " + to + ".", true, nil
+	text, err := internalAskEscalateResult("The card went one level up its custody chain, to " + to + ".")
+	return text, true, err
 }
 
 // climbTaskAsks is ask_escalate without why_owner by self, a space's conversation supervising task todo (M4): its
@@ -739,8 +766,19 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 			s.signalAsk(todo, up[0], u.ix, u.step)
 		}
 	}
-	return fmt.Sprintf("%d card(s) of task %s went one level up, to %s, with your reason; the owner is not asked. "+
-		"Tell the main conversation how it ends with conversation_send when that matters.", len(ups), todo, up[0]), nil
+	return internalAskEscalateResult(fmt.Sprintf("%d card(s) of task %s went one level up, to %s, with your reason; the owner is not asked. "+
+		"Tell the main conversation how it ends with conversation_send when that matters.", len(ups), todo, up[0]))
+}
+
+// internalAskEscalateResult wraps an internal custody-chain ask_escalate climb as structured
+// background JSON (matching task_review's internal accepted convention) so transcript folding
+// classifies owner-free climbs without brittle prose matching.
+func internalAskEscalateResult(message string) (string, error) {
+	body, err := json.Marshal(map[string]any{"background": true, "message": message})
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
 }
 
 // bashCommand is a Bash permission's command text, trimmed; empty when it has none.

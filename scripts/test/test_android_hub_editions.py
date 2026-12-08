@@ -43,8 +43,9 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
             if data.get("default") == "off":
                 manifest_off.add(data["id"])
         self.assertEqual(opt_in, manifest_off)
-        # The three opt-in modules existed when this oracle was fixed; the equality above is the live contract.
-        self.assertEqual(opt_in, {"execution-pools", "personal-todos", "task-workspace"})
+        # The three opt-in modules that existed when this oracle was fixed, plus cache-monitor (#24935); the equality
+        # above is the live contract.
+        self.assertEqual(opt_in, {"cache-monitor", "execution-pools", "personal-todos", "task-workspace"})
 
     def test_full_edition_expected_set_excludes_opt_in(self):
         manifest = set(smoke.module_ids())
@@ -53,11 +54,12 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         self.assertNotIn("personal-todos", expected)
         self.assertNotIn("task-workspace", expected)
         self.assertNotIn("execution-pools", expected)
-        # The modules the r6-r8 cloud runs observed loaded on a fresh full hub.
+        # The modules the r6-r8 cloud runs observed loaded on a fresh full hub, plus second-opinion (#24418) and
+        # web-publishing (#24819), built-ins that load by default and stay idle until configured.
         observed = {
             "briefing", "engines-extra", "github", "health", "imessage", "knowledge-history",
-            "lark", "mail", "office", "phone-extra", "recording", "screen-share",
-            "voice", "volc", "weekly-review",
+            "lark", "mail", "office", "phone-extra", "recording", "screen-share", "second-opinion",
+            "voice", "volc", "web-publishing", "weekly-review",
         }
         self.assertEqual(expected, observed)
 

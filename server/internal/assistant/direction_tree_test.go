@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,11 +101,9 @@ func TestDirectionTreeTaskStatesAndCounts(t *testing.T) {
 			}
 		}
 	}
-	pending := func(t *Todo) { t.Supervision.State = reviewPending }
+	pending := func(t *Todo) { t.Supervision.State, t.DirectionID = reviewPending, "conv_lead_a" }
 	stale := func(t *Todo) { t.CreatedAt, t.UpdatedAt, t.PRURL = old, old, "https://example.com/pull/1" }
-
 	asks := e.task("Agent asks", agent("s-ask"))
-	// needs_you before review: pending review, but its agent asks.
 	asksPending := e.task("Pending review but asks", both(agent("s-ask2"), pending))
 	decides := e.task("Owner decides", both(agent("s-idle"), func(t *Todo) { t.Supervision.State = reviewNeedsUser }))
 	review := e.task("Awaiting acceptance", both(agent("s-idle"), pending))
@@ -133,13 +132,15 @@ func TestDirectionTreeTaskStatesAndCounts(t *testing.T) {
 	if a.Counts != (treeCounts{NeedsYou: 3, Review: 1, Stuck: 1, Working: 3}) {
 		t.Fatalf("counts: %+v", a.Counts)
 	}
-	// Listed needs_you, review, stuck, working.
-	var order []int
-	for _, tk := range a.Tasks {
-		order = append(order, slices.Index(treeStates, tk.State))
-	}
-	if !slices.IsSorted(order) {
+	if !slices.IsSortedFunc(a.Tasks, func(x, y treeTask) int { return slices.Index(treeStates, x.State) - slices.Index(treeStates, y.State) }) {
 		t.Fatalf("order: %+v", a.Tasks)
+	}
+	setTodosV2Enabled(t, e.s, true)
+	tasks := e.tree().Directions[0].Tasks
+	for id, state := range map[string]string{review: treeReview, runningPending: treeWorking} {
+		if !slices.ContainsFunc(tasks, func(tk treeTask) bool { return tk.ID == id && tk.State == state }) {
+			t.Errorf("v2 task %s not found with state %s: %+v", id, state, tasks)
+		}
 	}
 	for _, tk := range a.Tasks {
 		if tk.ID == asks && (len(tk.Agents) != 1 || tk.Agents[0].State != proto.StateNeedsYou || tk.Agents[0].MachineID != "mac") {
@@ -993,9 +994,11 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	// Fold s-alpha-sub under s-alpha-parent as fleet_fold does on the hub.
 	e.s.fleet.foldMu.Lock()
 	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]sessionFold{}
+		e.s.fleet.folds = map[string]fleetinventory.Fold{}
 	}
-	e.s.fleet.folds["mac"] = sessionFold{under: map[string]string{"s-alpha-sub": "s-alpha-parent"}}
+	e.s.fleet.folds["mac"] = fleetinventory.FoldSessions([]proto.Session{
+		{SessionID: "s-alpha-parent"}, {SessionID: "s-alpha-sub", ParentSessionID: "s-alpha-parent"},
+	}, nil)
 	e.s.fleet.foldMu.Unlock()
 
 	e.s.fleet.mu.Lock()
@@ -1178,12 +1181,13 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 
 	e.s.fleet.foldMu.Lock()
 	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]sessionFold{}
+		e.s.fleet.folds = map[string]fleetinventory.Fold{}
 	}
-	e.s.fleet.folds["worker-box"] = sessionFold{
-		under:        map[string]string{"s-child": "s-parent"},
-		underMachine: map[string]string{"s-child": "mac"},
-	}
+	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent"}
+	child.SetParentMachineID("mac")
+	e.s.fleet.folds["worker-box"] = fleetinventory.FoldFleet(map[string][]proto.Session{
+		"mac": {{SessionID: "s-parent"}}, "worker-box": {child},
+	}, nil)["worker-box"]
 	e.s.fleet.foldMu.Unlock()
 
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1})

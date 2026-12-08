@@ -1341,7 +1341,8 @@
         "mcp__jarvis__task_review",
         "mcp__jarvis__todo_bind_thread",
         "mcp__jarvis__todo_decision_add",
-        "mcp__jarvis__todo_decisions"
+        "mcp__jarvis__todo_decisions",
+        "mcp__jarvis__todo_visual"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1586,7 +1587,6 @@
         "1jarvis",
         "1jarvis-",
         "X-Jarvis-CSRF",
-        "X-Jarvis-Client",
         "X-Jarvis-Op-Id",
         "ask_jarvis",
         "jarvis",
@@ -1604,6 +1604,14 @@
         "jarvis.tokenId",
         "jarvis_settings",
         "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "web/src/lib/early-contract.ts": {
+      "reason": "The inline preload script names the client to deployed hubs with the same request headers as the app; this file stays import-free for that script.",
+      "tokens": [
+        "X-Jarvis-Client"
       ],
       "path_tokens": [],
       "external_refs": []

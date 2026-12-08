@@ -1,4 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
+import { i18n } from '@kit.LocalizationKit';
 import {
   buildCoreTaskAcceptRequest,
   buildCoreTaskCreateRequest,
@@ -6,29 +8,43 @@ import {
   buildCoreTaskDetailRequest,
   buildCoreTaskDoneCheckRequest,
   buildCoreTaskEditRequest,
+  buildCoreTaskHandOffMessage,
   buildCoreTaskQuietRequest,
   buildCoreTaskRetryRequest,
   buildCoreTaskSeenRequest,
   buildCoreTasksListRequest,
+  buildHandOffToExistingAgentRequest,
+  buildNewAgentHandOffRawJson,
+  combineNewAgentHandOffNotes,
   CORE_TASKS_TAB_FILTERS,
+  coreTaskIdleCueKey,
   coreTaskPhaseLabelKey,
   coreTaskPhaseTone,
   coreTaskWaitLabelKey,
+  criterionObservedStateLabelKey,
   filterCoreTaskSummaries,
+  formatCoreTaskStatusLabelKey,
   isTaskManagerOffline,
   isTaskNotFound,
   isTasksContractsUnavailable,
   isTerminalCoreTaskPhase,
   mergeCoreTaskPages,
+  offersCoreTaskHandOff,
   parseCoreTaskDetailResponse,
   parseCoreTasksListResponse,
+  parseProgressEntryCount,
+  projectCoreTaskCriterion,
+  resolveProgressNoNewKey,
   resolveTasksCapability,
   shouldContinueCoreTaskPaging
 } from '../core/TasksKernel';
 import type {
   CoreTasksTabFilter,
+  TasksKernelAgentRef,
+  TasksKernelAskOption,
   TasksKernelCapability,
   TasksKernelCounts,
+  TasksKernelCriterionItem,
   TasksKernelDecisionItem,
   TasksKernelDetailResponse,
   TasksKernelGateItem,
@@ -36,15 +52,20 @@ import type {
   TasksKernelLinkItem,
   TasksKernelManagerEntry
 } from '../core/TasksKernel';
+import { clientLocale } from '../core/ClientLocale';
+import { formatTaskIdleSince, hasDistinctIdleReason } from '../core/TaskIdleReason';
+import { formatWhen } from '../core/TimeRule';
+import type { TodoDecision } from '../core/TodoDecisions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { Motion } from '../design/Motion';
-import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
+import { TodoWorkspaceItem } from '../models/TodoWorkspace';
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
@@ -52,6 +73,13 @@ import { HttpFailure } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaEmptyState } from './PersonaEmptyState';
 import { PersonaSkeleton } from './PersonaSkeleton';
+import { CardLinksView } from './CardLinksView';
+import { SecondOpinionPanel } from './SecondOpinionPanel';
+import { TodoDecisionsSection } from './TodoDecisionsSection';
+import { decisionContentHash, supportsSecondOpinion } from '../core/CrossModelReview';
+import type { SecondOpinionDecisionInput, SecondOpinionDecisionOption } from '../core/CrossModelReview';
+import type { CardDeliverableInput, CardDeliverableLink } from '../core/CardLinks';
+import { normalizeCardDeliverableLinks } from '../core/CardLinks';
 
 const CORE_TASKS_PAGE_LIMIT: number = 50;
 
@@ -60,7 +88,64 @@ export struct CoreTasksView {
   @Require @Param model: ClientModel;
   @Param visible: boolean = true;
   @Param createRevision: number = 0;
+  @Param initialTaskId: string = '';
+  @Param initialTaskManager: string = '';
+  @Param directDetailOnly: boolean = false;
+  @Event onTitle: (title: string) => void = (_title: string) => {};
+  @Event onFallbackPersonal?: () => void;
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
+  @Event onHandOffNewAgent?: (taskRow: ResourceRow) => void;
+
+  private coreTaskAskHash(d: TasksKernelDetailResponse): string {
+    const ask = d.task.ask;
+    if (!ask) return '';
+    const options: SecondOpinionDecisionOption[] = ask.options.map((opt: TasksKernelAskOption): SecondOpinionDecisionOption => {
+      const mapped: SecondOpinionDecisionOption = {
+        label: opt.label,
+        leads_to: opt.leads_to
+      };
+      return mapped;
+    });
+    const input: SecondOpinionDecisionInput = {
+      todo_id: d.task.id,
+      asked_at: ask.asked_at,
+      title: d.task.title,
+      question: ask.question,
+      headline: ask.headline || '',
+      detail: ask.detail || '',
+      recommend: ask.recommend,
+      why_owner: ask.why_owner || '',
+      cost_of_waiting: ask.cost_of_waiting || '',
+      options
+    };
+    return decisionContentHash(input);
+  }
+
+  private coreTaskAskRecord(d: TasksKernelDetailResponse): Record<string, Object> {
+    const ask = d.task.ask;
+    const rec: Record<string, Object> = {};
+    if (!ask) return rec;
+    rec['asked_at'] = ask.asked_at;
+    rec['question'] = ask.question;
+    rec['headline'] = ask.headline || '';
+    rec['detail'] = ask.detail || '';
+    rec['recommend'] = ask.recommend;
+    rec['why_owner'] = ask.why_owner || '';
+    rec['cost_of_waiting'] = ask.cost_of_waiting || '';
+    rec['options'] = ask.options.map((opt: TasksKernelAskOption): Record<string, Object> =>
+      Wire.payload(['label', 'leads_to'], [opt.label, opt.leads_to])
+    );
+    return rec;
+  }
+
+  private openTaskLink(address: string, manager: string): void {
+    if (this.onScopedLink) {
+      this.onScopedLink(address, manager);
+      return;
+    }
+    this.onLink(address);
+  }
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private paneWidth: number = 360;
@@ -91,20 +176,221 @@ export struct CoreTasksView {
   @Local private newTitle: string = '';
   @Local private newNotes: string = '';
   @Local private creating: boolean = false;
+  @Local private handOffSheetOpen: boolean = false;
+  @Local private handOffMode: 'new' | 'existing' = 'new';
+  @Local private handOffInstruction: string = '';
+  @Local private handOffSessionKey: string = '';
+  @Local private handOffBusy: boolean = false;
+  @Local private handOffError: string = '';
 
   private mounted: boolean = false;
   private lastScope: string = '';
   private listSeq: number = 0;
   private detailSeq: number = 0;
   private opCounter: number = 0;
+  private activeTextInputs: Set<string> = new Set<string>();
+
+  private activeLocale(): string {
+    const lang = (this.model.language || '').trim();
+    if (lang && lang !== 'default') return clientLocale(lang);
+    try {
+      return clientLocale(i18n.System.getSystemLanguage());
+    } catch (_) {
+      return 'en';
+    }
+  }
+
+  private setTextFieldFocused(fieldKey: string, focused: boolean): void {
+    const hadFocus = this.activeTextInputs.size > 0;
+    if (focused) this.activeTextInputs.add(fieldKey);
+    else this.activeTextInputs.delete(fieldKey);
+    const hasFocus = this.activeTextInputs.size > 0;
+    if (!hadFocus && hasFocus) this.env.enterTextInput();
+    else if (hadFocus && !hasFocus) this.env.leaveTextInput();
+  }
+
+  private clearTextInputsFocus(): void {
+    if (this.activeTextInputs.size > 0) {
+      this.activeTextInputs.clear();
+      this.env.leaveTextInput();
+    }
+  }
+
+  private criterionObservedStateText(observedState?: string): string {
+    const clean = (observedState || '').trim();
+    if (!clean) return '';
+    const key = criterionObservedStateLabelKey(clean);
+    return key ? tr(key) : clean;
+  }
+
+  private detailProgressEntryNumber(d: TasksKernelDetailResponse): number | undefined {
+    const parsed = parseProgressEntryCount(d.progressView);
+    return parsed !== undefined ? parsed : d.progressEntryCount;
+  }
+
+  private detailProgressNoNewText(d: TasksKernelDetailResponse): string {
+    const entryCount = this.detailProgressEntryNumber(d);
+    if (entryCount !== undefined) {
+      return entryCount === 0 && !isTerminalCoreTaskPhase(d.task.phase) ? tr(resolveProgressNoNewKey()) : '';
+    }
+    if (d.roundsCount === 0 && !d.task.external_run && (!d.agents || d.agents.length === 0) && !isTerminalCoreTaskPhase(d.task.phase)) {
+      return tr(resolveProgressNoNewKey());
+    }
+    return '';
+  }
+
+  private coreTaskAsTodoItem(d: TasksKernelDetailResponse): TodoWorkspaceItem {
+    const item = new TodoWorkspaceItem();
+    item.id = d.task.id;
+    item.title = d.task.title;
+    item.notes = d.task.notes;
+    item.manager = d.task.manager;
+    item.updatedAt = d.task.updated_at;
+    item.doneAt = d.task.done_at;
+    return item;
+  }
+
+  private coreTaskDecisionsForSection(d: TasksKernelDetailResponse): TodoDecision[] {
+    return d.decisions.map((dec: TasksKernelDecisionItem): TodoDecision => ({
+      id: dec.id,
+      todoId: dec.todo_id || d.task.id,
+      question: dec.question,
+      choice: dec.choice,
+      reason: dec.reason,
+      source: dec.source || 'agent',
+      sourceMachine: '',
+      sourceSession: '',
+      sourceMessage: '',
+      supersedesId: '',
+      supersededBy: dec.superseded_by,
+      createdAt: dec.created_at,
+      links: (dec.links || []).map((l: CardDeliverableLink) => l)
+    }));
+  }
+
+  private liveAgentSessions(manager: string): ResourceRow[] {
+    return this.model.sessions.filter((s: ResourceRow): boolean => {
+      if (Wire.bool(s.data(), 'assistant')) return false;
+      const st = (s.state || '').toLowerCase();
+      if (!['working', 'idle', 'waiting', 'needs_you', 'running'].includes(st)) return false;
+      if (s.group && this.model.profile.id && s.group !== this.model.profile.id) return false;
+      if (manager && s.manager && s.manager !== manager) return false;
+      return !!(s.machine && (s.session || s.id));
+    });
+  }
+
+  private openHandOffSheet(): void {
+    Haptics.tap();
+    this.handOffMode = 'new';
+    this.handOffInstruction = '';
+    this.handOffSessionKey = '';
+    this.handOffError = '';
+    this.handOffSheetOpen = true;
+  }
+
+  private launchNewAgentForTask(d: TasksKernelDetailResponse): void {
+    this.setTextFieldFocused('handoff_instructions', false);
+    const row = new ResourceRow(d.task.id, d.task.title, 'todo');
+    const handOffNotes = combineNewAgentHandOffNotes(d.task.notes, this.handOffInstruction);
+    row.manager = d.task.manager || this.activeManagerId();
+    row.group = this.model.profile.id;
+    row.detail = handOffNotes;
+    row.raw = buildNewAgentHandOffRawJson(d.task.id, d.task.title, handOffNotes, row.manager);
+    this.handOffSheetOpen = false;
+    if (this.onHandOffNewAgent) {
+      this.onHandOffNewAgent(row);
+    }
+  }
+
+  private async submitExistingAgentHandOff(d: TasksKernelDetailResponse): Promise<void> {
+    if (this.handOffBusy || !this.handOffSessionKey) return;
+    const target = this.liveAgentSessions(d.task.manager).find((s: ResourceRow) => s.key() === this.handOffSessionKey);
+    if (!target) {
+      this.handOffError = 'session_not_found';
+      return;
+    }
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
+    const manager = d.task.manager || this.activeManagerId();
+    const clientMsgId = util.generateRandomUUID();
+    const msgText = buildCoreTaskHandOffMessage(d.task.title, d.task.notes, this.handOffInstruction, tr('core_tasks_tab_tasks'));
+    const req = buildHandOffToExistingAgentRequest(
+      target.machine,
+      target.session || target.id,
+      d.task.id,
+      msgText,
+      clientMsgId,
+      manager,
+      owner.rosterDefaultId
+    );
+    this.handOffBusy = true;
+    this.handOffError = '';
+    try {
+      await owner.repo().call(req.path, req.method, req.body, clientMsgId, undefined, false, undefined, false, undefined, req.headers);
+      if (!this.mounted || owner !== this.model || !owner.owns(gen, scope)) return;
+      Haptics.success();
+      this.setTextFieldFocused('handoff_instructions', false);
+      this.handOffSheetOpen = false;
+      toastCenter.info(tr('core_tasks_handoff_sent'));
+      if (this.directDetailOnly) {
+        await this.loadTaskDetail(d.task.id, d.task.manager);
+      } else {
+        await Promise.all([
+          this.loadList(true),
+          this.loadTaskDetail(d.task.id, d.task.manager)
+        ]);
+      }
+    } catch (err) {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
+        Haptics.error();
+        this.handOffError = err instanceof HttpFailure ? (err.userMessage || err.code || 'failed') : 'failed';
+      }
+    } finally {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
+        this.handOffBusy = false;
+      }
+    }
+  }
+
+  private coreTaskDetailDeliverables(d: TasksKernelDetailResponse): CardDeliverableLink[] {
+    if (d.deliverableLinks && d.deliverableLinks.length > 0) {
+      return d.deliverableLinks;
+    }
+    const rawInputs: CardDeliverableInput[] = d.links.map((item: TasksKernelLinkItem): CardDeliverableInput => ({
+      label: item.label || item.kind,
+      url: item.url,
+      kind: item.kind
+    }));
+    return normalizeCardDeliverableLinks(rawInputs, [], d.task.id);
+  }
+
+  private openInitialTaskDetail(openSheetIfNeeded: boolean): void {
+    if (!this.initialTaskId) return;
+    const targetManager = this.initialTaskManager || this.activeManagerId();
+    this.selectedTaskId = this.initialTaskId;
+    this.selectedTaskManager = targetManager;
+    void this.loadTaskDetail(this.initialTaskId, targetManager);
+    if (openSheetIfNeeded && !this.directDetailOnly && !this.showSplitDetail) this.detailSheetOpen = true;
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
     this.lastScope = this.model.scope();
-    void this.loadList(true);
+    if (!this.directDetailOnly) {
+      void this.loadList(true);
+    }
+    this.openInitialTaskDetail(true);
+  }
+
+  @Monitor('initialTaskId', 'initialTaskManager', 'directDetailOnly')
+  onInitialTaskChanged(): void {
+    if (!this.mounted || !this.initialTaskId) return;
+    this.openInitialTaskDetail(true);
   }
 
   aboutToDisappear(): void {
+    this.clearTextInputsFocus();
     this.mounted = false;
     this.listSeq++;
     this.detailSeq++;
@@ -130,6 +416,9 @@ export struct CoreTasksView {
     this.detailSheetOpen = false;
     this.composerOpen = false;
     this.creating = false;
+    this.handOffSheetOpen = false;
+    this.handOffBusy = false;
+    this.handOffError = '';
     this.actionBusy = false;
     this.detailSeq++;
   }
@@ -141,10 +430,17 @@ export struct CoreTasksView {
     if (currentScope !== this.lastScope) {
       this.lastScope = currentScope;
       this.resetScopeState();
-      void this.loadList(true);
+      if (!this.directDetailOnly) {
+        void this.loadList(true);
+      }
+      this.openInitialTaskDetail(false);
       return;
     }
-    void this.loadList(false);
+    if (this.directDetailOnly && this.initialTaskId && !this.detail) {
+      this.openInitialTaskDetail(false);
+    } else if (!this.directDetailOnly) {
+      void this.loadList(false);
+    }
   }
 
   @Monitor('createRevision')
@@ -353,6 +649,9 @@ export struct CoreTasksView {
       const parsed = parseCoreTaskDetailResponse(raw);
       if (parsed) {
         this.detail = parsed;
+        if (parsed.task.title) {
+          this.onTitle(parsed.task.title);
+        }
       } else {
         this.detailError = 'failed';
       }
@@ -364,6 +663,9 @@ export struct CoreTasksView {
         if (isTaskNotFound(err.status, err.code)) {
           this.detailNotFound = true;
           this.detailError = 'core_tasks_not_found';
+          if (this.directDetailOnly && this.onFallbackPersonal) {
+            this.onFallbackPersonal();
+          }
           return;
         }
         if (isTasksContractsUnavailable(err.status, err.code)) {
@@ -497,7 +799,9 @@ export struct CoreTasksView {
       this.selectedTaskId = '';
       this.selectedTaskManager = '';
       this.detailSheetOpen = false;
-      await this.loadList(true);
+      if (!this.directDetailOnly) {
+        await this.loadList(true);
+      }
     } catch (err) {
       if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
         toastCenter.error(trError(err instanceof HttpFailure ? err.code : 'failed'));
@@ -524,10 +828,14 @@ export struct CoreTasksView {
       await owner.repo().call(path, method, body, '', undefined, false, undefined, false, undefined, headers);
       if (!this.mounted || owner !== this.model || !owner.owns(gen, scope)) return;
       Haptics.success();
-      await Promise.all([
-        this.loadList(true),
-        this.loadTaskDetail(taskId, manager)
-      ]);
+      if (this.directDetailOnly) {
+        await this.loadTaskDetail(taskId, manager);
+      } else {
+        await Promise.all([
+          this.loadList(true),
+          this.loadTaskDetail(taskId, manager)
+        ]);
+      }
     } catch (err) {
       if (this.mounted && owner === this.model && owner.owns(gen, scope)) {
         Haptics.error();
@@ -598,7 +906,7 @@ export struct CoreTasksView {
             .textAlign(TextAlign.Start)
           PersonaStatusPill({
             tone: coreTaskPhaseTone(task.phase),
-            label: tr(coreTaskPhaseLabelKey(task.phase))
+            label: tr(formatCoreTaskStatusLabelKey(task))
           })
         }
         .width('100%')
@@ -618,6 +926,28 @@ export struct CoreTasksView {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
+          }
+          .width('100%')
+        } else if (hasDistinctIdleReason(task.phase, task.idle) || (task.phase === 'idle' && formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale()))) {
+          Row({ space: Tokens.spaceXs }) {
+            if (coreTaskIdleCueKey(task)) {
+              Text(tr(coreTaskIdleCueKey(task) || ''))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            if (formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())) {
+              Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.tertiary)
+                .maxLines(1)
+            }
           }
           .width('100%')
         }
@@ -662,6 +992,8 @@ export struct CoreTasksView {
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) })
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .onFocus(() => { this.setTextFieldFocused('search', true); })
+          .onBlur(() => { this.setTextFieldFocused('search', false); })
           .onChange((val: string) => { this.query = val; })
           .id('core_tasks.search')
 
@@ -751,7 +1083,8 @@ export struct CoreTasksView {
               ListItem() {
                 this.taskRow(task)
               }
-            }, (task: TasksKernelItemSummary) => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at)
+            }, (task: TasksKernelItemSummary) => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
+              (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
 
             if (this.canLoadMore()) {
               ListItem() {
@@ -803,10 +1136,22 @@ export struct CoreTasksView {
           }) {
             PersonaStatusPill({
               tone: coreTaskPhaseTone(d.task.phase),
-              label: tr(coreTaskPhaseLabelKey(d.task.phase))
+              label: tr(formatCoreTaskStatusLabelKey(d.task))
             })
             if (d.task.quiet) {
               PersonaStatusPill({ tone: 'neutral', label: tr('core_tasks_quiet') })
+            }
+            if ((this.detailProgressEntryNumber(d) || 0) > 0) {
+              PersonaStatusPill({ tone: 'neutral', label: String(this.detailProgressEntryNumber(d)) })
+            }
+            if (d.task.phase === 'idle' && formatTaskIdleSince(d.task.idle, formatWhen, Date.now(), this.activeLocale())) {
+              Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(d.task.idle, formatWhen, Date.now(), this.activeLocale())))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .id('core_tasks.detail.idle_since')
             }
           }
           .width('100%')
@@ -834,6 +1179,15 @@ export struct CoreTasksView {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .width('100%')
+          }
+          if (this.detailProgressNoNewText(d)) {
+            Text(this.detailProgressNoNewText(d))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('core_tasks.detail.progress_none')
           }
         }
         .width('100%')
@@ -870,6 +1224,24 @@ export struct CoreTasksView {
 
         if (d.task.ask) {
           Column({ space: Tokens.spaceS }) {
+            Text(tr('core_tasks_waiting_you'))
+              .fontSize(Tokens.typeSize('sectionHeader', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('sectionHeader'))
+              .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+              .fontWeight(600)
+              .fontColor(Colors.needs)
+              .width('100%')
+
+            if (d.task.ask.headline) {
+              Text(d.task.ask.headline)
+                .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .width('100%')
+            }
+
             Text(d.task.ask.question || d.task.ask.verdict || d.task.ask.summary)
               .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -877,6 +1249,64 @@ export struct CoreTasksView {
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink)
               .width('100%')
+
+            if (d.task.ask.detail) {
+              Text(d.task.ask.detail)
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+
+            if (d.task.ask.options && d.task.ask.options.length > 0) {
+              Column({ space: Tokens.spaceXs }) {
+                ForEach(d.task.ask.options, (opt: TasksKernelAskOption) => {
+                  Button({ type: ButtonType.Normal }) {
+                    Column({ space: Tokens.spaceXxs }) {
+                      Text(opt.label)
+                        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .fontWeight(opt.label === d.task.ask?.recommend ? FontWeight.Bold : FontWeight.Medium)
+                        .fontColor(Colors.ink)
+                        .width('100%')
+                        .textAlign(TextAlign.Start)
+                      if (opt.leads_to) {
+                        Text(opt.leads_to)
+                          .fontSize(Tokens.typeSize('caption', this.isCompact))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
+                          .fontColor(Colors.secondary)
+                          .width('100%')
+                          .textAlign(TextAlign.Start)
+                      }
+                    }
+                    .width('100%')
+                    .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .backgroundColor(opt.label === d.task.ask?.recommend ? Colors.selection : Colors.surface)
+                  .borderRadius(Tokens.radiusControl)
+                  .enabled(!this.actionBusy && (!this.detailCapability(d.task.manager).known || this.detailCapability(d.task.manager).canWrite))
+                  .onClick(() => { void this.acceptRecommendation(d, opt.label); })
+                  .id('core_tasks.detail.ask_option.' + opt.label)
+                }, (opt: TasksKernelAskOption) => opt.label + '|' + opt.leads_to)
+              }
+              .width('100%')
+            }
+
+            if (d.task.ask.links && d.task.ask.links.length > 0) {
+              CardLinksView({
+                links: d.task.ask.links,
+                todoId: d.task.id,
+                idPrefix: 'core_tasks.ask.link',
+                compact: true,
+                useSurfaceFill: true,
+                onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
+              })
+            }
 
             if (!this.detailCapability(d.task.manager).known || this.detailCapability(d.task.manager).canWrite) {
               Flex({
@@ -911,6 +1341,19 @@ export struct CoreTasksView {
                   .id('core_tasks.detail.done_check')
               }
               .width('100%')
+              if (!isTerminalCoreTaskPhase(d.task.phase) && supportsSecondOpinion(this.model.features)) {
+                SecondOpinionPanel({
+                  model: this.model,
+                  kind: 'decision',
+                  todoId: d.task.id,
+                  decisionTitle: d.task.title,
+                  decisionAsk: this.coreTaskAskRecord(d),
+                  askedAt: d.task.ask.asked_at,
+                  currentHash: this.coreTaskAskHash(d),
+                  manager: d.task.manager,
+                  idPrefix: 'core_tasks.second_opinion.' + d.task.id
+                })
+              }
             }
           }
           .width('100%')
@@ -948,7 +1391,7 @@ export struct CoreTasksView {
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .onClick(() => { this.onLink(d.task.external_run?.url || ''); })
+                .onClick(() => { this.openTaskLink(d.task.external_run?.url || '', d.task.manager); })
                 .id('core_tasks.detail.external_url')
             }
           }
@@ -959,41 +1402,65 @@ export struct CoreTasksView {
           .borderRadius(PhoneStyle.cardRadius)
         }
 
-        if (d.decisions.length > 0) {
+        TodoDecisionsSection({
+          model: this.model,
+          todo: this.coreTaskAsTodoItem(d),
+          editable: !this.detailCapability(d.task.manager).known || this.detailCapability(d.task.manager).canWrite,
+          titleKey: 'core_tasks_decisions_made',
+          preloaded: this.coreTaskDecisionsForSection(d),
+          onChanged: () => { void this.loadTaskDetail(d.task.id, d.task.manager); },
+          onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
+        })
+
+        if (d.agents && d.agents.length > 0) {
           Column({ space: Tokens.spaceXs }) {
-            Text(tr('core_tasks_decisions'))
+            Text(tr('core_tasks_linked_agents'))
               .fontSize(Tokens.typeSize('sectionHeader', this.isCompact))
               .minFontScale(Tokens.typeMinScale('sectionHeader'))
               .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
               .fontWeight(600)
               .fontColor(Colors.secondary)
-            ForEach(d.decisions, (dec: TasksKernelDecisionItem) => {
-              Column({ space: Tokens.spaceXxs }) {
-                Text(dec.question)
-                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('secondary'))
-                  .maxFontScale(Tokens.typeMaxScale('secondary'))
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Colors.ink)
-                Text(dec.choice)
-                  .fontSize(Tokens.typeSize('caption', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.link)
+              .width('100%')
+            ForEach(d.agents, (ag: TasksKernelAgentRef) => {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(ag.title || ag.session_id)
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                  if (ag.machine_id) {
+                    Text(ag.machine_id)
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                PersonaStatusPill({
+                  tone: !ag.released_at && !ag.start_error ? 'working' : 'neutral',
+                  label: tr(!ag.released_at && !ag.start_error ? 'core_tasks_agent_active' : 'core_tasks_agent_released')
+                })
               }
               .width('100%')
-              .alignItems(HorizontalAlign.Start)
               .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            }, (dec: TasksKernelDecisionItem) => dec.id + '|' + dec.choice)
+            }, (ag: TasksKernelAgentRef) => ag.machine_id + '|' + ag.session_id + '|' + (ag.released_at || ''))
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
           .padding(Tokens.spaceL)
           .backgroundColor(Colors.surface)
           .borderRadius(PhoneStyle.cardRadius)
+          .id('core_tasks.detail.agents')
         }
 
-        if (d.gates.length > 0 || d.links.length > 0 || d.criteriaCount > 0 || d.roundsCount > 0) {
+        if (d.gates.length > 0 || d.links.length > 0 || (d.deliverableLinks && d.deliverableLinks.length > 0) || d.criteriaCount > 0 || d.roundsCount > 0) {
           Column({ space: Tokens.spaceXs }) {
             if (d.criteriaCount > 0) {
               Text(tr('core_tasks_criteria_summary')
@@ -1004,6 +1471,18 @@ export struct CoreTasksView {
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontFeature(Tokens.tabularNumerals)
                 .fontColor(Colors.secondary)
+            }
+            if (d.criteria && d.criteria.length > 0) {
+              ForEach(d.criteria, (crit: TasksKernelCriterionItem) => {
+                this.criterionRow(crit, d.task.manager)
+              }, (crit: TasksKernelCriterionItem) => crit.id + '|' + crit.state + '|' + String(crit.stale) + '|' + (crit.observed_at || ''))
+              Text(tr('core_tasks_criterion_readonly_hint'))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.tertiary)
+                .width('100%')
+                .padding({ top: Tokens.spaceXxs })
             }
             if (d.roundsCount > 0) {
               Text(tr('core_tasks_rounds_summary').replace('{count}', String(d.roundsCount)))
@@ -1020,13 +1499,15 @@ export struct CoreTasksView {
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.secondary)
             }, (gate: TasksKernelGateItem) => gate.id + '|' + gate.state)
-            ForEach(d.links, (link: TasksKernelLinkItem) => {
-              Text((link.label || link.kind) + (link.delivery_state ? ' · ' + link.delivery_state : ''))
-                .fontSize(Tokens.typeSize('caption', this.isCompact))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.link)
-            }, (link: TasksKernelLinkItem) => link.id + '|' + link.url)
+            if ((d.deliverableLinks && d.deliverableLinks.length > 0) || d.links.length > 0) {
+              CardLinksView({
+                links: this.coreTaskDetailDeliverables(d),
+                todoId: d.task.id,
+                idPrefix: 'core_tasks.detail.link',
+                compact: true,
+                onLink: (address: string) => { this.openTaskLink(address, d.task.manager); }
+              })
+            }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -1042,11 +1523,25 @@ export struct CoreTasksView {
             alignContent: FlexAlign.Center,
             space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
           }) {
+            if (offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents)) {
+              Button(tr('core_tasks_hand_to_agent'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .backgroundColor(Colors.action)
+                .fontColor(Colors.onAction)
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .enabled(!this.actionBusy && !this.handOffBusy)
+                .onClick(() => { this.openHandOffSheet(); })
+                .id('core_tasks.detail.hand_to_agent')
+            }
+
             Button(tr(isTerminalCoreTaskPhase(d.task.phase) ? 'reopen' : 'todo_complete'), { type: ButtonType.Capsule })
               .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(Colors.action)
-              .fontColor(Colors.onAction)
+              .backgroundColor(offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents) ? Colors.control : Colors.action)
+              .fontColor(offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents) ? Colors.ink : Colors.onAction)
               .fontSize(Tokens.typeSize('caption', this.isCompact))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1168,6 +1663,261 @@ export struct CoreTasksView {
     .backgroundColor(Colors.sheetBackground)
   }
 
+  @Builder criterionRow(crit: TasksKernelCriterionItem, manager: string) {
+    Column({ space: Tokens.spaceXxs }) {
+      Row({ space: Tokens.spaceXs }) {
+        PersonaStatusPill({
+          tone: projectCoreTaskCriterion(crit).effectiveState === 'met'
+            ? 'teal'
+            : (projectCoreTaskCriterion(crit).effectiveState === 'expired' || projectCoreTaskCriterion(crit).effectiveState === 'failed'
+              ? 'danger'
+              : 'neutral'),
+          label: tr(projectCoreTaskCriterion(crit).badgeKey)
+        })
+        Text(crit.criterion)
+          .fontSize(Tokens.typeSize('secondary', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(projectCoreTaskCriterion(crit).effectiveState === 'dropped' ? Colors.tertiary : Colors.ink)
+          .decoration({ type: projectCoreTaskCriterion(crit).effectiveState === 'dropped' ? TextDecorationType.LineThrough : TextDecorationType.None })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      if (crit.evidence) {
+        Text(crit.evidence)
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+      if (crit.return_reason) {
+        Text(crit.return_reason)
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+      }
+      if (crit.observed_state) {
+        Text(this.criterionObservedStateText(crit.observed_state))
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('core_tasks.criterion.observed_state.' + crit.id)
+      }
+      if (crit.observed_at) {
+        Text(formatWhen(crit.observed_at, Date.now(), this.activeLocale())
+          ? tr('core_tasks_criterion_observed').replace('{when}', formatWhen(crit.observed_at, Date.now(), this.activeLocale()))
+          : tr('core_tasks_criterion_observation_old'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.tertiary)
+          .width('100%')
+      }
+      if (crit.artifact_url) {
+        Button(crit.artifact_label || crit.artifact_url, { type: ButtonType.Normal })
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.link)
+          .onClick(() => { this.openTaskLink(crit.artifact_url || '', manager); })
+      }
+    }
+    .width('100%')
+    .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .alignItems(HorizontalAlign.Start)
+    .id('core_tasks.criterion.' + crit.id)
+  }
+
+  @Builder handOffSheet() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('core_tasks_handoff_title'),
+        closeIdentity: 'core_tasks.handoff.close',
+        showDivider: true,
+        onClose: () => { if (!this.handOffBusy) this.handOffSheetOpen = false; }
+      })
+      if (this.detail) {
+        Scroll() {
+          Column({ space: Tokens.spaceL }) {
+            Row({ space: Tokens.spaceXs }) {
+              Button(tr('core_tasks_handoff_new_agent'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .layoutWeight(1)
+                .backgroundColor(this.handOffMode === 'new' ? Colors.action : Colors.control)
+                .fontColor(this.handOffMode === 'new' ? Colors.onAction : Colors.ink)
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .onClick(() => { this.handOffMode = 'new'; })
+                .id('core_tasks.handoff.mode.new')
+
+              Button(tr('core_tasks_handoff_existing_agent'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .layoutWeight(1)
+                .backgroundColor(this.handOffMode === 'existing' ? Colors.action : Colors.control)
+                .fontColor(this.handOffMode === 'existing' ? Colors.onAction : Colors.ink)
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .onClick(() => { this.handOffMode = 'existing'; })
+                .id('core_tasks.handoff.mode.existing')
+            }
+            .width('100%')
+
+            if (this.handOffMode === 'new') {
+              Text(tr('core_tasks_handoff_new_hint'))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              if (this.liveAgentSessions(this.detail.task.manager).length === 0) {
+                Text(tr('core_tasks_handoff_existing_empty'))
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              } else {
+                Column({ space: Tokens.spaceXs }) {
+                  ForEach(this.liveAgentSessions(this.detail.task.manager), (sess: ResourceRow) => {
+                    Button({ type: ButtonType.Normal }) {
+                      Row({ space: Tokens.spaceS }) {
+                        Column({ space: Tokens.spaceXxs }) {
+                          Text(sess.title || sess.id)
+                            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('secondary'))
+                            .maxFontScale(Tokens.typeMaxScale('secondary'))
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Colors.ink)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                          Text(sess.machine + (sess.detail ? ' · ' + sess.detail : ''))
+                            .fontSize(Tokens.typeSize('caption', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('caption'))
+                            .maxFontScale(Tokens.typeMaxScale('caption'))
+                            .fontColor(Colors.secondary)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                        }
+                        .layoutWeight(1)
+                        .alignItems(HorizontalAlign.Start)
+                        if (this.handOffSessionKey === sess.key()) {
+                          SymbolGlyph(Symbols.check).fontSize('15vp').fontColor([Colors.link])
+                        }
+                      }
+                      .width('100%')
+                      .padding(Tokens.spaceM)
+                    }
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .backgroundColor(this.handOffSessionKey === sess.key() ? Colors.selection : Colors.surface)
+                    .borderRadius(Tokens.radiusControl)
+                    .onClick(() => { this.handOffSessionKey = sess.key(); })
+                    .id('core_tasks.handoff.session.' + sess.id)
+                  }, (sess: ResourceRow) => sess.key() + '|' + sess.title + '|' + sess.state)
+                }
+                .width('100%')
+              }
+            }
+
+            Column({ space: Tokens.spaceXs }) {
+              PersonaSectionLabel({ text: tr('core_tasks_handoff_instructions') })
+              TextArea({ text: this.handOffInstruction, placeholder: tr('core_tasks_handoff_instructions_hint') })
+                .width('100%')
+                .height(96)
+                .fontSize(Tokens.typeSize('bodyReading', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .onFocus(() => { this.setTextFieldFocused('handoff_instructions', true); })
+                .onBlur(() => { this.setTextFieldFocused('handoff_instructions', false); })
+                .onChange((val: string) => { this.handOffInstruction = val; })
+                .id('core_tasks.handoff.instructions')
+            }
+            .width('100%')
+
+            Column({ space: Tokens.spaceXs }) {
+              Text(tr('core_tasks_handoff_context_prefix').replace('{title}', this.detail.task.title || this.detail.task.id))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .width('100%')
+              if (this.detail.task.notes) {
+                Text(this.detail.task.notes)
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .maxLines(3)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+            }
+            .width('100%')
+            .padding(Tokens.spaceM)
+            .backgroundColor(Colors.surface)
+            .borderRadius(Tokens.radiusControl)
+
+            if (this.handOffError) {
+              Text(trError(this.handOffError))
+                .fontSize(Tokens.typeSize('caption', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.danger)
+                .width('100%')
+            }
+
+            Button(
+              this.handOffBusy
+                ? tr('loading')
+                : tr(this.handOffMode === 'new' ? 'core_tasks_handoff_continue' : 'core_tasks_handoff_send'),
+              { type: ButtonType.Capsule }
+            )
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .backgroundColor(Colors.action)
+              .fontColor(Colors.onAction)
+              .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .enabled(!this.handOffBusy && (this.handOffMode === 'new' || !!this.handOffSessionKey))
+              .onClick(() => {
+                if (!this.detail) return;
+                if (this.handOffMode === 'new') {
+                  this.launchNewAgentForTask(this.detail);
+                } else {
+                  void this.submitExistingAgentHandOff(this.detail);
+                }
+              })
+              .id('core_tasks.handoff.submit')
+          }
+          .padding(Tokens.page)
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .layoutWeight(1)
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+    .id('core_tasks.handoff.sheet')
+  }
+
   @Builder createSheet() {
     Column({ space: 0 }) {
       PersonaSheetHeader({
@@ -1182,6 +1932,8 @@ export struct CoreTasksView {
           .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .onFocus(() => { this.setTextFieldFocused('create_title', true); })
+          .onBlur(() => { this.setTextFieldFocused('create_title', false); })
           .onChange((val: string) => { this.newTitle = val; })
           .id('core_tasks.create.title')
 
@@ -1190,6 +1942,8 @@ export struct CoreTasksView {
           .fontSize(Tokens.typeSize('bodyReading', this.isCompact))
           .minFontScale(Tokens.typeMinScale('bodyReading'))
           .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .onFocus(() => { this.setTextFieldFocused('create_notes', true); })
+          .onBlur(() => { this.setTextFieldFocused('create_notes', false); })
           .onChange((val: string) => { this.newNotes = val; })
           .id('core_tasks.create.notes')
 
@@ -1235,7 +1989,13 @@ export struct CoreTasksView {
 
   build() {
     Stack() {
-      if (this.showSplitDetail) {
+      if (this.directDetailOnly) {
+        Column() {
+          this.detailPane()
+        }
+        .width('100%')
+        .height('100%')
+      } else if (this.showSplitDetail) {
         Row({ space: 0 }) {
           Column() {
             this.listPane()
@@ -1272,7 +2032,23 @@ export struct CoreTasksView {
           dragBar: true,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.composerOpen = false; }
+          onDisappear: () => {
+            this.setTextFieldFocused('create_title', false);
+            this.setTextFieldFocused('create_notes', false);
+            this.composerOpen = false;
+          }
+        })
+
+      Column().width(0).height(0)
+        .bindSheet($$this.handOffSheetOpen, this.handOffSheet(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground,
+          onDisappear: () => {
+            this.setTextFieldFocused('handoff_instructions', false);
+            this.handOffSheetOpen = false;
+          }
         })
     }
     .width('100%')

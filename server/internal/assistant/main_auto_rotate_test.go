@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -60,7 +61,7 @@ func TestIdleAutoRotateSettingsTool(t *testing.T) {
 	tool := func(body string) proto.ToolResult {
 		return s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(body), MachineID: "server", SessionID: "conv1"})
 	}
-	list := tool(`{"action":"list"}`)
+	list := tool(`{"action":"list","query":"assistant.idle_auto_rotate"}`)
 	for _, tc := range []struct{ key, before, value, invalid string }{
 		{"idle_auto_rotate", "false", "true", "null"},
 		{"idle_auto_rotate_minutes", "240", "180", "10081"},
@@ -68,7 +69,7 @@ func TestIdleAutoRotateSettingsTool(t *testing.T) {
 		{"idle_auto_rotate_days", "7", "14", "366"},
 	} {
 		key := "assistant." + tc.key
-		if list.IsError || !strings.Contains(list.Content[0].Text, key+" (") {
+		if list.IsError || !strings.Contains(list.Content[0].Text, key+" [assistant] (") {
 			t.Fatalf("%s missing from settings list", key)
 		}
 		get := fmt.Sprintf(`{"action":"get","key":%q}`, key)
@@ -158,9 +159,11 @@ func TestMainAutoRotateGates(t *testing.T) {
 		{name: "folded approval before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
 			// Pending cards take their folded target from the last complete inventory, not the raw card.
 			s.fleet.foldMu.Lock()
-			s.fleet.folds = map[string]sessionFold{
-				"side-machine": {under: map[string]string{"side": row.SessionID}, underMachine: map[string]string{"side": row.MachineID}},
-			}
+			child := proto.Session{SessionID: "side", ParentSessionID: row.SessionID}
+			child.SetParentMachineID(row.MachineID)
+			s.fleet.folds = fleetinventory.FoldFleet(map[string][]proto.Session{
+				row.MachineID: {{SessionID: row.SessionID}}, "side-machine": {child},
+			}, nil)
 			s.fleet.foldMu.Unlock()
 			s.fleet.mu.Lock()
 			s.fleet.interactions = map[string]*pending{

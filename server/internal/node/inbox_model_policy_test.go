@@ -664,7 +664,7 @@ func TestRecoveryWithoutModelAnswerRequiresKnownOrigin(t *testing.T) {
 				if len(st.Tasks) != 0 || st.Origin != "" || !st.OriginKnown {
 					t.Fatalf("known ordinary recovery state=%+v, want completed with its origin decision", st)
 				}
-				if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+assistantBuiltinTools) || !strings.Contains(argv, "SendMessage") {
+				if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) || !strings.Contains(argv, "SendMessage") {
 					t.Fatalf("known ordinary fallback lost its existing tools: %s", argv)
 				}
 			} else {
@@ -750,7 +750,7 @@ func TestLegacyManagerSendRequiresExplicitOriginDecision(t *testing.T) {
 				if !st.OriginKnown || st.Origin != "" {
 					t.Fatalf("explicit ordinary decision was not persisted: %+v", st)
 				}
-				if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+assistantBuiltinTools) || !strings.Contains(argv, "SendMessage") {
+				if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) || !strings.Contains(argv, "SendMessage") {
 					t.Fatalf("explicit ordinary continuation lost its existing tools: %s", argv)
 				}
 			})
@@ -803,7 +803,7 @@ func TestColdCompactionRequiresAndCarriesExplicitOriginDecision(t *testing.T) {
 				if !strings.Contains(argv, "--tools "+wantInboxClaudeBuiltins) || strings.Contains(argv, "SendMessage") {
 					t.Fatalf("cold-compacted Inbox process lost restricted tools: %s", argv)
 				}
-			} else if !strings.Contains(argv, "--tools "+assistantBuiltinTools) || !strings.Contains(argv, "SendMessage") {
+			} else if !strings.Contains(argv, "--tools "+claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) || !strings.Contains(argv, "SendMessage") {
 				t.Fatalf("cold-compacted ordinary process lost its existing tools: %s", argv)
 			}
 			if !st.OriginKnown || st.Origin != tc.wantOrigin {
@@ -847,7 +847,7 @@ func TestOriginReattestationRestartsClaudeToolPolicy(t *testing.T) {
 		name, initialOrigin, targetOrigin, wantTools string
 	}{
 		{name: "ordinary to Inbox", targetOrigin: originInbox, wantTools: wantInboxClaudeBuiltins},
-		{name: "Inbox to ordinary", initialOrigin: originInbox, wantTools: assistantBuiltinTools},
+		{name: "Inbox to ordinary", initialOrigin: originInbox, wantTools: claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
@@ -1060,7 +1060,7 @@ func TestExplicitOrdinaryDecisionClearsPersistedInboxBeforeSpawn(t *testing.T) {
 	f.idle(t, id)
 	st, _ := f.n.state.get(id)
 	argv := f.file("cli-argv")
-	if st.Origin != "" || !st.OriginKnown || !strings.Contains(argv, "--tools "+assistantBuiltinTools) || !strings.Contains(argv, "SendMessage") {
+	if st.Origin != "" || !st.OriginKnown || !strings.Contains(argv, "--tools "+claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) || !strings.Contains(argv, "SendMessage") {
 		t.Fatalf("stale Inbox state restricted explicitly ordinary spawn: state=%+v argv=%s", st, argv)
 	}
 }
@@ -1107,7 +1107,7 @@ func TestOrdinaryClaudeKeepsBuiltInSendMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+assistantBuiltinTools) || !strings.Contains(argv, "SendMessage") {
+	if argv := f.file("cli-argv"); !strings.Contains(argv, "--tools "+claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) || !strings.Contains(argv, "SendMessage") {
 		t.Fatalf("ordinary conversation lost its existing built-in tools: %s", argv)
 	}
 }
@@ -1117,20 +1117,19 @@ func TestOrdinaryClaudeKeepsBuiltInSendMessage(t *testing.T) {
 func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 	for _, tc := range []struct {
 		name, origin, command, want string
-		cards                       int // outside the Inbox every Lark write asks the owner, bypass or not (#22539)
 	}{
-		{"Inbox bot send", originInbox, "lark-cli im +messages-send --as bot --text hello", "deny", 0},
-		{"Inbox bot reply", originInbox, "lark-cli im +messages-reply --as bot --text hello", "deny", 0},
-		{"Inbox raw API send", originInbox, "lark-cli api POST /open-apis/im/v1/messages --as bot --data '{}'", "deny", 0},
-		{"Inbox ordinary write", originInbox, "lark-cli docs +create --title example", "deny", 0},
-		{"Inbox unknown write", originInbox, "lark-cli custom $action", "deny", 0},
-		{"Inbox read", originInbox, "lark-cli docs +fetch --doc-id example", "allow", 0},
-		{"Inbox ol write", originInbox, "ol POST /messages/1/recall", "deny", 0},
-		{"Inbox ol read", originInbox, "ol GET /messages/1", "allow", 0},
-		{"Inbox special Agent API write", originInbox, "ol GET /links/open", "deny", 0},
-		{"ordinary bot send asks", "", "lark-cli im +messages-send --as bot --text hello", "allow", 1},
-		{"ordinary bot reply asks", "", "lark-cli im +messages-reply --as bot --text hello", "allow", 1},
-		{"ordinary read", "", "lark-cli docs +fetch --doc-id example", "allow", 0},
+		{"Inbox bot send", originInbox, "lark-cli im +messages-send --as bot --text hello", "deny"},
+		{"Inbox bot reply", originInbox, "lark-cli im +messages-reply --as bot --text hello", "deny"},
+		{"Inbox raw API send", originInbox, "lark-cli api POST /open-apis/im/v1/messages --as bot --data '{}'", "deny"},
+		{"Inbox ordinary write", originInbox, "lark-cli docs +create --title example", "deny"},
+		{"Inbox unknown write", originInbox, "lark-cli custom $action", "deny"},
+		{"Inbox read", originInbox, "lark-cli docs +fetch --doc-id example", "allow"},
+		{"Inbox ol write", originInbox, "ol POST /messages/1/recall", "deny"},
+		{"Inbox ol read", originInbox, "ol GET /messages/1", "allow"},
+		{"Inbox special Agent API write", originInbox, "ol GET /links/open", "deny"},
+		{"ordinary bot send", "", "lark-cli im +messages-send --as bot --text hello", "allow"},
+		{"ordinary bot reply", "", "lark-cli im +messages-reply --as bot --text hello", "allow"},
+		{"ordinary read", "", "lark-cli docs +fetch --doc-id example", "allow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needsLarkGateForCommand(t, tc.command)
@@ -1159,8 +1158,8 @@ func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 			if tc.origin == originInbox && tc.want == "deny" && !strings.Contains(reason, "inbox_suggest") {
 				t.Fatalf("Inbox refusal is not actionable: %q", reason)
 			}
-			if len(fh.interactions()) != tc.cards {
-				t.Fatalf("cards=%d, want %d: %v", len(fh.interactions()), tc.cards, fh.interactions())
+			if len(fh.interactions()) != 0 {
+				t.Fatalf("policy test unexpectedly opened a confirmation card: %v", fh.interactions())
 			}
 		})
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -239,7 +240,7 @@ func (s *Service) startTranslation(w http.ResponseWriter, r *http.Request, in tr
 	// The translation outlives this request (the client polls for it) but not the manager.
 	words := i18n.From(r.Context()).Or(s.lang(r.Context()))
 	ctx, cancel := context.WithTimeout(i18n.With(s.runCtx(), words), replyTranslationTime)
-	j := &replyTranslation{id: replyTranslationID(), device: requestDevice(r), cancel: cancel,
+	j := &replyTranslation{id: replyTranslationID(), device: r.Header.Get(assistantwire.DeviceIDHeader), cancel: cancel,
 		wake: make(chan struct{}), created: time.Now()}
 	j.idle = time.AfterFunc(translateIdle, cancel)
 	start := translateEvent{Type: "start", Target: in.Target, Blocks: make([]translateBlockView, len(reply.blocks)), Suffix: &reply.suffix}
@@ -260,15 +261,6 @@ func (s *Service) startTranslation(w http.ResponseWriter, r *http.Request, in tr
 	apierr.WriteJSON(w, translatePoll{ID: j.id, Events: events, Next: next})
 }
 
-// requestDevice is the paired device the hub says sent r (assistantwire.DeviceIDHeader, under the hub's spelling of
-// the name, else any), "" for none.
-func requestDevice(r *http.Request) string {
-	if v := r.Header[assistantwire.DeviceIDHeader]; len(v) > 0 {
-		return v[0]
-	}
-	return r.Header.Get(assistantwire.DeviceIDHeader)
-}
-
 func replyTranslationID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -279,7 +271,7 @@ func replyTranslationID() string {
 // a cancel stops the translation.
 func (s *Service) pollTranslation(w http.ResponseWriter, r *http.Request, in translateRequest) {
 	j := s.replyTranslations.get(in.ID)
-	if j == nil || j.device != requestDevice(r) {
+	if j == nil || j.device != r.Header.Get(assistantwire.DeviceIDHeader) {
 		apierr.WriteCode(w, http.StatusNotFound, "translation_gone", i18n.ErrEnglish("inbox-errors.translation_gone"))
 		return
 	}
@@ -468,7 +460,7 @@ func (s *Service) translateBatch(ctx context.Context, j *replyTranslation, block
 		})
 		// The effort is the Translation row's, as text and mail translation send it (#21578): thinking is off only
 		// where that row says so (a Claude Messages connection's Haiku, translateBaseline).
-		reply, err := s.purposeModel(purposeTranslate).Chat(ctx, ai.Request{System: system,
+		reply, err := s.models().PurposeModel(models.PurposeTranslate).Chat(ctx, ai.Request{System: system,
 			Messages: []ai.Message{{Role: ai.RoleUser, Content: input}}, MaxTokens: min(4000+total*3, 32000),
 			OnText: func(piece string) { told = true; p.feed(piece) }})
 		if err == nil && !told { // a whole answer (a launcher's CLI): its segments at once
@@ -635,7 +627,7 @@ func translateFailureOf(err error) translateFailure {
 		Code() string
 		HTTPStatus() int
 	}
-	var quota *modelQuotaError
+	var quota *models.ModelQuotaError
 	paused, pausedQuota := modelPaused(err)
 	busy := busyPause(err)
 	switch {

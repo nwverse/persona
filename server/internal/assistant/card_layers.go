@@ -65,12 +65,13 @@ const (
 	cardDecision           = "decision"             // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
 	cardTodoRemind         = "todo_remind"          // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
-	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
+	cardPageAlert          = "page_alert"           // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
 	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
 	cardBriefFallback      = "brief_fallback"       // briefing_fallback.go: the briefing itself, when its run failed
+	cardNodeUpdateFailed   = "node_update_failed"   // main.go, nodeupdate.FailedNotice: an automatic update failed (#24921)
 	cardAgentDone          = "agent_done"           // fleet_push.go: a turn finished (the devices' "done" pushes setting)
 	cardAskEscalated       = "ask_escalated"        // ask_route.go: legacy/fallback ask_escalate source kept for historical rows and untagged escalations
 	cardPlanWaiting        = "plan_waiting"         // tasks_plan.go: a plan waits for Start
@@ -187,6 +188,7 @@ var cardCategories = map[string]int{
 	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
 	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
 	cardBriefFallback:     cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
+	cardNodeUpdateFailed:  cardCatSubscribed, // the automatic computer updates the owner switched on, when one failed
 	cardAgentDone:         cardCatSubscribed, // the owner's own "done" pushes setting
 	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
 	cardNotifyScheduled:   cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user

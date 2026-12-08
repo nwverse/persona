@@ -726,10 +726,7 @@ func outboundTargetExcludedByVisibility(cfg *assistantwire.InboxVisibilityConfig
 			return true
 		}
 	}
-	if cfg.DirectChats && scope != connectorwire.OutboundChatScopeGroup {
-		return true
-	}
-	return false
+	return cfg.DirectChats && scope != connectorwire.OutboundChatScopeGroup
 }
 
 func hasVerifiedOutboundName(opt assistantwire.InboxOutboundOption, rawTarget string) bool {
@@ -1169,7 +1166,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		}
 	)
 
-	needsPrivacyReview := grant != nil && s.outboundPrivacyNeedsOwner(ctx, prepared.wireText)
+	needsPrivacyReview := (grant != nil || s.autonomousOrchestration(ctx)) && s.outboundPrivacyNeedsOwner(ctx, prepared.wireText)
 	if grant != nil && !needsPrivacyReview {
 		visCfg, vErr := loadFreshCfg(ctx)
 		if vErr != nil {

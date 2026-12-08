@@ -40,6 +40,11 @@ func BuildLaunchFacts(snap assistantwire.LaunchFactsSnapshot) outcome.Of[launch.
 	for _, up := range snap.Unhealthy {
 		f.MarkUnhealthyPair(up.Machine, up.Runtime, up.Channel)
 	}
+	for machine, names := range snap.ReadonlyUnsupported {
+		for _, name := range names {
+			f.MarkReadonlyUnsupported(machine, name)
+		}
+	}
 	for _, pc := range snap.PairCatalogs {
 		f.AddPairCatalog(pc.Machine, pc.Runtime, pc.Channel, pc.Known, pc.Supply)
 	}
@@ -53,7 +58,7 @@ func BuildLaunchFacts(snap assistantwire.LaunchFactsSnapshot) outcome.Of[launch.
 }
 
 // ResolveDraft runs BuildLaunchFacts -> draftFn -> launch.Resolve -> WireResolved,
-// preserving fine-grained legacy permissions, companion host selection, and swap notices.
+// preserving fine-grained legacy permissions and swap notices.
 func ResolveDraft(
 	draftFn func(assistantwire.LaunchDraftInput) outcome.Of[launch.LaunchDraft, launch.Fail],
 	in assistantwire.LaunchResolveInput,
@@ -81,18 +86,15 @@ func ResolveDraft(
 		in.Facts.SpaceDefaults.Capability,
 		in.Facts.ModelDefaults.Capability,
 	)
-	if in.SetCompanion && wire.Runtime == "agy" && wire.Host == "" {
-		wire.Host = "companion"
-	}
 	toLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
 	for _, sn := range in.SwapNotes {
 		if sn.To == "" {
 			sn.To = toLauncher
 		}
-		if sn.Kind == "stand_in" {
+		if sn.Kind == assistantwire.LaunchSwapNoteStandIn {
 			if sn.Text != "" {
 				wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{
-					Kind:        "launcher_swapped",
+					Kind:        assistantwire.LaunchNoticeLauncherSwapped,
 					Original:    sn.From,
 					Replacement: sn.To,
 					Text:        sn.Text,
@@ -101,7 +103,7 @@ func ResolveDraft(
 			continue
 		}
 		if note := FormatSwapNote(sn).Text; note != "" {
-			wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{Kind: "note", Text: note})
+			wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{Kind: assistantwire.LaunchNoticeNote, Text: note})
 		}
 	}
 	return out.Ok(wire)

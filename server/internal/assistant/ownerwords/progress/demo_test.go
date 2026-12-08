@@ -181,6 +181,11 @@ func TestEndToEndDemo(t *testing.T) {
 	fake := progresstest.New(base, &ownerwordstest.Store{})
 	fake.OnCard = rec.card
 	host := demoHost{Host: fake, d: d}
+	// The tasks' to-do views as the To-dos list has them (#23246): the login fix waits on the owner, CI waits on a decision,
+	// the docs are finished; the release-notes task the triage opens has no Agent yet, so the card counts it nowhere.
+	fake.SetView("todo_login", assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou)
+	fake.SetView("todo_ci", assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting)
+	fake.SetView("todo_docs", assistantwire.TodoPhaseReady, assistantwire.TodoListSectionJustFinished)
 	var list []proto.Session
 	for _, x := range tasks {
 		list = append(list, proto.Session{MachineID: "mac-1", SessionID: x.session, Title: x.title, Cwd: "/work/" + x.session,
@@ -201,11 +206,17 @@ func TestEndToEndDemo(t *testing.T) {
 	fake.Model = fakeModel(t, rec, "triage", func(user string) string {
 		var in prompts.OwnerWordsTriageInput
 		_ = json.Unmarshal([]byte(user), &in)
+		login := "" // the batch's short id of the login task (t1…, #24292)
+		for _, task := range in.Tasks {
+			if task.Title == "Fix the login redirect" {
+				login = task.ID
+			}
+		}
 		var rows []string
 		for _, l := range in.Lines {
 			switch {
 			case strings.Contains(l.Text, "test for the redirect"):
-				rows = append(rows, fmt.Sprintf(`{"id":%q,"outcome":"attach","task":"todo_login","reason":"A test for the login fix."}`, l.ID))
+				rows = append(rows, fmt.Sprintf(`{"id":%q,"outcome":"attach","task":%q,"reason":"A test for the login fix."}`, l.ID, login))
 			case strings.Contains(l.Text, "release notes"):
 				rows = append(rows, fmt.Sprintf(`{"id":%q,"outcome":"new","title":"Write the release notes for 2.3","reason":"New work none of the tasks covers."}`, l.ID))
 			default:

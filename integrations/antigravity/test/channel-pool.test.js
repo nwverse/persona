@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -216,7 +216,7 @@ async function poolFixture(t, options = {}) {
   writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${scriptPath}' '${home}' "$@"\n`)
   chmodSync(bin, 0o700)
   const logs = []
-  const node = await startFakeNode(t, { features: ['assistant_pids'], cancels: options.cancels })
+  const node = await startFakeNode(t, { features: options.nodeFeatures ?? ['assistant_pids'], cancels: options.cancels })
   const runtime = createAgyRuntime({
     home,
     agyDir,
@@ -225,6 +225,7 @@ async function poolFixture(t, options = {}) {
     sharedAcpIdleMs: options.sharedAcpIdleMs ?? 300_000,
     sharedAcpMax: options.sharedAcpMax,
     availableMemoryBytes: options.availableMemoryBytes,
+    cpuCores: options.cpuCores,
     sharedAdmissionWaitMs: options.sharedAdmissionWaitMs,
     coldStartGateMs: options.coldStartGateMs,
     checkTimeoutMs: options.checkTimeoutMs,
@@ -1027,6 +1028,94 @@ test('runtime.binary_update cuts over new sessions live while an active turn fin
   await until('superseded old-binary worker retired', () => events().some((e) => e.kind === 'exit' && e.pid === oldPid))
 })
 
+test('runtime.binary_update cuts over queued and exited assistant workers onto the new binary without respawning the old one', { timeout: 10_000 }, async (t) => {
+  const { home, node, events } = await poolFixture(t, {
+    sharedAcpIdleMs: 0,
+    assistantAcpIdleMs: 300_000,
+    coldStartGateMs: 0,
+  })
+  const asstCwd = join(home, 'cutover-asst')
+  const deadAsstCwd = join(home, 'cutover-asst-dead')
+  mkdirSync(asstCwd)
+  mkdirSync(deadAsstCwd)
+  const scriptPath = join(home, 'fake-acp.mjs')
+  const binV1 = join(home, 'fake-agy')
+  const binV2 = join(home, 'fake-agy-v2')
+  writeFileSync(binV2, `#!/bin/sh\nexport PERSONA_ASSISTANT_BIN=binary-v2\nexec '${process.execPath}' '${scriptPath}' '${home}' "$@"\n`)
+  chmodSync(binV2, 0o700)
+
+  // 1. Assistant session whose worker exited before runtime.binary_update (acp.proc === null).
+  const sDead = await node.peer.call('session.start', { cwd: deadAsstCwd, assistant: true })
+  const deadSid = sDead.session.session_id
+  const deadRawId = toAgyId(deadSid)
+  await node.peer.call('session.send', { session_id: deadSid, assistant: true, text: 'before-exit' })
+  const deadFirst = await until('first turn on exited assistant done', () => events().find((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId))
+  assert.equal(deadFirst.ext, '')
+  await until('exited assistant pid reported', () => node.last('runtime.assistant_pids')?.pids?.[deadSid] === deadFirst.pid)
+  process.kill(deadFirst.pid, 'SIGKILL')
+  await until('exited assistant pid cleared', () => !node.last('runtime.assistant_pids')?.pids?.[deadSid])
+
+  // 2. Active assistant session with a queued follow-up turn while runtime.binary_update fires.
+  const chAsst = {
+    id: 'gw-asst-cutover',
+    auth_mode: 'gemini-api-key',
+    rev: 'r1',
+    env: {
+      GOOGLE_GEMINI_BASE_URL: 'https://asst-cutover.example.com',
+      GEMINI_API_KEY: 'secret-cutover-key',
+      PERSONA_AGY_MODEL_PROVIDER: 'gemini',
+    },
+  }
+  const gate = join(home, 'release-asst-cutover')
+  const sAsst = await node.peer.call('session.start', {
+    cwd: asstCwd,
+    assistant: true,
+    channel: chAsst,
+    env: { OLD_KEY: 'keep-bin-cutover' },
+    prompt: `hold:${gate}`,
+  })
+  const asstSid = sAsst.session.session_id
+  const asstRawId = toAgyId(asstSid)
+  const oldAsstPid = await until('assistant Turn 1 holding on v1', () => events().find((e) => e.kind === 'holding' && e.sessionId === asstRawId)?.pid)
+
+  // Queue Turn 2 (omitting channel and env so cutover must preserve both from the retired worker).
+  const queuedSend = await node.peer.call('session.send', {
+    session_id: asstSid,
+    assistant: true,
+    text: 'queued-after-upgrade',
+  })
+  assert.equal(queuedSend.queued, true)
+
+  const spawnsBeforeUpdate = events().filter((e) => e.kind === 'spawn').length
+  const updated = await node.peer.call('runtime.binary_update', { path: binV2 })
+  assert.equal(updated.ok, true)
+  // Remove binV1 to ensure neither worker can silently respawn the obsolete binary.
+  unlinkSync(binV1)
+
+  // Release Turn 1: Turn 1 finishes on oldAsstPid (v1), Turn 2 cuts over to a new binV2 worker preserving env + channel.
+  writeFileSync(gate, 'go')
+  await until('assistant Turn 1 and queued Turn 2 done', () => events().filter((e) => e.kind === 'prompt_done' && e.sessionId === asstRawId).length === 2)
+  const asstDone = events().filter((e) => e.kind === 'prompt_done' && e.sessionId === asstRawId)
+  assert.equal(asstDone[0].pid, oldAsstPid)
+  assert.equal(asstDone[0].ext, '')
+  assert.notEqual(asstDone[1].pid, oldAsstPid)
+  assert.equal(asstDone[1].ext, 'binary-v2')
+  assert.equal(asstDone[1].oldKey, 'keep-bin-cutover')
+  assert.equal(asstDone[1].key, 'secret-cutover-key')
+  assert.equal(asstDone[1].base, 'https://asst-cutover.example.com')
+  await until('old assistant v1 worker exited', () => events().some((e) => e.kind === 'exit' && e.pid === oldAsstPid))
+
+  // Previously exited assistant session also spawns on binV2 instead of reusing the stale dead client.
+  await node.peer.call('session.send', { session_id: deadSid, assistant: true, text: 'after-exit-upgrade' })
+  await until('exited assistant Turn 2 done on v2', () => events().filter((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId).length === 2)
+  const deadSecond = events().filter((e) => e.kind === 'prompt_done' && e.sessionId === deadRawId)[1]
+  assert.equal(deadSecond.ext, 'binary-v2')
+
+  const spawnsAfterUpdate = events().filter((e) => e.kind === 'spawn').slice(spawnsBeforeUpdate)
+  assert.ok(spawnsAfterUpdate.length >= 2, 'expected v2 spawns for both assistant sessions')
+  assert.deepEqual(spawnsAfterUpdate.filter((e) => e.ext !== 'binary-v2'), [], 'old binary was respawned after runtime.binary_update')
+})
+
 test('cold-start courtesy window does not burn its full duration on every new worker during a long session', { timeout: 10_000 }, async (t) => {
   const { home, node, events, logs } = await poolFixture(t, {
     sharedAcpIdleMs: 0,
@@ -1056,6 +1145,7 @@ test('memory-estimated PERSONA_AGY_SHARED_MAX scales above 4 without explicit ov
   const { home, node, events } = await poolFixture(t, {
     sharedAcpIdleMs: 0,
     availableMemoryBytes: 12 * 1024 * 1024 * 1024, // 12 GiB -> cap 6
+    cpuCores: 16, // 16 cores -> CPU cap 32: memory decides
     coldStartGateMs: 0,
     env: { ...process.env, PERSONA_AGY_SHARED_MAX: '' },
   })
@@ -1340,4 +1430,32 @@ test('refusal follow-up preserves native-channel env across pool supersession an
   assert.notEqual(asstAll[3].pid, asstAll[2].pid, 'Turn 4 refusal follow-up must respawn onto a fresh worker')
   assert.match(asstAll[3].reply, /（没有执行）Cleared assistant env/)
   assert.equal(asstAll[3].oldKey, '', 'refusal follow-up must honor explicit env: {} clear instead of resurrecting OLD_KEY')
+})
+
+test('the shared pool reports its limit and occupancy to a node that takes runtime.pools (#23413)', { timeout: 10_000 }, async (t) => {
+  const { home, node, events } = await poolFixture(t, {
+    nodeFeatures: ['assistant_pids', 'runtime_pools'],
+    sharedAcpIdleMs: 0,
+    sharedAcpMax: 1,
+    sharedAdmissionWaitMs: 120,
+    coldStartGateMs: 0,
+  })
+  await until('the idle pool after hello', () => node.last('runtime.pools'))
+  assert.deepEqual(node.last('runtime.pools'), { pools: [{ name: 'shared', limit: 1, busy: 0, waiting: 0 }] })
+  const cwd = join(home, 'pool-report-active')
+  mkdirSync(cwd)
+  const gate = join(home, 'release-pool-report')
+  await node.peer.call('session.start', { cwd, prompt: `hold:${gate}` })
+  await until('active slot busy', () => events().some((event) => event.kind === 'holding'))
+  await until('the full pool reported', () => node.last('runtime.pools')?.pools[0].busy === 1)
+  assert.deepEqual(node.last('runtime.pools'), { pools: [{ name: 'shared', limit: 1, busy: 1, waiting: 0 }] })
+  writeFileSync(gate, 'go')
+  await until('active turn finished', () => events().some((event) => event.kind === 'prompt_done'))
+  await until('the freed slot reported', () => node.last('runtime.pools')?.pools[0].busy === 0)
+})
+
+test('a node without runtime_pools hears nothing of the shared pool', { timeout: 10_000 }, async (t) => {
+  const { node } = await poolFixture(t, { sharedAcpIdleMs: 0, sharedAcpMax: 2, coldStartGateMs: 0 })
+  await until('a sessions push', () => node.last('runtime.sessions'))
+  assert.equal(node.last('runtime.pools'), undefined)
 })

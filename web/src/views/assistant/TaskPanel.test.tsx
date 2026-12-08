@@ -18,8 +18,7 @@ import { handoffFrom } from "../../lib/handoff";
 import { applyCompleteSessions, getState, refreshTodos, reset } from "../../lib/store";
 import { TODO_STATUS_INFO, isOverdue, todoDueText, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
-import { later, loadFeed, type TaskPlan } from "../../lib/feed";
-import { decisionLaterKey } from "../../lib/assistant-entries";
+import { loadFeed, type TaskPlan } from "../../lib/feed";
 import { defaultManager } from "../../lib/manager-choice";
 import { SidePanel } from "../SidePanel";
 import { Toasts } from "../../ui/atoms";
@@ -146,6 +145,18 @@ it("renders notes, acceptance criteria, links, a deadline and quick actions with
   expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).endsWith(`/todos/${todo.id}`) && init?.method === "PATCH")).toBe(true);
 });
 
+it("scopes duplicate task ids and detail reads to the panel's manager", async () => {
+  const other = { ...task([]), manager: "mgr-a", title: "Assistant A task" };
+  const owned = { ...task([]), manager: "mgr-b", title: "Assistant B task" };
+  servedListRow = other;
+  await open({ kind: "task", todo: owned.id, manager: "mgr-b" }, owned, []);
+  expect(host.querySelector("aside header")?.textContent).toContain("Assistant B task");
+  expect(host.querySelector("aside header")?.textContent).not.toContain("Assistant A task");
+  expect(vi.mocked(fetch).mock.calls.some(([url, init]) =>
+    String(url).endsWith(`/todos/${owned.id}`) && new Headers(init?.headers).get("X-Persona-Manager") === "mgr-b"
+  )).toBe(true);
+});
+
 it("opens and closes to-do details without replacing the Agent transcript", async () => {
   const todo = { ...task(), notes: "Release checklist for the worker" };
   await open({ kind: "task", todo: todo.id }, todo);
@@ -175,13 +186,13 @@ it("answers a rolled-up step's decision from its task panel", async () => {
   };
   await open({ kind: "task", todo: step.id }, step);
   await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(step.ask?.question);
-  // Later is in the decision's ⋯ (#23314)
-  act(() => host.querySelector<HTMLButtonElement>(`aside button[aria-label="${t("assistant-decisionrow.more")}"]`)!.click());
-  const laterButton = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.startsWith(t("assistant-task-actions.later")));
-  expect(laterButton).toBeDefined();
-  await act(async () => laterButton!.click());
-  expect(host.querySelector("aside [data-decision-question]")).toBeNull();
-  await act(async () => later(decisionLaterKey(step), false));
+  // Later and Don't handle are offered only in the Needs you tray (#24222), not in a task's panel
+  const more = host.querySelector<HTMLButtonElement>(`aside button[aria-label="${t("assistant-decisionrow.more")}"]`);
+  if (more) act(() => more.click());
+  const aside = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].map((button) => button.textContent ?? "");
+  expect(aside.some((label) => label.startsWith(t("assistant-task-actions.later")) || label.startsWith(t("assistant-task-actions.dismiss_draft")))).toBe(false);
+  expect(host.querySelector('aside [data-testid="decision-later"], aside [data-testid="decision-dismiss"]')).toBeNull();
+  if (more) act(() => more.click());
   const option = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.textContent === "Stable");
   expect(option).toBeDefined();
   await act(async () => option!.click());
@@ -258,6 +269,23 @@ describe("Agent panel new-window destination", () => {
     await clickMenu(t("sidebar.more"));
     expect(labels().slice(top.length)).toContain(t("chat-chatview.delete_chat"));
     expect(new Set(labels()).size).toBe(labels().length);
+  });
+
+  it("keeps the open conversation and its focused draft when another task Agent becomes more urgent", async () => {
+    await open({ kind: "task", todo: "example-task" }, task([first, second]), [first, second]);
+    const field = host.querySelector<HTMLTextAreaElement>("aside textarea")!;
+    expect(field).not.toBeNull();
+    act(() => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "Part of a reply");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => applyCompleteSessions([first, { ...second, state: "needs_you" }]));
+    expect(host.querySelector("aside textarea")).toBe(field);
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe("Part of a reply");
+    await expectSessionWindow();
   });
 
   it("follows the Agent selected in a multi-Agent task, including its machine", async () => {
@@ -556,5 +584,30 @@ describe("task panel dispatch feedback (#7552)", () => {
     await settle();
     expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
     expectNeutral();
+  });
+
+  it("renders a superseded failed start calmly in TaskPanel with navigation to the covering task (#21809)", async () => {
+    const superseded = emptyTask("superseded-task", {
+      title: "Retry #412 login timeout",
+      start_error: "machine offline",
+      done_at: at,
+      view: {
+        phase: "done",
+        section: "done",
+        reason: "superseded",
+        rank: 8,
+        line: { key: "superseded", args: { todo_id: "cover-task", todo_title: "Fix #412 login timeout" } },
+      },
+    });
+    await open({ kind: "task", todo: superseded.id }, superseded, []);
+    expect(host.querySelector("aside header")?.textContent).toContain(TODO_STATUS_INFO.done.label);
+    expect(host.querySelector("aside [role=alert]")).toBeNull();
+    expect(panelText()).not.toContain(t("assistant-taskpanel.retry"));
+    const notice = host.querySelector("[data-testid=task-panel-superseded]");
+    expect(notice?.textContent).toContain(t("todos.covered_by_todo", { title: "Fix #412 login timeout" }));
+    const openCover = host.querySelector<HTMLButtonElement>("[data-testid=task-panel-superseded-open]")!;
+    expect(openCover).not.toBeNull();
+    act(() => openCover.click());
+    expect(getPanel()).toEqual({ kind: "task", todo: "cover-task" });
   });
 });

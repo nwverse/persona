@@ -9,6 +9,7 @@ package schedulewatch
 import (
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -37,10 +38,16 @@ func ItemShowsTurnEnded(it proto.Item, turnDurationKind string) bool {
 	return it.Role == "assistant" && (it.Kind == "" || it.Kind == proto.KindText)
 }
 
+// IsToolResultMedia reports whether it is an image attached to a tool result rather than a user upload or
+// assistant answer.
+func IsToolResultMedia(it proto.Item) bool {
+	return it.Kind == proto.KindImage && it.ToolUseID != ""
+}
+
 // ItemShowsMidTurnWork reports whether a single newest item unambiguously proves the turn is still mid-execution
-// (an in-flight tool_use, thinking step, or tool_result awaiting the model's follow-up response).
+// (an in-flight tool_use, thinking step, tool_result, or tool-result media attachment awaiting the model's follow-up).
 func ItemShowsMidTurnWork(it proto.Item) bool {
-	if it.Kind == proto.KindToolResult {
+	if it.Kind == proto.KindToolResult || IsToolResultMedia(it) {
 		return true
 	}
 	return it.Role == "assistant" && (it.Kind == proto.KindToolUse || it.Kind == proto.KindThinking)
@@ -76,7 +83,7 @@ func TailShowsMidTurnWork(items []proto.Item, turnDurationKind string) bool {
 // an active compaction that must keep the scheduled-run watcher and state draft open.
 func SessionInProgress(c proto.Session) bool {
 	return c.Status == proto.StatusWorking ||
-		c.State == proto.StateWorking ||
+		(c.State == proto.StateWorking && !c.BackgroundWorking) ||
 		c.Starting ||
 		len(c.Queued) > 0 ||
 		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning)
@@ -121,6 +128,11 @@ func RunPromptAnswered(items []proto.Item, start int, turnDurationKind string) b
 				unkeyedPendingTool = false
 			}
 			// A tool result is user-role input fed back to the model; the model has not answered it yet.
+			trailingWork = true
+		case IsToolResultMedia(it):
+			closedByTurnDuration = false
+			// An image returned by a tool (for example reading a screenshot) is part of the tool output,
+			// not an assistant answer or user message.
 			trailingWork = true
 		case it.Role == "assistant" && it.Kind == proto.KindToolUse:
 			closedByTurnDuration = false
@@ -173,4 +185,28 @@ func TaskEnded(status string) bool {
 		return true
 	}
 	return false
+}
+
+// NativeLoopStart returns the native scheduled-loop wake item that started the latest turn in items,
+// or the zero item if another wake or real user input superseded the scheduled check.
+// Automated role="user" deliveries carrying MessageSource provenance (structured Source or persisted
+// <persona-context kind="message-source"> metadata) are ignored so relays, supervision messages, and
+// notices do not falsely supersede a scheduled check.
+func NativeLoopStart(items []proto.Item) proto.Item {
+	sawEnd := false
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		switch {
+		case it.Kind == "turn_duration":
+			if sawEnd {
+				return proto.Item{}
+			}
+			sawEnd = true
+		case it.NativeLoopID != "":
+			return it
+		case it.Wake, it.Kind == proto.KindText && it.Role == "user" && prompts.ItemSource(it) == nil:
+			return proto.Item{} // a different wake or real user input superseded the scheduled check
+		}
+	}
+	return proto.Item{}
 }

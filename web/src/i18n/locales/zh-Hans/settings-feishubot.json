@@ -119,7 +119,7 @@
   "topic_add": "添加群",
   "topic_policy_footer": "仅对你在此群中发送的消息（包括设置命令）生效，其他消息将被忽略。开启此开关时添加的群不会自动成为主话题群；关闭后将恢复默认的话题处理方式。",
   "topic_home_default": "恢复默认主群",
-  "step_sync_permissions": "如需同步知识库，还需开通以下用户权限：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:readonly, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。发布权限并在需要时完成管理员审批后，请重新授权以补齐缺少的权限；授权完成后，发件人姓名修复会自动重试。",
+  "step_sync_permissions": "如需同步知识库，还需开通以下用户权限：offline_access, search:message, space:document:retrieve, drive:file:download, drive:drive.metadata:readonly, docx:document:readonly, docs:document.content:read, sheets:spreadsheet:read, base:table:read, base:record:retrieve, wiki:node:read, wiki:node:retrieve, wiki:space:retrieve, minutes:minutes.basic:read, minutes:minutes.transcript:export, search:docs:read, minutes:minutes.search:read, im:chat:read, im:chat.members:read, im:message:readonly, im:message.group_msg:get_as_user, im:message.p2p_msg:get_as_user, contact:user.base:readonly, contact:contact.base:readonly。发布权限并在需要时完成管理员审批后，请重新授权以补齐缺少的权限；授权完成后，发件人姓名修复会自动重试。",
   "group_access_load_failed": "无法读取群聊访问设置：{error}",
   "group_access_conflict": "群聊访问设置已在别处修改，现已显示最新内容。如仍需要，请重新操作。",
   "group_access_save_failed": "无法保存群聊访问设置：{error}",
@@ -159,5 +159,16 @@
   "group_access_remove": "移除 {name}",
   "group_access_request_actions": "{name} 的操作",
   "group_access_allow": "允许",
-  "group_access_block": "屏蔽"
+  "group_access_block": "屏蔽",
+  "feature_meetings_title": "加入线上会议",
+  "feature_meetings_detail": "允许 Persona 在你本人发出会议邀请时加入并记录会议；默认关闭，他人的邀请会被拒绝。",
+  "meetings_configure_title": "开通会议能力",
+  "meetings_configure_detail": "为已配对的飞书应用补齐会议权限与事件订阅，并提交版本发布。",
+  "meetings_configure_button": "开通会议能力",
+  "meetings_configure_ok": "已更新会议权限并提交发布",
+  "meetings_configure_failed": "无法开通会议能力：{error}",
+  "meetings_configure_patch_scope": "无法自动更新应用配置：应用尚未开通「修改应用信息」权限（application:application:patch）。如果你已在开发者后台手动添加会议权限和两个会议事件并发布了版本，就无需再操作，可以忽略此提示；如果还未配置，请通过申请链接开通会议权限，并在开发者后台订阅两个会议事件后发布版本。",
+  "meetings_configure_apply": "前往一键申请权限",
+  "meetings_configure_material_apply": "申请共享文档与聊天图片的可选权限",
+  "meetings_configure_console": "打开开发者后台"
 }

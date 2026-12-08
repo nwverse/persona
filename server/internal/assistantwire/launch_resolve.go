@@ -70,14 +70,42 @@ type LaunchCallerInput struct {
 
 // LaunchNoticeWire is the wire representation of one launch.ResolutionNotice.
 type LaunchNoticeWire struct {
-	Kind           string `json:"kind"`
-	Original       string `json:"original,omitempty"`
-	Replacement    string `json:"replacement,omitempty"`
-	DroppedEffort  string `json:"dropped_effort,omitempty"`
-	SkippedRuntime string `json:"skipped_runtime,omitempty"`
-	SkippedChannel string `json:"skipped_channel,omitempty"`
-	Text           string `json:"text,omitempty"`
+	Kind           LaunchNoticeKind `json:"kind"`
+	Original       string           `json:"original,omitempty"`
+	Replacement    string           `json:"replacement,omitempty"`
+	DroppedEffort  string           `json:"dropped_effort,omitempty"`
+	SkippedRuntime string           `json:"skipped_runtime,omitempty"`
+	SkippedChannel string           `json:"skipped_channel,omitempty"`
+	Text           string           `json:"text,omitempty"`
 }
+
+// LaunchNoticeKind names a non-blocking resolution notice: one of launch.NoticeKind's words, a launcher swapped for a
+// stand-in, or a free-text note.
+type LaunchNoticeKind string
+
+const (
+	LaunchNoticeModelUnverified        LaunchNoticeKind = "model_unverified"
+	LaunchNoticeDefaultModelReplaced   LaunchNoticeKind = "default_model_replaced"
+	LaunchNoticeDefaultEffortDropped   LaunchNoticeKind = "default_effort_dropped"
+	LaunchNoticeDefaultSpeedDowngraded LaunchNoticeKind = "default_speed_downgraded"
+	LaunchNoticeCapabilityClamped      LaunchNoticeKind = "capability_clamped"
+	LaunchNoticeBridgedExperimental    LaunchNoticeKind = "bridged_experimental"
+	LaunchNoticePairSwitchedReadonly   LaunchNoticeKind = "pair_switched_readonly"
+	LaunchNoticePairSwitchedUnhealthy  LaunchNoticeKind = "pair_switched_unhealthy"
+	LaunchNoticeLauncherSwapped        LaunchNoticeKind = "launcher_swapped"
+	LaunchNoticeNote                   LaunchNoticeKind = "note"
+)
+
+// LaunchSwapNoteKind says which launcher swap a LaunchSwapNoteInput describes: the desktop's default, a missing default,
+// a stand-in for a launcher that cannot start, or text already written.
+type LaunchSwapNoteKind string
+
+const (
+	LaunchSwapNoteDesktop LaunchSwapNoteKind = "desktop"
+	LaunchSwapNoteDefault LaunchSwapNoteKind = "default"
+	LaunchSwapNoteStandIn LaunchSwapNoteKind = "stand_in"
+	LaunchSwapNoteText    LaunchSwapNoteKind = "text"
+)
 
 // LaunchSourcesWire records which configuration layer won each resolved dimension.
 type LaunchSourcesWire struct {
@@ -116,6 +144,14 @@ type ResolvedLaunchWire struct {
 	Preset         string             `json:"preset,omitempty"`
 	Sources        LaunchSourcesWire  `json:"sources"`
 	Notices        []LaunchNoticeWire `json:"notices,omitempty"`
+}
+
+// SwappedLauncher reports whether launch resolution replaced the requested or default launcher with another one.
+func (r ResolvedLaunchWire) SwappedLauncher() bool {
+	return slices.ContainsFunc(r.Notices, func(n LaunchNoticeWire) bool {
+		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote ||
+			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy
+	})
 }
 
 // EffectiveModel returns the resolved canonical model when explicitly chosen or configured,
@@ -211,7 +247,7 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 		return false
 	}
 	standIn := r.Runtime == other.Runtime && slices.ContainsFunc(other.Notices, func(n LaunchNoticeWire) bool {
-		return n.Kind == "launcher_swapped" && n.Original != "" && n.Original == r.LegacyLauncher
+		return n.Kind == LaunchNoticeLauncherSwapped && n.Original != "" && n.Original == r.LegacyLauncher
 	})
 	if r.Sources.Channel == "explicit" && r.Channel != other.Channel && !standIn && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
@@ -310,21 +346,22 @@ type LaunchReadonlyErrorWire struct {
 
 // LaunchSwapNoteInput describes a non-blocking launcher swap notice formatted by launchadapt.
 type LaunchSwapNoteInput struct {
-	Kind    string `json:"kind"` // "desktop" | "default" | "text"
-	Text    string `json:"text,omitempty"`
-	Machine string `json:"machine,omitempty"`
-	From    string `json:"from,omitempty"`
-	To      string `json:"to,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Lang    string `json:"lang,omitempty"`
+	Kind    LaunchSwapNoteKind `json:"kind"`
+	Text    string             `json:"text,omitempty"`
+	Machine string             `json:"machine,omitempty"`
+	From    string             `json:"from,omitempty"`
+	To      string             `json:"to,omitempty"`
+	Model   string             `json:"model,omitempty"`
+	Lang    string             `json:"lang,omitempty"`
 }
 
 // LaunchFailureContext provides caller context for formatting a launch.Fail into a wire/RPC error.
 type LaunchFailureContext struct {
-	Lang       string `json:"lang,omitempty"`
-	Asked      string `json:"asked,omitempty"`
-	RawModel   string `json:"raw_model,omitempty"`
-	AgentLabel string `json:"agent_label,omitempty"`
+	Lang              string   `json:"lang,omitempty"`
+	Asked             string   `json:"asked,omitempty"`
+	RawModel          string   `json:"raw_model,omitempty"`
+	AgentLabel        string   `json:"agent_label,omitempty"`
+	ReadonlyLaunchers []string `json:"readonly_launchers,omitempty"`
 }
 
 // LaunchPairCatalogInput carries one machine's hydrated (runtime, channel) supply into launchadapt.
@@ -351,6 +388,7 @@ type LaunchFactsSnapshot struct {
 	Machines                  []proto.MachineReadiness  `json:"machines,omitempty"`
 	NotLoggedIn               []LaunchMachineFlagInput  `json:"not_logged_in,omitempty"`
 	Unhealthy                 []LaunchMachineFlagInput  `json:"unhealthy,omitempty"`
+	ReadonlyUnsupported       map[string][]string       `json:"readonly_unsupported,omitempty"`
 	PairCatalogs              []LaunchPairCatalogInput  `json:"pair_catalogs,omitempty"`
 	Preset                    *LaunchPresetInput        `json:"preset,omitempty"`
 	SpaceDefaults             LaunchDefaultsInput       `json:"space_defaults"`
@@ -362,11 +400,10 @@ type LaunchFactsSnapshot struct {
 
 // LaunchResolveInput carries everything launchadapt.ResolveDraft needs to run launch.Resolve and wire the result.
 type LaunchResolveInput struct {
-	Draft        LaunchDraftInput      `json:"draft"`
-	Facts        LaunchFactsSnapshot   `json:"facts"`
-	SwapNotes    []LaunchSwapNoteInput `json:"swap_notes,omitempty"`
-	SetCompanion bool                  `json:"set_companion,omitempty"`
-	PresetPerm   string                `json:"preset_perm,omitempty"`
+	Draft      LaunchDraftInput      `json:"draft"`
+	Facts      LaunchFactsSnapshot   `json:"facts"`
+	SwapNotes  []LaunchSwapNoteInput `json:"swap_notes,omitempty"`
+	PresetPerm string                `json:"preset_perm,omitempty"`
 }
 
 // UnknownAliasHint carries a single requested alias and its pre-resolved runtime hint for unknown-machine synthesis.

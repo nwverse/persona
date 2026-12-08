@@ -2,6 +2,7 @@ package launch_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/agentref"
@@ -47,7 +48,7 @@ func mustWorkdir(t *testing.T, raw string) launch.WorkdirPath {
 	return domaintest.Ok(t, launch.ParseWorkdirPath(raw))
 }
 
-func syntheticFacts(t *testing.T, callerCeiling launch.Capability, promptRO launch.PromptReadonly) launch.LaunchFacts {
+func syntheticFacts(t *testing.T, callerCeiling launch.Capability, promptRO launch.PromptReadonly, blockedOnAlpha ...launch.LauncherAlias) launch.LaunchFacts {
 	t.Helper()
 
 	pAnthropic := mustProtocol(t, "anthropic_messages")
@@ -149,6 +150,7 @@ func syntheticFacts(t *testing.T, callerCeiling launch.Capability, promptRO laun
 		launch.ReadinessKnown(),
 	).
 		WithDisplayName(mustLabel(t, "Machine Alpha")).
+		WithReadonlyUnsupported(launch.NewLauncherAliasList(blockedOnAlpha)).
 		WithInventory(
 			launch.NewRuntimeNameList([]launch.RuntimeName{
 				mustRuntime(t, "claude"), mustRuntime(t, "codex"), mustRuntime(t, "agy"),
@@ -605,6 +607,29 @@ func TestResolveCapabilityCeilingInheritanceAndReadonlyEnforcement(t *testing.T)
 	})
 }
 
+func TestResolveReadonlyCodexLauncherConflicts(t *testing.T) {
+	alias := mustAlias(t, "gw-codex")
+	facts := syntheticFacts(t, launch.CapabilityFull(), launch.PromptReadonlyDenied(), alias)
+	readonly := launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())
+	explicit := domaintest.Ok(t, launch.NewExecutionDraftBuilder().WithLauncher(alias).Build())
+	draft := launch.NewLaunchDraftBuilder().WithExecution(explicit).WithCapability(readonly)
+	alpha := launch.NewPlacementMachine(mustMachine(t, "alpha"))
+	blocked := domaintest.Ok(t, draft.WithPlacement(alpha).Build())
+	if got := domaintest.Fails(t, launch.Resolve(blocked, facts)); got != "refused launch.runtime.readonly_unsupported" {
+		t.Fatalf("explicit conflicting launcher = %s", got)
+	}
+	beta := launch.NewPlacementMachine(mustMachine(t, "beta"))
+	usable := domaintest.Ok(t, draft.WithPlacement(beta).Build())
+	if got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(usable, facts))); got.LegacyLauncher != "gw-codex" {
+		t.Fatalf("the same launcher on another machine resolved to %+v", got)
+	}
+	preset := domaintest.Ok(t, launch.NewLaunchDraftBuilder().WithPlacement(alpha).
+		WithPreset(mustPresetName(t, "fast")).WithCapability(readonly).Build())
+	if got := launchtest.ReadResolved(domaintest.Ok(t, launch.Resolve(preset, facts))); got.LegacyLauncher != "codex" {
+		t.Fatalf("read-only preset selected %+v", got)
+	}
+}
+
 func TestResolveLegacyLauncherAliasAndSameExplicitChoices(t *testing.T) {
 	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
 
@@ -757,6 +782,99 @@ func TestResolveReadonlyCapabilityFiltersSelectBestPair(t *testing.T) {
 	})
 }
 
+// A named tier preset that selects a runtime unable to enforce the requested read-only capability must fail
+// closed with launch.runtime.readonly_unsupported and the machine's strong-read-only alternatives (G19), exactly
+// like an explicit launcher. The preset's pair is the caller's named selection, so the default-layer reroute
+// with a pair_switched_readonly notice must not apply to it.
+func TestResolvePresetNamedReadonlyIncompatiblePairFailsClosed(t *testing.T) {
+	pAnthropic := mustProtocol(t, "anthropic_messages")
+	pGemini := mustProtocol(t, "gemini_native")
+	efforts3 := []launch.Effort{launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh()}
+
+	rtClaude := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "claude")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pAnthropic}), launch.ManagedYes()).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyClaude()}),
+			launch.FastSpeedSupported(),
+			launch.ReadonlyEnforced(),
+		).Build())
+	rtAgy := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "agy")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pGemini}), launch.ManagedYes()).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGemini()}),
+			launch.FastSpeedUnsupported(),
+			launch.ReadonlyPromptOnly(),
+		).Build())
+
+	chNativeClaude := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:claude"), launch.ChannelKindNative(), launch.ModelPolicyFixed(),
+	).WithRuntime(mustRuntime(t, "claude")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "claude-opus-5-5", efforts3, launch.ModelDefaultYes()),
+		}), opt.Some(mustModelID(t, "claude-opus-5-5")), opt.Some(launch.EffortMedium())).Build())
+	chNativeAgy := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:agy"), launch.ChannelKindNative(), launch.ModelPolicyFixed(),
+	).WithRuntime(mustRuntime(t, "agy")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "gemini-4-neon", efforts3, launch.ModelDefaultYes()),
+		}), opt.Some(mustModelID(t, "gemini-4-neon")), opt.None[launch.Effort]()).Build())
+
+	agyBinding := domaintest.Ok(t, launch.NewLauncherBinding(
+		mustAlias(t, "agy"), mustRuntime(t, "agy"), mustChannel(t, "native:agy"),
+		opt.Some(mustQuery(t, "gemini-4-neon"))))
+
+	mAlpha := domaintest.Ok(t, launch.NewMachineFactBuilder(
+		mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown(),
+	).WithInventory(
+		launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "claude"), mustRuntime(t, "agy")}),
+		launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:claude"), mustChannel(t, "native:agy")}),
+		launch.NewChannelNameList(nil),
+	).Build())
+
+	presetSimple := domaintest.Ok(t, launch.NewPresetDeclBuilder(mustPresetName(t, "simple")).
+		WithLauncher(mustAlias(t, "agy")).Build())
+
+	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
+	caller := domaintest.Ok(t, launch.NewCallerAuthority(
+		launch.CapabilityWorkspace(), opt.None[agentref.Ref](), launch.OutboundAllowed(), launch.PromptReadonlyDenied()))
+	facts := domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+		WithDeclarations(
+			launch.NewRuntimeDeclList([]launch.RuntimeDecl{rtClaude, rtAgy}),
+			launch.NewChannelDeclList([]launch.ChannelDecl{chNativeClaude, chNativeAgy}),
+			launch.NewLauncherBindingList([]launch.LauncherBinding{agyBinding}),
+		).
+		WithMachines(launch.NewMachineFactList([]launch.MachineFact{mAlpha})).
+		WithPresets(launch.NewPresetDeclList([]launch.PresetDecl{presetSimple})).
+		WithDefaults(emptyDefaults, emptyDefaults).
+		WithCaller(caller).
+		Build())
+
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithPreset(mustPresetName(t, "simple")).
+		WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
+		Build())
+
+	res := launch.Resolve(draft, facts)
+	if code := domaintest.Fails(t, res); code != "refused launch.runtime.readonly_unsupported" {
+		t.Fatalf("preset agy readonly = %q, want refused launch.runtime.readonly_unsupported", code)
+	}
+	_, errFail := outcome.Unpack(res)
+	detail := launchtest.ReadFailure(errFail)
+	if detail.Runtime != "agy" || detail.RuntimeReason != "readonly_unsupported" {
+		t.Fatalf("failure detail = %+v, want runtime agy reason readonly_unsupported", detail)
+	}
+	var hasClaudeAlt bool
+	for _, alt := range detail.Alternatives {
+		if alt.Runtime == "claude" {
+			hasClaudeAlt = true
+		}
+	}
+	if !hasClaudeAlt {
+		t.Fatalf("alternatives = %+v, want a strong-readonly claude alternative", detail.Alternatives)
+	}
+}
+
 func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
 	unhealthyClaudeGW := []launch.UnhealthyPair{
@@ -814,7 +932,11 @@ func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit unhealthy pair still proceeds for manual repair", func(t *testing.T) {
+	t.Run("explicit unhealthy pair still proceeds for downstream recovery", func(t *testing.T) {
+		// A fully explicit runtime+channel that is unhealthy is intentionally not hard-refused in Resolve: the
+		// downstream launcher-health recovery / placement state machines probe recovery or detour to another
+		// machine (space R2 review round 1, P0). The catalog projection still hides the pair and implicit selection
+		// switches away from it.
 		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(), emptyDefaults, emptyDefaults, unhealthyClaudeGW)
 		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
 			WithRuntime(mustRuntime(t, "claude")).
@@ -828,7 +950,280 @@ func TestResolveUnhealthyPairExcludedFromDefaultCandidates(t *testing.T) {
 		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
 		got := launchtest.ReadResolved(resolved)
 		if got.Runtime != "claude" || got.Channel != "gw-alpha" {
-			t.Fatalf("explicit unhealthy pair got %+v, want claude+gw-alpha", got)
+			t.Fatalf("explicit unhealthy pair got %+v, want claude+gw-alpha passed through", got)
+		}
+	})
+}
+
+// X6: a native START sign-in / auth-refresh failure is projected by ExecDecl.factsSnapshot as a
+// NotLoggedIn machine flag (models.foldNativeStartAuthFailure writes ExecDecl.channelNotLoggedIn), the same
+// fact an explicit sign-in check records. The existing channelReadyOnMachine / validatePairOnMachine path
+// must then (1) omit the dead channel from the catalog projection, (2) switch a non-pinned default away to a
+// healthy same-machine combination, and (3) refuse a single- or double-dimension explicit naming of the dead
+// channel with launch.channel.not_logged_in and the healthy alternatives list. Unlike the recoverable
+// unhealthyPairs path (the explicit pass-through subtest above, used by usage_limit / timeout /
+// not_in_terminal), a pinned dead-auth combo is hard-refused here instead of reaching downstream recovery.
+func TestResolveX6StartAuthNotLoggedInChannel(t *testing.T) {
+	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
+	deadAgy := mustChannel(t, "native:agy")
+
+	t.Run("explicit double-dimension dead auth channel refused with healthy alternatives", func(t *testing.T) {
+		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(),
+			emptyDefaults, emptyDefaults, nil, deadAgy)
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "agy")).
+			WithChannel(deadAgy).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithExecution(exec).
+			Build())
+
+		res := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, res); code != "refused launch.channel.not_logged_in" {
+			t.Fatalf("explicit dead-auth pair code = %q, want refused launch.channel.not_logged_in", code)
+		}
+		_, errFail := outcome.Unpack(res)
+		detail := launchtest.ReadFailure(errFail)
+		if detail.Kind != "channel_unavailable" || detail.ChannelReason != "not_logged_in" ||
+			detail.Channel != "native:agy" || detail.Machine != "alpha" {
+			t.Fatalf("refusal detail = %+v, want channel_unavailable/not_logged_in native:agy on alpha", detail)
+		}
+		if len(detail.Alternatives) == 0 {
+			t.Fatal("the refusal must carry runnableAlternatives healthy choices")
+		}
+		seen := map[string]bool{}
+		for _, alt := range detail.Alternatives {
+			key := alt.Runtime + "/" + alt.Channel
+			seen[key] = true
+			if alt.Channel == "native:agy" {
+				t.Fatalf("alternatives must not name the refused not-logged-in channel: %+v", detail.Alternatives)
+			}
+		}
+		// The same-runtime healthy gateway combination is the nearest fallback and must be offered.
+		if !seen["agy/gw-alpha"] {
+			t.Fatalf("healthy same-machine agy/gw-alpha alternative missing: %+v", detail.Alternatives)
+		}
+	})
+
+	t.Run("explicit channel-only dead auth channel refused with alternatives", func(t *testing.T) {
+		// Only the channel is explicit; the runtime comes from the model default (agy). validatePairOnMachine
+		// still reaches the not-logged-in check and refuses with the healthy alternatives list.
+		modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+			WithExecution(
+				opt.Some(mustRuntime(t, "agy")),
+				opt.None[launch.ChannelName](),
+				opt.None[launch.ModelQuery](),
+				opt.None[launch.Effort](),
+			).Build())
+		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(),
+			emptyDefaults, modelDefaults, nil, deadAgy)
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithChannel(deadAgy).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithExecution(exec).
+			Build())
+
+		res := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, res); code != "refused launch.channel.not_logged_in" {
+			t.Fatalf("channel-only explicit dead-auth code = %q, want refused launch.channel.not_logged_in", code)
+		}
+		_, errFail := outcome.Unpack(res)
+		detail := launchtest.ReadFailure(errFail)
+		if detail.Channel != "native:agy" || detail.ChannelReason != "not_logged_in" || len(detail.Alternatives) == 0 {
+			t.Fatalf("channel-only refusal detail = %+v", detail)
+		}
+		for _, alt := range detail.Alternatives {
+			if alt.Channel == "native:agy" {
+				t.Fatalf("alternatives must not name the dead channel: %+v", detail.Alternatives)
+			}
+		}
+	})
+
+	t.Run("non-pinned default on dead auth channel switches to a healthy same-machine pair", func(t *testing.T) {
+		modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+			WithExecution(
+				opt.Some(mustRuntime(t, "agy")),
+				opt.Some(deadAgy),
+				opt.None[launch.ModelQuery](),
+				opt.None[launch.Effort](),
+			).Build())
+		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(),
+			emptyDefaults, modelDefaults, nil, deadAgy)
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			Build())
+
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Machine != "alpha" {
+			t.Fatalf("fallback left the target machine: %+v", got)
+		}
+		if got.Channel == "native:agy" {
+			t.Fatalf("implicit fallback must leave the not-logged-in channel: %+v", got)
+		}
+	})
+
+	t.Run("catalog projection omits the dead auth channel but keeps healthy pairs", func(t *testing.T) {
+		facts := factsWithDefaults(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied(),
+			emptyDefaults, emptyDefaults, nil, deadAgy)
+		catalog := launchtest.ReadCatalog(launch.ProjectCatalog(facts, opt.Some(mustMachine(t, "alpha"))))
+		if len(catalog) != 1 || catalog[0].Machine != "alpha" {
+			t.Fatalf("catalog shape = %+v, want one alpha machine", catalog)
+		}
+		var channels []string
+		hasAgyGateway := false
+		for _, rt := range catalog[0].Runtimes {
+			for _, ch := range rt.Channels {
+				channels = append(channels, rt.Runtime+"/"+ch.Channel)
+				if rt.Runtime == "agy" && ch.Channel == "gw-alpha" {
+					hasAgyGateway = true
+				}
+			}
+		}
+		for _, name := range channels {
+			if strings.HasSuffix(name, "/native:agy") {
+				t.Fatalf("the dead auth channel must be projected out of the catalog: %v", channels)
+			}
+		}
+		if !hasAgyGateway {
+			t.Fatalf("the healthy agy+gw-alpha pair must stay catalogued: %v", channels)
+		}
+	})
+}
+
+func TestResolvePresetUnhealthyNeverEscapesPreset(t *testing.T) {
+	emptyDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().Build())
+	unhealthyClaudeGW := []launch.UnhealthyPair{
+		domaintest.Ok(t, launch.NewUnhealthyPair(opt.Some(mustRuntime(t, "claude")), mustChannel(t, "gw-alpha"))),
+	}
+
+	buildFactsWithPresets := func(t *testing.T, unhealthy []launch.UnhealthyPair, presets []launch.PresetDecl) launch.LaunchFacts {
+		t.Helper()
+		pAnthropic := mustProtocol(t, "anthropic_messages")
+		pOpenAI := mustProtocol(t, "openai_responses")
+		pGemini := mustProtocol(t, "gemini_native")
+		efforts3 := []launch.Effort{launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh()}
+
+		rtClaude := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "claude")).
+			WithProtocols(launch.NewProtocolList([]launch.Protocol{pAnthropic}), launch.ManagedYes()).
+			WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList(efforts3)).
+			WithCapabilities(launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyClaude()}), launch.FastSpeedSupported(), launch.ReadonlyEnforced()).Build())
+		rtCodex := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "codex")).
+			WithProtocols(launch.NewProtocolList([]launch.Protocol{pOpenAI}), launch.ManagedYes()).
+			WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList(efforts3)).
+			WithCapabilities(launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGPT()}), launch.FastSpeedUltrafast(), launch.ReadonlyEnforced()).Build())
+		rtAgy := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "agy")).
+			WithProtocols(launch.NewProtocolList([]launch.Protocol{pGemini}), launch.ManagedYes()).
+			WithEfforts(launch.EffortWireACPConfig(), launch.NewEffortList(efforts3)).
+			WithCapabilities(launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGemini()}), launch.FastSpeedUnsupported(), launch.ReadonlyPromptOnly()).Build())
+
+		chGateway := domaintest.Ok(t, launch.NewChannelDeclBuilder(mustChannel(t, "gw-alpha"), launch.ChannelKindManaged(), launch.ModelPolicyFixed()).
+			WithDisplayName(mustLabel(t, "Gateway Alpha")).
+			WithEndpoints(launch.NewProtocolList([]launch.Protocol{pAnthropic, pOpenAI})).
+			WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+				mustOffer(t, "claude-opus-5-5", efforts3, launch.ModelDefaultYes()),
+				mustOffer(t, "gpt-6.2-sol", efforts3, launch.ModelDefaultNo()),
+			}), opt.Some(mustModelID(t, "claude-opus-5-5")), opt.Some(launch.EffortMedium())).Build())
+		chNativeCodex := domaintest.Ok(t, launch.NewChannelDeclBuilder(mustChannel(t, "native:codex"), launch.ChannelKindNative(), launch.ModelPolicyFixed()).
+			WithRuntime(mustRuntime(t, "codex")).
+			WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+				mustOffer(t, "gpt-6.2-sol", efforts3, launch.ModelDefaultYes()),
+			}), opt.Some(mustModelID(t, "gpt-6.2-sol")), opt.Some(launch.EffortHigh())).Build())
+		chNativeAgy := domaintest.Ok(t, launch.NewChannelDeclBuilder(mustChannel(t, "native:agy"), launch.ChannelKindNative(), launch.ModelPolicyFixed()).
+			WithRuntime(mustRuntime(t, "agy")).
+			WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+				mustOffer(t, "gemini-4-neon", efforts3, launch.ModelDefaultYes()),
+			}), opt.Some(mustModelID(t, "gemini-4-neon")), opt.None[launch.Effort]()).Build())
+
+		strictAlias := domaintest.Ok(t, launch.NewLauncherBinding(
+			domaintest.Ok(t, launch.ParseLauncherAlias("strict-claude")),
+			mustRuntime(t, "claude"),
+			mustChannel(t, "gw-alpha"),
+			opt.None[launch.ModelQuery](),
+		))
+		mb := launch.NewMachineFactBuilder(mustMachine(t, "alpha"), launch.MachineStatusOnline(), launch.ReadinessKnown()).
+			WithDisplayName(mustLabel(t, "Machine Alpha")).
+			WithInventory(
+				launch.NewRuntimeNameList([]launch.RuntimeName{mustRuntime(t, "claude"), mustRuntime(t, "codex"), mustRuntime(t, "agy")}),
+				launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "gw-alpha"), mustChannel(t, "native:codex"), mustChannel(t, "native:agy")}),
+				launch.NewChannelNameList(nil),
+			)
+		if len(unhealthy) > 0 {
+			mb = mb.WithUnhealthyPairs(launch.NewUnhealthyPairList(unhealthy))
+		}
+		caller := domaintest.Ok(t, launch.NewCallerAuthority(launch.CapabilityFull(), opt.None[agentref.Ref](), launch.OutboundAllowed(), launch.PromptReadonlyDenied()))
+		return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+			WithDeclarations(
+				launch.NewRuntimeDeclList([]launch.RuntimeDecl{rtClaude, rtCodex, rtAgy}),
+				launch.NewChannelDeclList([]launch.ChannelDecl{chGateway, chNativeCodex, chNativeAgy}),
+				launch.NewLauncherBindingList([]launch.LauncherBinding{strictAlias}),
+			).
+			WithMachines(launch.NewMachineFactList([]launch.MachineFact{domaintest.Ok(t, mb.Build())})).
+			WithPresets(launch.NewPresetDeclList(presets)).
+			WithDefaults(emptyDefaults, emptyDefaults).
+			WithCaller(caller).
+			Build())
+	}
+
+	t.Run("unhealthy preset pair stays pinned without switching outside preset", func(t *testing.T) {
+		preset := domaintest.Ok(t, launch.NewPresetDeclBuilder(domaintest.Ok(t, launch.ParsePresetName("strict-review"))).
+			WithLauncher(domaintest.Ok(t, launch.ParseLauncherAlias("strict-claude"))).
+			WithExecution(opt.None[launch.RuntimeName](), opt.None[launch.ChannelName](), opt.Some(mustQuery(t, "claude-opus-5-5")), opt.Some(launch.EffortHigh())).
+			WithOptions(opt.None[launch.Speed](), opt.Some(launch.CapabilityReadonly()), opt.None[launch.Host](), opt.None[launch.LabelText]()).
+			Build())
+		facts := buildFactsWithPresets(t, unhealthyClaudeGW, []launch.PresetDecl{preset})
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithPreset(domaintest.Ok(t, launch.ParsePresetName("strict-review"))).
+			Build())
+
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Runtime != "claude" || got.Channel != "gw-alpha" || got.Model != "claude-opus-5-5" || got.Effort != "high" {
+			t.Fatalf("preset unhealthy escaped preset: %+v, want claude+gw-alpha/claude-opus-5-5/high", got)
+		}
+		if got.Preset != "strict-review" || got.Capability != "readonly" || got.RuntimeSource != "preset" || got.ChannelSource != "preset" {
+			t.Fatalf("preset metadata altered: %+v", got)
+		}
+		if len(got.Notices) != 0 {
+			t.Fatalf("unexpected fallback notices on pinned preset: %+v", got.Notices)
+		}
+	})
+
+	t.Run("preset pinning only unhealthy channel fails closed instead of switching channels", func(t *testing.T) {
+		wholeGW := []launch.UnhealthyPair{
+			domaintest.Ok(t, launch.NewUnhealthyPair(opt.None[launch.RuntimeName](), mustChannel(t, "gw-alpha"))),
+		}
+		preset := domaintest.Ok(t, launch.NewPresetDeclBuilder(domaintest.Ok(t, launch.ParsePresetName("gw-only"))).
+			WithExecution(opt.None[launch.RuntimeName](), opt.Some(mustChannel(t, "gw-alpha")), opt.None[launch.ModelQuery](), opt.None[launch.Effort]()).
+			Build())
+		facts := buildFactsWithPresets(t, wholeGW, []launch.PresetDecl{preset})
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithPreset(domaintest.Ok(t, launch.ParsePresetName("gw-only"))).
+			Build())
+
+		if code := domaintest.Fails(t, launch.Resolve(draft, facts)); !strings.HasPrefix(code, "refused launch.channel.") {
+			t.Fatalf("unhealthy channel-only preset = %q, want refused launch.channel.*", code)
+		}
+	})
+
+	t.Run("preset with readonly-unsupported runtime fails closed instead of switching runtimes", func(t *testing.T) {
+		preset := domaintest.Ok(t, launch.NewPresetDeclBuilder(domaintest.Ok(t, launch.ParsePresetName("agy-only"))).
+			WithExecution(opt.Some(mustRuntime(t, "agy")), opt.Some(mustChannel(t, "native:agy")), opt.None[launch.ModelQuery](), opt.None[launch.Effort]()).
+			Build())
+		facts := buildFactsWithPresets(t, nil, []launch.PresetDecl{preset})
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithPreset(domaintest.Ok(t, launch.ParsePresetName("agy-only"))).
+			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
+			Build())
+
+		if code := domaintest.Fails(t, launch.Resolve(draft, facts)); code != "refused launch.runtime.readonly_unsupported" {
+			t.Fatalf("readonly-unsupported preset = %q, want refused launch.runtime.readonly_unsupported", code)
 		}
 	})
 }
@@ -864,6 +1259,7 @@ func factsWithDefaults(
 	spaceDefaults launch.DefaultsLayer,
 	modelDefaults launch.DefaultsLayer,
 	alphaUnhealthy []launch.UnhealthyPair,
+	alphaNotLoggedIn ...launch.ChannelName,
 ) launch.LaunchFacts {
 	t.Helper()
 	pAnthropic := mustProtocol(t, "anthropic_messages")
@@ -954,7 +1350,9 @@ func factsWithDefaults(
 			launch.NewChannelNameList([]launch.ChannelName{
 				mustChannel(t, "gw-alpha"), mustChannel(t, "native:codex"), mustChannel(t, "native:agy"),
 			}),
-			launch.NewChannelNameList(nil),
+			// X6 shape: a start-auth failure is projected as channelNotLoggedIn while the channel stays in the
+			// machine's listed channels, exactly as ExecDecl.factsSnapshot emits it.
+			launch.NewChannelNameList(alphaNotLoggedIn),
 		)
 	if len(alphaUnhealthy) > 0 {
 		mb = mb.WithUnhealthyPairs(launch.NewUnhealthyPairList(alphaUnhealthy))

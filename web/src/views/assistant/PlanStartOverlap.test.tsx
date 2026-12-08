@@ -138,7 +138,7 @@ describe("plan start overlap notice", () => {
     expect(collapsed).not.toBeNull();
     expect(collapsed?.textContent).toContain("Fix 7 SSTD bugs");
     expect(collapsed?.textContent).toContain(t("assistant-tasks.plan_covered_running"));
-    const primary = [...host.querySelectorAll<HTMLButtonElement>("[data-plan-actions] button")][0]!;
+    const primary = host.querySelector<HTMLButtonElement>('[data-plan-actions] [data-testid="plan-primary"]')!;
     expect(primary.textContent).toBe(t("assistant-tasks.plan_start_remaining", { count: 2 }));
 
     await act(async () => { primary.click(); });
@@ -175,7 +175,7 @@ describe("plan start overlap notice", () => {
     expect(notice?.className).toContain("bg-orange-tint");
     expect(notice?.className).not.toContain("bg-red-tint");
     expect(notice?.textContent).toContain(t("assistant-tasks.plan_overlap_will_skip"));
-    const primaryBefore = [...host.querySelectorAll("[data-plan-actions] button")][0]!;
+    const primaryBefore = host.querySelector<HTMLButtonElement>('[data-plan-actions] [data-testid="plan-primary"]')!;
     expect(primaryBefore.textContent).toBe(t("assistant-tasks.plan_start_remaining", { count: 2 }));
 
     const toggle = host.querySelector<HTMLButtonElement>('[data-plan-overlap-toggle="0"]')!;
@@ -183,7 +183,7 @@ describe("plan start overlap notice", () => {
     await act(async () => { toggle.click(); });
     await flush();
 
-    const primaryAfter = [...host.querySelectorAll<HTMLButtonElement>("[data-plan-actions] button")][0]!;
+    const primaryAfter = host.querySelector<HTMLButtonElement>('[data-plan-actions] [data-testid="plan-primary"]')!;
     expect(primaryAfter.textContent).toBe(t("assistant-tasks.plan_start_n", { count: 3 }));
     await act(async () => { primaryAfter.click(); });
     await flush();
@@ -212,13 +212,15 @@ describe("plan start overlap notice", () => {
     await flush();
 
     const buttons = [...host.querySelectorAll<HTMLButtonElement>("[data-plan-actions] button")];
+    // the footer reads left to right as every waiting card's does (#23693): the way out, then what it asks for
     expect(buttons.map((b) => b.textContent)).toEqual([
-      t("assistant-tasks.plan_dismiss"),
       t("assistant-tasks.plan_overlap_start_anyway"),
       t("assistant-tasks.plan_edit"),
+      t("assistant-tasks.plan_dismiss"),
     ]);
+    expect(buttons.at(-1)!.dataset.testid).toBe("plan-primary");
 
-    await act(async () => { buttons[1]!.click(); });
+    await act(async () => { buttons[0]!.click(); });
     await flush();
     expect(startPlan.mock.calls[0]?.[4]).toEqual({ allowOverlapIndices: [0] });
   });
@@ -367,6 +369,72 @@ describe("plan start overlap notice", () => {
     const btn2 = host.querySelector<HTMLButtonElement>('[data-plan-covered-open="todo_2"]')!;
     expect(btn1.textContent).toBe("Upstream SSTD-001");
     expect(btn2.textContent).toBe("Upstream SSTD-002");
+  });
+
+  it("renders superseded failed starts calmly on a started plan card while keeping genuine failures in red (#21809)", async () => {
+    const prevTodos = getState().todos;
+    try {
+      Object.assign(getState(), {
+        todos: [
+          {
+            id: "todo_cover_live",
+            title: "Fix #610 cache race",
+            created_at: "2026-11-30T10:00:00Z",
+            updated_at: "2026-11-30T10:05:00Z",
+            agents: [],
+          },
+          {
+            id: "todo_sup_1",
+            title: "Retry #610 cache race",
+            plan_id: "plan-started-sup",
+            created_at: "2026-11-30T10:00:00Z",
+            updated_at: "2026-11-30T10:01:00Z",
+            done_at: "2026-11-30T10:01:00Z",
+            start_error: "machine offline",
+            view: {
+              phase: "done",
+              section: "done",
+              reason: "superseded",
+              rank: 8,
+              line: { key: "superseded", args: { todo_id: "todo_cover_live", todo_title: "Fix #610 cache race" } },
+            },
+          },
+          {
+            id: "todo_fail_real",
+            title: "Unrelated cleanup task",
+            plan_id: "plan-started-sup",
+            created_at: "2026-11-30T10:00:00Z",
+            updated_at: "2026-11-30T10:01:00Z",
+            done_at: "2026-11-30T10:01:00Z",
+            start_error: "launcher missing",
+          },
+        ] as Todo[],
+      });
+      const plan: TaskPlan = {
+        id: "plan-started-sup",
+        state: "started",
+        conversation: "conv-1",
+        tasks: [
+          { title: "Retry #610 cache race", prompt: "a", machine: "box", cwd: "/code/app", todo_id: "todo_sup_1", error: "machine offline" },
+          { title: "Unrelated cleanup task", prompt: "b", machine: "box", cwd: "/code/app", todo_id: "todo_fail_real", error: "launcher missing" },
+        ],
+      };
+      await act(async () => { root.render(<PlanCard plan={plan} />); });
+      await flush();
+
+      const redErrors = [...host.querySelectorAll(".text-red")].map((el) => el.textContent);
+      expect(redErrors).toHaveLength(1);
+      expect(redErrors[0]).toContain("Unrelated cleanup task");
+      expect(redErrors[0]).not.toContain("Retry #610 cache race");
+
+      const coveredRow = host.querySelector('[data-plan-task-covered="0"]');
+      expect(coveredRow?.textContent).toContain(t("assistant-tasks.plan_covered_by_title", { title: "Fix #610 cache race" }));
+      const openBtn = host.querySelector<HTMLButtonElement>('[data-plan-overlap-open="0"]')!;
+      await act(async () => { openBtn.click(); });
+      expect(openTask).toHaveBeenCalledWith("todo_cover_live");
+    } finally {
+      Object.assign(getState(), { todos: prevTodos });
+    }
   });
 });
 

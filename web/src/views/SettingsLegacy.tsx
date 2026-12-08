@@ -25,7 +25,7 @@ import { Group, Row, Pill, RowConfirm, SettingsHint, Switch, SettingMetaBadge } 
 import { SettingsChapter, SettingsTocLayout } from "./settings/SettingsToc";
 import { LanguageRow } from "./settings/LanguageRow";
 import { AccountLanguageRow } from "./settings/AccountLanguageRow";
-import { AgentIconStyleRows, ConversationTopicsBarRow, FontRows, NavRailSideRow, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./settings/LookSettings";
+import { AgentIconStyleRows, ConversationTopicsBarRow, FontRows, NavRailSideRow, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker, ToneRow, TrayHeightRow, TurnLoadingStyleRows } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { showTurnedOnPage } from "../lib/sidebar-pages";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
@@ -35,6 +35,8 @@ import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motio
 import { setAgentDetails, useAgentDetails } from "../lib/context-usage";
 import { setConfirmationEnabled, useApprovalConfirmation } from "../lib/approval-confirmation";
 import { setSidebarTerminals, useSidebarTerminals } from "../lib/sidebar-terminals";
+import { setShellEntry, useHomeShells, useShellEntrySetting } from "../lib/shell-entry";
+import { setPutInTerminal, usePutInTerminalSetting } from "../lib/put-in-terminal-pref";
 import { HubList } from "./Hubs";
 import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
@@ -51,6 +53,7 @@ import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { StartPageGroup } from "./settings/StartPage";
 import { AgentsDisplayRow } from "./settings/AgentsDisplayRow";
 import { AgentGroup } from "./settings/AgentGroup";
+import { ReadGroup } from "./settings/ReadGroup";
 import { AssistantSettings } from "./settings/AssistantSettings";
 import { PersonaPicker } from "./assistant/PersonaPicker";
 import { TriageSettings } from "./settings/TriageSettings";
@@ -60,8 +63,9 @@ import { NotificationSettings } from "./settings/NotificationSettings";
 import { DesktopSettings } from "./settings/DesktopSettings";
 import { DevModeRows } from "./settings/DevModeSettings";
 import { ConnectDevice } from "./settings/ConnectDevice";
+import { isBrowserExtensionToken } from "./settings/browser-extension-credentials";
 import { settingsTarget } from "../lib/channels";
-import { otherManager, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../lib/manager-choice";
+import { otherManager, pinManagerAt, useChosenManager, useShownManager } from "../lib/manager-choice";
 import { HubSettings } from "./settings/HubSettings";
 import { RecoverySettings } from "./settings/RecoverySettings";
 import { ManagersSettings } from "./settings/ManagersSettings";
@@ -81,10 +85,9 @@ import { AgentOpenRow } from "./settings/AgentOpenSetting";
 import { ADVANCED_HUB_TABS, AGENT_KINDS, categoryState, FROM_LIST, integrationChildState, integrationParent, isAdvancedHubTab, isAssistantGroupTab, isAssistantModuleTab, isCoreTab, isModuleTab, itemIsPage, itemState, navGroups, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, stepsToList, tabInfo, TAB_INFO, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
 import { integrationHref, integrationManager, integrationScope, isIntegrationDetailRoute, type IntegrationsRoute, type IntegrationView } from "../lib/settings-href";
 import { decodeIntegrationsRoute, readIntegrationsAddress, readIntegrationsLink } from "./settings/integrations/compat/legacy-routes";
-import { useOtherManagerTasksKernel } from "./settings/use-manager-tasks-kernel";
 import { clearLastSettingsPage, lastSettingsHref, readLastSettingsPage, writeLastSettingsPage } from "./settings/last-page";
 import { moduleFeaturesSource } from "../core/module-features";
-import { moduleOn, useModuleStates } from "../core/module-host";
+import { useModuleStates } from "../core/module-host";
 import { ModuleSettingsPage } from "../core/ModuleSettingsPage";
 import { searchSettings, type SearchGroup } from "./settings/search";
 import { SettingsOverview, type OverviewApi } from "./settings/SettingsOverview";
@@ -93,7 +96,7 @@ import { GroupAction, GroupFooter, GroupTitle, hasFooter } from "./settings/Sett
 import { SHEET_QUERY, useMedia } from "../ui/overlay";
 import { lazyDialog, lazyOverlay, useOpened } from "./LazyOverlay";
 import { lazyPage } from "../lib/lazy-page";
-import { formatList, t } from "../i18n";
+import { formatDate, formatList, t } from "../i18n";
 import { settingsPrefill } from "../lib/settings-prefill";
 
 // ── types (docs/integrations/launchers.md) ───────────────────────────
@@ -170,6 +173,7 @@ const LauncherExtensionSections = lazyPage(() => import("./settings/ExtensionVie
 const LabsSettings = lazyPage(() => import("./settings/Labs").then((m) => m.LabsSettings));
 const MessagesSettings = lazyPage(() => import("./settings/MessagesSettings").then((m) => m.MessagesSettings));
 const ModuleFeaturesForm = lazyPage(() => import("./settings/configuration/ConfigurationForm").then((m) => m.ConfigurationForm));
+const BrowserExtensionCard = lazyPage(() => import("./settings/BrowserExtensionCard").then((m) => m.BrowserExtensionCard), { listed: false });
 const TAB_PAGES: Partial<Record<Tab, { preload: () => Promise<unknown> }>> = { integrations: Integrations, messaging: MessagesSettings };
 // a failed load is not kept (lazyPage): opening the page asks again, and PageBoundary shows the failure then
 const preloadTab = (k: Tab) => void TAB_PAGES[k]?.preload().catch(() => {});
@@ -252,23 +256,6 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     || (tab === "persona" && (rawHashAnchor === "default-permissions" || rawHashAnchor === "inbox-twin"))
     || isAssistantModuleTab(tab)
       ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
-  const taskWorkspaceOn = moduleOn("task-workspace");
-  const repoDeepLink = taskWorkspaceOn && !restoreHref && !redirect && !unavailable && at.tab === "persona" && at.section === "repositories";
-  const otherRepoManager = repoDeepLink && linkedManager && !sameManager(linkedManager, targetManager) ? linkedManager : undefined;
-  const currentTasksKernel = useStore((s) =>
-    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.tasks_kernel === true : "loading",
-  );
-  const otherTasksKernel = useOtherManagerTasksKernel(otherRepoManager);
-  const repoTasksKernel = otherRepoManager ? otherTasksKernel : currentTasksKernel;
-  const repoRedirect = repoDeepLink && repoTasksKernel === true
-    ? `${settingsHref("task-workspace", null, phone, linkedManager)}#repositories`
-    : null;
-  const repoPending = repoDeepLink && repoTasksKernel === "loading";
-  useLayoutEffect(() => {
-    if (!repoRedirect) return;
-    history.replaceState(history.state, "", BASE + repoRedirect);
-    setAddress(readSettingsLocation());
-  }, [repoRedirect]);
   const manager = namedManager ?? linkedManager ?? otherManager(picked ?? undefined);
   const parent = integration ? integrationParent(address.state) : null;
   // one scroller shows the list and every page: each keeps its own spot, and Back to the list lands where it was (#5133).
@@ -287,7 +274,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     .filter((g) => g.tabs.length > 0);
   const overviewTabs = overviewGroups.flatMap((g) => g.tabs);
   const itemPageOpen = (Boolean(sub) && tab !== "models") || Boolean(integration && integration.view.kind !== "list" && integration.view.kind !== "data-flow");
-  const overview = !phone && !listed && !restoreHref && !repoPending && !repoRedirect && !unavailable && !itemPageOpen && overviewTabs.includes(tab);
+  const overview = !phone && !listed && !restoreHref && !unavailable && !itemPageOpen && overviewTabs.includes(tab);
   // the page of Models on show, kept while the address names another section of the long page
   const lastModelsPage = useRef<ModelsPage | null>(null);
   // Settings as one long page is one page whichever section is being read: Back to it lands where it was
@@ -324,7 +311,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     history.replaceState(categoryState(history.state), "", BASE + settingsHref(tab, null, phone));
     setAddress(readSettingsLocation());
   }, [tab, assistantTab, phone, picked]);
-  const settled = !restoreHref && !redirect && !repoRedirect && !repoPending && offered;
+  const settled = !restoreHref && !redirect && offered;
   useEffect(() => {
     if (!settled) return;
     const current = readSettingsLocation();
@@ -630,6 +617,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <HubSettings onOpenRecovery={() => pick("hub", "recovery")} />
                 <SettingsChapter id="hub-agents" title={t("workspace-board.setting_group")} showHeading={false}>
                   <AgentGroup />
+                  <ReadGroup />
                 </SettingsChapter>
               </>)}
               {k === "managers" && <ManagersSettings />}
@@ -637,7 +625,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     </>
     );
   };
-  const tabBody = restoreHref || repoPending || repoRedirect ? <Loading /> : bodyFor(tab, true);
+  const tabBody = restoreHref ? <Loading /> : bodyFor(tab, true);
   const overviewApi = useRef<OverviewApi>(null);
   // the section being read names the address (no new history entry, no new draw of the page): a reload, a copied link and
   // the remembered page land there
@@ -1020,6 +1008,7 @@ function Appearance() {
       <SettingsChapter id="appearance-typography" title={t("ui-look.typography")} showHeading={false}>
         <Group title={t("ui-look.typography")} anchor="typography">
           <TextSizeRow />
+          <TrayHeightRow />
           <FontRows />
         </Group>
       </SettingsChapter>
@@ -1156,6 +1145,9 @@ function AssistantProfile({ onTriageModel, manager, revealAnchor }: { onTriageMo
 function AgentPreferences() {
   const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
   const sidebarTerminals = useSidebarTerminals();
+  const homeShells = useHomeShells();
+  const shellEntry = useShellEntrySetting();
+  const putInTerminal = usePutInTerminalSetting();
   const agentDetails = useAgentDetails();
   return (
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
@@ -1163,6 +1155,12 @@ function AgentPreferences() {
       <TerminalModeRow />
       {!workBrowserReady && <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
         <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.sidebar_shell")} hint={t("settings.sidebar_shell_hint")} wrapHint anchor="sidebar-shell">
+        <Switch on={shellEntry} onChange={setShellEntry} label={t("settings.sidebar_shell")} />
+      </Row>}
+      {homeShells && <Row label={t("settings.put_in_terminal")} hint={t("settings.put_in_terminal_hint")} wrapHint anchor="put-in-terminal">
+        <Switch on={putInTerminal} onChange={setPutInTerminal} label={t("settings.put_in_terminal")} />
       </Row>}
       <Row label={t("context.details")} hint={t("context.details_hint")} wrapHint anchor="agent-details">
         <Switch on={agentDetails} onChange={setAgentDetails} label={t("context.details")} />
@@ -1485,6 +1483,9 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
   // what still names an rc-file launcher, asked when its Hide is confirmed: they keep running on it (#4661)
   const [uses, setUses] = useState<string[] | null>(null);
   const [showDef, setShowDef] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [modelRefreshFailed, setModelRefreshFailed] = useState(false);
+  const modelRefresh = useRef<AbortController | null>(null);
   const mname = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   // extensions draw a section here (docs/extensions/extensions.md "Declarative UI" launcher_section)
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
@@ -1500,6 +1501,8 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
     setConfirm(false);
     setUses(null);
     setShowDef(false);
+    setRefreshingModels(false);
+    setModelRefreshFailed(false);
     more.close();
     if (!name) return;
     let live = true;
@@ -1508,8 +1511,33 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       .catch((e) => live && setError(errorText(e)));
     return () => {
       live = false;
+      modelRefresh.current?.abort();
+      modelRefresh.current = null;
     };
   }, [name]);
+
+  const refreshModels = async () => {
+    if (!l?.model_sync || modelRefresh.current) return;
+    const controller = new AbortController();
+    modelRefresh.current = controller;
+    const current = () => modelRefresh.current === controller && shown.current === l.name;
+    setRefreshingModels(true);
+    setModelRefreshFailed(false);
+    try {
+      const { launcher } = await api<{ launcher: LauncherView }>(`${enLauncher(l.name)}/refresh-models`, { method: "POST", signal: controller.signal });
+      if (!current()) return;
+      if (launcher.model_sync) setL(launcher);
+      if (launcher.model_sync?.state === "ready") onChanged();
+      else setModelRefreshFailed(true);
+    } catch {
+      if (current()) setModelRefreshFailed(true);
+    } finally {
+      if (current()) {
+        modelRefresh.current = null;
+        setRefreshingModels(false);
+      }
+    }
+  };
 
   // machines whose launcher sets the same, once
   const groups = useMemo(() => {
@@ -1639,6 +1667,40 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
             ))}
             {l.hidden && <Pill>{t("settings.hidden")}</Pill>}
           </div>
+
+          {l.model_sync && (
+            <KV title={t("settings.model_list")}>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                <div role="status" className="text-submeta text-ink-2">
+                  {l.model_sync.synced_at ? (
+                    <>
+                      <div>{t("settings.model_sync_last")}</div>
+                      <time dateTime={l.model_sync.synced_at}>{formatDate(l.model_sync.synced_at, { dateStyle: "medium", timeStyle: "short" })}</time>
+                    </>
+                  ) : t("settings.model_sync_never")}
+                </div>
+                <Button tone="secondary" icon={refreshingModels ? undefined : "retry"} busy={refreshingModels} className="min-h-11" onClick={() => void refreshModels()}>
+                  {refreshingModels ? t("settings.model_sync_refreshing") : t("settings.model_sync_refresh")}
+                </Button>
+              </div>
+              {!refreshingModels && (modelRefreshFailed || l.model_sync.state === "failed") && (
+                <p role="alert" className="py-2 text-submeta text-red">{t("settings.model_sync_failed")}</p>
+              )}
+              {!!l.model_sync.unlisted_models?.length && (
+                <div className="py-2">
+                  <p className="text-submeta text-ink-2">{t("settings.model_sync_unlisted_note")}</p>
+                  <ul>
+                    {l.model_sync.unlisted_models.map((id) => (
+                      <li key={id} className="flex flex-wrap items-center gap-2 py-1.5">
+                        <code className="min-w-0 break-all text-submeta text-ink">{id}</code>
+                        <Pill tone="orange" wrap>{t("settings.model_sync_unlisted")}</Pill>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </KV>
+          )}
 
           {/* how much is left comes before trying it, as in the app */}
           {l.kind !== "api" && (managedProvider(l.source) || l.source === "zshrc" || l.source === "path") && <LauncherQuota name={l.name} />}
@@ -1836,8 +1898,13 @@ function Devices() {
       toast(errorText(e), "error");
     }
   };
-  const { groups, revoked } = groupDevices(data?.tokens ?? [], data?.current, data?.online);
-  const otherBrowsers = (groups.find((g) => g.key === "browsers")?.items ?? []).filter((tok) => tok.id !== data?.current);
+  const { groups: grouped, revoked } = groupDevices(data?.tokens ?? [], data?.current, data?.online);
+  // Give active extension credentials one home. Their placement does not change the scope of bulk browser revocation.
+  const extensions = grouped.flatMap(({ items }) => items.filter(isBrowserExtensionToken));
+  const groups = grouped.map(({ key, items }) => ({ key, items: items.filter((tok) => !isBrowserExtensionToken(tok)) }))
+    .filter(({ items }) => items.length > 0);
+  const otherBrowsers = (grouped.find((g) => g.key === "browsers")?.items ?? []).filter((tok) => tok.id !== data?.current);
+  const hasBrowsersGroup = groups.some(({ key }) => key === "browsers");
   const revokeOtherBrowsers = async () => {
     if (revokingOthers || otherBrowsers.length === 0) return;
     setRevokingOthers(true);
@@ -1879,17 +1946,18 @@ function Devices() {
     tok.kind === "phone" ? "phone" : tok.kind === "watch" ? "watch" : tok.kind === "web" ? "web" : tok.kind === "link" ? "link" : "key";
 
   // A revoked credential is shown greyed, with when it was revoked and no "Revoke" (iOS DeviceCredentials.swift).
-  const row = (tok: DeviceToken, gone: boolean) => (
+  const row = (tok: DeviceToken, gone: boolean, extension = false) => (
     <div key={tok.id} className="flex items-center gap-3 px-4 py-2.5">
       <Icon name={iconFor(tok)} size={15} className="shrink-0 text-ink-3" />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div className={cx("flex items-center gap-2", extension && "flex-wrap")}>
           <span className={cx("truncate text-[13px]", gone ? "text-ink-3" : "text-ink")}>{tok.name || tok.id}</span>
+          {extension && <Pill>{t("settings-browser-extension.paired_status")}</Pill>}
           {tok.id === data?.current && <Pill tone="green">{t("settings.this_browser")}</Pill>}
           {!gone && tok.id !== data?.current && data?.online.has(tok.id) && <Pill tone="green">{t("settings.device_online")}</Pill>}
           {tok.role !== "full" && <Pill>{roles[tok.role] ?? tok.role}</Pill>}
         </div>
-        <div className="mt-0.5 truncate text-[11.5px] text-ink-3">
+        <div className={cx("mt-0.5 text-[11.5px] text-ink-3", extension ? "break-words" : "truncate")}>
           {kind[tok.kind] ?? tok.kind}
           {gone && tok.revoked_at ? ` · ${t("settings.revoked_ago", { time: ago(tok.revoked_at) })}` : ""}
           {!gone && tok.last_seen ? ` · ${t("settings.used_ago", { time: ago(tok.last_seen) })}` : ""}
@@ -1898,6 +1966,9 @@ function Devices() {
         {tok.scopes?.length ? (
           <div className="mt-0.5 break-words text-xs text-ink-3">{tok.scopes.join(" · ")}</div>
         ) : null}
+        {extension && confirm === tok.id && (
+          <p role="status" className="mt-0.5 break-words text-meta text-ink-2">{t("settings-browser-extension.revoke_effect")}</p>
+        )}
       </div>
       {!gone && tok.id !== data?.current && (
         <RowConfirm
@@ -1941,6 +2012,18 @@ function Devices() {
 
   return (
     <>
+      <Suspense fallback={null}>
+        <BrowserExtensionCard>
+          {data && (
+            <div className="divide-y divide-line">
+              <h3 className="px-4 py-2.5 text-meta font-medium text-ink">{t("settings-browser-extension.paired")}</h3>
+              {extensions.length > 0
+                ? extensions.map((tok) => row(tok, false, true))
+                : <p className="px-4 py-3 text-meta text-ink-2">{t("settings-browser-extension.none")}</p>}
+            </div>
+          )}
+        </BrowserExtensionCard>
+      </Suspense>
       {!data && !error && <Loading />}
       {error && <div className="mb-4 flex items-center gap-3">
         <p role="alert" className="min-w-0 flex-1 text-[13px] break-words text-red">{error}</p>
@@ -1951,7 +2034,7 @@ function Devices() {
           anchor="devices"
           title={t("settings.devices_title", { count: 0 })}
           footer={t("settings.devices_footer")}
-          right={connectButton}
+          right={revokeOthersControl ? <div className="flex flex-wrap items-center gap-2">{revokeOthersControl}{connectButton}</div> : connectButton}
         >
           <p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings.no_devices")}</p>
         </Group>
@@ -1959,8 +2042,8 @@ function Devices() {
       {data && groups.map((group, idx) => {
         const isFirst = idx === 0;
         const isLast = idx === groups.length - 1;
-        const right = isFirst && group.key === "browsers" && revokeOthersControl
-          ? <div className="flex items-center gap-2">{revokeOthersControl}{connectButton}</div>
+        const right = isFirst && (group.key === "browsers" || !hasBrowsersGroup) && revokeOthersControl
+          ? <div className="flex flex-wrap items-center gap-2">{revokeOthersControl}{connectButton}</div>
           : isFirst
             ? connectButton
             : group.key === "browsers"

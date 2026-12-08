@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +44,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			ctx := context.Background()
 			conv := "retry_" + randomHex(6)
 			setSettings(t, s, func(v *Settings) { v.Main = conv; v.MachineID = "server" })
-			saveTier(t, s, "fast", ModelTier{Launcher: "work"})
+			saveTier(t, s, "fast", models.ModelTier{Launcher: "work"})
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {
@@ -53,9 +54,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			} else {
 				task["tier"] = "fast"
 			}
-			f.mu.Lock()
-			f.failStart = c.failure
-			f.mu.Unlock()
+			f.setFailStart(c.failure)
 			args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
 			res, err := s.toolTaskPlan(ctx, conv, args)
 			if err != nil {
@@ -65,9 +64,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 				t.Fatal(err)
 			}
 			waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-			f.mu.Lock()
-			f.failStart = nil
-			f.mu.Unlock()
+			f.setFailStart(nil)
 			todo := onlyTodo(s)
 			_, p, i, err := s.remedyOf(ctx, todo.ID)
 			if err != nil {
@@ -121,9 +118,7 @@ func TestRetryOnAnotherLauncherOfTheSameAgentKeepsThePermissionMode(t *testing.T
 		t.Fatal(err)
 	}
 	waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	todo := onlyTodo(s)
 	if first := startsOf(f)[0]; first["launcher"] != "cx" || first["permission_mode"] != "plan" {
 		t.Fatalf("first start %v", first)

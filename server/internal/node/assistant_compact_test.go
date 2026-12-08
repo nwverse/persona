@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -379,12 +380,12 @@ func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
 	}
 	line := startedArgs(t, "[--resume] ["+room+"]")
 	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--setting-sources] [project]",
-		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(tools), ",") + "]"} {
+		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(canonicalGuestTools(tools)), ",") + "]"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the room's process for its compaction has no %s: %s", want, line)
 		}
 	}
-	if strings.Contains(line, assistantBuiltinTools) {
+	if strings.Contains(line, claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools)) {
 		t.Fatalf("the room's process got the assistant's tools: %s", line)
 	}
 	assertGuestSettings(t, line, "assistant-room-"+room+".json", cwd)

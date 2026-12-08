@@ -1,6 +1,8 @@
 // The Agents list row's second line, state mark and subagent count, in the iOS order
 // (apple/Shared/Models.swift `listPreview`, `workLine`, `closeoutPreview`; apple/Shared/ChildSessions.swift `shownRunning`).
 
+import { isCodexWaitingSession } from './CodexWaiting';
+
 type Payload = Record<string, Object>;
 export type PreviewWords = (key: string) => string;
 
@@ -99,7 +101,7 @@ export function closeoutPreview(data: Payload, state: string, now: number, words
 
 /** Why the row matters now, first match wins; the last words when nothing more specific is known. */
 export function agentRowPreview(data: Payload, state: string, muted: boolean, now: number, words: PreviewWords): string {
-  if (flag(data, 'awaiting_first_message') && state !== 'needs_you') return words('agent_preview_first_message');
+  if (isCodexWaitingSession(data, state)) return words('agent_preview_first_message');
   const attention = text(data, 'attention_reason');
   if (state === 'needs_you' && attention) return attention;
   const failure = state !== 'working' ? failurePreview(text(data, 'failure_reason')) : '';
@@ -153,4 +155,31 @@ export function agentFamilySummary(sides: number, tasks: number, needs: number, 
   if (needs) parts.push(words('relation_needs_count').replace('{n}', String(needs)));
   if (running) parts.push(words('relation_running_count').replace('{n}', String(running)));
   return parts.join(' · ');
+}
+
+export interface DirectoryHubErrorEntry {
+  readonly profileId: string;
+  readonly hubName: string;
+  readonly reasonKey: string;
+}
+
+/** Sort key mapping aligning `priority` / `state` -> "Priority" (`#24408`). */
+export function agentSortLabelKey(sort: string): string {
+  const norm = (sort || '').trim().toLowerCase();
+  if (norm === 'updated') return 'agent_sort_updated';
+  if (norm === 'structural') return 'agent_sort_structural';
+  return 'agent_sort_priority';
+}
+
+/** Formats multi-hub error row with the hub prefix when more than one hub is paired (`#25537`). */
+export function formatDirectoryHubErrorRow(
+  entry: DirectoryHubErrorEntry,
+  totalHubCount: number,
+  translate: (key: string) => string
+): string {
+  const message = translate(entry.reasonKey || 'directory_partly_unavailable');
+  if (totalHubCount > 1 && entry.hubName.trim().length > 0) {
+    return `${entry.hubName.trim()}: ${message}`;
+  }
+  return message;
 }

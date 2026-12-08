@@ -6,7 +6,14 @@ import "testing"
 // the words are the service's. Text that only mentions such a line after other content, or holds one inside JSON, is
 // still an answer.
 func TestCLIErrorKind(t *testing.T) {
+	const thirdParty = "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 5h38m11s."
 	for _, c := range []struct{ text, kind, words string }{
+		{"⚠ " + thirdParty, CLIErrorQuota, thirdParty},
+		{"\n⚠️ " + thirdParty + "\n", CLIErrorQuota, thirdParty},
+		{"⚠️ RESOURCE_EXHAUSTED (code 429): " + thirdParty, CLIErrorQuota, thirdParty},
+		{"RESOURCE_EXHAUSTED (code 429): " + thirdParty, CLIErrorQuota, thirdParty},
+		{"⚠ RESOURCE_EXHAUSTED (code 429): " + thirdParty, CLIErrorQuota, thirdParty},
+		{"⚠ Individual quota reached. Resets in 5h.", CLIErrorQuota, "Individual quota reached. Resets in 5h."},
 		{"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.", CLIErrorQuota, "Individual quota reached. Resets in 118h."},
 		{"\n⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30h.\n", CLIErrorQuota, "Individual quota reached. Resets in 30h."},
 		{"⚠ FAILED_PRECONDITION (code 400): The quota for this project is used up.", CLIErrorQuota, "The quota for this project is used up."},
@@ -21,6 +28,10 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
 		{"⚠ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
 		{"⚠ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		{"⚠ Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"⚠️ Verification Required.", CLIErrorSignedOut, "Verification Required."},
+		{"Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"Verification Required: Please sign in again.", CLIErrorSignedOut, "Verification Required: Please sign in again."},
 		// Known agy stream-interrupted and execution-terminated sentinel strings.
 		{"API error: The stream was interrupted", CLIErrorOther, "API error: The stream was interrupted"},
 		{"API error: The stream was interrupted. Please continue.", CLIErrorOther, "API error: The stream was interrupted. Please continue."},
@@ -33,12 +44,20 @@ func TestCLIErrorKind(t *testing.T) {
 		{"", "", ""},
 		{"OK", "", ""},
 		{"Here is the answer about quota planning.", "", ""},
+		{thirdParty, "", ""},
+		{"The CLI printed:\n⚠ " + thirdParty, "", ""},
+		{`{"message":"⚠ Third-party quota reached."}`, "", ""},
+		{"⚠ Third-party quota reached.\nHere is how I handled the error.", "", ""},
+		{"⚠ Individual quota reached a new high today.", "", ""},
 		{`{"texts":["⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached."]}`, "", ""},
 		{"Done.\n⚠ RESOURCE_EXHAUSTED (code 429): Slow down.", "", ""},
 		{"⚠ Careful: this deletes files.", "", ""},
 		{"⚠ failed (code 400): x", "", ""},
 		{"The stream was interrupted while reading disk, so I retried.", "", ""},
 		{"The log says Agent execution terminated due to error yesterday.", "", ""},
+		{"Verification required before merging PR.", "", ""},
+		{"The CLI returned ⚠ Verification Required.", "", ""},
+		{"⚠ Verification Required.\nHere is how I handled it.", "", ""},
 	} {
 		if kind, words := CLIErrorKind(c.text); kind != c.kind || words != c.words {
 			t.Errorf("%q: %q %q, want %q %q", c.text, kind, words, c.kind, c.words)

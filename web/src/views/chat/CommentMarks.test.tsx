@@ -8,6 +8,7 @@ import { anchorOf, jumpToComment } from "../../lib/comment-marks";
 import { textQuote } from "../../lib/comments";
 import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
 import { LinkManager } from "../../lib/manager-choice";
+import { revealMarkdownRange } from "../session/files/markdown-anchor";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
@@ -69,6 +70,7 @@ function ChatPane({
   jump,
   visitMessage,
   lightMessage,
+  actions,
 }: {
   draftKey: string;
   itemId: string;
@@ -78,6 +80,7 @@ function ChatPane({
   jump?: (words: Range, topOffset: number) => void;
   visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
   lightMessage?: (message: HTMLElement) => void;
+  actions?: Partial<ChatActions>;
 }) {
   const scroller = useRef<HTMLDivElement | null>(null);
   const visit: NonNullable<typeof visitMessage> = (anchor, flash) => {
@@ -89,7 +92,7 @@ function ChatPane({
     }, lightMessage ?? (() => {}), flash);
   };
   return (
-    <ChatActionsContext.Provider value={makeActions(draftKey)}>
+    <ChatActionsContext.Provider value={{ ...makeActions(draftKey), ...actions }}>
       <div ref={scroller} style={{ position: "relative" }}>
         <div>
           {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-reply-translation={version === "original" ? undefined : version}>
@@ -215,13 +218,14 @@ describe("selected transcript text actions", () => {
   });
 
   afterEach(() => {
+    setQuotes(draftKey, []);
     setToken("");
     document.getSelection()?.removeAllRanges();
     vi.unstubAllGlobals();
   });
 
-  async function select(text: string, from = 0, to = text.length) {
-    const { host } = mountPane(<LinkManager.Provider value="review-manager"><ChatPane draftKey={draftKey} itemId="reply#0" text={text} /></LinkManager.Provider>);
+  async function select(text: string, from = 0, to = text.length, actions?: Partial<ChatActions>) {
+    const { host } = mountPane(<LinkManager.Provider value="review-manager"><ChatPane draftKey={draftKey} itemId="reply#0" text={text} actions={actions} /></LinkManager.Provider>);
     const scroller = host.firstElementChild!;
     scroller.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
     const node = scroller.querySelector("p")!.firstChild!;
@@ -238,6 +242,82 @@ describe("selected transcript text actions", () => {
     return host;
   }
 
+  it("uses one toolbar for comments, Quote and Side question, keeping the selected source", async () => {
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({ matches: query === "(any-pointer: fine)", addEventListener() {}, removeEventListener() {} }));
+    const sideQuestion = vi.fn();
+    await select("Read this exact passage.", 5, 15, { source: { mid: "box", sid: "chat" }, sideQuestion });
+    const bars = document.querySelectorAll("[data-comment-bar]");
+    expect(bars).toHaveLength(1);
+    const side = [...bars[0]!.querySelectorAll("button")].find((b) => b.textContent === t("side-question.action"))!;
+    await act(async () => side.click());
+    expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "this exact", source: { label: `Chat ${draftKey}`, url: "/s/box/chat?at=reply%230" } }));
+    expect(getQuotes(draftKey).list).toEqual([]);
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+  });
+
+  it("handles desktop quote keys while leaving ordinary browser keys untouched", async () => {
+    await select("Quote just these words.", 6, 16);
+    const browserKey = new KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => window.dispatchEvent(browserKey));
+    expect(browserKey.defaultPrevented).toBe(false);
+    expect(getQuotes(draftKey).list).toEqual([]);
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      // Re-render the selection owner so its desktop-only listener is installed.
+      await select("Quote just these words.", 6, 16);
+      const key = new KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => window.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      expect(getQuotes(draftKey).list[0]?.text).toBe("just these");
+    } finally { Reflect.deleteProperty(window, "personaDesktop"); }
+  });
+
+  it("keeps browser selection keys available without running the app grouping shortcut", async () => {
+    const appShortcut = vi.fn((event: KeyboardEvent) => { if (event.ctrlKey && event.key === "e") event.preventDefault(); });
+    window.addEventListener("keydown", appShortcut);
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: "e", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(false);
+      expect(appShortcut).not.toHaveBeenCalled();
+      expect(sideQuestion).not.toHaveBeenCalled();
+    } finally { window.removeEventListener("keydown", appShortcut); }
+  });
+
+  it("uses Command for a Mac desktop selection", async () => {
+    const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: "e", metaKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "these words" }));
+    } finally {
+      Reflect.deleteProperty(window, "personaDesktop");
+      if (previous) Object.defineProperty(navigator, "platform", previous); else Reflect.deleteProperty(navigator, "platform");
+    }
+  });
+
+  it("gives a desktop selection priority over the app's existing Ctrl+E handler", async () => {
+    const appShortcut = vi.fn((event: KeyboardEvent) => { if (event.ctrlKey && event.key === "e") event.preventDefault(); });
+    window.addEventListener("keydown", appShortcut);
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: "e", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "these words" }));
+      expect(appShortcut).not.toHaveBeenCalled();
+    } finally { window.removeEventListener("keydown", appShortcut); Reflect.deleteProperty(window, "personaDesktop"); }
+  });
+
   it("sends only the picked words to the chat manager in the UI language and keeps the transcript intact", async () => {
     const fetcher = vi.fn(async (path: string, _init?: RequestInit) => new Response(JSON.stringify(
       path.endsWith("/purposes/translate") ? { purpose: { effective: { provider: "sample" } } } : { text: "Localized excerpt" },
@@ -247,6 +327,7 @@ describe("selected transcript text actions", () => {
     const host = await select(original, 5, 24);
     expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
     await vi.waitFor(() => expect(translateButton()).not.toBeNull());
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(fetcher.mock.calls.some(([path]) => path.endsWith("/translate/message"))).toBe(false);
     await act(async () => translateButton()!.click());
     await vi.waitFor(() => expect(document.querySelector("[data-comment-translation]")?.textContent).toContain("Localized excerpt"));
@@ -474,6 +555,41 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       expect(jumpToComment(id)).toBe(true);
     });
     expect(secondJump).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps chat and file flashes visible together and clears each independently", () => {
+    vi.useFakeTimers();
+    const key = "test-file-and-chat-flash";
+    const text = "Highlight the chat passage.";
+    mountPane(<ChatPane draftKey={key} itemId="m1" text={text} />);
+    seedComment(key, "m1", text, "Highlight");
+    const id = seedComment(key, "m1", text, "chat passage");
+    const flash = "persona-comment-flash";
+    const file = document.createElement("div");
+    file.textContent = "file passage";
+    const range = document.createRange();
+    range.selectNodeContents(file);
+
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    const closeFile = revealMarkdownRange(file, range);
+    try {
+      expect(highlightTexts(flash).sort()).toEqual(["chat passage", "file passage"]);
+      expect(highlightTexts("persona-comment")).toEqual(["Highlight"]);
+    } finally {
+      closeFile();
+    }
+    expect(highlightTexts(flash)).toEqual(["chat passage"]);
+
+    const closeAgain = revealMarkdownRange(file, range);
+    try {
+      act(() => { vi.advanceTimersByTime(1400); });
+      expect(highlightTexts(flash)).toEqual(["file passage"]);
+      act(() => { vi.advanceTimersByTime(1100); });
+      expect(highlightsMap.has(flash)).toBe(false);
+      expect(highlightTexts("persona-comment").sort()).toEqual(["Highlight", "chat passage"]);
+    } finally {
+      closeAgain();
+    }
   });
 
   it("removes persona-comment-flash immediately when the flashed comment is deleted while another stays", () => {

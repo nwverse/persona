@@ -41,8 +41,9 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	listed := map[string]proto.Interaction{}
 	lang := s.commandInputLang(p.Interactions)
 	for _, ix := range p.Interactions {
-		// Display-copy, approval-batch, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
+		// Display copies, approval batches, decision classes, sender options and question evidence are manager-owned.
 		ix.MirrorOf, ix.MirrorMain = "", false
+		ix.TodoID = ""
 		ix.AnswerState = proto.AnswerDelivery{}
 		ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 		ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
@@ -53,7 +54,8 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		if ix.Kind != proto.IxPermission {
 			ix.GatedCommand = nil
 		}
-		ix.DecisionClass = ""
+		ix.DecisionClass, ix.ContextView = "", nil
+		ix = ix.WithoutQuestionBodies()
 		ix.SenderOptions, ix.DefaultSender = nil, ""
 		// A command-input card comes only from this list, in its own shape (fleet_ix_command.go).
 		input := proto.IsCommandInputCard(ix)
@@ -79,7 +81,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		} else if _, ok := s.mainApprovalMirror(context.Background(), ix); ok {
 			ix.MirrorMain = true
 		}
-		listed[ix.ID] = ix
+		listed[ix.ID] = s.bindInteractionTodo(context.Background(), ix)
 	}
 	s.fleet.mu.Lock()
 	m := s.ixMapLocked()
@@ -203,11 +205,11 @@ func (s *Service) codexPending(machine string, ix proto.Interaction) *pending {
 		defer cancel()
 		err := s.nodeCall(ctx, machine, "codex.answer", map[string]any{"session_id": ix.SessionID, "id": ix.ID, "created_at": ix.CreatedAt, "resolution": r}, nil)
 		var re *rpc.Error
-		changed := errors.As(err, &re) && re.Code == screen.PromptChanged
+		changed := errors.As(err, &re) && (re.Code == screen.PromptChanged || re.Code == "command_input_gone")
 		if (err == nil || changed) && !r.Dismiss {
-			// Answered from the phone, or Codex no longer asks it (prompt_changed): either way the card is over and no
-			// longer pending, so the node's next list does not count it as gone. It ended now: listed again after
-			// codexAskedAgain, it is Codex asking again and rings (#4105).
+			// Answered from the phone, or Codex no longer asks it (prompt_changed, or command_input_gone: a command that
+			// waits for nothing): either way the card is over and no longer pending, so the node's next list does not count
+			// it as gone. It ended now: listed again after codexAskedAgain, it is Codex asking again and rings (#4105).
 			ended := time.Now()
 			if err == nil && ix.Kind == proto.IxPermission {
 				// An approval answered: the node saw its dialog leave the screen before it said done, and lists the

@@ -5,7 +5,7 @@
 // here: the caps, line ranges, the block as written into the message and read back (an edit, a sent bubble).
 import type { DraftQuote } from "./drafts";
 import type { DiffLine } from "./files";
-import { openPanel, type Panel } from "./panel";
+import type { Panel } from "./panel";
 
 /** A comment's note is cut at this many characters. */
 export const MAX_COMMENT_CHARS = 4000;
@@ -88,6 +88,19 @@ export interface ElementSpot {
   port?: number;
 }
 
+/** The rendered file, its snapshot, a block path, and the original text in its immediate context. */
+export interface MarkdownAnchor {
+  v: 1;
+  mid: string;
+  path: string;
+  revision: string | null;
+  block: number[];
+  offset: number;
+  exact: string;
+  prefix: string;
+  suffix: string;
+}
+
 export interface QuoteComment {
   /** The reader's note (at most MAX_COMMENT_CHARS). */
   body: string;
@@ -96,7 +109,7 @@ export interface QuoteComment {
   image?: { item: string; src: string };
   spot?: CodeSpot;
   /** The displayed file location and, for a draft, the file panel it came from. */
-  file?: { location: string; panel?: Extract<Panel, { kind: "file" }> };
+  file?: { location: string; panel?: Extract<Panel, { kind: "file" }>; markdown?: MarkdownAnchor };
   /** An element picked in a dev server preview (lib/preview.ts, #150); its HTML is the quote's text. */
   element?: ElementSpot;
 }
@@ -232,6 +245,21 @@ export function textQuote(words: string, anchor: TextAnchor | undefined, from?: 
 
 // i18n-ignore: the block below is written into the message for the agent and read back by parseCommentBlock
 const HEAD = /^(Code comment|Element comment|Comment) (\d+)$/;
+const MARKDOWN_ANCHOR = "Markdown anchor: ";
+export const COMMENT_IMAGE_POSITIONS = /^Attached images for this comment \(positions in this message\): (\d+(?:, \d+)*)$/;
+
+function parseMarkdownAnchor(line: string, location: string): MarkdownAnchor | undefined {
+  try {
+    const a: Partial<MarkdownAnchor> | null = JSON.parse(line.slice(MARKDOWN_ANCHOR.length));
+    if (a?.v === 1 && typeof a.mid === "string" && a.mid && typeof a.path === "string" && a.path &&
+        a.path.replaceAll("\r", "\\r").replaceAll("\n", "\\n") === location &&
+        (a.revision === null || typeof a.revision === "string") && Array.isArray(a.block) &&
+        a.block.every((i) => Number.isSafeInteger(i) && i >= 0) && typeof a.offset === "number" &&
+        Number.isSafeInteger(a.offset) && a.offset >= 0 && typeof a.exact === "string" && a.exact.trim() &&
+        typeof a.prefix === "string" && typeof a.suffix === "string") return a as MarkdownAnchor;
+  } catch { /* A future or damaged anchor must not hide the original quote. */ }
+  return undefined;
+}
 
 /** The first line of a comment block (`Comment 2`, `Code comment 1`, `Element comment 3`). */
 export function isCommentHead(line: string): boolean {
@@ -272,6 +300,7 @@ export function commentBlock(q: DraftQuote, n: number, images?: readonly number[
       out.push("Selected text:", ...q.text.split("\n").map((l) => `> ${l}`));
       // Old clients still read the selection. They show these lines at the start of the note.
       if (c.file) out.push(`File: ${c.file.location}`);
+      if (c.file?.markdown) out.push(MARKDOWN_ANCHOR + JSON.stringify(c.file.markdown));
     }
   }
   if (note) out.push("", note);
@@ -285,7 +314,7 @@ export function parseCommentBlock(block: string): DraftQuote | null {
   if (!head) return null;
   let i = 1;
   if (head[1] === "Comment") {
-    if (/^Attached images for this comment \(positions in this message\): \d+(, \d+)*$/.test(lines[i] ?? "")) i++;
+    if (COMMENT_IMAGE_POSITIONS.test(lines[i] ?? "")) i++;
     const item = /^Source reply: (.+)$/.exec(lines[i] ?? "")?.[1];
     const src = /^Image: (.+)$/.exec(lines[i + 1] ?? "")?.[1];
     if (item && src) return { text: src, comment: { body: lines.slice(i + 2).join("\n").trim(), image: { item, src } } };
@@ -294,9 +323,10 @@ export function parseCommentBlock(block: string): DraftQuote | null {
     while (i < lines.length && /^ {0,3}>/.test(lines[i])) words.push(lines[i++].replace(/^ {0,3}> ?/, ""));
     const location = /^File: (.+)$/.exec(lines[i] ?? "")?.[1];
     if (location) i++;
+    const markdown = location && lines[i]?.startsWith(MARKDOWN_ANCHOR) ? parseMarkdownAnchor(lines[i++], location) : undefined;
     const body = lines.slice(i).join("\n").trim();
     const text = words.join("\n");
-    return { text: location ? text : text.trim(), comment: location ? { body, file: { location } } : { body } };
+    return { text: location ? text : text.trim(), comment: location ? { body, file: { location, ...(markdown ? { markdown } : {}) } } : { body } };
   }
   if (head[1] === "Element comment") return parseElementBlock(lines.slice(1));
   const spot: Partial<CodeSpot> = { omitted: 0 };
@@ -354,30 +384,4 @@ function parseElementBlock(lines: string[]): DraftQuote | null {
   }
   if (el.url === undefined || el.selector === undefined) return null;
   return { text: code.join("\n"), comment: { body: lines.slice(i).join("\n").trim(), element: el as ElementSpot } };
-}
-
-/** Opens the file or the diff a code comment is about at its lines; false when it does not know where (a bubble read back). */
-export function openSpot(s: CodeSpot): boolean {
-  if (!s.mid) return false;
-  if (s.diff?.kind === "review") {
-    const d = s.diff;
-    if (d.scope === "uncommitted") {
-      openPanel({ kind: "review", mid: s.mid, sid: s.sid ?? "", cwd: s.cwd ?? "", scope: d.scope, at: { path: s.path, line: s.from, old: s.old } });
-      return true;
-    }
-    const base = d.emptyBase ? undefined : d.scope === "branch" ? d.ref ?? d.baseHash ?? d.base : d.baseHash ?? d.base;
-    openPanel({
-      kind: "review",
-      mid: s.mid,
-      sid: s.sid ?? "",
-      cwd: s.cwd ?? "",
-      scope: d.scope,
-      base,
-      target: d.target,
-      live: d.live,
-      at: { path: s.path, line: s.from, old: s.old },
-    });
-  } else if (s.diff) openPanel({ kind: "git", mid: s.mid, sid: s.sid ?? "", cwd: s.cwd ?? "", at: { path: s.path, diff: s.diff, line: s.from, to: s.to, old: s.old } });
-  else openPanel({ kind: "file", mid: s.mid, path: s.path, cwd: s.cwd, line: s.from, to: s.to, sid: s.sid });
-  return true;
 }

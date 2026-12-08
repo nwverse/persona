@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,13 +22,22 @@ import (
 func TestTaskPlanStartHost(t *testing.T) {
 	for _, tc := range []struct {
 		name, launcher, host, role string
+		channel                    string
 		tierHost                   *string
 		launchers                  []proto.Launcher
+		managed, refused           bool     // refused: task_plan refuses it (a node's persona entry is no launcher, #24899)
 		away                       bool     // the node answers a start naming agy with agy_companion_offline
 		want                       []string // each session.start's host
 		failed                     string   // the task's error code
 	}{
 		{name: "companion connected", launcher: "agy", launchers: companionLaunchers(), want: []string{"agy"}},
+		{name: "managed agy on companion", launcher: "agy-wrapper", managed: true, launchers: companionLaunchers(), want: []string{"agy"}},
+		{name: "discovered agy wrapper", launcher: "agy-wrapper", launchers: agyWrapperLaunchers("path"), want: []string{""}},
+		{name: "explicit shell channel", launcher: "agy-wrapper", channel: proto.ShellChannel("agy-wrapper"),
+			launchers: agyWrapperLaunchers("zshrc"), want: []string{""}},
+		{name: "persona source without managed provider", launcher: "agy-wrapper", launchers: agyWrapperLaunchers("persona"), refused: true},
+		{name: "shell source", launcher: "agy-wrapper", launchers: agyWrapperLaunchers("shell"), want: []string{""}},
+		{name: "shell shadows managed launcher", launcher: "agy-wrapper", managed: true, launchers: agyWrapperLaunchers("path"), want: []string{""}},
 		{name: "no companion", launcher: "agy", launchers: paneLaunchers(), want: []string{""}},
 		{name: "companion went away", launcher: "agy", launchers: companionLaunchers(), away: true, want: []string{"agy", ""}},
 		{name: "named herdr", launcher: "agy", host: proto.EngineHerdr, launchers: companionLaunchers(), want: []string{"herdr"}},
@@ -49,17 +59,28 @@ func TestTaskPlanStartHost(t *testing.T) {
 					f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
 				}
 				ctx := context.Background()
-				task := readonlyTestTask("")
-				task.Readonly, task.Launcher, task.Host = false, tc.launcher, tc.host
-				task.Role = tc.role
-				if tc.tierHost != nil {
+				if tc.managed || tc.tierHost != nil {
 					st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 					s.setStore(func() Store { return st })
-					putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy", Host: tc.tierHost}}, nil)
+				}
+				if tc.managed {
+					managed := []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: tc.launcher, Agent: "agy"}}}
+					if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, managed); err != nil {
+						t.Fatal(err)
+					}
+				}
+				task := readonlyTestTask("")
+				task.Readonly, task.Launcher, task.Host = false, tc.launcher, tc.host
+				task.Role, task.Channel = tc.role, tc.channel
+				if tc.tierHost != nil {
+					putTierProfiles(t, s, "economy", map[string]models.ModelTier{"agy-work": {Launcher: "agy", Host: tc.tierHost}}, nil)
 					task.Tier = "agy-work"
 				}
-				if _, err := s.toolTaskPlan(ctx, "host-chat", readonlyTaskArgs(t, task)); err != nil {
-					t.Fatal(err)
+				if _, err := s.toolTaskPlan(ctx, "host-chat", readonlyTaskArgs(t, task)); tc.refused != (err != nil) ||
+					tc.refused && (!strings.Contains(err.Error(), tc.launcher) || len(startHosts(f)) != 0) {
+					t.Fatalf("task_plan = %v, starts %q; want refused %v", err, startHosts(f), tc.refused)
+				} else if tc.refused {
+					return
 				}
 				p := readonlyFeedPlan(t, s, "host-chat")
 				if p.Tasks[0].Host != tc.host {
@@ -126,6 +147,7 @@ func TestAgentStartHost(t *testing.T) {
 		want       []string
 	}{
 		{name: "companion connected", args: `"launcher":"agy"`, launchers: companionLaunchers(), want: []string{"agy"}},
+		{name: "shell wrapper with companion", args: `"launcher":"agy-wrapper"`, launchers: agyWrapperLaunchers("path"), want: []string{""}},
 		{name: "no companion", args: `"launcher":"agy"`, launchers: paneLaunchers(), want: []string{""}},
 		{name: "companion went away", args: `"launcher":"agy"`, launchers: companionLaunchers(), away: true, want: []string{"agy", ""}},
 		{name: "named herdr", args: `"launcher":"agy","host":"herdr"`, launchers: companionLaunchers(), want: []string{"herdr"}},
@@ -141,7 +163,7 @@ func TestAgentStartHost(t *testing.T) {
 			s, f := newTaskServiceOn(t, st)
 			f.launcherList = tc.launchers
 			if tc.usePreset {
-				putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy", Host: new(proto.EngineHerdr)}}, nil)
+				putTierProfiles(t, s, "economy", map[string]models.ModelTier{"agy-work": {Launcher: "agy", Host: new(proto.EngineHerdr)}}, nil)
 			}
 			if tc.away {
 				f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}

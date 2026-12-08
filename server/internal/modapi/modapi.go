@@ -136,6 +136,10 @@ type Host interface {
 	WeeklyReview() WeeklyReviewPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
 	OwnerUtterances() OwnerUtterancePort
+	// SecondOpinion serves plan and decision second opinions (second_opinion.go).
+	SecondOpinion() SecondOpinionPort
+	// WebPublish serves static web page drafting and confirmation (web_publish.go).
+	WebPublish() WebPublishPort
 }
 
 // FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
@@ -161,8 +165,9 @@ type Setting struct {
 	// Check reads a proposed value: the value to store, nil for JSON null (back to the default), or an error that
 	// tells the model what is allowed.
 	Check func(proposed json.RawMessage) (json.RawMessage, error)
-	// Describe is a value in force (Value's) on one line, for the before / after approval card.
-	Describe func(value json.RawMessage) string
+	// Describe is a value in force (Value's) on one line, for the before / after approval card, in lang: the language
+	// the card is shown in, an i18n code (en, zh-Hans, ja). A module words it through its Host's Prompts().Translate.
+	Describe func(value json.RawMessage, lang string) string
 }
 
 // ScheduleFacts is a module's part in the facts a scheduled routine with facts on opens with (the briefing). The core
@@ -244,7 +249,7 @@ func WithImpliedOff(off []string) []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"execution-pools", "personal-todos", "task-workspace"}
+	return []string{"cache-monitor", "execution-pools", "personal-todos", "task-workspace"}
 }
 
 // TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.
@@ -270,5 +275,8 @@ func ExtensionModules() []ExtensionModule {
 		{ID: "volc", Contributions: []string{"transcription/volc", "speech/volc"}},
 		// Only the call contribution: switching meeting transcription off (transcription/gpt-live) keeps voice calls.
 		{ID: "voice", Contributions: []string{"voice/voice"}},
+		// #16271: the Messages connector of the official imessage package (connectors/imessage); the node's built-in
+		// Messages reader follows this flag once the package takes the id over.
+		{ID: "imessage", Contributions: []string{"connectors/imessage"}},
 	}
 }

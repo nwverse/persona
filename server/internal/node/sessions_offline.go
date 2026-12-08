@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ var offlineCache struct {
 	// folds: the transcripts the desktop app's sessions went on from (foldDesktopEarlier, #14394), read and replaced
 	// the same way.
 	folds desktopFolds
+	// archived: transcripts whose Claude Desktop entries are all archived, read and replaced the same way.
+	archived map[string]bool
 }
 
 // appendOffline appends to dst the recent transcripts without a live agent, straight into the caller's list (sessionList's);
@@ -45,6 +48,18 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 		desktop := readClaudeDesktopIndex(n.home) // its files were just read: unchanged ones are not parsed again
 		offlineCache.parents, offlineCache.origins = desktop.parents, desktop.origins
 		offlineCache.folds = desktopFolds{earlier: desktop.earlier, before: desktop.before}
+		archived := map[string]bool{}
+		for id, visible := range desktop.visible {
+			if !visible {
+				archived[id] = true
+			}
+		}
+		for id := range desktop.earlier {
+			if _, has := desktop.visible[id]; !has && wentOn(desktop.earlier[id], nil) {
+				archived[id] = true
+			}
+		}
+		offlineCache.archived = archived
 		offlineCache.at, offlineCache.home = time.Now(), n.offlineCacheKey()
 	}
 	for i := range offlineCache.list {
@@ -55,9 +70,13 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	return dst
 }
 
+// maxRuntimeKeepSessions caps the kept session list forwarded to runtime companions.
+const maxRuntimeKeepSessions = 512
+
 // setKept replaces the sessions that are always listed; the next list has them. A runtime's session ("agy-<uuid>")
-// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go).
-func (n *Node) setKept(ids []string) {
+// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go) and forwarded to
+// connected runtimes so their recent-session caps do not evict active conversations.
+func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
 	for _, id := range ids {
 		if validID(id) || runtimeSessionID(id) {
@@ -65,9 +84,34 @@ func (n *Node) setKept(ids []string) {
 		}
 	}
 	n.mu.Lock()
+	changed := n.kept == nil || !maps.Equal(n.kept, m)
 	n.kept = m
+	rh := n.runtimeHost
 	n.mu.Unlock()
 	forgetOfflineScan()
+	if changed && rh != nil {
+		rh.setKeepSessions(n.keptSessionList())
+	}
+	return changed
+}
+
+// keptSessionList returns a deterministic, bounded slice of the node's kept session IDs.
+func (n *Node) keptSessionList() []string {
+	n.mu.Lock()
+	if len(n.kept) == 0 {
+		n.mu.Unlock()
+		return nil
+	}
+	out := make([]string, 0, len(n.kept))
+	for id := range n.kept {
+		out = append(out, id)
+	}
+	n.mu.Unlock()
+	slices.Sort(out)
+	if len(out) > maxRuntimeKeepSessions {
+		out = out[:maxRuntimeKeepSessions]
+	}
+	return out
 }
 
 // offlineDesktop is what the last offline scan of this node's home read of the desktop app's index: the side sessions'
@@ -90,6 +134,20 @@ func (n *Node) offlineFolds() desktopFolds {
 		return desktopFolds{}
 	}
 	return offlineCache.folds
+}
+
+// offlineDesktopArchived reports whether the last offline scan of this node's home found transcript id archived
+// in Claude Desktop.
+func (n *Node) offlineDesktopArchived(id string) bool {
+	if id == "" {
+		return false
+	}
+	offlineCache.Lock()
+	defer offlineCache.Unlock()
+	if offlineCache.home != n.offlineCacheKey() {
+		return false
+	}
+	return offlineCache.archived[id]
 }
 
 // alwaysListed are the sessions the offline scan lists whatever the desktop app's index says of them: the kept ones
@@ -271,7 +329,7 @@ func (n *Node) scanOffline() []proto.Session {
 			Subagents: subagentsIn(id, filepath.Join(strings.TrimSuffix(c.path, ".jsonl"), "subagents")),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		n.setSessionContext(&s, m)
 		m.turnErr.set(&s) // Preserve the full gateway error and its reset after the terminal Agent exits.
 		s.ModelFallback = m.modelFallback
@@ -281,6 +339,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if m.agentIntroduced {
 			s.SetAgentIntroduced(true)
 		}
+		n.orcaHeads.note(id, m.first, c.path) // a worker Orca dispatched (orcaworkers.go)
 		n.decorateClaudeDesktop(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true
@@ -351,12 +410,12 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
 			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
-		s.Activity, s.ActivityAt = m.activityOf()
+		m.putActivity(&s)
 		setContext(&s, m)
 		s.ModelFallback = m.modelFallback
 		s.PermissionMode, s.Effort = n.currentModes(c.id, m)
 		untitled(&s, m)
-		n.decorate(&s)
+		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
 	return out

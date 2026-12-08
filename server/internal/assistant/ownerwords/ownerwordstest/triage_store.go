@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -167,8 +168,9 @@ func (s *Store) OwnerUtteranceCorrections(_ context.Context, limit int) ([]db.Ow
 	return out[:min(len(out), limit)], nil
 }
 
-// OpenTriageTasks are Tasks, the most recently updated first.
-func (s *Store) OpenTriageTasks(_ context.Context, limit int) ([]db.TriageTask, error) {
+// TriageTasks are Tasks, the most recently updated first, whatever the span (the fake keeps no times of its tasks;
+// db.TriageTasks holds to the span).
+func (s *Store) TriageTasks(_ context.Context, _ db.TriageTaskSpan, limit int) ([]db.TriageTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := slices.Clone(s.Tasks)
@@ -228,10 +230,21 @@ func (s *Store) SessionTaskHints(_ context.Context, since time.Time) ([]db.Sessi
 	return out, nil
 }
 
-// SearchTurnsAround are Turns[item]: the turns before and after it.
-func (s *Store) SearchTurnsAround(_ context.Context, _, _, item string, before, after int) ([]db.SearchItemRow, []db.SearchItemRow, error) {
+// TriageOpenedTaskIDs are the tasks the triage opened itself (Opened), in order.
+func (s *Store) TriageOpenedTaskIDs(context.Context) ([]string, error) {
+	return slices.Sorted(maps.Keys(s.Opened())), nil
+}
+
+// SearchTurnReply are Turns[item]: the turns before it, and its reply (the assistant's items, then the owner's next
+// message) as the test gives it.
+func (s *Store) SearchTurnReply(_ context.Context, _, _, item string, before, _ int) ([]db.SearchItemRow, []db.SearchItemRow, error) {
 	t := s.Turns[item]
-	return t[0][max(0, len(t[0])-before):], t[1][:min(len(t[1]), after)], nil
+	return t[0][max(0, len(t[0])-before):], t[1], nil
+}
+
+// SearchLaterTurns are Later[item].
+func (s *Store) SearchLaterTurns(_ context.Context, _, _, item string, _ int) ([]db.SearchItemRow, error) {
+	return s.Later[item], nil
 }
 
 // PruneTaskWords deletes the links and opened rows of tasks not in Tasks.

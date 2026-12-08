@@ -19,8 +19,11 @@ import (
 // TRAE CLI (`traex`) and other unsupported launchers stay refused (`capabilities.rewind = false`).
 
 // codexAssistantRewindSupported reports whether a Codex assistant session row can advertise capabilities.rewind=true.
-func (n *Node) codexAssistantRewindSupported(id string, st sessionState) bool {
-	return n.guestOf(id) == nil && st.Guest == nil && st.GuestKind == "" && !n.roomState(st) && !st.SegmentRetired
+func (n *Node) codexAssistantRewindSupported(id string, st sessionState, pass *codexListPass) bool {
+	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(id, st.Cwd, false, pass); isGuest {
+		return false
+	}
+	return st.Guest == nil && st.GuestKind == "" && !n.roomStateIn(st, pass) && !st.SegmentRetired
 }
 
 func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {

@@ -94,6 +94,8 @@ var goTypes = map[string]any{
 	"ConnectorSecretSaveParams":      serve.SecretData{},
 	"ConnectorPostsPutParams":        serve.PostsPutParams{},
 	"ConnectorPostsPut":              serve.PostsPutResult{},
+	"ConnectorItemsPutParams":        serve.ItemsPutParams{},
+	"ConnectorItemsPut":              serve.ItemsPutResult{},
 	"ConnectorPostsCommentsParams":   serve.PostsCommentsParams{},
 	"ConnectorPostsPendingParams":    serve.PostsPendingParams{},
 	"ConnectorPostsPending":          serve.PostsPendingResult{},
@@ -150,6 +152,9 @@ var goTypes = map[string]any{
 	"AssistantEntriesResult":         proto.AssistantEntriesResult{},
 	"AssistantEntriesChangedEvent":   proto.AssistantEntriesChanged{},
 	"AssistantEntryRule":             proto.AssistantEntryRule{},
+	"AssistantFactEntry":             proto.AssistantFactEntry{},
+	"AssistantFactValidTime":         proto.AssistantFactValidTime{},
+	"AssistantFactbookConfig":        assistantwire.FactbookConfig{},
 	"AssistantRulebookScope":         assistantwire.RulebookScope{},
 	"AssistantRulebookAudience":      assistantwire.RulebookAudience{},
 	"AssistantRulebookWriters":       assistantwire.RulebookWriters{},
@@ -168,10 +173,11 @@ var goTypes = map[string]any{
 	"AssistantGateRulesParams":       wire.AssistantGateRulesParams{},
 	"AssistantGateRulesResult":       wire.AssistantGateRulesResult{},
 
-	"ModelCompleteParams": assistantwire.ModelCompleteParams{},
-	"ModelCompleteResult": assistantwire.ModelCompleteResult{},
-	"ModelPause":          assistantwire.ModelPause{},
-	"ModelInvalidOutput":  assistantwire.ModelInvalidOutput{},
+	"ModelCompleteParams":        assistantwire.ModelCompleteParams{},
+	"ModelCompleteResult":        assistantwire.ModelCompleteResult{},
+	"ModelPause":                 assistantwire.ModelPause{},
+	"ModelInvalidOutput":         assistantwire.ModelInvalidOutput{},
+	"ModelImageInputUnsupported": assistantwire.ModelImageInputUnsupported{},
 
 	"TranscriptionStartParams":  assistantwire.TranscriptionStartParams{},
 	"TranscriptionStartResult":  assistantwire.TranscriptionStartResult{},
@@ -268,6 +274,15 @@ var goTypes = map[string]any{
 	"BrowserRunParams":      wire.BrowserRunParams{},
 	"BrowserRunResult":      wire.BrowserRunResult{},
 
+	// The manager forwards device relay calls to the hub using the generated wire types
+	// (extmgr/extension_device_relay.go, hub/device_relay.go).
+	"DeviceRelayDevicesParams": wire.DeviceRelayDevicesParams{},
+	"DeviceRelayDevicesResult": wire.DeviceRelayDevicesResult{},
+	"DeviceRelayCallParams":    wire.DeviceRelayCallParams{},
+	"DeviceRelayCallResult":    wire.DeviceRelayCallResult{},
+	"DeviceRelayCancelParams":  wire.DeviceRelayCancelParams{},
+	"DeviceRelayCancelResult":  wire.DeviceRelayCancelResult{},
+
 	// Storage params are the actual manager-engine decoder types. Dynamic result
 	// objects are validated against these wire DTOs before committing/acknowledging.
 	"StorageEmptyParams":       struct{}{},
@@ -307,7 +322,8 @@ var serverCalls = []string{
 	serve.MRecall, serve.MRecallCan, serve.MRecallDo, serve.MOutboundPrepare, serve.MOutboundSend, serve.MThread, serve.MMedia, serve.MItems,
 	serve.MDocTitle, serve.MArchiveMedia, serve.MSnapshot, serve.MGroupTool, serve.MGroupAppend, serve.MGroupFallback,
 	serve.MOptionsGet, serve.MOptionsSet, serve.MSettle, serve.MMachineOnline, serve.MAuthGet, serve.MAuthSet,
-	serve.MSecretsLoad, serve.MSecretsSave, serve.MSecretsDelete, serve.MPostsPut, serve.MPostsComments,
+	serve.MSecretsLoad, serve.MSecretsSave, serve.MSecretsDelete, serve.MPostsPut, serve.MItemsPut,
+	serve.MPostsComments,
 	serve.MPostsPending, serve.MArchiveChats, serve.MGhToken, serve.EChanged, serve.MHistoryChats, serve.MHistory,
 	serve.MHistoryAnchors,
 }
@@ -375,6 +391,8 @@ var storageCalls = []string{"storage.request", "storage.get", "storage.list", "s
 	"storage.queue.list", "storage.queue.enqueue", "storage.queue.claim", "storage.queue.renew", "storage.queue.ack", "storage.queue.forget", "storage.queue.retry",
 	"storage.blob.create", "storage.blob.write", "storage.blob.finish", "storage.blob.delete", "storage.blob.read"}
 
+var deviceRelayCalls = []string{"device.relay.devices", "device.relay.call", "device.relay.cancel"}
+
 func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	var want []string
 	for _, m := range serverCalls {
@@ -391,6 +409,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	want = append(want, assistantCalls...)
 	want = append(want, sentCalls...)
 	want = append(want, storageCalls...)
+	want = append(want, deviceRelayCalls...)
 	want = append(want, repoCalls...)
 	want = append(want, offloadCalls...)
 	want = append(want, cloudCalls...)
@@ -404,7 +423,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	}
 	for name := range wire.Calls {
 		if (strings.HasPrefix(name, serve.Namespace+".") || strings.HasPrefix(name, channel.Namespace+".") ||
-			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
+			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, "device.relay.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
 			!slices.Contains(want, name) {
 			t.Errorf("%s: schema/extension lists it, the server has no such call", name)
 		}
@@ -956,5 +975,65 @@ func TestRepositorySchemaIsTheHubsPoint(t *testing.T) {
 	}
 	if !slices.Equal(kinds, []string{"issue", "pull_request"}) {
 		t.Errorf("RepositoryLinkKind %v, want issue and pull_request (the to-do links' kinds)", kinds)
+	}
+}
+
+// TestConnectorItemsPutContract holds the connector.items.put push contract to the schema, the generated wire
+// call and the Go SDK method: the program pushes the same ConnectorKBItem shape items.list returns, at most 200 a
+// call, and the hub answers the three non-negative ingestion counts. The field-by-field Go-type comparison runs
+// in TestPluginSchemasFollowTheGoTypes (ConnectorItemsPutParams → serve.ItemsPutParams, ConnectorItemsPut →
+// serve.ItemsPutResult); this test pins the call direction, the batch bound and the SDK entry point.
+func TestConnectorItemsPutContract(t *testing.T) {
+	call, ok := wire.Calls["connector.items.put"]
+	if !ok {
+		t.Fatal("wire.Calls lacks connector.items.put (schema/extension/connector.schema.json)")
+	}
+	if call.From != "program" || call.Params != "ConnectorItemsPutParams" || call.Result != "ConnectorItemsPut" {
+		t.Fatalf("connector.items.put call descriptor = %+v, want program → ConnectorItemsPutParams → ConnectorItemsPut", call)
+	}
+
+	s := loadSchemas(t)
+	params := s.def(t, "ConnectorItemsPutParams")
+	props, _ := params["properties"].(map[string]any)
+	items, _ := props["items"].(map[string]any)
+	if got := items["maxItems"]; got != float64(connector.ItemsPerPut) {
+		t.Errorf("ConnectorItemsPutParams.items.maxItems = %v, want %d", got, connector.ItemsPerPut)
+	}
+	if ref, _ := items["items"].(map[string]any)["$ref"].(string); ref != "#/$defs/ConnectorKBItem" {
+		t.Errorf("ConnectorItemsPutParams.items must reuse ConnectorKBItem (the items.list shape), got %q", ref)
+	}
+	if required := asSlice(params["required"]); !slices.Contains(required, "contribution") || !slices.Contains(required, "items") {
+		t.Errorf("ConnectorItemsPutParams required = %v, want contribution and items", required)
+	}
+	result := s.def(t, "ConnectorItemsPut")
+	rprops, _ := result["properties"].(map[string]any)
+	for _, name := range []string{"written", "updated", "skipped"} {
+		field, ok := rprops[name].(map[string]any)
+		if !ok || field["type"] != "integer" {
+			t.Errorf("ConnectorItemsPut.%s must be an integer property", name)
+			continue
+		}
+		if min, _ := field["minimum"].(float64); min != 0 {
+			t.Errorf("ConnectorItemsPut.%s minimum = %v, want 0", name, min)
+		}
+	}
+	if required := asSlice(result["required"]); !slices.Contains(required, "written") ||
+		!slices.Contains(required, "updated") || !slices.Contains(required, "skipped") {
+		t.Errorf("ConnectorItemsPut required = %v, want written/updated/skipped", required)
+	}
+
+	// The Go SDK's typed client must expose PutItems with the generated params/result, symmetric to PutPosts.
+	method, ok := reflect.TypeFor[*ext.Hub]().MethodByName("PutItems")
+	if !ok {
+		t.Fatal("sdk/go/ext.Hub has no PutItems method")
+	}
+	if method.Type.NumIn() != 3 { // receiver, context.Context, wire.ConnectorItemsPutParams
+		t.Fatalf("Hub.PutItems signature has %d in-parameters, want 3", method.Type.NumIn())
+	}
+	if got := method.Type.In(2); got != reflect.TypeFor[wire.ConnectorItemsPutParams]() {
+		t.Errorf("Hub.PutItems params = %v, want wire.ConnectorItemsPutParams", got)
+	}
+	if got := method.Type.Out(0); got != reflect.TypeFor[wire.ConnectorItemsPut]() {
+		t.Errorf("Hub.PutItems result = %v, want wire.ConnectorItemsPut", got)
 	}
 }

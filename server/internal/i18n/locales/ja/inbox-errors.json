@@ -53,6 +53,7 @@
   "policy_twin": "twin は first・never または空にしてください。",
   "no_policy": "その受信箱ルールはありません。",
   "history_limit": "limit は1〜{max}の数値にしてください。",
+  "group_min_items": "min_items は1〜{max}の数値にしてください。",
   "history_cursor": "before はRFC 3339形式の時刻にしてください。before_id は before と一緒に指定します。",
   "history_zone": "tz にはタイムゾーン名（例: Europe/Berlin）を指定してください。",
   "bad_folder": "フォルダのパスには少なくとも 1 つの名前が必要です。",
@@ -67,5 +68,9 @@
   "send_failed": "元のアプリが返信を送信できなかったため、何も送信されていません。もう一度お試しいただくか、そのアプリで返信してください。",
   "send_unrecorded": "送信前に返信を記録できなかったため、何も送信されていません。しばらくしてからもう一度お試しください。",
   "bot_not_in_chat": "ボットはこの会話に参加していません。グループに追加してから再試行してください。本人としては送信していません。",
-  "reply_policy_blocked": "返信ポリシーによりこの返信案はブロックされたため、何も送信されていません。"
+  "reply_policy_blocked": "返信ポリシーによりこの返信案はブロックされたため、何も送信されていません。",
+  "source_refused": "送信元のアプリがリクエストを拒否しました。",
+  "source_validation": "送信元のアプリが送信前にリクエストを拒否したため、送信されていません。",
+  "source_text_invalid": "送信元のアプリが送信前に返信の本文を拒否したため、送信されていません。",
+  "source_error_code": "{reason}（送信元のエラーコード: {code}）"
 }

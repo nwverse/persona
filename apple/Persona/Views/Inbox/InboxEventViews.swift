@@ -1,5 +1,6 @@
 import BeautifulUI
 import MarkdownUI
+import PersonaWire
 import SwiftUI
 
 // Inbox phase 1 (docs/assistant/inbox.md): what an event adds to the inbox's screens — the row's mark and the detail's
@@ -104,6 +105,21 @@ struct InboxEventBlocks: View {
         item.handling?.sessionKey
     }
 
+    /// Feedback shown below the summary when neither `InboxSuggestionCard` nor the open-item instruction row owns it:
+    /// a filed (`isDone`) item surfaces `model.error` ahead of `model.notice` so an `inbox_item_done` / terminal error
+    /// never disappears silently after closing the card or editor.
+    enum FallbackBanner: Equatable, Sendable {
+        case error(String)
+        case notice(String)
+    }
+
+    static func fallbackBanner(for item: InboxItem, error: String?, notice: String?) -> FallbackBanner? {
+        guard item.isDone || item.currentSuggestion == nil else { return nil }
+        if item.isDone, let error, !error.isEmpty { return .error(error) }
+        if let notice, !notice.isEmpty { return .notice(notice) }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.l) {
             statusAndInstruction
@@ -115,6 +131,7 @@ struct InboxEventBlocks: View {
                 recap
                 suggestionOrNotice
             }
+            InboxTaskLinksView(item: item, compact: compact)
             InboxChainSection(item: item, sourceShown: sourceShown, openItem: openItem, openSource: openSource)
             InboxRelatedSection(item: item, openItem: openItem)
         }
@@ -167,8 +184,19 @@ struct InboxEventBlocks: View {
         if !item.isDone, let s = item.currentSuggestion {
             InboxSuggestionCard(item: item, suggestion: s, model: model, edit: edit)
                 .id(s.version)
-        } else if let notice = model.notice {
-            Label(notice, systemImage: Theme.Icon.info).font(Theme.Font.captionMedium).foregroundStyle(Theme.caution).lineLimit(1)
+        } else if let banner = Self.fallbackBanner(for: item, error: model.error, notice: model.notice) {
+            switch banner {
+            case .error(let error):
+                Label(error, systemImage: Theme.Icon.error)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.danger)
+                    .accessibilityIdentifier("inbox.suggestion.error")
+            case .notice(let notice):
+                Label(notice, systemImage: Theme.Icon.info)
+                    .font(Theme.Font.captionMedium)
+                    .foregroundStyle(Theme.caution)
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -435,7 +463,7 @@ struct InboxSuggestionCard: View {
                     .font(Theme.Font.labelStrong).foregroundStyle(Theme.ai).lineLimit(1)
                 Spacer(minLength: 0)
                 if let at = s.at {
-                    Text(LarkTime.short(at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                    Text(WhenText.text(of: at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
             }
             if let notice = model.notice {
@@ -693,10 +721,14 @@ struct InboxSuggestionEditor: View {
     }
 
     /// Done, or the suggestion moved on (the card says 「建议已更新」 and shows the new one): the editor closes. A failure
-    /// keeps it open with the words, to try again.
-    private static func closes(_ o: InboxSuggestionOutcome) -> Bool {
-        if case .failed = o { return false }
-        return true
+    /// keeps it open with the words, to try again, unless the hub's item already cleared the suggestion or filed it.
+    internal static func closes(_ o: InboxSuggestionOutcome) -> Bool {
+        switch o {
+        case .done, .stale: return true
+        case .failed(_, let item):
+            guard let item else { return false }
+            return item.isDone || item.currentSuggestion == nil
+        }
     }
 }
 
@@ -911,7 +943,13 @@ struct InboxChainSection: View {
                 label() // not in the inbox any more
             }
         case .todo(let id):
-            Button { todo = TodoDetailRoute(id: id) } label: { label() }.buttonStyle(.plain)
+            Button {
+                // To-dos split (#24893): on its own side of the To-dos place, else its detail over the Inbox
+                #if os(iOS)
+                if TodosSplit.openTodo(id) { return }
+                #endif
+                todo = TodoDetailRoute(id: id)
+            } label: { label() }.buttonStyle(.plain)
                 .accessibilityIdentifier("inbox.chain.todo")
         case .inline:
             Button { toggle(e) } label: { label() }.buttonStyle(.plain)
@@ -1018,7 +1056,7 @@ struct InboxRelatedSection: View {
     static func session(_ key: SessionKey, manager: Bool, owner: String?, model: AppModel, push: ((InboxChatRoute) -> Void)? = nil) {
         if let push {
             push(InboxChatRoute(key: model.inHub(key), manager: owner))
-        } else if manager && model.session(key) == nil {
+        } else if manager {
             model.openAssistantConversation(model.inHub(key), manager: owner)
         } else {
             model.open(key)
@@ -1187,6 +1225,9 @@ struct InboxEventPage: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .accessibilityIdentifier("inbox.detail.meta")
+            if let threadChip = InboxTaskProgressPresentation.threadStateChip(for: item.connector?.parsedThreadState) {
+                Chip(text: threadChip.text, look: threadChip.look, compact: true)
+            }
             Spacer(minLength: 0)
             NavigationLink(value: InboxSourceRoute(item: item, position: nil, uid: nil)) {
                 Label("View original", systemImage: Theme.Icon.openDocument).font(Theme.Font.captionMedium).lineLimit(1).fixedSize()

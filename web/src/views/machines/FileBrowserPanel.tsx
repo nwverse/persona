@@ -3,7 +3,7 @@
 // lightweight UTF-8 editor with mtime+SHA-256 CAS & pre-save unified diff confirmation,
 // sensitive-file warnings, create/rename/move/safe-delete, log tail, streaming download & upload.
 // Strictly human-facing Web UI only — zero AI MCP tools, kept inside the lazy chunk.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { currentLanguage, formatDate, t } from "../../i18n";
 import { api, ApiError, enc, errorText, getToken, isAbort } from "../../lib/api";
 import { BASE } from "../../lib/base";
@@ -20,6 +20,7 @@ import type { Machine } from "../../lib/types";
 import { MachineTool, type MachineToolProps } from "./MachinePicker";
 import { Button, cx, IconButton, Loading, Menu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { onSegmentKey } from "../../ui/Segmented";
 import {
   classifySensitivePathClient,
   computeLineDiff,
@@ -30,6 +31,9 @@ import {
 } from "./fileDiff";
 import { classifyMachineFilePreview, isLikelyMediaFileName } from "./fileMedia";
 import { MachineFileMediaPreview } from "./MachineFileMediaPreview";
+import { FILE_ARCHIVE_FEATURE, isArchiveFile } from "../session/files/archive";
+
+const LazyArchiveView = lazy(() => import("../session/files/ArchiveView").then((m) => ({ default: m.ArchiveView })));
 
 export interface MachineFileRoot {
   id: string;
@@ -949,6 +953,14 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     : null;
   const downloadPath = activeFile?.path ?? selectedEntry?.path ?? "";
   const downloadName = activeFile?.name ?? selectedEntry?.name ?? "";
+  const activeArchive = Boolean(
+    mode === "preview" &&
+    activeBinary &&
+    !activeMediaKind &&
+    downloadPath &&
+    hubHas(features, FILE_ARCHIVE_FEATURE) &&
+    isArchiveFile(downloadName, activeFile?.mime),
+  );
   const canEdit = Boolean(
     mode === "preview" &&
     preview &&
@@ -1620,12 +1632,15 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     {!activeMediaKind && (
-                      <div className="flex items-center rounded-control bg-inset p-0.5 shadow-hairline" role="tablist">
+                      // how the file is shown, picked in a radio group (#24539: not a tab bar)
+                      <div className="flex items-center rounded-control bg-inset p-0.5 shadow-hairline" role="radiogroup" aria-label={t("machines-files.mode_label")}>
                         <button
                           type="button"
-                          role="tab"
-                          aria-selected={mode === "preview"}
+                          role="radio"
+                          aria-checked={mode === "preview"}
+                          tabIndex={mode === "preview" ? 0 : -1}
                           onClick={() => switchMode("preview")}
+                          onKeyDown={(e) => onSegmentKey(e, 0, 2, (j) => switchMode(j ? "tail" : "preview"))}
                           className={cx(
                             "rounded-chip px-2 py-1 text-xs transition-colors",
                             mode === "preview" ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink",
@@ -1635,9 +1650,11 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                         </button>
                         <button
                           type="button"
-                          role="tab"
-                          aria-selected={mode === "tail"}
+                          role="radio"
+                          aria-checked={mode === "tail"}
+                          tabIndex={mode === "tail" ? 0 : -1}
                           onClick={() => switchMode("tail")}
+                          onKeyDown={(e) => onSegmentKey(e, 1, 2, (j) => switchMode(j ? "tail" : "preview"))}
                           className={cx(
                             "rounded-chip px-2 py-1 text-xs transition-colors",
                             mode === "tail" ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink",
@@ -1793,6 +1810,53 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                     formatSize={formatSize}
                     resolveDownloadURL={resolveMachineDownloadURL}
                   />
+                ) : activeArchive && activeFile && downloadPath ? (
+                  <div className="flex min-h-[24rem] max-h-[38rem] flex-col">
+                    <Suspense fallback={<div className="flex h-56 items-center justify-center"><Loading /></div>}>
+                      <LazyArchiveView
+                        key={`${machine.id}:${downloadPath}:${activeFile.revision}`}
+                        mid={machine.id}
+                        file={{
+                          path: downloadPath,
+                          name: downloadName,
+                          size: activeFile.size ?? selectedEntry.size,
+                          mime: activeFile.mime || "",
+                          truncated: false,
+                          is_dir: false,
+                          stream: true,
+                          revision: activeFile.revision,
+                        }}
+                        onDownload={() => {
+                          const a = document.createElement("a");
+                          a.href = machineFileDownloadURL(machine.id, downloadPath);
+                          a.download = downloadName;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                        }}
+                        fallback={
+                          <div className="flex flex-col items-center justify-center gap-3 p-8 text-center" data-testid="binary-refusal">
+                            <Icon name="warning" size={22} className="text-orange" />
+                            <h4 className="text-sm font-semibold text-ink">{t("machines-files.binary_title")}</h4>
+                            <p className="max-w-md text-xs text-ink-2">
+                              {t("machines-files.binary_body", {
+                                mime: activeFile?.mime || "application/octet-stream",
+                                size: formatSize(activeFile?.size ?? selectedEntry.size),
+                              })}
+                            </p>
+                            <a
+                              href={machineFileDownloadURL(machine.id, downloadPath)}
+                              download={downloadName}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-control bg-ink px-3 text-xs font-medium text-surface transition-opacity hover:opacity-90"
+                            >
+                              <Icon name="download" size={13} />
+                              {t("machines-files.download")}
+                            </a>
+                          </div>
+                        }
+                      />
+                    </Suspense>
+                  </div>
                 ) : activeBinary ? (
                   <div className="flex flex-col items-center justify-center gap-3 p-8 text-center" data-testid="binary-refusal">
                     <Icon name="warning" size={22} className="text-orange" />

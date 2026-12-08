@@ -18,6 +18,7 @@ from them instead of being written once per platform:
 | `assistant_data.schema.json` | **Plugin-side.** The assistant content an extension writes in its data directory (`docs/extensions/extensions.md` "Assistant content from the data directory"): `assistant.data_status`, what the assistant reads now of the calling extension's data contributions |
 | `machines.schema.json` | **Plugin-side.** Requesting one-time computer pairing links and reading computer status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`) |
 | `browser.schema.json` | **Plugin-side.** Cross-machine browser automation via pluggable `BrowserBackend` (#12866): `browser.machines` and `browser.run` (`browser.run`) |
+| `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only) |
 | `models.schema.json` | **Plugin-side.** Calling a model through the hub (`docs/extensions/extensions.md` "Model calls"): `model.complete` with the permission `models` |
 | `transcription.schema.json` | **Plugin-side.** An extension's own audio turned into text with the transcription the owner chose (`docs/extensions/extensions.md` "Transcription for extensions"): `transcription.start`, `transcription.audio`, `transcription.finish`, `transcription.cancel` with the permission `transcription` |
 | `storage.schema.json` | **Plugin-side.** Default-deny installation-owned business storage (#1187): CAS/atomic transactions, bounded request receipts and queues, and opaque chunked blobs; manager-owned authentication/retention/restore are not guest RPC methods. See `docs/extensions/extensions.md` ("Installation-owned business storage") |
@@ -357,8 +358,8 @@ bundle together, so a new extension does not get old types.
 
 ## Assistant cards (#2018)
 
-They still use View and Component, adding `View.fallback` / `pages`, `Action.reply` / `open` / `pop`, `Push.page`
-and the `html` component. `AssistantView` is a live card with an owner and a version; `ViewAction` is a stored
+They still use View and Component, adding `View.fallback` / `pages` / `counts` / `needs_look`, `Action.reply` / `open` / `pop`,
+`Push.page` and the `html` component. `AssistantView` is a live card with an owner and a version; `ViewAction` is a stored
 submission (pending / sent / failed). The full spec is in [Assistant rich UI](../../docs/assistant/assistant-views.md).
 
 - `wire.ParseAssistantView` checks the raw JSON, takes the one-component shorthand with a fallback, and limits it to
@@ -366,6 +367,12 @@ submission (pending / sent / failed). The full spec is in [Assistant rich UI](..
   rules for actions and pages.
 - A root fallback is required; at most 8 named pages, and a detail page cannot nest pages. Every action id is unique
   in the card, `push.page` refers to a root page, and assistant forms cannot have `secret`.
+- `counts` (#23000) are at most four `ViewCount`s (`label`, `count`, a named `color`) on the card's root, never a detail
+  page: the hub's own words for what a folded card (a pinned card's bar) shows beside its title. A client draws them as
+  they come and never counts the card's rows itself.
+- `needs_look` (#23246) on the card's root, never a detail page, says the card still needs the owner's look: the hub
+  sets it and clears it (an app sends the card action `opened` when the owner opens the card), so every device shows the
+  same; a client only reads it.
 - `wire.StripAssistantFields` is for extensions' Fit: it takes out the assistant's fields, actions and html, leaving
   extensions' existing id / push.ui / state behavior as it was.
 - html's `x-since: 4` lets older renderers recognize it; this stage **does not raise extensions' ui_version (still

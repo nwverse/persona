@@ -703,6 +703,9 @@ func (n *Node) secretStartProblem(kind, launcher, resume, ticket string) error {
 func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) string) string {
 	rest := strings.TrimPrefix(line, n.launcherCommandQ(launcher, q))
 	wrap := q(n.bin) + " launch --ticket " + q(ticket) + " "
+	if runtime.GOOS == "windows" {
+		wrap = "& " + powerShellQuote(n.bin) + " launch --ticket " + powerShellQuote(ticket) + " "
+	}
 	sl, _ := n.secretLaunchOf(launcher)
 	switch {
 	case sl.managed:
@@ -714,6 +717,9 @@ func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) st
 	}
 	word := "claude" // plain claude, with the start directory it may carry in front (launcherCommandQ)
 	if d := n.claudeStartDir.Load(); d != nil && *d != "" {
+		if runtime.GOOS == "windows" {
+			return localEnvironment("CLAUDE_CONFIG_DIR", *d, wrap+"-- "+word+rest)
+		}
 		return "CLAUDE_CONFIG_DIR=" + shellDirQ(*d, q) + " " + wrap + "-- " + word + rest
 	}
 	return wrap + "-- " + word + rest
@@ -739,17 +745,18 @@ func (n *Node) capabilities() []string {
 	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
 		capabilities = append(capabilities, nodeproto.NodeResume)
 	}
+	if n.residentPending() { // serving itself where a resident node is installed: it moves there (attach_watch.go)
+		capabilities = append(capabilities, nodeproto.ResidentPending)
+	}
 	if n.updateManagedBy() == proto.UpdateManagedByPersonaLinkApp {
 		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
 	}
-	// Only with PERSONA_NODE_RUNNER_HOST=1 on a resident node (runner_handover.go): off, nothing changes.
-	if n.announcesRunners() {
-		capabilities = append(capabilities, nodeproto.NodeRunner)
-	}
-	// A node that hands its sessions over at an update's exit says so twice: node_hot_update_v1 for managers that
-	// count runners, session_host_v1 for those that verify node.info.handover (devices/deploy_rpc.go).
+	// A resident node that hands its sessions over at an update's exit announces session_host_v1, and reports
+	// node.info.handover for the hub's verified deployment (devices/deploy_rpc.go). The legacy node_runner_v1 and
+	// node_hot_update_v1 names are no longer announced by the current node; they remain reserved wire identifiers for
+	// older nodes and the hub's retained legacy deployment path.
 	if n.announcesHotUpdate() {
-		capabilities = append(capabilities, nodeproto.NodeHotUpdate, nodeproto.SessionHost)
+		capabilities = append(capabilities, nodeproto.SessionHost)
 	}
 	return capabilities
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -26,6 +27,9 @@ const (
 	maxFormQuestions            = 6     // more questions than this are answered in the app (keeps the form under ~200 components)
 	maxFormOptions              = 20    // options shown per question
 	maxQuestionRunes            = 600   // runes of one question's text
+	maxQuestionBodyJSONBytes    = 1200  // serialized text budget per question preview
+	maxQuestionBodiesJSONBytes  = 3600  // serialized text budget across the form
+	maxContextFallbackRunes     = 800   // reserve room in the card for the question and its options
 	maxOptionDescRunes          = 150   // runes of one option's description
 	maxOptionDescBudget         = 800   // runes of all option descriptions of one question
 	maxDialogRunes              = 2000  // runes of a screen dialog's detail and question
@@ -40,10 +44,27 @@ const (
 	maxAnsweredQuestions        = 3     // questions shown on an answered card
 	maxAnsweredQRunes           = 150   // runes per question on an answered card
 	maxCardJSONBytes            = 24000 // serialized size above which safeCard falls back (Feishu rejects ~30 KB)
+	maxReviewReportRunes        = 4000  // runes of an independent code review shown on its card
+	sessionReviewTool           = "persona_session_review"
 )
 
 // interactionCard is the card asking ix, with the app's choices; v is what the core says of it (Host.AskView).
 func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView) *botcard.Card {
+	c := interactionCardBody(l, ix, v)
+	if ix.Delegate != nil {
+		for i, link := range ix.Delegate.Links {
+			if i >= 4 {
+				break
+			}
+			if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(link.URL)); ok {
+				c.AppendToLinks(botcard.LinkBtn(clip(strings.Join(strings.Fields(link.Label), " "), 60), u))
+			}
+		}
+	}
+	return c
+}
+
+func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView) *botcard.Card {
 	place, secondary := feishuAgentPlace(v)
 	place = ixTaskPlace(v, place)
 	where := botcard.EscapeMarkdown(place)
@@ -64,10 +85,16 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 		botcard.MenuItem{Label: i18n.T(l, "assistant-feishu_cards.dismiss"), Value: map[string]any{"dismiss": "1"}})
 	switch ix.Kind {
 	case proto.IxQuestion:
+		if ix.ToolName == sessionReviewTool && len(ix.Questions) == 1 {
+			return sessionReviewCard(l, ix, v, open, val)
+		}
 		c := ixCard(l, v, "assistant-feishu_cards.tag_question", i18n.T(l, "assistant-feishu_cards.question_summary", i18n.Args{"question": firstQuestion(ix)}))
+		if fallback := wire.ContextViewFallback(ix.ContextView); fallback != "" {
+			c.Markdown(botcard.EscapeMarkdown(clip(fallback, maxContextFallbackRunes)))
+		}
 		if len(ix.Questions) == 1 && !ix.Questions[0].MultiSelect && len(ix.Questions[0].Options) <= 4 {
 			q := ix.Questions[0]
-			c.Markdown(questionText(l, q))
+			c.Body.Elements = append(c.Body.Elements, questionBlocks(l, q, maxQuestionBodyJSONBytes)...)
 			var bs []botcard.Button
 			submit := botcard.Primary // the card's one primary: the recommended option, else the written answer
 			for _, o := range q.Options {
@@ -96,7 +123,7 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 		} else {
 			var fields []any
 			for i, q := range ix.Questions {
-				fields = append(fields, botcard.MarkdownBlock(questionText(l, q)))
+				fields = append(fields, questionBlocks(l, q, min(maxQuestionBodyJSONBytes, maxQuestionBodiesJSONBytes/len(ix.Questions)))...)
 				var opts []botcard.Option
 				for j, o := range q.Options {
 					if j >= maxFormOptions {
@@ -234,6 +261,63 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 		return safeCard(l, elicitationCard(l, ix, v, open), open)
 	}
 	return safeCard(l, botcard.NewCard(where, botcard.Grey, "").Subtitle(secondary).Buttons(open), open)
+}
+
+func sessionReviewKindPrefix(l i18n.Lang, kind proto.ReviewKind) string {
+	switch kind {
+	case proto.ReviewKindPlan:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_plan")
+	case proto.ReviewKindDecision:
+		return i18n.T(l, "assistant-feishu_cards.review_kind_decision")
+	default:
+		return ""
+	}
+}
+
+// sessionReviewCard renders an independent review card as pure Markdown + 2 action buttons (no Form, table, or
+// collapsible nesting), reusing the existing single-question button callback protocol.
+func sessionReviewCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, open botcard.Button, val func(map[string]any) map[string]any) *botcard.Card {
+	summary := strings.TrimSpace(ix.Summary)
+	if summary == "" {
+		summary = firstLine(firstQuestion(ix))
+	}
+	if summary == "" {
+		summary = i18n.T(l, "assistant-feishu_cards.tag_question")
+	}
+	if prefix := sessionReviewKindPrefix(l, ix.ReviewKind); prefix != "" && !strings.HasPrefix(summary, prefix) {
+		summary = prefix + " · " + summary
+	}
+	c := ixCard(l, v, "assistant-feishu_cards.tag_question", summary)
+	var q proto.Question
+	if len(ix.Questions) > 0 {
+		q = ix.Questions[0]
+	}
+	if report := strings.TrimSpace(ix.ReviewReport); report != "" {
+		body := botcard.CardMarkdown(textfmt.ClipMarkdown(report, maxReviewReportRunes))
+		if strings.TrimSpace(ix.Summary) != "" {
+			c.Markdown("**" + botcard.EscapeMarkdown(summary) + "**\n\n" + body)
+		} else {
+			c.Markdown(body)
+		}
+	} else if qText := strings.TrimSpace(q.Question); qText != "" {
+		c.Markdown(botcard.CardMarkdown(textfmt.ClipMarkdown(qText, maxReviewReportRunes)))
+	}
+	var bs []botcard.Button
+	for _, o := range q.Options {
+		if len(bs) >= 2 {
+			break
+		}
+		style := botcard.Primary
+		if o.Action == proto.QuestionOptionDefer {
+			style = botcard.Default
+		}
+		bs = append(bs, botcard.Btn(clip(o.Label, 30), style, val(map[string]any{"q": "0", "v": o.Label})))
+	}
+	if len(bs) > 0 {
+		c.Buttons(bs...)
+	}
+	c.AppendToLinks(open)
+	return safeCard(l, c, open)
 }
 
 // isProsePermission reports whether an IxPermission card carries natural-language outbound content
@@ -637,12 +721,20 @@ func firstQuestion(ix proto.Interaction) string {
 	return ""
 }
 
-func questionText(l i18n.Lang, q proto.Question) string {
+func questionBlocks(l i18n.Lang, q proto.Question, bodyBudget int) []any {
 	s := ""
 	if q.Header != "" {
 		s = "**" + botcard.EscapeMarkdown(clip(q.Header, 60)) + "**\n"
 	}
 	s += botcard.EscapeMarkdown(clip(q.Question, maxQuestionRunes))
+	var blocks []any
+	if body := questionBodyText(q, bodyBudget); body != "" {
+		blocks = append(blocks, botcard.MarkdownBlock(s), map[string]any{
+			"tag":  "div",
+			"text": map[string]any{"tag": "plain_text", "content": body},
+		})
+		s = ""
+	}
 	descBudget := maxOptionDescBudget
 	clippedOptions := 0
 	for i, o := range q.Options {
@@ -662,7 +754,26 @@ func questionText(l i18n.Lang, q proto.Question) string {
 	if clippedOptions > 0 {
 		s += i18n.T(l, "assistant-feishu_cards.clipped")
 	}
-	return s
+	if len(blocks) > 0 {
+		s = strings.TrimPrefix(s, "\n")
+	}
+	if s != "" {
+		blocks = append(blocks, botcard.MarkdownBlock(s))
+	}
+	return blocks
+}
+
+// Feishu receives a plain-text excerpt so the preview cannot create mentions, links or media in a decision card.
+func questionBodyText(q proto.Question, budget int) string {
+	body := strings.TrimSpace(q.Body)
+	if q.BodyFormat == "markdown" {
+		body = textfmt.PlainDisplayMarkdown(body)
+	}
+	if body = textfmt.ClipBytes(body, budget); jsonCost(body) > budget {
+		// A byte may need at most six bytes of JSON escaping.
+		body = textfmt.ClipBytes(body, budget/6)
+	}
+	return body
 }
 
 // ixKindTags are the tags that say what an interaction's card is.
@@ -706,6 +817,10 @@ func answeredCardOf(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, 
 	var asked []string
 	switch ix.Kind {
 	case proto.IxQuestion:
+		if ix.ToolName == sessionReviewTool && strings.TrimSpace(ix.Summary) != "" {
+			asked = append(asked, botcard.EscapeMarkdown(clip(oneLine(ix.Summary), maxAnsweredQRunes)))
+			break
+		}
 		qs := ix.Questions
 		more := 0
 		if len(qs) > maxAnsweredQuestions {

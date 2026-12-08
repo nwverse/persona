@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/titleguard"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -18,6 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+var (
+	stripTitleThinking       = titleguard.StripThinking
+	firstTitleLine           = titleguard.FirstLine
+	titleReplyIsThinkingLeak = titleguard.ReplyIsThinkingLeak
 )
 
 // Assistant conversations are titled "MMDD | kind | topic" (docs/assistant/assistant.md "Chat titles", the user's ask on 2026-11-01):
@@ -71,13 +79,13 @@ const maxTitleRefinementTurn = 3
 
 // Who named a conversation.
 const (
-	titlePending = "pending" // started by the hub, named when its first turn ends
-	titleAuto    = "auto"
-	titleByTask  = "task"
-	titleByInbox = "inbox" // the inbox's AI twin: "inbox | the item's title"
+	titlePending = conversationhistory.TitlePending // started by the hub, named when its first turn ends
+	titleAuto    = conversationhistory.TitleAuto
+	titleByTask  = conversationhistory.TitleByTask
+	titleByInbox = conversationhistory.TitleByInbox // the inbox's AI twin: "inbox | the item's title"
 	titleByUser  = "user"
 	// The assistant renamed it (conversation_rename): not replaced by the automatic title, the user's rename wins.
-	titleByAssistant = "assistant"
+	titleByAssistant = conversationhistory.TitleByAssistant
 	// An extension named a conversation the hub never noted (titleHinted): shown until someone renames it.
 	titleByExtension = "extension"
 )
@@ -651,7 +659,7 @@ func (s *Service) makeTitle(ctx context.Context, started time.Time, input prompt
 	max, room := titleTopicMax(locale), titleMaxTokens
 	input.SessionTitle = prompts.SessionTitle{Language: answerLanguage(locale), TopicMax: max}
 	system := prompts.RenderSessionTitle(input.SessionTitle)
-	model := s.purposeModel("assistant.title")
+	model := s.models().PurposeModel("assistant.title")
 	var failed, cut, misformed bool // each once
 	for {
 		cctx, cancel := context.WithTimeout(ctx, titleCallTimeout)

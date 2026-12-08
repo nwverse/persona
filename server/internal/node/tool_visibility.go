@@ -207,10 +207,7 @@ func (n *Node) visibilityEpochLocked() (uint64, bool) {
 }
 
 func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwire.MCPToolsQuery {
-	session := params.SessionID.String()
-	if params.ToolSet == "" && session != "" && n.assistantOrigin(session) == originAside {
-		// A side chat lists its read-only tools (assistant_aside.go) whichever agent runs it, before the manager's
-		// origin book may know it.
+	if params.ToolSet == "" && params.SessionID != "" && n.assistantOrigin(params.SessionID.String()) == originAside {
 		params.ToolSet = asideToolSet
 	}
 	return params
@@ -262,7 +259,7 @@ func (n *Node) prewarmMCPDiscovery(session string, assistant bool) {
 	if assistant {
 		session = n.canonicalAssistantSession(session)
 	}
-	if session == "" || n.guestOf(session) != nil {
+	if isGuest, _, _, _, _ := n.guestSessionInfoFast(session, ""); session == "" || isGuest {
 		return
 	}
 	params := n.normalizeMCPQuery(assistantwire.MCPToolsQuery{

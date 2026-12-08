@@ -35,6 +35,10 @@ export interface CardDraft {
   stack: string[];
   /** UI v14 client-local reactive DataModel overrides (never synced to hub until explicit reply submit). */
   model?: Record<string, unknown>;
+  /** Overrides for named pages that declare their own model. */
+  pageModels?: Record<string, Record<string, unknown>>;
+  /** The authoritative card version the model overrides belong to; a view_update starts from its new model. */
+  modelVersion?: number;
   /** A submit under way or failed, kept for "Retry" with the same client_msg_id. */
   sending?: Sending;
   /** The last thing that went wrong, shown on the card. */

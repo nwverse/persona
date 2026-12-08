@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -81,6 +82,12 @@ func codexShell(launcher string) string { return codexShellWith(launcher, "app-s
 // codexShellWith is codexShell for another subcommand of the launcher's codex (`debug models`,
 // assistant_fallback_window.go).
 func codexShellWith(launcher, sub string) string {
+	if runtime.GOOS == "windows" {
+		if sub != "" {
+			return powerShellCodexPrelude + launcher + " " + sub
+		}
+		return powerShellCodexPrelude + launcher
+	}
 	return `__persona_args=("$@")
 function __persona_codex {
   if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
@@ -108,6 +115,28 @@ func (n *Node) spawnCodex(id, cwd, launcher string, resume, spare bool, options 
 // codexAssistantCommand is the command that runs the Codex assistant's app-server with launcher in shell.
 func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exec.Cmd {
 	env := identity.Environment(withoutEnv(os.Environ(), []string{categoriesEnv}), "PERSONA_ASSISTANT=1")
+	if runtime.GOOS == "windows" {
+		command := n.launcherForScript(launcher) + " app-server"
+		if provider, ok := n.managedLauncher(launcher); ok && provider.AgentType() == "codex" {
+			catalog, _ := n.codexCatalogFor(provider)
+			managed := managedEnv(provider)
+			prefix := launchArgv("codex", nil, provider.Args, launcherDefaultEffort(provider), provider.Model, managed, catalog)
+			args = append(append(prefix[1:], args...), "app-server")
+			env = identity.Environment(withoutEnv(env, envClearFor(provider)), managed...)
+			command = "& 'codex'"
+			env = append(env, powerShellManagedEnvironment(managed))
+		}
+		line := command + localShellArgs(args)
+		if launcher == "codex" {
+			line = powerShellCodexCommand(command, args)
+		}
+		if provider, ok := n.managedLauncher(launcher); ok && provider.AgentType() == "codex" {
+			line = powerShellCodexCommand(command, args)
+		}
+		cmd := exec.Command(shell, "-NoLogo", "-NonInteractive", "-Command", powerShellProcessScript(line))
+		cmd.Env = withOpGuardEnv(env, n.dir)
+		return cmd
+	}
 	var script string
 	if provider, ok := n.managedLauncher(launcher); ok && provider.AgentType() == "codex" {
 		catalog, _ := n.codexCatalogFor(provider)
@@ -135,6 +164,7 @@ func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exe
 	} else {
 		script = codexShell(n.launcherForScript(launcher))
 	}
+
 	cmd := exec.Command(shell, append([]string{shellFlag(shell), script, "persona"}, args...)...)
 	cmd.Env = withOpGuardEnv(env, n.dir)
 	return cmd
@@ -210,18 +240,16 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 			releaseGates()
 		}
 	}()
-	// With runner hosting on, the app-server runs in a runner named by its process key (sessionhost_codex.go): it
-	// outlives this node process, and a hot update hands it to the next one instead of stopping it.
+	// The app-server runs in a runner named by its process key (sessionhost_codex.go): it outlives this node
+	// process, and a hot update hands it to the next one instead of stopping it.
 	var runner *runnerProcess
 	var proc atomic.Pointer[assistantProc]
-	if runnerHostingEnabled() {
-		if runner, err = n.prepareCodexRunner(key, agent); err != nil {
-			return nil, err
-		}
-		defer runner.abort()
-		runner.retire = codexRunnerRetire(n.dir, &proc)
-		gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
+	if runner, err = n.prepareCodexRunner(key, agent); err != nil {
+		return nil, err
 	}
+	defer runner.abort()
+	runner.retire = codexRunnerRetire(n.dir, &proc)
+	gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
@@ -229,31 +257,15 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	instructions := instructionsDigest(cwd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
-	wait := cmd.Wait
-	if runner != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = runner.start(ctx, noderunner.CommandSpec(cmd))
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("start %s: %w", launcher, err)
-		}
-		stdin, stdout, stderr = runner, runner.stdout, runner.stderr
-		cmd.Process, _ = os.FindProcess(runner.childPID)
-		wait = runner.wait
-	} else {
-		if stdin, err = cmd.StdinPipe(); err != nil {
-			return nil, err
-		}
-		if stdout, err = cmd.StdoutPipe(); err != nil {
-			return nil, err
-		}
-		if stderr, err = cmd.StderrPipe(); err != nil {
-			return nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			return nil, fmt.Errorf("start %s: %w", launcher, err)
-		}
+	wait := runner.wait
+	launchCtx, launchCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err = runner.start(launchCtx, noderunner.CommandSpec(cmd)); err != nil {
+		launchCancel()
+		return nil, fmt.Errorf("start %s: %w", launcher, err)
 	}
+	launchCancel()
+	stdin, stdout, stderr = runner, runner.stdout, runner.stderr
+	cmd.Process, _ = os.FindProcess(runner.childPID)
 	started = true
 	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
 		stderrDone: make(chan struct{}),

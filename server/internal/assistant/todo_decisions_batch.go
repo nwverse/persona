@@ -188,6 +188,9 @@ func (s *Service) resolveBatchDecisionItem(ctx context.Context, item batchDecisi
 }
 
 func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionItem, guard batchDecisionGuard) error {
+	// Every item in an owner-facing batch confirmation is an explicit answer, whether it chooses an option or writes
+	// a reply. Mark both branches here; the text path also marks itself for non-batch callers (#24559).
+	ctx = withOwnerDecisionAnswer(ctx)
 	id := item.TodoID
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
@@ -253,7 +256,7 @@ func batchDecisionErrStatus(err error) int {
 }
 
 func (s *Service) batchDecisionErrText(ctx context.Context, err error) string {
-	return i18n.Localize(err, s.requestCtxLang(ctx))
+	return i18n.Localize(err, s.models().RequestCtxLang(ctx))
 }
 
 type pendingDecisionEntry struct {
@@ -263,7 +266,8 @@ type pendingDecisionEntry struct {
 }
 
 func batchDecisionCandidate(todo Todo, ask *todoAsk) bool {
-	return todo.DoneAt == nil && ask != nil && ask.Outcome == outcomeDecide && len(ask.Questions) == 0 &&
+	// A blocked round (#25490) waits for its own answer to be sent again, not for a pick among its options.
+	return todo.DoneAt == nil && ask != nil && ask.Outcome == outcomeDecide && len(ask.Questions) == 0 && ask.Delivery == "" &&
 		slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })
 }
 

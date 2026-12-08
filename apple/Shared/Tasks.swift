@@ -13,6 +13,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var cwd: String
     var launcher: String?
     var model: String?
+    var effort: String?
     var permission: String?
     /// Claude Code's ultracode for this task (#12): the assistant's choice; on start, true / false replaces it and left
     /// out keeps it (PlanUltracode.swift).
@@ -53,20 +54,22 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var dispatch: Dispatch?
 
     enum CodingKeys: String, CodingKey {
-        case title, prompt, machine, cwd, launcher, model, permission, ultracode, readonly, why, error, queue, brief, schedule, dispatch
+        case title, prompt, machine, cwd, launcher, model, effort, permission, ultracode, readonly, why, error, queue, brief, schedule, dispatch
         case todoID = "todo_id", scheduleTitle = "schedule_title", tier, continues, errorCode = "error_code", errorArgs = "error_args", retryWith = "retry_with"
     }
 
     init(title: String, prompt: String, machine: String, cwd: String, launcher: String? = nil, model: String? = nil,
          permission: String? = nil, ultracode: Bool? = nil, readonly: Bool? = nil, why: String? = nil, todoID: String? = nil,
          error: String? = nil, errorCode: String? = nil, errorArgs: [String: String]? = nil, retryWith: [String]? = nil,
-         brief: TaskBrief? = nil, schedule: String? = nil, scheduleTitle: String? = nil, tier: String? = nil) {
+         brief: TaskBrief? = nil, schedule: String? = nil, scheduleTitle: String? = nil, tier: String? = nil,
+         effort: String? = nil) {
         self.title = title
         self.prompt = prompt
         self.machine = machine
         self.cwd = cwd
         self.launcher = launcher
         self.model = model
+        self.effort = effort
         self.permission = permission
         self.ultracode = ultracode
         self.readonly = readonly
@@ -90,6 +93,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         cwd = try c.decode(String.self, forKey: .cwd)
         launcher = try c.decodeIfPresent(String.self, forKey: .launcher)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
         permission = try c.decodeIfPresent(String.self, forKey: .permission)
         ultracode = try c.decodeIfPresent(Bool.self, forKey: .ultracode)
         readonly = try c.decodeIfPresent(Bool.self, forKey: .readonly)
@@ -116,6 +120,7 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
         try c.encode(cwd, forKey: .cwd)
         try c.encodeIfPresent(launcher, forKey: .launcher)
         try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
         try c.encodeIfPresent(permission, forKey: .permission)
         try c.encodeIfPresent(ultracode, forKey: .ultracode)
         try c.encodeIfPresent(readonly, forKey: .readonly)
@@ -129,6 +134,21 @@ nonisolated struct PlanTask: Codable, Hashable, Sendable {
     var isReadOnly: Bool { readonly ?? false }
     /// The directory's last part, which is how the user names a project.
     var project: String { (cwd as NSString).lastPathComponent }
+
+    /// Canonical draft task projection for Second Opinion hashing and `draft_tasks` payloads.
+    var secondOpinionDraftTask: SecondOpinionDraftTask {
+        SecondOpinionDraftTask(
+            title: title,
+            prompt: prompt,
+            machine: machine,
+            cwd: cwd,
+            launcher: launcher,
+            model: model,
+            effort: effort,
+            permission: permission,
+            readonly: isReadOnly
+        )
+    }
 }
 
 nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
@@ -428,6 +448,20 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// A per-card decision; it does not file the Inbox item or stop the task's Agent.
     var dismissedAt: Date? { string("dismissed_at").flatMap(JSON.parseDate) }
     var dismissalID: String? { string("dismissal_id") }
+    /// `message`, `inbox_suggestion`: the card's class and its secondary actions as the hub declares them (#24198,
+    /// `CardActions`); nil from a hub before it, and for one in a shape this build cannot read.
+    /// Read off the body as it is (no decoder in a card's `body`, docs/apple/performance.md P4), as `PendingCard` decodes
+    /// it: a value of another shape is left out.
+    var pendingCard: PendingCard? {
+        guard case .object(let o)? = body, let card = o["card"]?.object else { return nil }
+        let actions = card["actions"]?.array.map { list in
+            list.map { v in
+                PendingCardAction(key: v.object?["key"]?.string.map(PendingCardActionKey.init(rawValue:)) ?? .unknown(""),
+                                  disabled: v.object?["disabled"]?.bool)
+            }
+        }
+        return PendingCard(cardClass: card["card_class"]?.string.map(PendingCardClass.init(rawValue:)), actions: actions)
+    }
 
     /// `review`: the supervisor's verdict (accepted / rework / needs_user / cancelled), the rework round, its note.
     var verdict: String? { string("verdict") }
@@ -554,7 +588,28 @@ nonisolated struct AnsweredItem: Hashable, Sendable {
 
 /// The Today card's content (docs/protocol/protocol.md「Tasks and the chat feed」, kind `today`), built by the hub.
 nonisolated struct TodayBody: Codable, Hashable, Sendable {
-    nonisolated struct TaskRef: Codable, Hashable, Sendable { var id: String; var title: String }
+    /// A task the card lists. `at` (#25119): when it got where the card lists it (done: when it finished; pending_review:
+    /// when it began waiting for review; waiting: when its Agent began waiting on the owner); nil on a card made before it.
+    nonisolated struct TaskRef: Codable, Hashable, Sendable {
+        var id: String
+        var title: String
+        var at: Date?
+
+        enum CodingKeys: String, CodingKey { case id, title, at }
+
+        init(id: String, title: String, at: Date? = nil) {
+            self.id = id
+            self.title = title
+            self.at = at
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+            at = ((try? c.decodeIfPresent(String.self, forKey: .at)) ?? nil).flatMap(JSON.parseDate)
+        }
+    }
     nonisolated struct Meeting: Codable, Hashable, Sendable { var start: Date; var end: Date; var title: String }
     nonisolated struct Chat: Codable, Hashable, Sendable { var name: String; var unread: Int?; var preview: String? }
     /// One thing that did not go through overnight (#4124): `task`, a dispatched task whose agent did not start (`id` its
@@ -572,6 +627,8 @@ nonisolated struct TodayBody: Codable, Hashable, Sendable {
     var date: String
     var done: [TaskRef]?
     var waiting: [TaskRef]?
+    /// This chat's open supervised tasks waiting for review, oldest first (#4889); only here, never also in the others.
+    var pendingReview: [TaskRef]?
     var working: Int?
     var meetings: [Meeting]?
     var atMe: [Chat]?
@@ -583,7 +640,7 @@ nonisolated struct TodayBody: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case date, done, waiting, working, meetings, unread, failed
-        case atMe = "at_me", failedTotal = "failed_total"
+        case atMe = "at_me", failedTotal = "failed_total", pendingReview = "pending_review"
     }
 }
 
@@ -664,6 +721,9 @@ nonisolated struct TodosPage: Equatable, Sendable {
     var list: [TodoItem]?
     var views: [String: TodoSummary] = [:]
     var counts: TodoCounts?
+    /// The board's due buckets (`board.due`, #19376): the open to-dos overdue, due today and later, as the hub put them;
+    /// nil from an older hub, or when the board or its `due` does not decode.
+    var due: TodoBoardDue?
     var etag: String?
     /// The hub-wide to-do revision this answer is current at (`X-Persona-Todos-Revision`, #13804): nil from a hub
     /// without `todo_revision`, or when a write raced the read. A pushed read asks `GET /api/v1/todos/revision` with it.
@@ -676,6 +736,33 @@ nonisolated enum TodoRevisionAnswer: Equatable, Sendable {
     case unchanged
     /// Another one (nil: the hub named none): the list is read again.
     case changed(String?)
+}
+
+/// Read-only goal review for a task with no formal criteria (`goal_review`, schema/wire/criterion-evidence.schema.json).
+nonisolated struct TodoGoalReview: Codable, Hashable, Sendable {
+    var text: String
+    var checked: Bool?
+    var met: Bool?
+    var evidence: String?
+    var artifacts: [TaskSupervision.Artifact]?
+
+    init(text: String, checked: Bool? = nil, met: Bool? = nil, evidence: String? = nil,
+         artifacts: [TaskSupervision.Artifact]? = nil) {
+        self.text = text
+        self.checked = checked
+        self.met = met
+        self.evidence = evidence
+        self.artifacts = artifacts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        checked = try? c.decodeIfPresent(Bool.self, forKey: .checked)
+        met = try? c.decodeIfPresent(Bool.self, forKey: .met)
+        evidence = try? c.decodeIfPresent(String.self, forKey: .evidence)
+        artifacts = (try? c.decodeIfPresent([TaskSupervision.Artifact].self, forKey: .artifacts)) ?? nil
+    }
 }
 
 /// A todo (docs/assistant/todos.md); a task is one whose `origin` is an assistant conversation.
@@ -702,14 +789,16 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         var linkedAt: Date?
         var source: String?
         var via: String?
+        var dismissedAt: Date? = nil
 
         enum CodingKeys: String, CodingKey {
             case title, cwd, agent, source, via
             case machineID = "machine_id", sessionID = "session_id", startError = "start_error",
-                 releasedAt = "released_at", linkedAt = "linked_at"
+                 releasedAt = "released_at", linkedAt = "linked_at", dismissedAt = "dismissed_at"
         }
 
         var isActive: Bool { releasedAt == nil }
+        var isDismissed: Bool { dismissedAt != nil }
     }
 
     var id: String
@@ -807,11 +896,13 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// Strongly-typed waiting reason computed by the server (`wait`, #16168): non-nil while the task is projected into
     /// Waiting, nil otherwise and on older hubs. Clients render it directly without deriving waiting state themselves.
     var wait: TodoWait?
+    /// Read-only goal review for tasks without formal `done_when` criteria (`goal_review`); nil on older hubs.
+    var goalReview: TodoGoalReview?
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
         case audience, brief
-        case decisionReview = "decision_review", itemType = "item_type"
+        case decisionReview = "decision_review", itemType = "item_type", goalReview = "goal_review"
         case doneAt = "done_at", createdAt = "created_at", updatedAt = "updated_at", reopenedAt = "reopened_at", seenAt = "seen_at", planID = "plan_id", startError = "start_error",
              doneBy = "done_by", doneReason = "done_reason", cancelledAt = "cancelled_at", cancelledReason = "cancelled_reason", prURL = "pr_url", dueAt = "due_at", dueDate = "due_date",
              prStatus = "pr_status", otherPRs = "other_prs", remindAt = "remind_at", remindedAt = "reminded_at", partOf = "part_of", restoredAt = "restored_at",
@@ -828,7 +919,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
          delivery: TodoDelivery? = nil, lineage: [TodoLineageStep]? = nil, manager: String? = nil, seenAt: Date? = nil,
          decisionReview: DecisionReview? = nil, orphaned: TodoOrphaned? = nil, project: String? = nil, kind: String? = nil, check: TodoCheck? = nil,
          partOf: String? = nil, after: [String]? = nil, restoredAt: Date? = nil, somedayUntil: Date? = nil,
-         stageKind: String? = nil, stageDone: Bool = false, wait: TodoWait? = nil) {
+         stageKind: String? = nil, stageDone: Bool = false, wait: TodoWait? = nil, goalReview: TodoGoalReview? = nil) {
         self.id = id
         self.title = title
         self.notes = notes
@@ -873,6 +964,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         self.stageKind = stageKind
         self.stageDone = stageDone
         self.wait = wait
+        self.goalReview = goalReview
     }
 
     init(from decoder: Decoder) throws {
@@ -938,6 +1030,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         stageDone = (try? c.decodeIfPresent(Bool.self, forKey: .stageDone)) ?? false
         // New (#16168): server-computed waiting reason; absent on non-waiting rows and older hubs.
         wait = (try? c.decodeIfPresent(TodoWait.self, forKey: .wait)) ?? nil
+        goalReview = (try? c.decodeIfPresent(TodoGoalReview.self, forKey: .goalReview)) ?? nil
     }
 
     /// An ended task cannot keep an old decision card alive.
@@ -1442,6 +1535,7 @@ nonisolated extension APIClient {
         var todos: [TodoItem]
         var views: [String: TodoSummary] = [:]
         var counts: TodoCounts?
+        var due: TodoBoardDue?
 
         /// One row as listed: the to-do, and its view when it has one. A view that does not decode is no view (the row
         /// is filed by the app's own rules), never a row or a list lost.
@@ -1454,7 +1548,17 @@ nonisolated extension APIClient {
                 view = (try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(TodoSummary.self, forKey: .view)) ?? nil
             }
         }
-        enum CodingKeys: String, CodingKey { case todos, counts }
+        /// The todos_v2 board, of which the app reads only `due` (#19376). A board or a `due` that does not decode, or a
+        /// `due` naming no bucket this build knows, is no `due`, never a list lost.
+        nonisolated private struct Board: Decodable {
+            var due: TodoBoardDue?
+            enum CodingKeys: String, CodingKey { case due }
+            init(from decoder: Decoder) throws {
+                let read = (try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(TodoBoardDue.self, forKey: .due)) ?? nil
+                due = read.flatMap { found in found.groups.contains { TodoBoardDueKey.all.contains($0.key) } ? found : nil }
+            }
+        }
+        enum CodingKeys: String, CodingKey { case todos, counts, board }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1462,6 +1566,7 @@ nonisolated extension APIClient {
             todos = rows.map(\.todo)
             for row in rows { if let view = row.view { views[row.todo.id] = view } }
             counts = (try? c.decodeIfPresent(TodoCounts.self, forKey: .counts)) ?? nil
+            due = ((try? c.decodeIfPresent(Board.self, forKey: .board)) ?? nil)?.due
         }
     }
     private struct ItemResponse: Decodable { var item: FeedItem }
@@ -1510,13 +1615,15 @@ nonisolated extension APIClient {
         try await getDecodedOffMain("/api/v1/todos", as: TodosResponse.self).todos
     }
 
-    /// The list, unless it is still the one tagged `etag` (a 304: nil list, #9590), its rows' views and counts, and its
-    /// tag. Most `todos` events change nothing the list holds; reading it again was about 200 KB each on a busy hub.
+    /// The list, unless it is still the one tagged `etag` (a 304: nil list, #9590), its rows' views and counts, its due
+    /// buckets, and its tag. Most `todos` events change nothing the list holds; reading it again was about 200 KB each on
+    /// a busy hub.
     func todos(etag: String?) async throws -> TodosPage {
         let answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag, header: Self.todoRevisionHeader)
         guard let data = answer.data else { return TodosPage(list: nil, etag: answer.etag, revision: answer.header) }
         let read = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
-        return TodosPage(list: read.todos, views: read.views, counts: read.counts, etag: answer.etag, revision: answer.header)
+        return TodosPage(list: read.todos, views: read.views, counts: read.counts, due: read.due, etag: answer.etag,
+                         revision: answer.header)
     }
 
     /// The header a capable hub tags the to-do list and its revision with (#13804).

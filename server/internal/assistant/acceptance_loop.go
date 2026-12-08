@@ -9,18 +9,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// acceptMorningHour is when, in the user's zone, the cards not accepted the day before are posted again, when the
-// morning briefing (the "Morning briefing" routine) is off or gone; while it is on, its own time.
+// acceptMorningHour is the fallback hour when the morning briefing routine is off or absent.
 const acceptMorningHour = 9
 
-// acceptLoop posts the cards that did not go out when their ask was made (retryAcceptance), and again, each morning, the
-// cards not accepted by then (once a day each); every minute it handles the decisions past their deadline.
+// acceptLoop retries acceptance cards and handles due decisions and held-task deploys.
 func (s *Service) acceptLoop(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Minute)
 	defer tick.Stop()
@@ -30,6 +29,7 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	deploys := time.NewTicker(time.Minute)
 	defer deploys.Stop()
 	s.verifySupervisedAsks(ctx) // the asks its supervisor passed while this hub was older (#3240)
+	s.replayPendingDecisionAnswers(ctx, 2*decisionSweepEvery)
 	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf,
 		lifecycle.WithReconciler(s.reconciler().Reconcile))
 	for {
@@ -38,6 +38,7 @@ func (s *Service) acceptLoop(ctx context.Context) {
 			return
 		case <-due.C:
 			s.goSweepDecisionDeadlines(time.Now())
+			s.replayPendingDecisionAnswers(ctx, 2*decisionSweepEvery) // and tells the hub how the last ones went (#25289)
 		case <-deploys.C:
 			s.sweepDeploys(time.Now()) // held tasks whose deploy landed (deploy_check.go)
 		case <-tick.C:
@@ -51,8 +52,8 @@ func (s *Service) acceptLoop(ctx context.Context) {
 }
 
 func (s *Service) reconciler() *reconcile.Reconciler {
-	return reconcile.NewRoot(s.store(), s.reconcileSnapshot, func(ctx context.Context, id, reason string, work time.Time) (bool, error) {
-		return s.autoDoneTodo(ctx, id, reason, work)
+	return reconcile.NewRoot(s.store(), s.reconcileSnapshot, func(ctx context.Context, id, reason string, work time.Time, guard db.TodoProtectionGuard) (bool, error) {
+		return s.autoDoneTodoWithGuard(ctx, id, reason, work, guard)
 	})
 }
 
@@ -123,12 +124,8 @@ func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string,
 	}
 }
 
-// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue, one its supervisor passed included,
-// #9253), under the round's key, so a try that landed unseen is not posted twice. The round guards are a reminder's: an
-// ask whose todo is gone or ended without the hub's auto-judge, that is from before its latest reopen, or whose
-// supervisor's pass no longer stands, is dropped, never posted. With the bot off or its reports off no card is due, and
-// past acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still listed while it waits for the
-// owner. A status that cannot be read, or a send that fails, waits for the next tick.
+// retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended,
+// offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
 func (s *Service) retryAcceptance(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -333,16 +330,16 @@ func (s *Service) remindAcceptance(now time.Time) {
 // briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the
 // reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
 func (s *Service) briefingClock(ctx context.Context) (int, int) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return acceptMorningHour, 0
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
-		if t.ID != "morning" || !t.Enabled || t.Repeat != repeatDaily {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
+		if t.ID != "morning" || !t.Enabled || t.Repeat != schedule.RepeatDaily {
 			continue
 		}
-		if m := hhmm.FindStringSubmatch(t.Time); m != nil {
+		if m := schedule.Hhmm.FindStringSubmatch(t.Time); m != nil {
 			hh, _ := strconv.Atoi(m[1])
 			mm, _ := strconv.Atoi(m[2])
 			return hh, mm

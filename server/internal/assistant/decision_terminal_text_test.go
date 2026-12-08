@@ -167,14 +167,14 @@ func TestTerminalResumeTextAnswerKeepsDecisionOpen(t *testing.T) {
 		if err := json.Unmarshal(web.Body.Bytes(), &refused); err != nil || refused.Code != "accept_not_taken" || refused.Delivered != "none" {
 			t.Fatalf("to-do answer %q: %d %s", reply, web.Code, web.Body.String())
 		}
-		if _, err := s.routeDecisionAnswer(t.Context(), todo.Origin, todo.ID, round, reply); !manualResumeRefused(err) {
+		if _, _, err := s.routeDecisionAnswer(t.Context(), todo.Origin, todo.ID, round, reply); !manualResumeRefused(err) {
 			t.Fatalf("routed answer %q: %v", reply, err)
 		}
 		body, _ := json.Marshal(batchDecisionRequest{Items: []batchDecisionItem{{TodoID: todo.ID, Reply: reply}}})
 		w := batchDecisionsRequest(s, "full", string(body))
 		var batch batchDecisionResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &batch); err != nil || batch.Failed != 1 || len(batch.Results) != 1 ||
-			batch.Results[0].Error != i18n.T(s.requestCtxLang(t.Context()), "assistant-reports.manual_terminal_resume") {
+			batch.Results[0].Error != i18n.T(s.models().RequestCtxLang(t.Context()), "assistant-reports.manual_terminal_resume") {
 			t.Fatalf("batch reply %q: %d %s", reply, w.Code, w.Body.String())
 		}
 	}

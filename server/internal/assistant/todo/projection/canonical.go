@@ -18,7 +18,7 @@ var canonicalListSections = map[string]struct {
 	"todo":           {assistantwire.TodoPhaseTodo, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest},
 	"working":        {assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning},
 	"needs_you":      {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides},
-	"can_wait":       {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait},
+	"can_wait":       {assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait},
 	"waiting":        {assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked},
 	"pending_review": {assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking},
 	"someday":        {assistantwire.TodoPhaseSomeday, assistantwire.TodoListSectionSomeday, assistantwire.TodoReasonDeferred},
@@ -36,6 +36,13 @@ func (r *reading) canonicalPlace() placement {
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	switch {
+	case state.Lifecycle == "open" && r.blockedAsk() != nil: // its answer refused: the owner's again, whatever state says (#25490)
+		section = "needs_you"
+		if r.canWaitAsk(r.blockedAsk()) {
+			section = "can_wait"
+		}
+	case external && externalRunWaits(f):
+		section = "needs_you"
 	case external && externalRunActive(f):
 		section = "working"
 	case externalDone:
@@ -57,6 +64,11 @@ func (r *reading) canonicalPlace() placement {
 	}
 	p := r.at(display.phase, display.section, display.reason)
 	p.boardSection = section
+	if section == "can_wait" {
+		// Deferring notification does not defer visibility of an owner decision.
+		p.CanWait = true
+		p.boardSection = "needs_you"
+	}
 	if len(f.Steps) > 0 {
 		p.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
 		for i := range f.Steps {
@@ -64,6 +76,22 @@ func (r *reading) canonicalPlace() placement {
 				p.Steps.Done++
 			}
 		}
+	}
+	if state.ExecutionState == "start_failed" && (f.Superseded || f.cancelledStart()) && section != "cancelled" {
+		at := r.completionTime()
+		p.Phase = assistantwire.TodoPhaseDone
+		p.Section = assistantwire.TodoListSectionDone
+		p.boardSection = "done"
+		p.Reason = assistantwire.TodoReasonSuperseded
+		p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
+		if f.cancelledStart() { // its supervisor's cancellation wins over a covering to-do, as in outcome (#24264)
+			p.boardSection, p.Reason = "cancelled", assistantwire.TodoReasonCanceled
+			p.Line = line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+		}
+		p.Since = utc(at)
+		p.Seen = r.seenSince(at)
+		p.Asks = nil
+		return p
 	}
 	switch section {
 	case "waiting":
@@ -84,7 +112,11 @@ func (r *reading) canonicalPlace() placement {
 		}
 		p.Since, p.wake = p.wait.Since, p.wait.WakeAt
 	case "needs_you", "can_wait":
-		r.canonicalAttention(&p)
+		if external && externalRunWaits(f) {
+			r.externalRunAsk(&p)
+		} else {
+			r.canonicalAttention(&p)
+		}
 	case "working":
 		r.canonicalWork(&p)
 	case "pending_review":
@@ -208,10 +240,42 @@ func (r *reading) completionTime() time.Time {
 func (r *reading) canonicalAttention(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch {
+	case r.blockedAsk() != nil:
+		ask, src := r.ownAsk()
+		ask.CanWait = p.CanWait
+		p.addAsk(ask, src)
+		p.Line, p.Since = line(assistantwire.TodoLineKeyDecision, "text", ask.Text, "recommend", ask.Recommend), utc(src.AskedAt)
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
+		if !r.now.Before(at.Add(failedStartFor)) {
+			var expired placement
+			if sp, ok := r.someday(); ok {
+				expired = sp
+				expired.boardSection = "someday"
+				if !expired.back.IsZero() {
+					expired.NextChangeAt = utc(expired.back)
+				}
+			} else {
+				expired = r.rest()
+				expired.boardSection = "todo"
+			}
+			expired.Steps = p.Steps
+			*p = expired
+			return
+		}
+		if r.supervised() {
+			p.Phase = assistantwire.TodoPhaseWorking
+			p.Section = assistantwire.TodoListSectionWorking
+			p.boardSection = "working"
+			p.Reason = assistantwire.TodoReasonPersonaWorking
+			p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+			p.NextChangeAt = utc(at.Add(failedStartFor))
+			p.Asks = nil
+			return
+		}
 		p.Reason = assistantwire.TodoReasonFailedStart
 		p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+		p.NextChangeAt = utc(at.Add(failedStartFor))
 		if f.Origin != "" {
 			p.Asks = []assistantwire.OwnerAsk{withRisk(assistantwire.OwnerAsk{ID: "todo:retry@" + listed(at),
 				Kind: assistantwire.OwnerAskKindRetry, Home: assistantwire.OwnerAskHomeTodo}, assistantwire.OwnerAskRiskSafe)}

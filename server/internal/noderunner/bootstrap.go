@@ -1,6 +1,7 @@
 package noderunner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,6 +112,12 @@ func Prepare(ctx context.Context, binary, dir, logs, conv string, resources runn
 	close(acceptDone)
 	<-watchDone
 	if err != nil {
+		select {
+		case <-done:
+			// The runner ended before it connected: say how, not only that the listener was closed under Accept.
+			return nil, fmt.Errorf("runner bootstrap: the runner exited before connecting (%s): %w", cmd.ProcessState, err)
+		default:
+		}
 		abort()
 		return nil, fmt.Errorf("runner bootstrap: %w", err)
 	}
@@ -149,6 +156,9 @@ func (p *Prepared) Launch(ctx context.Context, child runnerproto.Child) (*Client
 	}
 	if err != nil {
 		return nil, m, errors.New("runner child launch failed")
+	}
+	if f := m.LaunchFailure; f != nil {
+		return nil, m, fmt.Errorf("runner child launch failed: %s", cmp.Or(f.Message, string(f.Code)))
 	}
 	p.meta = m
 	// Commit startup before dialing the persistent control socket. If the caller
@@ -208,7 +218,9 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		o.cachePolicy = resources.CachePolicy
 	}
 	o.commandLine = child.CommandLine
+	ready := false
 	o.ready = func(m runnerproto.Metadata) error {
+		ready = true
 		if err := json.NewEncoder(c).Encode(m); err != nil {
 			return err
 		}
@@ -221,7 +233,17 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		}
 		return nil
 	}
-	return Run(ctx, o)
+	err = Run(ctx, o)
+	if err != nil && !ready {
+		// The node is waiting for the child's metadata: say why there is none, as a direct start's error does, rather
+		// than only closing the connection on it.
+		failure := runnerproto.LaunchFailure{Code: runnerproto.LaunchFailureRunnerSetup, Message: err.Error()}
+		if _, ok := errors.AsType[*childStartError](err); ok {
+			failure.Code = runnerproto.LaunchFailureChildStart
+		}
+		_ = json.NewEncoder(c).Encode(runnerproto.Metadata{LaunchFailure: &failure})
+	}
+	return err
 }
 
 func resourceProxy(env map[string]string) func(*http.Request) (*url.URL, error) {
@@ -286,7 +308,7 @@ func (p *Prepared) Wait() {
 	// This is a newly launched process owned by this adapter, never an adopted
 	// runner. A lost control stream must not leave a second writer after resume.
 	if m.ChildPID > 1 && m.ChildStartTime != "" && (osproc.ProcIdentity{Start: m.ChildStartTime}).StillIs(m.ChildPID) {
-		_ = osproc.StopGroup(m.ChildPID, true)
+		_ = osproc.StopSession(m.ChildPID, true)
 	}
 	select {
 	case <-p.done:
@@ -296,16 +318,17 @@ func (p *Prepared) Wait() {
 	if m.PID < 2 || (osproc.ProcIdentity{Start: m.StartTime}).StillIs(m.PID) {
 		return
 	}
-	socket, meta, err := paths(filepath.Dir(filepath.Dir(filepath.Dir(m.Socket))), m.Conv)
-	if err != nil || socket != m.Socket {
-		return
-	}
+	// Names share the socket's directory (conventional run/runners root or the deterministic short mirror).
+	root := filepath.Dir(m.Socket)
+	meta := filepath.Join(root, m.Conv+".json")
 	current, err := ReadMetadata(meta)
 	if err != nil || current.PID != m.PID || current.StartTime != m.StartTime {
 		return
 	}
-	_ = os.Remove(socket)
+	_ = os.Remove(m.Socket)
 	_ = os.Remove(meta)
-	_ = os.RemoveAll(filepath.Join(filepath.Dir(socket), m.Conv+".events"))
-	_ = os.Remove(filepath.Join(filepath.Dir(socket), m.Conv+".ended"))
+	_ = os.RemoveAll(filepath.Join(root, m.Conv+".events"))
+	_ = os.Remove(filepath.Join(root, m.Conv+".ended"))
+	_ = os.Remove(filepath.Join(root, m.Conv+".gate"))
+	_ = os.Remove(m.Socket + ".boot")
 }

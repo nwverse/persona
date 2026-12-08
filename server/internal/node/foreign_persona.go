@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -22,6 +24,7 @@ import (
 type ownPersona struct {
 	dirs     []string        // cleaned, absolute; resolved spellings next to the written ones
 	projects map[string]bool // projects folder names of each spelling's assistant and health directories
+	managers []string        // projects folder prefixes of other managers' assistant/health dirs ("...-assistant-m-", "...-health-m-")
 	meetings []string        // projects folder name prefixes of each spelling's meeting rooms (assistant_guest.go)
 }
 
@@ -33,6 +36,29 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
+	return ownPersonaWithHome(home, realHome(home), nil, dataDirs...)
+}
+
+// Only the list's home alias outlives a pass. Refresh it so a retargeted home link is picked up.
+const listHomeAliasTTL = time.Minute
+
+type listHomeAlias struct {
+	mu      sync.Mutex
+	home    string
+	real    string
+	expires time.Time
+}
+
+func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.home != home || !now.Before(c.expires) {
+		c.home, c.real, c.expires = home, lookup(home), now.Add(listHomeAliasTTL)
+	}
+	return c.real
+}
+
+func ownPersonaWithHome(home, homeReal string, pass *codexListPass, dataDirs ...string) ownPersona {
 	var bases []string
 	add := func(dir string) {
 		if dir == "" || !filepath.IsAbs(dir) {
@@ -52,29 +78,37 @@ func ownPersonaFor(home string, dataDirs ...string) ownPersona {
 	if home != "" {
 		add(filepath.Join(home, ".persona"))
 		add(filepath.Join(home, compat.StateDir))
-		if real := realHome(home); real != "" {
-			add(filepath.Join(real, ".persona"))
-			add(filepath.Join(real, compat.StateDir))
+		if homeReal != "" {
+			add(filepath.Join(homeReal, ".persona"))
+			add(filepath.Join(homeReal, compat.StateDir))
 		}
 	}
 	for _, dir := range append([]string(nil), bases...) {
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
+		if real, err := pass.evalSymlinks(dir); err == nil {
 			add(real)
 		}
 	}
 	o := ownPersona{dirs: bases, projects: map[string]bool{}}
 	for _, dir := range bases {
-		o.projects[projectName(filepath.Join(dir, "assistant"))] = true
-		o.projects[projectName(filepath.Join(dir, identity.SpaceHealth))] = true
+		assistantProj := projectName(filepath.Join(dir, "assistant"))
+		healthProj := projectName(filepath.Join(dir, identity.SpaceHealth))
+		o.projects[assistantProj] = true
+		o.projects[healthProj] = true
+		o.managers = append(o.managers, assistantProj+"-m-", healthProj+"-m-")
 		o.meetings = append(o.meetings, projectName(filepath.Join(dir, "guest-meeting"))+"-")
 	}
 	return o
 }
 
+// isManagerHex matches the lowercase hex suffix of a hub-assigned manager id ("m-<hex>", identity.IsManagerDirName).
+func isManagerHex(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789abcdef") == ""
+}
+
 // assistantShapedProject: base has the shape of some Persona's assistant projects folder (ends in .persona or the former
-// state directory's assistant or health, or is a meeting room's), whichever home it is in: this node's or another
-// Persona's on the computer. For leaving such sessions out of what lists Agents' work; ownPersona.assistantProject
-// says whether it is this node's.
+// state directory's assistant or health — for the built-in manager or another manager's -m-<hex> — or is a meeting
+// room's), whichever home it is in: this node's or another Persona's on the computer. For leaving such sessions out of
+// what lists Agents' work; ownPersona.assistantProject says whether it is this node's.
 func assistantShapedProject(base string) bool {
 	if isMeetingRoomProject(base) {
 		return true
@@ -82,6 +116,9 @@ func assistantShapedProject(base string) bool {
 	former := "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-")
 	for _, suffix := range []string{"--persona-assistant", former + "-assistant", "--persona-health", former + "-health"} {
 		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+		if i := strings.LastIndex(base, suffix+"-m-"); i >= 0 && isManagerHex(base[i+len(suffix)+len("-m-"):]) {
 			return true
 		}
 	}
@@ -92,10 +129,16 @@ func assistantShapedProject(base string) bool {
 func projectName(dir string) string { return nonAlnum.ReplaceAllString(dir, "-") }
 
 // assistantProject: base is the projects folder of one of this node's assistant directories (its own, its health
-// space's, a meeting room's), under any spelling of its data directory.
+// space's, another manager's assistant-m-<hex>/health-m-<hex>, or a meeting room's), under any spelling of its data
+// directory.
 func (o ownPersona) assistantProject(base string) bool {
 	if o.projects[base] {
 		return true
+	}
+	for _, prefix := range o.managers {
+		if rest, ok := strings.CutPrefix(base, prefix); ok && isManagerHex(rest) {
+			return true
+		}
 	}
 	for _, prefix := range o.meetings {
 		if rest, ok := strings.CutPrefix(base, prefix); ok && uuidRe.MatchString(rest) {

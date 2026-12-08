@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,6 +49,9 @@ type Hello struct {
 	// Pins are the pinned spaces / agents (the hub's settings pins) of the manager's own machines only (as
 	// fleet.pins); nil from an older hub or while the hub cannot read them (fleet.pins brings them later).
 	Pins *Pins `json:"pins,omitempty"`
+	// DeletedSessions are the hub's session deletion notes (settings sessions.deleted) of the manager's own
+	// machines only (as fleet.deleted_sessions, #21216); nil from an older hub or while the hub cannot read them.
+	DeletedSessions *DeletedSessions `json:"deleted_sessions,omitempty"`
 	// LegacyConfig is what of the hub's hub.json the hello carried before config.own (managerconf.HelloSections:
 	// owner, notes, Agents, kb, ai, a card's wait, the inbox's models and AI twin machine), raw. Only in the handshake's
 	// answer to a built-in manager the hub did not start (its hello's deploy is not "child"), which takes them over into
@@ -62,9 +66,19 @@ type Hello struct {
 	// ArchivedApart: the hub takes a machine's archived rows apart from its list (EventFleetArchived, #6836). An older
 	// hub never sends it, and a manager then tells them inside EventFleetSessions as before.
 	ArchivedApart bool `json:"archived_apart,omitempty"`
+	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
+	// omits it, and the manager tells whole lists as before.
+	SessionsPatch bool `json:"sessions_patch,omitempty"`
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// ContextViewPush means input notifications with visual evidence open the question for an answer.
+	ContextViewPush bool `json:"context_view_push,omitempty"`
+	// QuestionBodyPush means input notifications with a question body open the question for an answer.
+	QuestionBodyPush bool `json:"question_body_push,omitempty"`
+	// TodoAnswerDelivery means the hub takes EventTodoAnswerDelivery: it settles the receipts of answers the manager
+	// answered with delivered "pending" (#25289). An older hub never sends it, and drops the event.
+	TodoAnswerDelivery bool `json:"todo_answer_delivery,omitempty"`
 	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
 	// to the owner request and supports jobs executed entirely by the manager.
 	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
@@ -76,6 +90,48 @@ type Hello struct {
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
+	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
+	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
+	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+}
+
+// PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
+// extension layers so an active owner attention mode cannot be weakened; Effective is the configuration delivery uses.
+type PushGradingSnapshot struct {
+	Effective PushGradingEffective `json:"effective"`
+	Base      PushGradingEffective `json:"base"`
+}
+
+// PushGradingAction is the configured delivery action for one urgency level.
+type PushGradingAction string
+
+const (
+	PushGradingActionPush    PushGradingAction = "push"
+	PushGradingActionHold    PushGradingAction = "hold"
+	PushGradingActionSilence PushGradingAction = "silence"
+)
+
+// PushGradingActions is the effective action for each urgency level.
+type PushGradingActions struct {
+	P0 PushGradingAction `json:"P0"`
+	P1 PushGradingAction `json:"P1"`
+	P2 PushGradingAction `json:"P2"`
+}
+
+// PushGradingNotifyUser is the effective level derivation for notify_user and its local phone equivalent.
+type PushGradingNotifyUser struct {
+	Main      string `json:"main"`
+	Others    string `json:"others"`
+	OthersMax string `json:"others_max,omitempty"`
+}
+
+// PushGradingEffective is the part of the hub's resolved configuration needed to agree on a local notification.
+// By records whether notify_user level fields are defaults or explicit owner/extension overrides.
+type PushGradingEffective struct {
+	Enabled    bool                  `json:"enabled"`
+	Actions    PushGradingActions    `json:"actions"`
+	NotifyUser PushGradingNotifyUser `json:"notify_user"`
+	By         map[string]string     `json:"by,omitempty"`
 }
 
 // PushGradingCards is the effective cards section of the hub's push grading configuration, delivered per manager
@@ -137,9 +193,10 @@ type Placement struct {
 
 // DeviceCall is device.call's params. Device is a machine id, or DeviceAll for DeviceDevicesList and fleet-wide DeviceInteractionsList.
 type DeviceCall struct {
-	Device string          `json:"device"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params,omitempty"`
+	Device          string                             `json:"device"`
+	Method          string                             `json:"method"`
+	Params          json.RawMessage                    `json:"params,omitempty"`
+	ShareDelegation *devicewire.ShareDelegationRequest `json:"share_delegation,omitempty"`
 }
 
 // The machine methods the assistant calls. The node's own methods go to the machine's node as they are; the hub
@@ -200,6 +257,8 @@ type Device struct {
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
 	StartIdempotency bool `json:"start_idempotency,omitempty"`
+	// TodoCreationID: this node accepts todo_creation_id separately from sharing creation receipts.
+	TodoCreationID bool `json:"todo_creation_id,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
@@ -423,14 +482,12 @@ type Broadcast struct {
 	Message json.RawMessage `json:"message"`
 }
 
-// Snapshot is manager.snapshot's params: the whole of what the assistant shows, every time (the hub keeps the
-// newest by Seq and shows nothing it did not report).
+// Snapshot is manager.snapshot's params. The hub orders reports by Seq within each Epoch.
 type Snapshot struct {
 	Epoch string    `json:"epoch"` // this run of the assistant
 	Seq   uint64    `json:"seq"`   // increasing within Epoch
 	At    time.Time `json:"at"`
-	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
-	// used to ask again with manager.resync.
+	// Partial means some state could not be read. Keep the previous session views if available.
 	Partial bool `json:"partial,omitempty"`
 	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
 	TasksKernel bool `json:"tasks_kernel,omitempty"`
@@ -573,7 +630,7 @@ type SessionView struct {
 	// Direction: the conversation is (or was) a leader, one direction of the owner's work (assistant/directions.go,
 	// #3484); nil for any other.
 	Direction *proto.Direction `json:"direction,omitempty"`
-	// ModelPick: what the user set the conversation to run on (assistant/model_pick.go, #5033); nil follows the default.
+	// ModelPick: what the user set the conversation to run on (assistant/models/model_pick.go, #5033); nil follows the default.
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 }
 

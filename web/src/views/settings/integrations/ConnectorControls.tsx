@@ -3,14 +3,14 @@ import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import {
   CI_MODES, connectorLogout, deleteConnectorData, deletedLine, feedsFooter, githubAuth, githubInboxFooter,
-  githubMachineLine, githubMachineWarns, githubScopeAdvice, isEnabled, isSignedIn, logoutMessage, mutableRepo,
-  setConnector, setGitHubAuth, signsInHere, storesData, switchFooter, switchLabel, undescribed,
+  githubMachineLine, githubMachineWarns, githubScopeAdvice, hasBoundAccount, isEnabled, isSignedIn, logoutMessage,
+  mutableRepo, setConnector, setGitHubAuth, signsInHere, storesData, switchFooter, switchLabel, undescribed,
   type GitHubAuth, type GitHubInboxOptions, type HubConnector, type LarkCLIInboxOptions,
 } from "../../../lib/connectors";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, IconButton, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Group, Row, Switch } from "../SettingsParts";
+import { Group, Row, settingsFieldClass, Switch } from "../SettingsParts";
 import { connectorInputClass, SignInSteps } from "./ConnectorSignIn";
 
 /** Optional host context from an owning extension view, used as fallback when an older hub omits `config_source` / `auth_mode`. */
@@ -110,7 +110,9 @@ export function FeedsGroup({ c, a }: { c: HubConnector; a: Actions }) {
 export function DataGroup({ c, a, logout }: { c: HubConnector; a: Actions; logout: boolean }) {
   const [confirm, setConfirm] = useState<"" | "logout" | "delete">("");
   const [deleted, setDeleted] = useState("");
-  const showsLogout = logout && (isSignedIn(c) || !!c.via);
+  // A bound account is a session the user may still want to forget (to re-sign manually) even while the coarse
+  // status is a transient `error` from a restarting upstream; the sign-out action must not vanish with green status.
+  const showsLogout = logout && (isSignedIn(c) || !!c.via || hasBoundAccount(c));
   const stores = storesData(c); // a chat bot (WeChat) keeps nothing to delete
   if (!showsLogout && !stores) return null;
   return (
@@ -291,7 +293,7 @@ export function GitHubInbox({
     <Group title={title ?? t("settings-hubconnector.inbox")} footer={githubInboxFooter(o)}>
       <Row label={t("settings-hubconnector.ci_failures")}>
         {saving && <Spinner />}
-        <select value={o.ci} disabled={saving} onChange={(e) => void save({ ...o, ci: e.target.value })} aria-label={t("settings-hubconnector.ci_failures")} className={cx(connectorInputClass, "w-auto min-w-[140px]")}>
+        <select value={o.ci} disabled={saving} onChange={(e) => void save({ ...o, ci: e.target.value })} aria-label={t("settings-hubconnector.ci_failures")} className={cx(settingsFieldClass, "w-auto min-w-[140px]")}>
           {CI_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
         </select>
       </Row>

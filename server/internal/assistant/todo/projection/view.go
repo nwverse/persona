@@ -126,6 +126,7 @@ func (r *reading) legacyOwn() placement {
 	}
 	for _, row := range []func() (placement, bool){
 		r.runAsks,           // row 2
+		r.externalRunAsks,   // row 2, for a bound external run that waits on the owner
 		r.ownerDecides,      // row 3
 		r.stoppedUnfinished, // row 2's unattended-stop fallback; explicit owner asks keep their own reason
 		r.canWait,           // row 4
@@ -234,12 +235,12 @@ func (r *reading) closedWork() (placement, bool) {
 func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) {
 	f := r.f
 	cancelled := f.CancelledAt != nil || f.DoneBy == doneByCancelled ||
-		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled
+		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled || f.cancelledStart()
 	switch {
-	case f.StartError != "": // only a superseded failed start is closed with its error
-		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded)
-	case cancelled:
+	case cancelled: // a cancellation wins over everything else, a superseded failed start's too (SOP rule 0)
 		return assistantwire.TodoReasonCanceled, line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+	case f.StartError != "": // the other failed start closed with its error is a superseded one
+		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
 	case f.DoneBy == doneByReported:
 		return assistantwire.TodoReasonReported, line(assistantwire.TodoLineKeyReported)
 	}
@@ -478,6 +479,15 @@ func (r *reading) decisionAsk() *Ask {
 	return a
 }
 
+// blockedAsk is the to-do's own decision whose recorded answer the Agent's computer refused before anything was typed
+// (#25490): it waits on the owner again until answered again, though the persisted state moved on when it was answered.
+func (r *reading) blockedAsk() *Ask {
+	if a := r.decisionAsk(); a != nil && a.Delivery == deliveryBlocked {
+		return a
+	}
+	return nil
+}
+
 // dismissed: the owner chose Don't handle on the decision round, so it no longer waits on them.
 func (r *reading) dismissed() bool {
 	return r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != ""
@@ -493,7 +503,7 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 	round := listed(a.AskedAt)
 	out := assistantwire.OwnerAsk{ID: DecisionAskID(a.AskedAt), Kind: assistantwire.OwnerAskKindDecision,
 		Home: assistantwire.OwnerAskHomeTodo, Round: round, Text: a.Question, Recommend: a.Recommend,
-		Options: a.Options, CanWait: r.canWaitAsk(a)}
+		Options: a.Options, CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
 	if a.Default == defaultTaken && a.Deadline != nil {
 		out.DefaultAt = utc(*a.Deadline)
 	}
@@ -503,8 +513,8 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 // canWaitDecision: a decision that can wait for the briefing.
 func canWaitDecision(a *Ask) bool { return a.Outcome == outcomeDecide && a.ForBriefing }
 
-// canWaitAsk reports whether decision ask a stays in the Can wait fold at r.now.
-// Under todos_v2, non-critical can_wait decisions age into active Needs you after the configured SLA
+// canWaitAsk reports whether decision ask a retains deferred urgency at r.now.
+// Owner decisions are always visible; under todos_v2 they lose deferred urgency after the configured SLA
 // (default 48h; disabled when CanWaitSLADisabled is true).
 func (r *reading) canWaitAsk(a *Ask) bool {
 	if !canWaitDecision(a) {
@@ -574,11 +584,12 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait: a decision marked for the briefing (Persona may take its recommendation at its deadline), or a run that
-// ended on a plain-text question; listed under Needs you's fold, not counted.
+// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
+// A run awaiting a plain-text reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if a, src := r.ownAsk(); src != nil && a.CanWait {
-		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait)
+		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait)
+		p.CanWait = true
 		p.Line = line(assistantwire.TodoLineKeyDecision, "text", a.Text, "recommend", a.Recommend)
 		if !a.DefaultAt.IsZero() {
 			p.Line = line(assistantwire.TodoLineKeyDecisionDefault, "text", a.Text, "recommend", a.Recommend, assistantwire.TodoLineArgDefaultAt, stamp(a.DefaultAt))
@@ -593,6 +604,29 @@ func (r *reading) canWait() (placement, bool) {
 		return p, true
 	}
 	return placement{}, false
+}
+
+// externalRunAsks: the bound external run waits on the owner (#16160 status waiting), after the to-do's own runs'
+// asks. Needs you · agent_asks with the runner's summary as its line; the card itself is answered in the runner.
+// Like canonicalPlace, it reads the binding only while local execution is idle: a local run that works, starts or
+// runs in the background keeps the to-do in Working (row 5). The to-do's own open decision stays on the row, as on
+// every other Needs-you row (withOwnAsk).
+func (r *reading) externalRunAsks() (placement, bool) {
+	if !externalRunWaits(r.f) || r.localRunActive() {
+		return placement{}, false
+	}
+	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks)
+	r.externalRunAsk(&p)
+	r.withOwnAsk(&p)
+	return p, true
+}
+
+// localRunActive: one of the to-do's own runs works, starts or runs in the background now (the legacy reading of a
+// local execution axis that is not idle).
+func (r *reading) localRunActive() bool {
+	return slices.ContainsFunc(r.runs, func(rn run) bool {
+		return rn.kind == runRunning || rn.kind == runPersona || rn.kind == runStarting || rn.kind == runBackground
+	})
 }
 
 // ---- row 5: someone works on it ----
@@ -638,6 +672,7 @@ func (r *reading) working() (placement, bool) {
 	}
 	if r.pendingReviewWaiting() {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)
+		p.boardSection = string(assistantwire.TodoBoardSectionKeyPendingReview)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(r.f))
 		return p, true
 	}
@@ -863,7 +898,7 @@ func (r *reading) rest() placement {
 
 func (r *reading) markInactive(p *placement) {
 	f := r.f
-	failed := f.Canonical == nil && f.StartError != ""
+	failed := f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed"
 	linked := slices.ContainsFunc(f.Agents, func(a Agent) bool { return a.DismissedAt == nil })
 	if f.Unreached || !failed && (f.Kind == kindConcern || !linked && f.Origin == "") {
 		return
@@ -1038,13 +1073,17 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 	return time.Time{}
 }
 
-// NextReadBoundary also includes time changes that affect wait details without changing the summary.
+// NextReadBoundary also includes time changes that affect wait details without changing the summary, and the start
+// of a due day, when the board's due buckets move the to-do from later into today (DueMoments).
 func NextReadBoundary(facts *Facts, now time.Time) time.Time {
 	var next time.Time
 	if supervision := facts.Supervision; supervision != nil {
 		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
 			next = parked.FollowUpAt
 		}
+	}
+	if _, day, _, ok := DueMoments(facts); ok && day.After(now) && (next.IsZero() || day.Before(next)) {
+		next = day
 	}
 	for _, at := range moments(facts, now) {
 		if next.IsZero() || at.Before(next) {

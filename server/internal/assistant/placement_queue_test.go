@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -23,19 +24,7 @@ import (
 func TestTaskPlanExplicitMachineKeepsBackwardCompatibility(t *testing.T) {
 	e := newPlacementTestEnv(t)
 	ctx := context.Background()
-	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{
-		"tasks":[{
-			"title":"Run explicit check",
-			"prompt":"Inspect repository files",
-			"machine":"linux-idle",
-			"cwd":"~/repo",
-			"role":"worker",
-			"readonly":true,
-			"goal":"Confirm layout",
-			"user_requested":true,
-			"why":"Explicit target requested"
-		}]
-	}`))
+	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{"tasks":[{"title":"Run explicit check","prompt":"Inspect repository files","machine":"linux-idle","cwd":"~/repo","role":"worker","readonly":true,"goal":"Confirm layout","user_requested":true,"why":"Explicit target requested"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,25 +68,7 @@ func TestTaskPlanOptionalMachineConstraintsValidationAndPersistence(t *testing.T
 	}
 
 	// Valid optional machine with placement_constraints defers ~ expansion and persists pending_placement across reload.
-	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{
-		"tasks":[{
-			"title":"Auto placed task",
-			"prompt":"Secret task prompt never shown to scheduler",
-			"cwd":"~/repo",
-			"launcher":"codex",
-			"role":"worker",
-			"readonly":true,
-			"goal":"Inspect codebase",
-			"user_requested":true,
-			"why":"Any healthy Linux worker",
-			"placement_constraints":{
-				"os":"LINUX",
-				"capabilities":["GPU","linux"],
-				"workload":"HEAVY",
-				"candidate_machines":["linux-idle","linux-heavy"]
-			}
-		}]
-	}`))
+	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{"tasks":[{"title":"Auto placed task","prompt":"Secret task prompt never shown to scheduler","cwd":"~/repo","launcher":"codex","role":"worker","readonly":true,"goal":"Inspect codebase","user_requested":true,"why":"Any healthy Linux worker","placement_constraints":{"os":"LINUX","capabilities":["GPU","linux"],"workload":"HEAVY","candidate_machines":["linux-idle","linux-heavy"]}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,21 +127,7 @@ func TestPlacementPendingEndpointLeasePrivacyAndEvents(t *testing.T) {
 	_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
 
 	// Enqueue one visible task and one hidden privacy-space task.
-	pubRes, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{
-		"tasks":[{
-			"title":"Public Secret Title",
-			"context":"Private context hint",
-			"prompt":"Ultra secret prompt body",
-			"cwd":"~/repo",
-			"launcher":"codex",
-			"role":"worker",
-			"readonly":true,
-			"goal":"Check repo",
-			"user_requested":true,
-			"why":"Public work",
-			"placement_constraints":{"os":"linux","workload":"standard"}
-		}]
-	}`))
+	pubRes, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{"tasks":[{"title":"Public Secret Title","context":"Private context hint","prompt":"Ultra secret prompt body","cwd":"~/repo","launcher":"codex","role":"worker","readonly":true,"goal":"Check repo","user_requested":true,"why":"Public work","placement_constraints":{"os":"linux","workload":"standard"}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,18 +135,7 @@ func TestPlacementPendingEndpointLeasePrivacyAndEvents(t *testing.T) {
 	pubPlan, _ := e.s.loadPlan(ctx, pubPlanID)
 	pubTodoID := pubPlan.Tasks[0].TodoID
 
-	privRes, err := e.s.toolTaskPlan(ctx, "conv_priv", json.RawMessage(`{
-		"tasks":[{
-			"title":"Health private task",
-			"prompt":"Sensitive medical prompt",
-			"cwd":"~/notes",
-			"role":"worker",
-			"readonly":true,
-			"goal":"Check notes",
-			"user_requested":true,
-			"why":"Private work"
-		}]
-	}`))
+	privRes, err := e.s.toolTaskPlan(ctx, "conv_priv", json.RawMessage(`{"tasks":[{"title":"Health private task","prompt":"Sensitive medical prompt","cwd":"~/notes","role":"worker","readonly":true,"goal":"Check notes","user_requested":true,"why":"Private work"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,24 +190,7 @@ func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
 	ctx := context.Background()
 	_ = e.doReq(http.MethodGet, "/api/v1/assistant/placement/pending", roleExtension, "sched-ext", "")
 
-	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{
-		"tasks":[{
-			"title":"Linux worker job",
-			"prompt":"Run tests",
-			"cwd":"~/repo",
-			"launcher":"codex",
-			"role":"worker",
-			"readonly":true,
-			"goal":"Verify suite",
-			"user_requested":true,
-			"why":"Needs Linux worker",
-			"placement_constraints":{
-				"os":"linux",
-				"capabilities":["amd64"],
-				"candidate_machines":["linux-idle","linux-heavy","hub-1","mac-1"]
-			}
-		}]
-	}`))
+	res, err := e.s.toolTaskPlan(ctx, "conv_pub", json.RawMessage(`{"tasks":[{"title":"Linux worker job","prompt":"Run tests","cwd":"~/repo","launcher":"codex","role":"worker","readonly":true,"goal":"Verify suite","user_requested":true,"why":"Needs Linux worker","placement_constraints":{"os":"linux","capabilities":["amd64"],"candidate_machines":["linux-idle","linux-heavy","hub-1","mac-1"]}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,14 +218,14 @@ func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
 	}
 
 	// 4. Failing launcher on target machine returns 422 launcher_unavailable.
-	e.s.health.recs = map[string]*LauncherHealth{
-		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: healthFailing, Kind: errKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
+	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
+		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: models.HealthFailing, Kind: models.ErrKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
 	}
 	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try broken launcher","version":1}`)
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "launcher_unavailable") {
 		t.Fatalf("unhealthy launcher assign = %d %s, want 422 launcher_unavailable", rec.Code, rec.Body.String())
 	}
-	e.s.health.recs = nil
+	e.s.models().HealthState().Recs = nil
 
 	// 4b. Missing target directory returns 422 directory_missing.
 	e.f.mu.Lock()
@@ -1041,18 +970,18 @@ func createFallbackPlan(t *testing.T, e *placementTestEnv, args json.RawMessage)
 
 // failingUsageLimit is a fresh usage-limit health record: unusable without an on-the-spot probe, so the test stays
 // deterministic (launcherUnusableNow returns it immediately within healthRecheckThrottle).
-func failingUsageLimit(machine, launcher string) *LauncherHealth {
-	return &LauncherHealth{
-		Machine: machine, Launcher: launcher, State: healthFailing, Kind: errKindUsageLimit,
+func failingUsageLimit(machine, launcher string) *models.LauncherHealth {
+	return &models.LauncherHealth{
+		Machine: machine, Launcher: launcher, State: models.HealthFailing, Kind: models.ErrKindUsageLimit,
 		Error: "usage limit reached", CheckedAt: time.Now(),
 	}
 }
 
 // failingOther is a fresh non-usage-limit failure: launcherUnusableNow re-probes it on the spot, so the test can
 // exercise the stale-record recovery path deterministically through the fake node's health check answer.
-func failingOther(machine, launcher string) *LauncherHealth {
-	return &LauncherHealth{
-		Machine: machine, Launcher: launcher, State: healthFailing, Kind: errKindOther,
+func failingOther(machine, launcher string) *models.LauncherHealth {
+	return &models.LauncherHealth{
+		Machine: machine, Launcher: launcher, State: models.HealthFailing, Kind: models.ErrKindOther,
 		Error: "something broke", CheckedAt: time.Now(),
 	}
 }
@@ -1066,7 +995,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
 		// pt.Launcher == "" resolves to claude; the lowest-load linux-idle has it failing.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1105,8 +1034,8 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("unhealthy tier launcher skips lowest load on the per-machine tier resolution", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		saveTier(t, e.s, "dev", ModelTier{Launcher: "codex", Model: "m1"})
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
+		saveTier(t, e.s, "dev", models.ModelTier{Launcher: "codex", Model: "m1"})
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1123,13 +1052,13 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("healthy tier candidate accepted even when the default launcher is unhealthy there", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		saveTier(t, e.s, "dev", ModelTier{
+		saveTier(t, e.s, "dev", models.ModelTier{
 			Launcher: "codex", Model: "m1",
-			Candidates: []TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "claude", Model: "m2"}},
+			Candidates: []models.TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "claude", Model: "m2"}},
 		})
 		// The default claude launcher fails on the lowest-load machine, but the tier's first candidate codex is fine:
 		// filtering the default launcher instead of the tier-resolved one would wrongly skip this machine.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1172,7 +1101,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		ctx := context.Background()
 		// The fake node answers a passing launchers.check, so launcherUnusableNow clears the stale record instead of
 		// requeuing a task this healthy machine can start.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
 		_ = createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1188,7 +1117,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("all machines unusable keeps the safe queue-and-retry behavior without starting", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		e.s.health.recs = map[string]*LauncherHealth{
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
 			"linux-idle/claude":  failingUsageLimit("linux-idle", "claude"),
 			"linux-heavy/claude": failingUsageLimit("linux-heavy", "claude"),
 		}
@@ -1222,7 +1151,7 @@ func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing
 	planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 	p, _ := e.s.loadPlan(ctx, planID)
 	todoID := p.Tasks[0].TodoID
-	e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 
 	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext",
 		`{"machine":"linux-idle","reason":"unhealthy default","version":1}`)

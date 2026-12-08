@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,6 +42,8 @@ func (s *Service) startDefaultsPreviewRoutes() {
 				Workload   string `json:"workload,omitempty"`
 				Permission string `json:"permission,omitempty"`
 				WorkMode   string `json:"work_mode,omitempty"`
+				Direction  string `json:"direction,omitempty"`
+				Project    string `json:"project,omitempty"`
 			} `json:"task"`
 			Caller struct {
 				Launcher  string  `json:"launcher,omitempty"`
@@ -63,7 +68,7 @@ func (s *Service) startDefaultsPreviewRoutes() {
 		}
 		m, ok := s.machineByName(ctx, in.Task.Machine)
 		if !ok {
-			apierr.Write(w, http.StatusNotFound, errUnknownMachine)
+			apierr.Write(w, http.StatusNotFound, models.ErrUnknownMachine)
 			return
 		}
 		if in.Task.Role != "" && !slices.Contains(startDefaultsRoles, in.Task.Role) {
@@ -116,6 +121,14 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			}))
 			return
 		}
+		if in.Task.Direction != "" && !startdefaults.ValidMatcherID(in.Task.Direction) {
+			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("task.direction must be 1 to %d valid identifier characters", startDefaultsMaxMatcherIDBytes))
+			return
+		}
+		if in.Task.Project != "" && !startdefaults.ValidMatcherID(in.Task.Project) {
+			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("task.project must be 1 to %d valid identifier characters", startDefaultsMaxMatcherIDBytes))
+			return
+		}
 		var callerAgyMode *string
 		if in.Caller.AgyMode != nil {
 			v := strings.TrimSpace(*in.Caller.AgyMode)
@@ -147,6 +160,7 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			Machine: m.ID, Role: in.Task.Role, Readonly: in.Task.Readonly,
 			Supervisor: in.Task.Supervisor, DoneWhen: in.Task.DoneWhen,
 			Origin: origin, Guest: in.Task.Guest, Workload: workload, Permission: permission, WorkMode: workMode,
+			Direction: in.Task.Direction, Project: in.Task.Project,
 		}
 		if facts.Role == "" {
 			facts.Role = "worker"
@@ -235,7 +249,7 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 	// Mirror applyStartPreset before the real resolve: a matched rule clears blank caller launch fields even when it
 	// offers only extras. With no matching rule the raw caller fields stay, exactly as startTaskAgent leaves them.
 	rawEffort := effort
-	previewTask := PlanTask{Machine: facts.Machine, Launcher: launcher, Model: model, Tier: tier, Readonly: facts.Readonly}
+	previewTask := PlanTask{Machine: facts.Machine, Launcher: launcher, Model: model, Tier: tier, Readonly: facts.Readonly, Permission: facts.Permission}
 	if matched && !callerNamedLaunch {
 		previewTask.Launcher, previewTask.Model, previewTask.Tier = "", "", ""
 		rawEffort = strings.TrimSpace(effort)
@@ -244,18 +258,18 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 		}
 	}
 	if _, ok := s.machineByName(ctx, facts.Machine); !ok {
-		return nil, http.StatusNotFound, errUnknownMachine
+		return nil, http.StatusNotFound, models.ErrUnknownMachine
 	}
 	resolved, _, fit, params, err := s.resolvePlanTask(ctx, &previewTask, launchadapt.DraftFromTaskPlan, nil)
 	if err != nil {
 		return nil, startDefaultsPreviewErrorStatus(err), err
 	}
 	if facts.Permission == "" && !facts.Readonly {
-		if resolved.EffectiveLegacyMode() == "plan" && fit.supportsPermissionMode("plan") {
+		if resolved.EffectiveLegacyMode() == "plan" && fit.SupportsPermissionMode("plan") {
 			facts.Permission = "plan"
 		}
 	}
-	agent := fit.agent
+	agent := fit.Agent
 	if vocab := previewEffortVocab(agent); rawEffort != "" && !slices.Contains(vocab, rawEffort) {
 		return nil, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
 			"field": i18n.Verbatim("caller.effort"), "values": i18n.Verbatim(strings.Join(vocab, ", ")),
@@ -300,7 +314,7 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 	callerWins := []string{}
 	tierEffort := false
 	if strings.TrimSpace(tier) != "" {
-		if pick, err := s.pickTierCandidate(ctx, tier, tierFacts{Machine: facts.Machine}); err == nil && pick.Tier.Effort != "" {
+		if pick, err := s.models().PickTierCandidate(ctx, tier, models.TierFacts{Machine: facts.Machine}); err == nil && pick.Tier.Effort != "" {
 			tierEffort = true
 		}
 	}
@@ -377,7 +391,7 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 // and the node makes the final capability check, so the preview accepts any level some task agent takes.
 func previewEffortVocab(agent string) []string {
 	if agent != "" {
-		return providerEffortVocab("", agent)
+		return models.ProviderEffortVocab("", agent)
 	}
 	return slices.DeleteFunc(slices.Clone(proto.EffortWords), func(e string) bool {
 		return !slices.Contains(proto.EffortLevels, e) && !slices.Contains(proto.CodexEffortLevels, e)

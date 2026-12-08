@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -550,7 +551,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	homeFor := func(id string) string {
 		m := s.directionMachine(ctx, cfg, id)
 		if s.devs != nil {
-			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads stateSince)
+			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads published marks)
 		}
 		return m
 	}
@@ -967,7 +968,8 @@ func (s *Service) askTick(now time.Time) {
 	}
 }
 
-// needsYouLocked: the conversation holding the card needs the user itself, so it cannot handle an owner-only card.
+// needsYouLocked: the published state says the conversation holding the card needs the user itself, so it cannot
+// handle an owner-only card.
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()
@@ -975,8 +977,8 @@ func (r *askRoute) needsYouLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateNeedsYou
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateNeedsYou
 }
 
 // busyLocked: the conversation the card waits with is on a turn now, as the state the apps show it says: it is working
@@ -987,8 +989,8 @@ func (r *askRoute) busyLocked(s *Service) bool {
 	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
-	return ok && mk.state == proto.StateWorking
+	mk, ok := s.fleet.stateMarks.Get(machine, to)
+	return ok && mk.State() == proto.StateWorking
 }
 
 // ringAsks tells the user of task todo's cards ids, still pending and not told yet, as one: the apps get each card
@@ -1145,6 +1147,7 @@ type askEscalateArgs struct {
 	RawTodoID             string
 	TodoID, InteractionID string
 	Reason, Recommend     string
+	Links                 []visualLink
 	WhyOwner              string
 	P0                    bool
 }
@@ -1153,12 +1156,14 @@ type askEscalateArgs struct {
 // why_owner and a reason. The notify judgment evaluation reads the model's calls with it too.
 func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	var a struct {
-		TodoID        string `json:"todo_id"`
-		InteractionID string `json:"interaction_id"`
-		Reason        string `json:"reason"`
-		Recommend     string `json:"recommend"`
-		WhyOwner      string `json:"why_owner"`
-		P0            bool   `json:"p0"`
+		Link          string       `json:"link"`
+		Links         []visualLink `json:"links"`
+		TodoID        string       `json:"todo_id"`
+		InteractionID string       `json:"interaction_id"`
+		Reason        string       `json:"reason"`
+		Recommend     string       `json:"recommend"`
+		WhyOwner      string       `json:"why_owner"`
+		P0            bool         `json:"p0"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return askEscalateArgs{}, fmt.Errorf("arguments: %w", err)
@@ -1176,7 +1181,7 @@ func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	if reason == "" {
 		return askEscalateArgs{}, errors.New("reason is required: in a sentence, what the user is to decide")
 	}
-	return askEscalateArgs{RawTodoID: a.TodoID, TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, WhyOwner: a.WhyOwner, P0: a.P0}, nil
+	return askEscalateArgs{RawTodoID: a.TodoID, TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, Links: normalizedCardLinks(a.Link, a.Links), WhyOwner: a.WhyOwner, P0: a.P0}, nil
 }
 
 // toolAskEscalate hands the user a task's waiting cards or one taskless card held by the caller.
@@ -1187,11 +1192,11 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	}
 	todoID, interactionID, reason, recommend := p.TodoID, p.InteractionID, p.Reason, p.Recommend
 	a := p
-	d := proto.Delegate{Reason: reason, Recommend: recommend}
+	d := proto.Delegate{Reason: reason, Recommend: recommend, Links: p.Links}
 	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
-	if interactionID != "" {
-		return s.escalateStandaloneAsk(ctx, self, interactionID, d, esc)
+	if _, card := s.pendingIx(todoID); card || interactionID != "" { // a card's id passed as todo_id escalates that card
+		return s.escalateStandaloneAsk(ctx, self, interactionID+todoID, d, esc) // parseAskEscalateArgs keeps one of the two
 	}
 	if s.ensureTodosLoaded(ctx) != nil {
 		return "", errTodosUnavailable
@@ -1230,6 +1235,12 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	}
 	for _, ix := range rung {
 		s.recordAskEscalation(ix, self, t.ID, recommend, esc)
+	}
+	if err := s.promoteSupervision(self); err != nil {
+		s.logf("ask_escalate: promote supervision hold for %s failed: %v; releasing hold fail-open", short(self), err)
+		if relErr := s.releasePushes(ctx, self); relErr != nil {
+			s.logf("ask_escalate: fail-open release hold for %s also failed: %v", short(self), relErr)
+		}
 	}
 	if !main {
 		// The main conversation knows the user was asked, and what this leader recommends: it does not ask again.
@@ -1289,6 +1300,12 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	s.retireRoutedCardWakes(ctx, self, id, route)
 	s.tellRungAsks([]proto.Interaction{ix}, true, nil, esc)
 	s.recordAskEscalation(ix, self, "", d.Recommend, esc)
+	if err := s.promoteSupervision(self); err != nil {
+		s.logf("ask_escalate: promote supervision hold for %s failed: %v; releasing hold fail-open", short(self), err)
+		if relErr := s.releasePushes(ctx, self); relErr != nil {
+			s.logf("ask_escalate: fail-open release hold for %s also failed: %v", short(self), relErr)
+		}
+	}
 	if esc.held {
 		return "The card is in the user's Needs you list and briefing without a push, with your reason and recommendation.", nil
 	}
@@ -1325,13 +1342,14 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 		return
 	}
 	at := decisionNow()
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
 	wrote := false
 	for i, q := range ix.Questions {
 		c := decisionText(answers[q.Question])
 		if c == "" {
 			continue
 		}
-		ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
+		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo,
 			Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent,
 			SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
 		if err != nil {
@@ -1349,18 +1367,20 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 // and keeps that as the task's decision: the supervisor's call, made by self, never the user's. The agent gets it
 // marked as the assistant's answer (AnsweredBy), with reason.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) error {
-	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: reason}
+	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitizeSupervisorApprovalReason(reason)}
 	if ix.Kind == proto.IxPlan {
 		r.Approve = &allow
 		if allow {
 			r.Mode = "default"
 		} else {
 			r.Feedback = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPlan, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	} else {
 		r.Allow = &allow
 		if !allow {
 			r.Message = reason
+			r.ReceiptMessage = cardreceipt.Deny(s.lang(ctx), cardreceipt.KindPermission, s.cardAnswerActor(ctx, ix, self), reason)
 		}
 	}
 	if err := s.resolveRemembered(ix.ID, r, false); err != nil {
@@ -1377,7 +1397,8 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1409,7 +1430,8 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 		return nil
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
@@ -1461,7 +1483,8 @@ func (s *Service) escalatedResolved(ctx context.Context, ix proto.Interaction, r
 		return
 	}
 	at := decisionNow()
-	wrote, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
+	insertCtx := s.cardThreadCtx(ctx, todo, ix)
+	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c,
 		Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)

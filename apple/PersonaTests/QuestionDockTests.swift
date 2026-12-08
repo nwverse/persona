@@ -61,13 +61,6 @@ struct QuestionDockTests {
         #expect(!QuestionDockState().showing([]))
     }
 
-    @Test func theDotsShowAWindowAroundTheShownCard() {
-        #expect(QuestionDockLogic.dots(count: 5, shown: 4) == 0..<5)
-        #expect(QuestionDockLogic.dots(count: 12, shown: 0) == 0..<7)
-        #expect(QuestionDockLogic.dots(count: 12, shown: 6) == 3..<10)
-        #expect(QuestionDockLogic.dots(count: 12, shown: 11) == 5..<12)
-    }
-
     @Test func skipIsUnavailableForTerminalQuestionsPermissionsAndPlans() {
         #expect(QuestionDockLogic.noSkip(kind: .screen, command: false, canSkip: false) == .terminal)
         #expect(QuestionDockLogic.noSkip(kind: .screen, command: true, canSkip: false) == .permission)
@@ -243,5 +236,33 @@ struct QuestionDockTests {
         state.syncCards(["new"])
         #expect(state.collapseReason == nil)
         #expect(state.showing(["new"]) && state.isShowingCard)
+    }
+
+    @MainActor @Test func draggingNearBottomDoesNotAutoExpandUntilScrollSettles() {
+        let state = QuestionDockState()
+        let ids = ["q1"]
+        state.syncCards(ids)
+
+        // Scroll up past collapse threshold auto-collapses with reason .scroll.
+        #expect(state.handleScroll(gap: 80, userDragging: true, now: 10.0))
+        #expect(!state.showing(ids) && !state.isShowingCard && state.collapseReason == .scroll)
+
+        // Passing through <= 24 pt while the user is still dragging/gliding must not expand mid-gesture.
+        #expect(state.evaluateScroll(gap: 24, userDragging: true, now: 11.0) == nil)
+        #expect(state.evaluateScroll(gap: 12, userDragging: true, now: 11.05) == nil)
+        #expect(state.evaluateScroll(gap: 0, userDragging: true, now: 11.1) == nil)
+        #expect(!state.showing(ids) && !state.isShowingCard && state.collapseReason == .scroll)
+
+        // If the user drags back away before letting go, settling far from the bottom keeps the dock collapsed.
+        #expect(state.evaluateScroll(gap: 90, userDragging: true, now: 11.2) == nil)
+        #expect(state.evaluateScroll(gap: 90, userDragging: false, now: 11.3) == nil)
+        #expect(!state.showing(ids) && state.collapseReason == .scroll)
+
+        // Dragging near the bottom still waits until idle, then auto-expands cleanly on settle.
+        #expect(state.evaluateScroll(gap: 10, userDragging: true, now: 12.0) == nil)
+        let action = state.evaluateScroll(gap: 10, userDragging: false, now: 12.1)
+        #expect(action == .expand)
+        state.apply(.expand, now: 12.1)
+        #expect(state.showing(ids) && state.isShowingCard && state.collapseReason == nil)
     }
 }

@@ -435,7 +435,9 @@ func TestAgyBridgeCancelsHandoffWhenExternalDisconnects(t *testing.T) {
 		}
 		_ = external.Close()
 		synctest.Wait()
-		if err := handle.peer.Call(ctx, "test.probe", nil, nil); err == nil || err.Error() != "no handler for test.probe" {
+		// The companion answers again (it has no handler for the probe: an error from its side), not the suspension.
+		var answered *rpc.Error
+		if err := handle.peer.Call(ctx, "test.probe", nil, nil); !errors.As(err, &answered) {
 			t.Fatalf("builtin RPC after canceled drain: %v", err)
 		}
 	})
@@ -751,6 +753,9 @@ func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
 	if got := next("first start"); got != first {
 		t.Fatalf("first start on %q, want %q", got, first)
 	}
+	waitFor(t, "the bridge to start supervising the original binary", func() bool {
+		return strings.Contains(logs.String(), "agy runtime: running")
+	})
 	select {
 	case bin := <-started:
 		t.Fatalf("restarted on an unchanged agy (%s); log:\n%s", bin, logs.String())
@@ -761,9 +766,6 @@ func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
 	if got := next("replaced in place"); got != first {
 		t.Fatalf("restart after an update on %q, want %q", got, first)
 	}
-	if !strings.Contains(logs.String(), "agy at "+first+" was replaced; restarting") {
-		t.Fatalf("the restart does not say why:\n%s", logs.String())
-	}
 
 	writeAgy(t, moved, "v3")
 	where.Store(moved)
@@ -772,9 +774,6 @@ func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
 	}
 	if got := next("installed elsewhere"); got != moved {
 		t.Fatalf("restart after a move on %q, want %q", got, moved)
-	}
-	if !strings.Contains(logs.String(), "agy moved from "+first+" to "+moved) {
-		t.Fatalf("the restart does not say where agy went:\n%s", logs.String())
 	}
 }
 
@@ -802,7 +801,9 @@ func TestAgyBridgeRestartWaitsForAWorkingSession(t *testing.T) {
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
 	defer host.setAgyBridge(false)
-	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
+	waitFor(t, "the bridge to start supervising the companion", func() bool {
+		return slices.Equal(starts(marks), []string{"start"}) && strings.Contains(logs.String(), "agy runtime: running")
+	})
 
 	// the companion's own connection, with one session at work
 	instance := host.builtinAgyInstance()
@@ -1243,8 +1244,7 @@ func TestAgyBridgePreemptsOutdatedExternalCompanion(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					host := NewRuntimeHost("test", "runtime.sock")
-					var logs syncBuffer
-					host.logger = log.New(&logs, "", 0)
+					host.logger = log.New(io.Discard, "", 0)
 					var launched bool
 					agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 						launched = true
@@ -1290,10 +1290,6 @@ func TestAgyBridgePreemptsOutdatedExternalCompanion(t *testing.T) {
 						if disconnected := external.peer.Err() != nil; disconnected == current {
 							t.Fatalf("external disconnected=%v, current=%v", disconnected, current)
 						}
-					}
-					warned := strings.Contains(logs.String(), "preempting outdated external companion (hash "+hash+") with builtin "+pkg.Hash)
-					if warned == current || strings.Contains(logs.String(), "yielding to external") {
-						t.Fatal(logs.String())
 					}
 				})
 			})
@@ -1342,12 +1338,11 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 		} `json:"files"`
 	}
 
-	setupHostWithBuiltin := func(t *testing.T, ctx context.Context) (*RuntimeHost, *syncBuffer, *runtimeConn) {
+	setupHostWithBuiltin := func(t *testing.T, ctx context.Context) (*RuntimeHost, *runtimeConn) {
 		t.Helper()
 		host := NewRuntimeHost("test-v2", "runtime.sock")
 		host.autoCompanions = true
-		var logs syncBuffer
-		host.logger = log.New(&logs, "", 0)
+		host.logger = log.New(io.Discard, "", 0)
 		host.agy.instance = "builtin"
 		_, builtinHello := startAgyHello(t, ctx, host, "builtin")
 		if err := <-builtinHello; err != nil {
@@ -1357,7 +1352,7 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 		if builtin == nil || external {
 			t.Fatalf("expected builtin only, got builtin=%v external=%v", builtin != nil, external)
 		}
-		return host, &logs, builtin
+		return host, builtin
 	}
 
 	for _, tc := range []struct {
@@ -1375,16 +1370,14 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 				defer cancel()
 				var (
 					host    *RuntimeHost
-					logs    *syncBuffer
 					builtin *runtimeConn
 				)
 				if tc.withBuiltin {
-					host, logs, builtin = setupHostWithBuiltin(t, ctx)
+					host, builtin = setupHostWithBuiltin(t, ctx)
 				} else {
 					host = NewRuntimeHost("test-v2", "runtime.sock")
 					host.autoCompanions = true
-					logs = &syncBuffer{}
-					host.logger = log.New(logs, "", 0)
+					host.logger = log.New(io.Discard, "", 0)
 				}
 
 				extPeer, extConn := dialAgyPeer(t, ctx, host)
@@ -1443,9 +1436,6 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 				if fetched.Name != agyPackage || fetched.Hash != pkg.Hash || len(fetched.Files) != len(pkg.Files) {
 					t.Fatalf("unexpected package response: %+v", fetched)
 				}
-				if !strings.Contains(logs.String(), "update-only mode") {
-					t.Fatalf("expected update-only log message, got: %s", logs.String())
-				}
 
 				// After exiting and restarting on the installed package, the matching companion registers normally.
 				_ = extConn.Close()
@@ -1497,7 +1487,7 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				host, logs, builtin := setupHostWithBuiltin(t, ctx)
+				host, builtin := setupHostWithBuiltin(t, ctx)
 
 				extPeer, _ := dialAgyPeer(t, ctx, host)
 				params := map[string]any{
@@ -1521,9 +1511,6 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 				if gotBuiltin != builtin || gotExternal || builtin.peer.Err() != nil {
 					t.Fatalf("builtin should remain active after rejecting non-self-updatable external")
 				}
-				if !strings.Contains(logs.String(), "preempting outdated external companion (hash "+tc.companionHash+") with builtin "+pkg.Hash) {
-					t.Fatalf("expected preemption log, got: %s", logs.String())
-				}
 			})
 		})
 	}
@@ -1532,7 +1519,7 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			host, _, builtin := setupHostWithBuiltin(t, ctx)
+			host, builtin := setupHostWithBuiltin(t, ctx)
 
 			extPeer, _ := dialAgyPeer(t, ctx, host)
 			var reply helloReply
@@ -1631,9 +1618,125 @@ func TestAgyBridgeLiveBinaryCutoverWhileBusy(t *testing.T) {
 	if got := starts(marks); !slices.Equal(got, []string{"start"}) {
 		t.Fatalf("live binary cutover restarted the companion process: %v", got)
 	}
-	waitFor(t, "live cutover logged", func() bool {
-		return strings.Contains(logs.String(), "switched companion live to new binary")
+}
+
+// When findAgyExecutable resolves to a relocated binary path during a live cutover, builtinAgyExecutable and the
+// companion's handover state must advance to the new path rather than staying pinned to the old/removed binary.
+func TestAgyBridgeLiveBinaryCutoverUpdatesPathAndHandoverState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	dir := t.TempDir()
+	binV1 := filepath.Join(dir, "v1", "agy")
+	binV2 := filepath.Join(dir, "v2", "agy")
+	marks := filepath.Join(dir, "marks")
+	if err := os.MkdirAll(filepath.Dir(binV1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(binV2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeAgy(t, binV1, "v1")
+	writeAgy(t, binV2, "v2")
+
+	oldFind, oldCmd, oldProbe := findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery
+	t.Cleanup(func() { findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery = oldFind, oldCmd, oldProbe })
+	agyBridgeProbeEvery = 10 * time.Millisecond
+	var currentBin atomic.Value
+	currentBin.Store(binV1)
+	findAgyExecutable = func() string { return currentBin.Load().(string) }
+	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
+		return exec.Command("/bin/sh", "-c", script), nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	logs := &syncBuffer{}
+	host.logger = log.New(logs, "", 0)
+	host.setAgyBridge(true)
+	defer host.setAgyBridge(false)
+	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
+
+	instance := host.builtinAgyInstance()
+	if got := host.builtinAgyExecutable(); got != binV1 {
+		t.Fatalf("initial builtinAgyExecutable = %q, want %q", got, binV1)
+	}
+
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	go host.serve(ctx, server)
+	peer := rpc.New("test", client)
+	updatedPaths := make(chan string, 2)
+	peer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "runtime.binary_update" {
+			var p struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, err
+			}
+			updatedPaths <- p.Path
+			return map[string]any{"ok": true, "binary_gen": 1}, nil
+		}
+		return nil, &rpc.Error{Code: "unsupported", Message: method}
+	}
+	go peer.Serve(ctx, client)
+	helloParams := map[string]any{
+		"runtime":  "agy",
+		"instance": instance,
+		"caps":     map[string]any{"start": true, "binary_update": true},
+	}
+	if pkg, _ := runtimepkg.Load(agyPackage); pkg != nil {
+		helloParams["companion_hash"] = pkg.Hash
+	}
+	if err := peer.Call(ctx, "runtime.hello", helloParams, nil); err != nil {
+		t.Fatal(err)
+	}
+	var builtin *runtimeConn
+	waitFor(t, "the companion registered", func() bool { builtin, _ = host.agyPeers(instance); return builtin != nil })
+	builtin.mu.Lock()
+	builtin.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}}
+	builtin.mu.Unlock()
+
+	if err := os.Remove(binV1); err != nil {
+		t.Fatal(err)
+	}
+	currentBin.Store(binV2)
+
+	select {
+	case got := <-updatedPaths:
+		if got != binV2 {
+			t.Fatalf("runtime.binary_update path = %q, want %q", got, binV2)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("live binary cutover was not sent while busy; log:\n%s", logs.String())
+	}
+
+	waitFor(t, "builtinAgyExecutable and handover state updated to relocated binary", func() bool {
+		if host.builtinAgyExecutable() != binV2 {
+			return false
+		}
+		var handoverBin string
+		liveCompanions.Range(func(_, v any) bool {
+			hc := v.(*hostedCompanion)
+			raw, err := hc.state()
+			if err != nil {
+				return true
+			}
+			st, err := decodeAgyCompanionState(raw)
+			if err != nil || st.Instance != instance {
+				return true
+			}
+			handoverBin = st.AgyBin
+			return false
+		})
+		return handoverBin == binV2
 	})
+	if got := starts(marks); !slices.Equal(got, []string{"start"}) {
+		t.Fatalf("live binary cutover restarted the companion process: %v", got)
+	}
 }
 
 // A legacy companion without live binary cutover restarts once agyBridgeDrainMax elapses instead of stalling

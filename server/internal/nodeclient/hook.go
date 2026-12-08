@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
@@ -84,6 +85,14 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 	}
 	if len(args) > 0 && args[0] == GlobalHookFlag { // an entry in the user's settings.json: report only
 		ReportHook(ctx, input, HookPane(os.Getenv))
+		return
+	}
+	if err := persistAssistantShellPATH(input, os.Getenv); err != nil {
+		out, _ := json.Marshal(map[string]any{
+			"continue":   false,
+			"stopReason": i18n.T(i18n.From(ctx), "node-larkgate.shell_env_unavailable"),
+		})
+		_, _ = stdout.Write(append(out, '\n'))
 		return
 	}
 	if len(args) >= 2 && args[0] == GateWordsFlag && !mentionsGateWord(input, args[1]) {
@@ -207,6 +216,13 @@ func runsCua(input json.RawMessage) bool {
 // same request for up to ResumeWait: the interaction keeps its id, and the hub keeps it pending through the gap.
 // No node at all: nil at once, the TUI asks as usual.
 func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessage {
+	var cached struct {
+		HookEventName string `json:"hook_event_name"`
+		ToolName      string `json:"tool_name"`
+	}
+	if json.Unmarshal(input, &cached) == nil && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" {
+		return json.RawMessage(`{"continue":true}`)
+	}
 	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt()}
 	req.AgentPID, req.AgentStart = AgentOf(input)
 	// A live node answers by the interaction's expiry; a socket that is there but never answers must not hold Claude.

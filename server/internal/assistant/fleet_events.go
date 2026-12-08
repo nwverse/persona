@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -19,17 +21,16 @@ import (
 
 // ---- the nodes' events and requests ----
 
-// nodeEventCheckWait bounds the tombstone check of a node's event.
+// nodeEventCheckWait bounds the tombstone check of a node's event (#18578: never hold the node's read loop).
 const nodeEventCheckWait = 3 * time.Second
 
-// NodeEvent takes a node's event before the hub does (devices.Options.Event); false: the hub does not get it (the
-// manager tells it what follows instead).
+// NodeEvent takes a node's event before the hub does (devices.Options.Event); false: the hub does not get it.
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
-		s.launchersChanged(machine)
+		s.models().LaunchersChanged(machine)
+		s.resumeSetupRelays(context.Background(), machine, "", false)
 		return false
 	}
-	// Bounded (#18578): a stalled database drops this event after a few seconds instead of holding the node's read loop.
 	check, cancel := context.WithTimeout(context.Background(), nodeEventCheckWait)
 	err := s.conversationParamsAvailable(check, machine, params)
 	cancel()
@@ -117,9 +118,8 @@ type nodeInteractionEnd struct {
 	target    *pending  // exact live occurrence pinned before admission, including legacy zero timestamps
 }
 
-// endNodeInteraction applies a node's cancellation only to the occurrence that
-// node was waiting on. Occurrence-less events retain legacy ID-only behavior;
-// newer peers never let a delayed cancel/dismiss end a same-ID replacement.
+// endNodeInteraction applies a node's cancellation only to the occurrence that node was waiting on (occurrence-less
+// events: by id only), so a delayed cancel never ends a same-ID replacement.
 func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText string, resolution *proto.Resolution) {
 	runCtx := s.runCtx()
 	retry := func(event nodeInteractionEnd) {
@@ -273,11 +273,22 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	}
 }
 
-// NodeRequest answers what of a node's requests is the manager's (devices.Options.Answer, with NodeAnswer's).
+// NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
-	// These ids name a direction and its optional coding Agent, not a Persona conversation on the calling node; do not
-	// run conversation-tombstone validation over them.
 	switch method {
+	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
+		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params)
+		return out, true, err
+	case assistantwire.NodeGoalWait:
+		var q assistantwire.GoalWaitQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		return assistantwire.GoalWaitReply{Waiting: ok && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil}, true, nil
 	case "direction.create":
 		if !s.fleetOn() {
 			return nil, false, nil
@@ -333,11 +344,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if mid == "" {
 			mid = machine
 		}
-		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{
-			Machine: mid,
-			Session: in.SessionID,
-			Target:  target,
-		})
+		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{Machine: mid, Session: in.SessionID, Target: target})
 		return directionFileNodeReply(out, refusal, err), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
@@ -380,9 +387,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
+		cardreceipt.StampDenyResolution(s.lang(ctx), p.Interaction.Kind, &r, err)
 		return r, true, err
 	case assistantwire.MethodCloseoutCheck: // a turn that did work ends without a closeout (agents_closeout.go)
-		return handleAssistantRequest(ctx, assistantwire.CloseoutCheckMethod, decode, func(ctx context.Context, p assistantwire.CloseoutCheckRequest) (assistantwire.CloseoutCheckResponse, error) {
+		return models.HandleAssistantRequest(ctx, assistantwire.CloseoutCheckMethod, decode, func(ctx context.Context, p assistantwire.CloseoutCheckRequest) (assistantwire.CloseoutCheckResponse, error) {
 			return s.closeoutCheck(ctx, machine, p), nil
 		})
 	case devicewire.MethodAuthorizeTaskTerminal:
@@ -392,7 +400,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		return map[string]bool{"authorized": s.authorizeTaskTerminal(ctx, machine, p)}, true, nil
 	case assistantwire.MethodCloseoutBrief: // a session starts: the closeout's form, up front (agents_closeout_brief.go)
-		return handleAssistantRequest(ctx, assistantwire.CloseoutBriefMethod, decode, func(ctx context.Context, p assistantwire.CloseoutBriefRequest) (assistantwire.CloseoutBriefResponse, error) {
+		return models.HandleAssistantRequest(ctx, assistantwire.CloseoutBriefMethod, decode, func(ctx context.Context, p assistantwire.CloseoutBriefRequest) (assistantwire.CloseoutBriefResponse, error) {
 			return s.closeoutStart(ctx, machine, p), nil
 		})
 	case "assistant.lark":
@@ -461,12 +469,20 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		// Only an assistant conversation defers tools: a guest, by the node's word or by the manager's own record
-		// (guest.go), has no ToolSearch to load one with (node/assistant_guest.go). An unchanged or failed answer
-		// carries no list to mark.
+		// Legacy path defers only an assistant non-guest; with tool_folding on (ST1) toolfold decides per Scene (Agents too).
 		if tools, ok := out["tools"].([]proto.Tool); ok {
-			deferring := p.Assistant && !p.Guest && !s.isGuest(ctx, machine, session)
-			out["tools"] = s.withToolLoading(ctx, session, tools, deferring)
+			guest := p.Guest || s.isGuest(ctx, machine, session)
+			deferring := p.Assistant && !guest
+			if s.ToolFoldingOn(ctx) {
+				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
+				out["tools"] = marked
+				if folded {
+					out["folding"] = true
+				}
+			} else {
+				out["tools"] = s.withToolLoading(ctx, session, tools, deferring)
+			}
 		}
 		return out, true, nil
 	case "mcp.call":
@@ -496,7 +512,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return nil, true, err
 			}
 		}
-		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name()); err != nil {
+		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name(), p.Assistant()); err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
@@ -529,19 +545,28 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		})
 		return res, true, err
 	}
-	return nil, false, nil
+	if reply, ok, err := s.kernel.Answer(ctx, method, params); ok { // module node methods (kb.cli_put_doc)
+		return reply, true, err
+	}
+	return nil, false, nil // a nil any, not a nil json.RawMessage in one: the passOn-to-hub fallback takes it (notify, #24499)
 }
 
-// FleetUp: the connection to the hub is (again) up: it gets every pending interaction, every session list and the
-// fleet again (it may have restarted and know nothing).
+// FleetUp: the hub connection is (again) up: it gets every pending interaction, session list and the fleet again.
 func (s *Service) FleetUp(ctx context.Context) {
+	s.fleetUpReset(ctx, true)
+}
+
+func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	if !s.fleetOn() {
 		return
 	}
 	s.fleetStart(ctx)
 	defer s.boardFleetUp() // the pending cards are read: the board may have changed while the assistant was away
 	s.fleet.sentMu.Lock()
-	s.fleet.sent, s.fleet.archived = nil, nil
+	if resetSent {
+		s.fleet.sent.Reset()
+	}
+	s.fleet.archived = nil
 	s.fleet.sentMu.Unlock()
 	s.tellPendingInteractions(ctx)
 	// Reconnect reads only session reviews. Other phone cards still belong to their
@@ -550,6 +575,7 @@ func (s *Service) FleetUp(ctx context.Context) {
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
+	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
@@ -559,6 +585,15 @@ func (s *Service) FleetUp(ctx context.Context) {
 // FleetEvent takes the hub's fleet.* events.
 func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMessage) bool {
 	switch name {
+	case assistantwire.EventFleetSessionsResync:
+		var p assistantwire.FleetSessionsResync
+		if json.Unmarshal(params, &p) == nil && p.MachineID != "" {
+			machine := string(p.MachineID)
+			s.fleet.sentMu.Lock()
+			s.fleet.sent.Forget(machine)
+			s.fleet.sentMu.Unlock()
+			s.publishSessions(machine)
+		}
 	case assistantwire.EventClients:
 		var c assistantwire.Clients
 		if json.Unmarshal(params, &c) == nil {
@@ -603,6 +638,16 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 				s.publishSessions(m.ID)
 			}
 		}
+	case assistantwire.EventDeletedSessions:
+		var p assistantwire.FleetDeletedSessions
+		if json.Unmarshal(params, &p) != nil || p.Deleted == nil {
+			return true // an older hub's or empty: the ones handed over last stay
+		}
+		if s.setHubDeleted(*p.Deleted) {
+			for _, m := range s.fleetMachines() {
+				s.publishSessions(m.ID)
+			}
+		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
@@ -614,6 +659,13 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
+		}
+	case assistantwire.EventArtifactDraftSettled:
+		var ev assistantwire.ArtifactDraftSettledEvent
+		if json.Unmarshal(params, &ev) == nil {
+			if wp := s.modules.WebPublish(); wp != nil {
+				wp.OnDraftSettled(ev)
+			}
 		}
 	default:
 		return false

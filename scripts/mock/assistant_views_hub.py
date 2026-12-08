@@ -16,6 +16,30 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse
 
 
+def long_view(view):
+    """The sample with its steps listed four more times over: taller than a pinned card's share of an iPhone's page."""
+    long = copy.deepcopy(view)
+    items = long["sections"][0]["items"]
+    steps = [item for item in items if item["type"] == "row"]
+    for n in range(2, 6):
+        items += [dict(step, key=f"{step['key']}_{n}", title=f"{step['title']} {n}") for step in steps]
+    return long
+
+
+def pinned_view(view, entry_count=3, needs_look=None):
+    """The sample as the hub pins a progress summary (#23000, #25535): a leading status line (the Summary tray says it
+    over the card), the counts its transcript line shows, and the hub's own entry number for the Summary entry
+    (entry_count, #25549) and its New (needs_look, #24076). entry_count None: a hub from before them."""
+    pinned = copy.deepcopy(view)
+    pinned["sections"].insert(0, {"key": "status", "items": [{"type": "text", "text": "18:38 更新", "style": "caption"}]})
+    pinned["counts"] = [{"label": "已完成", "count": 1, "color": "green"}, {"label": "剩余", "count": 2, "color": "blue"}]
+    if entry_count is not None:
+        pinned["entry_count"] = entry_count
+    if needs_look is not None:
+        pinned["needs_look"] = needs_look
+    return pinned
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
@@ -56,6 +80,8 @@ def main():
             except OSError:
                 pass
 
+    opened = {"n": 0}
+
     class Handler(base.H):
         def do_GET(self):
             route = urlparse(self.path).path
@@ -63,6 +89,9 @@ def main():
                 with base.FAULT_LOCK:
                     connected = len(base.CLIENTS)
                 return self.send_json({"connected": connected})
+            if route == "/mock/views/opened":
+                # how many `opened` actions the app sent (#24076)
+                return self.send_json({"opened": opened["n"]})
             if route == f"/api/v1/assistant/conversations/{conversation}/feed":
                 return self.send_json({"items": [feed], "plans": {}, "views": {latest["id"]: latest}})
             return super().do_GET()
@@ -74,11 +103,53 @@ def main():
                 latest = dict(original, version=2, view=updated, updated_at=base.ago())
                 publish(latest)
                 return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin":
+                # the card pinned to the top of the conversation (#23000), as the progress summary is
+                latest = dict(original, version=2, pin="top", view=pinned_view(initial), updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin-look":
+                # the summary with something the owner has not looked at yet (needs_look, #24076)
+                latest = dict(original, version=2, pin="top", view=pinned_view(initial, needs_look=True), updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin-old":
+                # the summary from a hub before entry_count and needs_look (#25549): the entry shows no number
+                latest = dict(original, version=2, pin="top", view=pinned_view(initial, entry_count=None), updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
+            if route == f"/api/v1/assistant/conversations/{conversation}/views/{latest['id']}/actions":
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if body.get("action") != "opened":
+                    return self.send_json({"error": "this fixture answers only opened", "code": "unknown_action"}, 400)
+                opened["n"] += 1
+                # the hub draws the card again without needs_look: what it showed no longer needs the owner's look
+                view = dict(latest["view"])
+                view.pop("needs_look", None)
+                latest = dict(latest, version=latest["version"] + 1, view=view, updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"action": {"id": body.get("client_msg_id", ""), "action": "opened", "state": "done"}})
+            if route == "/mock/views/pin-long":
+                # a pinned card longer than its share of the page: the open card scrolls inside (#23000)
+                latest = dict(original, version=2, pin="top", view=pinned_view(long_view(initial)), updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin-new":
+                # a newer run's card takes the pin (#23000): it arrives folded; the old card's next version has no pin
+                at = base.ago()
+                newer = dict(original, id="view_progress_next", version=1, pin="top", view=pinned_view(updated),
+                             created_at=at, updated_at=at)
+                publish(newer)
+                latest = dict(latest, version=latest["version"] + 1, updated_at=at)
+                latest.pop("pin", None)
+                publish(latest)
+                return self.send_json({"ok": True, "version": 1})
             if route == "/mock/views/stale":
                 publish(original)
                 return self.send_json({"ok": True, "version": 1})
             if route == "/mock/views/reset":
                 latest = copy.deepcopy(original)
+                opened["n"] = 0
                 return self.send_json({"ok": True})
             return super().do_POST()
 

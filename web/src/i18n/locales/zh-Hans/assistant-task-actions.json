@@ -3,6 +3,11 @@
   "send_failed": "回复发送失败：{error}",
   "replied_as_you": "已以你的名义回复",
   "draft_from_progress": "根据任务进度起草的回复",
+  "draft_editable": "可编辑",
+  "draft_waiting": "等你回复",
+  "draft_question": "这样回复？",
+  "draft_they_said": "对方说",
+  "draft_reply_label": "你的回复",
   "draft_blank": "草稿中仍有未填写的「{blank}」，请补充或删除后再发送。",
   "send": "发送",
   "later": "稍后",
@@ -25,6 +30,7 @@
   "use_launcher_instead": "改用 {launcher}",
   "later_detail": "先在这里收起，不发送任何内容",
   "dismiss_decision_detail": "任务保持开着，不选任何选项；可以撤销",
+  "dismiss_blocked_detail": "改由督办接手转交「{option}」；不能撤销",
   "dismiss_draft_detail": "不发这条回复，任务保持开着",
   "more_actions": "更多操作"
 }

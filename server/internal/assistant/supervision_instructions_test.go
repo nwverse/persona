@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,13 +31,13 @@ func TestSupervisionPolicyGatesUserCheckOnTasksKernel(t *testing.T) {
 	role := supervisionrole.RoleMain()
 	disabled := Settings{TasksKernel: labsPreference{state: labsOff}}
 	legacy := disabled.supervisionPolicyFor(role)
-	if legacy != supervisionPolicy(role) || !strings.Contains(legacy, legacyRule) {
-		t.Fatal("explicit opt-out must preserve the default supervision policy and its user_check rule")
+	if !strings.Contains(legacy, legacyRule) || strings.Contains(legacy, kernelRule) {
+		t.Fatal("an explicit opt-out must keep the legacy user_check rule")
 	}
-
+	// Task Kernel is on by default (#25291): the default policy is the enabled one.
 	enabled := Settings{TasksKernel: labsPreference{state: labsOn}}
-	if got, want := enabled.supervisionPolicyFor(role), strings.Replace(legacy, legacyRule, kernelRule, 1); got != want {
-		t.Error("Task Kernel must replace only the legacy user_check rule with the tightened rule")
+	if got, want := enabled.supervisionPolicyFor(role), strings.Replace(legacy, legacyRule, kernelRule, 1); got != want || supervisionPolicy(role) != got {
+		t.Error("Task Kernel, on by default, must replace only the legacy user_check rule with the tightened rule")
 	}
 }
 
@@ -226,7 +227,7 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 	}{
 		{"main", "", true, true},
 		{"side", "", false, false},
-		{"purpose alone is not authority", purposeSupervise, false, false},
+		{"purpose alone is not authority", models.PurposeSupervise, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.startOn(ctx, "server", StartParams{Text: "Hello", Purpose: tc.purpose}, tc.main); err != nil {

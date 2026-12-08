@@ -562,3 +562,189 @@ func TestLarkDecisionBodyMatchesAndOpaquePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestLarkCallCanBypassFailsClosedOnOpaqueOrAmbiguousBody(t *testing.T) {
+	bodyConfirmRules := []proto.LarkRule{
+		{Method: "POST", Path: "/notes", Body: map[string]any{"public": true}, Action: "confirm"},
+		{Method: "*", Path: "/**", Action: "confirm"},
+	}
+	bodyAllowOnlyRules := []proto.LarkRule{
+		{Method: "POST", Path: "/conversations", Body: map[string]any{"type": "p2p"}, Action: "allow"},
+		{Method: "*", Path: "/**", Action: "confirm"},
+	}
+	unconditionalAllowFirst := []proto.LarkRule{
+		{Method: "POST", Path: "/notes", Action: "allow"},
+		{Method: "POST", Path: "/notes", Body: map[string]any{"public": true}, Action: "confirm"},
+	}
+	cases := []struct {
+		name  string
+		rules []proto.LarkRule
+		call  larkCall
+		want  bool
+	}{
+		{
+			name:  "clean non-matching body bypasses via catch-all",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", Body: `{"public":false}`, bodyLiteral: true},
+			want:  true,
+		},
+		{
+			name:  "matching body-scoped confirm still asks",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", Body: `{"public":true}`, bodyLiteral: true},
+			want:  false,
+		},
+		{
+			name:  "opaque body fails closed on body-scoped confirm",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", opaqueBody: true},
+			want:  false,
+		},
+		{
+			name:  "duplicate-key body fails closed on body-scoped confirm",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", Body: `{"public":false,"public":true}`, bodyLiteral: true},
+			want:  false,
+		},
+		{
+			name:  "case-variant key fails closed on body-scoped confirm",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", Body: `{"PUBLIC":true}`, bodyLiteral: true},
+			want:  false,
+		},
+		{
+			name:  "auth-less file body fails closed on body-scoped confirm",
+			rules: bodyConfirmRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", Body: `{"public":false}`, fileBody: true},
+			want:  false,
+		},
+		{
+			name:  "auth-less file body still bypasses when only body-scoped allow precedes catch-all",
+			rules: bodyAllowOnlyRules,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: `{"type":"group"}`, fileBody: true},
+			want:  true,
+		},
+		{
+			name:  "unconditional allow before body-scoped confirm still bypasses opaque body",
+			rules: unconditionalAllowFirst,
+			call:  larkCall{Gate: 0, Method: "POST", Path: "/notes", opaqueBody: true},
+			want:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gates := []proto.CommandGate{{Command: "ex", Rules: tc.rules}}
+			if got := larkCallCanBypass(gates, tc.call); got != tc.want {
+				t.Fatalf("larkCallCanBypass = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGateProxyBenignHeadersAndEmptyChunkedNotOpaque(t *testing.T) {
+	n, hits := opaqueBodyTestNode(t,
+		proto.LarkRule{Method: "POST", Path: "/messages", Body: map[string]any{"receive_id": "oc_secret"}, Action: "deny"},
+		proto.LarkRule{Method: "POST", Path: "/messages", Action: "allow"},
+		proto.LarkRule{Method: "POST", Path: "/p2p", Body: map[string]any{"type": "p2p"}, Action: "allow"},
+		proto.LarkRule{Method: "POST", Path: "/confirmed", Action: "confirm"},
+		proto.LarkRule{Method: "GET", Path: "/search", Body: map[string]any{"scope": "all"}, Action: "deny"},
+		proto.LarkRule{Method: "GET", Path: "/search", Action: "allow"},
+	)
+	base, release, err := n.gates().open("ex", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	// 1. application/json; charset=utf8 (non-hyphenated alias) must be parsed as normal UTF-8 JSON.
+	for _, ct := range []string{"application/json; charset=utf8", "application/json; charset=UTF8", "application/merge-patch+json; charset=utf8"} {
+		before := hits.Load()
+		req, _ := http.NewRequest("POST", base+"/api/v1/p2p", strings.NewReader(`{"type":"p2p"}`))
+		req.Header.Set("Content-Type", ct)
+		if code, msg := doGateReq(t, req); code != http.StatusOK || hits.Load() != before+1 {
+			t.Fatalf("%s on body-scoped allow: status=%d msg=%q, want 200", ct, code, msg)
+		}
+
+		before = hits.Load()
+		req, _ = http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"receive_id":"oc_safe"}`))
+		req.Header.Set("Content-Type", ct)
+		if code, msg := doGateReq(t, req); code != http.StatusOK || hits.Load() != before+1 {
+			t.Fatalf("%s safe body on deny+allow route: status=%d msg=%q, want 200", ct, code, msg)
+		}
+
+		// Denied body value under charset=utf8 must still be denied.
+		req, _ = http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"receive_id":"oc_secret"}`))
+		req.Header.Set("Content-Type", ct)
+		if code, msg := doGateReq(t, req); code != http.StatusForbidden || !strings.Contains(msg, "不允许") {
+			t.Fatalf("%s denied body: status=%d msg=%q, want 403 deny", ct, code, msg)
+		}
+	}
+
+	// Approved body-bound grant must accept matching JSON sent with charset=utf8.
+	n.gates().grant("ex", "", larkCall{Method: "POST", Path: "/confirmed", Body: `{"text":"hello"}`, bodyLiteral: true}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	req, _ := http.NewRequest("POST", base+"/api/v1/confirmed", strings.NewReader(`{"text":"hello"}`))
+	req.Header.Set("Content-Type", "application/json; charset=utf8")
+	if code, msg := doGateReq(t, req); code != http.StatusOK {
+		t.Fatalf("approved bound grant with charset=utf8: status=%d msg=%q, want 200", code, msg)
+	}
+
+	// 2. Content-Encoding: identity is uncompressed and must be parsed normally, while identity+gzip stays denied.
+	for _, enc := range []string{"identity", "IDENTITY", "identity, identity"} {
+		before := hits.Load()
+		req, _ := http.NewRequest("POST", base+"/api/v1/p2p", strings.NewReader(`{"type":"p2p"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", enc)
+		if code, msg := doGateReq(t, req); code != http.StatusOK || hits.Load() != before+1 {
+			t.Fatalf("Content-Encoding %q on body-scoped allow: status=%d msg=%q, want 200", enc, code, msg)
+		}
+	}
+	for _, enc := range []string{"identity, gzip", "gzip, identity", ","} {
+		req, _ := http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"receive_id":"oc_safe"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", enc)
+		if code, msg := doGateReq(t, req); code != http.StatusForbidden || !strings.Contains(msg, "不允许") {
+			t.Fatalf("Content-Encoding %q on deny+allow route: status=%d msg=%q, want 403 deny", enc, code, msg)
+		}
+	}
+
+	// 3. Bodyless chunked / unknown-length requests (ContentLength == -1 with 0 bytes) must not be marked opaque,
+	// while non-empty chunked requests without JSON Content-Type stay denied and allowed chunked uploads preserve byte 0.
+	for _, methodPath := range []struct{ method, path string }{
+		{"GET", "/api/v1/search"},
+		{"POST", "/api/v1/messages"},
+	} {
+		before := hits.Load()
+		req, _ := http.NewRequest(methodPath.method, base+methodPath.path, io.NopCloser(bytes.NewReader(nil)))
+		req.ContentLength = -1
+		if code, msg := doGateReq(t, req); code != http.StatusOK || hits.Load() != before+1 {
+			t.Fatalf("empty chunked %s %s: status=%d msg=%q, want 200", methodPath.method, methodPath.path, code, msg)
+		}
+	}
+	req, _ = http.NewRequest("POST", base+"/api/v1/messages", io.NopCloser(strings.NewReader(`{"receive_id":"oc_secret"}`)))
+	req.ContentLength = -1
+	if code, msg := doGateReq(t, req); code != http.StatusForbidden || !strings.Contains(msg, "不允许") {
+		t.Fatalf("non-empty chunked omitted Content-Type: status=%d msg=%q, want 403 deny", code, msg)
+	}
+
+	var gotUpload []byte
+	uploadAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			gotUpload, _ = io.ReadAll(r.Body)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer uploadAPI.Close()
+	nUp, _, _ := ledgerNode(t, uploadAPI.URL, proto.LarkRule{Method: "POST", Path: "/uploads", Action: "allow"})
+	upBase, releaseUp, err := nUp.gates().open("ex", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseUp()
+	wantUpload := []byte{0x00, 0x01, 0x02, 0x03}
+	req, _ = http.NewRequest("POST", upBase+"/api/v1/uploads", io.NopCloser(bytes.NewReader(wantUpload)))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = -1
+	if code, msg := doGateReq(t, req); code != http.StatusOK || !bytes.Equal(gotUpload, wantUpload) {
+		t.Fatalf("chunked binary upload byte preservation: status=%d msg=%q got=%x want=%x", code, msg, gotUpload, wantUpload)
+	}
+}

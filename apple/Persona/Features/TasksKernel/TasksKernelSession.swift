@@ -28,6 +28,9 @@ final class TasksKernelSession {
     private(set) var isFallbackToLegacy = false
 
     private(set) var coreStore: CoreTasksStore? = nil
+    /// Whether the Tasks list is searched on the managers (#24893, `TasksDiscovery.searches`); otherwise the page searches
+    /// the rows it has loaded.
+    var coreSearches: Bool { discovery?.searches(activeScope) ?? false }
     private(set) var personalStore: PersonalTodosStore? = nil
 
     private(set) var coreTimeline: TaskLoadState<CoreTaskTimeline> = .idle
@@ -305,6 +308,13 @@ final class TasksKernelSession {
         try await client.delete(address, expected: expectedRevision)
         await closeCoreDetail()
         await coreStore?.send(.refresh)
+    }
+
+    /// The Personal To-dos module's switch on the assistant this place shows, for its page while the module is not up
+    /// (#24893, `PersonalTodosStartingView`); nil before discovery picked an assistant.
+    func personalModuleSwitch() -> PersonalTodosModuleSwitch? {
+        guard let transport, let manager = resolvedManager else { return nil }
+        return PersonalTodosModuleSwitch(transport: transport, manager: manager)
     }
 
     // MARK: - Personal To-dos Commands, Calendar & Delegation

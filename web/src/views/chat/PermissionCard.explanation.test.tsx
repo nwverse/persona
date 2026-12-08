@@ -24,8 +24,10 @@ let root: Root;
 const button = (key: string) => [...host.querySelectorAll<HTMLButtonElement>("[data-card-actions] button")].find(b => b.textContent === t(key))!;
 const allow = () => button("chat-interactions.allow");
 const deny = () => button("chat-interactions.deny");
-const toggle = () => host.querySelector<HTMLButtonElement>("button[aria-controls]")!;
-const explanation = () => host.querySelector("[data-approval-explanation]");
+// Details opens beside the chat (a sheet here, with no side panel on the page, #24195): what it shows is in the document
+const toggle = () => host.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!;
+const explanation = () => document.querySelector("[data-approval-explanation]");
+const preview = () => host.querySelector("[data-approval-explanation-preview]");
 const render = (card = ix) => act(async () => root.render(<PermissionCard ix={card} />));
 
 beforeEach(async () => {
@@ -56,7 +58,7 @@ it("makes no model request by default, for known operations, or for sensitive ca
   expect(vi.mocked(api)).not.toHaveBeenCalled();
 });
 
-it("shows a delayed explanation in the expanded slot and keeps both approval buttons and their state", async () => {
+it("shows a delayed explanation before Details opens and keeps both approval actions available", async () => {
   let respond!: (value: { explanation: string }) => void;
   vi.mocked(api).mockImplementation(() => new Promise(resolve => { respond = resolve; }));
   await render({ ...ix, mirror_of: "original" });
@@ -66,24 +68,36 @@ it("shows a delayed explanation in the expanded slot and keeps both approval but
     method: "POST", headers: { [MANAGER_HEADER]: "assistant", "Accept-Language": "zh-Hans" },
     query: { created_at: ix.created_at }, signal: expect.any(AbortSignal),
   });
-  await act(async () => toggle().click());
-  const slot = host.querySelector<HTMLElement>("[data-approval-details]")!;
   const buttons = [deny(), allow()];
   expect(buttons.map(b => b.disabled)).toEqual([false, false]);
-  expect(slot.style.blockSize).toBe("12rem");
-  expect(explanation()).toBeNull();
+  expect(preview()).toBeNull();
   await act(async () => respond({ explanation: "读取报告。" }));
-  expect(explanation()?.textContent).toContain("AI 辅助解读（请以原始命令为准）");
-  expect(explanation()?.textContent).toContain("读取报告。");
-  expect(slot.style.blockSize).toBe("12rem");
+  expect(preview()?.textContent).toBe("读取报告。");
+  expect(preview()?.classList.contains("line-clamp-2")).toBe(true);
+  expect(host.textContent).toContain("AI 辅助解读（请以原始命令为准）");
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  expect(explanation()).toBeNull();
   expect(allow()).toBe(buttons[1]);
   expect(deny()).toBe(buttons[0]);
   expect(buttons.map(b => b.disabled)).toEqual([false, false]);
-  expect(host.querySelector("[data-approval-command]")?.textContent).toBe(ix.tool_input?.command);
+
+  await act(async () => toggle().click());
+  expect(explanation()?.textContent).toContain("AI 辅助解读（请以原始命令为准）");
+  expect(explanation()?.textContent).toContain("读取报告。");
+  expect(document.querySelector("[data-approval-command]")?.textContent).toBe(ix.tool_input?.command);
   await act(async () => patchAssistant({ approval_plain_explain: false }));
   expect(explanation()).toBeNull();
+  expect(preview()).toBeNull();
   expect(allow()).toBe(buttons[1]);
   expect(deny()).toBe(buttons[0]);
+});
+
+it("can explain a gated request without command text", async () => {
+  vi.mocked(api).mockResolvedValue({ explanation: "检查本地文件。" });
+  await act(async () => patchAssistant({ approval_plain_explain: true }));
+  await render({ ...ix, tool_input: {}, gated_command: { risk: "unknown", references: [], line_count: 1 } });
+  expect(preview()?.textContent).toBe("检查本地文件。");
+  expect(host.querySelector("[data-approval-command-preview]")).toBeNull();
 });
 
 it("ignores stale results and silently falls back when the replacement has no explanation", async () => {
@@ -98,6 +112,7 @@ it("ignores stale results and silently falls back when the replacement has no ex
   await act(async () => respond({ explanation: "Old explanation" }));
   expect(vi.mocked(api)).toHaveBeenCalledTimes(2);
   expect(explanation()).toBeNull();
+  expect(preview()).toBeNull();
   expect(allow().disabled).toBe(false);
   expect(deny().disabled).toBe(false);
 });

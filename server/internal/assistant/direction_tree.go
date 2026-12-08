@@ -374,9 +374,8 @@ func (s *Service) buildDirectionTreeResult(ctx context.Context, now time.Time, g
 	return &result
 }
 
-// currentLeaders are the current leaders (assistant.leaders without the main conversation) in the order
-// GET /api/v1/assistant/leaders lists them (by when each became a direction, then id; one not recorded yet last), and
-// their names as it gives them.
+// currentLeaders are the current leaders (assistant.leaders without the main conversation) in Settings.Leaders order,
+// and their names as GET /api/v1/assistant/leaders gives them.
 func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, map[string]string) {
 	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	return s.currentLeadersNamed(ctx, cfg, pnames, pok)
@@ -384,39 +383,26 @@ func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, m
 
 func (s *Service) currentLeadersNamed(ctx context.Context, cfg Settings, pnames map[string]string, pok bool) ([]string, map[string]string) {
 	titles, _ := s.conversationTitles()
-	type lead struct {
-		id   string
-		rec  bool
-		at   time.Time
-		name string
-	}
-	var list []lead
+	ids := make([]string, 0, len(cfg.Leaders))
+	names := make(map[string]string, len(cfg.Leaders))
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
 	for _, id := range cfg.Leaders {
-		if id == "" || id == cfg.Main || slices.ContainsFunc(list, func(l lead) bool { return l.id == id }) {
+		if id == "" || id == cfg.Main {
 			continue
 		}
-		l := lead{id: id, name: directionName(nil, titles[id].title, "")}
-		if d := b.m[id]; loaded && d != nil {
-			l.rec, l.at, l.name = true, d.At, nameOf(d, titles[id].title, pnames, pok)
+		if _, seen := names[id]; seen {
+			continue
 		}
-		list = append(list, l)
+		name := directionName(nil, titles[id].title, "")
+		if d := b.m[id]; loaded && d != nil {
+			name = nameOf(d, titles[id].title, pnames, pok)
+		}
+		ids = append(ids, id)
+		names[id] = name
 	}
 	b.mu.Unlock()
-	slices.SortFunc(list, func(a, b lead) int {
-		if a.rec != b.rec {
-			return cond(a.rec, -1, 1)
-		}
-		return cmp.Or(a.at.Compare(b.at), cmp.Compare(a.id, b.id))
-	})
-	ids := make([]string, 0, len(list))
-	names := make(map[string]string, len(list))
-	for _, l := range list {
-		ids = append(ids, l.id)
-		names[l.id] = l.name
-	}
 	return ids, names
 }
 
@@ -672,6 +658,7 @@ type treeBuild struct {
 	todos         map[string]listedTodo
 	placed        map[string]todoTriage
 	views         map[string]assistantwire.TodoSummary
+	reviewing     map[string]bool    // pending review in the To-dos board projection
 	carried       map[string]bool    // open PartOf steps already rolled up onto an open top-level parent
 	heldOnly      map[[2]string]bool // canonical (machine, session) waiting only on Delegating cards
 	open          []string           // the ids the To-dos page counts open, by id
@@ -751,15 +738,22 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		}
 		facts[i] = f
 	}
-	projViews := projection.Views(facts, now)
+	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+		tb.views[all[i].ID] = v
+		if section == string(assistantwire.TodoBoardSectionKeyPendingReview) {
+			if tb.reviewing == nil {
+				tb.reviewing = make(map[string]bool)
+			}
+			tb.reviewing[all[i].ID] = true
+		}
+	})
 	if cfg.todosV2On() {
 		tb.placed = make(map[string]todoTriage, len(all))
 	} else {
 		tb.placed = triagePlace(all, look, now, loc)
 	}
-	for i, t := range all {
-		v := projViews[i]
-		tb.views[t.ID] = v
+	for _, t := range all {
+		v := tb.views[t.ID]
 		tb.index(t)
 		if cfg.todosV2On() {
 			tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
@@ -927,7 +921,9 @@ func (tb *treeBuild) state(t listedTodo) string {
 		return treeReview
 	case v.Reason == assistantwire.TodoReasonQueued:
 		return treePlanned
-	case tr.Section != triageWorking && (t.Supervision.state(t.Todo) == reviewPending || verifyAsk):
+	// The board's review bucket can still project to Working for older To-dos clients during its quiet window.
+	case tb.reviewing[t.ID] || (v.Section == assistantwire.TodoListSectionJustFinished || tr.Section != triageWorking) &&
+		(t.Supervision.state(t.Todo) == reviewPending || verifyAsk):
 		return treeReview
 	case notStarted(t.Todo) && !(hasView && v.Section == assistantwire.TodoListSectionWorking):
 		return treePlanned

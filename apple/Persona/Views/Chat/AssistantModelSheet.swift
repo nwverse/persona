@@ -130,6 +130,19 @@ nonisolated enum AssistantModelChoice {
         return followsDefault(isMain: isMain, supervisor: false, leader: leader, origin: origin) ? .main : .own
     }
 
+    /// Whether the hub calls this session a Persona Assistant conversation: Main chat's key or the `assistant` flag on
+    /// the session row. Leaders, the supervisor and task conversations carry that flag too (#9248).
+    static func isAssistantSession(isMain: Bool, sessionAssistant: Bool) -> Bool { isMain || sessionAssistant }
+
+    /// Whether a page shows a Persona Assistant conversation: the Assistant page's style, or an Assistant session
+    /// opened from the Agents page. A leader, supervisor or task conversation opened with `ChatView(style: .dev)` is the
+    /// same conversation as on the Assistant page, so its model pick, composer menu and model-route remedy stay
+    /// available (the web routes an assistant conversation to its Persona page, where they are on).
+    /// An ordinary Agent session stays `false` in every style.
+    static func isAssistantConversation(pageIsAssistant: Bool, isMain: Bool, sessionAssistant: Bool) -> Bool {
+        pageIsAssistant || isAssistantSession(isMain: isMain, sessionAssistant: sessionAssistant)
+    }
+
     /// Every Assistant conversation may choose its own model on a hub that keeps picks; main-chat identity is irrelevant.
     static func pickerAvailable(assistant: Bool, keepsPick: Bool) -> Bool { assistant && keepsPick }
 
@@ -226,7 +239,7 @@ nonisolated enum AssistantModelChoice {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "paseo" && !provider.isEmpty ? provider : raw
     }
 
-    /// Server-recognized assistant conversation engine kinds (`server/internal/assistant/launcher_kind.go`).
+    /// Server-recognized assistant conversation engine kinds (`server/internal/assistant/models/launcher_kind.go`).
     private static let knownEngines: Set<String> = [
         "claude", "codex", "agy", "pi", "opencode", "omp", "dsh",
         "grok", "gemini", "qwen", "kimi", "droid", "cursor", "traex",
@@ -262,7 +275,7 @@ nonisolated enum AssistantModelChoice {
     }
 
     /// An existing conversation keeps its known engine when switching is unavailable, matching the hub and web
-    /// (`server/internal/assistant/launcher_kind.go`). Unknown runtimes stay selectable so nothing is refused on a
+    /// (`server/internal/assistant/models/launcher_kind.go`). Unknown runtimes stay selectable so nothing is refused on a
     /// guess; the hub remains authoritative.
     static func isOtherEngine(sessionAgent: String?, launcherAgent: String?) -> Bool {
         guard let session = engine(sessionAgent), let launcher = engine(launcherAgent, nilIsClaude: true) else { return false }

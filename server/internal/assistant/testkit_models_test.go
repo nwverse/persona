@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,7 +45,6 @@ func (m *memStore) LatestModelRouting(_ context.Context, todo string) (*db.Model
 	}
 	return nil, nil
 }
-
 func paceAt(now time.Time, label string, minutes int, elapsed time.Duration, used float64, model string) proto.UsageWindow {
 	reset := now.Add(time.Duration(minutes)*time.Minute - elapsed)
 	return proto.UsageWindow{Label: label, WindowMinutes: minutes, UsedPercent: used, ResetsAt: &reset, Model: model}
@@ -69,7 +69,7 @@ func routingRig(t *testing.T) (*Service, *fleetDevs) {
 // putRcLaunchers stores machine → launchers as the last-seen rc-file list (launchers.zshrc).
 func putRcLaunchers(t *testing.T, s *Service, seen map[string][]proto.Launcher) {
 	t.Helper()
-	if err := s.putSetting(context.Background(), launchersZshrcKey, seen); err != nil {
+	if err := s.models().PutSetting(context.Background(), models.LaunchersZshrcKey, seen); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -102,10 +102,10 @@ func pickFixture(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := mainChatFixture(t)
 	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far", BaseURL: "https://far.example", Model: "m2"}, Share: shareNone},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "own", BaseURL: "https://own.example", Model: "m3", OwnService: proto.OwnServiceSkip}})
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far", BaseURL: "https://far.example", Model: "m2"}, Share: models.ShareNone},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "own", BaseURL: "https://own.example", Model: "m3", OwnService: proto.OwnServiceSkip}})
 	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}}
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
@@ -148,7 +148,6 @@ func errorBody(t *testing.T, r *httptest.ResponseRecorder) (code, msg string) {
 	}
 	return b.Code, b.Error
 }
-
 func send(t *testing.T, s *Service, sid string, params map[string]any) (map[string]any, error) {
 	t.Helper()
 	params["text"] = "hi"
@@ -172,7 +171,6 @@ type modelProbeTestResult struct {
 	Attempts            int            `json:"attempts"`
 	Effort              string         `json:"effort"`
 }
-
 type modelProbeTestOutput struct {
 	Provider              string                 `json:"provider"`
 	API                   string                 `json:"api"`
@@ -201,21 +199,19 @@ func runModelProbeTest(t *testing.T, s *Service, args string) (modelProbeTestOut
 	}
 	return out, raw
 }
-
 func managedProfileService(t *testing.T) (*Service, *fakeHub, *downStore) {
 	t.Helper()
 	s, f, st := modelService(t)
 	profileToolsDevices(s)
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "live-main", SmallModel: "live-small", Effort: "low"}})
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "live-main", SmallModel: "live-small", Effort: "low"}})
 	return s, f, st
 }
-
 func managedBusinessSnapshot(t *testing.T, s *Service, st *downStore) map[string]string {
 	t.Helper()
 	values, _ := profileStoreSnapshot(st.memStore)
-	keys := []string{modelProfilesKey, modelProfileStateKey, launchersManagedKey, settingsKey}
-	for _, id := range modelCategoryIDs {
-		keys = append(keys, modelRecordKey(id))
+	keys := []string{models.ModelProfilesKey, models.ModelProfileStateKey, models.LaunchersManagedKey, settingsKey}
+	for _, id := range models.ModelCategoryIDs {
+		keys = append(keys, models.ModelRecordKey(id))
 	}
 	out := map[string]string{}
 	for _, key := range keys {
@@ -223,7 +219,6 @@ func managedBusinessSnapshot(t *testing.T, s *Service, st *downStore) map[string
 	}
 	return out
 }
-
 func runManagedProfileTool(t *testing.T, s *Service, name string, args any, allow bool, check func(proto.Interaction), beforeAnswer func()) proto.ToolResult {
 	t.Helper()
 	done := make(chan proto.ToolResult, 1)
@@ -252,7 +247,6 @@ func runManagedProfileTool(t *testing.T, s *Service, name string, args any, allo
 		return proto.ToolResult{}
 	}
 }
-
 func managedJSON(t *testing.T, value any) string {
 	t.Helper()
 	raw, err := json.Marshal(value)
@@ -261,7 +255,6 @@ func managedJSON(t *testing.T, value any) string {
 	}
 	return string(raw)
 }
-
 func managedToolText(t *testing.T, result proto.ToolResult) string {
 	t.Helper()
 	if result.IsError || len(result.Content) != 1 {
@@ -269,11 +262,10 @@ func managedToolText(t *testing.T, result proto.ToolResult) string {
 	}
 	return result.Content[0].Text
 }
-
-func managedProfile(t *testing.T, s *Service, id string) ModelProfileView {
+func managedProfile(t *testing.T, s *Service, id string) models.ModelProfileView {
 	t.Helper()
 	view := profilesOf(t, s)
-	i := slices.IndexFunc(view.Profiles, func(p ModelProfileView) bool { return p.ID == id })
+	i := slices.IndexFunc(view.Profiles, func(p models.ModelProfileView) bool { return p.ID == id })
 	if i < 0 {
 		t.Fatalf("profile %s missing from %+v", id, view.Profiles)
 	}
@@ -294,7 +286,6 @@ func (st *profileTaskStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) 
 	st.plans[p.ID] = p
 	return nil
 }
-
 func (st *profileTaskStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
 	st.planMu.Lock()
 	defer st.planMu.Unlock()
@@ -305,7 +296,6 @@ func (st *profileTaskStore) TaskPlan(_ context.Context, id string) (*db.TaskPlan
 	p.Tasks = slices.Clone(p.Tasks)
 	return &p, nil
 }
-
 func (st *profileTaskStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
 	st.planMu.Lock()
 	defer st.planMu.Unlock()
@@ -317,7 +307,6 @@ func (st *profileTaskStore) UpdateTaskPlan(_ context.Context, id, from, to strin
 	st.plans[id] = p
 	return true, nil
 }
-
 func (*profileTaskStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
 
 func profileMCPCall(t *testing.T, s *Service, session, name string, args any, assistant, guest bool) proto.ToolResult {
@@ -332,7 +321,6 @@ func profileMCPCall(t *testing.T, s *Service, session, name string, args any, as
 	}
 	return out.(proto.ToolResult)
 }
-
 func requireProfileMCP(t *testing.T, s *Service, name string, args any, out any) {
 	t.Helper()
 	res := profileMCPCall(t, s, "main", name, args, true, false)
@@ -345,7 +333,6 @@ func requireProfileMCP(t *testing.T, s *Service, name string, args any, out any)
 		}
 	}
 }
-
 func profileToolsDevices(s *Service) *fleetDevs {
 	d := newFleetDevs()
 	d.add("server", "Server")
@@ -354,7 +341,6 @@ func profileToolsDevices(s *Service) *fleetDevs {
 	s.devs = d
 	return d
 }
-
 func newProfileTaskService(t *testing.T) (*Service, *fakeHub, *profileTaskStore) {
 	t.Helper()
 	f := newFakeHub().withMachine()
@@ -365,18 +351,17 @@ func newProfileTaskService(t *testing.T) (*Service, *fakeHub, *profileTaskStore)
 	s := newServiceOn(t, f, st)
 	d := profileToolsDevices(s)
 	d.add("box", "Box")
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{
-		{ID: "economy", Name: "Economy", Tiers: map[string]ModelTier{"standard": {Launcher: "claude", Model: "test-economy", Effort: "low"}}},
-		{ID: "performance", Name: "Performance", Tiers: map[string]ModelTier{"standard": {Launcher: "codex", Model: "test-performance", Effort: "high"}}},
+	ps := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{
+		{ID: "economy", Name: "Economy", Tiers: map[string]models.ModelTier{"standard": {Launcher: "claude", Model: "test-economy", Effort: "low"}}},
+		{ID: "performance", Name: "Performance", Tiers: map[string]models.ModelTier{"standard": {Launcher: "codex", Model: "test-performance", Effort: "high"}}},
 		{ID: "empty", Name: "Empty"},
 	}}
-	if err := st.PutSetting(context.Background(), modelProfilesKey, ps); err != nil {
+	if err := st.PutSetting(context.Background(), models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
 	requireProfileMCP(t, s, "model_profile_switch", map[string]any{"id": "economy"}, nil)
 	return s, f, st
 }
-
 func dispatchProfilePlan(t *testing.T, s *Service, st *profileTaskStore, task PlanTask) *TaskPlan {
 	t.Helper()
 	res := profileMCPCall(t, s, "main", "task_plan", map[string]any{"tasks": []PlanTask{task}}, true, false)
@@ -399,18 +384,15 @@ func dispatchProfilePlan(t *testing.T, s *Service, st *profileTaskStore, task Pl
 	}
 	return p
 }
-
 func profilePlanTask() PlanTask {
 	return PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and verify the change", Role: "worker", Machine: "box", Cwd: "/code/app", Tier: "standard", Permission: "bypassPermissions"}
 }
-
-func (s *Service) testResolve(ctx context.Context, in assistantwire.LaunchDraftInput, skipDefaults bool) (assistantwire.ResolvedLaunchWire, *tierPick, error) {
-	return s.resolveLaunch(ctx, launchResolveReq{
+func (s *Service) testResolve(ctx context.Context, in assistantwire.LaunchDraftInput, skipDefaults bool) (assistantwire.ResolvedLaunchWire, *models.TierPick, error) {
+	return s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
 		Draft: in, DraftFn: launchadapt.DraftFromAgentStart, SkipModelDefaults: skipDefaults, AllowUnlistedMachine: true, SkipPresenceCheck: true,
 		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 }
-
 func profileNodeStarts(f *fakeHub) []DeviceCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -422,11 +404,9 @@ func profileNodeStarts(f *fakeHub) []DeviceCall {
 	}
 	return calls
 }
-
 func profileStoreSnapshot(st *memStore) (map[string][]byte, int) {
 	return maps.Clone(st.RawPrefix("")), st.Puts()
 }
-
 func requireProfileStoreUnchanged(t *testing.T, st *memStore, values map[string][]byte, puts int) {
 	t.Helper()
 	got, n := profileStoreSnapshot(st)
@@ -434,23 +414,20 @@ func requireProfileStoreUnchanged(t *testing.T, st *memStore, values map[string]
 		t.Fatalf("failed or no-op operation changed stored settings: writes %d -> %d", puts, n)
 	}
 }
-
-func profilesOf(t *testing.T, s *Service) ModelProfilesView {
+func profilesOf(t *testing.T, s *Service) models.ModelProfilesView {
 	t.Helper()
-	v, err := s.modelProfilesView(context.Background())
+	v, err := s.models().ModelProfilesView(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return v
 }
-
-func storeProfiles(t *testing.T, st *downStore, profiles ...ModelProfile) {
+func storeProfiles(t *testing.T, st *downStore, profiles ...models.ModelProfile) {
 	t.Helper()
-	if err := st.PutSetting(context.Background(), modelProfilesKey, modelProfiles{Revision: 1, Profiles: profiles}); err != nil {
+	if err := st.PutSetting(context.Background(), models.ModelProfilesKey, models.ModelProfiles{Revision: 1, Profiles: profiles}); err != nil {
 		t.Fatal(err)
 	}
 }
-
 func rpcCode(err error) string {
 	var re *rpc.Error
 	if errors.As(err, &re) {
@@ -472,7 +449,6 @@ func (u *usageStore) AddModelCall(_ context.Context, _ time.Time, c db.ModelCall
 	u.calls = append(u.calls, c)
 	return nil
 }
-
 func (u *usageStore) ModelUsageByPurpose(context.Context, time.Time, int) (map[string]db.ModelUsage, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -503,11 +479,9 @@ func interceptProbe(t *testing.T, f probeRoundTrip) {
 	http.DefaultTransport = f
 	t.Cleanup(func() { http.DefaultTransport = old })
 }
-
 func probeResponse(r *http.Request, status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}
 }
-
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
 		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
@@ -518,7 +492,6 @@ func externalTestLauncher() proto.Launcher {
 	return proto.Launcher{Name: proto.ExternalLauncherName(e.AdapterID, e.ID), Source: proto.ExternalLauncherSource,
 		Agent: "claude", Assistant: true, External: e}
 }
-
 func externalPickFixture(t *testing.T) (*Service, *fakeHub, proto.Launcher) {
 	t.Helper()
 	s, f := pickFixture(t)
@@ -530,14 +503,13 @@ func externalPickFixture(t *testing.T) (*Service, *fakeHub, proto.Launcher) {
 	f.mu.Unlock()
 	return s, f, l
 }
-
-func pickExternal(t *testing.T, s *Service, l proto.Launcher, model string) modelPick {
+func pickExternal(t *testing.T, s *Service, l proto.Launcher, model string) models.ModelPick {
 	t.Helper()
 	r := putPick(t, s, "main", fmt.Sprintf(`{"launcher":%q,"model":%q}`, l.Name, model))
 	if r.Code != 200 {
 		t.Fatalf("external pick: %d %s", r.Code, r.Body.String())
 	}
-	pick, ok := s.modelPickOf(t.Context(), "server", "main")
+	pick, ok := s.models().ModelPickOf(t.Context(), "server", "main")
 	if !ok {
 		t.Fatal("external pick was not kept")
 	}
@@ -545,18 +517,18 @@ func pickExternal(t *testing.T, s *Service, l proto.Launcher, model string) mode
 }
 
 // The alias every hide case imports from m1 ("Laptop"): its own gateway and key.
-var hideAlias = zshrcAlias{Alias: "acc", Command: "claude", File: "~/.bashrc", Env: map[string]string{
+var hideAlias = models.ZshrcAlias{Alias: "acc", Command: "claude", File: "~/.bashrc", Env: map[string]string{
 	"ANTHROPIC_BASE_URL": "https://a.example.com", "ANTHROPIC_API_KEY": importKeyA, "ANTHROPIC_MODEL": "a1"}}
 
 // hideRemote is what another computer's node answers for its own aliases (err: no answer).
 type hideRemote struct {
-	aliases []zshrcAlias
+	aliases []models.ZshrcAlias
 	err     error
 }
 
 // hideTestHub is an import hub with three computers: the assistant's (server), m1 (Laptop, imported from)
 // and m2 (Studio); rc are their rc-file launchers.
-func hideTestHub(t *testing.T, aliases []zshrcAlias, rc map[string][]proto.Launcher) (*Service, http.Handler) {
+func hideTestHub(t *testing.T, aliases []models.ZshrcAlias, rc map[string][]proto.Launcher) (*Service, http.Handler) {
 	t.Helper()
 	s, mux, _ := hideTestHubOn(t, &downStore{memStore: &memStore{}}, aliases, rc, nil)
 	return s, mux
@@ -564,7 +536,7 @@ func hideTestHub(t *testing.T, aliases []zshrcAlias, rc map[string][]proto.Launc
 
 // hideTestHubOn is hideTestHub on store st, the other computers answering their own aliases from remote (none: they
 // have none); asked are the computers other than m1 asked for theirs.
-func hideTestHubOn(t *testing.T, st Store, aliases []zshrcAlias, rc map[string][]proto.Launcher, remote map[string]hideRemote) (*Service, http.Handler, *[]string) {
+func hideTestHubOn(t *testing.T, st Store, aliases []models.ZshrcAlias, rc map[string][]proto.Launcher, remote map[string]hideRemote) (*Service, http.Handler, *[]string) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
@@ -577,16 +549,16 @@ func hideTestHubOn(t *testing.T, st Store, aliases []zshrcAlias, rc map[string][
 	f.zshrc = rc
 	var mu sync.Mutex
 	asked := []string{}
-	old := zshrcAliases
+	old := models.ZshrcAliases
 	underLock := 0
-	zshrcAliases = func(_ context.Context, _ *Service, machine string) ([]zshrcAlias, error) {
+	models.ZshrcAliases = func(_ context.Context, _ *models.Component, machine string) ([]models.ZshrcAlias, error) {
 		if machine == "m1" {
 			return aliases, nil
 		}
 		// No node is asked while the configuration lock is held (the import asks before it takes the lock).
-		free := s.models.mu.TryLock()
+		free := s.models().ModelsConfigState().Mu.TryLock()
 		if free {
-			s.models.mu.Unlock()
+			s.models().UnlockModels()
 		}
 		mu.Lock()
 		asked = append(asked, machine)
@@ -597,17 +569,16 @@ func hideTestHubOn(t *testing.T, st Store, aliases []zshrcAlias, rc map[string][
 		return remote[machine].aliases, remote[machine].err
 	}
 	t.Cleanup(func() {
-		zshrcAliases = old
+		models.ZshrcAliases = old
 		if underLock > 0 {
 			t.Errorf("%d computers were asked for their aliases under the configuration lock", underLock)
 		}
 	})
 	return s, s, &asked
 }
-
 func sealedKey(t *testing.T, s *Service, key string) string {
 	t.Helper()
-	sealed, err := s.sealKey(key)
+	sealed, err := s.models().SealKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +603,6 @@ type settingsFaultStore struct {
 func newSettingsFaultStore() *settingsFaultStore {
 	return &settingsFaultStore{memStore: &memStore{}, reads: map[string]int{}}
 }
-
 func (st *settingsFaultStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	st.mu.Lock()
 	st.reads[key]++
@@ -649,7 +619,6 @@ func (st *settingsFaultStore) Setting(ctx context.Context, key string, out any) 
 	}
 	return st.memStore.Setting(ctx, key, out)
 }
-
 func (st *settingsFaultStore) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
 	st.mu.Lock()
 	st.prefixReads++
@@ -660,7 +629,6 @@ func (st *settingsFaultStore) SettingsPrefix(ctx context.Context, prefix string)
 	}
 	return st.memStore.SettingsPrefix(ctx, prefix)
 }
-
 func (st *settingsFaultStore) PutSetting(ctx context.Context, key string, value any) error {
 	st.mu.Lock()
 	fail := false
@@ -674,7 +642,6 @@ func (st *settingsFaultStore) PutSetting(ctx context.Context, key string, value 
 	}
 	return st.memStore.PutSetting(ctx, key, value)
 }
-
 func (st *settingsFaultStore) PutSettings(ctx context.Context, values map[string]any) error {
 	st.mu.Lock()
 	failBatch, failSecondPut := st.failBatch, st.failSecondPut
@@ -687,37 +654,31 @@ func (st *settingsFaultStore) PutSettings(ctx context.Context, values map[string
 	}
 	return st.memStore.PutSettings(ctx, values)
 }
-
 func (st *settingsFaultStore) setFailRead(key string) {
 	st.mu.Lock()
 	st.failRead = key
 	st.mu.Unlock()
 }
-
 func (st *settingsFaultStore) setFailPrefix(err error) {
 	st.mu.Lock()
 	st.failPrefix = err
 	st.mu.Unlock()
 }
-
 func (st *settingsFaultStore) setFailBatch(key string) {
 	st.mu.Lock()
 	st.failBatch = key
 	st.mu.Unlock()
 }
-
 func (st *settingsFaultStore) setFailSecondPut(v bool) {
 	st.mu.Lock()
 	st.failSecondPut = v
 	st.mu.Unlock()
 }
-
 func (st *settingsFaultStore) setOnRead(fn func(st *settingsFaultStore, key string, n int)) {
 	st.mu.Lock()
 	st.onRead = fn
 	st.mu.Unlock()
 }
-
 func (st *settingsFaultStore) readCount(key string) int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -737,7 +698,7 @@ const (
 	importProxySecret = "proxy-test-password"
 )
 
-var importAliases = []zshrcAlias{
+var importAliases = []models.ZshrcAlias{
 	{Alias: "gcc", Command: "claude", File: "~/.bashrc", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_API_KEY": importKeyA,
 		"ANTHROPIC_MODEL": "glm-5", "ANTHROPIC_CUSTOM_HEADERS": importHeader, "DISABLE_TELEMETRY": "1",
 		"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000", "GATEWAY_LABEL": "team blue", "AWS_SECRET_ACCESS_KEY": importEnvSecret,
@@ -757,22 +718,20 @@ func scopeService(t *testing.T) (*Service, *fakeHub) {
 	f.catalogNodes = true
 	return s, f
 }
-
-func addProvider(t *testing.T, s *Service, body string) LauncherView {
+func addProvider(t *testing.T, s *Service, body string) models.LauncherView {
 	t.Helper()
 	r := request(s, "POST", "/api/v1/launchers", body)
 	if r.Code != http.StatusOK {
 		t.Fatalf("add: %d %s", r.Code, r.Body)
 	}
 	var out struct {
-		Launcher LauncherView `json:"launcher"`
+		Launcher models.LauncherView `json:"launcher"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
 	return out.Launcher
 }
-
 func pull(t *testing.T, s *Service, machine, name string, own *proto.OwnServiceState) (proto.ManagedLauncher, error) {
 	t.Helper()
 	params := map[string]any{"name": name}
@@ -780,7 +739,7 @@ func pull(t *testing.T, s *Service, machine, name string, own *proto.OwnServiceS
 		params["own_service"] = own
 	}
 	raw, _ := json.Marshal(params)
-	out, handled, err := s.NodeAnswer(context.Background(), machine, NodeLaunchersPull, raw)
+	out, handled, err := s.NodeAnswer(context.Background(), machine, models.NodeLaunchersPull, raw)
 	if !handled {
 		t.Fatal("launchers.pull not answered by the assistant")
 	}
@@ -789,7 +748,6 @@ func pull(t *testing.T, s *Service, machine, name string, own *proto.OwnServiceS
 	}
 	return out.(map[string]any)["launcher"].(proto.ManagedLauncher), nil
 }
-
 func codeOf(err error) string {
 	var re *rpc.Error
 	if errors.As(err, &re) {
@@ -818,8 +776,8 @@ func pickerOf(t *testing.T, s *Service, machine, purpose string) picker {
 }
 
 type picker struct {
-	Launchers   []proto.Launcher      `json:"launchers"`
-	Unavailable []unavailableLauncher `json:"unavailable"`
+	Launchers   []proto.Launcher             `json:"launchers"`
+	Unavailable []models.UnavailableLauncher `json:"unavailable"`
 }
 
 func (p picker) names() []string {
@@ -868,7 +826,6 @@ func reloadSegment(id string, ordinal int, session, engine, launcher, state stri
 	s.ID, s.Ordinal, s.MachineID, s.SessionID, s.Engine, s.Launcher, s.State = id, ordinal, "server", session, engine, launcher, state
 	return s
 }
-
 func (m *memLogicalStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -880,7 +837,6 @@ func (m *memLogicalStore) LogicalConversation(_ context.Context, machine, sessio
 	cp.Segments = append([]conversationlog.Segment(nil), c.Segments...)
 	return &cp, nil
 }
-
 func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalConversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -892,11 +848,9 @@ func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalC
 	}
 	return out, nil
 }
-
 func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
 	return nil
 }
-
 func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, session string, _ int64) (*db.LogicalConversation, error) {
 	c, err := m.LogicalConversation(ctx, machine, session)
 	if err == nil && c == nil {
@@ -904,7 +858,6 @@ func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, s
 	}
 	return c, err
 }
-
 func (m *memLogicalStore) AcquireConversationLease(ctx context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
 	if req.RequireDrained {
 		return nil, nil, db.ErrConversationSwitchBusy
@@ -915,49 +868,38 @@ func (m *memLogicalStore) AcquireConversationLease(ctx context.Context, req db.C
 	}
 	return memConversationLease(req), c, nil
 }
-
 func (m *memLogicalStore) RenewConversationLease(_ context.Context, l *db.ConversationLease, ttl time.Duration) (time.Time, error) {
 	return time.Now().Add(ttl), nil
 }
-
 func (m *memLogicalStore) ReleaseConversationLease(context.Context, *db.ConversationLease) error {
 	return nil
 }
-
 func (m *memLogicalStore) BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error {
 	return nil
 }
-
 func (m *memLogicalStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
 	return nil
 }
-
 func (m *memLogicalStore) ActivateConversationSegment(context.Context, string, string, string, int64) error {
 	return nil
 }
-
 func (m *memLogicalStore) ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error) {
 	return nil, nil
 }
-
 func (m *memLogicalStore) ObserveConversationSource(context.Context, string, string, string) error {
 	return nil
 }
-
 func (m *memLogicalStore) ObserveConversationRevision(context.Context, string, string, int64) error {
 	return nil
 }
-
 func (m *memLogicalStore) ConversationSegmentClosed(context.Context, string) error { return nil }
 
 func (m *memLogicalStore) EnqueueConversationInput(context.Context, string, string, string, int64, json.RawMessage) error {
 	return nil
 }
-
 func (m *memLogicalStore) ConversationInputReceipt(context.Context, string, string, string, json.RawMessage) (string, error) {
 	return "", nil
 }
-
 func (m *memLogicalStore) ClaimConversationInput(context.Context, string, string, int64) (*db.ConversationInput, error) {
 	return nil, nil
 }
@@ -971,15 +913,12 @@ var (
 func (m *memLogicalStore) ResolveConversationInput(context.Context, string, string, string, string) error {
 	return nil
 }
-
 func (m *memLogicalStore) ConversationSegmentDispatched(context.Context, string, string, string) (bool, error) {
 	return true, nil
 }
-
 func (m *memLogicalStore) MarkConversationSegmentDispatched(context.Context, string, string, string) error {
 	return nil
 }
-
 func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, session string, _ int64, pick db.ConversationPick) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1006,7 +945,6 @@ func launcherTestService(t *testing.T) (*Service, http.Handler) {
 	s, _, _ := modelService(t)
 	return s, s
 }
-
 func launcherCall(t *testing.T, mux http.Handler, method, path, body string) (int, string) {
 	t.Helper()
 	r := httptest.NewRecorder()
@@ -1014,6 +952,14 @@ func launcherCall(t *testing.T, mux http.Handler, method, path, body string) (in
 	return r.Code, r.Body.String()
 }
 
+// noCatalog is a fake gateway without a model catalog. Since #25509 a read of the provider list starts a background
+// GET /v1/models per managed gateway; it answers that 404, so h sees only the calls under test.
+func noCatalog(h http.HandlerFunc) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", h)
+	mux.Handle("GET /v1/models", http.NotFoundHandler())
+	return mux
+}
 func ptr[T any](v T) *T { return &v }
 
 // runDevs answers model.run as a node would, or with err.
@@ -1074,21 +1020,18 @@ func (s *downStore) Setting(ctx context.Context, key string, out any) (bool, err
 	}
 	return s.memStore.Setting(ctx, key, out)
 }
-
 func (s *downStore) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
 	if s.down() {
 		return nil, errors.New("database unavailable")
 	}
 	return s.memStore.SettingsPrefix(ctx, prefix)
 }
-
 func (s *downStore) PutSetting(ctx context.Context, key string, v any) error {
 	if s.down() {
 		return errors.New("database unavailable")
 	}
 	return s.memStore.PutSetting(ctx, key, v)
 }
-
 func (s *downStore) PutSettings(ctx context.Context, values map[string]any) error {
 	if s.down() {
 		return errors.New("database unavailable")
@@ -1105,7 +1048,6 @@ func modelService(t *testing.T) (*Service, *fakeHub, *downStore) {
 	st := &downStore{memStore: &memStore{}}
 	return newServiceOn(t, f, st), f, st
 }
-
 func modelRequest(s *Service, method, id, body string) *httptest.ResponseRecorder {
 	path := "/api/v1/model-config"
 	if id != "" {
@@ -1115,29 +1057,26 @@ func modelRequest(s *Service, method, id, body string) *httptest.ResponseRecorde
 	s.ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return r
 }
-
 func request(s *Service, method, path, body string) *httptest.ResponseRecorder {
 	return serve(s, method, path, body)
 }
-
-func purposeOf(t *testing.T, s *Service, id string) ModelPurpose {
+func purposeOf(t *testing.T, s *Service, id string) models.ModelPurpose {
 	t.Helper()
 	r := modelRequest(s, "GET", id, "")
 	if r.Code != 200 {
 		t.Fatalf("%s: %d %s", id, r.Code, r.Body.String())
 	}
 	var out struct {
-		Purpose ModelPurpose `json:"purpose"`
+		Purpose models.ModelPurpose `json:"purpose"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
 	return out.Purpose
 }
-
-func putLaunchers(t *testing.T, s *Service, list ...storedLauncher) {
+func putLaunchers(t *testing.T, s *Service, list ...models.StoredLauncher) {
 	t.Helper()
-	if err := s.putSetting(context.Background(), launchersManagedKey, list); err != nil {
+	if err := s.models().PutSetting(context.Background(), models.LaunchersManagedKey, list); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1159,7 +1098,6 @@ func (d *viaDevs) List() []devices.Summary { return nil }
 func (d *viaDevs) ConnectedAt(string) time.Time {
 	return time.Time{}
 }
-
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {
@@ -1194,14 +1132,13 @@ func resultText(res proto.ToolResult) string {
 	}
 	return res.Content[0].Text
 }
-
 func jsonInt(n int64) string {
 	raw, _ := json.Marshal(n)
 	return string(raw)
 }
 
 // pickerService is an assistant on machine server, which lists claude and fast, with one profile in use.
-func pickerService(t *testing.T, tiers map[string]ModelTier) (*Service, *fakeHub) {
+func pickerService(t *testing.T, tiers map[string]models.ModelTier) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
@@ -1211,40 +1148,40 @@ func pickerService(t *testing.T, tiers map[string]ModelTier) (*Service, *fakeHub
 }
 
 // putTierProfiles stores two profiles (economy in use, unless active says otherwise) as a hub that has used them has.
-func putTierProfiles(t *testing.T, s *Service, active string, economy, performance map[string]ModelTier) {
+func putTierProfiles(t *testing.T, s *Service, active string, economy, performance map[string]models.ModelTier) {
 	t.Helper()
 	ctx := context.Background()
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{
+	ps := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{
 		{ID: "economy", Name: "Economy", Tiers: economy},
 		{ID: "performance", Name: "Performance", Tiers: performance},
 	}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
+	if err := s.store().PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: active}); err != nil {
+	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: active}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func storedTiers(t *testing.T, s *Service) (modelProfiles, modelProfileState) {
+func storedTiers(t *testing.T, s *Service) (models.ModelProfiles, models.ModelProfileState) {
 	t.Helper()
-	ps, _, err := s.readModelProfiles(context.Background())
+	ps, _, err := s.models().ReadModelProfiles(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := s.readModelProfileState(context.Background())
+	st, err := s.models().ReadModelProfileState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return ps, st
 }
 
-func tierOf(ps modelProfiles, profile, tier string) (ModelTier, bool) {
+func tierOf(ps models.ModelProfiles, profile, tier string) (models.ModelTier, bool) {
 	for _, p := range ps.Profiles {
 		if p.ID == profile {
 			t, ok := p.Tiers[tier]
 			return t, ok
 		}
 	}
-	return ModelTier{}, false
+	return models.ModelTier{}, false
 }

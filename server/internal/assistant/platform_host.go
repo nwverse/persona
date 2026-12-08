@@ -1,11 +1,14 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"iter"
+	"net/http"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -14,10 +17,16 @@ import (
 )
 
 // *Service is every component's platform.Base: each method forwards to the Service method of the same name, so a
-// component reaches the store, the hub and the log without *Service. A component's Host adapter embeds *Service and
-// adds only what the component takes from elsewhere. Nothing here holds logic: a change of behaviour goes in the
-// method it forwards to.
-var _ platform.Base = (*Service)(nil)
+// component reaches the store, the hub and the log without *Service. Nothing here holds logic: a change of behaviour
+// goes in the method it forwards to. A component's Host adapter holds the Service in a field s and as its platform.Base
+// ({s, s}), and adds only what the component takes from elsewhere; embedding *Service would make the compiler write the
+// adapter a wrapper for each of the Service's thousands of methods (#23973; closedTasksHost still does, #19908).
+var (
+	_ platform.Base          = (*Service)(nil)
+	_ platform.Routes        = (*Service)(nil)
+	_ platform.SessionLookup = (*Service)(nil)
+	_ platform.Request       = (*Service)(nil)
+)
 
 func (s *Service) Store() Store                                  { return s.store() }
 func (s *Service) Lang(ctx context.Context) i18n.Lang            { return s.lang(ctx) }
@@ -46,13 +55,27 @@ func (s *Service) RunCtx() context.Context                                { retu
 func (s *Service) Logf(format string, args ...any)                        { s.logf(format, args...) }
 func (s *Service) WebBase(ctx context.Context) string                     { return s.webBase(ctx) }
 
-// settingsHost connects settings operations to their existing profile and model owners.
-type settingsHost struct{ *Service }
+// The ports (platform/ports.go), forwarded the same way.
+
+func (s *Service) Handle(pattern string, fn http.HandlerFunc) { s.handle(pattern, fn) }
+func (s *Service) NodeSession(machine, id string) (proto.Session, bool) {
+	return s.nodeSession(machine, id)
+}
+func (s *Service) DecoratedSession(machine, sid string) (proto.Session, bool) {
+	return s.decoratedSession(machine, sid)
+}
+func (s *Service) RequestLang(r *http.Request) i18n.Lang { return s.requestLang(r) }
+
+// settingsHost connects settings operations to their existing profile and model owners, the Service in a field.
+type settingsHost struct {
+	platform.Base
+	s *Service
+}
 
 var _ settings.Host = settingsHost{}
 
 func (h settingsHost) CopyManager() assistantwire.ManagerID {
-	return assistantwire.ManagerID(h.managerIdentity())
+	return assistantwire.ManagerID(h.s.managerIdentity())
 }
 func (v *Settings) copyPreferences() settings.CopyPreferences {
 	return settings.CopyPreferences{
@@ -64,29 +87,31 @@ func (v *Settings) copyPreferences() settings.CopyPreferences {
 	}
 }
 func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, bool, error) {
-	v, ok := h.savedSettings(ctx)
+	v, ok := h.s.savedSettings(ctx)
 	if !ok {
 		return nil, false, errAssistantSettingsUnread
 	}
-	return v.copyPreferences(), v.SettingsV2.enabled(), nil
+	return v.copyPreferences(), v.settingsV2On(), nil
 }
 func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences, bool) error) error {
-	_, err := h.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences(), v.SettingsV2.enabled()) })
+	_, err := h.s.updateSettings(ctx, func(v *Settings) error { return fn(v.copyPreferences(), v.settingsV2On()) })
 	return err
 }
 func (h settingsHost) CopySettingsChanged(ctx context.Context) {
-	h.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{Type: assistantwire.SettingsChangedEventType, Manager: h.CopyManager()})
-	h.settingsChanged(ctx)
+	h.s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{Type: assistantwire.SettingsChangedEventType, Manager: h.CopyManager()})
+	h.s.settingsChanged(ctx)
 }
 func (h settingsHost) RelayCopyTarget(ctx context.Context, req assistantwire.SettingsCopyRelay) (assistantwire.SettingsCopyOutcome, error) {
 	var out assistantwire.SettingsCopyOutcome
-	err := h.appCall(ctx, assistantwire.AppSettings, assistantwire.AppSettingsCopyTarget, req, &out)
+	err := h.s.appCall(ctx, assistantwire.AppSettings, assistantwire.AppSettingsCopyTarget, req, &out)
 	return out, err
 }
 
+func (h settingsHost) SettingsV2Enabled(ctx context.Context) bool { return h.s.SettingsV2Enabled(ctx) }
+
 func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwire.Setting] {
 	return func(yield func(assistantwire.Setting) bool) {
-		for _, s := range h.managedOwnSettings(ctx) {
+		for _, s := range h.s.managedOwnSettings(ctx) {
 			if !yield(s.Setting) {
 				return
 			}
@@ -95,7 +120,7 @@ func (h settingsHost) ManagerSettings(ctx context.Context) iter.Seq[assistantwir
 }
 
 func (h settingsHost) ListExtensionSettings(ctx context.Context, filter assistantwire.SettingsFilter) (assistantwire.SettingsCatalog, error) {
-	if ext, ok := h.ext.(interface {
+	if ext, ok := h.s.ext.(interface {
 		ListExtensionSettings(context.Context, assistantwire.SettingsFilter) (assistantwire.SettingsCatalog, error)
 	}); ok {
 		return ext.ListExtensionSettings(ctx, filter)
@@ -106,23 +131,26 @@ func (h settingsHost) ListExtensionSettings(ctx context.Context, filter assistan
 func (h settingsHost) SkipLegacySetting(key string) bool { return moduleSettingKeys[key] }
 
 func (h settingsHost) RunHubSetting(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
-	return h.appTool(ctx, AppSettings, call, call.Arguments)
+	return h.s.appTool(ctx, AppSettings, call, call.Arguments)
 }
 
 func (h settingsHost) AskSetting(ctx context.Context, card proto.Interaction) (proto.Resolution, error) {
-	return h.ask(ctx, card)
+	if r, ok := h.s.tryAutonomousHubCard(ctx, card); ok {
+		return r, nil
+	}
+	return h.s.ask(ctx, card)
 }
 
 func (h settingsHost) WaitSetting(ctx context.Context, card proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-	return h.waitPreparedCard(ctx, card, op)
+	return h.s.waitPreparedCard(ctx, card, op)
 }
 
 func (h settingsHost) EnsureSettingsReadable(ctx context.Context) error {
-	return h.ensureSettingsReadable(ctx)
+	return h.s.ensureSettingsReadable(ctx)
 }
 
 func (h settingsHost) UpdateLabsSeen(ctx context.Context, update func([]string) ([]string, error)) ([]string, error) {
-	saved, err := h.updateSettings(ctx, func(v *Settings) error {
+	saved, err := h.s.updateSettings(ctx, func(v *Settings) error {
 		var err error
 		v.LabsSeen, err = update(v.LabsSeen)
 		return err
@@ -131,18 +159,18 @@ func (h settingsHost) UpdateLabsSeen(ctx context.Context, update func([]string) 
 }
 
 func (h settingsHost) BroadcastLabsSeen(ctx context.Context, event assistantwire.LabsSeenEvent) {
-	h.broadcastEvent(ctx, event)
+	h.s.broadcastEvent(ctx, event)
 }
 
 func (h settingsHost) ReadTierProfiles(ctx context.Context) (int64, []assistantwire.ModelProfile, error) {
-	h.models.mu.Lock()
-	defer h.models.mu.Unlock()
-	ps, err := h.modelProfilesLocked(ctx)
+	h.s.models().LockModels()
+	defer h.s.models().UnlockModels()
+	ps, err := h.s.models().ModelProfilesLocked(ctx)
 	return ps.Revision, ps.Profiles, err
 }
 
 func (h settingsHost) ListTierProfiles(ctx context.Context) (string, []assistantwire.ModelProfile, error) {
-	v, err := h.modelProfilesView(ctx)
+	v, err := h.s.models().ModelProfilesView(ctx)
 	if err != nil {
 		return "", nil, err
 	}
@@ -154,23 +182,23 @@ func (h settingsHost) ListTierProfiles(ctx context.Context) (string, []assistant
 }
 
 func (h settingsHost) SaveTierProfiles(ctx context.Context, edit func(int64, []assistantwire.ModelProfile, time.Time) ([]string, error)) (string, error) {
-	return h.saveTierProfiles(ctx, edit)
+	return h.s.models().SaveTierProfiles(ctx, edit)
 }
 
-func (h settingsHost) CheckEditedTiers(tiers map[string]assistantwire.ModelTier, edited string, before *assistantwire.ModelTier) error {
-	if err := checkModelTiers(tiers); err != nil {
+func (h settingsHost) CheckEditedTiers(ctx context.Context, tiers map[string]assistantwire.ModelTier, edited string, before *assistantwire.ModelTier) error {
+	if err := h.s.models().CheckModelProfileTiers(ctx, tiers); err != nil {
 		return err
 	}
 	if tier, ok := tiers[edited]; ok {
-		return checkTierModel(edited, tier, before)
+		return models.CheckTierModel(edited, tier, before)
 	}
 	return nil
 }
 
 func (h settingsHost) ManagedTierLaunchers(ctx context.Context) iter.Seq2[string, bool] {
 	return func(yield func(string, bool) bool) {
-		for _, l := range h.storedLaunchers(ctx) {
-			if !yield(l.Name, l.Kind != "api" || messagesAPI(l.API)) {
+		for _, l := range h.s.models().StoredLaunchers(ctx) {
+			if !yield(l.Name, l.Kind != "api" || models.MessagesAPI(l.API)) {
 				return
 			}
 		}
@@ -179,7 +207,7 @@ func (h settingsHost) ManagedTierLaunchers(ctx context.Context) iter.Seq2[string
 
 func (h settingsHost) ComputerTierLaunchers(ctx context.Context, refresh bool) []string {
 	var names []string
-	for _, m := range h.zshrcLaunchers(ctx, refresh) {
+	for _, m := range h.s.models().ZshrcLaunchers(ctx, refresh) {
 		for _, l := range m.Launchers {
 			names = append(names, l.Name)
 		}
@@ -188,5 +216,81 @@ func (h settingsHost) ComputerTierLaunchers(ctx context.Context, refresh bool) [
 }
 
 func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) []string {
-	return h.permissionModesForLauncher(ctx, "", launcher, nil)
+	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
+}
+
+func (h settingsHost) ModelLedBundleManager() assistantwire.ManagerID { return h.CopyManager() }
+
+func (h settingsHost) ReadModelLedBundleSnapshot(ctx context.Context) (settings.ModelLedBundleSnapshot, error) {
+	return h.s.readModelLedBundleSnapshot(ctx)
+}
+
+func (h settingsHost) ApplyModelLedBundleSettings(ctx context.Context, keys []assistantwire.ModelLedBundleSettingKey) (settings.ModelLedBundleValues, error) {
+	var batchChanged bool
+	saved, err := h.s.updateSettings(ctx, func(v *Settings) error {
+		batchChanged = settings.ApplyModelLedSettingKeys(keys, &v.OrchestrationPolicy, &v.AgentCardSupervision,
+			&v.AgentCardsToOwner, &v.TaskLessons, &v.AutoSupervisionMode, &v.AutoSupervisionMessages, &v.AutopullIdleDirections, &v.SupervisionBatchMinutes)
+		return nil
+	})
+	if err != nil {
+		return settings.ModelLedBundleValues{}, err
+	}
+	h.s.settingsChanged(ctx)
+	if batchChanged {
+		h.s.rescheduleSupervision()
+	}
+	return h.s.modelLedBundleValues(ctx, h.s.effective(ctx, saved)), nil
+}
+
+func (h settingsHost) ApplyModelLedBundleTrust(ctx context.Context, initial, working map[string]bool) error {
+	return h.s.applyTrustBatch(ctx, initial, working)
+}
+
+func (s *Service) modelLedBundleValues(ctx context.Context, eff Settings) settings.ModelLedBundleValues {
+	return settings.NewModelLedBundleValues(orchestrationPolicyOf(eff), agentCardSupervisionOf(eff),
+		eff.TaskLessons != nil && *eff.TaskLessons, supervisionModeOf(eff), autopullIdleDirectionsOf(eff),
+		supervisionBatchMinutesOf(eff), s.hello(ctx).Assistant.SupervisionBatchMinutes != nil)
+}
+
+func (s *Service) readModelLedBundleSnapshot(ctx context.Context) (settings.ModelLedBundleSnapshot, error) {
+	s.prefs.mu.Lock()
+	s.prefs.at = time.Time{}
+	s.prefs.mu.Unlock()
+	cfg, ok := s.settingsLastGood(ctx)
+	if !ok {
+		return settings.ModelLedBundleSnapshot{}, errAssistantSettingsUnread
+	}
+	var haveTrust map[string]bool
+	if s.store() != nil {
+		var err error
+		if haveTrust, err = s.trustedKindsErr(ctx); err != nil {
+			return settings.ModelLedBundleSnapshot{}, err
+		}
+	}
+	rawDevs := s.devices(ctx)
+	devs := make([]settings.ModelLedDeviceInfo, 0, len(rawDevs))
+	for _, d := range rawDevs {
+		devs = append(devs, settings.NewModelLedDeviceInfo(d.ID, d.Name, d.SSHHost, settings.NewTrustHome(d.Home, d.HomeReal), d.Online))
+	}
+	var bound []settings.ModelLedBoundDirectory
+	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
+		for _, p := range e.Store.Projects() {
+			if !settings.IsActiveProjectStatus(p.Status) {
+				continue
+			}
+			for _, dir := range p.Dirs {
+				bound = append(bound, settings.NewModelLedBoundDirectory("", dir, cmp.Or(p.Name, p.Slug)))
+			}
+		}
+	}
+	if bs, ok := s.store().(workspaceBoardStore); ok && bs != nil {
+		if st, err := bs.WorkspaceBoard(ctx); err == nil {
+			for _, c := range st.Cards {
+				if !c.Archived && c.MachineID != "" && c.Cwd != "" {
+					bound = append(bound, settings.NewModelLedBoundDirectory(s.effectiveBoardMachine(c.MachineID), c.Cwd, c.Title))
+				}
+			}
+		}
+	}
+	return settings.NewModelLedBundleSnapshot(assistantwire.ManagerID(s.managerIdentity()), s.modelLedBundleValues(ctx, s.effective(ctx, cfg)), haveTrust, devs, bound), nil
 }

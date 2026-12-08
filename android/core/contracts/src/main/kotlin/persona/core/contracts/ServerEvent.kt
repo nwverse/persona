@@ -70,6 +70,8 @@ data class Hello(
     @SerialName("message_send_state") val messageSendState: Int? = null,
     /** The pictures a message may carry; older hubs use the same documented defaults, not a four-picture cap. */
     @SerialName("image_limits") val imageLimits: ImageLimitsTable? = null,
+    /** True when the authenticated socket session is read-only (`wsHello.read_only`). */
+    @SerialName("read_only") val readOnly: Boolean = false,
 ) : ServerEvent {
     fun imageLimitsFor(agent: String? = null): ImageLimits =
         (imageLimits ?: ImageLimitsTable.Standard).forAgent(agent)
@@ -107,6 +109,8 @@ data class ItemsEvent(
     @SerialName("tail_branches") val tailBranches: List<TailBranch>? = null,
     /** True when the hub pushed a degraded fallback snapshot rather than an authoritative page. */
     val fallback: Boolean = false,
+    /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
+    @SerialName("committed_to_seq") val committedToSeq: Int? = null,
 ) : ServerEvent
 
 @KeepGeneratedSerializer

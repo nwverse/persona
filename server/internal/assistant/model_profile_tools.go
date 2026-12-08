@@ -7,8 +7,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -27,7 +30,7 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
-	by := ProfileActor{Kind: "assistant"}
+	by := models.ProfileActor{Kind: "assistant"}
 	var execution *ownerActionExecution
 	var err error
 	if name == "model_profile_switch" || name == "model_profile_rollback" {
@@ -45,15 +48,15 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 			return "", fmt.Errorf("id is required; use model_profiles_list")
 		}
 		if execution != nil {
-			_, err = s.applyApprovedModelProfileSwitch(ctx, a.ID, by, execution.Item)
+			_, err = s.models().ApplyApprovedModelProfileSwitch(ctx, a.ID, by, execution.Item.Revision, execution.Item.Display)
 		} else {
-			_, err = s.applyModelProfile(ctx, a.ID, by)
+			_, err = s.models().ApplyModelProfile(ctx, a.ID, by)
 		}
 	case "model_profile_rollback":
 		if execution != nil {
-			_, err = s.applyApprovedModelProfileRollback(ctx, by, execution.Item)
+			_, err = s.models().ApplyApprovedModelProfileRollback(ctx, by, execution.Item.Revision, execution.Item.Display)
 		} else {
-			_, err = s.rollbackModelProfile(ctx, by)
+			_, err = s.models().RollbackModelProfile(ctx, by)
 		}
 	}
 	if err != nil {
@@ -62,7 +65,7 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 		}
 		return "", err
 	}
-	v, err := s.modelProfilesView(ctx)
+	v, err := s.models().ModelProfilesView(ctx)
 	if err != nil {
 		if execution != nil {
 			return s.finishOwnerBuiltin(ctx, *execution, "", ownerActionCompletedError{err: err})
@@ -70,12 +73,23 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 		return "", err
 	}
 	var result any = v
-	if name == "model_profile_get" {
-		i := slices.IndexFunc(v.Profiles, func(p ModelProfileView) bool { return p.ID == a.ID })
+	switch name {
+	case "model_profiles_list":
+		if profiles := s.modelProfileToolViews(ctx, machine, v.Profiles); profiles != nil {
+			result = struct {
+				models.ModelProfilesView
+				Profiles []modelProfileToolView `json:"profiles"`
+			}{v, profiles}
+		}
+	case "model_profile_get":
+		i := slices.IndexFunc(v.Profiles, func(p models.ModelProfileView) bool { return p.ID == a.ID })
 		if i < 0 {
-			return "", errModelProfileNotFound
+			return "", models.ErrModelProfileNotFound
 		}
 		result = v.Profiles[i]
+		if profiles := s.modelProfileToolViews(ctx, machine, v.Profiles[i:i+1]); profiles != nil {
+			result = profiles[0]
+		}
 	}
 	raw, err := json.Marshal(result)
 	if execution != nil {
@@ -85,6 +99,62 @@ func (s *Service) toolModelProfile(ctx context.Context, machine, self, name stri
 		return s.finishOwnerBuiltin(ctx, *execution, string(raw), err)
 	}
 	return string(raw), err
+}
+
+// Only the planning tools add warnings to the shared profile view.
+type modelProfileToolView struct {
+	models.ModelProfileView
+	QuotaWarnings map[string][]modelProfileQuotaWarning `json:"quota_warnings,omitempty"`
+}
+
+type modelProfileQuotaWarning struct {
+	Launcher   string  `json:"launcher"`
+	Model      string  `json:"model,omitempty"`
+	Percent    float64 `json:"percent"`
+	RecoversAt string  `json:"recovers_at,omitempty"`
+}
+
+func (s *Service) modelProfileToolViews(ctx context.Context, machine string, profiles []models.ModelProfileView) []modelProfileToolView {
+	if !slices.ContainsFunc(profiles, func(p models.ModelProfileView) bool { return len(p.Tiers) > 0 }) {
+		return nil
+	}
+	ctx = devices.WithCachedUsage(ctx)
+	m := s.models()
+	// An empty usage snapshot still leaves the in-memory gateway inventory and capacity available.
+	accounts := m.UsageAccounts(ctx)
+	ctx = withRequestDeviceMemo(ctx)
+	if machine == "" {
+		machine = s.settings(ctx).MachineID // also used by ModelProfileCandidates
+	}
+	now := time.Now().UTC()
+	// Keep the original JSON field order when there are no warnings.
+	var views []modelProfileToolView
+	for i, p := range profiles {
+		for name, tier := range p.Tiers {
+			policy := tier.Policy()
+			for _, candidate := range tier.List() {
+				h := m.CandidateHeadroomAtFor(ctx, accounts, machine, candidate.Launcher, candidate.Model, now, policy)
+				if !h.Known || h.Stale || h.H > 0 {
+					continue
+				}
+				warning := modelProfileQuotaWarning{Launcher: candidate.Launcher, Model: candidate.Model, Percent: h.Percent}
+				if h.RecoversAt != nil && h.RecoversAt.After(now) {
+					warning.RecoversAt = h.RecoversAt.UTC().Format(time.RFC3339Nano)
+				}
+				if views == nil {
+					views = make([]modelProfileToolView, len(profiles))
+					for j, profile := range profiles {
+						views[j].ModelProfileView = profile
+					}
+				}
+				if views[i].QuotaWarnings == nil {
+					views[i].QuotaWarnings = make(map[string][]modelProfileQuotaWarning)
+				}
+				views[i].QuotaWarnings[name] = append(views[i].QuotaWarnings[name], warning)
+			}
+		}
+	}
+	return views
 }
 
 // An exact batch grant and a standalone phone card both approve the same proposal.
@@ -111,8 +181,8 @@ func (s *Service) toolModelProfileRemoval(ctx context.Context, call ToolCall, to
 			}
 			return &ownChange{
 				applyChecksProposal: true,
-				revision:            &proposal.revision,
-				cardText:            func(i18n.Lang) string { return proposal.display },
+				revision:            &proposal.Revision,
+				cardText:            func(i18n.Lang) string { return proposal.Display },
 				apply: func(ctx context.Context) (string, error) {
 					return s.applyApprovedModelProfileRemoval(ctx, tool, proposal)
 				},
@@ -122,22 +192,22 @@ func (s *Service) toolModelProfileRemoval(ctx context.Context, call ToolCall, to
 	return s.ownSettingActionExact(ctx, call, setting, "set", args, execution)
 }
 
-func (s *Service) prepareModelProfileRemoval(ctx context.Context, tool string) (modelProfileApproval, error) {
-	s.models.mu.Lock()
-	defer s.models.mu.Unlock()
+func (s *Service) prepareModelProfileRemoval(ctx context.Context, tool string) (models.ModelProfileApproval, error) {
+	s.models().LockModels()
+	defer s.models().UnlockModels()
 	return s.modelProfileRemovalApprovalLocked(ctx, tool)
 }
 
-func (s *Service) modelProfileRemovalApprovalLocked(ctx context.Context, tool string) (modelProfileApproval, error) {
-	ps, err := s.modelProfilesLocked(ctx)
+func (s *Service) modelProfileRemovalApprovalLocked(ctx context.Context, tool string) (models.ModelProfileApproval, error) {
+	ps, err := s.models().ModelProfilesLocked(ctx)
 	if err != nil {
-		return modelProfileApproval{}, err
+		return models.ModelProfileApproval{}, err
 	}
-	state, err := s.readModelProfileState(ctx)
+	state, err := s.models().ReadModelProfileState(ctx)
 	if err != nil {
-		return modelProfileApproval{}, err
+		return models.ModelProfileApproval{}, err
 	}
-	proposal := modelProfileApproval{revision: ps.Revision}
+	proposal := models.ModelProfileApproval{Revision: ps.Revision}
 	lang := s.lang(ctx)
 	switch {
 	case tool == "model_profile_clear":
@@ -149,46 +219,46 @@ func (s *Service) modelProfileRemovalApprovalLocked(ctx context.Context, tool st
 		if saved == "" {
 			saved = i18n.T(lang, "assistant-settings_tool.none")
 		}
-		proposal.display = i18n.T(lang, "assistant-model_profiles.confirm_clear",
-			i18n.Args{"profiles": i18n.Verbatim(saved), "rollbacks": len(state.rollbackStack())})
+		proposal.Display = i18n.T(lang, "assistant-model_profiles.confirm_clear",
+			i18n.Args{"profiles": i18n.Verbatim(saved), "rollbacks": len(state.RollbackStack())})
 	case state.Active == "":
-		proposal.display = i18n.T(lang, "assistant-model_profiles.confirm_already_inactive")
+		proposal.Display = i18n.T(lang, "assistant-model_profiles.confirm_already_inactive")
 	default:
 		name := state.Active
-		if i := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == state.Active }); i >= 0 {
+		if i := slices.IndexFunc(ps.Profiles, func(p models.ModelProfile) bool { return p.ID == state.Active }); i >= 0 {
 			name = fmt.Sprintf("%s (%s)", ps.Profiles[i].Name, state.Active)
 		}
-		proposal.display = i18n.T(lang, "assistant-model_profiles.confirm_deactivate",
+		proposal.Display = i18n.T(lang, "assistant-model_profiles.confirm_deactivate",
 			i18n.Args{"profile": i18n.Verbatim(name)})
 	}
 	return proposal, nil
 }
 
-func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool string, approved modelProfileApproval) (string, error) {
-	s.models.mu.Lock()
+func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool string, approved models.ModelProfileApproval) (string, error) {
+	s.models().LockModels()
 	fresh, err := s.modelProfileRemovalApprovalLocked(ctx, tool)
 	if err == nil && fresh != approved {
 		err = approvalops.ErrStale
 	}
 	var changed bool
 	if err == nil {
-		by := ProfileActor{Kind: "assistant"}
+		by := models.ProfileActor{Kind: "assistant"}
 		if tool == "model_profile_clear" {
-			err = s.clearModelProfilesLocked(ctx, &approved.revision, by)
+			err = s.models().ClearModelProfilesLocked(ctx, &approved.Revision, by)
 			changed = err == nil
 		} else {
-			changed, err = s.deactivateModelProfileLocked(ctx, by)
+			changed, err = s.models().DeactivateModelProfileLocked(ctx, by)
 		}
 	}
-	s.models.mu.Unlock()
+	s.models().UnlockModels()
 	if err != nil {
 		return "", err
 	}
 	if changed {
 		s.ProfileChanged(ctx)
-		s.profileEvent(ctx, "")
+		s.models().ProfileEvent(ctx, "")
 	}
-	v, err := s.modelProfilesView(ctx)
+	v, err := s.models().ModelProfilesView(ctx)
 	if err != nil {
 		return "", ownerActionCompletedError{err: err}
 	}
@@ -202,9 +272,9 @@ func (s *Service) applyApprovedModelProfileRemoval(ctx context.Context, tool str
 // modelProfileContext is the snapshot's model profile line: read outside the ordinary source cache so every turn
 // observes a switch, including a rollback to no profile, and a tier edited in the profile in use.
 func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProfile {
-	s.models.mu.Lock() // the profiles and the state of one switch, not one from either side of it
-	p, active, err := s.activeModelProfile(ctx)
-	s.models.mu.Unlock()
+	s.models().LockModels() // the profiles and the state of one switch, not one from either side of it
+	p, active, err := s.models().ActiveModelProfile(ctx)
+	s.models().UnlockModels()
 	switch {
 	case err != nil:
 		return &prompts.SnapshotProfile{Unreadable: true}
@@ -221,22 +291,4 @@ func (s *Service) modelProfileContext(ctx context.Context) *prompts.SnapshotProf
 			PermissionMode: t.PermissionMode, Description: t.Description, More: len(t.List()) - 1, Aliases: t.Aliases})
 	}
 	return out
-}
-
-// activeModelProfile is the profile in use and its id: nil with "" when none is,
-// nil with its id when it is gone (a rollback to a profile deleted since).
-func (s *Service) activeModelProfile(ctx context.Context) (*ModelProfile, string, error) {
-	ps, _, err := s.readModelProfiles(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	st, err := s.readModelProfileState(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	i := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == st.Active })
-	if st.Active == "" || i < 0 {
-		return nil, st.Active, nil
-	}
-	return &ps.Profiles[i], st.Active, nil
 }

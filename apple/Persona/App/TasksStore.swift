@@ -30,6 +30,9 @@ final class TasksStore {
     /// The agent whose page the assistant page pushes full screen (the sheet's Full Screen): the page takes it and clears it.
     var fullAgent: SessionKey?
     var showBoard = false
+    /// A tray a card asked to open over a conversation's composer (the Today card's "N tasks in progress" opens In
+    /// Progress, the card audit's S16): that conversation's action bar opens it and clears this.
+    var trayRequest: TrayRequest?
     /// A task or an agent picked on the board, opened when the board has gone down.
     var openAfterBoard: String?
     var openAgentAfterBoard: SessionKey?
@@ -659,16 +662,21 @@ final class TasksStore {
         return "decision:\(todo.manager ?? ""):\(todo.id):\(round)"
     }
 
-    /// Later puts the round off until the app starts again; nothing is written.
+    /// Later puts the round off until the app starts again; nothing is written. Always possible: a to-do with no round
+    /// to name is put off by an empty one, as the web keys it.
     func laterDecision(_ todo: TodoItem) {
-        guard let key = Self.decisionKey(todo) else { return }
-        laterDecisions.insert(key)
+        laterDecisions.insert(Self.laterKey(todo))
         Haptics.tap()
+    }
+
+    /// `decisionKey`, or the web's key for a to-do with no round (`decisionLaterKey`, an empty round).
+    nonisolated static func laterKey(_ todo: TodoItem) -> String {
+        decisionKey(todo) ?? "decision:\(todo.manager ?? ""):\(todo.id):"
     }
 
     /// Whether Needs You leaves this decision out: put off, or dismissed (here, or elsewhere: the hub's `dismissal_id`).
     func decisionHidden(_ todo: TodoItem) -> Bool {
-        guard let key = Self.decisionKey(todo) else { return false }
+        let key = Self.laterKey(todo)
         return laterDecisions.contains(key) || dismissedDecisions[key] != nil || todo.decisionDismissed
     }
 

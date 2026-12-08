@@ -109,10 +109,13 @@ func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo
 	s, f, todo, _, _ := conclusionServiceOn(t, store, false)
 	waitsForReview(t, s, f, todo.ID, "The layout is ready to inspect.")
 	f.judge = `{"changed":"The layout is updated","link":"","how":"Inspect the task page"}`
-	reviewTask(t, s, todo.ID, map[string]any{
+	receipt := reviewTask(t, s, todo.ID, map[string]any{
 		"verdict": "accepted", "user_check": true, "note": "Ready for the owner's check",
 		"checks": completeReviewChecks(todoNow(s, todo.ID)),
 	})
+	if !strings.Contains(receipt, "main conversation's Pending acceptance filter") || strings.Contains(receipt, "verification under Needs you") {
+		t.Fatalf("verification receipt must name its actual entry: %s", receipt)
+	}
 	return s, f, todoNow(s, todo.ID)
 }
 
@@ -743,6 +746,12 @@ func reviewChangeOf() proto.GitReview {
 func reviewConfigured(f *fakeHub) {
 	f.mu.Lock()
 	f.hello.Agents.Review = assistantwire.ReviewConfig{Launcher: "claude-review", Model: "review-model"}
+	if f.hello.Models.Launchers == nil {
+		f.hello.Models.Launchers = map[string][]ConfiguredLauncher{}
+	}
+	if !slices.ContainsFunc(f.hello.Models.Launchers["box"], func(l ConfiguredLauncher) bool { return l.Name == "claude-review" }) {
+		f.hello.Models.Launchers["box"] = append(f.hello.Models.Launchers["box"], ConfiguredLauncher{Launcher: proto.Launcher{Name: "claude-review", Agent: "claude"}, AgentType: "claude"})
+	}
 	f.mu.Unlock()
 }
 
@@ -1437,42 +1446,56 @@ func supervisionTo(f *fakeHub, id, kind string) []string {
 	return out
 }
 
+func newOwnerDeliveryDevs() *fleetDevs {
+	devs := newFleetDevs()
+	worker := devs.add("box", "Worker")
+	worker.connected = time.Now().UTC().Add(-time.Minute)
+	hub := devs.add("server", "Hub")
+	hub.connected = time.Now().UTC().Add(-time.Minute)
+	devs.setSessions("server", []proto.Session{{
+		MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle,
+	}})
+	return devs
+}
+
 // archivedOwnerDeliveryTask leaves a judged read-only result turn on disk while
 // removing its worker from the machine's current live inventory. The original
 // conversation has an open cardless supervision round carrying no result-turn id.
 func archivedOwnerDeliveryTask(t *testing.T, online bool) (*Service, *fakeHub, *fleetDevs, Todo, time.Time) {
 	t.Helper()
-	s, f, todo, at := ownerDeliveryTask(t, nil)
-	devs := archiveOwnerDeliveryWorker(s, online)
+	devs := newOwnerDeliveryDevs()
+	s, f, todo, at := ownerDeliveryTaskWithDevs(t, nil, devs)
+	archiveOwnerDeliveryWorker(devs, online)
 	ownerDeliveryHistory(f, todo.Origin, ownerDeliveryInput(at.Add(time.Nanosecond), true))
 	return s, f, devs, todo, at
 }
 
-func archiveOwnerDeliveryWorker(s *Service, online bool) *fleetDevs {
-	devs := newFleetDevs()
-	worker := devs.add("box", "Worker")
+func archiveOwnerDeliveryWorker(devs *fleetDevs, online bool) {
+	devs.mu.Lock()
+	defer devs.mu.Unlock()
+	worker := devs.machines["box"]
 	worker.connected = time.Now().UTC().Add(-time.Minute)
 	worker.away = !online
+	worker.sessions = nil
 	worker.call = func(method string, _ json.RawMessage) (any, error) {
 		if method == DeviceSessionsList {
 			return map[string]any{"sessions": []proto.Session{}}, nil
 		}
 		return map[string]any{}, nil
 	}
-	hub := devs.add("server", "Hub")
-	hub.connected = time.Now().UTC().Add(-time.Minute)
-	devs.setSessions("server", []proto.Session{{
-		MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle,
-	}})
-	s.devs = devs
-	return devs
 }
 
 const investigationAnswer = "Both samples have the same checksum."
 
 func ownerDeliveryTask(t *testing.T, st Store) (*Service, *fakeHub, Todo, time.Time) {
 	t.Helper()
-	s, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
+	return ownerDeliveryTaskWithDevs(t, st, nil)
+}
+
+func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, *fakeHub, Todo, time.Time) {
+	t.Helper()
+	s, f := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
+	t.Cleanup(func() { todosTold(t, s) })
 	todo := startOwnerDeliveryTask(t, s, PlanTask{Title: "Compare two samples", Prompt: "Check whether the samples match.", Cwd: "/code/app"})
 	f.mu.Lock()
 	f.judge = `{"verdict":"done","reason":"The read-only checks are complete."}`
@@ -1526,12 +1549,17 @@ func ownerDeliveryAgentTurn(t *testing.T, s *Service, f *fakeHub, id string) tim
 	ctx := t.Context()
 	setStatus := func(status, state, text string) {
 		f.mu.Lock()
-		defer f.mu.Unlock()
 		rows := slices.DeleteFunc(f.sessions[agent.MachineID], func(row proto.Session) bool { return row.SessionID == agent.SessionID })
-		f.sessions[agent.MachineID] = append(rows, proto.Session{
+		rows = append(rows, proto.Session{
 			MachineID: agent.MachineID, SessionID: agent.SessionID, Cwd: agent.Cwd, Agent: "claude",
 			Status: status, State: state, LastText: text, UpdatedAt: time.Now(),
 		})
+		f.sessions[agent.MachineID] = rows
+		snapshot := slices.Clone(rows)
+		f.mu.Unlock()
+		if setter, ok := s.devs.(interface{ setSessions(string, []proto.Session) }); ok {
+			setter.setSessions(agent.MachineID, snapshot)
+		}
 	}
 	setStatus(proto.StatusWorking, proto.StateWorking, "")
 	s.taskWorking(ctx, agent.MachineID, agent.SessionID, startRow{})
@@ -2057,7 +2085,10 @@ func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Servic
 func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
 	t.Helper()
 	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
+	t.Cleanup(func() { todosTold(t, s) })
+	f.mu.Lock()
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
+	f.mu.Unlock()
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
 		"why": "这个仓库最近在 box 上", "done_when": []string{"PR 合并到 master", " ", "浅色 / 深色截图贴进 PR", "PR 合并到 master"},
@@ -2152,25 +2183,6 @@ func mustSupervisionInstructions(t *testing.T, s *Service, ctx context.Context, 
 	return text
 }
 
-func captureServiceLogs(s *Service) func() []string {
-	var mu sync.Mutex
-	var lines []string
-	prev := s.logf
-	s.logf = func(format string, args ...any) {
-		mu.Lock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-		mu.Unlock()
-		if prev != nil {
-			prev(format, args...)
-		}
-	}
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(lines)
-	}
-}
-
 func reviewAs(s *Service, self, todo string, fields map[string]any) (string, error) {
 	fields["todo_id"] = todo
 	raw, _ := json.Marshal(fields)
@@ -2217,4 +2229,19 @@ func wakeRound(s *Service, gs ...superviseSignal) {
 	b.last = time.Time{}
 	b.mu.Unlock()
 	s.sendDigest(context.Background())
+}
+
+func ownerAppHeaders(r *http.Request) {
+	r.Header.Set(RoleHeader, roleFull)
+	r.Header.Set(assistantwire.PersonHeader, "1")
+}
+
+// pendingSuperviseSignal reads one pending supervision signal by its "todoID|kind" key. Shared with the untagged
+// supervisor_follow_up_test.go and the supervise cluster tests; kept in this untagged testkit so every shard
+// build resolves it (TestAssistantShardRefs).
+func pendingSuperviseSignal(s *Service, todoID, kind string) (superviseSignal, bool) {
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	g, ok := s.supervise.pending[todoID+"|"+kind]
+	return g, ok
 }

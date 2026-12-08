@@ -166,6 +166,7 @@ var readCallMethodList = []string{
 	"git.diff",
 	"git.log",
 	"worktree.status",
+	"worktree.read_tracked",
 	"node.info",
 	"node.doctor",
 	"proc.list",
@@ -434,12 +435,15 @@ type NodeEvent struct {
 
 // NodeCall is devices.call's and devices.request's params.
 type NodeCall struct {
-	Caller     *Caller         `json:"caller,omitempty"`
-	Submission *Submission     `json:"submission,omitempty"`
-	Authority  *ShareAuthority `json:"share_authority,omitempty"`
-	MachineID  string          `json:"machine_id"`
-	Method     string          `json:"method"`
-	Params     json.RawMessage `json:"params,omitempty"`
+	Caller              *Caller           `json:"caller,omitempty"`
+	Submission          *Submission       `json:"submission,omitempty"`
+	Authority           *ShareAuthority   `json:"share_authority,omitempty"`
+	ShareMode           ShareCreationMode `json:"share_mode,omitempty"`
+	LegacyTodoStart     bool              `json:"legacy_todo_start,omitempty"`
+	AllowTodoCreationID bool              `json:"allow_todo_creation_id,omitempty"`
+	MachineID           string            `json:"machine_id"`
+	Method              string            `json:"method"`
+	Params              json.RawMessage   `json:"params,omitempty"`
 	// StreamVersion is an offer for port.dial. The manager passes it into the node's params.
 	StreamVersion int `json:"stream_version,omitempty"`
 	// TimeoutMS bounds the call on the manager's side too, a little before the caller gives up: the manager's
@@ -607,6 +611,9 @@ var Routes = []string{
 	"POST /api/v1/machines/{mid}/storage/trash/purge",
 	"GET /api/v1/machines/{mid}/claude-dirs",
 	"PUT /api/v1/machines/{mid}/claude-dirs/blocked",
+	// Blocked Codex home folders (#24650, internal/devices codexdirs.go).
+	"GET /api/v1/machines/{mid}/codex-dirs",
+	"PUT /api/v1/machines/{mid}/codex-dirs/blocked",
 	// Hidden Agent folders, beside the blocked Claude config folders (internal/devices agentdirs.go).
 	"GET /api/v1/machines/{mid}/agent-dirs/hidden",
 	"PUT /api/v1/machines/{mid}/agent-dirs/hidden",

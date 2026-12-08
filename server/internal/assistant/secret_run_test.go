@@ -20,13 +20,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// secret_run (secret_run.go) and the hardening of cards with secret fields that came with it (#1137). The password
-// is a made-up value; every test checks it never shows up where it must not.
+// secret_run (secret_run.go) and the hardening of cards with secret fields that came with it (#1137). The password is a made-up value; every test checks it never shows up where it must not.
 
 const testPassword = "hunter2-SECRET-xyz"
 
-// secretRig is a manager with the fleet on, the assistant's computer "server" and the target "mac" (named "Mac
-// mini"), a node there that answers secret.run, and everything the manager writes, logs or tells kept for a look.
+// secretRig is a manager with the fleet on, the assistant's computer "server" and the target "mac" (named "Mac mini"), a node there that answers secret.run, and everything the manager writes, logs or tells kept for a look.
 type secretRig struct {
 	t   *testing.T
 	s   *Service
@@ -65,6 +63,7 @@ func newSecretRig(t *testing.T, st Store) *secretRig {
 		st = r.mem
 	}
 	r.s = withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return st }, Logf: r.logf, Devices: d}))
+	setSettings(t, r.s, func(v *Settings) { off := false; v.ToolFolding = &off }) // legacy secret_run flow fixture (#23568)
 	r.s.fleetEnded = func(ix proto.Interaction, res *proto.Resolution) {
 		b, _ := json.Marshal(map[string]any{"ix": ix, "resolution": res})
 		r.mu.Lock()
@@ -434,6 +433,7 @@ func TestSecretRunDismissAfterTheDeadlineIsExpired(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "Server", Online: true}, {ID: "mac", Name: "Mac mini", Online: true}}
 	f.answerNode(proto.MethodSecretRun, func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
 	s := newTestService(t, f) // no fleet: the card waits for an answer through Action only
+	setSettings(t, s, func(v *Settings) { off := false; v.ToolFolding = &off })
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- s.Tool(context.Background(), ToolCall{Name: "secret_run", MachineID: "server", SessionID: "s1", Arguments: json.RawMessage(secretArgs)})
@@ -1209,6 +1209,25 @@ func TestSecretRunEnvDeclined(t *testing.T) {
 	secretRunEnvPost(t, r, ix.ID, `{"allow":false}`)
 	if out, text := r.outcome(done); out.Status != secretDeclined {
 		t.Fatalf("env decline = %s", text)
+	}
+	r.wantNoRun()
+}
+
+func TestSecretRunEnvRejectsHandoffOnlyScopedApprover(t *testing.T) {
+	r := newSecretRig(t, nil)
+	done := r.call(secretRunEnvArgs)
+	ix := secretRunEnvCard(t, r, done)
+	body := fmt.Sprintf(`{"allow":true,"values":{"password":%q}}`, testPassword)
+	handoffOnly := &assistantwire.HandoffApprover{DeviceID: "device-env", DeviceName: "Phone", Scoped: true, SecretHandoff: true}
+	if w := secretRunEnvPost(t, r, ix.ID, body, handoffOnly); w.Code != http.StatusForbidden {
+		t.Fatalf("handoff-only scoped approver on secret_run env = %d %s, want 403", w.Code, w.Body.String())
+	}
+	if _, pending := r.s.pendingIx(ix.ID); !pending {
+		t.Fatal("refused cross-feature env approval consumed the card")
+	}
+	secretRunEnvPost(t, r, ix.ID, `{"allow":false}`)
+	if out, text := r.outcome(done); out.Status != secretDeclined {
+		t.Fatalf("cleanup decline = %s", text)
 	}
 	r.wantNoRun()
 }

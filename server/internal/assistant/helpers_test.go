@@ -2,12 +2,23 @@ package assistant
 
 import (
 	"context"
-	"reflect"
-	"strings"
+	"errors"
+	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// assertReadonlyUnsupported asserts err is the coded G19 fail-closed refusal
+// (rpc.Error code "readonly_unsupported") from the unified capability resolve.
+func assertReadonlyUnsupported(t *testing.T, err error) {
+	t.Helper()
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
+		t.Fatalf("want readonly_unsupported, got %v", err)
+	}
+}
 
 // Shortcuts the tests use into the assistant's own code paths, with the defaults a test wants. Production calls the
 // functions underneath (triage, replyInboxFrom, linkTaskFor, acceptTry, inboxAgentFor) with its own arguments.
@@ -94,22 +105,4 @@ func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 func withKnowledge(s *Service) *Service {
 	s.knowledge = newKnowledge(s, nil)
 	return s
-}
-
-// sealedJSONFields are the JSON names of typ's fields that say they hold a sealed value, embedded structs' too (their
-// fields are the object's in JSON).
-func sealedJSONFields(typ reflect.Type) []string {
-	var out []string
-	for i := range typ.NumField() {
-		f := typ.Field(i)
-		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
-			out = append(out, sealedJSONFields(f.Type)...)
-			continue
-		}
-		if strings.HasSuffix(name, "_sealed") || strings.HasSuffix(name, "_enc") || name == "enc" {
-			out = append(out, name)
-		}
-	}
-	return out
 }

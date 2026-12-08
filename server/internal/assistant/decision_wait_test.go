@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Decisions that can wait (#4930, decision_wait.go). All names, ids and texts are placeholders.
-
-const rolloutReason = "先灰度还是直接全量"
 
 // A decision that can wait is raised without a push and without a card, and is in Needs you at once with its default.
 func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
@@ -88,7 +87,7 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 			if day == 0 {
 				day = 7
 			}
-			setTasks(s, Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: repeatDaily, Time: "12:00", Weekdays: []int{day}, Enabled: true, Facts: true})
+			setTasks(s, schedule.Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: schedule.RepeatDaily, Time: "12:00", Weekdays: []int{day}, Enabled: true, Facts: true})
 		}},
 		{"not marked", rolloutDecision, on},
 	} {
@@ -452,7 +451,7 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 		reviewTask(t, s, todo.ID, waitingDecision())
 		run := &briefRun{Facts: s.briefFactsAt(context.Background(), time.Now(), "morning"), Label: "morning"}
 		s.briefSetTaskRun("morning", run)
-		s.briefSent(ScheduleRun{RefID: "morning", SessionID: "conv-briefing", Retried: true})
+		s.briefSent(schedule.ScheduleRun{RefID: "morning", SessionID: "conv-briefing", Retried: true})
 		if a := askOf(s, todo.ID); !a.ForBriefing {
 			t.Fatalf("sending the run ended the wait: %+v", a)
 		}

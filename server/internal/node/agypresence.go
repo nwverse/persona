@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -46,11 +47,24 @@ const (
 type agyLockState uint8
 
 const (
-	agyLockMissing agyLockState = iota // presence file is missing or is a directory
-	agyLockHeld                        // kernel lock table or open-file probe indicates a holder
-	agyLockFree                        // probe completed and found no holder
-	agyLockUnknown                     // probe could not determine whether there is a holder
+	agyLockMissing  agyLockState = iota // presence file is missing or is a directory
+	agyLockHeld                         // kernel lock table or open-file probe indicates a holder
+	agyLockFree                         // probe completed and found no holder
+	agyLockUnknown                      // a read failed or the platform has no exit evidence
+	agyLockUnprobed                     // Windows can see the file but relies on the process table for exit evidence
 )
+
+// agyPresenceFile distinguishes a missing file from a failed read.
+func agyPresenceFile(path string) (os.FileInfo, agyLockState) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) || err == nil && info.IsDir() {
+		return nil, agyLockMissing
+	}
+	if err != nil {
+		return nil, agyLockUnknown
+	}
+	return info, agyLockUnprobed
+}
 
 // agyPresenceOf is the conversation whose presence lock the process pid holds open, else "" (none, several, or a
 // system the node cannot look into). A variable so tests can stand in for the platform probe.
@@ -111,7 +125,7 @@ var agyProcFiles = agyOpenFiles
 // conversation open, or when that cannot be told of a lock the node could read (missing or free); else state. An
 // unknown lock stays unknown, as on systems with no open-file probe at all.
 func agyBrainState(state agyLockState, path string, open map[string][]int, ok bool) agyLockState {
-	if len(open[strings.TrimSuffix(filepath.Base(path), ".lock")]) > 0 || !ok && state != agyLockUnknown {
+	if len(open[strings.TrimSuffix(filepath.Base(path), ".lock")]) > 0 || !ok && (state == agyLockMissing || state == agyLockFree) {
 		return agyLockHeld
 	}
 	return state
@@ -177,11 +191,48 @@ func agyBrainHolders(ctx context.Context) (map[string][]int, bool) {
 	return open, ctx.Err() == nil
 }
 
-// agyIsACP: pid is an `agy acp`, a companion's agy, under this node or not (argv[1] is acp; a terminal agy has none
-// or flags). Unreadable arguments count as a terminal's.
+// agyIsACP: pid is an `agy acp`, a companion's agy, under this node or not (including Inbox/Guest workers started
+// with leading global flags such as `agy --settings <path> acp ...`). Unreadable arguments count as a terminal's.
 var agyIsACP = func(pid int) bool {
 	argv, err := processArgv(pid)
-	return err == nil && len(argv) > 1 && argv[1] == "acp"
+	return err == nil && agyArgvIsACP(argv)
+}
+
+// agyArgvIsACP reports whether argv starts an `agy acp` process after skipping known leading global flags.
+// Unknown leading flags and missing flag values fail closed so terminal invocations (e.g. `agy --settings acp`) are never skipped.
+func agyArgvIsACP(argv []string) bool {
+	for i := 1; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			return i+1 < len(argv) && argv[i+1] == "acp"
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return arg == "acp"
+		}
+		// Go's flag package accepts both -name and --name, while rejecting ---name or leading "=".
+		trimmed := arg[1:]
+		if strings.HasPrefix(trimmed, "-") {
+			trimmed = trimmed[1:]
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "=") {
+			return false
+		}
+		name, _, hasInline := strings.Cut(trimmed, "=")
+		switch name {
+		case "settings", "gemini_dir", "app_data_dir", "log-file", "add-dir", "agent",
+			"conversation", "r", "resume", "effort", "i", "prompt-interactive",
+			"input-format", "json-schema", "mode", "model", "output-format",
+			"p", "print", "prompt", "print-timeout", "project":
+			if !hasInline {
+				i++
+			}
+		case "c", "continue", "dangerously-skip-permissions", "disable-slash-commands",
+			"new-project", "remote-agent", "remote-control", "sandbox":
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // procUnder: pid descends from ancestor in procs.
@@ -317,25 +368,40 @@ var agyPresenceHosts = map[string]bool{host.Herdr: true, host.Orca: true}
 // herdr's antigravity_cli integration nor Persona's own agy hook has reported a conversation for the pane (e.g.
 // integration missing, agent_session replaced by custom:persona, hooks opted out, or after a node restart). Without
 // it an Orca pane's conversation stayed unknown, so a message to it met the lock with no pane and was refused (#16531).
-func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) {
+// Returns the pre-enrichment host-reported conversation per pane so n.agyCleared eviction still observes stale host
+// reports after AgentSession is replaced with the fresh presence lock.
+func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) map[string]string {
 	if h == nil || !agyPresenceHosts[h.Kind()] || !agyPresenceScanSupported() {
-		return
+		return nil
 	}
+	var rawByPane map[string]string
 	for i := range agents {
 		a := agents[i]
-		if a.Agent != agyAgent || a.PaneID == "" || reportedAgyConversation(a) != "" {
+		if a.Agent != agyAgent || a.PaneID == "" {
 			continue
 		}
+		if raw := reportedAgyConversation(a); raw != "" {
+			if rawByPane == nil {
+				rawByPane = map[string]string{}
+			}
+			rawByPane[a.PaneID] = raw
+		}
 		n.mu.Lock()
-		hasHook := n.agyReports[a.PaneID].conversation != ""
+		hasReport := n.agyHerdrReportedLocked(a) != "" || n.agyHookReportedLocked(a.PaneID) != ""
 		n.mu.Unlock()
-		if hasHook {
+		if hasReport {
 			continue
 		}
 		if sess := agyPresenceForPane(ctx, h, a.PaneID); sess != nil {
-			agents[i].AgentSession = sess
+			n.mu.Lock()
+			cleared := n.agyIsClearedLocked(a.PaneID, sess.Value)
+			n.mu.Unlock()
+			if !cleared {
+				agents[i].AgentSession = sess
+			}
 		}
 	}
+	return rawByPane
 }
 
 // procLocksHasDevIno reports whether a Linux /proc/locks snapshot contains a held FLOCK WRITE lock on the inode
@@ -429,7 +495,7 @@ func agyPresenceHeldWith(dir, conversation string, companionOwns func(writtenAt,
 		return false
 	case agyLockHeld:
 		return true
-	case agyLockUnknown:
+	case agyLockUnknown, agyLockUnprobed:
 		writtenAt := agyTranscriptWrittenAt(dir, conversation)
 		if writtenAt.IsZero() {
 			return false
@@ -717,6 +783,14 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 // message or an interrupt goes to the pane running it, or to an agy in a terminal no engine runs that was started with
 // a token the node can read (agyoutside.go); nothing else may drive it from the companion, so the rest is refused.
 func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error) {
+	if method == "session.send" {
+		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+			if isRoom {
+				return nil, errRoomRecord
+			}
+			return nil, errGuestAgent
+		}
+	}
 	if pane != "" && (method == "session.send" || method == "session.interrupt") {
 		if res, err, handled := n.workAgentCalls(ctx, method, pane, a, params, msg); handled {
 			return res, err

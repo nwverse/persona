@@ -100,10 +100,8 @@ type InboxItem struct {
 	// TriagedBy says who sorted an event (inbox_group.go): "model" (its title, summary and tier are the model's) or
 	// "rules" (the connector grouped it and its rule tier stands, "By rule").
 	TriagedBy string `json:"triaged_by,omitempty"`
-	// Where is where the matter happens, for people: a group's name, the other person of a direct chat, a repository
-	// ("" for mail). TitleBy says who wrote Title (TitleBy* in inbox_follow.go): once the assistant or the user did,
-	// grouping leaves the title and the summary alone; kept, not listed. Follow is what the matter waits on, its next
-	// step and when to look at it again; Now is its state key, listed only (docs/assistant/inbox.md "Following up").
+	// Where names the chat or repository. TitleBy records who wrote the title and stays internal.
+	// Follow tracks the next step and check time. Now is the state key clients see (docs/assistant/inbox.md "Following up").
 	Where   string       `json:"where,omitempty"`
 	TitleBy string       `json:"title_by,omitempty"`
 	Follow  *InboxFollow `json:"follow,omitempty"`
@@ -185,14 +183,15 @@ type InboxItem struct {
 	RejectedReplyDrafts  []string         `json:"rejected_reply_drafts,omitempty"`
 	replyClassifySerial  uint64
 	receivedInCollection bool
-	// RuleOf is Last when the item's tier came from the rules because the model failed on it (an error or too slow,
-	// not a held connection or no model): TriagedAt stays behind, and later passes ask the model again, a few at a
-	// time and less often while it keeps failing, until it answers (inbox_triage.go retryRuled, #8298).
-	RuleOf string `json:"rule_of,omitempty"`
+	// RuleOf is Last when a rule tier stands while later passes retry the model (inbox_triage.go, #8298).
+	RuleOf              string `json:"rule_of,omitempty"`
+	GroupSummaryPending bool   `json:"group_summary_pending,omitempty"` // RuleOf is from a fallback append that kept the old summary
 	// SettledOf is the evidence the manager filed the item on as handled elsewhere (inbox_settle.go): the newest source
 	// position it read for a conversation, "mail:<uid>" for an answered mail, "todo:<id>" for a finished to-do. Reopened
 	// by hand, the same evidence never files it again.
 	SettledOf string `json:"settled_of,omitempty"`
+	// TaskEventMarks deduplicates terminal task event wakes/due-surfaces per task_id (bounded FIFO). Not listed.
+	TaskEventMarks []inboxTaskEventMark `json:"task_event_marks,omitempty"`
 	// RepliedOf is Last when a connector's state report recorded the owner's reply in the source (inbox_group_state.go).
 	// The report repeats until new messages come, and the self_replied entry that says so can fall out of the newest
 	// chainMax kept: this is what keeps the same report from counting as another reply (#8424).
@@ -223,26 +222,12 @@ type InboxItem struct {
 	MailBodyTruncated *bool `json:"mail_body_truncated,omitempty"`
 }
 
-type InboxLark struct {
-	AccountID int `json:"account_id,omitempty"` // zero in legacy rows means primary account 1
-	// OLAccount is what the apps pass as ol_account to the /api/v1/lark routes about this item: AccountID when that
-	// is not lark.account, else zero (larkRequestAccount).
-	OLAccount       int    `json:"ol_account,omitempty"`
-	FeedID          string `json:"feed_id"`
-	IsGroup         bool   `json:"is_group"`
-	IsTopic         bool   `json:"is_topic,omitempty"`
-	StartPosition   string `json:"start_position,omitempty"`   // the first new message (open the chat there)
-	ReadPosition    string `json:"read_position,omitempty"`    // the chat's read position in Feishu, as of the last collection
-	MentionPosition string `json:"mention_position,omitempty"` // the unread @me
-	AtAll           bool   `json:"at_all,omitempty"`
-	AtMe            bool   `json:"at_me,omitempty"` // an unread @me (not only @all): kept while the item is open
-	// ReplyTo is the newest message from someone else; ThreadKind says where it sits: "" in the chat, "topic" in a
-	// topic group's topic, "thread" in a thread of a normal group. A reply from the inbox goes there (the plugin's).
-	ReplyTo    string `json:"reply_to,omitempty"`
-	ThreadKind string `json:"thread_kind,omitempty"`
-	// SenderID is who sent the newest message from someone else (a group's sender, to mute them).
-	SenderID string `json:"sender_id,omitempty"`
+type inboxTaskEventMark struct {
+	TaskID assistantwire.TaskID `json:"task_id"`
+	Key    string               `json:"key"`
 }
+
+type InboxLark = assistantwire.InboxLark
 
 // Values of InboxLark.ThreadKind.
 const (
@@ -313,7 +298,8 @@ func (it *InboxItem) listed() InboxItem {
 	c := *it
 	c.SuggestionAttempts = listedSuggestionAttempts(it.SuggestionAttempts)
 	c.Context, c.Last, c.TriagedAt, c.BodyOf, c.JudgedAt, c.Rules, c.ArrivedOf, c.FolderOf = "", "", "", "", "", "", "", ""
-	c.TriageRev, c.SettledOf, c.RuleOf, c.RepliedOf = 0, "", "", ""
+	c.TriageRev, c.SettledOf, c.TaskEventMarks, c.RuleOf, c.RepliedOf = 0, "", nil, "", ""
+	c.GroupSummaryPending = false
 	c.OwnerResponse = nil
 	c.ReplyContentSources, c.ReplyContextTruncated = nil, false
 	c.VisibilityContentRefs = nil
@@ -448,3 +434,5 @@ func (it *InboxItem) done(at time.Time, by string) {
 	t := at
 	it.DoneAt, it.DoneBy = &t, by
 }
+
+func (it *InboxItem) reopen() { it.DoneAt, it.DoneBy = nil, "" }

@@ -1,6 +1,8 @@
 package assistant
 
 import (
+	"errors"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +12,29 @@ import (
 )
 
 const todoListPreviewRunes = 160
+
+const (
+	todoFieldsFull  = ""
+	todoFieldsList  = "list"
+	todoFieldsNotes = assistantwire.TodoFieldsNotes
+)
+
+func parseTodoListFields(query url.Values) (string, error) {
+	selected := todoFieldsFull
+	for _, field := range query["fields"] {
+		switch field {
+		case todoFieldsFull:
+			continue
+		case todoFieldsList, todoFieldsNotes:
+			if selected == todoFieldsFull || selected == field {
+				selected = field
+				continue
+			}
+		}
+		return todoFieldsFull, errors.New("fields must select either list or notes")
+	}
+	return selected, nil
+}
 
 // todoListRow is the opt-in wire row for fields=list (#22313). The explicit fields shadow the corresponding
 // full fields at JSON encoding time. Every other field comes from the fully prepared listedTodo.
@@ -27,6 +52,21 @@ type projectedTodosList struct {
 	Todos []todoListRow `json:"todos"`
 }
 
+// todoNotesRow carries the complete notes for search. The hub stamps the manager on each row.
+type todoNotesRow struct {
+	ID    string `json:"id"`
+	Notes string `json:"notes"`
+}
+
+type notesTodosList struct {
+	todosList
+	Todos []todoNotesRow `json:"todos"`
+}
+
+func (row *listedTodo) notesRow() todoNotesRow {
+	return todoNotesRow{ID: row.ID, Notes: row.Notes}
+}
+
 // Keep brief presence for task classification and request time and words for grouping and quoting requests.
 type todoListBrief struct {
 	Request *todoListRequest `json:"request,omitempty"`
@@ -38,15 +78,16 @@ type todoListRequest struct {
 }
 
 type todoListSupervision struct {
-	Supervisor string              `json:"supervisor"` // task ownership and the supervising conversation link
-	State      string              `json:"state"`      // row status and review affordances
-	Round      int                 `json:"round"`      // rework count
-	UpdatedAt  time.Time           `json:"updated_at"` // recent activity ordering
-	DoneWhen   []string            `json:"done_when,omitempty"`
-	Criteria   []todoListCriterion `json:"criteria,omitempty"`
-	Progress   *todoListProgress   `json:"progress,omitempty"`
-	Reviews    []todoListReview    `json:"reviews"`
-	Parked     *todoListParked     `json:"parked,omitempty"`
+	Supervisor        string              `json:"supervisor"` // task ownership and the supervising conversation link
+	State             string              `json:"state"`      // row status and review affordances
+	Round             int                 `json:"round"`      // rework count
+	UpdatedAt         time.Time           `json:"updated_at"` // recent activity ordering
+	AutoReviewRunning bool                `json:"auto_review_running,omitempty"`
+	DoneWhen          []string            `json:"done_when,omitempty"`
+	Criteria          []todoListCriterion `json:"criteria,omitempty"`
+	Progress          *todoListProgress   `json:"progress,omitempty"`
+	Reviews           []todoListReview    `json:"reviews"`
+	Parked            *todoListParked     `json:"parked,omitempty"`
 }
 
 // Checklist text is a lookup key. Keep it whole so distinct criteria still match their own states (#22450).
@@ -143,7 +184,8 @@ func listSupervision(v *Supervision) *todoListSupervision {
 		return nil
 	}
 	out := &todoListSupervision{Supervisor: v.Supervisor, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt,
-		DoneWhen: v.DoneWhen, Criteria: make([]todoListCriterion, len(v.Criteria))}
+		AutoReviewRunning: v.AutoReview != nil && v.AutoReview.State == autoRunning,
+		DoneWhen:          v.DoneWhen, Criteria: make([]todoListCriterion, len(v.Criteria))}
 	for i, c := range v.Criteria {
 		out.Criteria[i] = todoListCriterion{Criterion: c.Criterion, State: c.State}
 		if slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {

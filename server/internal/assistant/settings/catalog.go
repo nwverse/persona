@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
+const PromptWorkerSlimKey = "assistant.prompt_worker_slim"
+
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	entry, ok := managerCatalog()[key]
@@ -48,6 +50,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "what Persona knows about the user (" + i18n.T(i18n.Default, "assistant-settings_tool.label_notes_path") + "), Markdown appended to the assistant's instructions; new conversations read it",
 			Value: "a string (Markdown; the whole text)",
 		},
+		"assistant.prompt_runtime_slim": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
+			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
+			Value: "true or false",
+		},
+		"assistant.conversation_topics_context": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
+			About: "off by default; when on, each turn's context and compaction recovery list the conversation's open topics. " +
+				"The topics bar and topic organization work either way. Applies from the next turn",
+			Value: "true or false",
+		},
+		"assistant.conversation_topics_auto": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_auto"),
+			About: "Off by default. Enable automatic topic updates after a conversation turn ends. You can refresh topics yourself at any time.",
+			Value: "true or false",
+		},
 		"assistant.main_tasks_quiet": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_main_tasks_quiet"),
 			About: "on (the default): tasks the main conversation opens (task_plan, agent_start) send no pushes, stay off the Live Activity and " +
@@ -64,6 +82,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.approval_plain_explain": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_plain_explain"),
 			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
+			Value: "true or false",
+		},
+		PromptWorkerSlimKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
+			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
 			Value: "true or false",
 		},
 		"assistant.start_requested_tasks": {
@@ -141,11 +164,24 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
-			About: "guided (the default) keeps step-by-step workflow instructions and strict ceremony checks. " +
-				"model_led keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
+			About: "three-tier autonomy level: guided (conservative default) keeps step-by-step workflow instructions and strict ceremony checks; " +
+				"model_led (balanced) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
 				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
-				"and surfacing unstarted backlog after task closeout. Switch back to guided to restore the default",
-			Value: "guided or model_led",
+				"and surfacing unstarted backlog after task closeout; autonomous (full autonomy, opt-in) can only be enabled by " +
+				"the owner directly in App or Web Settings with explicit confirmation and can never be escalated via persona_settings " +
+				"or any AI/MCP tool. When switching to model_led, read assistant.model_led_bundle to preview recommended companion " +
+				"settings and bound project directories for tasks.trust, then submit the owner's chosen subset in one atomic changes " +
+				"batch card. Switching down to model_led or guided takes effect immediately",
+			Value: "guided, model_led, or autonomous (persona_settings may only set guided or model_led)",
+		},
+		ModelLedBundleKey: {
+			Title: "Model-led recommended enablement bundle",
+			About: "read-only preview of recommended companion settings (agent_card_supervision=supervised, task_lessons=true, " +
+				"auto_supervision_mode=all, autopull_idle_directions=true, supervision_batch_minutes=15) and unbound project " +
+				"directories for tasks.trust when switching to or tuning the balanced assistant.orchestration_policy=model_led tier " +
+				"(never escalates to autonomous). Already-met settings and already-trusted directories are automatically skipped. " +
+				"Submit selected changes via persona_settings changes (action=\"batch\") so the owner confirms them on one atomic approval card",
+			Value: "read-only (action=\"get\")",
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
@@ -156,7 +192,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.autopull_idle_directions": {
 			Title: "Idle direction autopull",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led: periodically scans " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous and " +
+				"auto_supervision_mode is all or outcomes: periodically scans " +
 				"active directions with open capacity and quietly wakes idle direction leaders that have unattended-eligible " +
 				"ready to-dos. Skips during usage-limit cooldowns or when execution nodes lack headroom, stays quiet during " +
 				"todos_v2_quiet_hours, and never bypasses P0 owner-approval gates",
@@ -164,7 +201,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.autopull_replenish_idle_directions": {
 			Title: "Idle direction autopull replenishment",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led, " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous, " +
 				"auto_supervision_mode is all, and assistant.autopull_idle_directions is true: quietly wakes " +
 				"idle repo-bound direction leaders with zero active agents and zero unattended-eligible ready to-dos " +
 				"(at most once per 24h per direction, with exponential quality backoff) to run a read-only repo scan " +
@@ -234,7 +271,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"of their model's whole window, when they run on a launcher Persona manages that declares a larger one; fewer " +
 				"tokens re-read every turn and rewritten after a long pause, while early details stay in the task ledger and the " +
 				"old conversation. 0: the launcher's window, as for every other conversation and Agent. Applies from each one's " +
-				"next message while it is idle",
+				"next message while it is idle. On Antigravity every Assistant conversation, not only these, also compacts " +
+				"silently between turns at this size",
 			Value: "0, or a whole number of tokens, 100000–10000000",
 		},
 		"assistant.recent_task_chats": {
@@ -346,6 +384,26 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"keeps its tools until its process restarts)",
 			Value: "true or false",
 		},
+		"assistant.tool_folding": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding"),
+			About: "off (the default): the manager marks tools with the established core/leader loading rule and the tool reply is " +
+				"unchanged. on (ST1, staged rollout): the manager decides per conversation scene with the shared toolfold policy " +
+				"(a small fixed core set per scene; coding Agents are marked too) and marks the reply with folding; the protocol " +
+				"meta-tools (persona_tools_search / persona_tool_call) and the personad mcp advertisement ship in the following " +
+				"stage. assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +
+				"sent their new tool list",
+			Value: "true or false",
+		},
+		"assistant.tool_folding_sensitive": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding_sensitive"),
+			About: "exclude (the default): high-sensitivity S2 tools (privileged execution, credential stores, network operations, " +
+				"desktop/device control, endpoint probing; an exact reviewed table, never name heuristics) are excluded by default " +
+				"from unrelated scenes' tool lists, search and calls once the ST4 visibility wiring lands; Main and Leader fold " +
+				"them but keep them discoverable, and an explicit allowlist can reopen a tool. fold: S2 tools are only folded behind " +
+				"the discovery meta-tools. Orthogonal to assistant.tool_folding so it can be rolled back independently. ST1 stores " +
+				"and validates the value only",
+			Value: "exclude or fold (default exclude)",
+		},
 		"assistant.agent_tasks": {
 			Title: "Every Agent Persona starts is a supervised task",
 			About: "off (the default): assistant-dispatched task_plan, agent_start and agent_send task work is still supervised by its planning lead or main. " +
@@ -437,6 +495,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default) sends eligible routine reminders through ordinary delivery. on asks the Sorting model " +
 				"whether each eligible reminder should wake the supervisor or wait for the morning and evening briefings. " +
 				"Applies to new decisions as soon as the owner approves the change",
+			Value: "true or false",
+		},
+		"assistant.prompt_context_dedup": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
+			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction",
 			Value: "true or false",
 		},
 		"assistant.auto_supervision_messages": {
@@ -546,6 +609,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"edits on the extension's screen be stored as theirs. Never a file path",
 			Value: "the whole JSON list, at most 16; [] turns them off",
 		},
+		"assistant.factbooks": {
+			Title: "Managed factbooks",
+			About: "[] (the default): none. A JSON list of managed factbooks (docs/assistant/factbooks.md), each {slug, title, " +
+				"description, scope {executor, machine, project, personal}, extension_self_write, allowed_extensions}: named " +
+				"ledger scopes of type fact entries carrying a structured fact part {book, slot, kind, value, qual, vt {f,t,p,b}, " +
+				"ch, fp, schema} and the tag factbook:<slug>. An extension granted assistant.entries.write may mirror and withdraw " +
+				"a book's facts only when extension_self_write is true and, when allowed_extensions is set, its extension id is " +
+				"listed; the hub stamps by with the authenticated extension id and trust agent. The hub stores the mirror only; " +
+				"it interprets no fact semantics. Never a file path",
+			Value: "the whole JSON list, at most 16; [] turns them off",
+		},
 		"assistant.machine_fallbacks": {
 			Title: "Backup computers when offline",
 			About: "[] (the default): automatic cross-machine failover is off; the main chat, direction leaders and default " +
@@ -577,7 +651,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
-			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core, min_memory_bytes, " +
+			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
 				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +
@@ -626,11 +700,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.memory_extension_standing_bytes": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_extension_standing_bytes"),
 			About: "how many bytes of the memory extension's standing (always-in-context) entries each conversation's standing context carries: " +
-				"4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB), in bytes of entry text; no other value is accepted. " +
+				"4096 (4 KB, the default), 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB); no other value is accepted. " +
 				"It is the budget when the extension states none, and the most it may state when above 8192 (an extension's own " +
 				"stated budget up to 8192 holds as before). Past it the most important entries are kept and the rest left out whole. " +
 				"Applies from the next message, no restart; a larger choice adds up to that many bytes to every main-conversation snapshot",
-			Value: "4096, 8192 or 16384 (bytes)",
+			Value: "4096, 8192, 16384 or 32768 (bytes)",
+		},
+		"assistant.memory_entity_non_main": {
+			Title: "Entity-mentioned memory in all own conversations",
+			About: "off (the default): entity-triggered memory (non-sensitive entries whose project, repository, person, machine or " +
+				"tool/service names are mentioned in the current message, plus compact communication-style notes) is attached only to the " +
+				"main conversation, exactly as before. On: the same bounded (1536 bytes), ranked and sensitivity/scene-filtered entity " +
+				"section is also attached to the owner's direction supervisor conversations, registered space/track conversations " +
+				"(including the life space) and ordinary owner-owned non-main conversations, sharing the per-turn deduplication with the " +
+				"standing section. Guest, meeting-room and non-owner-machine conversations never receive it; sensitive categories and " +
+				"visibility rules are unchanged. Applies from the next message; turning it off restores main-only behavior at once.",
+			Value: "true or false (default false)",
 		},
 	}
 })
@@ -638,8 +723,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 // directionPromptSettingPrefix exposes the existing direction notes through persona_settings. "prompt" is the
 // assistant-facing name; the stored value and its delivery remain direction_notes.go's single source of truth.
 const (
-	directionPromptSettingPrefix = "direction."
-	directionPromptSettingSuffix = ".prompt"
+	directionPromptSettingPrefix           = "direction."
+	directionPromptSettingSuffix           = ".prompt"
+	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
 // DirectionPromptKey names a direction note in the catalog.
@@ -654,4 +740,104 @@ func DirectionPromptID(key string) (string, bool) {
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
 	return id, id != ""
+}
+
+// DirectionAutoReviewPolicyKey names a direction's automatic code-review policy in the catalog.
+func DirectionAutoReviewPolicyKey(id string) string {
+	return directionPromptSettingPrefix + id + directionAutoReviewPolicySettingSuffix
+}
+
+// DirectionAutoReviewPolicyID recognizes keys owned by direction automatic code-review policies.
+func DirectionAutoReviewPolicyID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionAutoReviewPolicySettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionAutoReviewPolicySettingSuffix)
+	return id, id != ""
+}
+
+// CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
+var CardTitleKeys = map[string]string{
+	"modules":                                       "title_modules",
+	"assistant.standing_authorizations":             "title_standing_authorizations",
+	"assistant.notes":                               "title_notes",
+	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	"assistant.conversation_topics_context":         "title_conversation_topics_context",
+	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
+	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
+	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
+	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
+	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
+	"assistant.idle_auto_compact_tokens":            "title_idle_auto_compact_tokens",
+	"assistant.main_auto_compact_tokens":            "title_main_auto_compact_tokens",
+	"assistant.agy_idle_auto_compact":               "title_agy_idle_auto_compact",
+	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
+	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
+	"assistant.idle_release_minutes":                "title_idle_release_minutes",
+	"assistant.readonly_mode":                       "title_readonly_mode",
+	"assistant.orchestration_policy":                "title_orchestration_policy",
+	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
+	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
+	"assistant.max_rework_rounds":                   "title_max_rework_rounds",
+	"assistant.autopull_idle_directions":            "title_autopull_idle_directions",
+	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
+	"assistant.task_workspace_preference":           "title_task_workspace_preference",
+	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
+	"assistant.start_requested_tasks":               "title_start_requested_tasks",
+	"assistant.launcher":                            "title_launcher",
+	"assistant.limit_fallbacks":                     "title_limit_fallbacks",
+	"assistant.rulebooks":                           "title_rulebooks",
+	"assistant.factbooks":                           "title_factbooks",
+	"assistant.machine_fallbacks":                   "title_machine_fallbacks",
+	"assistant.machine_fallback_minutes":            "title_machine_fallback_minutes",
+	"assistant.recording_days":                      "title_recording_days",
+	"assistant.recording_audio_days":                "title_recording_audio_days",
+	"assistant.recording_text_days":                 "title_recording_text_days",
+	"assistant.delivery_gate":                       "title_delivery_gate",
+	"assistant.done_needs_delivery":                 "title_done_needs_delivery",
+	"assistant.review_sample_percent":               "title_review_sample_percent",
+	"assistant.leaders":                             "title_leaders",
+	"assistant.briefing_waits":                      "title_briefing_waits",
+	"assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context",
+	"assistant.main_handoff_skips_background":       "title_main_handoff_skips_background",
+	"assistant.chat_reply_relay":                    "title_chat_reply_relay",
+	"assistant.chat_reply_relay_muted_chats":        "title_chat_reply_relay_muted_chats",
+	"assistant.interject_background":                "title_interject_background",
+	"assistant.claude_interactive":                  "title_claude_interactive",
+	"assistant.agent_tasks":                         "title_agent_tasks",
+	"assistant.task_lessons":                        "title_task_lessons",
+	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
+	"assistant.close_ended_terminals":               "title_close_ended_terminals",
+	"assistant.agent_card_supervision":              "title_agent_card_supervision",
+	"assistant.agent_cards_to_owner":                "title_agent_cards_to_owner",
+	"assistant.inbox_signals":                       "title_inbox_signals",
+	"assistant.auto_supervision_messages":           "title_auto_supervision_messages",
+	"assistant.auto_supervision_mode":               "title_auto_supervision_mode",
+	"inbox.todo_forward.enabled":                    "title_inbox_todo_forward",
+	"assistant.pr_events_route_to_agent":            "title_pr_events_route_to_agent",
+	"assistant.main_supervises_own_tasks":           "title_main_supervises_own_tasks",
+	"assistant.supervision_batch_minutes":           "title_supervision_batch_minutes",
+	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
+	"model_profiles.bindings":                       "title_model_bindings",
+	"model_profiles.tiers":                          "title_model_tiers",
+	"assistant.supervision_triage":                  "title_supervision_triage",
+	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
+	"assistant.approval_plain_explain":              "title_approval_plain_explain",
+	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
+	"assistant.load_all_tools":                      "title_load_all_tools",
+	"assistant.tool_folding":                        "title_tool_folding",
+	"assistant.tool_folding_sensitive":              "title_tool_folding_sensitive",
+	"assistant.meeting_transcription_default":       "title_meeting_transcription_default",
+	"assistant.meeting_attendance_default":          "title_meeting_attendance_default",
+	"assistant.minutes_days":                        "title_minutes_days",
+	"assistant.kb_topics":                           "title_kb_topics",
+	"assistant.main_background_folded":              "title_main_background_folded",
+	"assistant.fold_routine_relay_replies":          "title_fold_routine_relay_replies",
+	"assistant.main_compact_window":                 "title_main_compact_window",
+	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
+	"assistant.recent_task_chats":                   "title_recent_task_chats",
+	"assistant.admission":                           "title_admission",
+	"tasks.trust":                                   "title_task_trust",
+	"assistant.dashboards":                          "title_dashboards",
 }

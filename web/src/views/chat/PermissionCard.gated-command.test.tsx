@@ -18,7 +18,9 @@ vi.hoisted(() => {
 
 let host: HTMLDivElement;
 let root: Root;
-const details = () => host.querySelector<HTMLButtonElement>("button[aria-controls]")!;
+// Details opens beside the chat (a sheet here, with no side panel on the page, #24195): what it shows is in the document
+const details = () => host.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!;
+const shown = (selector: string) => document.querySelector(selector);
 const base: Interaction = { id: "ix_gate", machine_id: "m", session_id: "s", kind: "permission", tool_name: "Bash" };
 const claim = "Just a harmless sign-in check";
 
@@ -67,10 +69,10 @@ describe("gated command permission card", () => {
       gated_command: { risk, references: [command], line_count: 1 },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t(label));
-    expect(host.textContent).not.toContain(command);
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(command);
     expect(host.textContent).not.toContain(claim);
     act(() => details().click());
-    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(command);
+    expect(shown("[data-gated-command]")?.textContent).toBe(command);
   });
 
   it("opens the exact script and raw parameters on request without promoting the Agent's description", () => {
@@ -85,21 +87,29 @@ describe("gated command permission card", () => {
       },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t("lib-inbox.gated_unknown"));
-    expect(host.textContent).not.toContain("set -e");
+    const preview = host.querySelector("[data-approval-command-preview]");
+    expect(preview?.textContent).toBe(script);
+    expect(preview?.classList.contains("line-clamp-4")).toBe(true);
     expect(host.textContent).not.toContain(claim);
 
-    const toggle = host.querySelector<HTMLButtonElement>("button[aria-controls]")!;
-    expect(toggle.textContent).toBe(t("approval-action.show_details"));
+    const toggle = details();
+    expect(toggle.textContent).toBe(t("ui-disclosure.details"));
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     act(() => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(script);
-    expect(host.textContent).toContain(t("chat-interactions.gated_parameters"));
-    expect(host.textContent).toContain(JSON.stringify({ description: claim, toolSummary: claim, timeout: 120 }, null, 2));
+    expect(shown("[data-gated-command]")?.textContent).toBe(script);
+    // the raw parameters are the Original under Details: named, closed, then whole with Copy (#24195)
+    const parameters = shown("[data-approval-parameters]")!;
+    const json = JSON.stringify({ description: claim, toolSummary: claim, timeout: 120 }, null, 2);
+    expect(parameters.textContent).toContain(t("chat-interactions.gated_parameters"));
+    expect(parameters.textContent).not.toContain(json);
+    act(() => parameters.querySelector<HTMLButtonElement>("[data-testid=approval-parameters-original] button")!.click());
+    expect(parameters.textContent).toContain(json);
+    expect(parameters.querySelector("[data-copy-original]")).not.toBeNull();
 
     act(() => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(host.querySelector("[data-gated-command]")).toBeNull();
+    expect(shown("[data-gated-command]")).toBeNull();
     expect(host.textContent).not.toContain(claim);
   });
 
@@ -129,8 +139,8 @@ describe("gated command permission card", () => {
       gated_command: { risk: "write", references: ["lark-cli im +messages-reply"], line_count: 1 },
     }} />));
     act(() => details().click());
-    expect(host.querySelector("[data-gated-trusted-summary]")?.textContent).toBe(trusted);
-    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(command);
+    expect(shown("[data-gated-trusted-summary]")?.textContent).toBe(trusted);
+    expect(shown("[data-gated-command]")?.textContent).toBe(command);
 
     act(() => root.render(<PermissionBody ix={{
       ...base,
@@ -138,20 +148,23 @@ describe("gated command permission card", () => {
       tool_input: { command },
       gated_command: { risk: "unknown", references: ["lark-cli im +messages-reply"], line_count: 1 },
     }} />));
-    expect(host.querySelector("[data-gated-trusted-summary]")).toBeNull();
+    expect(shown("[data-gated-trusted-summary]")).toBeNull();
     expect(host.textContent).not.toContain(claim);
   });
 
-  it("preserves exact trailing newlines for short and multi-line commands", () => {
+  it("keeps Details for a complete short command and preserves exact trailing newlines", () => {
     const oneLineWithNewline = "lark-cli auth status\n";
     act(() => root.render(<PermissionBody ix={{
       ...base,
       tool_input: { command: oneLineWithNewline },
       gated_command: { risk: "read", references: ["lark-cli auth status"], line_count: 1 },
     }} />));
-    expect(host.querySelector("[data-gated-command]")).toBeNull();
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(oneLineWithNewline.trimEnd());
+    expect(shown("[data-gated-command]")).toBeNull();
     act(() => details().click());
-    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(oneLineWithNewline);
+    expect(shown("[data-gated-command]")?.textContent).toBe(oneLineWithNewline);
+    expect(details().textContent).toBe(t("ui-disclosure.hide"));
+    expect(shown("[data-approval-parameters]")).toBeNull();
 
     const twoLinesWithNewline = "lark-cli docs +update --doc d1\necho done\n";
     act(() => root.render(<PermissionBody ix={{
@@ -159,6 +172,23 @@ describe("gated command permission card", () => {
       tool_input: { command: twoLinesWithNewline },
       gated_command: { risk: "write", references: ["lark-cli docs +update"], line_count: 2 },
     }} />));
-    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(twoLinesWithNewline);
+    expect(shown("[data-gated-command]")?.textContent).toBe(twoLinesWithNewline);
+  });
+
+  it("preserves argument boundaries for commands supplied as an array", () => {
+    const cmd = ["git", "log", "--grep", "release notes"];
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      tool_input: { cmd, timeout: 60 },
+    }} />));
+    expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(JSON.stringify(cmd));
+    expect(shown("[data-approval-parameters]")).toBeNull();
+    act(() => details().click());
+    expect(shown("[data-approval-command]")?.textContent).toBe(JSON.stringify(cmd));
+    const parameters = shown("[data-approval-parameters]")!;
+    const original = parameters.querySelector<HTMLButtonElement>("[data-testid=approval-parameters-original] button")!;
+    expect(parameters.textContent).not.toContain("timeout");
+    act(() => original.click());
+    expect(parameters.textContent).toContain(JSON.stringify({ cmd, timeout: 60 }, null, 2));
   });
 });

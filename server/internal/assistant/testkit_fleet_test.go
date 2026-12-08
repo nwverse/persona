@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -336,7 +337,7 @@ func (d *fleetDevs) UsageGatewayAccounts() proto.GatewayAccounts {
 }
 
 func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
-	want := normalGatewayEndpoint(baseURL)
+	want := models.NormalGatewayEndpoint(baseURL)
 	if want == "" {
 		return "", false
 	}
@@ -344,7 +345,7 @@ func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
 	defer d.mu.Unlock()
 	matched := ""
 	for src, raw := range d.gatewayURLs {
-		if normalGatewayEndpoint(raw) != want {
+		if models.NormalGatewayEndpoint(raw) != want {
 			continue
 		}
 		if matched != "" && matched != src {
@@ -855,6 +856,12 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
+func (s *Service) fleetTakeSnapshot(snap Snapshot) {
+	if finish := s.fleetKeepSnapshot(snap); finish != nil {
+		finish()
+	}
+}
+
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
 func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
@@ -886,6 +893,12 @@ func (ft *fleetTest) event(machine, name string, params any) bool {
 func (ft *fleetTest) sessions(machine string, list ...proto.Session) {
 	ft.d.setSessions(machine, append([]proto.Session(nil), list...))
 	ft.event(machine, "sessions.changed", map[string]any{"sessions": list})
+}
+
+// listed lists machine's sessions on its node (sessions), then in the fake hub's copy, as the fixtures set both.
+func (ft *fleetTest) listed(machine string, list ...proto.Session) {
+	ft.sessions(machine, list...)
+	ft.f.setSessions(machine, list...)
 }
 
 // waitPending waits for n pending interactions.
@@ -1214,7 +1227,7 @@ func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller
 	f.sessions[peer.Machine] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	return s, h, st, a2aSessionCaller(from), peer
 }
 
@@ -1573,7 +1586,7 @@ func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWh
 
 // speedTier11141 adds speed through JSON, as the settings and MCP callers do. Keeping the construction on the wire
 // shape lets the acceptance test compile on a hub whose ModelTier does not have the field yet.
-func speedTier11141(t *testing.T, tier ModelTier, speed string) ModelTier {
+func speedTier11141(t *testing.T, tier models.ModelTier, speed string) models.ModelTier {
 	t.Helper()
 	raw, err := json.Marshal(tier)
 	if err != nil {
@@ -2525,7 +2538,7 @@ func (m *workMemStore) SessionWorks(_ context.Context, since time.Time) ([]db.Se
 	defer m.wmu.Unlock()
 	var out []db.SessionWork
 	for _, w := range m.rows {
-		if w.TurnAt.After(since) || w.WakeAt != nil && (w.Work.CI != nil || w.Work.On == proto.WaitTransient) || !w.Work.RetiredAt.IsZero() && w.UpdatedAt.After(since) {
+		if w.TurnAt.After(since) || w.WakeAt != nil || !w.Work.RetiredAt.IsZero() && w.UpdatedAt.After(since) {
 			out = append(out, w)
 		}
 	}
@@ -2578,11 +2591,11 @@ func failAgain(t *testing.T, s *Service, f *fakeHub, i int, errText string) {
 }
 
 func setGatewayHealth(s *Service, machine, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
-		State: healthFailing, Kind: errKindTimeout, CheckedAt: time.Now()}
+	s.models().HealthState().Mu.Lock()
+	defer s.models().HealthState().Mu.Unlock()
+	s.models().HealthLoadLocked(context.Background())
+	s.models().HealthState().Recs[models.HealthKey(machine, launcher)] = &models.LauncherHealth{Machine: machine, Launcher: launcher,
+		State: models.HealthFailing, Kind: models.ErrKindTimeout, CheckedAt: time.Now()}
 }
 
 const limitText = "You've hit your session limit · resets 4:20pm (UTC)"
@@ -2748,7 +2761,7 @@ const (
 )
 
 // cardNode is a node that shows a screen (session.screen) and takes Codex answers (codex.answer). Like a current
-// node it says the revision of the dialog on the screen it gives (dialog_rev), unless dialogRev says otherwise: ""
+// node it says the revision of the dialog on a card's read ("dialog": dialog_rev), unless dialogRev says otherwise: ""
 // is a node from before #5538 that says none, anything else the revision a node of another build parses.
 type cardNode struct {
 	mu        sync.Mutex
@@ -2790,7 +2803,7 @@ func newCardFleet(t *testing.T, store bool) (*fleetTest, *cardNode) {
 				if *c.dialogRev != "" {
 					res["dialog_rev"] = *c.dialogRev
 				}
-			} else if d := screen.ParseDialog(c.screen); d != nil && p["lines"] == float64(screen.DialogLines) {
+			} else if d := screen.ParseDialog(c.screen); d != nil && p["lines"] == float64(screen.DialogLines) && p["dialog"] == true {
 				res["dialog_rev"] = d.Rev
 			}
 			return res, nil
@@ -3164,12 +3177,10 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		f.known[id] = true
 		convs = append(convs, proto.Session{SessionID: id, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	}
-	e.sessions("server", convs...)
-	f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	idle := supAgentSession()
 	idle.MachineID, idle.Status = "mac", proto.StatusIdle
-	e.sessions("mac", idle)
-	f.setSessions("mac", idle)
+	e.listed("mac", idle)
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.Leaders = "conv1", "server", []string{"lead1"}
 		off := false
@@ -3304,9 +3315,11 @@ func fleetOf300(logf func(string, ...any)) *Service {
 	return s
 }
 
-// markStates is fillStateMarks with the machine's whole list.
-func (s *Service) markStates(machine string, list []proto.Session, now time.Time) {
-	s.fillStateMarks(machine, list, now, true)
+// clearReadStateTimes lets two independent reads be compared when an unpublished row gets each read's own time.
+func clearReadStateTimes(rows []proto.Session) {
+	for i := range rows {
+		rows[i].StateSince = time.Time{}
+	}
 }
 
 func listed(t *testing.T, s *Service, machine, sid string) proto.Session {
@@ -4848,7 +4861,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	f.sessions["box"] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s = New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	installTestTrackKinds(s)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "mac" })
 	return s, h, st, space, other, main, peer
@@ -5112,4 +5125,53 @@ func checkReviewAdapterCalls(t *testing.T, calls []repositoryAdapterRPC, want ..
 	if !slices.Equal(got, want) {
 		t.Fatalf("adapter calls = %v, want %v", got, want)
 	}
+}
+
+// createdCard is ix as the manager registers it when its agent asks (waitRegisteredInteraction, the Codex sync):
+// stamped, and bound to the to-do its agent works on at that moment (#23886). Its answer counts for that to-do only,
+// whatever the agent works on by the time the owner answers; a card never bound (one an older manager made) counts
+// for none.
+func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
+	if ix.CreatedAt.IsZero() {
+		ix.CreatedAt = time.Now().UTC()
+	}
+	return s.bindInteractionTodo(context.Background(), ix)
+}
+
+// Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
+// They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
+func pendingAgentSendWakes(s *Service) []superviseSignal {
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	var wakes []superviseSignal
+	for _, g := range s.supervise.pending {
+		if g.Kind == sigAgentSendReplies {
+			wakes = append(wakes, g)
+		}
+	}
+	return wakes
+}
+
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+	t.Helper()
+	wakes := pendingAgentSendWakes(s)
+	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
+		t.Fatalf("reply wakes = %+v, want one for %q on to-do %q", wakes, self, todo)
+	}
+	for _, detail := range details {
+		if !strings.Contains(wakes[0].Detail, detail) {
+			t.Errorf("wake detail %q does not contain %q", wakes[0].Detail, detail)
+		}
+	}
+	return wakes[0]
+}
+
+func agentSendWakeSession(id, title string) proto.Session {
+	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
+}
+
+func itemReads(f *fakeHub) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.itemReads
 }

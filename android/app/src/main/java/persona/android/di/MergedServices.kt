@@ -207,6 +207,7 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
             }
         override suspend fun loadOlder(session: SessionKey) = stacks.use(session) { it.repositories.chats.loadOlder(it.names.raw(session)) }
         override suspend fun retryLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.retryLatest(it.names.raw(session)) }
+        override suspend fun confirmLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.confirmLatest(it.names.raw(session)) }
         override suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?) =
             stacks.use(session) { it.repositories.chats.earlierEnginePage(it.names.raw(session), beforeSeq) }
         override suspend fun modeChanges(session: SessionKey): List<ModeChange> =
@@ -244,6 +245,16 @@ internal fun mergedPreferences(stacks: GroupStacks): HubPreferences = object : H
         withPreferences(GroupKeys.pathNamespace(path)) { it.toggleMute(GroupKeys.rawPath(path), space) }
     override suspend fun markSeen(session: SessionKey, version: String) =
         withPreferences(GroupKeys.namespaceOf(session.machineId)) { it.markSeen(GroupKeys.rawKey(session), version) }
+    // each hub keeps its own Manual mark as read: its own repository drops a look while that hub's switch is on
+    override suspend fun markLooked(session: SessionKey, version: String) =
+        withPreferences(GroupKeys.namespaceOf(session.machineId)) { it.markLooked(GroupKeys.rawKey(session), version) }
+    // Settings shows and changes the selected hub's switch, as its other hub-level pages
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override val readSettings: Flow<ReadSettingsState> = stacks.selected.flatMapLatest { stack ->
+        stack?.repositories?.preferences?.preferences?.map { it.read } ?: flowOf(ReadSettingsState())
+    }
+    override suspend fun setManualRead(on: Boolean) =
+        withPreferences(stacks.selected.value?.namespace) { it.setManualRead(on) }
 }
 
 /**
@@ -265,6 +276,7 @@ internal fun mergedMachineManagement(
     override suspend fun reconnect(machineId: String) = routes.on(machineId) { it.reconnect(machineId) }
     override suspend fun startLinkSwitch(machineId: String) = routes.on(machineId) { it.startLinkSwitch(machineId) }
     override suspend fun rename(machineId: String, name: String) = routes.on(machineId) { it.rename(machineId, name) }
+    override suspend fun remove(machineId: String) = routes.on(machineId) { it.remove(machineId) }
     override suspend fun deploy(machineId: String) = routes.on(machineId) { it.deploy(machineId) }
     override suspend fun herdr(machineId: String) = routes.on(machineId) { it.herdr(machineId) }
     override suspend fun startHerdr(machineId: String) = routes.on(machineId) { it.startHerdr(machineId) }

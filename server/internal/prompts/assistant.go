@@ -51,8 +51,13 @@ type AssistantMachine struct {
 
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
+	// PromptRuntimeSlim removes stale and repeated instructions. NonClaude selects the runtime-neutral form when slim.
+	PromptRuntimeSlim bool
+	NonClaude         bool
+
 	WorkGuide    bool
 	ModelLed     bool
+	Autonomous   bool
 	Owner        string // "" is "user"
 	Machines     []AssistantMachine
 	Notes        string // Settings › Assistant › About me, trimmed
@@ -513,6 +518,7 @@ func RenderSnapshotWorkflow(w SnapshotWorkflow) string {
 type AssistantContext struct {
 	ScheduledWorkPlan bool // Inline instructions for a granted scheduled round when the manager uses persona-work.
 	ModelLed          bool
+	Autonomous        bool
 	Main              bool
 	Leader            bool // a direction lead supervises its planned tasks and explicitly assigned Agents
 	Owner             string
@@ -801,6 +807,8 @@ func RenderAskLater(a AskLater) string { return render("assistant/ask_later", a)
 type Supervise struct {
 	Level   string
 	Entries []SuperviseEntry
+	// PromptContextDedup groups signals that share a to-do in the same rendered wakeup.
+	PromptContextDedup bool
 	// Leader: it goes to a leader conversation, for a manual Agent explicitly assigned to it (#5732); Escalated: an
 	// entry is a leader's needs_user, told the main conversation.
 	Leader, Escalated bool
@@ -858,6 +866,8 @@ type SuperviseEntry struct {
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
 	Last            string              // what its agent said last
+	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
+	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
 	Closeout        *SuperviseCloseout  // the closeout its agent ended the turn with (#3612), nil when it wrote none
 	Link            string              // the task's page ("" when the hub has no public_url)
 	// Origin conversation that dispatched the task, preserved across hand-overs (#13657).
@@ -1008,7 +1018,12 @@ type SuperviseAsk struct {
 	Reminded bool
 }
 
-func RenderSupervise(s Supervise) string { return render("assistant/supervise", s) }
+func RenderSupervise(s Supervise) string {
+	return render("assistant/supervise", struct {
+		Supervise
+		Tasks [][]SuperviseEntry
+	}{s, superviseTasks(s.Entries, s.PromptContextDedup)})
+}
 
 type DraftPR struct {
 	Language, URL, Head string
@@ -1071,22 +1086,30 @@ func RenderTaskGoal(criteria []string) string {
 
 // Relay is a message one assistant conversation sends another (conversation_send / conversation_new): what was
 // written, behind a note saying where it comes from and how many hops it is from the user's own message.
+// Language is the owner's (answerLanguage: "" Chinese, "English", "日本語") and only the owner-request block follows
+// it: the context block is matched verbatim by every client to hide it, so it is never translated
+// (docs/protocol/rolling-upgrade-compatibility.md).
 type Relay struct {
 	FromID, FromTitle string
 	Tool              string // conversation_send | conversation_new
 	Hop, MaxHops      int
+	Language          string
 	Text              string
 	// Quote: the owner's own message the sender carried, as the hub verified it (#3822); nil sends none.
 	Quote *RelayQuote
 }
 
-// RelayQuote is the owner's message a relay carries: its id, when and in which conversation they wrote it, the
-// conversations that passed it on after that one (oldest first), and the text verbatim. ParseRelayQuoteID reads the id back.
+// RelayQuote is the owner's message a relay carries: its id, when they wrote it (in their own zone, written out by
+// the template in their own language) and where — Main for the main conversation, which each language names itself,
+// else the conversation's own name, empty when Persona has no name for it, which leaves the place unsaid rather than
+// print an id whoever reads that chat can do nothing with. The text is verbatim. ParseRelayQuoteID reads the id back
+// from the block's attribute.
 type RelayQuote struct {
-	Part                 bool // the text is an excerpt from the source message
-	ID, At, Conversation string
-	Via                  []string
-	Text                 string
+	Part             bool // the text is an excerpt from the source message
+	Main             bool // the owner wrote it in the main conversation
+	ID, Conversation string
+	At               time.Time // in the owner's zone
+	Text             string
 }
 
 // RenderRelay is the message the other conversation gets (assistant/relay).
@@ -1357,6 +1380,7 @@ type SegmentHandoff struct {
 	FromModel    string
 	Summary      string
 	Recent       []HandoffTurn
+	OpenTodos    string
 	Text         string
 	Partial      bool
 }

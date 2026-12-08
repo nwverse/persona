@@ -100,10 +100,7 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val taskTodosState = (tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<persona.core.contracts.Todo>()) })
         .collectAsStateWithLifecycle()
     val taskTodos by taskTodosState
-    val taskKeys = remember(taskTodos, key) {
-        taskTodos.filter { it.origin == key.sessionId && it.doneAt == null }
-            .flatMap { t -> t.activeAgents.map { GroupKeys.key(SessionKey(it.machineId, it.sessionId), GroupKeys.namespaceOf(key.machineId)) } }.toSet()
-    }
+    val taskKeys = remember(taskTodos, key) { persona.core.domain.tasks.conversationTaskKeys(taskTodos, key) }
     val taskAgentSessionsState = (tasks?.agentSessions ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptyMap<SessionKey, Session>())
     }).collectAsStateWithLifecycle()
@@ -224,9 +221,9 @@ internal fun rememberChatPageLinks(key: SessionKey, chrome: ChatChromeBindings, 
     }
     // A task's notice jumps to the call that started it through the task bar's navigation (ChatTasks).
     val callJumps = remember(key) { ChatCallJumps() }
-    // The Macs a computer tool's `machine` is, by name (the list changes with every report, its names seldom); Glass's
-    // rows also keep some tools' words as the title with the subject under them (#4339 C1).
-    val toolNames = remember(machines.map { it.id to it.name }, key.machineId, glass) { ToolNames(machines, key.machineId, glass = glass) }
+    // The Macs a computer tool's `machine` is, by name (the list changes with every report, its names seldom); every
+    // style keeps structured tool titles and subjects (#4339 C1).
+    val toolNames = remember(machines.map { it.id to it.name }, key.machineId) { ToolNames(machines, key.machineId, glass = true) }
     // Whose the conversation is, for what its links open (docs/assistant/managers.md "Clients"): its session's manager, else
     // for an assistant conversation the one whose page listed it.
     val linkManager = session?.manager ?: if (renderStyle == ChatRenderStyle.Assistant)
@@ -350,9 +347,8 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     modeChangesUntil: java.time.Instant? = null): ChatPageLines {
     val jumpItemState = remember { mutableStateOf<String?>(null) }
     var jumpItem by jumpItemState
-    // Glass draws the hub's task records among the lines, as iOS does (#4339 C13), and folds a supervision round into one
-    // line there rather than moving it to the background record; Brief and Board keep both behind the trays.
-    val inlineRecords = PersonaTheme.style == AppStyle.Glass
+    // Every style draws the hub's task records among the lines (#4339 C13) and folds supervision rounds inline.
+    val inlineRecords = true
     val resolvedJumpItem = jumpItem?.let(snapshot.canonicalItemIds::displayItemId)
     // Every Persona conversation folds a routed internal card review (web #22683), whatever the background rounds switch says.
     val backgroundFolding = if (renderStyle.compactToolSummary)
@@ -365,14 +361,17 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
                 persona.core.domain.tasks.AssistantTaskCards.backgroundFeed(feed, inlineRecords)))
         } else persona.core.domain.tasks.AssistantConversation(projection.lines, emptyList())
     }
+    DisposableEffect(key.sessionId, tasks) {
+        tasks?.retainConversation(key.sessionId)
+        onDispose { tasks?.releaseConversation(key.sessionId) }
+    }
     LaunchedEffect(key, tasks) { tasks?.load(key.sessionId); tasks?.loadTodayIfMain(key.sessionId) }
-    // Glass draws the subagents a subagent launched as task cards of their own among the steps, by when they started
-    // (#5045, DESIGN_SYSTEM.md 4.7 "Task cards"); Brief and Board do not.
-    val subagentCards = PersonaTheme.style == AppStyle.Glass
-    val nestedSubagents = if (subagentCards) session?.subagents.orEmpty() else emptyList()
-    val viewedStrips = PersonaTheme.style == AppStyle.Glass
-    // Where the replies' model changes, a divider (#5055, the web's ModelChangeDivider): Glass's, as its model pill.
-    val modelChanges = PersonaTheme.style == AppStyle.Glass
+    // Every style draws the subagents a subagent launched as task cards of their own among the steps (#5045).
+    val subagentCards = true
+    val nestedSubagents = session?.subagents.orEmpty()
+    val viewedStrips = true
+    // Where the replies' model changes, a divider across every style (#5055, the web's ModelChangeDivider).
+    val modelChanges = true
     val childPlaces = remember(key) { persona.core.domain.lines.ChildSessionPlaces() }
     val places = remember(children) { childPlaces.places(children) }
     val earliest = remember(snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading, snapshot.items) {
@@ -458,7 +457,7 @@ internal fun rememberChatPageRecap(key: SessionKey, composer: ChatComposerState,
     val recapContext = LocalContext.current
     val closedRecaps = remember(recapContext) { ClosedRecaps(recapContext) }
     var closedRecap by remember(key) { mutableStateOf(closedRecaps.closed(key)) }
-    val recapShown = if (glass && agentChat && !readOnly) openRecapId(lines, closedRecap) else null
+    val recapShown = if (agentChat && !readOnly) openRecapId(lines, closedRecap) else null
     val openRecap = remember(key, recapShown) {
         recapShown?.let { id -> OpenRecap(id) { closedRecaps.close(key, id); closedRecap = id } }
     }
@@ -529,7 +528,7 @@ internal fun rememberChatPageReader(key: SessionKey, repository: ChatRepository,
     val newestVisibleItemState = remember {
         derivedStateOf {
             list.layoutInfo.visibleItemsInfo.mapNotNull { visible ->
-                currentLinesByKey[visible.key]?.lastItem()
+                currentLinesByKey[transcriptLineKey(visible.key)]?.lastItem()
             }.maxWithOrNull(chatItemOrder)
         }
     }
@@ -685,7 +684,7 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     // A paged hint can describe a change the summary omits. Only a fresh complete row is evidence of a switch.
     val details = remember(key, chrome.actions, chrome.connection) { SessionDetailObservations(key) }
     val features = LocalHubFeatures.current
-    val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent && PersonaTheme.style == AppStyle.Glass &&
+    val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent &&
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
@@ -961,7 +960,8 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
     requests: List<Interaction>, messages: List<OutboxMessage>, statusSheet: Boolean, overlay: Boolean, terminalHelp: Boolean,
     taskPageVisible: Boolean, fullText: String?, linkVisible: Boolean, chatList: ChatListState, search: ChatSearchState,
     foldsHeader: Boolean, headerFold: ChatHeaderFold, lines: List<ChatLine>, lifecycle: Lifecycle.State, lastUserId: String?,
-    personaGlass: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, earlierKeys: List<String>): ChatPageListKeys {
+    assistantChat: Boolean, heldRows: List<HeldAgentMessage>, tailRows: List<String>, undeliveredKeys: List<String>,
+    earlierKeys: List<String>): ChatPageListKeys {
     val requestIds = remember(requests) { requests.map { it.id }.toSet() }
     LaunchedEffect(headerFold, requestIds) { if (foldsHeader) headerFold.requests(requestIds) }
     LaunchedEffect(headerFold, chrome.covered) { if (!chrome.covered) headerFold.open() }
@@ -975,18 +975,18 @@ internal fun rememberChatPageListKeys(chrome: ChatChromeBindings, snapshot: pers
         line.holds(lastUserId)
     }?.let { ChatListEntry(it.contentKey, lastLineAtTop = true) } else null
     val placed = remember(lines, messages, writtenAt) { placeFailed(lines.asReversed(), messages, writtenAt) }
-    // Persona's first message, not in the transcript yet: its day stands over it on Glass, as the transcript's will once it
-    // is there (iOS `DayLine`, #1911), so the line does not appear above it later. The day it was written, else today.
-    val pendingDay = if (personaGlass && lines.isEmpty() && placed.rest.isNotEmpty())
+    // Persona's first message, not in the transcript yet: its day stands over it across every style (iOS `DayLine`, #1911).
+    val pendingDay = if (assistantChat && lines.isEmpty() && placed.rest.isNotEmpty())
         placed.rest.mapNotNull { it.createdAt }.minOrNull()?.let { java.time.Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }
             ?: java.time.LocalDate.now()
         else null
     // The list's keys from the bottom (reverse layout): the tail rows, the outbox's bubbles still on their way, that day,
     // then the lines, each with the failed sends written before it just above it (#2769).
-    val listKeys = remember(lines, placed, heldRows, tailRows, pendingDay != null, earlierKeys) {
+    val listKeys = remember(lines, placed, heldRows, tailRows, undeliveredKeys, pendingDay != null, earlierKeys) {
         buildList {
             addAll(tailRows)
             heldRows.asReversed().forEach { add("held-${it.id}") }
+            addAll(undeliveredKeys)
             placed.rest.asReversed().forEach { add("outbox-${it.clientMessageId}") }
             if (pendingDay != null) add(PENDING_DAY_ROW)
             for (line in lines) {
@@ -1110,7 +1110,7 @@ internal fun rememberChatPageModelActions(chrome: ChatChromeBindings, session: S
     sessions: SessionsRepository): ChatPageModelActions {
     val fixModel = chrome.onFixModel?.let { open -> { action: persona.core.designsystem.ReadinessActionId -> open(action, session?.launcher, session?.manager) } }
     val ownModelPicker = switches && chrome.assistantManagement != null &&
-        (glass || (assistantChat && !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)))
+        !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)
     val clearModelAction: (() -> Unit)? = session?.takeIf {
         it.modelPick != null && persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current &&
             chrome.assistantManagement != null
@@ -1159,13 +1159,16 @@ internal fun rememberChatPageProjection(
     timeline: ChatTimeline,
     projectionVersion: Int,
     projectedFrom: MutableState<List<Item>?>,
+    repository: ChatRepository? = null,
+    detached: Boolean = false,
+    outgoing: Int = 0,
 ): ChatPageProjection {
     val items = snapshot.items
     val emptyGuards = emptyResponseGuards(
         session = session,
         sessionKey = key,
         pendingInteractions = requests,
-        verified = snapshot.verified,
+        verified = snapshot.verified && !snapshot.partial,
         loading = snapshot.loading,
         hasError = snapshot.error != null,
         streaming = snapshot.streamingItemIds.isNotEmpty(),
@@ -1185,7 +1188,17 @@ internal fun rememberChatPageProjection(
         value = ProjectedTimeline(lines, items, hasOlder, olderBoundaryKnown, loading)
         projectedFrom.value = items
     }
-    val projection = projected.snapshot
+    val projection = rememberEmptyResponseConfirmation(
+        key = key,
+        repository = repository,
+        snapshot = snapshot,
+        session = session,
+        projection = projected.snapshot,
+        emptyGuards = emptyGuards,
+        live = live,
+        detached = detached,
+        outgoing = outgoing,
+    )
     val projectedSnapshot = remember(snapshot, projected) {
         projected.items?.let { built ->
             snapshot.copy(items = built, hasOlder = projected.hasOlder,

@@ -35,13 +35,13 @@ const (
 
 // ProgressTask is one of the owner's open tasks as a progress run lists it: the task, its Agents' sessions that are not
 // released, the Task Workspace's row of it (Opened: the triage opened it; Seen: the owner has seen it since; its
-// progress as the latest run wrote it, ProgressState "" for none), and the newest of the owner's lines attached to it
-// (LastAt zero for none).
+// progress as the latest run wrote it, ProgressState "" for none), the newest of the owner's lines attached to it
+// (LastAt zero for none), and whether the task is quiet (todos.quiet: its Needs you is not counted).
 type ProgressTask struct {
 	ID, Title, Notes, Project string
 	UpdatedAt                 time.Time
 	Sessions                  []TriageTaskSession
-	Opened, Seen              bool
+	Opened, Seen, Quiet       bool
 	ProgressSummary           string
 	ProgressState             string
 	ProgressOn                string
@@ -50,17 +50,17 @@ type ProgressTask struct {
 	LastID                    int64
 }
 
-// ProgressTasks are the owner's open tasks (todos of item type task, not done), the most recently updated first, at
-// most limit, as ProgressTask has them.
+// ProgressTasks are the owner's open tasks (todos not marked personal and not done: most to-dos have no item type,
+// #25158, as db.TriageTasks), the most recently updated first, at most limit, as ProgressTask has them.
 func (d *DB) ProgressTasks(ctx context.Context, limit int) ([]ProgressTask, error) {
 	rows, err := d.pool.Query(ctx, `SELECT t.id, t.title, t.notes, t.project, t.updated_at,
 			w.opened_by_words_at IS NOT NULL, w.seen_at IS NOT NULL, coalesce(w.progress_summary, ''),
-			coalesce(w.progress_state, ''), coalesce(w.progress_on, ''), w.progress_at, l.at, coalesce(l.id, 0)
+			coalesce(w.progress_state, ''), coalesce(w.progress_on, ''), w.progress_at, l.at, coalesce(l.id, 0), t.quiet
 		FROM todos t
 		LEFT JOIN task_workspace_tasks w ON w.task_id = t.id
 		LEFT JOIN LATERAL (SELECT u.at, u.id FROM task_workspace_utterances x JOIN owner_utterances u ON u.id = x.utterance_id
 			WHERE x.task_id = t.id ORDER BY u.at DESC, u.id DESC LIMIT 1) l ON true
-		WHERE t.item_type = 'task' AND t.done_at IS NULL ORDER BY t.updated_at DESC, t.id LIMIT $1`, limit)
+		WHERE t.item_type IS DISTINCT FROM 'personal' AND t.done_at IS NULL ORDER BY t.updated_at DESC, t.id LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func (d *DB) ProgressTasks(ctx context.Context, limit int) ([]ProgressTask, erro
 		var t ProgressTask
 		var progressAt, lastAt *time.Time
 		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt, &t.Opened, &t.Seen, &t.ProgressSummary,
-			&t.ProgressState, &t.ProgressOn, &progressAt, &lastAt, &t.LastID); err != nil {
+			&t.ProgressState, &t.ProgressOn, &progressAt, &lastAt, &t.LastID, &t.Quiet); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -200,6 +200,14 @@ func (d *DB) UnsureOwnerUtterances(ctx context.Context, since time.Time, limit i
 		WHERE triage = 'unsure' AND corrected = '' AND at >= $1 ORDER BY at DESC, id DESC LIMIT $2`, since.UTC(), limit)
 }
 
+// SuggestedOwnerUtterances are the lines the triage left as a suggestion the owner has not settled, from since on,
+// oldest first, at most limit: a suggested new task (triage suggest:<title>) and the lines that join it (joins:<id>).
+func (d *DB) SuggestedOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]OwnerUtteranceRow, error) {
+	return d.ownerUtteranceRows(ctx, `SELECT `+ownerUtteranceColumns+` FROM owner_utterances
+		WHERE (triage LIKE 'suggest:%' OR triage LIKE 'joins:%') AND corrected = '' AND at >= $1 ORDER BY at, id LIMIT $2`,
+		since.UTC(), limit)
+}
+
 // TaskProgressRow is a task's rolling progress as a run wrote it: its summary, state, what it is stuck on or waits for,
 // the run and when.
 type TaskProgressRow struct {
@@ -249,4 +257,61 @@ func (d *DB) WriteProgress(ctx context.Context, w ProgressWrite) error {
 		return ErrUtteranceMissing
 	}
 	return err
+}
+
+// TaskWorkspaceProgressRow holds a task's latest rolling progress and lane session from task_workspace_tasks.
+type TaskWorkspaceProgressRow struct {
+	TaskID          string
+	ProgressSummary string
+	ProgressState   string
+	ProgressOn      string
+	ProgressAt      time.Time
+	LaneMachineID   string
+	LaneSessionID   string
+}
+
+// ListTaskWorkspaceProgress reads task_workspace_tasks rows for the listed task IDs in one batched query.
+func (d *DB) ListTaskWorkspaceProgress(ctx context.Context, taskIDs []string) (map[string]TaskWorkspaceProgressRow, error) {
+	if len(taskIDs) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(taskIDs))
+	seen := make(map[string]struct{}, len(taskIDs))
+	for _, id := range taskIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT task_id, coalesce(progress_summary, ''), coalesce(progress_state, ''),
+			coalesce(progress_on, ''), progress_at, coalesce(lane_machine_id, ''), coalesce(lane_session_id, '')
+		FROM task_workspace_tasks WHERE task_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]TaskWorkspaceProgressRow, len(ids))
+	for rows.Next() {
+		var r TaskWorkspaceProgressRow
+		var progressAt *time.Time
+		if err := rows.Scan(&r.TaskID, &r.ProgressSummary, &r.ProgressState, &r.ProgressOn,
+			&progressAt, &r.LaneMachineID, &r.LaneSessionID); err != nil {
+			return nil, err
+		}
+		if progressAt != nil {
+			r.ProgressAt = progressAt.UTC()
+		}
+		out[r.TaskID] = r
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -123,6 +123,8 @@ export interface MachineLaunchers {
   launchers: Launcher[];
   /** Absent from an older hub; null when the purpose is not a launcher use. */
   default?: LauncherDefault | null;
+  /** Present only for `?purpose=assistant` on managers that include the main chat's default. */
+  main_default?: LauncherDefault | null;
   /** "New agent" only: absent from an older hub, with no profile in use, or none whose launcher this computer has. */
   tiers?: PickerTier[];
   /** The profile the presets come from (they follow its switches). */
@@ -171,7 +173,7 @@ export function defaultLabel(d: LauncherDefault | null | undefined, fallback = "
   return parts.length ? t("lib-launcher-models.default_named", { name: parts.join(" · ") }) : t("lib-launcher-models.default");
 }
 
-// The hub gives a model list 70 s (assistant/models_launchers.go): the node may have to start the CLI to ask its /model.
+// The hub gives a model list 70 s (assistant/models/models_launchers.go): the node may have to start the CLI to ask its /model.
 const MODELS_HUB_MS = 70_000;
 
 async function readModelCatalog<T extends LauncherModels>(path: string, params: [string, string | undefined][], opts: { manager?: string; signal?: AbortSignal; dedupe?: boolean }): Promise<T | null> {

@@ -136,6 +136,19 @@ describe("a to-do's row", () => {
     expect(api.mock.calls.some(([path]) => path === "/todos")).toBe(true); // read again: the ask is gone
   });
 
+  it("a blocked round says the answer it kept, and Send again sends that answer (#25490, #25534)", async () => {
+    const blocked = todo({ ask: { ...decide, delivery: "blocked", chosen: "直接全量" } });
+    listed = [blocked];
+    await drawList([blocked]);
+    const row = askRow()!;
+    expect(row.querySelector("[data-ask-kept]")?.textContent).toBe("已记下「直接全量」，没送到");
+    expect(row.textContent).not.toContain("推荐：");
+    expect(askButton()!.textContent).toBe("重新发送");
+    act(() => askButton()!.click());
+    await waitForAccept(() => expect(accepts()).toHaveLength(1));
+    expect(accepts()[0]).toEqual(["/todos/t1/accept", expect.objectContaining({ method: "POST", json: { asked_at: ASKED, option: "直接全量" } })]);
+  });
+
   it("settles a recorded decision whose Agent is unavailable", async () => {
     listed = [todo()]; // keep the settled row visible after refresh
     api.mockImplementation(async (path: string) => path.endsWith("/accept") ? { ok: true, delivered: "none" } : path === "/todos" ? { todos: listed } : {});
@@ -701,4 +714,16 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
     expect(textarea).not.toBeNull();
     expect(textarea.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
   });
+});
+
+
+it.each([undefined, "done", "decide"] as const)("shows every evidence link in the legacy panel for %s (#22595)", (outcome) => {
+  const ask = { outcome, verdict: "Ready to review", asked_at: ASKED, links: [
+    { label: "Preview", url: "https://example.com/preview" },
+    { label: "Report", url: "https://example.com/report" },
+  ] };
+  act(() => root.render(<TodoAskPanel todo={todo({ ask })} />));
+  expect([...host.querySelectorAll<HTMLAnchorElement>("a[data-decision-link]")].map(a => a.href)).toEqual([
+    "https://example.com/preview", "https://example.com/report",
+  ]);
 });
