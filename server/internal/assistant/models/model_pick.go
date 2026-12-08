@@ -515,7 +515,9 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 
 // ExplicitLauncherRefusal verifies an explicitly requested launcher exists and is usable on machine. Unlike
 // MainChatFit, it fails immediately with launcher_missing (plus available_launchers) when the machine's live launcher
-// catalog is known and does not contain name, even when the machine defines no shell launchers of its own.
+// catalog is known and does not contain name, even when the machine defines no shell launchers of its own (it lists
+// plain claude then). An answer that names none of the node's own launchers is no list (LaunchersHere): nothing is
+// refused on it.
 func (c *Component) ExplicitLauncherRefusal(ctx context.Context, machine, name string) error {
 	return c.explicitLauncherRefusal(ctx, machine, name, true)
 }
@@ -554,6 +556,9 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	}
 	if slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == name }) {
 		return nil
+	}
+	if _, readable := c.LaunchersHere(cctx, machine); !readable {
+		return nil // the hub-added built-in and managed launchers alone are no proof the node read its shell
 	}
 	avail := availablePickerLauncherNames(cctx, c, machine, picker, assistantOnly)
 	d, _ := c.host.Device(ctx, machine)
@@ -841,7 +846,7 @@ func (c *Component) ReconcileStartPick(ctx context.Context, sess *proto.Session,
 // returning usePick=true when the message picks neither launcher nor model so the caller runs sendOnPick, inheriting
 // the persisted launcher on non-global-following conversations when only model is sent, and carrying the persisted
 // effort forward when re-sending the same launcher and model without an explicit effort.
-func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p map[string]any, launcher, askedEffort string, asked, picked, followsSetting bool) (string, ModelPick, bool, error) {
+func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p map[string]any, launcher, askedEffort string, asked, picked, followsSetting bool) (string, ModelPick, bool, bool, error) {
 	resolvedLauncher := launcher
 	var existingPick ModelPick
 	hasPick := false
@@ -849,17 +854,17 @@ func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p 
 		var err error
 		existingPick, hasPick, err = c.ReadModelPick(ctx, machine, sid)
 		if err != nil {
-			return "", ModelPick{}, false, err // an unreadable pick book is not permission to fall back to the default
+			return "", ModelPick{}, false, false, err // an unreadable pick book is not permission to fall back to the default
 		}
 		if hasPick {
 			if proto.IsExternalLauncher(existingPick.Launcher) {
 				if model, _ := p["model"].(string); picked && model != existingPick.Model {
-					return "", ModelPick{}, false, i18n.Err("external-adapter.scope_required") // change the persisted pick, not a message's model
+					return "", ModelPick{}, false, false, i18n.Err("external-adapter.scope_required") // change the persisted pick, not a message's model
 				}
-				return resolvedLauncher, existingPick, true, nil
+				return resolvedLauncher, existingPick, true, true, nil
 			}
 			if !picked {
-				return resolvedLauncher, existingPick, true, nil
+				return resolvedLauncher, existingPick, true, true, nil
 			}
 			if !followsSetting && existingPick.Launcher != "" {
 				resolvedLauncher = existingPick.Launcher
@@ -875,7 +880,7 @@ func (c *Component) ResolveSendPick(ctx context.Context, machine, sid string, p 
 			p["effort"] = existingPick.Effort
 		}
 	}
-	return resolvedLauncher, existingPick, false, nil
+	return resolvedLauncher, existingPick, hasPick, false, nil
 }
 
 // KeepSendPick persists a validated explicit launcher/model choice sent on a follow-up message so subsequent
