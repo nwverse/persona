@@ -1063,27 +1063,17 @@ Agents linked to no task (user-created, `agent_start`, inspection sessions such 
 
 **Idle Agents stop too** (`assistant/tasks_idle.go`, #2784): in the same minute loop, an Agent Persona started (including a stopped one a message resumed, `agent_send` or the chat) that has been still for `idle_close_hours` (assistant setting, default 12, `0` turns it off, `GET`/`PUT /api/v1/assistant`) is stopped like a finished task's, by the same checks and the same guarded `session.stop_if_idle` call with cause `idle`. With `close_ended_terminals` on, that call can close its terminal tab too (`close_terminal`); with it off the tab stays. The idle time counts from the later of its last activity and when the hub first saw it running, so a freshly resumed Agent is not stopped at once. The hub keeps that clock in memory: its first list of a computer after it starts counts from each running Agent's own last activity, so a hub restart does not start the clock again; only an Agent that starts running after that counts from when it is seen. Besides the "Do not stop" list above, it is left running when its work state is blocked (on the user, another Agent, CI or a deploy) or has a wake due, and when it belongs to an open task, unless that task itself has had no update for three times the idle time (stalled or never accepted). Transcripts and launch state stay (the terminal too unless `close_ended_terminals` closed it); it is read-only from then on, and the user's Resume, or the assistant's explicit resume, brings it back.
 
-Closed tasks keep their prepared backend workspace for seven days after completion. The manager then checks
-hourly for idle, clean workspaces. It keeps the task branch and its commits. A dirty worktree, extra files in a
-container, a live session, an unavailable node, or an uncertain launch receipt keeps the checkout for a later pass.
-Reopening a task before cleanup starts cancels its eligibility.
+Closed tasks keep their managed workspaces for the configured retention period. A fresh installation uses 24 hours.
+An explicit older setting of zero keeps automatic cleanup off. The Manager checks for eligible closures hourly and
+can run a pass sooner when a task closes or its delivery is recorded (`assistant/managedworkspace/reclaim.go`).
+The pass considers closures since the policy was activated. Reopening before the Manager claims the workspace
+cancels its eligibility.
 
-**Closed tasks' own worktrees** (#23208, `assistant/closedtasks/closedtasks.go`, `node/worktree_reclaim.go`): a task with
-a new workspace that is not a backend workspace gets a plain checkout of its own, on the branch `task/<to-do id>`, in
-the node's checkouts folder, and nothing removed it after the task closed. With `assistant.closed_worktree_ttl_hours`
-in `manager.json` (off by default; for example `72`), the same hourly pass asks the computer of each folder an Agent of
-a task closed (done or cancelled) at least that many hours ago worked in to reclaim it (`worktree.reclaim`). A folder
-an Agent of an open to-do works in, or under, is never asked about. The node removes the worktree only when all of
-these hold, checked right before removal: it is the top of a linked worktree Persona made, on the task's own branch;
-`git status` is empty (nothing modified, staged or untracked; ignored files don't count) and no merge, rebase,
-cherry-pick, revert or bisect is under way; the worktree is not locked; every commit of HEAD is on a remote-tracking
-branch (a repository without remotes keeps its worktrees); no Agent runs in it and no process has its working
-directory in it (`lsof` on macOS, `/proc` on Linux; on other systems, or when the listing fails, it stays). Then
-`git worktree remove` without force (the branch stays, so `git worktree add` brings the checkout back) and
-`git worktree prune`. Every outcome is logged by the manager (`task <id>: reclaimed its worktree …` or `… kept for
-now: <reason>`) and the node (`worktree <path>: …`). A refusal that can change (changes, unpushed commits, a process)
-is asked again next hour; one that cannot (not the task's own worktree, a node without the method) is not asked again
-while the manager runs. A worktree on a branch the task was given explicitly is never reclaimed.
+The Node removes each checkout through Git without force. It checks the receipt, current HEAD and delivery evidence,
+the working files, and whether a session, terminal or process is still using the workspace. Branches and their
+object stores stay available after checkout removal. A checkout with only an old path and branch name has no Manager
+operation to claim. [Managed Git storage](../server/machines.md#managed-git-storage) shows the retained resources and
+offers an explicit preview and confirmation for eligible items.
 
 **`/exit` from the assistant**: `agent_send` with only `/exit` or `/quit` stops a running Agent as `session.stop` does (its tab stays, holding the shell) instead of typing it in; to an Agent that is not running it does nothing, so a stopped Agent is not resumed in a new tab only to quit there.
 
@@ -2452,6 +2442,8 @@ conflicts. Write-scope advisories use the current saved plan bindings for open t
 
 With the advanced manager setting `assistant.complete_agentless_todos` enabled (default `false`), the supervising conversation can complete its own memo without a confirmation card when no Agent is attached. A memo originating in that conversation and having no supervision ledger also qualifies. Another conversation, a planned task (with or without an attached Agent), every reopen, and health-space outbound confirmation keep their existing behavior. The setting is documented in `docs/operations/config.md` ("manager.json").
 
+**Reopening a closed to-do to resume its stopped Agent** (#23898). A supervising conversation (a direction lead or the main conversation) can reopen a done to-do it opened or supervises and resume that to-do's latest stopped Agent in the same session in one owner-confirmed step: either `agent_send` with `resume: true`, `resume_why`, and `todo_id`, or `todo_reopen` / `task_reopen` with `resume: true`, `resume_why`, optional `resume_session`, and `text`. Ownership, latest non-dismissed Agent matching, waiting-on-user, other open to-dos, stop cause, reachability, and compactability are all checked before any confirmation card is shown. Owner approval uses a single `todo_reopen` confirmation card that displays both the to-do reopen and the Agent resume reason and message; declining leaves the to-do closed and starts nothing. If the node's start fails with a known error, both the re-link and the reopen are rolled back; if the start outcome is unknown, both remain in place so supervision is preserved. Plain `agent_send(resume: true)` without `todo_id` and background supervisor auto-resume still require an open to-do and never silently reopen a closed to-do; starting a fresh replacement Agent on a closed to-do continues to use `task_plan` with `continues`.
+
 Persona keeps a to-do open while a linked, live Agent is monitoring, running work in the background, or waiting for a
 scheduled wake. The completion tool, closing reviews and automatic completion all check this work. A supervisor can
 add the requirement to the completion criteria and ask the Agent to wrap up. If the work is done but the owner must
@@ -2500,6 +2492,7 @@ Only the main conversation and the ones acting for it (the background supervisor
 - **Start a new one** or **Hand to an existing one**.
 - Context follows Inbox's hand-to-AI format: `<persona-context kind="context" title="待办 · <title>" url="">notes</persona-context>` (title means "To-do · <title>"), immediately followed by user's task instructions. The manager also returns the to-do's stored images in `assistant.todo_handoff`'s additive `images` field. The hub appends them to any client-supplied images for an existing Agent and includes them with a new Agent's prompt; it sends none with an empty start, whose first message later carries them instead. On the target machine the node decodes the bytes through the same image-save path as an ordinary message, so the Agent reads image content rather than a filename or a path on the upload machine. A `task_plan` start for the to-do carries the same `images` field in its `session.start` params. An unreadable image or the node's unsupported-image refusal fails the handoff instead of pretending the Agent saw it.
 - New session carries `todo_id`; message to existing session carries `todo_id` and `client_msg_id`.
+- **Finding an existing one** (web, #26217): a search field (`SearchField`, as the meeting's hand-off dialog) above the live Agents keeps the rows whose name, workspace, computer or folder hold every word typed, in any case, filtered locally. When the words hide the picked Agent the pick moves to the first match; when nothing matches the list says so, Send is off and the pick waits for the words to be cleared. Escape empties the field before it closes the dialog. The field takes the focus on a wide screen, not on a phone, where the keyboard would cover the rows.
 - **Launcher for a new one** (web, #4384): like New Agent, the choice starts on **Default: …** (Model settings › Agents as the hub's `default` names it; a start with no launcher, which the hub resolves) and lists every launcher the computer can start; a blocked one, or a default that runs one, says why. An older hub without `default` starts on the first launcher that can start, as before. **Manage launchers** under it (also under New Agent's launchers) closes the dialog and opens Settings › Model providers (`/settings?tab=models#settings-providers`), where launchers are added, hidden and restored. iOS hands over through New Agent itself.
 
 ### 4. Agents view integration
@@ -3102,9 +3095,9 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,
-    safely deletes `<repo_id>.git` and its metadata/lock under
+    safely deletes `<repo_id>.git` and its metadata under
     `~/.persona/repos/`, and reports `freed_bytes`.
-- **Manager persistence & opt-in periodic sync (`server/internal/assistant/repositorystore/repo_mirrors.go`, `server/internal/assistant/repo_mirrors.go`)**:
+- **Manager persistence & opt-in periodic sync (`server/internal/assistant/repositorystore/repo_mirrors.go`, `server/internal/assistant/repomirrors/repomirrors.go`)**:
   - Per-`(machine, repo_id)` mirror settings and sync status live in
     Manager-owned table `repo_mirrors` (migration
     `20261122172523_repo_mirrors.sql`, keeping Hub thin).
