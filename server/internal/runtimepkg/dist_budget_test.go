@@ -302,7 +302,21 @@ func TestDistBudget(t *testing.T) {
 	// Pi model listing and thinking-level switching in `integrations/pi/lib/pi.js` (#25768, landed before #25788)
 	// plus cutting over queued/exited assistant ACP workers on runtime.binary_update and avoiding old-binary respawn
 	// in recycleStale (`antigravity/lib/runtime.js`, #25794, +20 B) bring the measured total to 436,988 B.
-	const budget = 436_988
+	// Eliminating Antigravity `output.txt` sync `statSync` storms via deferred window-only async hydration and an
+	// independent bounded `extOutputSizeCache`, plus breaking multi-session >64 MiB / >256 MiB LRU cache thrashing
+	// with incremental tail-window delta cursors (`rollingTails`, `listedIncStates`, and `turn.exportCursor` in
+	// `antigravity/lib/{map,runtime,desktop}.js`) adds 16,242 B (436,988 B -> 453,230 B, measured with Go 1.27.1).
+	// Clearing cached usage windows on account switch and discarding stale-account usage responses in
+	// `antigravity/lib/runtime.js` (#25962) adds 185 B (453,230 B -> 453,415 B).
+	// Unwrapping Antigravity lazy-loaded `call_mcp_tool` / `default_api:call_mcp_tool` and folded `persona_call` /
+	// `persona_tool_call` calls for exact `ServerName === "persona"` with fail-closed Inbox/Guest auto-allow gates,
+	// prototype/own-property guards, envelope-smuggling checks, and dual-name/dual-container conflict handling
+	// (`antigravity/lib/{map,inbox-policy}.js`, #26003) adds 1,209 B (453,415 B -> 454,624 B, measured with Go 1.27.1).
+	// Auto-allowing attested Antigravity Inbox reads/greps of a session's own `.system_generated/steps/<N>/` outputs
+	// and media via `allow_once` only (`isInboxOwnStepsReadAllowed` with fail-closed structured-name, prototype/own-prop,
+	// non-read-key, expanded path-key, absolute/trimmed path, and strict field/location checks in
+	// `antigravity/lib/{inbox-policy,runtime}.js`) adds 1,007 B (454,624 B -> 455,631 B, measured with Go 1.27.1).
+	const budget = 455_631
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
