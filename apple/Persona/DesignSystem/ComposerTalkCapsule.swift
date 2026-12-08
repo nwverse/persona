@@ -20,6 +20,9 @@ nonisolated extension Theme {
         static let waveWidth: CGFloat = 72
         /// Maximum visible lines in the floating real-time speech-to-text preview bubble.
         static let previewMaxLines = 3
+        /// The floating preview's anchor frame on the bar's top edge (`ComposerTalkHoldFloatingOverlay`): a zero-height
+        /// frame the stack's bottom rests on, so the bubble and release targets rise above the bar.
+        static let overlayAnchorHeight: CGFloat = 0
         /// Scale emphasis on the hovered cancel or edit pill above the bar.
         static let targetScale: CGFloat = 1.08
         /// Active capsule border strength in the current zone's ink.
@@ -875,7 +878,7 @@ struct ComposerTalkHoldFloatingOverlay: View {
                     // A zero-height frame on the bar's top edge with the stack's bottom on it, so the stack rises above
                     // the bar. An alignment guide on the stack (`d[.bottom]`) was not honored here: the bubble and the
                     // targets were drawn over the bar, hiding its wave and status.
-                    .frame(height: 0, alignment: .bottom)
+                    .frame(height: Theme.TalkCapsule.overlayAnchorHeight, alignment: .bottom)
                     .offset(y: -Theme.Space.m)
                     .transition(.opacity)
                 }
