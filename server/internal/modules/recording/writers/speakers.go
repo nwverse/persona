@@ -202,6 +202,9 @@ func (e *engine) EditSpeakers(rawID string, rev int64, ops []SpeakerEditOp, owne
 				return err
 			}
 		}
+		if err := e.wakeDayRecapNotes(r); err != nil {
+			return err
+		}
 		changed = true
 		undo = out.Undo
 		if undo == nil {
@@ -294,6 +297,9 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		}
 		if prevTurnsFile != nil && prevTurnsFile.Run == req.Run {
 			if prevTurnsFile.RunDigest == reqDigest {
+				if err := e.wakeDayRecapNotes(r); err != nil {
+					return err
+				}
 				return nil // idempotent retry of the exact same run and body
 			}
 			return ErrOpIDReused
@@ -374,6 +380,9 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			return err
 		}
 		if _, err := e.rerenderMinutesLocked(r, &m, &turnsFile, hub.EffectiveTiming(), false); err != nil {
+			return err
+		}
+		if err := e.wakeDayRecapNotes(r); err != nil {
 			return err
 		}
 		changed = true

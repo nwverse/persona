@@ -566,6 +566,17 @@ func (s *store) retryRecapNotes(id string) error {
 	return s.putRecapNotes(id, n)
 }
 
+// wakeDayRecapNotes makes the next recap round reconsider a day recording's chunks after its speaker context
+// changed. RecapNotedText is the text revision whose chunks have notes; 0 is below every day's TextRev. The caller
+// holds recMu. Meetings are untouched.
+func (e *engine) wakeDayRecapNotes(r *Recording) error {
+	if r == nil || r.Kind != RecordingDay {
+		return nil
+	}
+	r.RecapNotedText = 0
+	return e.Store.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false)
+}
+
 // updateRecapNotes changes recording id's notes with fn and writes them, keeping only the chunks of keep (the
 // recording's chunks now), only while it still has base and is neither deleted nor trimmed (errRecapStale
 // otherwise); the notes as written.
