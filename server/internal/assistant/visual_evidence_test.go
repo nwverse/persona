@@ -1501,7 +1501,11 @@ func todoImageDecisionAsk() acceptAsk {
 func TestDecisionTodoImagesUploadAndRender(t *testing.T) {
 	needsLarkLayer(t)
 	png := visualTestPNG(t)
-	s, f, todo, posts, _ := conclusionService(t, true)
+	st := &todoImageReadStore{memRepoStore: newMemRepoStore(), images: map[string][]byte{}}
+	for i := 0; i < visualEvidenceMaxScreenshots+2; i++ {
+		st.images["todo-img-"+string(rune('a'+i))] = png
+	}
+	s, f, todo, posts, _ := conclusionServiceOn(t, st, true)
 	attachTodoImages(s, todo.ID, png, visualEvidenceMaxScreenshots+2)
 
 	var uploads atomic.Int32
@@ -1661,8 +1665,14 @@ func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
 	png := visualTestPNG(t)
 	s, _, todo, _, _ := conclusionService(t, true)
 	attachTodoImages(s, todo.ID, png, 1)
+	s.todos.mu.Lock()
+	s.todos.todos[todo.ID].Images[0].Name = "/home/owner/private/capture.png"
+	s.todos.mu.Unlock()
 	a := todoImageDecisionAsk()
 	s.prepareDecisionTodoImages(todoNow(s, todo.ID), &a)
+	if got := a.VisualEvidence.Screenshots[0].Label; got != "capture.png" {
+		t.Fatalf("to-do image label = %q, want its basename only", got)
+	}
 	view := a.VisualEvidence.ToTodoView()
 	if view != nil {
 		t.Fatalf("to-do-only images must stay in Todo.images, got visual_evidence %+v", view)

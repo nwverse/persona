@@ -205,14 +205,11 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 				case "collapsible_panel":
 					panelIdx = i
 					panelEls, _ := el["elements"].([]any)
-					hasImg := false
-					for _, rawPE := range panelEls {
-						if pm, _ := rawPE.(map[string]any); pm["tag"] == "img" {
-							hasImg = true
-						}
-					}
-					if expanded, ok := el["expanded"].(bool); !ok || expanded != hasImg {
-						t.Errorf("collapsible_panel expanded = %v, want %v for an image group (text details stay collapsed)", el["expanded"], hasImg)
+					titleObj, _ := el["header"].(map[string]any)["title"].(map[string]any)
+					title, _ := titleObj["content"].(string)
+					isShots := title == "Visual captures" || title == "可视化截图" || title == "スクリーンショット"
+					if expanded, ok := el["expanded"].(bool); !ok || expanded != isShots {
+						t.Errorf("collapsible_panel %q expanded = %v, want %v (only the standalone screenshot group is open)", title, el["expanded"], isShots)
 					}
 					for _, pe := range panelEls {
 						pm, _ := pe.(map[string]any)

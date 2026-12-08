@@ -614,13 +614,9 @@ func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expec
 		hdr, _ := el["header"].(map[string]any)
 		titleObj, _ := hdr["title"].(map[string]any)
 		hdrTitle, _ := titleObj["content"].(string)
-		panelEls, _ := el["elements"].([]any)
-		hasImg := slices.ContainsFunc(panelEls, func(raw any) bool {
-			m, _ := raw.(map[string]any)
-			return m["tag"] == "img"
-		})
-		// Screenshots get their own open group; text details stay collapsed.
-		isShots := hasImg || strings.Contains(hdrTitle, "Visual captures") || strings.Contains(hdrTitle, "可视化截图") || strings.Contains(hdrTitle, "スクリーンショット")
+		// The standalone screenshot group is open; a budget-driven fallback can keep images in
+		// the collapsed details panel, whose title is the details title instead.
+		isShots := hdrTitle == "Visual captures" || hdrTitle == "可视化截图" || hdrTitle == "スクリーンショット"
 		if exp, ok := el["expanded"].(bool); !ok || exp != isShots {
 			t.Errorf("collapsible_panel %q expanded = %v, want %v", hdrTitle, el["expanded"], isShots)
 		}
