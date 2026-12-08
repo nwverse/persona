@@ -500,13 +500,11 @@ func (tb *treeBuild) resolveDirectDirectionID(t listedTodo, directions map[strin
 	return ""
 }
 
-// resolveEffectiveDirections uses persisted ownership. The older attribution rules below apply
-// only to rows created before direction was explicitly stored:
-//  1. Explicit direction_id (trimmed; never overridden).
-//  2. The supervisor's direction (when present in directions).
-//  3. origin (when present in directions).
-//  4. part_of ancestor chain inheritance (nearest ancestor with a resolved direction).
-//  5. Unanimous subtree child fallback for undirected umbrella parents: if all directed descendants
+// resolveEffectiveDirections uses persisted ownership. The older attribution rules below apply only to rows created
+// before direction was explicitly stored:  1. Explicit direction_id (trimmed; never overridden).  2. The supervisor's
+// direction (when present in directions).  3. origin (when present in directions).  4. part_of ancestor chain
+// inheritance (nearest ancestor with a resolved direction).  5. Unanimous subtree child fallback for undirected
+// umbrella parents: if all directed descendants
 //     agree on one single direction in directions, inherit it for the parent and propagate to any
 //     undirected siblings under that parent.
 func (tb *treeBuild) resolveEffectiveDirections(items []listedTodo, directions map[string]string) map[string]string {

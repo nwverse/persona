@@ -207,14 +207,12 @@ func (s *Service) prepareBackendWorkspace(ctx context.Context, id, op string, re
 	return st.SaveTaskWorkspaceResult(saveCtx, id, r.OperationID, r.Revision, result)
 }
 
-// retireFailedBackendWorkspace reports whether a new operation for this to-do
-// should first cancel the failed head operation. Until it is cancelled, the
-// failed head refuses every operation with different input (operation_conflict),
-// so a re-dispatch after any failed preparation failed again until someone
-// cancelled the old operation by hand. Cancelling hands the Node's receipt to the
-// new operation, which then reuses or replaces what the failed one left behind.
-// A head with the same input is retried as is, and a head still in use, being
-// cleaned up, or on another computer is left to the existing refusals.
+// retireFailedBackendWorkspace reports whether a new operation for this to-do should first cancel the failed head
+// operation. Until it is cancelled, the failed head refuses every operation with different input (operation_conflict),
+// so a re-dispatch after any failed preparation failed again until someone cancelled the old operation by hand.
+// Cancelling hands the Node's receipt to the new operation, which then reuses or replaces what the failed one left
+// behind. A head with the same input is retried as is, and a head still in use, being cleaned up, or on another
+// computer is left to the existing refusals.
 func (s *Service) retireFailedBackendWorkspace(ctx context.Context, st taskWorkspaceStore, id, op string, current *taskworkspace.Record, plan *workspacenaming.Plan) (bool, error) {
 	if len(current.Uses) > 0 || current.Cleanup != nil || current.Plan.Source.Manager != s.managerIdentity() ||
 		current.Plan.Source.MachineID != plan.Source.MachineID || current.InputDigest == taskworkspace.InputKey(*plan) {
