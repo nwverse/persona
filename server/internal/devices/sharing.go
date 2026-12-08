@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -31,12 +32,39 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const sharePolicyVersion = 1
 const sharePageBudget = 512 << 10
+
+const (
+	shareOpenAtStart  = "start"
+	shareOpenAtLatest = "latest"
+)
+
+func normalizeShareOpenAt(raw string) string {
+	if raw == shareOpenAtLatest {
+		return shareOpenAtLatest
+	}
+	return shareOpenAtStart
+}
+
+func parseShareOpenAt(raw string, required bool) (string, error) {
+	switch raw {
+	case "":
+		if required {
+			return "", shareFault{400, "invalid_request"}
+		}
+		return shareOpenAtStart, nil
+	case shareOpenAtStart, shareOpenAtLatest:
+		return raw, nil
+	default:
+		return "", shareFault{400, "invalid_request"}
+	}
+}
 
 type shareFault struct {
 	status int
@@ -58,6 +86,31 @@ func shareJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		return shareFault{400, "invalid_request"}
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return shareFault{400, "invalid_request"}
+	}
+	return nil
+}
+func shareEmptyJSON(w http.ResponseWriter, r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+	if err != nil {
+		return shareFault{400, "invalid_request"}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		return shareFault{400, "invalid_request"}
+	}
+	var empty struct{}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&empty); err != nil {
 		return shareFault{400, "invalid_request"}
 	}
 	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
@@ -122,6 +175,7 @@ type shareSnapshot struct {
 type shareMetadata struct {
 	ID             string `json:"share_id"`
 	Title          string `json:"title,omitempty"`
+	OpenAt         string `json:"open_at,omitempty"`
 	Revision       int64  `json:"revision"`
 	ContentVersion int64  `json:"content_version"`
 	Selection      struct {
@@ -136,6 +190,7 @@ type shareMetadata struct {
 	Status      string    `json:"status"`
 	Publication string    `json:"publication_status"`
 	Pause       *string   `json:"pause_reason"`
+	PublicURL   string    `json:"public_url,omitempty"`
 }
 type sealedShare struct {
 	TargetKind         string `json:"target_kind,omitempty"`
@@ -237,6 +292,7 @@ type sharePolicy struct {
 	Selection       *devicewire.ShareSelection `json:"selection,omitempty"`
 	Future          *bool                      `json:"include_future,omitempty"`
 	Tools           *bool                      `json:"show_tools,omitempty"`
+	OpenAt          *string                    `json:"open_at,omitempty"`
 	Days            int                        `json:"expires_in_days,omitempty"`
 	Expires         *time.Time                 `json:"expires_at,omitempty"`
 }
@@ -257,6 +313,7 @@ type sharePreview struct {
 type shareCursor struct {
 	Resource, Version string
 	Ordinal           int
+	Order             string `json:"order,omitempty"`
 }
 
 func (d *Devices) shareDB() *db.DB { s, _ := d.opts.Store.(*db.DB); return s }
@@ -270,6 +327,64 @@ func (d *Devices) sharingOrigin() (string, []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.cfg.SharePublicOrigin, append([]byte(nil), d.cfg.ShareRoutingHandle...)
+}
+
+func (d *Devices) shareSecretBox() *secretkey.Box {
+	d.shareSecretOnce.Do(func() {
+		d.shareSecret = secretkey.NewWithFallback(d.opts.SecretKey)
+	})
+	return d.shareSecret
+}
+
+func (d *Devices) sealShareToken(token string) (string, error) {
+	return d.shareSecretBox().Seal(token)
+}
+
+func (d *Devices) openShareToken(sealed string) (string, error) {
+	if sealed == "" {
+		return "", nil
+	}
+	return d.shareSecretBox().Open(sealed)
+}
+
+func (d *Devices) mintShareToken(handle []byte) (string, error) {
+	raw := make([]byte, 48)
+	copy(raw, handle)
+	if _, err := rand.Read(raw[16:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// recoverShareURL decrypts the owner's stored capability token for an active,
+// unexpired share and reconstructs the public URL. Revoked, expired, legacy
+// hash-only, or unverified rows return "".
+func (d *Devices) recoverShareURL(row db.ShareRow, meta shareMetadata) string {
+	if meta.Status != "active" || !meta.Expires.After(time.Now()) || !row.Active || row.TokenSealed == "" {
+		return ""
+	}
+	origin, handle := d.sharingOrigin()
+	if origin == "" || len(handle) != 16 {
+		return ""
+	}
+	token, err := d.openShareToken(row.TokenSealed)
+	if err != nil || token == "" {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(raw) != 48 || base64.RawURLEncoding.EncodeToString(raw) != token || !bytes.Equal(raw[:16], handle) {
+		return ""
+	}
+	h := shareHash([]byte(token))
+	if h != row.Hash && (row.SecondaryHash == "" || h != row.SecondaryHash) {
+		return ""
+	}
+	return origin + "/share/" + token
+}
+
+func (d *Devices) withOwnerURL(row db.ShareRow, meta shareMetadata) shareMetadata {
+	meta.PublicURL = d.recoverShareURL(row, meta)
+	return meta
 }
 func (d *Devices) isDerivedMachine(machine string) bool {
 	m := d.machineByID(machine)
@@ -468,19 +583,18 @@ func (d *Devices) projectShare(ctx context.Context, o db.SessionShareOwnership, 
 		}
 		return p, classifyShareProjectionReason(p.Reason)
 	}
-	receipts, err := d.shareDB().ShareSubmissions(ctx, o.Machine, o.SessionID, p.Frontier.Incarnation)
-	if err != nil {
-		return p, err
-	}
-	if len(receipts) > 10000 {
-		return p, shareFail("source_limit")
-	}
-	for _, r := range receipts {
-		p.Frontier.SubmissionSequence = max(p.Frontier.SubmissionSequence, r.Sequence)
-		if r.State == "delivered" {
-			p.Messages = append(p.Messages, devicewire.ShareProjectionMessage{Submission: true, Identity: shareHash([]byte("submission:" + r.ID)), FirstSeen: r.Sequence, Timestamp: r.Created, Message: devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleUser, Text: r.Text}})
+	var receipts []db.ShareSubmissionReceipt
+	if o.Subject != "" {
+		var err error
+		receipts, err = d.shareDB().ShareSubmissions(ctx, o.Machine, o.SessionID, p.Frontier.Incarnation)
+		if err != nil {
+			return p, err
+		}
+		if len(receipts) > 10000 {
+			return p, shareFail("source_limit")
 		}
 	}
+	deduplicateShareReceipts(&p, receipts)
 	// Receipt-backed input must be interleaved with replies, not appended after
 	// the entire conversation. Missing source times retain the adapter's order;
 	// timestamps affect display ordering only, never provenance or future scope.
@@ -499,6 +613,84 @@ func (d *Devices) projectShare(ctx context.Context, o db.SessionShareOwnership, 
 	}
 	return p, nil
 }
+
+func deduplicateShareReceipts(p *devicewire.ShareProjection, receipts []db.ShareSubmissionReceipt) {
+	// Match each delivered Persona submission receipt to at most one native
+	// runtime user message with the same sanitized text and compatible timestamp
+	// so Persona-sent inputs appear once rather than duplicating the runtime's
+	// own user record.
+	matchedNative := map[int]bool{}
+	for _, r := range receipts {
+		p.Frontier.SubmissionSequence = max(p.Frontier.SubmissionSequence, r.Sequence)
+		if r.State != "delivered" {
+			continue
+		}
+		receiptText := strings.TrimSpace(r.Text)
+		if receiptText == "" {
+			continue
+		}
+		for i, m := range p.Messages {
+			if matchedNative[i] || m.Submission || m.Message.Role != devicewire.PublicShareRoleUser {
+				continue
+			}
+			if strings.TrimSpace(m.Message.Text) != receiptText {
+				continue
+			}
+			if !m.Timestamp.IsZero() && !r.Created.IsZero() {
+				delta := m.Timestamp.Sub(r.Created)
+				if delta < -5*time.Second || delta > 2*time.Minute {
+					continue
+				}
+			}
+			matchedNative[i] = true
+			break
+		}
+	}
+	if len(matchedNative) > 0 {
+		kept := make([]devicewire.ShareProjectionMessage, 0, len(p.Messages)-len(matchedNative)+len(receipts))
+		for i, m := range p.Messages {
+			if !matchedNative[i] {
+				kept = append(kept, m)
+			}
+		}
+		p.Messages = kept
+	}
+	for _, r := range receipts {
+		if r.State == "delivered" {
+			p.Messages = append(p.Messages, devicewire.ShareProjectionMessage{
+				Submission: true,
+				Identity:   shareHash([]byte("submission:" + r.ID)),
+				FirstSeen:  r.Sequence,
+				Timestamp:  r.Created,
+				Message: devicewire.PublicShareMessage{
+					Role: devicewire.PublicShareRoleUser,
+					Text: r.Text,
+				},
+			})
+		}
+	}
+}
+func assignShareMessageIDs(messages []devicewire.ShareProjectionMessage) {
+	for i := range messages {
+		messages[i].Message.ID = devicewire.PublicShareMessageID(rand.Text())
+	}
+}
+
+// shareProjectionContentHash hashes a projection while ignoring manager-assigned
+// per-snapshot Message.IDs so confirm paths can compare a fresh projection against
+// a stored inspection snapshot.
+func shareProjectionContentHash(p devicewire.ShareProjection) string {
+	if len(p.Messages) > 0 {
+		msgs := make([]devicewire.ShareProjectionMessage, len(p.Messages))
+		for i, m := range p.Messages {
+			m.Message.ID = ""
+			msgs[i] = m
+		}
+		p.Messages = msgs
+	}
+	return shareValueHash(p)
+}
+
 func (d *Devices) newSnapshot(ctx context.Context, machine, session string) (shareSnapshot, error) {
 	o, err := d.owned(ctx, machine, session)
 	if err != nil {
@@ -510,8 +702,18 @@ func (d *Devices) newSnapshot(ctx context.Context, machine, session string) (sha
 			if d.isDerivedMachine(machine) {
 				return shareSnapshot{}, shareFail("mesh_machine_unsupported")
 			}
+			if devicewire.CallerOf(ctx).SingleOwnerSelfClaim {
+				bound, bindErr := d.autoBindSingleOwner(ctx, machine, session)
+				if bindErr != nil {
+					return shareSnapshot{}, bindErr
+				}
+				o = bound
+				err = nil
+			}
 		}
-		return shareSnapshot{}, err
+		if err != nil {
+			return shareSnapshot{}, err
+		}
 	}
 	if d.isAssistantSession(machine, session) {
 		return shareSnapshot{}, shareFail("source_unsupported")
@@ -527,9 +729,7 @@ func (d *Devices) newSnapshot(ctx context.Context, machine, session string) (sha
 	if len(p.Messages) == 0 {
 		return shareSnapshot{}, shareFail("source_incomplete")
 	}
-	for i := range p.Messages {
-		p.Messages[i].Message.ID = devicewire.PublicShareMessageID(rand.Text())
-	}
+	assignShareMessageIDs(p.Messages)
 	s := shareSnapshot{Machine: machine, Session: session, Owner: o, Authority: a, Projection: p, Expires: time.Now().UTC().Add(5 * time.Minute)}
 	s.Version = shareValueHash(s)
 	return s, nil
@@ -607,10 +807,94 @@ func pageLimit(r *http.Request) (int, error) {
 	}
 	return n, nil
 }
+func shareRecentSnippet(raw string, maxRunes int) string {
+	return sanitizeShareText(raw, maxRunes)
+}
+
+func shareMessageSummary(msgs []devicewire.ShareProjectionMessage) (firstAt, lastAt *time.Time, recent []map[string]any) {
+	for _, m := range msgs {
+		if m.Timestamp.IsZero() {
+			continue
+		}
+		ts := m.Timestamp.UTC()
+		if firstAt == nil || ts.Before(*firstAt) {
+			t := ts
+			firstAt = &t
+		}
+		if lastAt == nil || ts.After(*lastAt) {
+			t := ts
+			lastAt = &t
+		}
+	}
+	const recentLimit = 3
+	start := 0
+	if len(msgs) > recentLimit {
+		start = len(msgs) - recentLimit
+	}
+	recent = make([]map[string]any, 0, len(msgs)-start)
+	for _, m := range msgs[start:] {
+		recent = append(recent, map[string]any{
+			"message_id": string(m.Message.ID),
+			"role":       m.Message.Role,
+			"text":       shareRecentSnippet(m.Message.Text, 240),
+			"selectable": true,
+		})
+	}
+	return firstAt, lastAt, recent
+}
+
 func sharePage(t *db.ShareTx, r *http.Request, actor, resource, version string, messages []devicewire.PublicShareMessage) ([]devicewire.PublicShareMessage, *string, error) {
 	limit, err := pageLimit(r)
 	if err != nil {
 		return nil, nil, err
+	}
+	order := r.URL.Query().Get("order")
+	switch order {
+	case "", "asc":
+		order = "asc"
+	case "desc":
+	default:
+		return nil, nil, shareFault{400, "invalid_request"}
+	}
+	if order == "desc" {
+		end := len(messages)
+		if id := r.URL.Query().Get("cursor"); id != "" {
+			var c shareCursor
+			if err := t.Object(id, "cursor", actor, &c); err != nil {
+				return nil, nil, shareFail("share_changed")
+			}
+			if c.Resource != resource || c.Version != version || c.Order != "desc" {
+				return nil, nil, shareFail("share_changed")
+			}
+			end = c.Ordinal
+		}
+		if end < 0 || end > len(messages) {
+			return nil, nil, shareFail("share_changed")
+		}
+		bytes := 256
+		start := end
+		for start > 0 && (end-start) < limit {
+			raw, _ := json.Marshal(messages[start-1])
+			if len(raw) > sharePageBudget-1024 {
+				return nil, nil, shareFail("source_limit")
+			}
+			if bytes+len(raw) > sharePageBudget-1024 {
+				break
+			}
+			bytes += len(raw)
+			start--
+		}
+		page := make([]devicewire.PublicShareMessage, 0, end-start)
+		page = append(page, messages[start:end]...)
+		var next *string
+		if start > 0 {
+			id := shareHash([]byte(actor + "/" + resource + "/" + version + "/desc/" + strconv.Itoa(start)))
+			if err := t.PutObject(id, "cursor", actor, time.Now().Add(5*time.Minute), shareCursor{Resource: resource, Version: version, Ordinal: start, Order: "desc"}); err != nil {
+				return nil, nil, err
+			}
+			next = &id
+		}
+		return page, next, nil
 	}
 	offset := 0
 	if id := r.URL.Query().Get("cursor"); id != "" {
@@ -618,7 +902,7 @@ func sharePage(t *db.ShareTx, r *http.Request, actor, resource, version string, 
 		if err := t.Object(id, "cursor", actor, &c); err != nil {
 			return nil, nil, shareFail("share_changed")
 		}
-		if c.Resource != resource || c.Version != version {
+		if c.Resource != resource || c.Version != version || (c.Order != "" && c.Order != "asc") {
 			return nil, nil, shareFail("share_changed")
 		}
 		offset = c.Ordinal
@@ -644,12 +928,329 @@ func sharePage(t *db.ShareTx, r *http.Request, actor, resource, version string, 
 	var next *string
 	if end < len(messages) {
 		id := shareHash([]byte(actor + "/" + resource + "/" + version + "/" + strconv.Itoa(end)))
-		if err := t.PutObject(id, "cursor", actor, time.Now().Add(5*time.Minute), shareCursor{resource, version, end}); err != nil {
+		if err := t.PutObject(id, "cursor", actor, time.Now().Add(5*time.Minute), shareCursor{Resource: resource, Version: version, Ordinal: end}); err != nil {
 			return nil, nil, err
 		}
 		next = &id
 	}
 	return page, next, nil
+}
+
+type publicSharePageResult struct {
+	Messages     []devicewire.PublicShareMessage
+	NextCursor   *string
+	BeforeCursor *string
+	AfterCursor  *string
+	HasOlder     bool
+	HasNewer     bool
+	Windowed     bool
+}
+
+func publicShareCursorMAC(actor, resource string, rev, cver int64, ordinal int) string {
+	return shareHash([]byte(fmt.Sprintf("pubcur:%s/%s/%d/%d/%d", actor, resource, rev, cver, ordinal)))[:24]
+}
+
+func encodePublicShareCursor(actor, resource string, rev, cver int64, ordinal int) string {
+	mac := publicShareCursorMAC(actor, resource, rev, cver, ordinal)
+	payload := fmt.Sprintf("v1:%d:%d:%d:%s", rev, cver, ordinal, mac)
+	return base64.RawURLEncoding.EncodeToString([]byte(payload))
+}
+
+func decodePublicShareCursor(raw, actor, resource string, currentRev, currentCver int64) (int, error) {
+	if raw == "" || len(raw) > 256 {
+		return 0, shareFault{400, "invalid_request"}
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, shareFault{400, "invalid_request"}
+	}
+	parts := strings.Split(string(decoded), ":")
+	if len(parts) != 5 || parts[0] != "v1" {
+		return 0, shareFault{400, "invalid_request"}
+	}
+	rev, err1 := strconv.ParseInt(parts[1], 10, 64)
+	cver, err2 := strconv.ParseInt(parts[2], 10, 64)
+	ordinal, err3 := strconv.Atoi(parts[3])
+	if err1 != nil || err2 != nil || err3 != nil || rev < 1 || cver < 1 || ordinal < 0 {
+		return 0, shareFault{400, "invalid_request"}
+	}
+	wantMAC := publicShareCursorMAC(actor, resource, rev, cver, ordinal)
+	if subtle.ConstantTimeCompare([]byte(parts[4]), []byte(wantMAC)) != 1 {
+		return 0, shareFault{400, "invalid_request"}
+	}
+	if rev != currentRev || cver != currentCver {
+		return 0, shareFail("share_changed")
+	}
+	return ordinal, nil
+}
+
+// publicSharePage supports both legacy forward pagination (no windowed params or ?cursor=)
+// and bidirectional chat-view pagination (?from=default|start|latest, ?before=, ?after=, ?around=).
+func publicSharePage(
+	t *db.ShareTx,
+	r *http.Request,
+	actor, resource string,
+	rev, cver int64,
+	openAt string,
+	messages []devicewire.PublicShareMessage,
+) (publicSharePageResult, error) {
+	q := r.URL.Query()
+	hasCursor := q.Has("cursor")
+	hasFrom := q.Has("from")
+	hasBefore := q.Has("before")
+	hasAfter := q.Has("after")
+	hasAround := q.Has("around")
+
+	modeCount := 0
+	for _, present := range []bool{hasCursor, hasFrom, hasBefore, hasAfter, hasAround} {
+		if present {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		return publicSharePageResult{}, shareFault{400, "invalid_request"}
+	}
+	if !hasFrom && !hasBefore && !hasAfter && !hasAround {
+		version := strconv.FormatInt(rev, 10) + "/" + strconv.FormatInt(cver, 10)
+		page, next, err := sharePage(t, r, actor, resource, version, messages)
+		if err != nil {
+			return publicSharePageResult{}, err
+		}
+		return publicSharePageResult{
+			Messages:   page,
+			NextCursor: next,
+			HasNewer:   next != nil,
+		}, nil
+	}
+
+	limit, err := pageLimit(r)
+	if err != nil {
+		return publicSharePageResult{}, err
+	}
+	const maxBytes = sharePageBudget - 1024
+	const envelopeBytes = 256
+	msgBytes := func(i int) (int, error) {
+		raw, _ := json.Marshal(messages[i])
+		if len(raw) > maxBytes-envelopeBytes {
+			return 0, shareFail("source_limit")
+		}
+		return len(raw), nil
+	}
+	sliceForward := func(start int) (int, int, error) {
+		bytes := envelopeBytes
+		end := start
+		for end < len(messages) && end-start < limit {
+			n, err := msgBytes(end)
+			if err != nil {
+				return 0, 0, err
+			}
+			if bytes+n > maxBytes {
+				break
+			}
+			bytes += n
+			end++
+		}
+		return start, end, nil
+	}
+	sliceBackward := func(end int) (int, int, error) {
+		bytes := envelopeBytes
+		start := end
+		for start > 0 && end-start < limit {
+			n, err := msgBytes(start - 1)
+			if err != nil {
+				return 0, 0, err
+			}
+			if bytes+n > maxBytes {
+				break
+			}
+			bytes += n
+			start--
+		}
+		return start, end, nil
+	}
+	sliceAround := func(idx int) (int, int, error) {
+		n, err := msgBytes(idx)
+		if err != nil {
+			return 0, 0, err
+		}
+		bytes := envelopeBytes + n
+		lo, hi := idx, idx+1
+		preferBefore := true
+		tryBefore := func() (bool, error) {
+			if lo <= 0 {
+				return false, nil
+			}
+			sz, err := msgBytes(lo - 1)
+			if err != nil {
+				return false, err
+			}
+			if bytes+sz > maxBytes {
+				return false, nil
+			}
+			bytes += sz
+			lo--
+			return true, nil
+		}
+		tryAfter := func() (bool, error) {
+			if hi >= len(messages) {
+				return false, nil
+			}
+			sz, err := msgBytes(hi)
+			if err != nil {
+				return false, err
+			}
+			if bytes+sz > maxBytes {
+				return false, nil
+			}
+			bytes += sz
+			hi++
+			return true, nil
+		}
+		for hi-lo < limit {
+			var added bool
+			var err error
+			if preferBefore {
+				added, err = tryBefore()
+				if err != nil {
+					return 0, 0, err
+				}
+				if !added {
+					added, err = tryAfter()
+				}
+			} else {
+				added, err = tryAfter()
+				if err != nil {
+					return 0, 0, err
+				}
+				if !added {
+					added, err = tryBefore()
+				}
+			}
+			if err != nil {
+				return 0, 0, err
+			}
+			if !added {
+				break
+			}
+			preferBefore = !preferBefore
+		}
+		return lo, hi, nil
+	}
+
+	var lo, hi int
+	switch {
+	case hasFrom:
+		from := q.Get("from")
+		switch from {
+		case "default":
+			from = normalizeShareOpenAt(openAt)
+		case shareOpenAtStart, shareOpenAtLatest:
+		default:
+			return publicSharePageResult{}, shareFault{400, "invalid_request"}
+		}
+		if from == shareOpenAtLatest {
+			lo, hi, err = sliceBackward(len(messages))
+		} else {
+			lo, hi, err = sliceForward(0)
+		}
+	case hasBefore:
+		ordinal, decErr := decodePublicShareCursor(q.Get("before"), actor, resource, rev, cver)
+		if decErr != nil {
+			return publicSharePageResult{}, decErr
+		}
+		if ordinal < 1 || ordinal > len(messages) {
+			return publicSharePageResult{}, shareFault{400, "invalid_request"}
+		}
+		lo, hi, err = sliceBackward(ordinal)
+	case hasAfter:
+		ordinal, decErr := decodePublicShareCursor(q.Get("after"), actor, resource, rev, cver)
+		if decErr != nil {
+			return publicSharePageResult{}, decErr
+		}
+		if ordinal < 0 || ordinal >= len(messages) {
+			return publicSharePageResult{}, shareFault{400, "invalid_request"}
+		}
+		lo, hi, err = sliceForward(ordinal)
+	case hasAround:
+		targetID := q.Get("around")
+		if targetID == "" || len(targetID) > 256 {
+			return publicSharePageResult{}, shareFault{400, "invalid_request"}
+		}
+		idx := -1
+		for i := range messages {
+			if string(messages[i].ID) == targetID {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			lo, hi, err = sliceAround(idx)
+		} else if normalizeShareOpenAt(openAt) == shareOpenAtLatest {
+			lo, hi, err = sliceBackward(len(messages))
+		} else {
+			lo, hi, err = sliceForward(0)
+		}
+	}
+	if err != nil {
+		return publicSharePageResult{}, err
+	}
+
+	page := make([]devicewire.PublicShareMessage, hi-lo)
+	copy(page, messages[lo:hi])
+	res := publicSharePageResult{
+		Messages: page,
+		HasOlder: lo > 0,
+		HasNewer: hi < len(messages),
+		Windowed: true,
+	}
+	if lo > 0 {
+		c := encodePublicShareCursor(actor, resource, rev, cver, lo)
+		res.BeforeCursor = &c
+	}
+	if hi < len(messages) {
+		c := encodePublicShareCursor(actor, resource, rev, cver, hi)
+		res.AfterCursor = &c
+	}
+	return res, nil
+}
+
+func buildPublicShareResponse(s sealedShare, res publicSharePageResult, total int) map[string]any {
+	title, agent, agentLabel, model := sharePublicMetadata(s)
+	poll := 30
+	if s.Meta.Publication == "live" {
+		poll = 15
+	}
+	out := map[string]any{
+		"revision":           s.Meta.Revision,
+		"content_version":    s.Meta.ContentVersion,
+		"created_at":         s.Meta.Created,
+		"expires_at":         s.Meta.Expires,
+		"total_messages":     total,
+		"open_at":            normalizeShareOpenAt(s.Meta.OpenAt),
+		"publication_status": s.Meta.Publication,
+		"poll_after_seconds": poll,
+		"messages":           res.Messages,
+		"next_cursor":        res.NextCursor,
+	}
+	if res.Windowed {
+		out["before_cursor"] = res.BeforeCursor
+		out["after_cursor"] = res.AfterCursor
+		out["has_older"] = res.HasOlder
+		out["has_newer"] = res.HasNewer
+	}
+	if title != "" {
+		out["title"] = title
+	}
+	if agent != "" {
+		out["agent"] = agent
+	}
+	if agentLabel != "" {
+		out["agent_label"] = agentLabel
+	}
+	if model != "" {
+		out["model"] = model
+	}
+	return out
 }
 func loadSealed(t *db.ShareTx, id string) (db.ShareRow, sealedShare, error) {
 	r, err := t.Share(id)
@@ -664,6 +1265,7 @@ func loadSealed(t *db.ShareTx, id string) (db.ShareRow, sealedShare, error) {
 		s.Meta.Status = "expired"
 		s.Meta.Publication = "frozen"
 	}
+	s.Meta.OpenAt = normalizeShareOpenAt(s.Meta.OpenAt)
 	return r, s, nil
 }
 func shareCreationReplay(ctx context.Context, t *db.ShareTx, actor, requestID, digest string) (*sealedShare, error) {
@@ -688,6 +1290,8 @@ func shareCreationReplay(ctx context.Context, t *db.ShareTx, actor, requestID, d
 }
 
 func saveSealed(t *db.ShareTx, r db.ShareRow, s sealedShare) error {
+	// Never persist plaintext public URLs or capability tokens in JSONB columns.
+	s.Meta.PublicURL = ""
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -717,6 +1321,9 @@ func saveSealed(t *db.ShareTx, r db.ShareRow, s sealedShare) error {
 	}
 	r.Body, r.Header, r.Expires = raw, header, s.Meta.Expires
 	r.Active = s.Meta.Status == "active"
+	if !r.Active {
+		r.TokenSealed = ""
+	}
 	r.Live = r.Active && s.Meta.Future && s.Meta.Publication == "live"
 	return t.SaveShare(r)
 }
@@ -770,6 +1377,12 @@ func targetPolicy(p sharePolicy, s *sealedShare) (sharePolicy, error) {
 		if !p.Expires.After(time.Now()) || p.Expires.After(s.Meta.Created.Add(30*24*time.Hour)) {
 			return p, shareFault{400, "invalid_expiry"}
 		}
+	}
+	if p.OpenAt != nil {
+		if _, err := parseShareOpenAt(*p.OpenAt, true); err != nil {
+			return p, err
+		}
+		p.OpenAt = nil
 	}
 	return p, nil
 }
@@ -841,28 +1454,33 @@ func (d *Devices) preparePreview(ctx context.Context, t *db.ShareTx, p sharePoli
 	v.Version = shareValueHash(v)
 	return v, nil
 }
-func (d *Devices) acknowledged(ctx context.Context, t *db.ShareTx, ack shareAck, p sharePolicy, machine, session string) (sharePreview, error) {
-	var v sharePreview
-	if !ack.Sensitive || ack.Policy != sharePolicyVersion || ack.Preview == "" {
-		return v, shareFail("preview_required")
-	}
-	if err := t.Object(ack.Preview, "preview", shareActor(devicewire.CallerOf(ctx)), &v); err != nil {
-		return v, shareFail("preview_changed")
-	}
-	if v.Snapshot.Machine != machine || v.Snapshot.Session != session || shareValueHash(p) != shareValueHash(v.Policy) {
-		return v, shareFail("preview_changed")
-	}
-	origin, _ := d.sharingOrigin()
-	if origin == "" {
-		return v, shareFail("public_origin_unavailable")
+
+// resolveShareForSave prepares the sealed message selection for share creation
+// or widening updates without requiring a prior preview or sensitive-content
+// acknowledgement. Plain HTTP origins still enforce insecure_transport=true,
+// and older clients that send preview_id keep their preview validation intact.
+func (d *Devices) resolveShareForSave(ctx context.Context, t *db.ShareTx, ack shareAck, p sharePolicy, machine, session string) (sharePreview, error) {
+	origin, handle := d.sharingOrigin()
+	if origin == "" || len(handle) != 16 {
+		return sharePreview{}, shareFail("public_origin_unavailable")
 	}
 	if strings.HasPrefix(origin, "http://") && !ack.Insecure {
-		return v, shareFail("insecure_transport_ack_required")
+		return sharePreview{}, shareFail("insecure_transport_ack_required")
 	}
-	if _, err := d.requireAuthority(ctx, v.Snapshot.Owner); err != nil {
-		return v, err
+	if ack.Preview != "" {
+		var v sharePreview
+		if err := t.Object(ack.Preview, "preview", shareActor(devicewire.CallerOf(ctx)), &v); err != nil {
+			return v, shareFail("preview_changed")
+		}
+		if v.Snapshot.Machine != machine || v.Snapshot.Session != session || shareValueHash(p) != shareValueHash(v.Policy) {
+			return v, shareFail("preview_changed")
+		}
+		if _, err := d.requireAuthority(ctx, v.Snapshot.Owner); err != nil {
+			return v, err
+		}
+		return v, nil
 	}
-	return v, nil
+	return d.preparePreview(ctx, t, p, machine, session)
 }
 
 var reservedShareCallFields = []string{

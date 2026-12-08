@@ -161,6 +161,16 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if extwire.IsWebBundleReviewSession(session) || visibility.Mode == assistantwire.ToolVisibilityFailClosed {
 		return []proto.Tool{}, nil
 	}
+	if assistant {
+		parent, aside, err := s.asideAuthority(ctx, machine, session, "")
+		if err != nil {
+			return nil, err
+		}
+		if aside {
+			session = parent
+			ctx = context.WithValue(ctx, toolSetKey{}, "")
+		}
+	}
 	defer func() {
 		result = localizedMCPTools(visibility.Filter(result, compat.MCPToolIdentity), language)
 	}()
@@ -244,9 +254,6 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
 			tools = roundTools(tools)
 		}
-		if assistant && s.asideListing(ctx, machine, session) {
-			tools = s.asideTools(tools) // a side chat's read-only tools (aside_policy.go)
-		}
 		tools = foldadapt.FilterBaselineIfFolding(s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
 		return tools, nil
 	}
@@ -307,11 +314,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		s.noteAssistantDenied(ctx, machine, session, name)
 		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"), true)
 	}
+
+	if assistant || origin == OriginAside {
+		if parent, aside, err := s.asideAuthority(ctx, machine, session, origin); err != nil {
+			return proto.TextResult(err.Error(), true)
+		} else if aside {
+			return s.mcpCall(asideSourceContext(ctx, session, parent, name, args), machine, parent, name, args, true)
+		}
+	}
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
-	}
-	if res, refused := s.asideModelRefusal(ctx, machine, session, origin, name, assistant); refused {
-		return res // a side chat reads only (aside_policy.go)
 	}
 	if res, refused := s.inboxVisibilityToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
@@ -513,9 +525,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		var res proto.ToolResult
 		params := map[string]any{"name": name, "args": args}
+		autoPhone, autoPhoneOK := s.tryAutonomousPhoneWrite(ctx, machine, session, name, args)
+		if autoPhoneOK {
+			params["autonomous"] = true
+		}
 		mcpWaitParams(ctx, params)
 		if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
 			return proto.TextResult(err.Error(), true)
+		}
+		if autoPhoneOK {
+			s.recordAutonomousPhoneWrite(ctx, autoPhone, name, res.IsError)
 		}
 		if name == "phone_notify" && !res.IsError {
 			if phoneNotifyDecision.ConsumeQuoteKey != "" {

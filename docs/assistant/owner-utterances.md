@@ -360,7 +360,9 @@ reads supervision's conclusions (`todo_get`) and does not review acceptance agai
   answer, green done, gray in progress, purple to sort), and the card carries its counts (`View.counts`, #23000): Your
   call (by task), No reply, Done and To sort, each with its section's color and only when not zero, in the owner's
   language. In progress is not counted: it asks nothing of the owner, and the main chat's chips count it with the
-  To-dos list's rule (#23240).
+  To-dos list's rule (#23240). The card's one entry number (`View.entry_count`, #25535) is what only it lists for the
+  owner's own hand, No reply plus To sort: the main chat's Summary capsule shows it (Your call is counted under Needs
+  you already, Done under the finished entries).
 - **Whether it still needs the owner's look** (`View.needs_look`, #23246) is the hub's, one answer on every device: true
   while a counted row (Your call, No reply, Done, To sort) is on the card that was not on it when an app of theirs last
   opened it, false once one does or when no counted row is left. A row is known by its section, words and link (a row
@@ -381,10 +383,10 @@ reads supervision's conclusions (`todo_get`) and does not review acceptance agai
   task. **Apply** is served by the component, not the
   chat (`postViewAction` hands it the card's key), at once and without any model, through the queue's correction and
   "seen" paths; the card is drawn again with each settled row saying what became of it. A newer run's card replaces
-  the previous one, which says so. `view_update` refuses the card. The card is pinned to the top of the main chat
-  (`AssistantView.pin`, #23000): the web and iPhone draw it as a count card under the chat's top bar (its title, status
-  and counts) that opens in place to the card, and leave it out of the transcript; a client without it draws the card in
-  the transcript where it was shown.
+  the previous one, which says so. `view_update` refuses the card. The card is pinned (`AssistantView.pin`, #23000).
+  The web draws it as the main chat's Summary entry, the capsule row's last, showing `entry_count` and opening the card in
+  a tray; in the transcript it is one line that opens the same tray (#25535). The iPhone does the same since #25581. A
+  client without either draws the card in the transcript where it was shown.
 - **What it keeps**: per line, `utterance_responses` (core, the manager's database; `ON DELETE CASCADE` from
   `owner_utterances`, so the queue's retention and a deleted conversation take it along): the summary, the kind, the
   basis (the run and how far it read each session), the run and when. Per task, on the Task Workspace's

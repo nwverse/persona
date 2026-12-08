@@ -138,7 +138,7 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 				bodies []map[string]any
 			)
 			replyText := "Fix Login Crash"
-			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gateway := httptest.NewServer(noCatalog(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
@@ -177,8 +177,7 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 			}
 
 			// 1. agent.title inherits kb and passes DisableThinking: true.
-			gotTitle := s.tabNameWithTimeout(context.Background(), "fix the login crash on startup", 5*time.Second)
-			if gotTitle != "fix-login-crash" {
+			if gotTitle := s.tabNameWithTimeout(context.Background(), "fix the login crash on startup", 5*time.Second); gotTitle != "fix-login-crash" {
 				t.Fatalf("agent.title = %q, want fix-login-crash", gotTitle)
 			}
 
@@ -220,10 +219,7 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 				t.Fatalf("gateway requests = %d, want %d: %v", len(bodies), tc.wantRequests, bodies)
 			}
 			for i, b := range bodies {
-				wantThinking := tc.wantLaterThinking
-				if i == 0 {
-					wantThinking = tc.wantFirstThinking
-				}
+				wantThinking := i == 0 && tc.wantFirstThinking || i > 0 && tc.wantLaterThinking
 				if wantThinking {
 					th, _ := b["thinking"].(map[string]any)
 					if th == nil || th["type"] != "disabled" {
