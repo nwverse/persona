@@ -218,6 +218,17 @@ func ValidateReady(r Record) error {
 	if r.State != "ready" {
 		return nil
 	}
+	return validateInstances(r, false)
+}
+
+// ValidateCleanup checks the instances of an inspected cleanup candidate against
+// its plan. A partial cleanup receipt can account for an already removed path.
+// Any instance still present must satisfy the same checks as a ready checkout.
+func ValidateCleanup(r Record) error {
+	return validateInstances(r, r.Cleanup != nil && !r.Cleanup.Removed)
+}
+
+func validateInstances(r Record, allowRemoved bool) error {
 	sources := r.Plan.Source.Repositories.Repositories
 	if len(r.Repositories) != len(r.Plan.Repositories) || len(r.Repositories) != len(sources) {
 		return Failure("result_mismatch", "manager", r.OperationID, "", r.Plan.RootPath)
@@ -250,10 +261,15 @@ func ValidateReady(r Record) error {
 		seen[instance.RepoID] = true
 		p, hasPlan := planByID[instance.RepoID]
 		src, hasSrc := sourceByID[instance.RepoID]
+		if !hasPlan || !hasSrc || instance.Path != p.AbsolutePath || instance.RelativePath != p.RelativePath ||
+			instance.TaskBranch != p.TaskBranch || Hash(instance.Input) != Hash(src) || instance.Removed && !allowRemoved {
+			return Failure("result_mismatch", "manager", r.OperationID, instance.RepoID, instance.Path)
+		}
+		if instance.Removed {
+			continue
+		}
 		_, err := repository.NormalizeRef(repository.RequestedRef{Kind: "commit", Value: instance.ResolvedCommit})
-		matched := hasPlan && hasSrc && err == nil && instance.State == "ready" && !instance.Removed &&
-			instance.Path == p.AbsolutePath && instance.RelativePath == p.RelativePath &&
-			instance.TaskBranch == p.TaskBranch && instance.CommonDir != "" && Hash(instance.Input) == Hash(src)
+		matched := err == nil && instance.State == "ready" && instance.CommonDir != ""
 		if local := instance.Input.Local; local != nil {
 			matched = matched && instance.CommonDir == local.CommonDir && instance.ResolvedCommit == local.Commit
 		}

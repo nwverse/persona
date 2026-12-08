@@ -281,7 +281,7 @@ func (c Component) Cleanup(ctx context.Context, id, op string, force, deleteBran
 		return r, nil
 	}
 	if len(closedBefore) > 0 && (r.NodeOperationID == "" || r.NodeOperationID == r.OperationID) {
-		if _, err := c.inspectCrossHostWorkspace(ctx, r); err != nil {
+		if err := c.inspectCleanup(ctx, r); err != nil {
 			return r, err
 		}
 	}
@@ -390,7 +390,10 @@ func (c Component) Release(ctx context.Context, id, op, use string) (*taskworksp
 	}
 	return st.MutateTaskWorkspace(ctx, id, r.OperationID, r.Revision, "release", use)
 }
-func (c Component) inspectCrossHostWorkspace(ctx context.Context, old *taskworkspace.Record) (taskworkspace.Record, error) {
+
+// inspectIdleReceipt checks the Node's attestation of physical identity and
+// occupancy. Continuation and cleanup each interpret the checkout progress.
+func (c Component) inspectIdleReceipt(ctx context.Context, old *taskworkspace.Record) (taskworkspace.Record, error) {
 	req := old.Request()
 	req.CheckIdle = true
 	observed, err := c.call(ctx, "inspect", req)
@@ -402,7 +405,18 @@ func (c Component) inspectCrossHostWorkspace(ctx context.Context, old *taskworks
 	}
 	if !observed.IdleChecked || observed.OperationID != old.OperationID || observed.NodeOperationID != old.OperationID ||
 		observed.WorkspaceID != old.WorkspaceID || observed.InputDigest != old.InputDigest || observed.Plan.Digest != old.Plan.Digest ||
-		observed.Cleanup != nil || (observed.State != "ready" && observed.State != "cancelled" && observed.State != "failed") {
+		(observed.State != "ready" && observed.State != "cancelled" && observed.State != "failed") {
+		return observed, taskworkspace.Failure("operation_unknown", "inspect", old.OperationID, "", old.Plan.RootPath)
+	}
+	return observed, nil
+}
+
+func (c Component) inspectCrossHostWorkspace(ctx context.Context, old *taskworkspace.Record) (taskworkspace.Record, error) {
+	observed, err := c.inspectIdleReceipt(ctx, old)
+	if err != nil {
+		return observed, err
+	}
+	if observed.Cleanup != nil {
 		return observed, taskworkspace.Failure("operation_unknown", "inspect", old.OperationID, "", old.Plan.RootPath)
 	}
 	// Require a complete checkout even when it has already been cancelled.
@@ -412,15 +426,34 @@ func (c Component) inspectCrossHostWorkspace(ctx context.Context, old *taskworks
 	if err := taskworkspace.ValidateReady(check); err != nil {
 		return observed, err
 	}
+	return observed, cleanRemainingCheckouts(check)
+}
+
+func (c Component) inspectCleanup(ctx context.Context, old *taskworkspace.Record) error {
+	observed, err := c.inspectIdleReceipt(ctx, old)
+	if err != nil {
+		return err
+	}
+	observed.Plan = old.Plan
+	if err := taskworkspace.ValidateCleanup(observed); err != nil {
+		return err
+	}
+	return cleanRemainingCheckouts(observed)
+}
+
+func cleanRemainingCheckouts(observed taskworkspace.Record) error {
 	for _, repo := range observed.Repositories {
+		if repo.Removed {
+			continue
+		}
 		if repo.Error != nil {
-			return observed, repo.Error
+			return repo.Error
 		}
 		if repo.Dirty {
-			return observed, taskworkspace.Failure("worktree_dirty", "inspect", old.OperationID, repo.RepoID, repo.Path)
+			return taskworkspace.Failure("worktree_dirty", "inspect", observed.OperationID, repo.RepoID, repo.Path)
 		}
 	}
-	return observed, nil
+	return nil
 }
 
 func (c Component) ReleaseStoppedUses(ctx context.Context, r *taskworkspace.Record, keep string, inStart bool) error {
