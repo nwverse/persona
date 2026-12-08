@@ -198,6 +198,7 @@ func parseLarkCLIArgsWithOpts(args []string, risk larkRisk, opts larkDownloadOpt
 		if len(words) == 2 && c.isCLIResourceDownload() && (c.Risk == "" || c.Risk == "write" || c.Risk == "read") {
 			safe, local := larkCLISafeDownloadWithOpts(flags, opts)
 			c.downloadLocal = local && !opts.remote
+			c.downloadStartup = !opts.remote && larkDownloadStartupTarget(flags, opts)
 			if safe {
 				c.Risk = "read"
 			} else if local || c.Risk == "read" {
@@ -422,6 +423,45 @@ func safeRelaxedLarkDownloadOutput(val string, opts larkDownloadOpts) bool {
 		}
 	}
 	return true
+}
+
+// larkDownloadStartupTarget says some --output of a resource download resolves (as written or through a symlink) to
+// a system directory or a place a login shell or the system runs files from (isSystemOrShellStartupPath): ~/.zshrc,
+// ~/.config, ~/.local/bin, ~/Library/LaunchAgents and the like. #26019 let Full access save attachments anywhere
+// without a card; the user decided on 2026-12-08 that these places still ask. An output the gate cannot resolve to
+// one path (a shell expansion, ~user, a relative path with no directory) is not judged here.
+func larkDownloadStartupTarget(flags []string, opts larkDownloadOpts) bool {
+	for i := 0; i < len(flags); i++ {
+		key, val, inline := strings.Cut(flags[i], "=")
+		if !larkCLIDownloadFlags[key] { // takes no value, or the shortcut does not know it
+			continue
+		}
+		if !inline {
+			if i+1 == len(flags) {
+				return false
+			}
+			i++
+			val = flags[i]
+		}
+		if key != "--output" || strings.ContainsAny(val, "$`") || strings.HasPrefix(val, "~") && (!strings.HasPrefix(val, "~/") || opts.home == "") {
+			continue
+		}
+		target := proto.ExpandHome(strings.TrimSpace(val), opts.home)
+		if !filepath.IsAbs(target) {
+			if opts.cwd == "" || !filepath.IsAbs(opts.cwd) {
+				continue
+			}
+			target = filepath.Join(opts.cwd, target)
+		}
+		candidates := inboxOriginalAndResolved(filepath.Clean(target))
+		if real := realPath(filepath.Clean(target)); real != "" && !slices.Contains(candidates, real) {
+			candidates = append(candidates, real)
+		}
+		if slices.ContainsFunc(candidates, func(c string) bool { return isSystemOrShellStartupPath(c, opts.home) }) {
+			return true
+		}
+	}
+	return false
 }
 
 var downloadSystemDirs = []string{

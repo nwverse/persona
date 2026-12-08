@@ -53,6 +53,7 @@ type larkCall struct {
 	Args []string // lark-cli's arguments, for the phone card
 
 	downloadLocal     bool // the message resource shortcut and its inputs describe a local file save
+	downloadStartup   bool // the resource shortcut saves where the system or a login shell runs files from (larkDownloadStartupTarget)
 	fileBody          bool // an @file body input whose content can change between check time and send time (#8413)
 	fileBodyTruncated bool // true only when readBodyFileMeta actually clipped @file past 4000 runes
 	fileBodyAmbiguous bool // true when the full @file bytes failed decodeGateJSON as an ambiguous/non-canonical JSON payload
@@ -162,6 +163,9 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// other mode keeps the usual reading and its cards.
 	analysisCommand := normalizeLarkCommandRelaxed(command, cwd, cfg.Gates, nil, nil, bypass)
 	v := classifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass, downloadOpts)
+	if slices.ContainsFunc(v.calls, func(c larkCall) bool { return c.downloadStartup }) {
+		autoApprove = false // an attachment saved where files run by themselves still asks in Full access (the user, 2026-12-08)
+	}
 	if n.assistantLarkInvalid() && (len(v.calls) > 0 || len(v.unread) > 0 || v.unknown || v.cliWrite) {
 		return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.refresh_unavailable")}, nil
 	}
