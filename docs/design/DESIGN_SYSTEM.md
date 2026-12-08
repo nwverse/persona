@@ -1046,6 +1046,11 @@ Reply targets show a friendly name and a source-backed preview when available;
 opaque routing IDs and read diagnostics stay in details. The layout changes no
 sending identity or confirmation behavior.
 
+In the web Inbox (#25885), two or more open items from the same chat in Needs you or FYI share a disclosure row with
+the chat name, latest preview and a count of open items. It starts folded, sits in the latest item's group, and opens
+in place onto the regular item rows. Selecting offers the same group checkmark as other Inbox groups. A chat with one
+item uses the regular row. The disclosure uses the Inbox's 44 px touch target and exposes its expanded state.
+
 The web Agent conversation header's **Session overview** list button toggles a panel from the right side of the toolbar (`web/src/views/chat/ChatView.tsx`, `web/src/views/chat/SessionOverview.tsx`). The panel uses the app's surface and keeps its own scroll. It sits beside the conversation when there is room and above the transcript in a narrow conversation. The reader can keep it open while working in the chat. The environment and context sections use the current session's metadata. The subagent row shows running and ended counts and opens the tree on demand. Background activity uses the Background tasks panel's list rows, workflow details, output viewer and loop controls. A detail opened from the overview hides the mounted overview instead of squeezing it; Back or Escape closes the detail and restores the overview's scroll and originating row's focus. While the overview stays open, Cmd+B can close and reopen its detail. Turning the overview off or leaving its conversation closes the dependent detail and removes it from Cmd+B memory, so a later toggle cannot expose a stale origin. List-origin details keep ordinary Cmd+B memory. The finished task disclosure counts distinct terminal notices in the loaded transcript. The overview and its disclosures start closed.
 
 Antigravity sessions with a Swarm roster (#13749) show a **Swarm** disclosure in Session overview. Its count is the
@@ -2207,7 +2212,7 @@ One fold on every web page. It serves everyone reading a card, a notice, a list 
 - **A header that names its section** keeps its own words instead of the four (#23296): a group of form fields the form calls by name ("Advanced options" where a form has several folds), a section named after what it holds, or a list headed by a row of its own (an icon, a title, a count). It is `DisclosureSection` (`web/src/ui/DisclosureSection.tsx`; `DisclosureHeader` and `DisclosureBody` when the caller holds the open state): a full-width button with the same chevron, `aria-expanded` and `Collapse` motion, its body mounted when it opens. Facts in a card or notice and raw text still use the four kinds.
 - New words go in the `ui-disclosure` catalog (en, zh-Hans, ja). It is on the first screen, because `ErrorNotice` is.
 - Guards: `web/src/ui/Disclosure.guard.test.ts` refuses a `<details>`; `web/src/ui/Disclosure.words.guard.test.ts` refuses a new catalog word of a hand-written fold ("Expand", "Collapse", "Show more", "View details" …), and its list of places still to move only shrinks (#23466).
-- **iPhone** (#23900; the owner chose it on 2026-12-06): the same four kinds and words, `DisclosureKind` (`.full`, `.all(n, unit:)` counting rows, lines or files, `.details`, `.raw`) in `apple/Persona/DesignSystem/Disclosure.swift`. `DisclosureLabel` is the chevron and its kind's words in the caption's strong weight, the accent unless the place says otherwise; `DisclosureButton` is that label as a button, and `FoldToggle` the same as the row under folded words in the chat and in cards; a header that names its section keeps its own row with `DisclosureChevron` at its end. The chevron points right while folded and turns down open. The relayed message's fold and its context rows use it first (a relayed message's context row stays on the leading side, folded or open); the app's other folds move to it screen by screen.
+- **iPhone** (#23900; the owner chose it on 2026-12-06): the same four kinds and words, `DisclosureKind` (`.full`, `.all(n, unit:)` counting rows, lines or files, `.details`, `.raw`) in `apple/Persona/DesignSystem/Disclosure.swift`. `DisclosureLabel` is the chevron and its kind's words in the caption's strong weight, the accent unless the place says otherwise; `DisclosureButton` is that label as a button, and `FoldToggle` the same as the row under folded words in the chat and in cards; a header that names its section keeps its own row with `DisclosureChevron` at its end, in the accent so it never reads as a row that opens another page (the owner chose this on 2026-12-08): `DisclosureSection` in place of the system `DisclosureGroup`, the whole row a button and the rows it opens lined up with it, not indented; the Agents list's group headers (`FoldChevron`) draw the same accent chevron. The chevron points right while folded and turns down open. The relayed message's fold and its context rows use it first (a relayed message's context row stays on the leading side, folded or open); the app's other folds move to it screen by screen.
 
 For the Web Labs trial **Clearer task reviews** (#24097), the review tray states who handles the review and keeps the current
 check count on each row. A quiet button opens the task's conversation. The latest report at the top of that conversation works
@@ -5894,6 +5899,18 @@ it automatically upgrades to the reusable `SearchableSelect` (`web/src/ui/Search
 - **Keyboard & feedback**: supports `ArrowDown` / `ArrowUp` navigation, `Enter` to select and restore focus to the
   trigger, `Escape` or outside pointer interaction to dismiss without mutating the value, `bg-accent-tint` /
   `text-accent-ink` + check mark on the active selection, and a localized empty state when nothing matches.
+
+## Browser annotation destination picker (#26054)
+
+The toolbar popup, annotation editors and draft bar use the same searchable control for people sending a note from a web
+page. It follows the Web searchable select's focused search field, bounded listbox, selected check and Escape behavior.
+The extension's isolated pages use a dependency-free implementation with the Warm light and default dark Web tokens,
+including the inset field, semantic status dots, concentric corners and overlay shadow.
+
+Main conversation is the default. Pinned sessions and directions come first, then recent conversations and active coding
+agents, newest first in each group. Automatic conversations older than a week stay in search unless they are pinned,
+selected, working or need attention. Search matches titles, group names, computers and spaces. Opening the list refreshes
+the options while keeping the current selection visible.
 
 ## Native sidebar space conversations
 
