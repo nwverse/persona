@@ -97,6 +97,8 @@ export function modeTitle(id?: string): string {
 }
 
 export function effortTitle(id?: string): string {
+  // "auto": no effort set, the model decides (#26534): the panel's "Default", never the raw word
+  if (id === "auto") return t("lib-session-actions.effort_auto");
   const spec = id ? CODEX_EFFORT_SPECS.find((e) => e.id === id) : undefined;
   return spec ? t(spec.titleKey) : (id ?? "");
 }

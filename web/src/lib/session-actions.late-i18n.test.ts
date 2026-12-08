@@ -19,6 +19,7 @@ describe("session action text with a late catalog", () => {
     expect(t("lib-session-actions.mode_default")).toBe("Default permissions");
     expect(actions.modeTitle("default")).toBe("Default permissions");
     expect(actions.effortTitle("high")).toBe("High");
+    expect(actions.effortTitle("auto")).toBe("Default");
     expect(actions.listedModeOption("default")).toMatchObject({
       title: "Launcher default",
       detail: "Its own approval settings decide what it asks, and may already allow everything",

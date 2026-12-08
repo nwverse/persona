@@ -86,10 +86,10 @@ type fleetBook struct {
 	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
 	// can say whether the user's devices could have been alerted.
 	handoffPush map[string]handoffPushOutcome
-	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
-	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
-	// never reads what this one writes (#4554).
-	upgradeEvery, upgradeFor time.Duration
+	// Tests shorten these overrides on their own Service before any session list or card comes, so an upgrade loop or a
+	// card's route another test left running never reads what this one writes (#4554).
+	upgradeEvery, upgradeFor time.Duration  // override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard)
+	proposalRetry, judgeWait time.Duration  // override reconcileOwnerProposalClaim's 200 ms between tries and approveStandingInteraction's 5 s (0: those)
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
@@ -506,6 +506,9 @@ func turnErrorCode(text string) string {
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
+	case modelretry.CapacityUnavailable(t):
+		// Transient upstream model-capacity shortage (#26409): ahead of model_route in case the message also names the model.
+		return proto.TurnErrorCapacityUnavailable
 	}
 	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
 	case models.ErrKindUsageLimit:
@@ -548,6 +551,13 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
+	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
+	if c.TurnErrorCode == proto.TurnErrorCapacityUnavailable &&
+		(code == "" || code == proto.TurnErrorCapacityUnavailable ||
+			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
+		return proto.TurnErrorCapacityUnavailable
 	}
 	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

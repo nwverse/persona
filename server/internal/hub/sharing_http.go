@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"io/fs"
@@ -34,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/publicpage"
 	"github.com/nwverse/persona/server/internal/shareproof"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -43,7 +45,7 @@ const publicSharePrefix = "/api/public/agent-shares/"
 // shareManagementSlots bounds concurrent owner-admitted management relays.
 var shareManagementSlots = make(chan struct{}, 2)
 
-const shareCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"
+var shareCSP = publicpage.ShareViewerCSP()
 
 func shareHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -89,10 +91,11 @@ func (h *Hub) publicShareBuildExists() bool {
 }
 
 func (h *Hub) sharingOrigin() string {
-	if h.cfg == nil || h.cfg.Sharing == nil {
+	if h.cfg == nil {
 		return ""
 	}
-	origin := canonicalShareOrigin(h.cfg.Sharing.PublicOrigin)
+	raw, _ := h.configuredSharingOrigin() // hub.json's, else the one set in the app (sharing_site.go)
+	origin := canonicalShareOrigin(raw)
 	if origin == "" {
 		return ""
 	}
@@ -141,6 +144,18 @@ func shareNotFound(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(404)
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_found", "error": i18n.T(i18n.En, "sharing.not_found")})
+}
+
+func shareNotFoundResponse(w http.ResponseWriter, r *http.Request, apiPath, useAppIcons bool) {
+	if publicpage.WantsJSON(r, apiPath) {
+		shareNotFound(w)
+		return
+	}
+	if useAppIcons {
+		publicpage.WriteAppOriginUnavailableHTML(w, r, http.StatusNotFound)
+		return
+	}
+	publicpage.WriteUnavailableHTML(w, r, http.StatusNotFound)
 }
 func shareErrorKey(code string) string {
 	switch code {
@@ -273,14 +288,21 @@ func (h *Hub) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 	needsSingleOwnerFence := !h.isMember() && !isAssistantShareRoute(r) && ((r.Method == http.MethodPost && isShareClaimRoute(r)) ||
 		(r.Method == http.MethodGet && isShareCatalogRoute(r)) ||
 		(r.Method == http.MethodPost && (r.URL.Path == "/api/v1/agent-shares" || strings.HasSuffix(r.URL.Path, "/share-preview"))))
-	if needsSingleOwnerFence {
-		if fence := h.singleOwnerClaimStore(); fence != nil {
-			binding, soleOwner, release, err = fence.AdmitOwnerWithSingleOwnerFence(ctx, h.hubID(), tokenHash)
-		} else {
-			binding, release, err = s.AdmitOwner(ctx, h.hubID(), tokenHash)
+	admit := func() {
+		if needsSingleOwnerFence {
+			if fence := h.singleOwnerClaimStore(); fence != nil {
+				binding, soleOwner, release, err = fence.AdmitOwnerWithSingleOwnerFence(ctx, h.hubID(), tokenHash)
+				return
+			}
 		}
-	} else {
 		binding, release, err = s.AdmitOwner(ctx, h.hubID(), tokenHash)
+	}
+	admit()
+	// The owner of a single-owner hub shares from their own device on first use, with no administrator step
+	// (#26515, sharing_site.go): enrollment is audited, and hubs with two or more owners still need approval.
+	if errors.Is(err, db.ErrOwnerAdmission) && !h.isMember() {
+		h.enrollOnFirstShare(ctx, r, tokenHash)
+		admit() // also after a concurrent first share enrolled this device
 	}
 	if err != nil {
 		h.shareTransportError(w, r, 403, "owner_enrollment_required")
@@ -787,12 +809,12 @@ func (c *shareMetaCapture) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// lookupPublicShareTitle resolves only the display title of a valid, active share
-// through the same anonymous ingress and authority checks as the public JSON read.
+// lookupPublicShareMeta resolves the display title and availability status of a
+// share through the same anonymous ingress and authority checks as the public JSON read.
 // Any error, revocation, expiry, or timeout fails closed to an empty title.
-func (h *Hub) lookupPublicShareTitle(r *http.Request, token string) string {
+func (h *Hub) lookupPublicShareMeta(r *http.Request, token string) (string, int) {
 	if _, ok := wellFormedShareToken(token); !ok {
-		return ""
+		return "", http.StatusNotFound
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
@@ -807,16 +829,19 @@ func (h *Hub) lookupPublicShareTitle(r *http.Request, token string) string {
 	}
 	rec := &shareMetaCapture{}
 	h.memberForward(h.centerSharing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { shareNotFound(w) }))).ServeHTTP(rec, req)
+	if rec.status == 0 {
+		return "", http.StatusServiceUnavailable
+	}
 	if rec.status != http.StatusOK {
-		return ""
+		return "", rec.status
 	}
 	var payload struct {
 		Title string `json:"title"`
 	}
 	if json.Unmarshal(rec.body.Bytes(), &payload) != nil {
-		return ""
+		return "", http.StatusOK
 	}
-	return sanitizeShareMetaTitle(payload.Title)
+	return sanitizeShareMetaTitle(payload.Title), http.StatusOK
 }
 
 // sharingDispatcher is outside the application's ingress gate. An HTTP sharing
@@ -841,25 +866,40 @@ func (h *Hub) sharingDispatcher(next http.Handler) http.Handler {
 				return
 			}
 			shareHeaders(w)
+			if publicpage.ServeFavicon(w, r) {
+				return
+			}
 			if exactPublicShare(r) {
 				h.memberForward(h.centerSharing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { shareNotFound(w) }))).ServeHTTP(w, r)
 				return
 			}
+			apiPath := strings.HasPrefix(r.URL.Path, "/api/")
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, apiPath, false)
 				return
 			}
 			name := ""
 			shareToken := ""
 			if rest, ok := strings.CutPrefix(r.URL.Path, "/share/"); ok && rest != "" && !strings.Contains(rest, "/") && r.URL.RawPath == "" {
-				name = "index.html"
-				shareToken = rest
+				if _, ok := wellFormedShareToken(rest); ok {
+					name = "index.html"
+					shareToken = rest
+				}
 			} else if strings.HasPrefix(r.URL.Path, "/share-assets/") && r.URL.RawPath == "" && path.Clean(r.URL.Path) == r.URL.Path {
 				name = strings.TrimPrefix(r.URL.Path, "/")
 			}
 			if name == "" || strings.Contains(name, "..") {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, apiPath, false)
 				return
+			}
+			var metaTitle string
+			if name == "index.html" {
+				title, status := h.lookupPublicShareMeta(r, shareToken)
+				if status == http.StatusNotFound {
+					shareNotFoundResponse(w, r, false, false)
+					return
+				}
+				metaTitle = title
 			}
 			var site fs.FS
 			dir := filepath.Join(h.cfg.dir, "web", "public-share")
@@ -869,37 +909,38 @@ func (h *Hub) sharingDispatcher(next http.Handler) http.Handler {
 				site = embedded
 			}
 			if site == nil {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, false, false)
 				return
 			}
 			f, err := site.Open(name)
 			if err != nil {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, false, false)
 				return
 			}
 			defer f.Close()
 			st, err := f.Stat()
 			if err != nil || !st.Mode().IsRegular() || st.Size() > 2<<20 {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, false, false)
 				return
 			}
 			b, err := io.ReadAll(io.LimitReader(f, (2<<20)+1))
 			if err != nil || len(b) > 2<<20 {
-				shareNotFound(w)
+				shareNotFoundResponse(w, r, false, false)
 				return
 			}
 			w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
 			if r.Method == http.MethodGet {
 				if name == "index.html" {
-					b = injectSharePageMeta(b, h.lookupPublicShareTitle(r, shareToken))
+					b = injectSharePageMeta(b, metaTitle)
 				}
 				_, _ = w.Write(b)
 			}
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/share/") || strings.HasPrefix(r.URL.Path, "/share-assets/") || strings.HasPrefix(r.URL.Path, "/public-share/") || strings.HasPrefix(r.URL.Path, publicSharePrefix) {
+		if r.URL.Path == "/share" || strings.HasPrefix(r.URL.Path, "/share/") || strings.HasPrefix(r.URL.Path, "/share-assets/") || strings.HasPrefix(r.URL.Path, "/public-share/") || strings.HasPrefix(r.URL.Path, publicSharePrefix) {
 			shareHeaders(w)
-			shareNotFound(w)
+			apiPath := strings.HasPrefix(r.URL.Path, "/api/")
+			shareNotFoundResponse(w, r, apiPath, true)
 			return
 		}
 		next.ServeHTTP(w, r)

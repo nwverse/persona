@@ -1609,7 +1609,12 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "kind":"text|thinking|tool_use|tool_result|notice|image|fold|turn_duration|visualization",
  "text":"…",                                           // text of text / thinking / notice / tool_result
  "model":"claude-opus-5-5",                           // assistant items only, optional: the model that wrote the item as the transcript records it (Claude Code's message.model, never its "<synthetic>";
-                                                      // a Codex turn's turn_context model). Absent when the transcript does not say and from older nodes; clients draw a divider where the replies' model changes (#5034)
+                                                      // a Codex turn's turn_context model). Absent when the transcript does not say and from older nodes. Clients name it under the reply by its name for
+                                                      // people, the id itself in the reply's detail, and say when it is not the model picked (#26534, docs/assistant/model-config.md "Model names")
+ "model_switch":"seed-lite",                          // optional, kind=notice: the notice Claude Code writes when it confirms a switch of the model ("Set model to …") names the model it went to:
+                                                      // the id the switch passed (Persona's live switch, a /model typed into the terminal), else the name the confirmation gives. A newer Claude Code's
+                                                      // system /model line itself becomes no item: a switch is never a message the owner typed. Clients draw it on the next reply ("Switched to …"),
+                                                      // not as a line. Older nodes reported the switch as a user message "/model <id>" and a plain notice (#26534)
  "usage":[{"model":"claude-opus-5-5","in":3,"out":412,"cache_read":40210,"cache_write":1180}], // optional: the tokens of the model requests this item stands for, one entry per model and speed; see "Token usage on items" (#5426)
  "text_lang":"zh",                                    // optional, assistant text: the language the reply is written in, "zh", "ja" or "en", read off its words by the node, which the hub forwards
                                                       // (server/internal/textlang; a clipped reply without its note). Absent when it can't tell and from older nodes and hubs. A client offers Translate
@@ -9050,9 +9055,16 @@ A manager may add `answer_queued_at` (RFC 3339), `answer_wait_reason` (a stable 
 `can_interrupt_answer` to a pending interaction. Clients render elapsed time from the manager timestamp, localize known
 reasons, and retain a generic fallback for unknown codes. They do not infer delivery from a missing card.
 
+For a busy answer, the manager retries after 1 second and doubles the delay up to 30 seconds. A changed
+reason restarts the backoff only when the previous backoff delay was 30 seconds. `claude_hook_unavailable`
+uses a 5-minute fallback interval. If native rollout facts do not already settle the question, a `codex.interactions`
+update can trigger an immediate recheck when it drops a queued card or changes its native source status or
+terminal-only flag. For a missing non-native card, the delivery loop uses the node's reply to settle the delivery.
+
 For a queued occurrence advertising `can_interrupt_answer`, resolve with `action: "interrupt_and_deliver"` signals its
-existing worker. The manager retains the first accepted answers and ignores replacement answers in that action. Repeat
-actions do not cause another interruption. The action is hidden on older nodes and while delivery is unconfirmed.
+existing worker to try delivery immediately and reset the backoff. The manager retains the first accepted answers
+and ignores replacement answers in that action. Repeat actions do not cause another interruption. The action is
+hidden on older nodes and while delivery is unconfirmed.
 
 The non-interrupting outside-Claude fallback opts in through `allow_native_question` only when the new node advertises
 its native-answer or interrupt-recovery capability. Older managers that do not opt in retain their existing outside

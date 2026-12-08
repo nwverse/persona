@@ -879,6 +879,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// pictures in the <attached_images> block a picture sent straight to the agent ends with (#2437).
 		params := sendParams(c.SessionID, text, a.DismissNotice)
 		params["steer"] = true // agent_send interjections steer a running turn mid-turn instead of waiting in a local queue
+		params["message_source"] = prompts.SentSource(self, text)
 		if me, ok := s.session(ctx, machine, self); ok {
 			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941)
 			params["relay_from"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), self, models.KindName(me.Agent)
@@ -1264,6 +1265,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["effort"] = ""
 		}
 		intent.Readonly = resolved.Capability == "readonly"
+		intent.Host = strings.TrimSpace(a.Host)
+		if companion {
+			intent.Host = proto.HostAgy
+		}
 		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
@@ -2475,6 +2480,11 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 			b.WriteString(" · upstream_unavailable")
 			if n := s.upstreamAttempts(r.m.ID, c); n >= upstreamStallAfter {
 				fmt.Fprintf(&b, " attempts=%d", n)
+			}
+		} else if c.TurnError != "" && c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {
+			b.WriteString(" · capacity_unavailable")
+			if c.Work != nil && !c.Work.WakeAt.IsZero() {
+				fmt.Fprintf(&b, " retry_at=%s", c.Work.WakeAt.UTC().Format(time.RFC3339))
 			}
 		}
 		if !c.UpdatedAt.IsZero() {

@@ -35,7 +35,14 @@ All publishing settings live under the optional `artifacts` object in `hub.json`
       "max_pending_drafts_per_owner": 20,
       "max_versions_per_site": 20,
       "rate_limit_ip_per_min": 120,
-      "rate_limit_token_per_min": 240
+      "rate_limit_token_per_min": 240,
+      "max_state_value_bytes": 262144,
+      "max_state_bytes_per_page": 10485760,
+      "max_state_keys_per_page": 5000,
+      "max_state_bytes_per_owner": 104857600,
+      "max_state_total_hub_bytes": 1073741824,
+      "max_preview_state_bytes": 1048576,
+      "max_preview_state_keys": 200
     }
   }
 }
@@ -56,6 +63,7 @@ All publishing settings live under the optional `artifacts` object in `hub.json`
 | `artifacts.allow_indexing` | `false` | When `false`, serves `X-Robots-Tag: noindex, noarchive, nofollow` and `robots.txt` `Disallow: /`. |
 | `artifacts.cert_file` / `artifacts.key_file` | `""` | Optional TLS certificate and private key for `artifacts.public_origin`, served by `public.tls_listen` via SNI and reloaded automatically. Requires `public.tls_listen`. |
 | `artifacts.limits.*` | See example above | Per-site, per-file, file-count, hub-wide deduplicated storage, per-owner active/draft quotas, version retention, and HTML page-open rate limits. |
+| `artifacts.limits.max_state_*`, `max_preview_state_*` | See example above | Page storage quotas: one value (256 KiB), one page across both scopes (10 MiB, 5000 keys), one owner's pages together (100 MiB), every page on the hub (1 GiB), and one pre-publish preview's temporary data (1 MiB, 200 keys). |
 
 ### Startup origin isolation check
 
@@ -82,7 +90,8 @@ At Hub startup (`checkArtifacts()` and `checkPrivateNetworkOnly()`):
 - Published pages are served at `https://<public_origin>/s/<token>/` and pre-publish previews are served on the **same publishing origin** under `https://<public_origin>/p/<preview_token>/`.
 - Untrusted site or preview content is **never** served on the App, share, preview, or admin origins. Requests to `/api/public/artifacts/site/*` or `/api/public/artifacts/preview/*` on any non-artifact host always return uniform `404`.
 - Requests to `/s/<token>` (no trailing slash) return `307 Temporary Redirect` to `/s/<token>/` with `Cache-Control: no-store` before any database lookup so relative URLs resolve without leaking token existence.
-- Member hubs forward matched publishing-origin requests over the authenticated mesh tunnel to the center Hub with zero member-hub caching.
+- Member hubs forward matched publishing-origin requests (either locally configured or advertised by the primary hub's mesh record when non-conflicting) over the authenticated mesh tunnel to the center Hub with zero member-hub caching.
+- On a member hub without local `artifacts.public_origin`, all owner HTTP requests (`/api/v1/artifacts*`, `/api/v1/artifact-drafts*`) and manager bus RPCs (`artifacts.config`, `artifacts.blobs.has`, `artifacts.blob.put`, `artifacts.draft.submit`, `artifacts.draft.bind_card`, `artifacts.draft.withdraw`, `artifacts.unpublish`, `artifacts.conversation.list`), along with confirmation cards and `EventArtifactDraftSettled` notifications, forward transparently to the primary hub over the authenticated mesh link. Member-originated bus callers are scoped separately from local managers on the primary hub (`mesh:<member_hub_id>:<manager_id>`) while preserving single-owner built-in assistant auto-bind and full provenance metadata. User-facing errors on member-hub forwarding never expose hub-role distinctions (`503 unavailable` when temporarily unreachable).
 - Every response (HTML and every static asset) includes:
   - `Cache-Control: no-store` (revocation, expiration, and global pause take effect immediately)
   - `X-Content-Type-Options: nosniff`
@@ -119,7 +128,7 @@ default-src <sitePrefix> https: data: blob:; script-src <sitePrefix> 'unsafe-inl
 
 #### Pre-publish previews (`/p/<preview_token>/`)
 
-Previews use `<previewPrefix> = https://<public_origin>/p/<preview_token>/`, replace `frame-ancestors 'none'` with `frame-ancestors <exact configured App origins>` (derived from `public_url` and `public.advertise`), and restrict the sandbox directive to `sandbox allow-scripts allow-forms allow-modals` (no `allow-popups`, no `allow-downloads`, no `allow-same-origin`).
+Previews use `<previewPrefix> = https://<public_origin>/p/<preview_token>/`, replace `frame-ancestors 'none'` with `frame-ancestors <exact configured App origins>` (derived from `public_url` and `public.advertise`, plus non-conflicting App origins advertised by authenticated group members so previews load when browsing through a member hub), and restrict the sandbox directive to `sandbox allow-scripts allow-forms allow-modals` (no `allow-popups`, no `allow-downloads`, no `allow-same-origin`).
 
 ## Callers: Assistant Conversations and Agent Sessions
 
@@ -127,8 +136,8 @@ Both built-in assistant conversations (`source_kind: "assistant_tool"`) and elig
 
 ### Caller identity and `source_path` defaults
 
-- Agent sessions (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop) reach `web_publish` through Persona's local MCP server and node socket (`mcp.call` / `cli.call`).
-- Caller identity `(machine, session)` is derived strictly from OS process lineage or runtime ownership attested by the node (`a2aCaller` / `runtimeAgentCaller`) and never accepted from tool arguments or forged request fields.
+- Agent sessions (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop) reach `web_publish` through Persona's local MCP server and node socket (`mcp.call` / `cli.call`). For Antigravity Desktop-opened conversations, the node reconciles a scoped `"persona-desktop"` entry in `~/.gemini/config/mcp_config.json` and restricts Desktop callers to the phase-1 allowlist (`web_publish` only, vouched by the local `antigravity-desktop` companion and kernel process lineage with strict live-session checks).
+- Caller identity `(machine, session)` is derived strictly from OS process lineage or runtime ownership attested by the node (`a2aCaller` / `runtimeAgentCaller` / `authorizeDesktopCaller`) and never accepted from tool arguments or forged request fields.
 - When `source_path` is provided without an explicit `machine`, it reads from the caller's own computer (and resolves relative paths against the session's working directory on that computer). `from_view` remains limited to assistant conversations.
 - Drafts, published pages, and confirmation cards record origin provenance: `source_kind` (`owner_upload`, `assistant_tool`, or `agent_session`), `source_machine_id`, `source_machine_name`, `source_session_id`, `source_session_title`, and (when the session works on a task) `source_todo_id` and `source_todo_title`. The Hub HTTP API exposes these fields on `/api/v1/artifacts` and `/api/v1/artifact-drafts` (enriching live computer and session titles with stored snapshots as fallback), and the confirmation card renders a clear `"Drafted by Agent session <title> on <computer>"` provenance line.
 
@@ -236,5 +245,6 @@ Every error response includes `Cache-Control: no-store` and JSON `{"error": "<lo
 | `404` | `not_found` | Owner & Admin | Artifact does not exist, belongs to another owner, or was already permanently deleted |
 | `409` | `member_hub` | Admin | Request sent to a member hub rather than the center Hub |
 | `409` | `revision_conflict` | Owner & Admin | Stale `expected_revision` (including concurrent edits or republishing) |
+| `409` | `not_active` | Owner | Target artifact is revoked or expired and cannot be updated in place (republish first to mint a new link) |
 | `409` | `not_revoked` | Owner & Admin | Artifact is not currently in `revoked` status (take it offline first) |
 | `500` / `503` | `unavailable` | Owner & Admin | Store unavailable or internal error |
