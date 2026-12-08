@@ -16,6 +16,7 @@ import (
 
 const Capability = nodeproto.TaskWorkspace
 const MethodPrefix = "task.workspace."
+const MirrorSyncRequired = "mirror_sync_required"
 
 // The preparation budgets are the node contract's (nodeproto), which the hub links too.
 const (
@@ -168,6 +169,9 @@ type Record struct {
 	Error               *Problem             `json:"error,omitempty"`
 	Cleanup             *CleanupResult       `json:"cleanup,omitempty"`
 	Uses                []string             `json:"uses"`
+	// MirrorSyncResults are observations for this prepare RPC. They do not
+	// become part of the Node receipt or the Manager's workspace ledger.
+	MirrorSyncResults []repository.MirrorInfo `json:"mirror_sync_results,omitempty"`
 }
 type Request struct {
 	// CheckIdle requests a fresh ownership check on inspect. Older nodes omit IdleChecked.
@@ -186,6 +190,21 @@ type Request struct {
 	// Transient per-call hint only; excluded from InputKey and backward-compatible with older Nodes.
 	MirrorRepos      []string `json:"mirror_repos,omitempty"`
 	MirrorTTLSeconds int      `json:"mirror_ttl_seconds,omitempty"`
+	// Cache-only repositories must resolve and seed from their local mirror,
+	// without a fetch or direct fallback to the upstream repository.
+	MirrorCacheOnlyRepos []string `json:"mirror_cache_only_repos,omitempty"`
+}
+
+// PrepareTimeout budgets a mirror refresh and an upstream fallback for each
+// remote repository that can use a mirror.
+func (r Request) PrepareTimeout() time.Duration {
+	remote := 0
+	for _, source := range r.Plan.Source.Repositories.Repositories {
+		if source.Local == nil {
+			remote++
+		}
+	}
+	return PrepareTimeout(remote) + time.Duration(min(remote, len(r.MirrorRepos)))*repository.MirrorEnsureTimeout
 }
 
 func (r Record) Request() Request {

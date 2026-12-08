@@ -440,24 +440,33 @@ func TestRepoMirrorPeriodicSyncZeroTrafficWhenDisabledAndBackoffOnFailure(t *tes
 	}
 }
 
+func workspaceRequest(repos ...repository.PreparationRepository) taskworkspace.Request {
+	return taskworkspace.Request{Plan: workspacenaming.Plan{Source: workspacenaming.Source{
+		MachineID:    "dev1",
+		Repositories: repository.PreparationSnapshot{Repositories: repos},
+	}}}
+}
+
+func registeredRepo(id string) repository.PreparationRepository {
+	return repository.PreparationRepository{RepoID: id, SourceSnapshot: repository.SourceSnapshot{CatalogRevision: 1}}
+}
+
 func TestPrepareWorkspaceDoesNotEnrollLocalOrLinkOnlyRepositories(t *testing.T) {
 	st := newMemRepoMirrorStore()
-	host := newTestHost(t, st)
-	host.HandleCalls(func(_ context.Context, _ string, method string, _ any) (any, error) {
-		t.Fatalf("unexpected mirror RPC %s", method)
-		return nil, nil
+	c := New(newTestHost(t, st))
+	req := workspaceRequest(
+		repository.PreparationRepository{RepoID: "local", Local: &repository.LocalCheckout{}},
+		repository.PreparationRepository{RepoID: "linked_example"},
+		registeredRepo("invalid/id"),
+	)
+	_, err := c.PrepareWorkspace(t.Context(), req, true, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
+		if len(sent.MirrorRepos)+len(sent.MirrorCacheOnlyRepos) != 0 {
+			t.Fatalf("unexpected mirror hints: %+v", sent)
+		}
+		return taskworkspace.Record{}, nil
 	})
-	c := New(host)
-	r := &taskworkspace.Record{Plan: workspacenaming.Plan{Source: workspacenaming.Source{
-		MachineID: "dev1",
-		Repositories: repository.PreparationSnapshot{Repositories: []repository.PreparationRepository{
-			{RepoID: "local", Local: &repository.LocalCheckout{}},
-			{RepoID: "linked_example"},
-			{RepoID: "invalid/id", SourceSnapshot: repository.SourceSnapshot{CatalogRevision: 1}},
-		}},
-	}}}
-	if ready := c.PrepareEnabledMirrors(t.Context(), r); len(ready) != 0 {
-		t.Fatalf("unexpected mirror hints: %v", ready)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if mirrors, err := st.ListRepoMirrors(t.Context(), "dev1", ""); err != nil || len(mirrors) != 0 {
 		t.Fatalf("unexpected saved mirrors: %+v, %v", mirrors, err)
@@ -466,155 +475,86 @@ func TestPrepareWorkspaceDoesNotEnrollLocalOrLinkOnlyRepositories(t *testing.T) 
 
 func TestPrepareWorkspaceMirrorsStopsOnCallerCancellation(t *testing.T) {
 	st := newMemRepoMirrorStore()
+	c := New(newTestHost(t, st))
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var calls int
-	host := newTestHost(t, st)
-	host.HandleCalls(func(context.Context, string, string, any) (any, error) {
-		calls++
-		cancel()
-		return nil, context.Canceled
+	cancel()
+	req := workspaceRequest(registeredRepo("repo_web"), registeredRepo("repo_api"))
+	_, err := c.PrepareWorkspace(ctx, req, true, func(context.Context, taskworkspace.Request) (taskworkspace.Record, error) {
+		t.Fatal("prepare was called after cancellation")
+		return taskworkspace.Record{}, nil
 	})
-	c := New(host)
-	r := &taskworkspace.Record{}
-	r.Plan.Source.MachineID = "dev1"
-	for _, repoID := range []string{"repo_web", "repo_api"} {
-		url := "https://github.com/example/" + repoID
-		id, _ := repository.Parse(url, "")
-		r.Plan.Source.Repositories.Repositories = append(r.Plan.Source.Repositories.Repositories, repository.PreparationRepository{
-			RepoID:         repoID,
-			SourceSnapshot: repository.SourceSnapshot{Identity: id, CloneURL: url, CatalogRevision: 1},
-		})
+	if err == nil {
+		t.Fatal("preparation after cancellation returned success")
 	}
-	if ready := c.PrepareEnabledMirrors(ctx, r); len(ready) != 0 || calls != 1 {
-		t.Fatalf("after cancellation: ready = %v, RPCs = %d, want no mirror and one RPC", ready, calls)
-	}
-	if rec, err := st.RepoMirror(t.Context(), "dev1", "repo_api"); err != nil || rec != nil {
-		t.Fatalf("enrolled the second repository after cancellation: %+v (%v)", rec, err)
+	if mirrors, err := st.ListRepoMirrors(t.Context(), "dev1", ""); err != nil || len(mirrors) != 0 {
+		t.Fatalf("enrolled repositories after cancellation: %+v (%v)", mirrors, err)
 	}
 }
 
-func TestPrepareBackendWorkspaceFreshRefreshPreservesAutoSyncSchedule(t *testing.T) {
+func TestPrepareWorkspaceRefreshPreservesAutoSyncSchedule(t *testing.T) {
 	st := newMemRepoMirrorStore()
-	id, _ := repository.Parse("https://github.com/example/web", "")
-
-	baseTime := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	now := baseTime
-	scheduledNext := baseTime.Add(15 * time.Minute)
-	if _, err := st.UpsertRepoMirrorConfig(t.Context(), repository.RepoMirrorRecord{
-		MachineID:           "dev1",
-		RepoID:              "repo_web",
-		Enabled:             true,
-		AutoSync:            true,
-		SyncIntervalMinutes: 15,
-		NextSyncAt:          scheduledNext,
-		UpdatedAt:           baseTime,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveRepoMirrorSyncResult(t.Context(), "dev1", "repo_web", repository.RepoMirrorSyncUpdate{
-		ExpectedUpdatedAt: baseTime,
-		LastSyncedAt:      &baseTime,
-		LastHeadCommit:    strings.Repeat("a", 40),
-		LastDefaultRef:    "refs/heads/main",
-		DiskBytes:         2048,
-		HasDiskBytes:      true,
-		NextSyncAt:        &scheduledNext,
-		UpdatedAt:         baseTime,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var nodeFetched bool
-	var ensureCalls int
 	host := newTestHost(t, st)
-	host.HandleCalls(func(_ context.Context, _ string, method string, _ any) (any, error) {
-		if method != repository.MethodRepoMirrorEnsure {
-			return nil, errors.New("unexpected method " + method)
-		}
-		ensureCalls++
-		if !nodeFetched {
-			t0 := baseTime
-			return repository.MirrorInfo{
-				RepoID:        "repo_web",
-				Exists:        true,
-				HeadCommit:    strings.Repeat("a", 40),
-				DefaultRef:    "refs/heads/main",
-				LastSyncedAt:  t0,
-				DiskBytes:     2048,
-				Fetched:       false,
-				SkippedReason: "ttl_fresh",
-			}, nil
-		}
-		t0 := now
-		return repository.MirrorInfo{
-			RepoID:       "repo_web",
-			Exists:       true,
-			HeadCommit:   strings.Repeat("b", 40),
-			DefaultRef:   "refs/heads/main",
-			LastSyncedAt: t0,
-			DiskBytes:    2048,
-			Fetched:      true,
-		}, nil
-	})
 	c := New(host)
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	baseTime := now
 	c.now = func() time.Time { return now }
 	c.jitter = func(time.Duration) time.Duration { return 0 }
-
-	wsRec := &taskworkspace.Record{
-		Plan: workspacenaming.Plan{
-			Source: workspacenaming.Source{
-				MachineID: "dev1",
-				Repositories: repository.PreparationSnapshot{
-					Repositories: []repository.PreparationRepository{{
-						RepoID:       "repo_web",
-						RequestedRef: repository.RequestedRef{Kind: "default"},
-						SourceSnapshot: repository.SourceSnapshot{
-							Identity: id,
-							CloneURL: "https://github.com/example/web",
-						},
-					}},
-				},
-			},
-		},
+	scheduledNext := now.Add(15 * time.Minute)
+	if _, err := st.UpsertRepoMirrorConfig(t.Context(), repository.RepoMirrorRecord{
+		MachineID: "dev1", RepoID: "repo_web", Enabled: true, AutoSync: true, SyncIntervalMinutes: 15,
+		NextSyncAt: scheduledNext, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
 	}
-
-	// Repeated fresh workspace prepares within TTL must not push next_sync_at forward.
-	for _, offset := range []time.Duration{2 * time.Minute, 4 * time.Minute} {
-		now = baseTime.Add(offset)
-		nodeFetched = false
-		ready := c.PrepareEnabledMirrors(t.Context(), wsRec)
-		if !slices.Equal(ready, []string{"repo_web"}) {
-			t.Fatalf("at +%v: expected repo_web ready, got %v", offset, ready)
+	info := repository.MirrorInfo{RepoID: "repo_web", Exists: true, Fetched: true, LastSyncedAt: now,
+		HeadCommit: strings.Repeat("a", 40), DefaultRef: "refs/heads/main", DiskBytes: 4096}
+	var ensureCalls, prepares int
+	host.HandleCalls(func(_ context.Context, _ string, method string, _ any) (any, error) {
+		if method != repository.MethodRepoMirrorEnsure {
+			t.Fatalf("unexpected RPC: %s", method)
+		}
+		ensureCalls++
+		return info, nil
+	})
+	req := workspaceRequest(registeredRepo("repo_web"))
+	prepare := func() {
+		t.Helper()
+		result, err := c.PrepareWorkspace(t.Context(), req, true, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
+			prepares++
+			if !slices.Equal(sent.MirrorRepos, []string{"repo_web"}) {
+				t.Fatalf("refresh hints = %+v", sent.MirrorRepos)
+			}
+			return taskworkspace.Record{MirrorSyncResults: []repository.MirrorInfo{info}}, nil
+		})
+		if err != nil || len(result.MirrorSyncResults) != 0 {
+			t.Fatalf("prepare result = %+v, %v", result, err)
 		}
 		got, err := st.RepoMirror(t.Context(), "dev1", "repo_web")
-		if err != nil || got == nil || got.NextSyncAt.IsZero() || !got.NextSyncAt.Equal(scheduledNext) {
-			t.Fatalf("at +%v: expected next_sync_at=%v preserved, got %+v (%v)", offset, scheduledNext, got, err)
+		if err != nil || got == nil || !got.NextSyncAt.Equal(scheduledNext) ||
+			got.LastHeadCommit != info.HeadCommit || !got.LastSyncedAt.Equal(info.LastSyncedAt.Truncate(time.Microsecond)) || got.DiskBytes != 4096 {
+			t.Fatalf("foreground sync changed schedule or lost status: %+v, %v", got, err)
 		}
 	}
-
-	// Even a workspace prepare that does fetch (>5m TTL) preserves the periodic schedule.
+	prepare()
+	now = baseTime.Add(2 * time.Minute)
+	info.Fetched, info.SkippedReason, info.DiskBytes = false, "ttl_fresh", 0
+	// Postgres keeps microseconds while the Node reports nanoseconds.
+	info.LastSyncedAt = baseTime.Add(321 * time.Nanosecond)
+	prepare()
+	row, err := st.RepoMirror(t.Context(), "dev1", "repo_web")
+	if err != nil || row == nil || !row.UpdatedAt.Equal(baseTime.Add(time.Microsecond)) {
+		t.Fatalf("TTL hit wrote another observation: %+v, %v", row, err)
+	}
 	now = baseTime.Add(8 * time.Minute)
-	nodeFetched = true
-	ready := c.PrepareEnabledMirrors(t.Context(), wsRec)
-	if !slices.Equal(ready, []string{"repo_web"}) {
-		t.Fatalf("at +8m: expected repo_web ready, got %v", ready)
+	info.Fetched, info.SkippedReason, info.LastSyncedAt, info.HeadCommit = true, "", now, strings.Repeat("b", 40)
+	prepare()
+	if ensureCalls != 0 || prepares != 3 {
+		t.Fatalf("workspace sent %d standalone ensures in %d prepares", ensureCalls, prepares)
 	}
-	got, _ := st.RepoMirror(t.Context(), "dev1", "repo_web")
-	if got.NextSyncAt.IsZero() || !got.NextSyncAt.Equal(scheduledNext) || got.LastHeadCommit != strings.Repeat("b", 40) {
-		t.Fatalf("at +8m: expected head updated and next_sync_at=%v preserved, got %+v", scheduledNext, got)
-	}
-
-	// When the scheduled time arrives, the periodic pass selects the mirror and advances next_sync_at.
 	now = scheduledNext
-	nodeFetched = true
-	nextAfterPeriodic := c.runRepoMirrorSyncPass(t.Context())
-	wantNext := scheduledNext.Add(15 * time.Minute)
-	if ensureCalls != 4 || !nextAfterPeriodic.Equal(wantNext) {
-		t.Fatalf("periodic pass: calls=%d next=%v want=%v", ensureCalls, nextAfterPeriodic, wantNext)
-	}
-	got, _ = st.RepoMirror(t.Context(), "dev1", "repo_web")
-	if got.NextSyncAt.IsZero() || !got.NextSyncAt.Equal(wantNext) {
-		t.Fatalf("expected periodic pass to advance next_sync_at to %v, got %+v", wantNext, got)
+	info.LastSyncedAt = now
+	next := c.runRepoMirrorSyncPass(t.Context())
+	if ensureCalls != 1 || !next.Equal(scheduledNext.Add(15*time.Minute)) {
+		t.Fatalf("periodic sync: calls = %d, next = %v", ensureCalls, next)
 	}
 }

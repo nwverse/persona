@@ -32,8 +32,8 @@ type managedWorkspaceHost struct {
 func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.managerIdentity() }
 func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
 
-func (h managedWorkspaceHost) PrepareEnabledMirrors(ctx context.Context, r *taskworkspace.Record) []string {
-	return h.s.repoMirrors().PrepareEnabledMirrors(ctx, r)
+func (h managedWorkspaceHost) PrepareWithMirrors(ctx context.Context, req taskworkspace.Request, cacheOnlySupported bool, prepare func(context.Context, taskworkspace.Request) (taskworkspace.Record, error)) (taskworkspace.Record, error) {
+	return h.s.repoMirrors().PrepareWorkspace(ctx, req, cacheOnlySupported, prepare)
 }
 
 func (h managedWorkspaceHost) NamingSettings(ctx context.Context) (workspacenaming.Rules, string, bool) {

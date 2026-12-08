@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
@@ -162,6 +164,65 @@ func TestRemoveMirrorAPIDistinguishesCacheDisableAndForget(t *testing.T) {
 	deleteMirror("?force=1", repositorywire.RepoMirrorForgotten, false, 0)
 	if rec, err := st.RepoMirror(t.Context(), "dev1", "repo_web"); err != nil || rec != nil || removals != 2 {
 		t.Fatalf("force should only forget the row: %+v, %v, calls = %d", rec, err, removals)
+	}
+}
+
+func TestWorkspaceMirrorSelectionRespectsOverridesAndNodeSupport(t *testing.T) {
+	c, host, st := openMirrorStore(t)
+	mux := mirrorMux(t, c)
+	put := func(path, body string) {
+		t.Helper()
+		if w := mirrorRequest(mux, "", http.MethodPut, path, body); w.Code != 200 {
+			t.Fatalf("PUT %s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	const repo = "/api/v1/assistant/repositories/"
+	put(assistantwire.RepoMirrorDefaultsPath, `{"mode":"off","sync_interval_minutes":60}`)
+	put(repo+"manual/mirrors/dev1", `{"enabled":true,"manual_only":true}`)
+	put(repo+"legacy/mirrors/dev1", `{"enabled":true,"auto_sync":false}`)
+	put(repo+"disabled/mirrors/dev1", `{"enabled":false}`)
+
+	host.HandleCalls(func(_ context.Context, _ string, method string, _ any) (any, error) {
+		t.Fatalf("unexpected RPC: %s", method)
+		return nil, nil
+	})
+	req := workspaceRequest(registeredRepo("manual"), registeredRepo("legacy"), registeredRepo("disabled"), registeredRepo("new"))
+	result, err := c.PrepareWorkspace(t.Context(), req, true, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
+		if !slices.Equal(sent.MirrorRepos, []string{"legacy"}) || !slices.Equal(sent.MirrorCacheOnlyRepos, []string{"manual"}) {
+			t.Fatalf("mirror selection = %v, cache-only selection = %v", sent.MirrorRepos, sent.MirrorCacheOnlyRepos)
+		}
+		// The DELETE cannot get in front of a refresh authorized in this prepare.
+		if w := mirrorRequest(mux, "", http.MethodDelete, repo+"legacy/mirrors/dev1?disable=1", ""); w.Code != 409 {
+			t.Fatalf("DELETE during prepare: %d %s", w.Code, w.Body)
+		}
+		return taskworkspace.Record{Error: taskworkspace.Failure(taskworkspace.MirrorSyncRequired, "source", "", "manual", "")}, nil
+	})
+	if err != nil || result.Error == nil || result.Error.Code != taskworkspace.MirrorSyncRequired || result.Error.Reason == "" {
+		t.Fatalf("manual-only cache miss: %+v, %v", result.Error, err)
+	}
+	if rec, err := st.RepoMirror(t.Context(), "dev1", "new"); err != nil || rec != nil {
+		t.Fatalf("the off policy admitted a new mirror: %+v, %v", rec, err)
+	}
+	_, err = c.PrepareWorkspace(t.Context(), req, false, func(context.Context, taskworkspace.Request) (taskworkspace.Record, error) {
+		t.Fatal("prepare was sent to a Node incapable of enforcing manual-only")
+		return taskworkspace.Record{}, nil
+	})
+	var problem *taskworkspace.Problem
+	if !errors.As(err, &problem) || problem.Code != "unsupported" || problem.RepoID != "manual" {
+		t.Fatalf("unsupported cache-only prepare returned %v", err)
+	}
+
+	// Older Nodes can still receive the existing refresh hint. Their replies omit
+	// sync observations and must leave the Manager's last observation alone.
+	legacy := workspaceRequest(registeredRepo("legacy"))
+	_, err = c.PrepareWorkspace(t.Context(), legacy, false, func(_ context.Context, sent taskworkspace.Request) (taskworkspace.Record, error) {
+		if !slices.Equal(sent.MirrorRepos, []string{"legacy"}) || len(sent.MirrorCacheOnlyRepos) != 0 {
+			t.Fatalf("legacy prepare got %+v", sent)
+		}
+		return taskworkspace.Record{State: "ready"}, nil
+	})
+	if rec, readErr := st.RepoMirror(t.Context(), "dev1", "legacy"); err != nil || readErr != nil || rec == nil || !rec.LastSyncedAt.IsZero() {
+		t.Fatalf("legacy prepare recorded unobserved sync: %+v, %v, %v", rec, readErr, err)
 	}
 }
 

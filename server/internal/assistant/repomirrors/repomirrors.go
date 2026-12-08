@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -474,7 +473,7 @@ func (c *Component) remove(ctx context.Context, machineID, repoID string, outcom
 		if isUnknownMirrorMethodError(err) {
 			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("unsupported")
 		}
-		if err != nil {
+		if err != nil || res.RepoID != repositorywire.RepositoryID(repoID) {
 			return repositorywire.MirrorRemoveResponse{}, repoMirrorProblem("remove_failed")
 		}
 		// Finish saving the removal after the Node confirms it, even if the
@@ -533,7 +532,7 @@ func (c *Component) callAndRecordRepoMirrorEnsure(ctx context.Context, st repoMi
 func (c *Component) recordSync(ctx context.Context, st repoMirrorStore, rec repositorywire.RepoMirrorRecord, info repositorywire.MirrorInfo, syncErr error, periodic bool) {
 	// A TTL hit leaves the schedule alone. It can still repair a missed status write.
 	if !periodic && syncErr == nil && info.SkippedReason == "ttl_fresh" &&
-		!rec.LastSyncedAt.IsZero() && !info.LastSyncedAt.After(rec.LastSyncedAt) && rec.LastError == "" {
+		!rec.LastSyncedAt.IsZero() && !info.LastSyncedAt.Truncate(time.Microsecond).After(rec.LastSyncedAt) && rec.LastError == "" {
 		return
 	}
 	now := c.clock()
@@ -567,56 +566,7 @@ func (c *Component) recordSync(ctx context.Context, st repoMirrorStore, rec repo
 	}
 }
 
-// PrepareEnabledMirrors enrolls registered remote repositories on demand, honors saved
-// settings, and returns the IDs of mirrors ready within TTL. Workspaces can prepare directly when
-// a mirror is unavailable or the Node does not support the mirror RPC.
-func (c *Component) PrepareEnabledMirrors(ctx context.Context, r *taskworkspace.Record) []string {
-	if ctx.Err() != nil || r == nil || len(r.Plan.Source.Repositories.Repositories) == 0 {
-		return nil
-	}
-	st, err := c.repoMirrorStore()
-	if err != nil {
-		return nil
-	}
-	machineID := r.Plan.Source.MachineID
-	var ready []string
-	for _, prep := range r.Plan.Source.Repositories.Repositories {
-		if ctx.Err() != nil {
-			break
-		}
-		if prep.Local != nil || !repositorywire.ValidateMirrorRepoID(prep.RepoID) {
-			continue
-		}
-		rec, err := st.RepoMirror(ctx, machineID, prep.RepoID)
-		// Link-only repositories have no catalog revision in the saved source snapshot.
-		if err == nil && rec == nil && prep.SourceSnapshot.CatalogRevision > 0 && ctx.Err() == nil {
-			rec, err = c.enroll(ctx, st, machineID, prep.RepoID)
-		}
-		if err != nil || rec == nil || !rec.Enabled || ctx.Err() != nil {
-			continue
-		}
-		info, ensureErr := c.callAndRecordRepoMirrorEnsure(
-			ctx, st, *rec,
-			prep.SourceSnapshot.Identity,
-			prep.SourceSnapshot.CloneURL,
-			repositorywire.DefaultMirrorFetchTTLSeconds,
-			false,
-			false,
-		)
-		if ensureErr != nil {
-			if errors.Is(ensureErr, repoMirrorProblem("unsupported")) {
-				return nil
-			}
-			continue
-		}
-		if info.Exists {
-			ready = append(ready, string(rec.RepoID))
-		}
-	}
-	return ready
-}
-
-// repoMirrorSyncLoop runs optional, opt-in low-frequency periodic mirror syncs.
+// repoMirrorSyncLoop runs low-frequency periodic mirror syncs.
 // When no mirrors have enabled=true && auto_sync=true, it performs zero Node RPCs.
 func (c *Component) repoMirrorSyncLoop(ctx context.Context) {
 	for {

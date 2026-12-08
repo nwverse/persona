@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,6 +25,68 @@ import (
 type workspaceCallDeadlineHub struct {
 	Hub
 	observe func(context.Context, DeviceCall)
+}
+
+func TestTaskPlanContainerUsesOnDemandRepoMirrors(t *testing.T) {
+	store := repositorystore.New(taskRecoveryDatabase(t))
+	h := newWorkspaceTestHarness(t, store)
+	prepareMethod := taskworkspace.MethodPrefix + "prepare"
+	prepare := h.f.nodes[prepareMethod]
+	syncedAt := time.Now().UTC().Truncate(time.Microsecond)
+	h.f.nodes[prepareMethod] = func(machine string, raw json.RawMessage) (any, error) {
+		out, err := prepare(machine, raw)
+		if err != nil {
+			return nil, err
+		}
+		result := out.(taskworkspace.Record)
+		result.MirrorSyncResults = []repositorywire.MirrorInfo{
+			{RepoID: "repo_web", Exists: true, Fetched: true, HeadCommit: strings.Repeat("a", 40), DefaultRef: "refs/heads/main", LastSyncedAt: syncedAt},
+			{RepoID: "repo_api", Error: "mirror sync failed before direct fallback"},
+		}
+		return result, nil
+	}
+	setHub(h.s, workspaceCallDeadlineHub{Hub: h.f, observe: func(ctx context.Context, call DeviceCall) {
+		if call.Method == repositorywire.MethodRepoMirrorEnsure {
+			t.Error("workspace dispatch sent a standalone mirror ensure")
+		}
+		if call.Method == prepareMethod {
+			deadline, ok := ctx.Deadline()
+			want := taskworkspace.PrepareTimeout(2) + 2*repositorywire.MirrorEnsureTimeout
+			if !ok || time.Until(deadline) > want || time.Until(deadline) < want-time.Second {
+				t.Errorf("prepare deadline leaves %v, want %v for refresh plus fallback", time.Until(deadline), want)
+			}
+		}
+	}})
+
+	ctx := t.Context()
+	args := `{"tasks":[{"title":"Prepare workspace","prompt":"Update the repositories","role":"worker","machine":"box","permission":"bypassPermissions","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":["repo_web","repo_api"]}}}]}`
+	if _, err := h.s.toolTaskPlan(ctx, "mirror-chat", json.RawMessage(args)); err != nil {
+		t.Fatal(err)
+	}
+	plan := readonlyFeedPlan(t, h.s, "mirror-chat")
+	if _, err := h.s.startPlan(ctx, plan.ID, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "workspace agent link", func() bool {
+		todo, ok := h.s.todoNow(plan.Tasks[0].ReservedTodoID)
+		return ok && len(todo.Agents) == 1
+	})
+	h.mu.Lock()
+	hints, count := slices.Clone(h.lastPrepare.MirrorRepos), h.prepareCalls
+	h.mu.Unlock()
+	slices.Sort(hints)
+	if count != 1 || !slices.Equal(hints, []string{"repo_api", "repo_web"}) {
+		t.Fatalf("prepare calls = %d, mirror hints = %v", count, hints)
+	}
+	web, err := store.RepoMirror(ctx, "box", "repo_web")
+	if err != nil || web == nil || !web.AutoSync || !web.NextSyncAt.After(syncedAt) ||
+		!web.LastSyncedAt.Equal(syncedAt) || web.LastHeadCommit != strings.Repeat("a", 40) {
+		t.Fatalf("mirror refresh result = %+v, %v", web, err)
+	}
+	api, err := store.RepoMirror(ctx, "box", "repo_api")
+	if err != nil || api == nil || api.LastError == "" || !api.LastSyncedAt.IsZero() {
+		t.Fatalf("mirror fallback result = %+v, %v", api, err)
+	}
 }
 
 func (h workspaceCallDeadlineHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {

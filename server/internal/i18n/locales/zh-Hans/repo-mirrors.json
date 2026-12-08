@@ -7,5 +7,7 @@
   "unsupported": "该电脑上的 Persona Node 暂不支持受管裸镜像。",
   "sync_failed": "未能在这台电脑上同步受管仓库镜像。",
   "remove_failed": "未能在这台电脑上删除受管仓库镜像。",
-  "busy": "此仓库镜像正在使用中，请稍后重试。"
+  "busy": "此仓库镜像正在使用中，请稍后重试。",
+  "workspace_sync_required": "请先同步此仓库镜像，再重试准备工作区。",
+  "workspace_manual_unsupported": "请更新这台电脑上的 Persona Link，以便在此工作区使用仅手动同步的镜像。"
 }
