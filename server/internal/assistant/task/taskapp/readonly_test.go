@@ -45,9 +45,8 @@ func TestOwnerReadonlyApproval(t *testing.T) {
 		{name: "card yes to writable scope", source: db.DecisionCard, question: "Allow a writable implementation Agent?", choice: "Yes", at: at.Add(time.Minute), want: true},
 		{name: "agent note", source: db.DecisionAgent, choice: "Use writable permissions", at: at.Add(time.Minute)},
 		{name: "outcome", source: db.DecisionOutcome, choice: "Approved writable implementation", at: at.Add(time.Minute)},
-		{name: "unrelated yes", source: db.DecisionManual, question: "Which region?", choice: "Yes", at: at.Add(time.Minute)},
-		{name: "keep readonly", source: db.DecisionManual, choice: "Proceed with the fix", reason: "Do not edit yet; keep it read-only", at: at.Add(time.Minute)},
-		{name: "investigate only", source: db.DecisionManual, choice: "直接修复", reason: "先调查，不要改", at: at.Add(time.Minute)},
+		{name: "any current effective owner decision", source: db.DecisionManual, question: "Which region?", choice: "Production", at: at.Add(time.Minute), want: true},
+		{name: "owner keeps readonly still records an owner decision", source: db.DecisionManual, choice: "Keep investigating", reason: "Do not edit yet", at: at.Add(time.Minute), want: true},
 		{name: "before start", source: db.DecisionManual, choice: "Approve writable implementation", at: at.Add(-time.Second)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

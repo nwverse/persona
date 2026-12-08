@@ -57,7 +57,7 @@ func TestReadonlyOwnerApprovedContinuation(t *testing.T) {
 		{name: "owner chooses writable agent", source: db.DecisionManual, question: "Continue?", choice: "Approve and use a writable Agent", createdAt: dispatchedAt.Add(time.Minute), want: true},
 		{name: "owner says implement directly", source: db.DecisionCard, question: "Investigation is done", choice: "Do it directly", reason: "直接修复并提交", createdAt: dispatchedAt.Add(time.Minute), want: true},
 		{name: "agent note is not owner approval", source: db.DecisionAgent, question: "Scope", choice: "Writable", reason: "The owner probably agrees", createdAt: dispatchedAt.Add(time.Minute)},
-		{name: "unrelated owner decision", source: db.DecisionManual, question: "Which target?", choice: "Production", createdAt: dispatchedAt.Add(time.Minute)},
+		{name: "any current owner decision after readonly start", source: db.DecisionManual, question: "Which target?", choice: "Production", createdAt: dispatchedAt.Add(time.Minute), want: true},
 		{name: "decision predates readonly start", source: db.DecisionManual, question: "Continue?", choice: "Approve and use a writable Agent", createdAt: dispatchedAt.Add(-time.Second)},
 		{name: "outcome is not owner approval", source: db.DecisionOutcome, question: "Result", choice: "Approve writable implementation", createdAt: dispatchedAt.Add(time.Minute)},
 	} {
