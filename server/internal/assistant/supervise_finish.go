@@ -334,6 +334,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		anyPushReleased bool
 		lookupMachine   string
 		hasPending      bool
+		endedUncertain  supervisionHold
 	)
 	for _, entry := range b.activeHolds[key] {
 		if !entry.active(now) {
@@ -359,6 +360,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 			lookupMachine = p.hold.Machine
 		}
 	}
+	endedUncertain = b.endedUncertainHolds[key]
 	// Only a single unreleased active lease with no pending holds may skip live transcript
 	// verification. Whenever any lease is PushReleased, multiple active leases coexist, or
 	// any pending hold exists, verify the live turn's relay ID and fail closed on uncertainty.
@@ -451,6 +453,10 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		}
 	}
 	if !hold.active(time.Now()) || a.Visibility == "silent" && hold.Visible {
+		if endedUncertain.active(now) {
+			b.mu.Unlock()
+			return "", errSupervisionFinishInactive
+		}
 		noop, reason := supervisionFinishRefusal(initialHold, hold, now, activeCount, hasPending, needCheck, readOK, a.Visibility)
 		b.mu.Unlock()
 		if noop {

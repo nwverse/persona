@@ -469,11 +469,15 @@ type superviseBook struct {
 
 	// noMainSince is when digests started leaving signals waiting for a main conversation (zero: the last one left none
 	// waiting), noMainLogged when that was last logged (sendDigest).
-	noMainSince, noMainLogged               time.Time
-	holds                                   map[string]supervisionHold
-	holdsLoaded, holdsDirty                 bool
-	activeHolds                             map[string]map[time.Time]supervisionHold
-	pendingHolds                            map[string]map[string]pendingSupervisionHold
+	noMainSince, noMainLogged time.Time
+	holds                     map[string]supervisionHold
+	holdsLoaded, holdsDirty   bool
+	activeHolds               map[string]map[time.Time]supervisionHold
+	pendingHolds              map[string]map[string]pendingSupervisionHold
+	// endedUncertainHolds keeps an unconfirmed delivery's removed pending hold for the rest of this process.
+	// Unlike the persisted holds it cannot survive a restart; it prevents the finish tool from treating that exact
+	// just-ended turn as an ordinary conversation before a newer turn starts.
+	endedUncertainHolds                     map[string]supervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
 	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
