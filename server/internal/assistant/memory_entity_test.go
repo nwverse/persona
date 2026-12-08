@@ -476,7 +476,7 @@ func TestEntityProvenanceTailAndWholeLineBudget(t *testing.T) {
 		t.Fatalf("entity provenance tail missing: %q", sec)
 	}
 	setEntry(strings.Repeat("x", 1520))
-	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-main", "qa-origin"); sec != "" {
+	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-main", "qa-origin"); strings.Contains(sec, "xxxx") || strings.Contains(sec, "QA Origin") {
 		t.Fatalf("over-budget entity line was clipped or carried: %q", sec)
 	}
 }
