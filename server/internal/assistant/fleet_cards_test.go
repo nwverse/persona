@@ -752,6 +752,7 @@ func TestCodexNativeApprovalOwnsItsScreen(t *testing.T) {
 				if err := s.resolve(onlyCard(t, s), proto.Resolution{Option: "1"}); err != nil {
 					t.Fatalf("independent terminal dialog could not be answered: %v", err)
 				}
+				elapse(screenRecheckFor + screenRecheck)
 			})
 		})
 	}
