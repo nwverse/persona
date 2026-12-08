@@ -191,6 +191,7 @@ func initializeInstructions(ctx context.Context, base, client string) string {
 	if err != nil {
 		return base
 	}
+	base += assistantInstructions(snap.Tools)
 	if snap.Fold != nil {
 		base += foldUsageInstruction
 	}

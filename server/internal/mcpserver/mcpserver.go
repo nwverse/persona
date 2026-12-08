@@ -367,7 +367,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		}
 		instructions := "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
 			"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
-			"mail_send asks the user to approve on the phone before sending." + assistantInstructions()
+			"mail_send asks the user to approve on the phone before sending."
 		instructions = initializeInstructions(ctx, instructions, p.ClientInfo.Name)
 		return map[string]any{
 			"protocolVersion": p.ProtocolVersion,
@@ -751,13 +751,26 @@ func sessionID() string {
 	return os.Getenv("CLAUDE_SESSION_ID")
 }
 
-func assistantInstructions() string {
+func assistantInstructions(tools []map[string]any) string {
 	if !isAssistant() {
 		return ""
 	}
-	return " As the Persona assistant you also have: ask_user (questions shown on the phone; AskUserQuestion does not work here), " +
-		"notify_user (push notification), schedule_followup / list_followups / cancel_followup (wake yourself up later), " +
-		"agents_* (the coding agents on the user's computers) and lark_* (Feishu chats, calendar, docs, search)."
+	var names []string
+	for _, tool := range tools {
+		name := tool["name"].(string)
+		switch name {
+		case "ask_user", "notify_user", "schedule_followup", "list_followups", "cancel_followup":
+			names = append(names, name)
+		default:
+			if strings.HasPrefix(name, "agents_") || strings.HasPrefix(name, "lark_") {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " As the Persona assistant you also have: " + strings.Join(names, ", ") + "."
 }
 
 func toolResult(r proto.ToolResult) map[string]any {

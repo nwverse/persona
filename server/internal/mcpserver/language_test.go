@@ -10,6 +10,26 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
+func TestAssistantInitializationNamesOnlyMountedTools(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	installFoldRecorder(t, []byte(`{"tools":[{"name":"ask_user"},{"name":"agents_list"},{"name":"lark_search"}]}`), nil)
+	init, rpcErr := handle(t.Context(), "test", request{Method: "initialize"})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	instructions := init.(map[string]any)["instructions"].(string)
+	for _, name := range []string{"ask_user", "agents_list", "lark_search"} {
+		if !strings.Contains(instructions, name) {
+			t.Errorf("mounted tool %q missing from instructions", name)
+		}
+	}
+	for _, name := range []string{"notify_user", "schedule_followup", "agents_*", "lark_*", "AskUserQuestion"} {
+		if strings.Contains(instructions, name) {
+			t.Errorf("unmounted tool %q mentioned in instructions", name)
+		}
+	}
+}
+
 func TestClaudeInitializationDeduplicatesEnglishGuidance(t *testing.T) {
 	tool := prompts.Tool("ask_user", "en")
 	suffix := prompts.MCPLanguageGuidance("en")
