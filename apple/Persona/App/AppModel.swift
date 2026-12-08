@@ -3767,7 +3767,7 @@ final class AppModel {
         }
         for _ in 0..<8 {
             guard shouldApply?() ?? true else { return }
-            let response: NewerResponse?
+            let response: APIClient.NewerResponse?
             do {
                 response = try await api.items(key, afterSeq: store.covered)
             } catch {
