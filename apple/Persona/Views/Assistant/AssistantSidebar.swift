@@ -1975,34 +1975,33 @@ extension AssistantSidebar {
         if !recent.isEmpty {
             recentHeading(recent)
         }
-        // The Tab Bar layout's drawer says All beside the heading instead (the owner, variant B): the drawer is the
-        // chats now, so the full list belongs on their heading and not in a row under them.
-        if !tabDrawer { allChatsRow }
+        // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970); the other
+        // layouts keep their All Chats row.
+        if tabDrawer { viewAllChatsRow } else { allChatsRow }
         archivedRow(archived)
     }
 
-    /// All beside the chats' heading, in the Tab Bar layout's drawer (#24480, variant B): the same full list as
-    /// `allChatsRow`, where the owner asked for it — the drawer is the chats there, so their heading carries the way
-    /// to all of them and no row stands under them for it.
-    private var allChatsOnHeading: some View {
+    /// View All Chats under the chats, in the Tab Bar layout's drawer (#25970, the owner: as the web's sidebar ends
+    /// its Persona chats, `SidebarFooterLink`): the words and a chevron after them, in the Recent heading's size and
+    /// color. It stays while Recent is folded or empty, so every chat is always one tap away (on the heading, as
+    /// #24480 had it, All went with an empty Recent). No count beside it: the web counts the chats it holds, but the hub
+    /// sends no total, and a count is the hub's to give (docs/architecture/server-first-logic.md).
+    private var viewAllChatsRow: some View {
         Button { ui.autoList = AutoConversationsRoute(source: nil) } label: {
             HStack(spacing: Theme.Space.xxs) {
-                // The catalog's own "All", already translated, as the sidebar's directions row and Knowledge use it:
-                // a key of my own would have read as its English text in every other language until someone noticed
-                // (the l10n check passes a SwiftUI literal key the catalog lacks).
-                Text("All")
+                Text("View All Chats [Assistant Sidebar 25970]")
                     .font(Theme.Font.caption)
                     .foregroundStyle(Color.secondary)
                     .lineLimit(1)
                 ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(Color.secondary)
+                Spacer(minLength: 0)
             }
-            .padding(.trailing, Theme.Space.m)
-            .padding(.top, Theme.Space.l)
-            .padding(.bottom, Theme.Space.xs)
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(String(localized: "All Chats"))
         .accessibilityIdentifier("sidebar-all-chats")
     }
 
