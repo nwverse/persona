@@ -71,8 +71,9 @@ func TestInboxTaskLinkCacheMatchesUncached(t *testing.T) {
 	issue.inputs.fields.context = "Closes #11."
 	unmatched := taskLinkGitHub("unmatched", "issues", "9")
 	mail := &taskLinkFixture{id: "mail", inputs: NewInboxTaskLinkInputs("mail", "", "", long+"See "+taskLinkTestBase+"/issues/12.", "", "", nil)}
-	items := []*taskLinkFixture{pr, duplicate, excluded, issue, unmatched, mail}
-	wants := []string{"closing-pr", "closing-pr", "excluded-pr", "closing-pr", "", "prose"}
+	chat := &taskLinkFixture{id: "chat", inputs: NewInboxTaskLinkInputs("larkcli", "", "", "", taskLinkTestBase+"/pull/40", "", nil)}
+	items := []*taskLinkFixture{pr, duplicate, excluded, issue, unmatched, mail, chat}
+	wants := []string{"closing-pr", "closing-pr", "excluded-pr", "closing-pr", "", "prose", "closing-pr"}
 	idx := NewInboxTaskIndex()
 	idx.Add(NewMatchTask("closing-pr", taskLinkTestBase+"/pull/40", nil, "", "", nil), nil)
 	idx.Add(NewMatchTask("excluded-pr", taskLinkTestBase+"/pull/41", nil, "", "", nil), nil)

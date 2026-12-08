@@ -2902,8 +2902,9 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 
 - A 60-second profile of an idle manager attributed about 670 ms of CPU (23%) to `linkInboxTaskURLs`. Parsing closing
   claims took about 320 ms, and matching item refs took about 180 ms. String concatenation and copying accounted for
-  about 250 ms in that profile. With 2,000 items and 200 tasks, the first devbox benchmark, which included rebuilding
-  the task index, went from about 564 ms per uncached pass to 2.4 ms per warm pass.
+  about 250 ms in that profile. On the devbox, `BenchmarkInboxTaskLinkPass` used 2,000 items and 200 tasks (`-count=5`).
+  The uncached pass took about 555 ms/op, 13.0 MB/op, and 23,636 allocs/op. The warm-cache pass took about
+  0.45 ms/op, 99 KB/op, and 667 allocs/op.
 - Keep parsed refs by item ID. Compare the original title, preview, context, URL, source, thread, and tags by value
   before joining text. Parse from the saved inputs and keep an owned tag copy, since connector updates can edit tags
   in place. On a hit, retain the current equal strings so the next comparison can share their backing bytes. Prune

@@ -341,7 +341,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	var candidates []taskapp.URLCandidate
 	candItems := map[string]*InboxItem{}
 	b.mu.Lock()
-	b.taskLinkCache.Prune(func(id string) bool { return b.items[id] != nil })
+	b.taskLinkCache.Prune(func(id string) bool { return b.items[id] != nil }) // Drop deleted items so the cache can shrink.
 	for _, it := range b.items {
 		if itemVisibilityExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) {
 			continue
