@@ -49,7 +49,7 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 		return false
 	}
 	for _, c := range v.calls {
-		if !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg.Gates, c) || c.isCLIResourceDownload() {
+		if !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg, c) || c.isCLIResourceDownload() {
 			return false
 		}
 		if c.fileBody || c.queryUnknown || c.dataInQuery {

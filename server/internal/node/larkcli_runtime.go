@@ -92,10 +92,11 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	confirmWrites := key.space || key.remote || n.isRemoteRuntimeSession(key.session) || identity.InSpace(in.Cwd)
 	mode, _ := n.modesOf(key.session)
 	bypass := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(key.session) && n.guestOf(key.session) == nil
+	autoApprove := bypass && origin != originInbox && cfg.Policy.FullAccessAutoApprove
 	if confirmWrites && (!known || !larkCallRead(cfg.Gates, c)) {
 		decision = "confirm"
 	}
-	if bypass && known && decision != "allow" && larkCallCanBypass(cfg.Gates, c) {
+	if bypass && decision != "allow" && (autoApprove || (known && larkCallCanBypass(cfg, c))) {
 		decision = "allow"
 	}
 	if decision != "allow" {

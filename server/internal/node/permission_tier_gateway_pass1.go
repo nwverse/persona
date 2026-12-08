@@ -1137,7 +1137,7 @@ func (g *permissionTierGateway) inspectGateCallPass1(
 		return
 	}
 
-	if decision != "allow" || !larkCallCanBypass(req.config.Gates, c) || anyDynamic {
+	if decision != "allow" || !larkCallCanBypass(req.config, c) || anyDynamic {
 		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
 			reasonCode:     reasonCodeConfirmRuleApproval,
 			humanReason:    fmt.Sprintf("Gated call %s %s on %q is not explicitly allowlisted for silent read-only execution.", c.Method, safePath, gate.Command),

@@ -634,7 +634,7 @@ func TestLarkCallCanBypassFailsClosedOnOpaqueOrAmbiguousBody(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gates := []proto.CommandGate{{Command: "ex", Rules: tc.rules}}
-			if got := larkCallCanBypass(gates, tc.call); got != tc.want {
+			if got := larkCallCanBypass(proto.AssistantLark{Gates: gates}, tc.call); got != tc.want {
 				t.Fatalf("larkCallCanBypass = %v, want %v", got, tc.want)
 			}
 		})

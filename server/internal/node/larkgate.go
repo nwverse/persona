@@ -27,7 +27,7 @@ import (
 //   - only gated calls (and a few output filters): each call goes by its gate's rules (the first match: allow, confirm
 //     on the phone first with method, path and body on the card, or deny; none matching is confirmed); lark-cli's
 //     by its own risk level (larkcligate.go). Assistant bypass skips cards only for classified reads, ordinary
-//     writes, and calls allowed by configured or per-chat rules; explicit extension write confirmations,
+//     writes, and calls allowed by configured or per-chat rules; explicit confirmation rules,
 //     unconfigured Lark sends as the user, deletion and calls it cannot classify still ask. Non-Lark commands such as
 //     rm, git and tee remain outside this gate. Local redirect targets do not change a call's classification.
 //     Opaque execution requires confirmation when the
@@ -256,7 +256,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	// classified: every call read off the command and nothing else in it that the gate cannot follow.
 	classified := !v.unparsed && !v.unknown && !v.unsure
-	canBypass := func(c larkCall) bool { return larkCallCanBypass(cfg.Gates, c) }
+	canBypass := func(c larkCall) bool { return larkCallCanBypass(cfg, c) }
 	for _, c := range v.calls {
 		decision := larkDecision(cfg, c)
 		if decision == "deny" {
@@ -370,19 +370,20 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	var ask, covered, bypassed []larkCall
 	for _, c := range v.calls {
 		decision := larkDecision(cfg, c)
+		if decision == "deny" {
+			return larkCheckOutcome{decision: "deny", reason: "这个操作按配置不允许（" + c.Method + " " + c.Path + "）。"}, nil
+		}
 		if bypass && decision != "allow" {
 			if canBypass(c) || autoApprove {
 				bypassed = append(bypassed, c)
 				continue
 			}
-			decision = "confirm" // hard boundaries and explicit extension write confirmations still ask
+			decision = "confirm" // hard boundaries and explicit confirmation rules still ask
 		}
 		if decision == "allow" && confirmWrites && !larkCallRead(cfg.Gates, c) {
 			decision = "confirm"
 		}
 		switch decision {
-		case "deny":
-			return larkCheckOutcome{decision: "deny", reason: "这个操作按配置不允许（" + c.Method + " " + c.Path + "）。"}, nil
 		case "allow":
 		default:
 			if confirmWrites || c.isCLIResourceDownload() || n.isAssistantSession(session) || !n.larkAlways(session, larkPattern(c)) {
@@ -485,7 +486,7 @@ func canRelaxNonGatedBypassScript(
 		return false
 	}
 	for _, c := range v.calls {
-		if c.unverified || !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg.Gates, c) {
+		if c.unverified || !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg, c) {
 			return false
 		}
 	}

@@ -22,6 +22,9 @@ func larkGateRules() larkgateport.Gate { return larkgateport.Get(nodeModules()) 
 // `{"method":"CLI","path":"im/+messages-send","action":"allow"}`).
 func larkDecision(cfg proto.AssistantLark, c larkCall) string {
 	if c.CLI {
+		if hasAmbiguousOrOpaqueRulesBody(cfg.Rules, true, c) {
+			return decideLarkCLIOpaqueBody(cfg.Rules, c)
+		}
 		if action, ok := matchLark(cfg.Rules, c); ok {
 			return action
 		}
@@ -75,6 +78,58 @@ func larkDecision(cfg proto.AssistantLark, c larkCall) string {
 	// a read even when the gate only declares its writes and a catch-all, but a
 	// body-scoped rule still has to match before that read can go.
 	if cardFreeRead {
+		return "allow"
+	}
+	return "confirm"
+}
+
+// decideLarkCLIOpaqueBody decides a lark-cli call whose JSON body is opaque or ambiguous
+// (malformed/non-object JSON, duplicate keys, or case-variant keys against a body-scoped rule).
+// It mirrors decideLarkOpaqueBody so uninspectable bodies cannot slip past body-scoped deny or
+// confirm rules into a later allow or read fallback (#23694).
+func decideLarkCLIOpaqueBody(rules []proto.LarkRule, c larkCall) string {
+	sawBodyDeny := false
+	sawBodyConfirm := false
+	for _, r := range rules {
+		if (r.Method != "*" && !strings.EqualFold(r.Method, c.Method)) || !pathMatches(r.Path, c.Path) {
+			continue
+		}
+		if len(r.Body) > 0 {
+			switch r.Action {
+			case "deny":
+				sawBodyDeny = true
+			case "allow":
+				// An uninspectable body cannot prove it satisfies a body-scoped allow rule.
+			default:
+				sawBodyConfirm = true
+			}
+			continue
+		}
+		switch r.Action {
+		case "deny":
+			return "deny"
+		case "allow":
+			if sawBodyDeny {
+				return "deny"
+			}
+			if sawBodyConfirm {
+				return "confirm"
+			}
+			return "allow"
+		default:
+			if sawBodyDeny {
+				return "deny"
+			}
+			return r.Action
+		}
+	}
+	if sawBodyDeny {
+		return "deny"
+	}
+	if sawBodyConfirm {
+		return "confirm"
+	}
+	if r := larkGateRules(); r != nil && r.CLIRead(c.Method, c.Risk) {
 		return "allow"
 	}
 	return "confirm"
@@ -272,11 +327,15 @@ func pathMatches(pattern, path string) bool {
 // or uses a case-variant top-level key (e.g. "RECEIVE_ID" for a rule on "receive_id") that case-insensitive
 // upstreams (such as Go's encoding/json) can still bind to the restricted field.
 func hasAmbiguousOrOpaqueRuleBody(g proto.CommandGate, c larkCall) bool {
+	return hasAmbiguousOrOpaqueRulesBody(g.Rules, g.Auth == nil, c)
+}
+
+func hasAmbiguousOrOpaqueRulesBody(rules []proto.LarkRule, noAuth bool, c larkCall) bool {
 	if c.fileBody || c.dataInQuery || strings.TrimSpace(c.Body) == "" {
 		return false
 	}
 	hasBodyRule := false
-	for _, r := range g.Rules {
+	for _, r := range rules {
 		if len(r.Body) > 0 && (r.Method == "*" || strings.EqualFold(r.Method, c.Method)) && pathMatches(r.Path, c.Path) {
 			hasBodyRule = true
 			break
@@ -287,13 +346,13 @@ func hasAmbiguousOrOpaqueRuleBody(g proto.CommandGate, c larkCall) bool {
 	}
 	v, ok := decodeGateJSON([]byte(c.Body))
 	if !ok {
-		return g.Auth == nil || c.bodyLiteral || !strings.Contains(c.Body, "$")
+		return noAuth || c.bodyLiteral || !strings.Contains(c.Body, "$")
 	}
 	obj, isObj := v.(map[string]any)
 	if !isObj {
-		return g.Auth == nil || c.bodyLiteral || !strings.Contains(c.Body, "$")
+		return noAuth || c.bodyLiteral || !strings.Contains(c.Body, "$")
 	}
-	for _, r := range g.Rules {
+	for _, r := range rules {
 		if len(r.Body) == 0 || (r.Method != "*" && !strings.EqualFold(r.Method, c.Method)) || !pathMatches(r.Path, c.Path) {
 			continue
 		}
@@ -550,18 +609,30 @@ func larkBypassSafe(c larkCall) bool {
 	return httpMethod.MatchString(c.Method) && !strings.Contains(c.Path, "$")
 }
 
-// larkCallCanBypass honors specific extension write confirmation rules even in bypass mode,
-// failing closed when an opaque or ambiguous body could hide a body-scoped restriction (#23694).
-func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
+// larkCallCanBypass honors explicit confirmation and denial rules even in bypass mode
+// for both command gates and lark-cli, failing closed when an opaque or ambiguous body
+// could hide a body-scoped restriction (#23694).
+func larkCallCanBypass(cfg proto.AssistantLark, c larkCall) bool {
 	if !larkBypassSafe(c) {
 		return false
 	}
-	if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || larkCallRead(gates, c) {
+	if c.CLI {
+		return rulesCanBypass(cfg.Rules, c, hasAmbiguousOrOpaqueRulesBody(cfg.Rules, true, c), false)
+	}
+	if c.Gate < 0 || c.Gate >= len(cfg.Gates) {
 		return true
 	}
-	g := gates[c.Gate]
-	if c.opaqueBody || hasAmbiguousOrOpaqueRuleBody(g, c) || (c.fileBody && g.Auth == nil) {
-		for _, r := range g.Rules {
+	g := cfg.Gates[c.Gate]
+	opaque := c.opaqueBody || hasAmbiguousOrOpaqueRuleBody(g, c) || (c.fileBody && g.Auth == nil)
+	return rulesCanBypass(g.Rules, c, opaque, true)
+}
+
+func rulesCanBypass(rules []proto.LarkRule, c larkCall, opaqueOrAmbiguous, allowCatchAllConfirm bool) bool {
+	isCatchAllConfirm := func(r proto.LarkRule) bool {
+		return allowCatchAllConfirm && r.Action == "confirm" && r.Method == "*" && strings.Trim(r.Path, "/") == "**" && len(r.Body) == 0
+	}
+	if opaqueOrAmbiguous {
+		for _, r := range rules {
 			if (r.Method != "*" && !strings.EqualFold(r.Method, c.Method)) || !pathMatches(r.Path, c.Path) {
 				continue
 			}
@@ -571,14 +642,12 @@ func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
 				}
 				continue
 			}
-			return r.Action != "confirm" && r.Action != "deny" ||
-				(r.Action == "confirm" && r.Method == "*" && strings.Trim(r.Path, "/") == "**")
+			return (r.Action != "confirm" && r.Action != "deny") || isCatchAllConfirm(r)
 		}
 		return true
 	}
-	rule, ok := firstLark(g.Rules, c)
-	return !ok || (rule.Action != "confirm" && rule.Action != "deny") ||
-		(rule.Method == "*" && strings.Trim(rule.Path, "/") == "**" && len(rule.Body) == 0)
+	rule, ok := firstLark(rules, c)
+	return !ok || (rule.Action != "confirm" && rule.Action != "deny") || isCatchAllConfirm(rule)
 }
 
 // larkCallOutwardWrite reports whether c is a gated connector write acting as the owner

@@ -250,7 +250,7 @@ func proveGateReadOnlyCall(gate proto.CommandGate, gateIdx int, args []string, r
 		return false
 	}
 	c.Gate = gateIdx
-	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config.Gates, c)
+	return larkCallRead(req.config.Gates, c) && larkDecision(req.config, c) == "allow" && larkCallCanBypass(req.config, c)
 }
 
 func proveLarkCLIReadOnly(args []string, req gatewayRequest) bool {
