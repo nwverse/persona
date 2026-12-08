@@ -228,9 +228,6 @@ func uiPackage(t *testing.T) string {
 // A plugin's declarative UI: listed where it goes, drawn by the plugin and held to what the apps draw, its actions
 // answered; a launcher section reaches its gateway with the key the plugin never sees; events reach it.
 func TestOnePasswordOldHubCheckAgainReportsExtensionUpdateRequired(t *testing.T) {
-	// The UI test program takes its initialize identity from the environment.
-	t.Setenv("EXAMPLE_UI_ID", onepasswordExtensionID)
-	t.Setenv("EXAMPLE_UI_VERSION", "0.4.10")
 	h, _ := extensionTestHub(t)
 	mux := h.routes()
 
@@ -242,7 +239,9 @@ func TestOnePasswordOldHubCheckAgainReportsExtensionUpdateRequired(t *testing.T)
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "bin", "ui"), []byte("#!/bin/sh\nPERSONA_TEST_PLUGIN=ui exec "+self+" \"$@\"\n"), 0o755); err != nil {
+	// Installed programs run with a clean environment, so the test identity must be set in the wrapper itself.
+	wrapper := "#!/bin/sh\nEXAMPLE_UI_ID=" + onepasswordExtensionID + " EXAMPLE_UI_VERSION=0.4.10 PERSONA_TEST_PLUGIN=ui exec " + self + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "bin", "ui"), []byte(wrapper), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	manifest := fmt.Sprintf(`{"manifest_version": 1, "id": "onepassword", "name": "1Password", "version": "0.4.10",
