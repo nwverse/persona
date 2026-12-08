@@ -18,6 +18,8 @@ export interface TabItem<T extends string> {
   /** The tab's words (one line, never wrapped). */
   label: string;
   icon?: IconName;
+  /** Drawn before the words in place of an icon: a live mark (the state of what the panel holds). */
+  leading?: ReactNode;
   /** How many the panel holds (CountBadge, nothing at zero). */
   count?: number;
   countTone?: CountTone;
@@ -150,6 +152,7 @@ export function Tabs<T extends string>({ items, value, onChange, label, idBase, 
               className={LOOK.tab}
             >
               {it.icon && <Icon name={it.icon} size={14} className="shrink-0" />}
+              {it.leading}
               <span className={onClose ? LOOK.closableWords : undefined}>{it.label}</span>
               {it.count !== undefined && <CountBadge count={it.count} tone={it.countTone ?? "neutral"} label={it.countLabel} />}
               {it.trailing}
