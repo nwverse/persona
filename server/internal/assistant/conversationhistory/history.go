@@ -85,8 +85,6 @@ type Options struct {
 	// key for each direction leader; its value is the bound project slug, which
 	// may be empty.
 	placeFacts func(ctx context.Context, ids []string) (spaces, leaders map[string]string)
-	// places is this Run's resolved copy, consumed by Page.
-	places map[string]conversationPlace
 	// logical resolves physical segments to their logical conversation; sameMachine recognizes an alias of
 	// the logical root's machine. A nil lookup means logical conversations are not configured.
 	logical     LogicalLookup
@@ -119,33 +117,29 @@ func (o Options) Places(facts func(ctx context.Context, ids []string) (spaces, l
 	return o
 }
 
-type conversationPlace struct {
-	space      string
-	spaceKnown bool
-	leader     bool
-	project    string
-}
-
-// resolvePlaces asks once for the whole merged page catalog, never per row.
-func (o *Options) resolvePlaces(ctx context.Context, list []proto.Session) {
-	if o.placeFacts == nil {
+// applyPlaces asks once for the final page's ids, never for rows filtered out
+// by since/until or cut by offset/limit and never once per row.
+func (o *Options) applyPlaces(ctx context.Context, items []assistantwire.AssistantConversation) {
+	if o.placeFacts == nil || len(items) == 0 {
 		return
 	}
-	ids := make([]string, 0, len(list))
-	for _, c := range list {
-		ids = append(ids, c.SessionID)
+	ids := make([]string, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
 	}
 	spaces, leaders := o.placeFacts(ctx, ids)
-	o.places = make(map[string]conversationPlace, len(ids))
-	for _, id := range ids {
-		p := conversationPlace{}
-		if space, ok := spaces[id]; ok {
-			p.space, p.spaceKnown = space, true
+	for i := range items {
+		e := &items[i]
+		if e.Main {
+			e.Space, e.Project = "", ""
+			continue
 		}
-		if project, ok := leaders[id]; ok {
-			p.leader, p.project = true, project
+		if space, ok := spaces[e.ID]; ok {
+			e.Space = space
 		}
-		o.places[id] = p
+		if project, ok := leaders[e.ID]; ok {
+			e.Space, e.Project = "", project
+		}
 	}
 }
 
@@ -324,8 +318,9 @@ func Run(ctx context.Context, o Options, live []proto.Session) assistantwire.Ass
 			}
 		}
 	}
-	o.resolvePlaces(ctx, merged)
-	return Page(o, merged)
+	res := Page(o, merged)
+	o.applyPlaces(ctx, res.Items)
+	return res
 }
 
 // Find locates one conversation for assistant.messages: first in the decorated live list (which the messages
@@ -437,14 +432,6 @@ func Page(o Options, list []proto.Session) assistantwire.AssistantConversationsR
 			Updated:  c.UpdatedAt,
 		}
 		space, project := c.Space, ""
-		if p, ok := o.places[c.SessionID]; ok {
-			if p.spaceKnown {
-				space = p.space
-			}
-			if p.leader {
-				space, project = "", p.project
-			}
-		}
 		if e.Main {
 			space, project = "", ""
 		}

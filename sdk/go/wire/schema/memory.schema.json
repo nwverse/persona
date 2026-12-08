@@ -65,7 +65,7 @@
     },
     "MemoryPlaceID": {
       "description": "An opaque place coordinate, never parsed. It is 1..128 Unicode code points and must contain a non-whitespace character and no Unicode control character (Cc). Unlike the entry id, it may contain spaces, slash, at sign, plus, hash, non-ASCII letters and leading dot/underscore. The hub trims the ends, collapses internal whitespace and lowercases it for validation storage and every comparison; extensions should send the authoritative coordinate in its natural form. The entry's own id keeps its stricter pattern.",
-      "type": "string", "x-id": "MemoryPlaceID", "minLength": 1, "maxLength": 128, "pattern": "^(?=\\S)[^\\x00-\\x1f\\x7f-\\x9f]*$"
+      "type": "string", "x-id": "MemoryPlaceID", "minLength": 1, "maxLength": 128, "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$"
     },
     "MemoryPlaceRef": {
       "description": "One place on the wide-to-narrow applicability line. kind is the level; id is the opaque authoritative coordinate described by MemoryPlaceID; name is the human-readable name rendered with the entry so the line stands on its own. A place and an ancestor place count as the same line when the hub checks the block. For the main conversation's positive provenance use {kind: system, id: persona}, not {kind: space, id: main}; the latter would be a descendant of the system root and could add a false provenance tail.",

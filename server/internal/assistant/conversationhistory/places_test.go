@@ -20,8 +20,11 @@ func TestRunAddsConversationSpaceAndProject(t *testing.T) {
 		{SessionID: "conv-space", UpdatedAt: now, Space: "stale-space"},
 		{SessionID: "conv-leader", UpdatedAt: now, Space: "should-be-blank"},
 		{SessionID: "conv-plain", UpdatedAt: now},
+		{SessionID: "conv-page-1", UpdatedAt: now.Add(-30 * time.Minute)},
+		{SessionID: "conv-page-2", UpdatedAt: now.Add(-31 * time.Minute)},
+		{SessionID: "conv-before-since", UpdatedAt: now.Add(-2 * time.Hour)},
 	}
-	o := pageOptions(now.Add(-time.Hour), time.Time{}, 50, 0)
+	o := pageOptions(now.Add(-time.Hour), time.Time{}, 4, 0)
 	o.main = "conv-main"
 	var asked []string
 	o = o.Places(func(_ context.Context, ids []string) (map[string]string, map[string]string) {
@@ -37,11 +40,17 @@ func TestRunAddsConversationSpaceAndProject(t *testing.T) {
 	})
 
 	res := Run(t.Context(), o, list)
-	if res.Total != 4 || len(res.Items) != 4 {
-		t.Fatalf("items = %d total %d, want 4", len(res.Items), res.Total)
+	if res.Total != 6 || len(res.Items) != 4 {
+		t.Fatalf("items = %d total %d, want first page of 4 from 6 in-window conversations", len(res.Items), res.Total)
 	}
+	wantFirst := map[string]bool{"conv-main": true, "conv-space": true, "conv-leader": true, "conv-plain": true}
 	if len(asked) != 4 {
-		t.Fatalf("place facts asked for %v, want one batch of 4", asked)
+		t.Fatalf("place facts asked for %v, want only the four returned ids", asked)
+	}
+	for _, id := range asked {
+		if !wantFirst[id] {
+			t.Errorf("place facts asked for %q, which was filtered out or paged out: %v", id, asked)
+		}
 	}
 	byID := map[string]int{}
 	for i, item := range res.Items {
@@ -87,5 +96,22 @@ func TestRunAddsConversationSpaceAndProject(t *testing.T) {
 	}
 	if string(leaderFields["project"]) != `"proj-alpha"` {
 		t.Errorf("leader project missing: %s", leaderRaw)
+	}
+
+	// The offset page asks only for its own two ids, never the first page or
+	// the conversation excluded by since.
+	asked = nil
+	o.offset = 4
+	second := Run(t.Context(), o, list)
+	if second.Total != 6 || len(second.Items) != 2 {
+		t.Fatalf("second page items = %d total %d, want 2 of 6", len(second.Items), second.Total)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("offset page place facts asked for %v, want exactly its two items", asked)
+	}
+	for _, id := range asked {
+		if id != "conv-page-1" && id != "conv-page-2" {
+			t.Errorf("offset page asked for non-returned id %q: %v", id, asked)
+		}
 	}
 }

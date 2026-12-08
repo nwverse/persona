@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -155,5 +156,44 @@ func TestSharedPlaceVectorsCoverage(t *testing.T) {
 				t.Fatalf("whereAllows = %v, want %v (place=%v main=%v)", got, tc.Allow, place, main)
 			}
 		})
+	}
+}
+
+// The schema's place-id regex must be RE2-compatible, allow leading/trailing
+// ordinary spaces (the boundary trims them), and still require a non-space,
+// non-control character. It is read from the schema itself so the published
+// contract and the Go tests cannot drift.
+func TestMemoryPlaceIDSchemaPatternRE2AndVectors(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "..", "schema", "extension", "memory.schema.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read memory schema: %v", err)
+	}
+	var doc struct {
+		Defs map[string]json.RawMessage `json:"$defs"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode memory schema: %v", err)
+	}
+	var def struct {
+		Pattern string `json:"pattern"`
+	}
+	if err := json.Unmarshal(doc.Defs["MemoryPlaceID"], &def); err != nil {
+		t.Fatalf("decode MemoryPlaceID: %v", err)
+	}
+	re, err := regexp.Compile(def.Pattern)
+	if err != nil {
+		t.Fatalf("MemoryPlaceID pattern is not RE2-compatible: %v", err)
+	}
+	v := loadApplicabilityVectors(t)
+	for _, tc := range v.Normalize {
+		if !re.MatchString(tc.ID) {
+			t.Errorf("schema pattern rejects normalization sample %q", tc.ID)
+		}
+	}
+	for _, id := range []string{"", "   ", "bad\nid", "bad\tid", "bad\x00id", "bad\x7fid", "bad\u0085id"} {
+		if re.MatchString(id) {
+			t.Errorf("schema pattern accepts empty/whitespace/control id %q", id)
+		}
 	}
 }
