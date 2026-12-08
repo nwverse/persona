@@ -90,6 +90,7 @@ type fleetBook struct {
 	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
 	// never reads what this one writes (#4554).
 	upgradeEvery, upgradeFor time.Duration
+	proposalRetry            time.Duration  // overrides reconcileOwnerProposalClaim's 200 ms between tries (0: that), as above
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
@@ -506,6 +507,9 @@ func turnErrorCode(text string) string {
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
+	case modelretry.CapacityUnavailable(t):
+		// Transient upstream model-capacity shortage (#26409): ahead of model_route in case the message also names the model.
+		return proto.TurnErrorCapacityUnavailable
 	}
 	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
 	case models.ErrKindUsageLimit:
@@ -548,6 +552,13 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
+	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
+	if c.TurnErrorCode == proto.TurnErrorCapacityUnavailable &&
+		(code == "" || code == proto.TurnErrorCapacityUnavailable ||
+			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
+		return proto.TurnErrorCapacityUnavailable
 	}
 	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

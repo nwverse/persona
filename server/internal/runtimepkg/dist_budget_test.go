@@ -346,7 +346,13 @@ func TestDistBudget(t *testing.T) {
 	// merge b0a04c81d7 is 464,643 B (over 464,564), and current main ecdaa48ac4 reproduces 464,643 B; the budget
 	// test file itself is unchanged in the interval and no other integrations/ packed file changed. Raise by the
 	// measured 79 B rather than weakening the gate (issue #26412).
-	const budget = 464_643
+	// Prioritizing core leader supervision tools under the 26 KB folded-mode budget, validating wrongly nested
+	// top-level envelopes, forwarding `persona_call({query})`, and compacting default query search replies to <= 8 KiB
+	// in `integrations/antigravity/mcp-proxy.mjs` (#26405) adds 1,017 B (464,643 B -> 465,660 B, measured with Go 1.27.1).
+	// Classifying Antigravity HTTP 503 / "No capacity" errors as `turn_error_kind: "transient"` with
+	// `turn_error_code: "capacity_unavailable"` in `integrations/antigravity/lib/errors.js` (#26409) adds 26 B
+	// (465,660 B -> 465,686 B).
+	const budget = 465_686
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

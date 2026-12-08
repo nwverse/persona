@@ -1264,6 +1264,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["effort"] = ""
 		}
 		intent.Readonly = resolved.Capability == "readonly"
+		intent.Host = strings.TrimSpace(a.Host)
+		if companion {
+			intent.Host = proto.HostAgy
+		}
 		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
@@ -2479,6 +2483,11 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 			b.WriteString(" · upstream_unavailable")
 			if n := s.upstreamAttempts(r.m.ID, c); n >= upstreamStallAfter {
 				fmt.Fprintf(&b, " attempts=%d", n)
+			}
+		} else if c.TurnError != "" && c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {
+			b.WriteString(" · capacity_unavailable")
+			if c.Work != nil && !c.Work.WakeAt.IsZero() {
+				fmt.Fprintf(&b, " retry_at=%s", c.Work.WakeAt.UTC().Format(time.RFC3339))
 			}
 		}
 		if !c.UpdatedAt.IsZero() {
